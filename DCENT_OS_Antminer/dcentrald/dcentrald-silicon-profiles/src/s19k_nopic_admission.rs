@@ -83,8 +83,8 @@ pub struct Bm1366StockLevels {
 pub fn bm1366_stock_levels(board_target: &str, sku: &str) -> Option<Bm1366StockLevels> {
     let (low_power_mhz, low_power_centivolts, maximum_mhz, maximum_centivolts) =
         match (board_target, sku) {
-            ("am3-s19k", "BHB56901") => (635, 1320, 695, 1390),
-            ("am3-s19k", "BHB56902" | "BHB56903") => (
+            ("am3-s19k" | "am3-s19kpro", "BHB56901") => (635, 1320, 695, 1390),
+            ("am3-s19k" | "am3-s19kpro", "BHB56902" | "BHB56903") => (
                 540,
                 1320,
                 dcentrald_common::s19k_bm1366_wire_b::S19K_NATIVE_MAX_FREQUENCY_MHZ,
@@ -392,6 +392,12 @@ mod tests {
                 &["BHB56902", "BHB56903"][..],
                 (540, 1320, 670, 1440),
             ),
+            ("am3-s19kpro", &["BHB56901"][..], (635, 1320, 695, 1390)),
+            (
+                "am3-s19kpro",
+                &["BHB56902", "BHB56903"][..],
+                (540, 1320, 670, 1440),
+            ),
             (
                 "am3-s19xp",
                 &["BHB56801", "BHB56802", "BHB56806"][..],
@@ -433,10 +439,12 @@ mod tests {
             ("am3-s19xp", "BHB56804"),
             ("am3-s19jxp", "BHB56801"),
             ("am3-s19k", "BHB56906"),
-            ("am3-s19kpro", "BHB56902"),
+            ("am3-s19kpro", "BHB56906"),
+            ("am3-s19kpro", "BHB56801"),
             ("am3-s21", "BHB56902"),
             ("", ""),
             ("am3-s19k", " BHB56902"),
+            ("am3-s19kpro", " BHB56902"),
         ] {
             assert!(bm1366_stock_levels(target, sku).is_none());
             assert!(resolve_bm1366_stock_pll(target, sku, 400).is_err());

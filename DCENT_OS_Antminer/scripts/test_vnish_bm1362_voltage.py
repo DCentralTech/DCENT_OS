@@ -8,7 +8,7 @@ from extract_vnish_bm1362_voltage import extract, require_exact_board
 
 class VendorVoltageTest(unittest.TestCase):
     def test_exact_held_a_and_plus_constants_and_identity_mismatch(self):
-        held = Path(os.environ.get('DCENT_HELD_ASSETS', str(Path(__file__).resolve().parents[3] / 'knowledge-base')))
+        held = Path(os.environ.get('DCENT_HELD_ASSETS', str(Path(__file__).resolve().parents[3] / 'vendor-inputs')))
         for model, board, chips, chain_control, mhz, preset in (
                 ('s19jpro-a', 'BHB42601', 126, True, 525, 660),
                 ('s19jpro-plus', 'BHB42612', 120, False, 660, 675)):

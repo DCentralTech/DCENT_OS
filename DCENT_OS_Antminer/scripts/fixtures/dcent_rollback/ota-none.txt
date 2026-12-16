@@ -1,0 +1,2 @@
+board:am2-s19j
+ota:txn-3|(no-receipt)

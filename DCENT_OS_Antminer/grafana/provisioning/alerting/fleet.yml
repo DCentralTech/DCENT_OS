@@ -1,0 +1,371 @@
+# Grafana unified-alerting file provisioning — DCENT_OS fleet rules (E4 §3.2).
+# Copy to /etc/grafana/provisioning/alerting/fleet.yml
+#
+# Semantics mirror the dcent-fleet-controller AlertEngine (src/alerts.rs) and
+# the const-pinned halt criteria (src/rollout.rs) so engine-side and
+# Grafana-side alerting are the SAME policy in two enforced places:
+#
+#   hashrate-drop   HASHRATE_DROP_HALT_FRACTION = 0.20 (drop > 20% vs baseline)
+#   temp-threshold  alerts.rs example ceiling 80 C (MaxTempC above)
+#   device-offline  device_up == 0 (controller ALIVE_WINDOW_SECS = 90)
+#   rollout-halt    rollout_state phase 3 == automatic halt (no next ring)
+#
+# Per-fleet grouping rides the controller's own /metrics labels
+# (device_id, board_target, campaign, ring) plus the operator's scrape-job
+# `fleet` label documented in the grafana README. The datasource uid is the
+# one provisioned by provisioning/datasource.yml (prometheus).
+#
+# NOTE: the controller's RolloutEngine only publishes dcent_fleet_rollout_state
+# series while a campaign is tracked — no series = no active rollout (honest
+# empty), which these rules never fire on.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: dcent-fleet-device-health
+    folder: DCENT_OS
+    interval: 60s
+    rules:
+      # ---------------------------------------------------------------------
+      # hashrate-drop: > 20% below the 1h per-device baseline
+      # (rollout.rs HASHRATE_DROP_HALT_FRACTION = 0.20)
+      # ---------------------------------------------------------------------
+      - uid: dcent-fleet-hashrate-drop
+        title: Fleet hashrate drop (>20% vs 1h baseline)
+        condition: C
+        for: 10m
+        annotations:
+          summary: 'Device {{ $labels.device_id }} hashrate dropped >20% vs its 1h baseline'
+          description: >-
+            dcent_fleet_hashrate_ths for {{ $labels.device_id }}
+            (board_target={{ $labels.board_target }}, fleet={{ $labels.fleet }})
+            is below 80% of avg_over_time(...[1h]) for 10 minutes.
+            Mirrors the controller halt criterion HASHRATE_DROP_HALT_FRACTION=0.20.
+        labels:
+          severity: warning
+          scope: fleet
+        data:
+          - refId: A
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: dcent_fleet_hashrate_ths < (avg_over_time(dcent_fleet_hashrate_ths[1h]) * 0.8)
+              instant: true
+              intervalMs: 1000
+              legendFormat: '{{device_id}}'
+              maxDataPoints: 43200
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [], type: gt }
+                  operator: { type: and }
+                  query: { params: [B] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [0], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              type: threshold
+
+      # ---------------------------------------------------------------------
+      # watt-anomaly: > 20% above the 1h per-device baseline (board-agnostic)
+      # ---------------------------------------------------------------------
+      - uid: dcent-fleet-watt-anomaly
+        title: Fleet watt anomaly (>20% above 1h baseline)
+        condition: C
+        for: 10m
+        annotations:
+          summary: 'Device {{ $labels.device_id }} wall power >20% above its 1h baseline'
+          description: >-
+            dcent_fleet_watts for {{ $labels.device_id }}
+            (fleet={{ $labels.fleet }}) exceeds 120% of
+            avg_over_time(...[1h]) for 10 minutes. The controller AlertEngine
+            thresholds PowerWatts per board_target; this is the board-agnostic
+            form of the same policy.
+        labels:
+          severity: warning
+          scope: fleet
+        data:
+          - refId: A
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: dcent_fleet_watts > (avg_over_time(dcent_fleet_watts[1h]) * 1.2)
+              instant: true
+              intervalMs: 1000
+              legendFormat: '{{device_id}}'
+              maxDataPoints: 43200
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [], type: gt }
+                  operator: { type: and }
+                  query: { params: [B] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [0], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              type: threshold
+
+      # ---------------------------------------------------------------------
+      # temp-threshold: max board temp above 80 C (alerts.rs example ceiling)
+      # ---------------------------------------------------------------------
+      - uid: dcent-fleet-temp-threshold
+        title: Fleet temperature above 80 C
+        condition: C
+        for: 5m
+        annotations:
+          summary: 'Device {{ $labels.device_id }} max board temp above 80 C'
+          description: >-
+            dcent_fleet_max_temp_c for {{ $labels.device_id }}
+            (fleet={{ $labels.fleet }}) has been above 80 C for 5 minutes.
+            Mirrors the controller AlertEngine MaxTempC/Above rule family.
+        labels:
+          severity: critical
+          scope: fleet
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: dcent_fleet_max_temp_c > 80
+              instant: true
+              intervalMs: 1000
+              legendFormat: '{{device_id}}'
+              maxDataPoints: 43200
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [], type: gt }
+                  operator: { type: and }
+                  query: { params: [B] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [0], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              type: threshold
+
+      # ---------------------------------------------------------------------
+      # device-offline: device_up == 0 beyond the controller alive window
+      # (ALIVE_WINDOW_SECS = 90; 5m here covers the 15s scrape cadence)
+      # ---------------------------------------------------------------------
+      - uid: dcent-fleet-device-offline
+        title: Fleet device offline (no status collected)
+        condition: C
+        for: 5m
+        annotations:
+          summary: 'Device {{ $labels.device_id }} has no collected status for 5+ minutes'
+          description: >-
+            dcent_fleet_device_up{device_id={{ $labels.device_id }},
+            board_target={{ $labels.board_target }}, fleet={{ $labels.fleet }}}
+            is 0 for 5 minutes — past the controller's 90 s alive window by a
+            comfortable scrape-cadence margin. Check reachability from the
+            controller host before power-cycling.
+        labels:
+          severity: warning
+          scope: fleet
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: dcent_fleet_device_up == 0
+              instant: true
+              intervalMs: 1000
+              legendFormat: '{{device_id}}'
+              maxDataPoints: 43200
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [], type: gt }
+                  operator: { type: and }
+                  query: { params: [B] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [0.5], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              type: threshold
+
+  - orgId: 1
+    name: dcent-fleet-rollout
+    folder: DCENT_OS
+    interval: 30s
+    rules:
+      # ---------------------------------------------------------------------
+      # rollout-halt: phase 3 — automatic halt, no further rings dispatched.
+      # Immediate (no `for`): a halt is an event, not a trend.
+      # ---------------------------------------------------------------------
+      - uid: dcent-fleet-rollout-halted
+        title: Fleet rollout halted (ring stopped, no further dispatch)
+        condition: C
+        annotations:
+          summary: 'Campaign {{ $labels.campaign }} ring {{ $labels.ring }} HALTED'
+          description: >-
+            dcent_fleet_rollout_state{campaign={{ $labels.campaign }},
+            ring={{ $labels.ring }}} is 3 (halted). The controller halted the
+            campaign — canary apply failure, dark device, version stall,
+            >20% hashrate drop, or a ring-scoped alert. Investigate the
+            campaign journal (rollouts/<campaign>.jsonl) before resuming.
+        labels:
+          severity: critical
+          scope: fleet-rollout
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: dcent_fleet_rollout_state == 3
+              instant: true
+              intervalMs: 1000
+              legendFormat: '{{campaign}} ring {{ring}}'
+              maxDataPoints: 43200
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [], type: gt }
+                  operator: { type: and }
+                  query: { params: [B] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [0.5], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              type: threshold

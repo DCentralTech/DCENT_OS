@@ -1423,7 +1423,7 @@ pub fn admit_s19k_production_bm1366_midrun_rearm(src: &str) -> Result<(), &'stat
         return Err("BM1366 must name BM1366_PASSTHROUGH_REARM_EVERY_S");
     }
     let start = src
-        .find("let rearm_every = if is_bm1366")
+        .find("let rearm_every = if braiins_bm1366_passthrough_handoff")
         .ok_or("missing rearm_every selection")?;
     let win = src.get(start..start.saturating_add(240)).unwrap_or("");
     if !win.contains("BM1366_PASSTHROUGH_REARM_EVERY_S") {

@@ -13,4 +13,5 @@ for required in etc/dcentos-early-init.sh etc/init.d/S45persistent \
     }
     chmod 0755 "$TARGET_DIR/$required"
 done
+sh "$SCRIPT_DIR/prepare-dropbear-mountpoint.sh" "$TARGET_DIR"
 exec "$SCRIPT_DIR/../am3-s21/post-build.sh" "$@"

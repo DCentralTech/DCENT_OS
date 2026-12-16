@@ -12,14 +12,12 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
-import struct
-import subprocess
 import sys
 import tempfile
 import uuid
+from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOOLBOX_SOURCE = SCRIPT_DIR.parents[1] / "dcent-toolbox" / "src"
@@ -36,25 +34,16 @@ from dcent_toolbox.core.am3_bb_recovery_ramdisk import inspect_runtime  # noqa: 
 from dcent_toolbox.core.am3_bb_recovery_keys import host_key_identity  # noqa: E402
 from dcent_toolbox.core.am3_bb_recovery_service import authorized_key  # noqa: E402
 from dcent_toolbox.core.am3_bb_recovery_bundle import load_bundle, static_arm_helper  # noqa: E402
+from dcent_toolbox.core.am3_bb_sd_authoring import (  # noqa: E402
+    EPOCH_PIN_ENV, MIB, P1_START, P2_START, copy_sparse, file_sha, mbr, run, uenv,
+)
 
 HELPER_MEMBER = "transition/am3-bb-nand-window"
-MIB = 1024 * 1024
-P1_START = 1
-P2_START = 128 * MIB // 512
-MIN_IMAGE_MIB = 1024
 TOOLS = ("mkfs.fat", "mmd", "mcopy", "fsck.fat", "mke2fs", "e2fsck", "debugfs")
 
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def file_sha(path: Path) -> str:
-    result = hashlib.sha256()
-    with path.open("rb") as source:
-        for data in iter(lambda: source.read(MIB), b""):
-            result.update(data)
-    return result.hexdigest()
 
 
 def inputs(capsule: Path, recovery_root: Path, *, recovery_only: bool = False,
@@ -97,46 +86,6 @@ def inputs(capsule: Path, recovery_root: Path, *, recovery_only: bool = False,
     return bundle, recovery, helper
 
 
-def uenv(console: str) -> bytes:
-    if console != "ttyS0":
-        raise ValueError("unsupported console dialect")
-    # Imported by the exact original resident-U-Boot profile on first recovery
-    # boot. A committed DCENT selector also loads the same files directly.
-    text = ("bootenv=uEnv.txt\n"
-            "uenvcmd=setenv bootargs console=" + console + ",115200n8 root=/dev/ram0 rw rdinit=/init panic=0; "
-            "mmc dev 0 && mmc rescan && "
-            "fatload mmc 0:1 0x80200000 dcent-recovery/uImage && "
-            "fatload mmc 0:1 0x84000000 dcent-recovery/devicetree.dtb && "
-            "fatload mmc 0:1 0x85000000 dcent-recovery/uramdisk.image.gz && "
-            "bootm 0x80200000 0x85000000 0x84000000\n")
-    return text.encode("ascii")
-
-
-def mbr(image_mib: int) -> bytes:
-    if type(image_mib) is not int or not MIN_IMAGE_MIB <= image_mib <= 8192:
-        raise ValueError("recovery card must be 1024..8192 MiB")
-    sectors = image_mib*MIB//512
-    result = bytearray(512)
-    for index, (status, kind, first, count) in enumerate((
-        (0x80, 0x0C, P1_START, P2_START-P1_START),
-        (0, 0x83, P2_START, sectors-P2_START),
-    )):
-        # The held BB resident-loader convention uses active p1 at LBA 1 and
-        # FAT16 with type 0x0c. No MLO or alternate U-Boot is placed on the card.
-        result[446+index*16:462+index*16] = struct.pack("<B3sB3sII", status,
-            b"\xfe\xff\xff", kind, b"\xfe\xff\xff", first, count)
-    result[510:512] = b"\x55\xaa"
-    return bytes(result)
-
-
-def run(argv: list[str], *, cwd: Path) -> str:
-    result = subprocess.run(argv, cwd=cwd, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, check=False, env=dict(os.environ, LC_ALL="C"))
-    if result.returncode:
-        raise ValueError(f"filesystem tool failed ({result.returncode}): {argv[0]}\n{result.stdout}")
-    return result.stdout
-
-
 def verify_ext4_custody(ext: Path, staging: Path, retained_name: str) -> dict:
     checks = {}
     for name, kind, mode in (("dcent-backups", "directory", 0o700),
@@ -154,18 +103,6 @@ def verify_ext4_custody(ext: Path, staging: Path, retained_name: str) -> dict:
             raise ValueError("ext4 recovery custody differs: "+name)
         checks[name] = {"type": kind, "mode": f"{mode:04o}", "uid": 0, "gid": 0}
     return checks
-
-
-def copy_sparse(source: Path, destination, offset: int) -> None:
-    with source.open("rb") as handle:
-        while True:
-            data = handle.read(MIB)
-            if not data:
-                return
-            if data.strip(b"\0"):
-                destination.seek(offset)
-                destination.write(data)
-            offset += len(data)
 
 
 def build(capsule: Path, recovery_root: Path, output: Path, *, operator_key: Path, host_key: Path,
@@ -245,7 +182,9 @@ def build(capsule: Path, recovery_root: Path, output: Path, *, operator_key: Pat
         retained_capsule.chmod(0o644)
         if file_sha(retained_capsule) != bundle["capsule_sha256"]:
             raise ValueError("capsule changed before media retention")
-        (ext_tree/"dcent-recovery-tools/MEDIA.json").write_text(json.dumps(receipt, indent=2)+"\n", encoding="utf-8")
+        media_metadata = ext_tree/"dcent-recovery-tools/MEDIA.json"
+        media_metadata.write_text(json.dumps(receipt, indent=2)+"\n", encoding="utf-8")
+        media_metadata.chmod(0o644)
         with fat.open("wb") as handle:
             handle.truncate((P2_START-P1_START)*512)
         run(["mkfs.fat", "-F", "16", "-n", "DCENTRESCUE", "-i", bundle["capsule_sha256"][:8], str(fat)], cwd=staging)
@@ -261,10 +200,18 @@ def build(capsule: Path, recovery_root: Path, output: Path, *, operator_key: Pat
                 raise ValueError("FAT recovery-file readback differs")
         with ext.open("wb") as handle:
             handle.truncate(image_mib*MIB-P2_START*512)
+        # The ext4 identity is fully derived from the capsule sha: the UUID
+        # AND the directory hash seed. mke2fs generates a RANDOM s_hash_seed
+        # even with a fixed UUID and pinned epoch (live-proven on this
+        # host's mke2fs 1.47.2: 16 superblock bytes at 0x4ec floated across
+        # pinned double-builds until the seed was bound) — the
+        # release_native_sd.py determinism law binds both.
+        identity = str(uuid.uuid5(uuid.NAMESPACE_URL, bundle["capsule_sha256"]))
         run(["mke2fs", "-q", "-t", "ext4", "-F", "-L", "DCENT_BACKUP", "-m", "0",
-             "-O", "^metadata_csum,^64bit", "-E", "lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0",
-             "-U", str(uuid.uuid5(uuid.NAMESPACE_URL, bundle["capsule_sha256"])),
-             "-d", str(ext_tree), str(ext)], cwd=staging)
+             "-O", "^metadata_csum,^64bit",
+             "-E", f"hash_seed={identity},lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0",
+             "-U", identity,
+             "-d", str(ext_tree), str(ext)], cwd=staging, env_extra=dict(EPOCH_PIN_ENV))
         checks["ext4"] = run(["e2fsck", "-f", "-n", str(ext)], cwd=staging)
         for name in ("am3-bb-nand-window", retained_name, "MEDIA.json", "operator.pub", "ssh_host_ed25519_key"):
             run(["debugfs", "-R", f"dump -p /dcent-recovery-tools/{name} ext-readback", str(ext)], cwd=staging)

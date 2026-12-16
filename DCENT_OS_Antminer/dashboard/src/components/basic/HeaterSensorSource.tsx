@@ -1,28 +1,11 @@
 import React, { useState } from 'react';
 import { useMinerStore } from '../../store/miner';
 import { api } from '../../api/client';
+import type { RoomTargetRequest, RoomThermostatStatus } from '../../api/types';
 
-/**
- * Input-temperature module + source selector, shown directly under the
- * thermostat dial.
- *
- * Operator ask: "We see the huge target temperature, but we should see an
- * input temperature, a way to set it (chips, board, DCENT XPack, MQTT,
- * HomeAssistant, etc)."
- *
- * Truth-contract: the prototype fabricated a plausible room reading for every
- * source. Production does NOT. The only temperature this firmware build
- * actually ingests is the on-device ASIC junction (averaged across chains),
- * so **Chip** is real and selectable; **Board / XPack / MQTT / Home
- * Assistant** are real roadmap integrations with pairing in development for
- * this build. They render like the design's "not paired" Home-Assistant tab
- * (disabled, honest sub-label) rather than showing an invented number.
- * If the backend ever reports a room sensor (`heaterStatus.room_temp_c`),
- * it is surfaced honestly under an "External" reading.
- */
 const STORAGE_KEY = 'dcent_heater_temp_source_v1';
 
-type SourceId = 'chip' | 'board' | 'xpack' | 'mqtt' | 'ha';
+type SourceId = 'chip' | 'xpack' | 'room';
 
 interface SourceDef {
   id: SourceId;
@@ -32,17 +15,24 @@ interface SourceDef {
 }
 
 const SOURCES: SourceDef[] = [
-  { id: 'chip', label: 'Chip', sub: 'ASIC junction', detail: 'Averaged ASIC junction temperature across all chains. The real on-device sensor this build reads.' },
-  { id: 'board', label: 'Board', sub: 'hashboard PCB', detail: 'Hashboard PCB sensor pairing is in development for this firmware build.' },
-  { id: 'xpack', label: 'XPack', sub: 'external probe', detail: 'DCENT Expansion Pack thermistor port. Connect an XPack and a room probe to drive heat off room temperature.' },
-  { id: 'mqtt', label: 'MQTT', sub: 'topic / sensor', detail: 'Read room temperature from an MQTT topic published by a smart thermostat or DIY sensor. Configuration is in development.' },
-  { id: 'ha', label: 'Home Assistant', sub: 'climate entity', detail: 'Pair with a Home Assistant climate entity. Configuration is in development.' },
+  { id: 'chip', label: 'Chip', sub: 'hottest chain', detail: 'Highest reported ASIC junction temperature.' },
+  { id: 'xpack', label: 'XPack', sub: 'external probe', detail: 'Room reading from the paired DCENT Expansion Pack.' },
+  { id: 'room', label: 'Room input', sub: 'reported reading', detail: 'Manual or Swarm room temperature for display.' },
 ];
+
+const ROOM_HEAT_LABELS: Record<RoomThermostatStatus['state'], string> = {
+  manual: 'Watt control',
+  waiting_for_sensor: 'Waiting for room and safety readings',
+  at_target: 'At setpoint',
+  waiting_for_restart: 'Waiting to restart heat',
+  heat_requested: 'Heat requested',
+};
 
 function readStored(): SourceId {
   try {
     const v = localStorage.getItem(STORAGE_KEY);
     if (v && SOURCES.some(s => s.id === v)) return v as SourceId;
+    if (v === 'mqtt' || v === 'ha') return 'room';
   } catch {
     /* localStorage unavailable */
   }
@@ -57,31 +47,42 @@ export function HeaterSensorSource() {
   const [source, setSource] = useState<SourceId>(readStored);
   const [feed, setFeed] = useState('');
   const [feeding, setFeeding] = useState(false);
+  const [targetInput, setTargetInput] = useState('');
+  const [savingTarget, setSavingTarget] = useState(false);
 
   const unit = settings.temperatureUnit === 'F' ? 'F' : 'C';
   const toUnit = (c: number) => (unit === 'F' ? (c * 9) / 5 + 32 : c);
   const toCelsius = (v: number) => (unit === 'F' ? ((v - 32) * 5) / 9 : v);
+  const thermostat = heater?.room_thermostat;
+  const targetC = thermostat?.target_millicelsius == null ? null : thermostat.target_millicelsius / 1_000;
+  const blockedByPolicy = heater?.room_heat_holds?.some(hold => hold !== 'room_thermostat');
 
-  // Real on-device chip reading: hottest chain junction (honest — the worst
-  // chain is what the thermal supervisor and the operator actually care about).
   const chainTemps = (status?.chains ?? [])
-    .map(c => (typeof c?.temp_c === 'number' ? c.temp_c : null))
-    .filter((v): v is number => v != null && Number.isFinite(v));
+    .map(c => c?.temp_c)
+    .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0);
   const chipC = chainTemps.length ? Math.max(...chainTemps) : null;
-  const roomC = typeof heater?.room_temp_c === 'number' ? heater.room_temp_c : null;
+  const roomC = typeof heater?.room_temp_c === 'number' && Number.isFinite(heater.room_temp_c)
+    ? heater.room_temp_c
+    : null;
+  const roomSource = heater?.room_temp_source;
 
-  // Which sources have real data in THIS build.
   const available: Record<SourceId, number | null> = {
     chip: chipC,
-    board: null,
-    xpack: roomC, // an XPack room probe surfaces as room_temp_c when present
-    mqtt: roomC,
-    ha: roomC,
+    xpack: roomSource === 'bridge' ? roomC : null,
+    room: roomSource !== 'bridge' ? roomC : null,
   };
 
   const active = SOURCES.find(s => s.id === source) ?? SOURCES[0];
   const activeReading = available[active.id];
-  const isPaired = activeReading != null;
+  const roomAgeS = heater?.room_temp_age_ms == null
+    ? heater?.room_temp_age_s
+    : Math.floor(heater.room_temp_age_ms / 1_000);
+  const roomAgeLabel = active.id !== 'chip' && roomAgeS != null && Number.isFinite(roomAgeS) && roomAgeS >= 0
+    ? ` · ${roomAgeS}s old`
+    : '';
+  const description = active.id === 'room' && roomSource === 'manual'
+    ? 'manual reading'
+    : active.id === 'room' && roomSource === 'swarm' ? 'Swarm reading' : active.sub;
 
   const select = (id: SourceId) => {
     setSource(id);
@@ -92,32 +93,51 @@ export function HeaterSensorSource() {
     }
   };
 
-  // Real backend wire: this build does not auto-poll XPack/MQTT/HA, but the
-  // daemon DOES accept an externally-supplied room temperature via the real
-  // POST /api/home/room-temp. Feeding it here makes the external sources
-  // genuinely functional (the same endpoint an XPack/MQTT/HA bridge would
-  // call) — the heater then holds to it and heater.room_temp_c reflects it.
   const submitRoomTemp = async () => {
-    const v = parseFloat(feed);
+    const v = feed.trim() ? Number(feed) : Number.NaN;
     if (!Number.isFinite(v)) {
       addToast('Enter a valid room temperature', 'warning');
       return;
     }
     const tempC = toCelsius(v);
-    if (tempC < -10 || tempC > 60) {
-      addToast('Room temperature out of plausible range', 'warning');
+    if (tempC < 0 || tempC > 80) {
+      addToast(`Enter a temperature from ${toUnit(0)} to ${toUnit(80)}°${unit}`, 'warning');
       return;
     }
     setFeeding(true);
     try {
       await api.setRoomTemp({ temp_c: Math.round(tempC * 10) / 10 });
-      addToast(`Room temperature set to ${v.toFixed(1)}°${unit}`, 'success');
+      addToast(`Room temperature recorded at ${v.toFixed(1)}°${unit}`, 'success');
       setFeed('');
     } catch {
       addToast('Failed to send room temperature to the daemon', 'error');
     } finally {
       setFeeding(false);
     }
+  };
+
+  const saveRoomTarget = async (request: RoomTargetRequest) => {
+    setSavingTarget(true);
+    try {
+      const result = await api.setRoomTarget(request);
+      useMinerStore.setState(current => current.heaterStatus
+        ? { heaterStatus: { ...current.heaterStatus, room_thermostat: result.room_thermostat } }
+        : {});
+      setTargetInput('');
+    } catch {
+      addToast('Failed to change room setpoint', 'error');
+    } finally {
+      setSavingTarget(false);
+    }
+  };
+
+  const submitRoomTarget = () => {
+    const c = targetInput.trim() ? toCelsius(Number(targetInput)) : Number.NaN;
+    if (!Number.isFinite(c) || c < 5 || c > 35) {
+      addToast(`Enter a setpoint from ${toUnit(5)} to ${toUnit(35)}°${unit}`, 'warning');
+      return;
+    }
+    void saveRoomTarget({ mode: 'setpoint', target_c: Math.round(c * 10) / 10 });
   };
 
   return (
@@ -127,9 +147,9 @@ export function HeaterSensorSource() {
     <div className="heater-sensor nest-sensor" role="group" aria-label="Input temperature source">
       <div className="heater-sensor-head nest-sensor-head">
         <span className="heater-sensor-eyebrow nest-sensor-eyebrow">Input from</span>
-        {isPaired ? (
+        {activeReading != null ? (
           <strong className="heater-sensor-value nest-sensor-value" aria-live="polite">
-            {toUnit(activeReading as number).toFixed(1)}
+            {toUnit(activeReading).toFixed(1)}
             <small>°{unit}</small>
           </strong>
         ) : (
@@ -138,35 +158,33 @@ export function HeaterSensorSource() {
           </strong>
         )}
         <span className="heater-sensor-active nest-sensor-active">
-          {active.label} · {isPaired ? active.sub : 'not paired'}
+          {active.label} · {activeReading == null ? 'no recent reading' : description + roomAgeLabel}
         </span>
       </div>
       <div className="heater-sensor-tabs nest-sensor-tabs">
         {SOURCES.map(s => {
-          const paired = available[s.id] != null;
+          const hasReading = available[s.id] != null;
           const isActive = source === s.id;
           return (
             <button
               key={s.id}
               type="button"
-              className={`heater-sensor-tab nest-sensor-tab${isActive ? ' is-active active' : ''}${paired ? '' : ' is-unpaired unavail'}`}
+              className={`heater-sensor-tab nest-sensor-tab${isActive ? ' is-active active' : ''}${hasReading ? '' : ' is-unpaired unavail'}`}
               onClick={() => select(s.id)}
               aria-pressed={isActive}
               data-tooltip={s.detail}
             >
               <span>{s.label}</span>
-              {!paired && <small>not paired</small>}
+              {!hasReading && <small>no reading</small>}
             </button>
           );
         })}
       </div>
 
-      {source !== 'chip' && (
+      {source === 'room' && (
         <div className="heater-sensor-feed">
           <p className="heater-sensor-feed-note">
-            This build doesn&apos;t auto-poll {active.label}. Feed the room
-            temperature here (or POST <code>/api/home/room-temp</code> from your
-            {' '}{active.label} bridge) and the heater holds to it.
+            Record a room reading for display.
           </p>
           <div className="heater-sensor-feed-row">
             <input
@@ -191,10 +209,44 @@ export function HeaterSensorSource() {
               onClick={() => void submitRoomTemp()}
               disabled={feeding || feed.trim() === ''}
             >
-              {feeding ? 'Sending…' : 'Set'}
+              {feeding ? 'Sending…' : 'Record'}
             </button>
           </div>
         </div>
+      )}
+      {thermostat && (
+        <form className="heater-sensor-feed" onSubmit={event => {
+          event.preventDefault();
+          submitRoomTarget();
+        }}>
+          <label className="heater-sensor-feed-note" htmlFor="heater-room-target">Room setpoint</label>
+          <p className="heater-sensor-feed-note" aria-live="polite">
+            {targetC != null && `${toUnit(targetC).toFixed(1)}°${unit} · `}{ROOM_HEAT_LABELS[thermostat.state]}
+            {thermostat.state === 'heat_requested' && blockedByPolicy && ' · Held asleep by another policy'}
+          </p>
+          <div className="heater-sensor-feed-row">
+            <input
+              id="heater-room-target"
+              className="heater-sensor-feed-input"
+              type="number"
+              step="0.1"
+              inputMode="decimal"
+              placeholder={`Target °${unit}`}
+              value={targetInput}
+              onChange={event => setTargetInput(event.target.value)}
+            />
+            <button type="submit" className="heater-sensor-feed-btn" disabled={savingTarget || !targetInput.trim()}>
+              Set target
+            </button>
+            {targetC != null && (
+              <button type="button" className="heater-sensor-feed-btn" disabled={savingTarget}
+                onClick={() => void saveRoomTarget({ mode: 'manual' })}>
+                Use watts
+              </button>
+            )}
+          </div>
+          <p className="heater-sensor-feed-note">Uses the paired XPack room probe. Resets when the daemon restarts.</p>
+        </form>
       )}
     </div>
   );

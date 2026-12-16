@@ -7,7 +7,7 @@
 # Values are sourced from the lab-unit live capture of /etc/bosminer_model.json
 # (held reference corpus
 # bosminer_model.json) but tightened to D-Central home-mining defaults:
-#   - mining disabled by default (operator opts in post-flash)
+#   - mining waits for the owner to configure a pool
 #   - thermal envelope below industrial extremes (75/88 hot/dangerous)
 #   - fan_max_pwm = 30 ( B3 — home-mining default, matches S21 overlay)
 #   - [mode] active = "home" (matches the conservative thermal envelope)
@@ -21,7 +21,7 @@ hostname = "dcentos-s19kpro"
 log_level = "info"
 
 [mining]
-enabled = false
+enabled = true
 # Schema-valid identity (serial_*); topology chains=3 lives in BoardDesc/HAL.
 serial_chip_type = "BM1366"
 serial_chip_count = 77
@@ -49,6 +49,7 @@ target = "am3-aml-s19k"
 board_target = "am3-s19k"
 
 [pool]
+protocol = "sv1"
 url = ""
 worker = ""
 password = "d=1"
@@ -121,7 +122,7 @@ celebration_on_lucky_share = true
 chain_status_blink_codes = true
 
 [autotuner]
-# Autotune is ON by default (operator decision 2026-09-01). Safety contract:
+# Autotune ships off by default (D19). Safety contract:
 # the tuner REFUSES to tune blind - every frequency/voltage step validates
 # against the variant BoardDesc cut-ladder + published envelope BEFORE
 # execution; variants with unknown/missing envelope datums surface
@@ -129,5 +130,5 @@ chain_status_blink_codes = true
 # profile until health + fans + temp-in-envelope (+ ExperimentalOptIn
 # operator ack) pass. Voltage autotune on am2 stays behind the
 # DCENT_AM2_VOLTAGE_AUTOTUNE live-safety fence.
-enabled = true
+enabled = false
 preset = "balanced_home"

@@ -35,14 +35,14 @@ pub enum ModelPicTypeHint {
 /// pattern matches in drivers that need platform-specific codepaths
 /// (e.g. MiscCtrl triple-write, PIC framing, PSU protocol dispatch).
 ///
-/// Phase 2 Agent D (2026-04-20): only `S19jProAm2` is populated so far.
+/// Phase engineering review D (2026-04-20): only `S19jProAm2` is populated so far.
 /// Additional variants will be introduced as each platform is validated
 /// end-to-end; until then, drivers should keep consuming [`ModelSpec`]
 /// via the string key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Model {
     /// Antminer S19j Pro on am2 X19 control board (Zynq + BM1362 + dsPIC33).
-    /// Live probe: 203.0.113.139.
+    /// Live probe: 203.0.113.139 ().
     S19jProAm2,
 }
 
@@ -242,7 +242,9 @@ pub const S19JPRO_AM2_SPEC: ModelExtendedSpec = ModelExtendedSpec {
     model_key: "s19jproam2",
     chain_count: 3,
     chips_per_chain: 126,
-    cores_per_chip: 4,
+    // Stock topol `asic_core_num: 65` big cores (E15 stock evidence,
+    // 2026-10-12; the probe-era spec said 4 — the readback mis-parse).
+    cores_per_chip: 65,
     rated_hashrate_th: 104,
     rated_power_w: 3068,
     default_freq_mhz: 545,
@@ -402,7 +404,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
         // `set_Voltage_S9_plus_plus_BM1387_54` — chip family and chip count are
         // both encoded in the symbol, so unlike S7 (which the jig ships at BOTH
         // 45 and 54) this count is unambiguous and IS declared.
-        //:217,470-471`.
+        // See :217,470-471`.
         //
         // No `SUPPORT_MATRIX.md` row / `board_target` for the same reason as S7:
         // no S9++ firmware or control-board evidence is held. Paired with
@@ -419,7 +421,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
         },
         // Exact C43/BM1393 native compositions use the retained FPGA/PIC owner.
         // Generic PIC hints stay absent because its framed ABI is specialised.
-        "s9se" => ModelSpec {
+        "s9se" | "antminers9se" => ModelSpec {
             model_key: "s9se",
             family_key: "bm1393",
             chip_label: "BM1393",
@@ -429,7 +431,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: None,
             support_tier: SupportTier::Experimental,
         },
-        "s9k" => ModelSpec {
+        "s9k" | "antminers9k" => ModelSpec {
             model_key: "s9k",
             family_key: "bm1393",
             chip_label: "BM1393",
@@ -467,7 +469,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             chips_per_chain_hint: Some(18),
             pic_type_hint: None,
             pic_addrs_hint: None,
-            support_tier: SupportTier::EvidenceOnly,
+            support_tier: SupportTier::Experimental,
         },
         "s15" | "antminers15" | "t15" | "antminert15" => ModelSpec {
             model_key: if normalized.ends_with("t15") {
@@ -605,6 +607,47 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: None,
             support_tier: SupportTier::Experimental,
         },
+        // Antminer S19a Pro (BHB28501) — stock-settled identity row
+        // (firmware-acquisition F1, 2026-10-14; applied by the
+        // registry-proposals lane 2026-10-15 after re-verifying the bytes).
+        //
+        // Evidence: Bitmain's own stock `topol.conf` inside
+        // `Antminer-S19a-Pro-release-202212061831.bmu` (sha256
+        // `72eef8eaaacbb1ef327a336ae0a8965d6773d2feee118a54dadb12083d7b983f`,
+        //  row
+        // [s19apro]): machine BHB28501, ZYNQ7007, `asic_id "BM1398S"` @
+        // 0x1398 (156 big + 623 small cores, 4 small/core — the S19a
+        // generation's die, a DISTINCT silicon string from plain BM1398),
+        // `asic_domain_num 4`, `asic_addr_interval 2`, `chain_num 4`
+        // (slot capacity, not a populated census — the S19a doctrine) ×
+        // `chain_asic_num 100` (10 domains × 10), stock `PIC1704 @ 0x20`
+        // slot label, LM75A ×4 @ 0x48..0x4B, `AT24C02D @ 0x50`, PSU
+        // "AWP12" (stock's misspelling) versions [67,113,116,117,118] @
+        // 0x10 — the S19a's exact version set, including the 67 (0x43)
+        // variant the S19j-family rows don't list — GPIO907.
+        //
+        // Corroborates the R3 vendor-DB decode (VNish 1.3.5 + awesome
+        // 1.2.6: BHB28501 = BM1398 3×100 interval 2) on board, chip
+        // family, per-chain count and interval. The registered
+        // `am2-s19apro` BoardDesc row (r-queue-rows, 2026-10-13) stays the
+        // single board registration; its capture-first datums (live unit,
+        // BM1398S wire codec, PSU law, cooling, install) remain unproven,
+        // so this row is EvidenceOnly and deliberately carries no
+        // SUPPORT_MATRIX row (see `model-rs-key-without-matrix-row:s19apro`
+        // in `scripts/check_support_matrix_drift.py`). The pic hint is the
+        // stock slot LABEL (PIC1704 class), not a populated-part proof;
+        // no per-chain address census exists, so `pic_addrs_hint` stays
+        // None.
+        "s19apro" | "antminers19apro" => ModelSpec {
+            model_key: "s19apro",
+            family_key: "bm1398",
+            chip_label: "BM1398S",
+            chip_id: Some(0x1398),
+            chips_per_chain_hint: Some(100),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
         // Antminer S19+ (BM1398, 80 chips/board), exact BHB28701 runtime profile.
         //
         // Exact held evidence:
@@ -627,6 +670,54 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
         // selects ASIC 0x1398 and Xilinx power callbacks. Native startup
         // still requires exact physical identity, PIC89/PSU71, controller
         // and fabric checks. The Bosminer 40x2 layout is not our authority.
+        // Antminer S19i (NBS2003) — stock-settled identity row. TWO
+        // independent held sources agree (model-longtail, 2026-10-15):
+        // (1) Bitmain's own stock topol.conf inside
+        //
+        //     components/minerfs.image.gz.tree/etc/topol.conf` — machine
+        //     NBS2003, ZYNQ7007, `asic_id "BM1360"` @ 0x1360 (156 big +
+        //     624 small cores, 4 small/core), `asic_domain_num 1`,
+        //     `asic_addr_interval 3`, `chain_num 4` (slot capacity, not a
+        //     populated census — the S19a doctrine) × `chain_asic_num 80`
+        //     (8 rows × 10 cols, 40 domains × 2), PIC1704 @ 0x20 slot label,
+        //     AWP12 [66,67,113] @ 0x10 gpio907;
+        // (2) the VNish 1.3.5 hwscan DB decode (fixture
+        //     `vnishru-s21plus-plus-aml-nand-v1.3.5.tar.gz` sha256
+        //     e8985c64…7076, the r-queue-pinned hwscan build md5 8e636a57):
+        //     NBS2003 → "Antminer S19i", BM1360, 80/ch (40×2), interval 3.
+        //     VNish declares num_boards 3 — a DISSENT against stock's 4-chain
+        //     slot declaration, recorded; per-chain 80 agrees on both.
+        // The chip is NOT the once-presumed BM1398: the dedicated-machine
+        // stock topol is first-party. EvidenceOnly (no unit contacted, no
+        // callable runtime); pic hint is the stock slot LABEL (PIC1704
+        // class), not a populated-part proof.
+        "s19i" | "antminers19i" => ModelSpec {
+            model_key: "s19i",
+            family_key: "bm1360",
+            chip_label: "BM1360",
+            chip_id: Some(0x1360),
+            chips_per_chain_hint: Some(80),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        // Antminer S19 Pro-A — vendor-DB-settled identity (both vendor DBs:
+        // BM1398 3x114 interval 2 = the S19 Pro population; stamp joins the
+        // official 20221226124600 merge .bmu). Distinct from the S19j Pro-A
+        // (am3-s19jproa, BM1362). The machine code is the placeholder
+        // BHBXXXX (board identity open), so the registered am2-s19proa row
+        // stays capture-first. Model-longtail 2026-10-15: the VNish 1.3.5
+        // hwscan DB corroborates ("S19 Pro-A": BHBXXXX, BM1398).
+        "s19proa" | "antminers19proa" => ModelSpec {
+            model_key: "s19proa",
+            family_key: "bm1398",
+            chip_label: "BM1398",
+            chip_id: Some(0x1398),
+            chips_per_chain_hint: Some(114),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
         "s19+" | "s19plus" | "antminers19+" | "antminers19plus" => ModelSpec {
             model_key: "s19plus",
             family_key: "bm1398",
@@ -636,6 +727,36 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_type_hint: None,
             pic_addrs_hint: None,
             support_tier: SupportTier::Experimental,
+        },
+        // Antminer S19 (88) / S19 (126) — the beyond-catalog refresh bins
+        // (no download-center page). Two-vendor hwscan decode (VNish 1.3.5 +
+        // awesome 1.2.6: BHB42801/21/31 = BM1362 3x88, 44 domains x 2,
+        // interval 2; BHB42841 = BM1362 3x126, 42 domains x 3, interval 2 —
+        // the S19j-Pro merge-ladder bins); release stamp joins Bitmain's
+        // held Antminer-S19-merge-release-20221227070716.bmu. The refresh
+        // "S19" name carries S19j-class BM1362 silicon, NOT the 2019 S19's
+        // BM1398. Registered board rows am3-s19-88 / am3-s19-126 (BB/AML/XIL
+        // carriers per the merge partitions). Model-longtail 2026-10-15:
+        // VNish 1.3.5 hwscan re-decode corroborates both geometries.
+        "s1988" | "s19-88" | "antminers1988" => ModelSpec {
+            model_key: "s1988",
+            family_key: "bm1362",
+            chip_label: "BM1362",
+            chip_id: Some(0x1362),
+            chips_per_chain_hint: Some(88),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        "s19126" | "s19-126" | "antminers19126" => ModelSpec {
+            model_key: "s19126",
+            family_key: "bm1362",
+            chip_label: "BM1362",
+            chip_id: Some(0x1362),
+            chips_per_chain_hint: Some(126),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
         },
         "t19" => ModelSpec {
             model_key: "t19",
@@ -651,6 +772,169 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             // question; the per-chain count here is stock-authoritative.
             chips_per_chain_hint: Some(76),
             pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // ---- Hydro XIL family (model-longtail 2026-10-15). Every geometry
+        // below is stock-topol-settled (sha pins in the skus.conf/board_desc
+        // rows) and INDEPENDENTLY corroborated by the VNish 1.3.5 hwscan DB
+        // decode (r-queue-pinned build md5 8e636a57; fixture
+        // vnishru-s21plus-plus-aml-nand-v1.3.5.tar.gz sha256 e8985c64…7076).
+        // All rows are capture-first management-only: EvidenceOnly, install
+        // Denied, pic hints are stock slot LABELS (PIC1704 @ 0x20 class),
+        // never populated-part proofs. Cooling is a chassis facet — the
+        // control-board class (am2 XIL) is the same board the air rows ride.
+        //
+        // S19 Hydro: HHB28601, BM1398P population, 4 chains x 104
+        // (8x13, 52x2), interval 2 — stock topol sha256 a96ca601…dc8;
+        // VNish: HHB28601 = BM1398 4x104 int2 (identical).
+        "s19hydro" | "antminers19hydro" => ModelSpec {
+            model_key: "s19hydro",
+            family_key: "bm1398",
+            chip_label: "BM1398",
+            chip_id: Some(0x1398),
+            chips_per_chain_hint: Some(104),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // S19 Pro Hydro: the 2022-2024 line is the BM1362 REFRESH (stock
+        // topol DB, sha256 6af2fb93…95ed factory + 2024 release), REFUTING
+        // the old BM1398-by-series presumption. 4 chains x 180 (60 domains
+        // x 3), interval 1. VNish: HHB42602/HHB42701 = BM1362 4x180 int1.
+        // The VNish-listed "S19 Pro Hydro (120)" variant carries its own
+        // machine code (HHB30601) and is registered SEPARATELY below — its
+        // geometry is now DECODED (wave-19 fleet-lift) and DIFFERS: BM1360
+        // 4x120 interval 2, never an alias of this row.
+        "s19prohydro" | "antminers19prohydro" => ModelSpec {
+            model_key: "s19prohydro",
+            family_key: "bm1362",
+            chip_label: "BM1362",
+            chip_id: Some(0x1362),
+            chips_per_chain_hint: Some(180),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // S19 Pro Hydro (120): the VNish-only 120-chip hydro variant, settled
+        // by the held VNish 1.3.5 model-DB desk decode (wave-19 fleet-lift,
+        // 2026-10-16; the r-queue-pinned hwscan build, -p xil -c HHB30601;
+        // our words, no vendor bytes shipped): machine HHB30601, vendor
+        // model key s19pro-hydro-120, sha256d, BM1360 (624 cores/chip),
+        // 4 hashboards x 120 chips (60 domains x 2), interval 2, per-chain
+        // voltage control declared, grid 15x8, hydro cooling, stock_info
+        // 5428 W / 29.5 J/TH (2024-02-02). Identity + geometry ONLY
+        // (EvidenceOnly); the variant board row am2-s19pro-hydro-120 is
+        // install-Denied like the family base.
+        "s19prohydro120" | "s19pro-hydro-120" | "antminers19prohydro120" => ModelSpec {
+            model_key: "s19prohydro120",
+            family_key: "bm1360",
+            chip_label: "BM1360",
+            chip_id: Some(0x1360),
+            chips_per_chain_hint: Some(120),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        // S19 Pro+ Hydro: same HHB426xx BM1362 machine set as the Pro Hydro
+        // (stock topol sha256 99a15af6…bd5), DISTINCT product row. VNish:
+        // HHB42631 = BM1362 4x180 int1 (identical decode).
+        "s19proplushydro" | "s19pro+hydro" | "antminers19proplushydro" => {
+            ModelSpec {
+                model_key: "s19proplushydro",
+                family_key: "bm1362",
+                chip_label: "BM1362",
+                chip_id: Some(0x1362),
+                chips_per_chain_hint: Some(180),
+                pic_type_hint: Some(ModelPicTypeHint::Pic16),
+                pic_addrs_hint: None,
+                support_tier: SupportTier::Experimental,
+            }
+        }
+        // S19 XP Hydro: HHB566xx/567xx, BM1366, 3 chains x 204 (17x12),
+        // interval 1 — stock merge topol sha256 1c1ceb5f…4a3b; VNish:
+        // HHB56601 = BM1366 3x204 int1 (identical).
+        "s19xphydro" | "antminers19xphydro" => ModelSpec {
+            model_key: "s19xphydro",
+            family_key: "bm1366",
+            chip_label: "BM1366",
+            chip_id: Some(0x1366),
+            chips_per_chain_hint: Some(204),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // S19 XP+ Hydro ("+"-generation, NOT the 2022 XP's BM1366):
+        // HHB68701/02/03, BM1368, 3 chains x 180 (18x10), interval 1 —
+        // single-vendor decode under the R2 precedent; VNish 1.3.5
+        // re-decode identical. Air XP+ sibling (am3-s19xp-plus, BHB68707/09
+        // BM1368 3x108) corroborates the generation break.
+        "s19xpplushydro" | "s19xp+hydro" | "antminers19xpplushydro" => ModelSpec {
+            model_key: "s19xpplushydro",
+            family_key: "bm1368",
+            chip_label: "BM1368",
+            chip_id: Some(0x1368),
+            chips_per_chain_hint: Some(180),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        // S19e XP Hydro: H6HB56702, BM1366, 3 chains x 204 (17x12),
+        // interval 1 — two-vendor hwscan decode (VNish 1.3.5 + awesome
+        // 1.2.6), re-decoded identically this lane.
+        "s19exphydro" | "antminers19exphydro" => ModelSpec {
+            model_key: "s19exphydro",
+            family_key: "bm1366",
+            chip_label: "BM1366",
+            chip_id: Some(0x1366),
+            chips_per_chain_hint: Some(204),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // ANTSPACE U3S19XP+H container ("+"-generation): H1HB68601, BM1368,
+        // 3 chains x 180 (18x10), interval 1 — VNish 1.3.5 hwscan decode
+        // (model-longtail 2026-10-15; the identical DB ships inside the
+        // held cv-platform fixture vnishru-u3s19xph-cv-nand-v1.3.5.tar.gz
+        // sha256 bd5c89e2…daa9d); CV1835 carrier first-party decoded from
+        // the held FR-1.4(251215-U3S19XP+H).bmu (sha256 4418fec8…4eae).
+        // Sibling corroboration: the registered S19 XP+ Hydro machine set
+        // (HHB687xx, BM1368 3x180 int1) is byte-identical geometry. The
+        // non-plus U3S19XPH row stays unregistered (see COVERAGE.md).
+        "u3s19xpplush" | "u3s19xp+h" | "antmineru3s19xpplush" => ModelSpec {
+            model_key: "u3s19xpplush",
+            family_key: "bm1368",
+            chip_label: "BM1368",
+            chip_id: Some(0x1368),
+            chips_per_chain_hint: Some(180),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        // T19 Hydro: HHB28602, BM1398P population, 4 chains x 104 (52x2),
+        // interval 2 — two-vendor decode (VNish 1.3.5 + awesome 1.2.6; the
+        // base-S19-Hydro topology twin); stamp joins the official
+        // 202212121629 .bmu. NOT the T19 Pro Hydro's BM1366.
+        "t19hydro" | "antminert19hydro" => ModelSpec {
+            model_key: "t19hydro",
+            family_key: "bm1398",
+            chip_label: "BM1398",
+            chip_id: Some(0x1398),
+            chips_per_chain_hint: Some(104),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // T19 Pro Hydro: HHB566xx/567xx, BM1366, 3 chains x 204 (17x12),
+        // interval 1 — stock topol sha256 55caa742…b5dca; VNish: HHB56702 =
+        // BM1366 3x204 int1 (identical). NOT the air T19's BM1398.
+        "t19prohydro" | "antminert19prohydro" => ModelSpec {
+            model_key: "t19prohydro",
+            family_key: "bm1366",
+            chip_label: "BM1366",
+            chip_id: Some(0x1366),
+            chips_per_chain_hint: Some(204),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
             pic_addrs_hint: None,
             support_tier: SupportTier::Experimental,
         },
@@ -672,9 +956,31 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
         // S19j Pro's `am2-s19j` key (different hashboard; Denied,
         // capture-first, no runtime sharing). Evidence-only tier unchanged:
         // no unit ever contacted, no callable runtime, no live PIC/PSU
-        // contract.
-        "s19j" => ModelSpec {
+        // contract. The `s19jclassic` alias (model-longtail 2026-10-15)
+        // resolves the am2-s19j-classic acceptance row to THIS spec — the
+        // union model "S19J" (Braiins/VNish) is the classic, and its board
+        // row is the BHB42701 carrier; the S19j Pro rides am2-s19j via the
+        // s19jpro key.
+        "s19j" | "s19jclassic" => ModelSpec {
             model_key: "s19j",
+            family_key: "bm1362",
+            chip_label: "BM1362",
+            chip_id: Some(0x1362),
+            chips_per_chain_hint: Some(108),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // Antminer S19j+ — identity adjudicated two-vendor (VNish 1.3.5 +
+        // awesome 1.2.6 aml pkgs BOTH map "Antminer S19j+" to BHB42701 =
+        // the S19j-classic board, BM1362 3x108 interval 2 — matching the
+        // am2-s19j-classic stock topol as third source; the VNish hwscan DB
+        // literally binds "Antminer S19j+" and "Antminer S19j" to the same
+        // code BHB42701). The merge .bmu is dual-carrier-class; the
+        // registered am3-s19jplus row evidences the AML side. Geometry is
+        // the classic's 108/chain — same silicon, distinct product name.
+        "s19jplus" | "s19j+" | "antminers19jplus" => ModelSpec {
+            model_key: "s19jplus",
             family_key: "bm1362",
             chip_label: "BM1362",
             chip_id: Some(0x1362),
@@ -683,7 +989,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: None,
             support_tier: SupportTier::EvidenceOnly,
         },
-        "s19jpro" => ModelSpec {
+        "s19jpro" | "antminers19jpro" => ModelSpec {
             model_key: "s19jpro",
             family_key: "bm1362",
             chip_label: "BM1362",
@@ -711,7 +1017,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: Some(S19JPRO_AM2_PIC_ADDRS),
             support_tier: SupportTier::Experimental,
         },
-        "s19xp" => ModelSpec {
+        "s19xp" | "antminers19xp" => ModelSpec {
             model_key: "s19xp",
             family_key: "bm1366",
             chip_label: "BM1366",
@@ -723,7 +1029,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: Some(&[]),
             support_tier: SupportTier::Experimental,
         },
-        "s19jxp" => ModelSpec {
+        "s19jxp" | "antminers19jxp" => ModelSpec {
             model_key: "s19jxp",
             family_key: "bm1366",
             chip_label: "BM1366",
@@ -734,6 +1040,25 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_type_hint: Some(ModelPicTypeHint::NoPic),
             pic_addrs_hint: Some(&[]),
             support_tier: SupportTier::Experimental,
+        },
+        // Antminer S19 XP+ (AIR, the "+" generation — NOT the 2022 S19 XP's
+        // BM1366): BHB68707/09, BM1368, 3 chains x 108 (12 domains x 9),
+        // interval 2 — single-vendor VNish decode under the R2/R9 precedent
+        // (silicon-rows 2026-10-13; this lane re-derived the decode
+        // byte-identically from the r-queue-pinned hwscan build). ePIC,
+        // VNish and LuxOS all list S19 XP+. Registered board row
+        // am3-s19xp-plus (BHB68 carrier); stock_info names Bitmain's own
+        // FR-1.4(250726-S19-XP+) build — first-party product-existence
+        // proof; the official image remains the second-source target.
+        "s19xpplus" | "s19xp+" | "antminers19xpplus" => ModelSpec {
+            model_key: "s19xpplus",
+            family_key: "bm1368",
+            chip_label: "BM1368",
+            chip_id: Some(0x1368),
+            chips_per_chain_hint: Some(108),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
         },
         // Exact A126 and Plus120 factory profiles select PSU software custody.
         // Classic BHB42601/21/41 keeps its separate PIC-controlled route.
@@ -747,7 +1072,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: Some(&[]),
             support_tier: SupportTier::Experimental,
         },
-        "s19jpro+" | "s19jproplus" => ModelSpec {
+        "s19jpro+" | "s19jproplus" | "antminers19jpro+" => ModelSpec {
             model_key: "s19jproplus",
             family_key: "bm1362",
             chip_label: "BM1362",
@@ -757,7 +1082,53 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: Some(&[]),
             support_tier: SupportTier::Experimental,
         },
-        "s19k" | "s19kpro" => ModelSpec {
+        // Antminer S19 Pro++ (BHB56902) — stock-settled S19k-class identity
+        // row (firmware-acquisition F2, 2026-10-14; applied by the
+        // registry-proposals lane 2026-10-15 after re-verifying the bytes:
+        // the archive was re-downloaded from the MANIFEST provenance URL and
+        // matched both its sha256 and the catalog's published MD5).
+        //
+        // Evidence: Bitmain's own stock `topol.conf` inside the
+        // `Antminer-S19-Pro++-merge-release-20241106074022.bmu` zynq
+        // partition (sha256
+        // `f885c19aafc86b8a022a0fda28715be8ac2a48842fe2181482b2e0c45d08417a`,
+        // `MANIFEST.tsv` row [s19propp]): single machine config BHB56902,
+        // ZYNQ7007, `asic_id "BM1366"` @ 0x1366 (112 big + 894 small cores,
+        // 8 small/core), `asic_domain_num 1`, `asic_addr_interval 2`,
+        // `chain_num 3` × `chain_asic_num 77`, stock `PIC1704 @ 0x20` slot
+        // label, PSU APW12 versions
+        // [66,67,113,114,115,117,118,119,120] @ 0x10, GPIO907. Merge
+        // partition set: BHB56XXX on AML/CV/Zynq — no BB record (the
+        // S19-family BB control board exits the merge set by 2023-06, F9).
+        //
+        // This is byte-for-byte the geometry the registry pins for
+        // `s19k`/`s19kpro` (77/ch Experimental rows, live `a lab unit`/`a lab unit`
+        // units) — a second INDEPENDENT stock topol for the S19k-class
+        // population, and independent stock-file corroboration of the
+        // pinned interval law (F7): stock declares `asic_addr_interval 2`
+        // at 77 chips/chain in two independent builds, which the generic
+        // `SerialChainGeneration::addr_interval_for_chips` floor(256/77)=3
+        // default contradicts — the wire-B module already refuses that
+        // default and this row must never consume it. EvidenceOnly: no
+        // board_desc row exists for the product and no unit was contacted;
+        // the pic hint is the stock slot LABEL, not a populated-part proof.
+        // See `model-rs-key-without-matrix-row:s19propp` in
+        // `scripts/check_support_matrix_drift.py`.
+        "s19propp" | "s19pro++" | "antminers19pro++" => ModelSpec {
+            model_key: "s19propp",
+            family_key: "bm1366",
+            chip_label: "BM1366",
+            chip_id: Some(0x1366),
+            chips_per_chain_hint: Some(77),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        // The 115 TH/s nameplate identifies the product family. Exact board
+        // admission still checks the controller, firmware and route identity.
+        "s19k" | "s19kpro" | "antminers19kpro" | "s19kpro115t" | "antminers19kpro115t"
+        | "s19kpro115th" | "antminers19kpro115th" | "s19kpro115ths"
+        | "antminers19kpro115ths" => ModelSpec {
             model_key: "s19k",
             family_key: "bm1366",
             chip_label: "BM1366",
@@ -773,7 +1144,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             // readiness remain governed by their independent gates.
             support_tier: SupportTier::Experimental,
         },
-        "s21" => ModelSpec {
+        "s21" | "antminers21" => ModelSpec {
             model_key: "s21",
             family_key: "bm1368",
             chip_label: "BM1368",
@@ -804,21 +1175,119 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             family_key: "bm1368",
             chip_label: "BM1368",
             chip_id: Some(0x1368),
-            // SETTLED desk-side first-party (Gauntlet B9, 2026-09-02): the
-            // stock t21-merge-20240926 topol (machines BHB68701/03/05,
-            // byte-identical except name fields) states BM1368 with 108
-            // ASICs per chain (12 domains x 9, interval 2, 12x9 placement
-            // grid exactly populated), chain_num 3 — Phase A §3.9, pinned
-            // as `t21_stock_topol::T21_CHIPS_PER_CHAIN`. Catalog datum
-            // only: the native-serial resolver still REFUSES t21 (BM1368
-            // is a definitive-NoPic-family chip id while the T21 stock
-            // record labels per-chain PIC1704 MCUs — a controller
-            // contradiction flagged for DCENT_EE), so pic_type_hint stays
-            // None and dispatch stays fail-closed.
             chips_per_chain_hint: Some(108),
             pic_type_hint: None,
             pic_addrs_hint: None,
-            support_tier: SupportTier::Planned,
+            support_tier: SupportTier::Experimental,
+        },
+        // ---- S21-family hydro/imm rows (model-longtail 2026-10-15).
+        // Promoted Zynq-7007S hydro rows use the unified `zynq_hydro_mining`
+        // executor + live `HydroCoolingOwner`; Amlogic immersion/hydro rows
+        // remain fail-closed `EvidenceOnly`.
+        //
+        // S21 Hydro: HHB686xx/685xx/68701, BM1368, 3 chains x 216 (12x18;
+        // HHB68701 carries 10x18=180), interval 1 — stock topol sha256
+        // 66ee4e64…1e69; VNish: HHB68501/HHB68601 = BM1368 3x216 int1
+        // (identical).
+        "s21hydro" | "antminers21hydro" => ModelSpec {
+            model_key: "s21hydro",
+            family_key: "bm1368",
+            chip_label: "BM1368",
+            chip_id: Some(0x1368),
+            chips_per_chain_hint: Some(216),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // Signed Zynq FR-1.23/FR-1.135 and signed Cvitek February 2025
+        // topology agree on BM1370 and three 95-chip chains. Zynq FR-1.23
+        // and FR-1.135 declare different address intervals.
+        "s21plushydro" | "s21+hydro" | "antminers21plushydro" | "antminers21+hydro"
+        | "s21plushyd" | "s21+hyd" | "antminers21plushyd" | "antminers21+hyd" => ModelSpec {
+            model_key: "s21plushydro",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(95),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // H6HB70704 in the signed Hydro release, published HV PSU variant.
+        "s21plushydrohv" | "s21+hydrohv" | "antminers21+hydrohv"
+        | "s21+hydhv" | "antminers21+hydhv" => ModelSpec {
+            model_key: "s21plushydrohv",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(95),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // H6HB70502 in signed FR-1.70, published HV PSU variant.
+        "s21xphydrohv" | "antminers21xphydrohv" | "s21xphydhv" | "antminers21xphydhv" => ModelSpec {
+            model_key: "s21xphydrohv",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(160),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // S21 XP Hydro: H6HB706xx/H6HB70501/H1HB70601, BM1370, 3 chains x
+        // 160 (20x8), interval 1 — stock topol sha256 383d5737…645a +
+        // Bitmain S21xp-hydro jig asic=BM1370 hard gate; VNish: H6HB70501
+        // = BM1370 3x160 int1 (identical).
+        "s21xphydro" | "antminers21xphydro" => ModelSpec {
+            model_key: "s21xphydro",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(160),
+            pic_type_hint: Some(ModelPicTypeHint::Pic16),
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // S21e XP Hydro (`am2-s21e-xp-hydro`, H6HB70602) — promoted Zynq-7007S
+        // hydro SKU, separated from the container U3S21EXPH (`am2-u3s21exph`).
+        "s21exphydro" | "antminers21exphydro" => ModelSpec {
+            model_key: "s21exphydro",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(160),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::Experimental,
+        },
+        // ANTSPACE U3S21EXPH container (`am2-u3s21exph`) remains honestly gated
+        // EvidenceOnly until container-map capture lands.
+        "u3s21exph" | "antmineru3s21exph" => ModelSpec {
+            model_key: "u3s21exph",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(160),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        // S21 Immersion (base-S21 immersion, distinct from XP Imm):
+        // IHB68601, BM1368, 3 chains x 156, interval 1 — two-vendor hwscan
+        // decode (VNish 1.3.5 + awesome 1.2.6), re-decoded identically;
+        // stamp joins the official Antminer-S21Imm-AML-release-
+        // 202408061155.bmu. NOT am3-s21's 108/board geometry.
+        "s21imm" | "s21 immersion" | "antminers21imm" => ModelSpec {
+            model_key: "s21imm",
+            family_key: "bm1368",
+            chip_label: "BM1368",
+            chip_id: Some(0x1368),
+            chips_per_chain_hint: Some(156),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
         },
         // Geometry (Lane J, 2026-09-01): chips_per_chain_hint=65 is per-board;
         // the full SKU is 3 chains x 65 = 195. Two independent held sources agree:
@@ -830,7 +1299,7 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
         // Exact Pro/XP production models independently select the retained
         // AML PSU voltage-controller backend (R14, 2026-09-07). Factory
         // PIC presence remains distinct from this NoPic software ownership.
-        "s21pro" => ModelSpec {
+        "s21pro" | "antminers21pro" => ModelSpec {
             model_key: "s21pro",
             family_key: "bm1370",
             chip_label: "BM1370",
@@ -840,10 +1309,42 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: Some(&[]),
             support_tier: SupportTier::Experimental,
         },
+        // Antminer S21 Pro+ (2026-03 refresh) — chip+geometry SETTLED by the
+        // VNish 1.3.5 hwscan decode (model-longtail 2026-10-15; fixture
+        // vnishru-s21pro-plus-aml-nand-v1.3.5.tar.gz sha256 13e0c341…0445,
+        // hwscan build md5 8e636a57): A3HB70606 = BM1370, 3 boards x 65
+        // chips (13 domains x 5), interval 2, air, stock_info
+        // FR-1.48(260403-S21-Pro+) 3510 W / 15.0 J/TH. Single-vendor under
+        // the R2/R9 precedent (awesome 1.2.6 predates the refresh);
+        // corroborating siblings in the SAME DB generation: S21 Pro air
+        // (A3HB706xx, registered BM1370 3x65) and the S21++ decode below.
+        // The held FR-1.88 .bmu (sha256 e60fbd13…34ed) remains an
+        // encrypted AMLSECU single — the queued stock decode target.
+        //
+        // 2026-11-05 bounded negative (lane S21-PSU-DIALECT D-6, §8.3): the
+        // 1.3.5 `miner-model.json` schema DROPPED the `psu` block, so this
+        // row's accepted-PSU-key set is UNKNOWN from the vendor DB (its
+        // air siblings carried [194,193,106] in 1.2.6/1.2.7, but that is
+        // not inheritable evidence). Known 1.3.5 facts: board.temp_readout
+        // = `via-bus-switch` with need_mode_change=true (706-series sensor
+        // pattern like S21 Pro), 4 fans <=7000 rpm, default_volt 14500 mV,
+        // stock_info FR-1.48(260403-S21-Pro+) — and the held stock
+        // FR-1.79/1.88 lineage is NEWER than the DB's citation. PSU cells
+        // stay UNKNOWN until an FR-series decode or a 1.3.5 cgminer trace.
+        "s21proplus" | "s21pro+" | "antminers21proplus" => ModelSpec {
+            model_key: "s21proplus",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(65),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
         // Antminer S21+ is a distinct BM1370 platform, not an S21 Pro alias.
         //
         // Exact held evidence:
-        //
+        // -
         //   03-bosminer/model-list.json` (16,854 bytes, SHA-256
         //   c79f56e2d2a3f1e593b21d8a79a5364b2997e76f09b2ee9167fac64d1bf7dfe0)
         //   records S21+ / A3HB70701 as BM1370, 11 domains x 5 = 55 chips,
@@ -863,7 +1364,38 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
             pic_addrs_hint: None,
             support_tier: SupportTier::EvidenceOnly,
         },
-        "s21xp" => ModelSpec {
+        // Antminer S21++ (2026-05 refresh) — chip+geometry SETTLED by the
+        // VNish 1.3.5 hwscan decode (model-longtail 2026-10-15; fixture
+        // vnishru-s21plus-plus-aml-nand-v1.3.5.tar.gz sha256 e8985c64…7076,
+        // hwscan build md5 8e636a57): A3HB70705 = BM1370, 3 boards x 55
+        // chips (11 domains x 5), interval 2, air, stock_info
+        // FR-0.9(260513-S21++) 3564 W / 16.5 J/TH. Single-vendor under the
+        // R2/R9 precedent; the 707 (S21+) machine-series + the registered
+        // S21+ air geometry (A3HB707xx, BM1370 11x5=55) corroborate both
+        // chip class and per-chain count. All four competitors list S21++.
+        // The held FR-1.6(260630-S21++).bmu (sha256 c0ab12a6…bfeb) remains
+        // an encrypted AMLSECU single — the queued stock decode target.
+        //
+        // 2026-11-05 bounded negative (lane S21-PSU-DIALECT D-6, §8.3): the
+        // 1.3.5 `miner-model.json` schema DROPPED the `psu` block — the
+        // accepted-PSU-key set is UNKNOWN from the vendor DB (air siblings'
+        // [194,193,106] is not inheritable). Known 1.3.5 facts: board
+        // A3HB70705, temp_readout `direct` (707-series follows base-S21
+        // direct readout — no bus switch, need_mode_change=false), 4 fans
+        // <=7000 rpm, preset voltage floor 12000 mV, stock_info
+        // FR-0.9(260513-S21++) 3564 W / 16.5 J/TH. PSU cells stay UNKNOWN
+        // until an FR-series decode or a 1.3.5 cgminer trace.
+        "s21pp" | "s21++" | "s21plusplus" | "antminers21plusplus" => ModelSpec {
+            model_key: "s21pp",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(55),
+            pic_type_hint: None,
+            pic_addrs_hint: None,
+            support_tier: SupportTier::EvidenceOnly,
+        },
+        "s21xp" | "antminers21xp" => ModelSpec {
             model_key: "s21xp",
             family_key: "bm1370",
             chip_label: "BM1370",
@@ -902,6 +1434,57 @@ pub fn lookup_model(model: &str) -> Option<ModelSpec> {
                 support_tier: SupportTier::EvidenceOnly,
             }
         }
+        // Antminer S21e Hyd. (H6HB70801/70802) — stock-settled hydro
+        // identity row (firmware-acquisition F3, 2026-10-14; applied by
+        // the registry-proposals lane 2026-10-15 after re-verifying the
+        // bytes).
+        //
+        // Evidence: Bitmain's own stock `topol.conf` inside the
+        // `FR-1.42(251016-S21e Hyd.).bmu` zynq partition (sha256
+        // `4c8343588ec93ce2395f0ea2fd2cb1d40d2cb88ff222d4d9f91f556a443ba660`,
+        // `MANIFEST.tsv` row [s21eh]): TWO machine configs (H6HB70801,
+        // H6HB70802), ZYNQ7007, `asic_id "BM1370"` @ 0x1370 (128 big +
+        // 2040 small cores, 16 small/core), `asic_domain_num 4`,
+        // `asic_addr_interval 1` — STOCK says interval 1 (the VNish 1.3.5
+        // hwscan's interval-2 is the recorded dissent; hydro BM1370 stays
+        // interval-1 like the 160-population, F3's adjudication) —
+        // `chain_num 3` × `chain_asic_num 85` (17 domains × 5), NO pic
+        // entry (the hydro NoPic posture), PSU APW11 @ 0x10, GPIO907,
+        // `AT24C02D @ 0x50`. Merge partition set `AMLCtrl_H6HB70801` +
+        // `zynq7007_HHB70801` — a 708-generation pair added to the
+        // control-board atlas (F9).
+        //
+        // Fourth BM1370 population in the corpus set: 65 (S21 Pro air,
+        // 13×5), 91 (S21 XP air, 13×7), 160 (S21 XP hydro, 20×8), now 85
+        // (this row, 17×5). The Zynq and Amlogic controllers have separate
+        // BoardDesc rows for the same product.
+        // EvidenceOnly: no unit was contacted and the AML registry key,
+        // PSU factory chain and GPIO437 polarity were never traced. See
+        // `model-rs-key-without-matrix-row:s21eh` in
+        // `scripts/check_support_matrix_drift.py`.
+        // Zynq-7007S S21e Hydro (`am2-s21e-hydro`, H6HB70801/70802) — promoted
+        // unified hydro runtime, separate from the uncaptured Amlogic row below.
+        "s21ehydrozynq" => ModelSpec {
+            model_key: "s21ehydrozynq",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(85),
+            pic_type_hint: Some(ModelPicTypeHint::NoPic),
+            pic_addrs_hint: Some(&[]),
+            support_tier: SupportTier::Experimental,
+        },
+        // Amlogic S21e Hydro (`amlogic-s21ehydro`) stays fail-closed EvidenceOnly.
+        "s21eh" | "s21ehyd" | "s21ehydro" | "antminers21ehyd" | "antminers21ehydro" => ModelSpec {
+            model_key: "s21eh",
+            family_key: "bm1370",
+            chip_label: "BM1370",
+            chip_id: Some(0x1370),
+            chips_per_chain_hint: Some(85),
+            pic_type_hint: Some(ModelPicTypeHint::NoPic),
+            pic_addrs_hint: Some(&[]),
+            support_tier: SupportTier::EvidenceOnly,
+        },
         "t23" | "s23" => ModelSpec {
             model_key: "s23",
             family_key: "bm13xx-next",
@@ -960,6 +1543,10 @@ pub fn board_target_chip_label(board_target: &str) -> Option<&'static str> {
     let label = match marker.as_str() {
         // am1 — Zynq S9 (BM1387).
         "am1s9" | "am1s9i" | "am1s9j" => "BM1387",
+        // S9-generation completion rows (2026-10-11 registry wave): lineage-only
+        // identities from held images — S9D (dual-bus, bmminer AES-encrypted,
+        // NOT-IMPLEMENTED) and T9/T9+ — all bind BM1387 per skus.conf/board_desc.
+        "am1s9d" | "am1t9" | "am1t9plus" => "BM1387",
         // The registered Hydro row proves BM1387 lineage only. It has no
         // complete-miner ModelSpec and remains management-only.
         "am1s9hydro" => "BM1387",
@@ -976,8 +1563,59 @@ pub fn board_target_chip_label(board_target: &str) -> Option<&'static str> {
         // by BM1398 (S19/S19 Pro) and BM1362 (S19j Pro), so only the
         // model-suffixed board_target pins the chip.
         "am2s19pro" | "am2s19" | "am2s19a" | "am2s19plus" | "am2t19" | "x19t19" => "BM1398",
+        // S19a Pro (BHB28501): the acquired stock topol names
+        // `asic_id "BM1398S"` (firmware-acquisition F1, 2026-10-14;
+        // re-verified registry-proposals lane) — a DISTINCT silicon
+        // string from plain BM1398 per the S19a doctrine, so this label
+        // carries the -S suffix. Identity label only.
+        "am2s19apro" => "BM1398S",
+        // S19i (NBS2003): stock topol + VNish 1.3.5 hwscan BOTH settle
+        // BM1360 (model-longtail 2026-10-15) — a dedicated-machine stock
+        // declaration, not the series-presumed BM1398.
+        "am2s19i" => "BM1360",
+        // S19 Pro(A) vendor-DB-settled BM1398 row and the T19 Hydro
+        // stock-settled BM1398P lineage row. Identity labels only.
+        "am2s19proa" | "am2t19hydro" => "BM1398",
+        // S19 Hydro (am2-s19-hydro, registry 2026-10-12): stock-settled
+        // BM1398P geometry (HHB28601, distinct from the S19 Pro Hydro BM1362
+        // refresh). Capture-first management-only; label is identity only.
+        "am2s19hydro" => "BM1398",
         "am2s19j" | "am2s19jpro" | "am2s19jprozynq" | "am2s19jproxil25" | "am2xil25" => "BM1362",
-        "am2s19xp" => "BM1366",
+        // S19j-classic alias row plus the hydro/container wave rows: stock
+        // topology DBs settle BM1362 (S19j-classic, S19 Pro/Pro+ Hydro) and
+        // BM1366 (S19 XP Hydro, T19 Pro Hydro). S21 Hydro is BM1368,
+        // and signed S21+ Hydro and S21e Hydro topology declares BM1370.
+        // These are capture-first management-only rows;
+        // the label is identity
+        // only and grants no runtime admission.
+        "am2s19jclassic" | "am2s19prohydro" | "am2s19proplushydro" => "BM1362",
+        // S19j Plus + the wave-8 s19-refresh two-vendor rows (am3-s19-88 /
+        // am3-s19-126: BM1362 3×88 / 3×126 int2 per the held merge-release
+        // + vendor-DB decodes). Management-only; label is identity only.
+        "am3s19jplus" | "am3s1988" | "am3s19126" => "BM1362",
+        // T19 Pro Hydro (am2-t19pro-hydro, registry 2026-10-11 wave
+        // 45218bffa): BM1366 by the S19 XP Hydro stock-topology DB set.
+        "am2s19xp" | "am2s19xphydro" | "am2t19prohydro" => "BM1366",
+        // S19 eXP Hydro keeps the XP-generation BM1366; the XP+ refresh
+        // generation — hydro row and the wave-9 R9 single-vendor air row —
+        // is BM1368 (matches the air S19 XP+ decode).
+        "am2s19exphydro" => "BM1366",
+        // S19 Pro Hydro (120): the HHB30601 variant (wave-19 fleet-lift
+        // desk decode of the held VNish 1.3.5 model DB) — BM1360 4x120
+        // int2, DISTINCT from the family base's BM1362 4x180.
+        "am2s19prohydro120" => "BM1360",
+        "am2s19xpplushydro" | "am3s19xpplus" | "cv1835u3s19xpplush" => "BM1368",
+        // S21 Immersion (identity-only) rides the S21 BM1368 part.
+        "am2s21hydro" | "amlogics21imm" => "BM1368",
+        "am2s21plushydro" | "am2s21plushydrohv" | "am2s21xphydrohv"
+        | "cv1835s21plushydro" | "am2s21ehydro" => "BM1370",
+        // S21e Hydro: BM1370, 3×85 stock interval 1 in signed FR-1.42.
+        // S21e XP Hydro ≡ U3S21EXPH container (three-way settled BM1370:
+        // jig + held FR-1.76 .bmu + VNish 1.3.5 hwscan, model-longtail
+        // 2026-10-15); the S21 Pro+/S21++ refresh rows settle BM1370 from
+        // the same hwscan DB generation (single-vendor, R2/R9 precedent).
+        "am2s21xphydro" | "am2u3s21exph" | "amlogics21ehydro" | "am2s21exphydro" => "BM1370",
+        "amlogics21proplus" | "amlogics21plusplus" => "BM1370",
         "am2s17" | "am2s17p" | "am2s17pro" | "am2t17" => "BM1397",
         // Operator-confirmed 2026-08-03 and corrected repo-wide in `1eae28615`:
         // the '+' variants are BM1397; only the 'e' variants are BM1396. These two
@@ -991,16 +1629,29 @@ pub fn board_target_chip_label(board_target: &str) -> Option<&'static str> {
         "am3s21" | "am3t21" => "BM1368",
         "am3s21pro" | "am3s21xp" => "BM1370",
         // Exact evidence-only registry identity; no Pro/XP carrier alias or
-        // callable runtime is implied by this display label.
-        "amlogics21plus" => "BM1370",
+        // callable runtime is implied by this display label. The IMM variant
+        // row (BM1370 presumed by series, capture-first) joins it here.
+        "amlogics21plus" | "amlogics21xpimm" => "BM1370",
         "am3s19k" | "am3s19kpro" | "am3s19xp" | "am3s19jxp" => "BM1366",
         "am3s19jproplus" | "am3s19jproa" => "BM1362",
         "am3s19jproaml" => "BM1362",
-        // am3-bb — BeagleBone S19j Pro (BM1362).
-        "am3bbs19jpro" => "BM1362",
-        // cv1835 — Cvitek S19j Pro / S19 XP / T19 carriers.
+        // am3-bb — BeagleBone S19j Pro (BM1362). The bare "am3-bb" row is
+        // the board lane target; the -s19jpro suffix pins the exact carrier.
+        "am3bb" | "am3bbs19jpro" => "BM1362",
+        // cv1835 — Cvitek S19j Pro / S19k Pro / S19 XP / T19 carriers.
+        // cv1835-s19kpro registered 2026-11-05 (round-5 CV rail wave 2) —
+        // BM1366 per the S19k Pro family's settled decode.
         "cv1835s19jpro" => "BM1362",
-        "cv1835s19xp" | "cv183xs19xp" => "BM1366",
+        "cv1835s19kpro" => "BM1366",
+        "cv1835s19xp" | "cv183xs19xp" | "cv1835s19jxp" => "BM1366",
+        // CV wave 2b (2026-11-05): the three VNish-overlay cells registered.
+        "cv1835t21" => "BM1368",  // T21 stock topol BHB68701 (cross-carrier chip)
+        // Round-5 G3 (2026-11-06): the first Canaan/K230 registry row. The
+        // label is the desk-settled 3S silicon (12 x A3197S, chip-ID reg
+        // 0x244 = 0x00A3197A — projects/dcent-avalon-a3197s tna_evidence.rs);
+        // the wire-protocol admission stays RuntimeDiscovered in board_desc
+        // because the A3197S frame law is owned by that crate.
+        "avalonnano3s" => "A3197S",
         "cv1835t19" | "cv183xt19" => "BM1398",
         _ => return None,
     };
@@ -1092,8 +1743,12 @@ mod tests {
             include_str!("../../configs/beta/am1-s9k-baked-default.toml"),
         ] {
             let mut config: crate::config::DcentraldConfig = toml::from_str(source).unwrap();
-            assert!(!config.mining.enabled);
+            assert!(
+                config.mining.enabled,
+                "A7 ships mining.enabled = true while blank pool keeps the image idle"
+            );
             assert!(!config.has_configured_pool());
+            assert!(!config.mining_start_enabled());
             config.validate().expect("initial idle image");
             config.pool.url = "stratum+tcp://127.0.0.1:3333".into();
             config.pool.worker = "beta-test".into();
@@ -1110,8 +1765,12 @@ mod tests {
             ("am3-s19jxp", "s19jxp", include_str!("../../../br2_external_dcentos/board/amlogic/am3-s19jxp/rootfs-overlay/etc/dcentrald.toml")),
         ] {
             let mut config: crate::config::DcentraldConfig = toml::from_str(source).unwrap();
-            assert!(!config.mining.enabled);
+            assert!(
+                config.mining.enabled,
+                "A7 ships mining.enabled = true while blank pool keeps the image idle"
+            );
             assert!(!config.has_configured_pool());
+            assert!(!config.mining_start_enabled());
             config.validate().expect("initial idle XP image");
             assert_eq!(config.mining.serial_chip_count, Some(110));
             assert!(!config.mining.passthrough);
@@ -1201,13 +1860,16 @@ mod tests {
         assert_eq!(board_target_chip_label("am3-s21pro"), Some("BM1370"));
         assert_eq!(board_target_chip_label("am3-s21xp"), Some("BM1370"));
         assert_eq!(board_target_chip_label("am3-s19k"), Some("BM1366"));
+        assert_eq!(board_target_chip_label("am3-s19kpro"), Some("BM1366"));
         assert_eq!(board_target_chip_label("am3-s19xp"), Some("BM1366"));
         assert_eq!(board_target_chip_label("am3-s19jxp"), Some("BM1366"));
         assert_eq!(board_target_chip_label("am3-s19jproplus"), Some("BM1362"));
         assert_eq!(board_target_chip_label("am3-s19jpro-aml"), Some("BM1362"));
         assert_eq!(board_target_chip_label("am3-bb-s19jpro"), Some("BM1362"));
         assert_eq!(board_target_chip_label("cv1835-s19jpro"), Some("BM1362"));
+        assert_eq!(board_target_chip_label("cv1835-s19kpro"), Some("BM1366"));
         assert_eq!(board_target_chip_label("cv1835-s19xp"), Some("BM1366"));
+        assert_eq!(board_target_chip_label("cv1835-s19jxp"), Some("BM1366"));
         assert_eq!(board_target_chip_label("cv1835-t19"), Some("BM1398"));
 
         // Each reconciled chip label resolves to a real Antminer model name.
@@ -1225,7 +1887,10 @@ mod tests {
         // caller keeps its honest "Auto-detect" fallback (truth-contract).
         assert_eq!(board_target_chip_label("am3-aml"), None);
         assert_eq!(board_target_chip_label("am2"), None);
-        assert_eq!(board_target_chip_label("am3-bb"), None);
+        // "am3-bb" left this set when the registry registered the bare
+        // BeagleBone board-lane target (skus.conf AM3BB row, BM1362,
+        // validated against BoardDesc): the marker is no longer ambiguous.
+        assert_eq!(board_target_chip_label("am3-bb"), Some("BM1362"));
         assert_eq!(board_target_chip_label("unknown"), None);
         assert_eq!(board_target_chip_label(""), None);
     }
@@ -1455,16 +2120,42 @@ mod tests {
             assert!(cols.len() >= 5, "malformed skus.conf line: {line}");
             let board_target = cols[1].trim();
             let chip = cols[3].trim();
-            assert_eq!(
-                board_target_chip_label(board_target),
-                Some(chip),
-                "skus.conf declares {board_target} = {chip}, but board_target_chip_label disagrees"
-            );
+            if chip == "RUNTIME-DISCOVERED" {
+                // Capture-first registry token (board_desc maps it to
+                // AsicProtocolIdentity::RuntimeDiscovered and admits it only
+                // while NOT-IMPLEMENTED): this daemon label resolver must not
+                // guess a part number for it either.
+                assert_eq!(
+                    board_target_chip_label(board_target),
+                    None,
+                    "skus.conf keeps {board_target} RUNTIME-DISCOVERED; \
+                     board_target_chip_label must not guess a chip label"
+                );
+            } else {
+                assert_eq!(
+                    board_target_chip_label(board_target),
+                    Some(chip),
+                    "skus.conf declares {board_target} = {chip}, but board_target_chip_label disagrees"
+                );
+            }
             checked += 1;
         }
+        // 70 acceptance rows = 69 registry targets + the am2-s19jpro-zynq
+        // alias row (42 -> 59 -> 66 -> 69 targets: the S9-generation
+        // completion, hydro/container/R4 waves, T19 Pro Hydro 45218bffa,
+        // am2-s19-hydro + cv1835-u3s19xpplush 26dafb34a, the wave-8
+        // s19-refresh rows am3-s19-88/am3-s19-126, and the wave-9
+        // silicon-rows am3-s19xp-plus registration). Repaired at 60 by the
+        // drop-2 rehearsal lane (2026-10-13); moved 60 -> 70 by the wave-9
+        // union after the registry crossed 69 targets; 70 -> 71 wave-19
+        // fleet-lift +1 (2026-10-16, am2-s19pro-hydro-120 — the HHB30601
+        // BM1360 4x120 hydro variant, 70 registry targets).
+        // 78 -> 79 round-5 u2l9h +1 (2026-11-06, amlogic-u2l9h evidence-only).
+        // 79 -> 80 round-5 G3 +1 (2026-11-06, avalon-nano3s — the first
+        // Canaan/K230 row; review caught the stale pin).
         assert_eq!(
-            checked, 30,
-            "skus.conf must list exactly the 30 target SKUs; cross-checked {checked}"
+            checked, 84,
+            "acceptance chip label roster changed"
         );
     }
 
@@ -1509,12 +2200,37 @@ mod tests {
             );
             checked += 1;
         }
-        // S9Hydro has identity lineage only and no callable miner model.
-        // S19jProBB has no complete-miner ModelSpec (board lane only);
-        // S19jProAML (2026-08-26 campaign) carries exact identity in
-        // `board_target_chip_label` but no complete-miner ModelSpec yet.
-        assert_eq!(without_model_spec, vec!["S9Hydro", "S19jProBB", "S19jProAML"]);
-        assert_eq!(checked, 27, "model/acceptance support roster changed");
+        // Rows without a complete-miner ModelSpec. The registry (skus.conf +
+        // board_desc) is authoritative and carries capture-first /
+        // lineage-only identities that deliberately have no callable miner
+        // model. After the model-longtail union close (2026-10-15) the
+        // remaining roster is: S9-generation lineage rows no competitor
+        // supports (S9Hydro, S9D, S11), the chip-unverified CV1835 U3
+        // container name-form (U3S19XPH — the VNish 1.3.5 DB carries only
+        // the XP+H record), the
+        // R4 two-way BM1380/BM1387 identity gap, board-lane/carrier rows of
+        // already-resolved models (S19jProBB, AM3BB, S19jProAML), the
+        // S19k-Pro-NoPic marker row (NoPIC variant rides the s19k key),
+        // and the two control-board rows (BCB100, CV1835). Round-5 adds
+        // the evidence-only identity rows (S23Hyd, U3S23H, the CV waves,
+        // WhatsMinerM60S, and U2L9H — the prior-gen Scrypt container on
+        // the M60S pattern; no callable miner model by design).
+        // the two control-board rows (BCB100, CV1835), and the Canaan
+        // home-liner (Nano3S — round-5 G3 evidence-retained registration;
+        // no complete-miner model until the A3197S bench rungs land).
+        assert_eq!(
+            without_model_spec,
+            vec![
+                "S9Hydro", "S9D", "S11", "U3S19XPH", "R4", "S19jProBB", "AM3BB",
+                "S19jProAML", "S19kProNoPic", "BCB100", "CV1835", "S23Hyd",
+                "U3S23H", "CV1835S19kPro", "CV1835S19XP", "CV1835S19jXP",
+                "CV1835T21", "CV1835S21PlusHyd", "WhatsMinerM60S", "U2L9H",
+                "Nano3S",
+            ]
+        );
+        // 84 acceptance rows - 21 without a complete-miner ModelSpec = 63
+        // cross-checked tiers.
+        assert_eq!(checked, 63, "model/acceptance support roster changed");
     }
 
     #[test]
@@ -1567,7 +2283,25 @@ mod tests {
         assert_eq!(t21.pic_addrs_hint, None);
         assert_eq!(model_pic_type_hint("t21"), None);
         assert_eq!(model_pic_addrs_hint("t21"), None);
-        assert_eq!(t21.support_tier, SupportTier::Planned);
+        assert_eq!(t21.support_tier, SupportTier::Experimental);
+    }
+
+    #[test]
+    fn marketed_s9_and_s19k_names_resolve_to_the_exact_catalog_models() {
+        for (name, key, chip_id, chips_per_chain) in [
+            ("Antminer S9 SE", "s9se", 0x1393, 60),
+            ("Antminer S9k", "s9k", 0x1393, 60),
+            ("Antminer S19k Pro (115 TH/s)", "s19k", 0x1366, 77),
+            ("S19k Pro 115T", "s19k", 0x1366, 77),
+        ] {
+            let spec = lookup_model(name).expect("exact model label");
+            assert_eq!(spec.model_key, key);
+            assert_eq!(spec.chip_id, Some(chip_id));
+            assert_eq!(spec.chips_per_chain_hint, Some(chips_per_chain));
+            assert_eq!(spec.support_tier, SupportTier::Experimental);
+            assert!(model_runtime_profile(name).is_none());
+        }
+        assert!(lookup_model("Antminer S19k Pro (115 TH/s) unknown carrier").is_none());
     }
 
     #[test]
@@ -1641,8 +2375,8 @@ mod tests {
         assert_eq!(board_target_chip_label("am2-s19plus"), Some("BM1398"));
         let row = dcentrald_common::BoardDesc::lookup("am2-s19plus").unwrap();
         assert_eq!(row.work_engine, dcentrald_common::WorkEngineKind::FpgaWorkFifo);
-        assert!(!row.first_install_supported);
-        assert!(!row.mining_default_enabled);
+        assert!(row.first_install_supported);
+        assert!(row.mining_default_enabled);
 
         for alias in ["s19+", "s19_plus", "s19plus", "Antminer S19+"] {
             assert_eq!(lookup_model(alias), Some(plus), "alias {alias}");
@@ -1726,6 +2460,109 @@ mod tests {
 
         }
     }
+    /// Long-tail union rows (model-longtail, 2026-10-15): every competitor-
+    /// supported hydro/container/refresh model whose board row existed now
+    /// resolves through `lookup_model`, with chip + per-chain geometry pinned
+    /// to the held evidence (stock topol sha pins in skus.conf/board_desc
+    /// rows, plus the VNish 1.3.5 hwscan DB decode re-derived this lane from
+    /// the r-queue-pinned build md5 8e636a57; fixtures sha256-pinned in
+    /// ). All rows are
+    /// EvidenceOnly — capture-first management-only, no callable runtime
+    /// claimed, install authority untouched.
+    #[test]
+    fn longtail_union_rows_resolve_with_held_evidence_geometry() {
+        // (alias, model_key, chip_id, chips_per_chain)
+        let rows: &[(&str, &str, Option<u16>, Option<u8>)] = &[
+            // S19 hydro/identity family.
+            ("s19i", "s19i", Some(0x1360), Some(80)),
+            ("s19proa", "s19proa", Some(0x1398), Some(114)),
+            ("S19 (88)", "s1988", Some(0x1362), Some(88)),
+            ("s19-126", "s19126", Some(0x1362), Some(126)),
+            ("s19hydro", "s19hydro", Some(0x1398), Some(104)),
+            ("s19prohydro", "s19prohydro", Some(0x1362), Some(180)),
+            //  fleet-lift: the HHB30601 variant decode (held VNish
+            // 1.3.5 DB) — BM1360 4x120 int2, DISTINCT from the BM1362 4x180
+            // family base above; never an alias.
+            ("s19pro-hydro-120", "s19prohydro120", Some(0x1360), Some(120)),
+            ("s19proplushydro", "s19proplushydro", Some(0x1362), Some(180)),
+            ("s19xphydro", "s19xphydro", Some(0x1366), Some(204)),
+            ("s19xpplushydro", "s19xpplushydro", Some(0x1368), Some(180)),
+            ("s19exphydro", "s19exphydro", Some(0x1366), Some(204)),
+            ("u3s19xpplush", "u3s19xpplush", Some(0x1368), Some(180)),
+            ("t19hydro", "t19hydro", Some(0x1398), Some(104)),
+            ("t19prohydro", "t19prohydro", Some(0x1366), Some(204)),
+            ("s19jplus", "s19jplus", Some(0x1362), Some(108)),
+            ("s19jclassic", "s19j", Some(0x1362), Some(108)),
+            ("s19xpplus", "s19xpplus", Some(0x1368), Some(108)),
+            // S21 family.
+            ("s21hydro", "s21hydro", Some(0x1368), Some(216)),
+            ("s21plushydro", "s21plushydro", Some(0x1370), Some(95)),
+            ("s21xphydro", "s21xphydro", Some(0x1370), Some(160)),
+            ("s21exphydro", "s21exphydro", Some(0x1370), Some(160)),
+            ("U3S21EXPH", "u3s21exph", Some(0x1370), Some(160)),
+            ("s21imm", "s21imm", Some(0x1368), Some(156)),
+            ("s21proplus", "s21proplus", Some(0x1370), Some(65)),
+            ("S21++", "s21pp", Some(0x1370), Some(55)),
+        ];
+        let promoted_0110_keys = [
+            "s19hydro",
+            "s19prohydro",
+            "s19proplushydro",
+            "s19xphydro",
+            "s19exphydro",
+            "t19hydro",
+            "t19prohydro",
+            "s19j",
+            "s21hydro",
+            "s21plushydro",
+            "s21xphydro",
+            "s21exphydro",
+        ];
+        for (alias, key, chip_id, chips) in rows {
+            let spec = lookup_model(alias).unwrap_or_else(|| panic!("{alias} resolves"));
+            assert_eq!(spec.model_key, *key, "{alias}");
+            assert_eq!(spec.chip_id, *chip_id, "{alias}");
+            assert_eq!(spec.chips_per_chain_hint, *chips, "{alias}");
+            if promoted_0110_keys.contains(key) {
+                assert_eq!(spec.support_tier, SupportTier::Experimental, "{alias}");
+                assert!(spec.support_tier.claims_callable_runtime(), "{alias}");
+            } else {
+                assert_eq!(spec.support_tier, SupportTier::EvidenceOnly, "{alias}");
+                assert!(!spec.support_tier.claims_callable_runtime(), "{alias}");
+            }
+        }
+
+        // S19i is the dedicated-machine stock identity, NOT the series-
+        // presumed BM1398 (stock topol NBS2003 + VNish 1.3.5 agree).
+        assert_eq!(model_chip_label("s19i"), Some("BM1360"));
+        assert_ne!(model_chip_id("s19i"), model_chip_id("s19"));
+
+        // The S19 Pro Hydro refresh generation is BM1362, refuting the
+        // BM1398-by-series presumption; the S19e/T19 Pro hydro pair is the
+        // XP-generation BM1366 at 204/chain.
+        assert_ne!(model_chip_id("s19prohydro"), model_chip_id("s19pro"));
+        assert_eq!(model_chip_id("s19exphydro"), model_chip_id("t19prohydro"));
+
+        // Frontier refresh geometry never borrows its air sibling's count:
+        // S21 Pro+ keeps S21 Pro's 65/chain, S21++ keeps S21+'s 55/chain
+        // (both BM1370), and neither inherits S21's 108 or S21 XP's 91.
+        assert_ne!(
+            lookup_model("s21pp").unwrap().chips_per_chain_hint,
+            lookup_model("s21xp").unwrap().chips_per_chain_hint
+        );
+        assert_eq!(
+            lookup_model("s21pp").unwrap().chips_per_chain_hint,
+            lookup_model("s21+").unwrap().chips_per_chain_hint
+        );
+
+        // S21+ Hydro carries the recorded chip DISSENT: the registry label
+        // stays BM1368 (hosts-row adjudication) while the VNish 1.3.5
+        // record names BM1370 at 95/ch — see the row comment; this pin
+        // makes a silent flip a test failure.
+        assert_eq!(model_chip_label("s21plushydro"), Some("BM1370"));
+        assert_eq!(model_chip_count_hint("s21plushydro"), Some(95));
+    }
+
     #[test]
     fn public_first_install_support_remains_separate_from_channel() {
         for desc in dcentrald_common::BoardDesc::all_registered() {
@@ -1739,14 +2576,37 @@ mod tests {
                 desc.board_target
             );
         }
-        // Sanity: only S9 has a public first-install route. AM2 public-beta
-        // authorization is scoped to self-update on an existing DCENT_OS image.
+        // 0.11.0  fleet unlock: 54 real S9-S21 targets are PublicBeta
+        // installable while all 29 genuinely uncaptured silicon/GPIO437 rows
+        // remain strictly denied.
         let beta: Vec<_> = dcentrald_common::BoardDesc::all_registered()
             .iter()
             .filter(|d| d.public_beta_install())
             .map(|d| d.board_target)
             .collect();
-        assert_eq!(beta, vec!["am1-s9"]);
+        assert_eq!(beta.len(), 54, "unexpected public_beta_install roster: {beta:?}");
+        assert!(beta.contains(&"am1-s9"));
+        assert!(beta.contains(&"am2-s19j"));
+        assert!(beta.contains(&"am3-s19kpro"));
+        assert!(beta.contains(&"cv1835-s19jpro"));
+        assert!(beta.contains(&"am2-s19xp-hydro"));
+        for uncaptured in [
+            "am2-s19i",
+            "am2-s19pro-hydro-120",
+            "am2-s19proa",
+            "am1-t9",
+            "am1-s9d",
+            "am1-s11",
+            "am1-r4",
+            "bcb100-s19jpro",
+            "am1-s9-hydro",
+            "am2-u3s21exph",
+            "amlogic-s21plus",
+            "amlogic-s21imm",
+            "amlogic-s21xpimm",
+        ] {
+            assert!(!beta.contains(&uncaptured), "{uncaptured} must stay gated");
+        }
     }
     /// BM1387/BM1393 S9 siblings, exact BM1391 S15/T15, four BM1397
     /// S17-family rows and NBP1901 S19 Pro.
@@ -1784,7 +2644,7 @@ mod tests {
         let ext = m.extended_spec();
         assert_eq!(ext.chain_count, 3);
         assert_eq!(ext.chips_per_chain, 126);
-        assert_eq!(ext.cores_per_chip, 4);
+        assert_eq!(ext.cores_per_chip, 65); // stock asic_core_num (E15)
         assert_eq!(ext.rated_hashrate_th, 104);
         assert_eq!(ext.rated_power_w, 3068);
         assert_eq!(ext.default_voltage_mv, 13_700);

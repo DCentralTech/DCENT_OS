@@ -65,13 +65,13 @@ pub enum FailureMode {
     MiscCtrlSingleWriteRace,
     /// All chips enumerated but no nonces — BM1387 skipped open-core.
     Bm1387MissingOpenCore,
-    /// All chips enumerated but no nonces — BM1362 ASIC reg `0x2C`
-    /// UART_RELAY not written. This is the canonical control register on
-    /// the chip (broadcast via SerialChainBackend). NOT the FPGA mirror at
-    /// `0x43D000xx` (which is a Braiins-am2-only diagnostic mirror, NOT a
-    /// control surface — see `dcentrald_hal::glitch_monitor` and W13.B1).
-    /// Variant name kept for backwards-compat with consumers; only the
-    /// doc was misleading.
+    /// Historical BM1362 no-nonce hypothesis, retained for API compatibility.
+    /// On am2, the candidate writes to ASIC registers `0x2C` and `0x34`
+    /// require an explicit lab capture request. The effect of these writes
+    /// on enumeration and nonce return has yet to be measured.
+    /// Historical share runs succeeded with these registers untouched.
+    /// The Braiins-am2 diagnostic mirrors at `0x43D000xx` occupy a separate
+    /// FPGA address space (see `dcentrald_hal::glitch_monitor`).
     Bm1362UartRelayUnwritten,
     /// First-write SET_VOLTAGE NACKed PIC — heartbeat not stable enough.
     SetVoltageBeforeStableTickGate,

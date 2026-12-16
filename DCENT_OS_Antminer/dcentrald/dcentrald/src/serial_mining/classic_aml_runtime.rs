@@ -10,17 +10,122 @@ use crate::runtime::watchdog_feed_gate::WatchdogFeedStopSignal;
 use dcentrald_hal::platform::amlogic::classic_pic::{ClassicAmlPowerOwner, ClassicHealth};
 use dcentrald_stratum::types::{JobTemplate, StratumState, StratumStatus, ValidShare};
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, Weak};
 #[path = "classic_aml_proof.rs"]
 mod proof;
-#[cfg(all(test, feature = "sim-hal"))]
+#[cfg(test)]
 #[path = "../../tests/sim_support/share_oracle.rs"]
 mod independent_pool;
 
 const TARGET: &str = "am3-s19jpro-aml";
 const UARTS: [&str; 3] = ["/dev/ttyS3", "/dev/ttyS2", "/dev/ttyS1"];
 const POLICY: IndustrialSerialPllPolicy = IndustrialSerialPllPolicy::S19jProClassicAmlBm1362Native;
+const HEALTH_MAX_AGE: Duration = Duration::from_secs(5);
+const CLASSIC_HEALTH_MAX_CONSECUTIVE_TRANSIENT_MISSES: u32 = 3;
+const CLASSIC_HEALTH_TRANSIENT_WINDOW: Duration = Duration::from_secs(15);
+const NONCES_PER_UART_TURN: usize = 32;
+const RECEIVE_PAUSE: Duration = Duration::from_millis(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassicHealthVerdict {
+    Healthy,
+    TransientMiss { consecutive: u32 },
+    HardCut { reason: &'static str },
+}
+
+/// Bounded consecutive-failure tracker for Classic-AML health supervision.
+/// Verified overtemperature, missing/non-finite temperatures, fan-loss, or
+/// hardware quarantine/fence faults trigger an immediate first-strike hard cut.
+/// Only transient I2C/sensor misses tolerate up to
+/// `CLASSIC_HEALTH_MAX_CONSECUTIVE_TRANSIENT_MISSES` consecutive misses over a
+/// bounded monotonic window before tearing down the runtime.
+#[derive(Debug, Default, Clone)]
+struct ClassicHealthResilience {
+    consecutive_transient_misses: u32,
+    window_started: Option<Instant>,
+}
+
+impl ClassicHealthResilience {
+    fn is_immediate_hard_cut_error(error: &anyhow::Error) -> bool {
+        let lower = format!("{error:#}").to_ascii_lowercase();
+        [
+            "fan",
+            "tach",
+            "overtemp",
+            "cutoff",
+            "thermal",
+            "quarantin",
+            "fenc",
+            "safe-off",
+            "safe_off",
+            "cancel",
+            "closed",
+            "poison",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    fn evaluate(
+        &mut self,
+        result: &Result<ClassicHealth>,
+        cutoff: f64,
+        now: Instant,
+    ) -> ClassicHealthVerdict {
+        match result {
+            Ok(health) => {
+                if health.temperatures.is_empty()
+                    || health.temperatures.iter().any(|t| !t.celsius.is_finite())
+                {
+                    return ClassicHealthVerdict::HardCut {
+                        reason: "classic health sample missing finite temperatures",
+                    };
+                }
+                if health.temperatures.iter().any(|t| t.celsius >= cutoff) {
+                    return ClassicHealthVerdict::HardCut {
+                        reason: "classic verified overtemperature exceeded cutoff",
+                    };
+                }
+                self.consecutive_transient_misses = 0;
+                self.window_started = None;
+                ClassicHealthVerdict::Healthy
+            }
+            Err(error) => {
+                if Self::is_immediate_hard_cut_error(error) {
+                    return ClassicHealthVerdict::HardCut {
+                        reason: "classic verified fan, thermal, or hardware safety fault",
+                    };
+                }
+                match self.window_started {
+                    Some(start)
+                        if now.saturating_duration_since(start)
+                            <= CLASSIC_HEALTH_TRANSIENT_WINDOW =>
+                    {
+                        self.consecutive_transient_misses =
+                            self.consecutive_transient_misses.saturating_add(1);
+                    }
+                    _ => {
+                        self.window_started = Some(now);
+                        self.consecutive_transient_misses = 1;
+                    }
+                }
+                if self.consecutive_transient_misses
+                    >= CLASSIC_HEALTH_MAX_CONSECUTIVE_TRANSIENT_MISSES
+                {
+                    ClassicHealthVerdict::HardCut {
+                        reason: "classic health monitor exceeded bounded consecutive transient misses",
+                    }
+                } else {
+                    ClassicHealthVerdict::TransientMiss {
+                        consecutive: self.consecutive_transient_misses,
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn validate_config(
     config: &DcentraldConfig,
@@ -67,7 +172,6 @@ fn validate_config(
 mod tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd};
-    #[cfg(feature = "sim-hal")]
     include!("classic_aml_pool_tests.rs");
 
     #[test]
@@ -75,15 +179,18 @@ mod tests {
         let image = include_str!("../../../../br2_external_dcentos/board/amlogic/am3-s19jpro-aml/rootfs-overlay/etc/dcentrald.toml");
         let mut config: DcentraldConfig = toml::from_str(image).unwrap();
         config.validate().unwrap();
-        assert!(!config.mining.enabled);
+        assert!(
+            config.mining.enabled,
+            "A7 ships with mining.enabled = true while blank pool.url keeps the classic image idle"
+        );
         assert!(config.pool.url.is_empty());
         assert_eq!(config.mining.frequency_mhz, 400);
         assert_eq!(config.mining.serial_chip_count, Some(126));
         assert_eq!(config.thermal.dangerous_temp_c, 80);
         assert_eq!(config.watchdog.timeout_s, 40);
         assert!(
-            config.autotuner.enabled,
-            "preserve the operator's requested preference"
+            !config.autotuner.enabled,
+            "D19 ships the classic image with autotuning off"
         );
         config.mining.enabled = true;
         config.pool.url = "stratum+tcp://127.0.0.1:3333".into();
@@ -105,6 +212,7 @@ mod tests {
         ];
         dcentrald_stratum::work::MiningWork {
             work_generation: dcentrald_stratum::WorkGeneration { session: 1, job: 1 },
+            pool_target_difficulty: 1.0,
             midstates: vec![],
             merkle4: merkle[28..].try_into().unwrap(),
             ntime: 1231006505,
@@ -279,6 +387,106 @@ mod tests {
             .unwrap();
     }
 
+    fn buffered_classic_pool_share() -> (WorkState, [u8; 9]) {
+        let mut work = canonical_work();
+        work.job_id = independent_pool::JOB_ID.into();
+        work.extranonce2 = "00".into();
+        let mut work_state = WorkState::new(&[0]).unwrap();
+        work_state.activate(work.work_generation).unwrap();
+        let prepared = work_state.ledger.prepare(0, work).unwrap();
+        work_state.ledger.commit(prepared).unwrap();
+        let body = [0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90];
+        work_state.qualify(0, &body, "worker.classic").unwrap();
+        assert_eq!(
+            work_state.outbox.len(),
+            1,
+            "exact published genesis nonce qualified"
+        );
+        (work_state, body)
+    }
+
+    #[test]
+    fn classic_outbox_nonclean_notify_preserves_qualified_share_under_backpressure() {
+        use dcentrald_stratum::v1::messages::submit_request;
+        use dcentrald_stratum::WorkGeneration;
+
+        let (mut work, frame) = buffered_classic_pool_share();
+        let (output, mut received) = tokio::sync::mpsc::channel(1);
+        let mut occupied = work.outbox.front().unwrap().clone();
+        occupied.job_id = "channel-occupancy-marker".into();
+        output.try_send(occupied).unwrap();
+        assert!(!work.flush(&output).unwrap());
+
+        work.activate_notify(WorkGeneration { session: 1, job: 2 }, false)
+            .unwrap();
+        work.qualify(0, &frame, "worker.classic").unwrap();
+        assert!(
+            !work.flush(&output).unwrap(),
+            "no capacity while replacement is active"
+        );
+        assert_eq!(
+            received.try_recv().unwrap().job_id,
+            "channel-occupancy-marker"
+        );
+        assert!(work.flush(&output).unwrap());
+        let share = received
+            .try_recv()
+            .expect("eligible older share reached pool input");
+        assert_eq!(share.work_generation, WorkGeneration { session: 1, job: 1 });
+        assert_eq!(share.nonce, "7c2bac1d");
+        let request = submit_request(
+            17,
+            &share.worker_name,
+            &share.job_id,
+            &share.extranonce2,
+            &share.ntime,
+            &share.nonce,
+            share.version_bits.as_deref(),
+        );
+        let wire = serde_json::to_value(request).unwrap();
+        assert!(independent_pool::accepts_submission(
+            &wire,
+            "worker.classic"
+        ));
+        assert_eq!(work.retired, 0);
+        assert!(
+            received.try_recv().is_err(),
+            "late UART copy did not requalify"
+        );
+    }
+
+    #[test]
+    fn classic_outbox_notify_retirement_preserves_clean_and_subscription_fences() {
+        use dcentrald_stratum::WorkGeneration;
+
+        for (next, clean) in [
+            (WorkGeneration { session: 1, job: 2 }, true),
+            (WorkGeneration { session: 2, job: 1 }, false),
+        ] {
+            let (mut work, frame) = buffered_classic_pool_share();
+            let (output, mut received) = tokio::sync::mpsc::channel(1);
+            work.activate_notify(next, clean).unwrap();
+            work.qualify(0, &frame, "worker.classic").unwrap();
+            assert!(work.flush(&output).unwrap());
+            assert_eq!(work.retired, 1, "the retained share was retired once");
+            assert!(
+                received.try_recv().is_err(),
+                "retirement emitted no pool input"
+            );
+        }
+        let (mut work, _) = buffered_classic_pool_share();
+        let (output, mut received) = tokio::sync::mpsc::channel(1);
+        work.invalidate();
+        work.activate_notify(WorkGeneration { session: 1, job: 2 }, false)
+            .unwrap();
+        assert!(work.flush(&output).unwrap());
+        assert_eq!(work.retired, 1);
+        assert!(
+            received.try_recv().is_err(),
+            "authority loss did not revive retired shares"
+        );
+    }
+
     #[test]
     fn classic_runtime_configuration_cannot_select_an_adjacent_electrical_route() {
         let mut config: DcentraldConfig = toml::from_str(include_str!("../../../../br2_external_dcentos/board/amlogic/am3-s19jpro-aml/rootfs-overlay/etc/dcentrald.toml")).unwrap();
@@ -305,12 +513,95 @@ mod tests {
         assert!(validate_config(&config, TARGET, identity, 400).is_err());
     }
 
+    #[test]
+    fn classic_health_resilience_tolerates_bounded_transient_i2c_misses_and_cuts_immediately_on_safety_faults() {
+        use dcentrald_hal::platform::amlogic::classic_pic::ClassicTemperature;
+
+        let make_health = |temp_c: f64| -> ClassicHealth {
+            let now = Instant::now();
+            ClassicHealth {
+                temperatures: vec![ClassicTemperature {
+                    chain: 1,
+                    sensor: 0x48,
+                    raw_be: [0x37, 0x00],
+                    celsius: temp_c,
+                }],
+                fans: vec![(0, 2_400), (1, 2_400), (2, 2_400), (3, 2_400)],
+                voltages: vec![],
+                observed_from: now,
+                completed_at: now,
+            }
+        };
+
+        let mut tracker = ClassicHealthResilience::default();
+        let t0 = Instant::now();
+
+        // Two transient I2C misses within the monotonic window do not tear down.
+        let miss1: Result<ClassicHealth> = Err(anyhow::anyhow!("transient I2C NACK on bus 1"));
+        assert_eq!(
+            tracker.evaluate(&miss1, 80.0, t0),
+            ClassicHealthVerdict::TransientMiss { consecutive: 1 }
+        );
+        let miss2: Result<ClassicHealth> = Err(anyhow::anyhow!("sensor read timed out"));
+        assert_eq!(
+            tracker.evaluate(&miss2, 80.0, t0 + Duration::from_secs(2)),
+            ClassicHealthVerdict::TransientMiss { consecutive: 2 }
+        );
+
+        // A healthy read resets the consecutive counter.
+        let ok = Ok(make_health(58.0));
+        assert_eq!(
+            tracker.evaluate(&ok, 80.0, t0 + Duration::from_secs(3)),
+            ClassicHealthVerdict::Healthy
+        );
+
+        // Three consecutive transient misses within the window trigger a hard cut.
+        assert_eq!(
+            tracker.evaluate(&miss1, 80.0, t0 + Duration::from_secs(4)),
+            ClassicHealthVerdict::TransientMiss { consecutive: 1 }
+        );
+        assert_eq!(
+            tracker.evaluate(&miss1, 80.0, t0 + Duration::from_secs(6)),
+            ClassicHealthVerdict::TransientMiss { consecutive: 2 }
+        );
+        assert!(matches!(
+            tracker.evaluate(&miss1, 80.0, t0 + Duration::from_secs(8)),
+            ClassicHealthVerdict::HardCut { .. }
+        ));
+
+        // Verified overtemp cuts immediately on the first strike.
+        let mut overtemp_tracker = ClassicHealthResilience::default();
+        let hot = Ok(make_health(80.5));
+        assert!(matches!(
+            overtemp_tracker.evaluate(&hot, 80.0, t0),
+            ClassicHealthVerdict::HardCut { .. }
+        ));
+
+        // Verified fan-loss error cuts immediately on the first strike.
+        let mut fan_tracker = ClassicHealthResilience::default();
+        let fan_err: Result<ClassicHealth> =
+            Err(anyhow::anyhow!("classic requires four credible fan tach samples"));
+        assert!(matches!(
+            fan_tracker.evaluate(&fan_err, 80.0, t0),
+            ClassicHealthVerdict::HardCut { .. }
+        ));
+    }
+
     fn retained_pty() -> (
         Arc<Uarts>,
         SerialExecutionTerminal,
         std::fs::File,
         std::fs::File,
     ) {
+        let uarts = Arc::new(Uarts::default());
+        let (terminal, master, slave) = retain_pty_slot(&uarts, 0);
+        (uarts, terminal, master, slave)
+    }
+
+    fn retain_pty_slot(
+        uarts: &Uarts,
+        slot: u8,
+    ) -> (SerialExecutionTerminal, std::fs::File, std::fs::File) {
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: two descriptor outputs are writable, optional PTY metadata
         // is absent, and this test contacts no physical UART or miner.
@@ -337,24 +628,165 @@ mod tests {
             descriptor: SerialSessionDescriptor {
                 board_target: TARGET,
                 identity: dcentrald_common::AsicProtocolIdentity::Bm1362,
-                active_slot: 0,
+                active_slot: slot,
                 serial_device: path.clone(),
                 configured_chip_count: 126,
                 industrial_pll_policy: Some(POLICY),
             },
         });
-        let uarts = Arc::new(Uarts::default());
         uarts.backends.lock().unwrap().insert(
-            0,
+            slot,
             Arc::new(
                 ValidatedSerialBackend::new(
-                    SerialChainBackend::open_native_linux_only(0, &path, 115200).unwrap(),
+                    SerialChainBackend::open_native_linux_only(slot, &path, 115200).unwrap(),
                     execution,
                 )
                 .with_classic_aml_cancellation(CancellationToken::new()),
             ),
         );
-        (uarts, terminal, master, slave)
+        (terminal, master, slave)
+    }
+
+    #[test]
+    fn classic_busy_uart_yields_to_peer_and_reports_crc_on_the_faulted_slot() {
+        use std::io::Write;
+
+        let (uarts, _head_terminal, mut head, _head_slave) = retained_pty();
+        let (_peer_terminal, mut peer, _peer_slave) = retain_pty_slot(&uarts, 2);
+        for slot in [0, 2] {
+            let backend = uarts.backend(slot).unwrap();
+            backend.set_response_len(9);
+            backend.backend.set_vtime(0).unwrap();
+        }
+        uarts.initialize_work(&[0, 2]).unwrap();
+        uarts
+            .work(|work| {
+                let genesis = canonical_work();
+                work.activate(genesis.work_generation)?;
+                let prepared = work.ledger.prepare(2, genesis)?;
+                work.ledger.commit(prepared)
+            })
+            .unwrap();
+
+        let valid = [0xaa, 0x55, 0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90];
+        assert_eq!(dcentrald_asic::protocol::crc5(&valid[2..]), 0);
+        let mut corrupt = valid;
+        corrupt[10] ^= 1;
+        let mut flood = corrupt.to_vec();
+        flood.extend(valid.repeat(43));
+        head.write_all(&flood).unwrap();
+        peer.write_all(&valid).unwrap();
+
+        uarts.poll_nonces(&[0, 2], "worker.classic").unwrap();
+        let head_rx = uarts.backend(0).unwrap().backend.rx_observation();
+        assert!(head_rx.framed_responses > 1);
+        assert!(head_rx.wire_bytes <= 256 && head_rx.wire_bytes < flood.len() as u64);
+        let crc_errors = uarts.crc_errors(&[0, 2]).unwrap();
+        let now = Instant::now();
+        let health = ClassicHealth {
+            temperatures: vec![],
+            fans: vec![],
+            voltages: vec![],
+            observed_from: now,
+            completed_at: now,
+        };
+        let mut state = dcentrald_api::MinerState::empty(dcentrald_api::OperatingMode::Standard);
+        uarts
+            .work(|work| {
+                assert_eq!(work.outbox.len(), 1);
+                assert_eq!(work.outbox[0].nonce, "7c2bac1d");
+                let geometry = [0, 2].map(|slot| ObservedChain {
+                    slot,
+                    chips: 126,
+                    frequency_mhz: 400,
+                });
+                update_state(
+                    &mut state,
+                    &health,
+                    &geometry,
+                    &mut work.ledger,
+                    crc_errors,
+                    now,
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((state.chains[0].id, state.chains[0].errors), (0, 1));
+        assert_eq!((state.chains[1].id, state.chains[1].errors), (2, 0));
+        assert!(state.chains[1].hashrate_ghs > 0.0);
+    }
+
+    #[tokio::test]
+    async fn classic_qualified_share_reaches_router_while_health_is_pending() {
+        use std::io::Write;
+
+        let (uarts, _terminal, mut peer, _slave) = retained_pty();
+        let backend = uarts.backend(0).unwrap();
+        backend.set_response_len(9);
+        backend.backend.set_vtime(0).unwrap();
+        uarts.initialize_work(&[0]).unwrap();
+        let genesis = canonical_work();
+        let generation = genesis.work_generation;
+        uarts
+            .work(|work| {
+                work.activate(generation)?;
+                let sent = work.ledger.prepare(0, genesis)?;
+                work.ledger.commit(sent)
+            })
+            .unwrap();
+        const GENESIS: [u8; 11] = [0xaa, 0x55, 0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90];
+        peer.write_all(&GENESIS).unwrap();
+
+        let (share_tx, mut router_rx) = tokio::sync::mpsc::channel(1);
+        let (health_tx, health_rx) = tokio::sync::oneshot::channel();
+        let stop = CancellationToken::new();
+        let receive = || uarts.service_nonces(&[0], "worker.classic", &share_tx, &backend.execution, &stop);
+        let waiting = wait_for_health_while_receiving(health_rx, receive);
+        tokio::pin!(waiting);
+        let share = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                result = &mut waiting => panic!("health completed before its owner signaled: {result:?}"),
+                share = router_rx.recv() => share.expect("verified share delivered"),
+            }
+        })
+        .await
+        .expect("receive turn must reach the router before health is released");
+        assert_eq!(share.nonce, "7c2bac1d");
+        assert_eq!(share.work_generation, generation);
+        let observed_from = Instant::now();
+        health_tx.send(observed_from).unwrap();
+        assert_eq!(waiting.await.unwrap(), observed_from);
+        assert_eq!(uarts.inflight.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn classic_ready_health_cannot_pass_a_receive_turn_already_in_progress() {
+        let (health_tx, health_rx) = tokio::sync::oneshot::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (retire_tx, retire_rx) = tokio::sync::oneshot::channel();
+        let mut receive = Some((started_tx, retire_rx));
+        let waiting = wait_for_health_while_receiving(health_rx, move || {
+            let (started, retire) = receive.take().expect("one admitted receive turn");
+            async move {
+                started.send(()).unwrap();
+                retire.await?;
+                Ok(())
+            }
+        });
+        tokio::pin!(waiting);
+        tokio::select! {
+            _ = &mut waiting => panic!("health returned before receive started"),
+            started = started_rx => started.unwrap(),
+        }
+        let observed_from = Instant::now();
+        health_tx.send(observed_from).unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("fresh work must wait for in-flight receive retirement"),
+            _ = std::future::ready(()) => {},
+        }
+        retire_tx.send(()).unwrap();
+        assert_eq!(waiting.await.unwrap(), observed_from);
     }
 
     #[tokio::test]
@@ -401,6 +833,133 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn classic_devs_withdraws_expired_lm75_while_reporting_waits() {
+        use dcentrald_api::cgminer::{handle_command_from_peer, CgMinerCommand};
+        use dcentrald_api::{build_minimal_app_state, ApiConfig, MinimalAppStateInputs};
+        use dcentrald_hal::platform::amlogic::classic_pic::ClassicTemperature;
+        use tokio::sync::watch;
+
+        let mode = dcentrald_api::OperatingMode::Standard;
+        let (report_tx, report_rx) = watch::channel(None);
+        let (state_tx, mut state_rx) = watch::channel(dcentrald_api::MinerState::empty(mode));
+        let stop = CancellationToken::new();
+        let reporter = tokio::spawn(publish_api_snapshots(report_rx, state_tx, stop.clone()));
+        let api = build_minimal_app_state(MinimalAppStateInputs {
+            api_config: ApiConfig::default(),
+            pool_url: String::new(),
+            pool_protocol: "sv1".into(),
+            mode,
+            firmware_version: "test".into(),
+            fan_pwm: 30,
+            network_block: Default::default(),
+            profile_path: "test-profiles".into(),
+            control_board_label: "Amlogic Classic".into(),
+            chip_type_label: "BM1362".into(),
+            external_state_rx: Some(state_rx.clone()),
+        });
+        let request = CgMinerCommand {
+            command: "devs".into(),
+            parameter: None,
+        };
+        let peer = "192.0.2.20:4028".parse().unwrap();
+        let read = || handle_command_from_peer(&api, &request, peer);
+        let report = |values: [(u16, f64); 4], age: Duration| {
+            let mut state = dcentrald_api::MinerState::empty(mode);
+            let now = Instant::now();
+            let health = ClassicHealth {
+                temperatures: values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (raw, celsius))| ClassicTemperature {
+                        chain: 1,
+                        sensor: 0x48 + index as u8,
+                        raw_be: raw.to_be_bytes(),
+                        celsius,
+                    })
+                    .collect(),
+                fans: vec![(0, 2_400)],
+                voltages: vec![],
+                observed_from: now - age,
+                completed_at: now,
+            };
+            update_state(
+                &mut state,
+                &health,
+                &[ObservedChain {
+                    slot: 0,
+                    chips: 126,
+                    frequency_mhz: 400,
+                }],
+                &mut Ledger::new(&[0]).unwrap(),
+                [0; UARTS.len()],
+                now,
+            );
+            report_tx.send_replace(Some(ClassicApiSnapshot {
+                state,
+                temperatures_expire_at: health.observed_from + HEALTH_MAX_AGE,
+            }));
+        };
+
+        // The retained LM75 decode vectors include subzero samples. Age is modeled.
+        let cold = [
+            (0xff00, -1.0),
+            (0xff80, -0.5),
+            (0xff00, -1.0),
+            (0xffff, -0.5),
+        ];
+        let warm = [
+            (0x1ae0, 26.5),
+            (0x3380, 51.5),
+            (0x1ae0, 26.5),
+            (0x33e0, 51.5),
+        ];
+        report(cold, Duration::from_millis(4_500));
+        state_rx.changed().await.unwrap();
+        assert_eq!(read().await["DEVS"][0]["Temperature"], -0.5);
+        assert!(state_rx.borrow().chains[0].temp_source.is_some());
+        // No further miner-state publication arrives during the wait.
+        tokio::time::timeout(Duration::from_secs(2), state_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read().await["DEVS"][0]["Temperature"], 0.0);
+        assert_eq!(state_rx.borrow().chains[0].temp_source, None);
+        assert_eq!(state_rx.borrow().chains[0].chips, 126);
+        assert_eq!(state_rx.borrow().fans.rpm, 2_400);
+
+        report(warm, HEALTH_MAX_AGE);
+        state_rx.changed().await.unwrap();
+        assert_eq!(read().await["DEVS"][0]["Temperature"], 0.0);
+        assert_eq!(state_rx.borrow().chains[0].temp_source, None);
+        report(warm, Duration::ZERO);
+        state_rx.changed().await.unwrap();
+        assert_eq!(read().await["DEVS"][0]["Temperature"], 51.5);
+
+        stop.cancel();
+        reporter.await.unwrap();
+        assert_eq!(read().await["DEVS"][0]["Temperature"], 0.0);
+        assert_eq!(state_rx.borrow().chains[0].temp_source, None);
+
+        for cancelled in [false, true] {
+            let stop = CancellationToken::new();
+            if cancelled {
+                stop.cancel();
+            }
+            let fenced = AtomicBool::new(false);
+            tokio::time::timeout(Duration::from_secs(1), supervise_health_reporting(
+                async {},
+                stop.cancelled(),
+                &stop,
+                || fenced.store(true, Ordering::SeqCst),
+            ))
+            .await
+            .expect("a completed monitor must release the waiting reporter");
+            assert!(stop.is_cancelled());
+            assert_eq!(fenced.load(Ordering::SeqCst), !cancelled);
+        }
     }
 
     fn assigned_geometry(frequency: u16) -> ValidatedSerialAssignedGeometry {
@@ -471,7 +1030,14 @@ mod tests {
             completed_at: Instant::now(),
         };
         let mut ledger = Ledger::new(&[0]).unwrap();
-        update_state(&mut state, &health, &observed, &mut ledger, Instant::now());
+        update_state(
+            &mut state,
+            &health,
+            &observed,
+            &mut ledger,
+            [0; UARTS.len()],
+            Instant::now(),
+        );
         assert_eq!(state.chains[0].chips, 126);
         assert_eq!(state.chains[0].frequency_mhz, 425);
         assert!(matches!(
@@ -580,6 +1146,7 @@ struct WorkState {
     ledger: Ledger,
     generation: Option<dcentrald_stratum::WorkGeneration>,
     newest: Option<dcentrald_stratum::WorkGeneration>,
+    minimum_submit_job: u64,
     outbox: VecDeque<ValidShare>,
     retired: u64,
 }
@@ -589,6 +1156,7 @@ impl WorkState {
             ledger: Ledger::new(slots)?,
             generation: None,
             newest: None,
+            minimum_submit_job: 0,
             outbox: VecDeque::new(),
             retired: 0,
         })
@@ -596,10 +1164,20 @@ impl WorkState {
     fn invalidate(&mut self) {
         self.ledger.invalidate();
         self.generation = None;
+        self.minimum_submit_job = 0;
         self.retired = self.retired.saturating_add(self.outbox.len() as u64);
         self.outbox.clear();
     }
+    #[cfg(test)]
     fn activate(&mut self, generation: dcentrald_stratum::WorkGeneration) -> Result<()> {
+        self.activate_notify(generation, true)
+    }
+
+    fn activate_notify(
+        &mut self,
+        generation: dcentrald_stratum::WorkGeneration,
+        clean_jobs: bool,
+    ) -> Result<()> {
         anyhow::ensure!(
             generation != dcentrald_stratum::WorkGeneration::UNTRACKED,
             "classic untracked pool generation rejected"
@@ -610,7 +1188,16 @@ impl WorkState {
                 "classic delayed pool job cannot rewind the retained generation"
             );
         }
-        self.invalidate();
+        // V1 accepts already qualified shares from older same-session jobs until
+        // a clean boundary. The physical ledger still switches to the new job.
+        if clean_jobs
+            || !self
+                .generation
+                .is_some_and(|current| current.session == generation.session)
+        {
+            self.invalidate();
+            self.minimum_submit_job = generation.job;
+        }
         self.newest = Some(generation);
         self.generation = Some(generation);
         self.ledger.select_generation(generation);
@@ -634,7 +1221,10 @@ impl WorkState {
     fn flush(&mut self, output: &tokio::sync::mpsc::Sender<ValidShare>) -> Result<bool> {
         use tokio::sync::mpsc::error::TrySendError;
         while let Some(share) = self.outbox.pop_front() {
-            if Some(share.work_generation) != self.generation {
+            if !self.generation.is_some_and(|current| {
+                share.work_generation.session == current.session
+                    && (self.minimum_submit_job..=current.job).contains(&share.work_generation.job)
+            }) {
                 self.retired = self.retired.saturating_add(1);
                 continue;
             }
@@ -778,6 +1368,72 @@ impl Uarts {
             .cloned()
             .context("classic UART slot has not been retained")
     }
+    fn poll_nonces(&self, slots: &[u8], worker: &str) -> Result<()> {
+        for &slot in slots {
+            let backend = self.backend(slot)?;
+            let Some(first) = backend.read_nonce_response()? else {
+                continue;
+            };
+            // Qualify each consumed response within the counted UART worker.
+            // After one wire poll, give the next UART a turn once the current
+            // buffer is drained or its frame budget is exhausted.
+            self.work(|work| work.qualify(slot, &first, worker))?;
+            for _ in 1..NONCES_PER_UART_TURN {
+                let Some(body) = backend.read_buffered_nonce()? else {
+                    break;
+                };
+                self.work(|work| work.qualify(slot, &body, worker))?;
+            }
+        }
+        Ok(())
+    }
+    async fn service_nonces(
+        self: &Arc<Self>,
+        slots: &[u8],
+        worker: &str,
+        output: &tokio::sync::mpsc::Sender<ValidShare>,
+        publication: &SerialExecutionCommitPort,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        let slots = slots.to_vec();
+        let worker = worker.to_owned();
+        let output = output.clone();
+        let publication = publication.clone();
+        let stop = shutdown.clone();
+        self.blocking(move |owned| {
+            publication.commit_if(
+                "classic queued share publication",
+                || !stop.is_cancelled(),
+                || owned.work(|work| work.flush(&output)),
+            )?;
+            owned.poll_nonces(&slots, &worker)?;
+            publication
+                .commit_if(
+                    "classic qualified share publication",
+                    || !stop.is_cancelled(),
+                    || {
+                        owned.work(|work| {
+                            work.flush(&output)?;
+                            work.ledger.require_liveness()
+                        })
+                    },
+                )
+                .map_err(anyhow::Error::from)
+        })
+        .await
+    }
+    fn crc_errors(&self, slots: &[u8]) -> Result<[u32; UARTS.len()]> {
+        let mut errors = [0; UARTS.len()];
+        for &slot in slots {
+            let rejected = self
+                .backend(slot)?
+                .backend
+                .rx_observation()
+                .crc_rejected_frames;
+            errors[usize::from(slot)] = u32::try_from(rejected).unwrap_or(u32::MAX);
+        }
+        Ok(errors)
+    }
     async fn close_until(&self, deadline: Instant) -> Result<()> {
         *self
             .admission_closed
@@ -869,6 +1525,7 @@ async fn adopt_api(
     config: &DcentraldConfig,
     state: tokio::sync::watch::Receiver<dcentrald_api::MinerState>,
     gate: dcentrald_hal::platform::HardwareMutationGate,
+    shutdown: CancellationToken,
 ) -> Result<()> {
     // Construct just the two actual server tasks. The generic runtime API
     // helper also spawns notification actors outside this fixed roster.
@@ -912,7 +1569,19 @@ async fn adopt_api(
                 .into(),
         ),
     );
-    let (first, second) = dcentrald_api::start_api_servers(app).await?;
+    let (first, second) = crate::runtime::api::start_runtime_api_stack(
+        crate::runtime::api::RuntimeApiStartup {
+            config: config.clone(),
+            app_state: app,
+            shutdown,
+            reload_path: None,
+            has_live_state: true,
+            has_external_stats_producer: false,
+            command_sink: None,
+            board_target_hint: Some(TARGET.to_string()),
+        },
+    )
+    .await?;
     if let Err(first) = actors.adopt(ClassicAmlActorSlot::ApiServer, first) {
         first.abort();
         second.abort();
@@ -933,6 +1602,7 @@ fn update_state(
     health: &ClassicHealth,
     geometry: &[ObservedChain],
     ledger: &mut Ledger,
+    crc_errors: [u32; UARTS.len()],
     started: Instant,
 ) {
     state.uptime_s = started.elapsed().as_secs();
@@ -964,7 +1634,7 @@ fn update_state(
                     .unwrap_or(0.0),
                 temp_source: Some("classic_pic_lm75".into()),
                 hashrate_ghs: recent,
-                errors: 0,
+                errors: crc_errors[usize::from(slot)],
                 status: if recent > 0.0 { "mining" } else { "active" }.into(),
             }
         })
@@ -991,7 +1661,7 @@ async fn fresh_reported_health(
 ) -> Result<Arc<ClassicHealth>> {
     loop {
         let health = updates.borrow().clone();
-        if health.observed_from.elapsed() < Duration::from_secs(5) {
+        if health.observed_from.elapsed() < HEALTH_MAX_AGE {
             return Ok(health);
         }
         // Work uses the locked HAL observation directly. Read-only API state
@@ -1003,6 +1673,108 @@ async fn fresh_reported_health(
                 changed.context("classic health publication remained stale")?
                     .context("classic health publisher closed")?;
             }
+        }
+    }
+}
+
+struct ClassicApiSnapshot {
+    state: dcentrald_api::MinerState,
+    temperatures_expire_at: Instant,
+}
+
+fn clear_reported_temperatures(state: &mut dcentrald_api::MinerState) {
+    for chain in &mut state.chains {
+        chain.temp_c = 0.0;
+        chain.temp_source = None;
+    }
+}
+
+async fn publish_api_snapshots(
+    mut snapshots: tokio::sync::watch::Receiver<Option<ClassicApiSnapshot>>,
+    state: tokio::sync::watch::Sender<dcentrald_api::MinerState>,
+    shutdown: CancellationToken,
+) {
+    let mut expiry = None;
+    loop {
+        let expire = async move {
+            if let Some(deadline) = expiry {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            changed = snapshots.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let sample = snapshots.borrow_and_update();
+                if let Some(snapshot) = sample.as_ref() {
+                    let mut current = snapshot.state.clone();
+                    expiry = (snapshot.temperatures_expire_at > Instant::now())
+                        .then_some(snapshot.temperatures_expire_at.into());
+                    if expiry.is_none() {
+                        clear_reported_temperatures(&mut current);
+                    }
+                    state.send_replace(current);
+                }
+            }
+            _ = expire => {
+                state.send_modify(clear_reported_temperatures);
+                expiry = None;
+            }
+        }
+    }
+    state.send_modify(clear_reported_temperatures);
+}
+
+async fn supervise_health_reporting(
+    monitor: impl Future<Output = ()>,
+    reporting: impl Future<Output = ()>,
+    shutdown: &CancellationToken,
+    fence: impl FnOnce(),
+) {
+    let monitored = async {
+        monitor.await;
+        if !shutdown.is_cancelled() {
+            tracing::error!("classic health monitor exited during active operation");
+            fence();
+            shutdown.cancel();
+        }
+    };
+    tokio::join!(monitored, reporting);
+}
+
+/// Continue receiving work already dispatched while the health owner is busy.
+/// Preserve the original health future and finish a started receive turn before
+/// allowing a fresh hardware dispatch on the successful path.
+async fn wait_for_health_while_receiving<T, E, R>(
+    health: impl Future<Output = std::result::Result<T, E>>,
+    mut receive: impl FnMut() -> R,
+) -> Result<T>
+where
+    E: Into<anyhow::Error>,
+    R: Future<Output = Result<()>>,
+{
+    tokio::pin!(health);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut health => return result.map_err(Into::into),
+            _ = tokio::time::sleep(RECEIVE_PAUSE) => {},
+        }
+        let turn = receive();
+        tokio::pin!(turn);
+        tokio::select! {
+            biased;
+            result = &mut health => {
+                let health = result.map_err(Into::into)?;
+                turn.await?;
+                return Ok(health);
+            }
+            result = &mut turn => result?,
         }
     }
 }
@@ -1039,30 +1811,41 @@ async fn mining(
     let health_uarts = uarts.clone();
     let health_publication = execution.clone();
     let cutoff = f64::from(config.thermal.dangerous_temp_c.min(80));
-    actors.spawn(ClassicAmlActorSlot::Health, async move {
+    let health_monitor = async move {
+        let mut health_resilience = ClassicHealthResilience::default();
         loop {
             if health_crash.shutdown.is_cancelled() {
                 break;
             }
-            match health_crash
+            let sample = health_crash
                 .power
                 .health_at(Instant::now() + Duration::from_secs(5))
                 .await
-            {
-                Ok(health) if health.temperatures.iter().all(|t| t.celsius < cutoff) => {
-                    let health = Arc::new(health);
+                .map_err(anyhow::Error::from);
+            match health_resilience.evaluate(&sample, cutoff, Instant::now()) {
+                ClassicHealthVerdict::Healthy => {
+                    let health = Arc::new(sample.expect("healthy verdict guarantees Ok(health)"));
                     let published_health = health.clone();
                     let publication = health_publication.clone();
                     let stop = health_crash.shutdown.clone();
                     let chains = health_crash.power.physical_chains();
-                    let published = health_uarts.blocking(move |owned| {
-                        publication.commit_if("classic application health proof",
-                            || !stop.is_cancelled(), || -> Result<()> {
-                                proof::publish(&published_health, &chains, || !stop.is_cancelled())?;
-                                owned.proof_published.store(true, Ordering::SeqCst);
-                                Ok(())
-                            }).map_err(anyhow::Error::from)
-                    }).await;
+                    let published = health_uarts
+                        .blocking(move |owned| {
+                            publication
+                                .commit_if(
+                                    "classic application health proof",
+                                    || !stop.is_cancelled(),
+                                    || -> Result<()> {
+                                        proof::publish(&published_health, &chains, || {
+                                            !stop.is_cancelled()
+                                        })?;
+                                        owned.proof_published.store(true, Ordering::SeqCst);
+                                        Ok(())
+                                    },
+                                )
+                                .map_err(anyhow::Error::from)
+                        })
+                        .await;
                     if let Err(error) = published {
                         tracing::error!(%error, "classic application health proof publication failed");
                         health_crash.serial.clone().revoke();
@@ -1073,9 +1856,18 @@ async fn mining(
                     liveness.mark_progress();
                     health_tx.send_replace(health);
                 }
-                result => {
+                ClassicHealthVerdict::TransientMiss { consecutive } => {
+                    tracing::warn!(
+                        consecutive,
+                        max_consecutive = CLASSIC_HEALTH_MAX_CONSECUTIVE_TRANSIENT_MISSES,
+                        ?sample,
+                        "classic power/thermal health read transient miss; retaining supervision within bounded window"
+                    );
+                }
+                ClassicHealthVerdict::HardCut { reason } => {
                     tracing::error!(
-                        ?result,
+                        reason,
+                        ?sample,
                         "classic power/thermal heartbeat supervision failed"
                     );
                     health_crash.serial.clone().revoke();
@@ -1089,6 +1881,17 @@ async fn mining(
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
+    };
+    let (report_tx, report_rx) = tokio::sync::watch::channel(None);
+    let mut state = dcentrald_api::MinerState::empty(dcentrald_api::OperatingMode::Standard);
+    let (state_tx, state_rx) = tokio::sync::watch::channel(state.clone());
+    let reporting = publish_api_snapshots(report_rx, state_tx, shutdown.clone());
+    let monitor_owner = crash.clone();
+    actors.spawn(ClassicAmlActorSlot::Health, async move {
+        supervise_health_reporting(health_monitor, reporting, &monitor_owner.shutdown, || {
+            monitor_owner.serial.clone().revoke();
+            monitor_owner.power.fence();
+        }).await;
     })?;
     let slots: Vec<u8> = crash
         .power
@@ -1147,10 +1950,7 @@ async fn mining(
     // can be cancelled. Only the complete selected roster creates normal work.
     let observed = uarts.observed_geometry(&slots)?;
     uarts.initialize_work(&observed.iter().map(|row| row.slot).collect::<Vec<_>>())?;
-    let (state_tx, state_rx) = tokio::sync::watch::channel(dcentrald_api::MinerState::empty(
-        dcentrald_api::OperatingMode::Standard,
-    ));
-    adopt_api(actors, config, state_rx, route.api_gate()?).await?;
+    adopt_api(actors, config, state_rx, route.api_gate()?, shutdown.clone()).await?;
     let (job_tx, mut job_rx) = tokio::sync::mpsc::channel::<JobTemplate>(16);
     let (share_tx, share_rx) = tokio::sync::mpsc::channel::<ValidShare>(128);
     let (status_tx, mut status_rx) = tokio::sync::mpsc::channel::<StratumStatus>(128);
@@ -1171,9 +1971,9 @@ async fn mining(
     })?;
     watchdog.enter_classic_aml_mining(route, actors).await?;
     let started = Instant::now();
-    let mut state = state_tx.borrow().clone();
     state.pool.url = config.pool.url.clone();
     state.pool.worker = config.pool.worker.clone();
+    let receive = || uarts.service_nonces(&slots, &config.pool.worker, &share_tx, &execution, shutdown);
     let mut builder = dcentrald_stratum::work::WorkBuilder::new();
     let mut job: Option<JobTemplate> = None;
     let mut dispatched = false;
@@ -1227,7 +2027,7 @@ async fn mining(
             } else {
                 0
             });
-            uarts.work(|work| work.activate(incoming.work_generation))?;
+            uarts.work(|work| work.activate_notify(incoming.work_generation, incoming.clean_jobs))?;
             job = Some(incoming);
             next_work = Instant::now();
         }
@@ -1237,20 +2037,26 @@ async fn mining(
                     // Full source-paced health scans take more than one second
                     // even for one board. Wait for this same owner's fresh scan;
                     // bind the returned observation, not a lagging API watch.
-                    let health_from = crash
-                        .power
-                        .require_work_health_at(Instant::now() + Duration::from_secs(5))
-                        .await?;
-                    let health_deadline = health_from + Duration::from_secs(5);
+                    let health_from = wait_for_health_while_receiving(
+                        crash.power.require_work_health_at(Instant::now() + HEALTH_MAX_AGE),
+                        receive,
+                    )
+                    .await?;
+                    let health_deadline = health_from + HEALTH_MAX_AGE;
                     let work = builder.next_work(job)?;
                     let prepared: PreparedWork =
                         uarts.work(|owned| owned.ledger.prepare(slot, work))?;
                     let frame = prepared.frame().to_vec();
+                    let power = crash.power.clone();
                     uarts
                         .blocking(move |owned| {
                             let backend = owned.backend(slot)?;
                             backend.commit("classic mining work health-bound commit", || {
                                 owned.require_geometry(slot)?;
+                                anyhow::ensure!(
+                                    !power.is_fenced(),
+                                    "classic power fenced before UART commit"
+                                );
                                 anyhow::ensure!(
                                     Instant::now() < health_deadline,
                                     "classic work health expired while waiting for UART commit"
@@ -1270,60 +2076,34 @@ async fn mining(
             }
             next_work = Instant::now() + Duration::from_millis(100);
         }
-        let poll_slots = slots.clone();
-        let worker = config.pool.worker.clone();
-        let output = share_tx.clone();
-        let publication = execution.clone();
-        let stop = shutdown.clone();
-        uarts
-            .blocking(move |owned| {
-                publication.commit_if(
-                    "classic queued share publication",
-                    || !stop.is_cancelled(),
-                    || owned.work(|work| work.flush(&output)),
-                )?;
-                for slot in poll_slots {
-                    let backend = owned.backend(slot)?;
-                    for _ in 0..32 {
-                        let Some(body) = backend.read_nonce_response()? else {
-                            break;
-                        };
-                        // Qualify and retain before returning from the physical
-                        // worker: cancelling its waiter cannot lose consumed RX.
-                        owned.work(|work| work.qualify(slot, &body, &worker))?;
-                    }
-                }
-                publication
-                    .commit_if(
-                        "classic qualified share publication",
-                        || !stop.is_cancelled(),
-                        || {
-                            owned.work(|work| {
-                                work.flush(&output)?;
-                                work.ledger.require_liveness()
-                            })
-                        },
-                    )
-                    .map_err(anyhow::Error::from)
-            })
-            .await?;
+        receive().await?;
         if Instant::now() >= next_state {
-            let health = fresh_reported_health(
-                &mut health_rx,
-                &shutdown,
-                Instant::now() + Duration::from_secs(5),
+            let health = wait_for_health_while_receiving(
+                fresh_reported_health(&mut health_rx, shutdown, Instant::now() + HEALTH_MAX_AGE),
+                receive,
             )
             .await?;
+            let crc_errors = uarts.crc_errors(&slots)?;
             uarts.work(|work| {
-                update_state(&mut state, &health, &observed, &mut work.ledger, started);
+                update_state(
+                    &mut state,
+                    &health,
+                    &observed,
+                    &mut work.ledger,
+                    crc_errors,
+                    started,
+                );
                 Ok(())
             })?;
-            state_tx.send_replace(state.clone());
+            report_tx.send_replace(Some(ClassicApiSnapshot {
+                state: state.clone(),
+                temperatures_expire_at: health.observed_from + HEALTH_MAX_AGE,
+            }));
             next_state = Instant::now() + Duration::from_secs(1);
         }
         tokio::select! {
             _ = shutdown.cancelled() => anyhow::bail!("classic runtime shutdown requested"),
-            _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+            _ = tokio::time::sleep(RECEIVE_PAUSE) => {}
         }
     }
 }

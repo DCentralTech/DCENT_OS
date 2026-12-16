@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   getFleetPoolStats,
+  getFleetRolloutState,
   identifyLocalMiner,
   identifyRemoteMiner,
   listFleetMiners,
@@ -9,7 +10,10 @@ import {
   type FleetPoolMinerSnapshot,
   type FleetResponse,
   type FleetPoolStatsResponse,
+  type FleetRolloutPhase,
 } from "../../api/fleet";
+import type { FleetControllerSnapshot } from "../../api/fleetController";
+import { useTranslation } from "../../i18n/i18n";
 import { useMinerStore } from "../../store/miner";
 import { EmptyState } from "../common/EmptyState";
 import { NoFleetIllustration } from "../common/illustrations";
@@ -213,8 +217,11 @@ const COLUMNS: FleetColumn[] = [
     key: "fan_pwm",
     label: "Fan PWM",
     align: "right",
-    render: (miner) => `${miner.fan_pwm}%`,
-    sortValue: (miner) => miner.fan_pwm,
+    // Controller-sourced rows carry an honest null (no fan telemetry in
+    // DeviceStatus v1) — rendered as "—" like every other absent KPI, never
+    // as a fabricated "0%".
+    render: (miner) => (miner.fan_pwm === null ? "—" : `${miner.fan_pwm}%`),
+    sortValue: (miner) => miner.fan_pwm ?? -1,
   },
   {
     key: "pool_url",
@@ -269,10 +276,33 @@ const COLUMNS: FleetColumn[] = [
   },
 ];
 
+// Rollout phase -> tone for the ring badge (controller phase codes 0-3).
+function rolloutPhaseTone(phase: FleetRolloutPhase): string {
+  if (phase === "green") return "success";
+  if (phase === "running") return "info";
+  if (phase === "halted") return "danger";
+  if (phase === "pending") return "warning";
+  return "warning"; // unknown code — flagged, never silently shown as healthy
+}
+
+function rolloutPhaseLabel(phase: FleetRolloutPhase, t: (key: string, fallback?: string) => string): string {
+  switch (phase) {
+    case "pending": return t("fleet.rollout.phase.pending", "Pending");
+    case "running": return t("fleet.rollout.phase.running", "Running");
+    case "green": return t("fleet.rollout.phase.green", "Green");
+    case "halted": return t("fleet.rollout.phase.halted", "HALTED");
+    default: return t("fleet.rollout.phase.unknown", "Unknown");
+  }
+}
+
 export function FleetView() {
+  const { t } = useTranslation();
   const systemInfo = useMinerStore(s => s.systemInfo);
   const [fleet, setFleet] = useState<FleetResponse | null>(null);
   const [poolStats, setPoolStats] = useState<FleetPoolStatsResponse | null>(null);
+  // Rollout panel: null = no controller configured (panel hidden);
+  // 'unavailable' = controller configured but /metrics did not answer.
+  const [rollout, setRollout] = useState<FleetControllerSnapshot | 'unavailable' | null>(null);
   const [identifyState, setIdentifyState] = useState<IdentifyState>({});
   const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: SortKey; direction: SortDirection }>({
@@ -315,6 +345,16 @@ export function FleetView() {
     }).catch(() => {
       if (!cancelled) {
         setPoolStats(null);
+      }
+    });
+
+    // Rollout state only exists when a fleet controller is configured —
+    // getFleetRolloutState returns null in that case (panel hidden) and
+    // 'unavailable' when the controller is configured but /metrics failed
+    // (honest unknown, never shown as healthy).
+    getFleetRolloutState().then((snapshot) => {
+      if (!cancelled) {
+        setRollout(snapshot);
       }
     });
 
@@ -611,6 +651,102 @@ export function FleetView() {
           </div>
         </div>
       </div>
+
+      {rollout !== null && (
+        <div className="section" data-testid="fleet-rollout-section">
+          <div className="section-title section-title-inline">
+            <span>{t('fleet.rollout.title', 'Fleet Rollout')}</span>
+            <span className="fleet-source-pill">
+              {t('fleet.rollout.source', 'controller /metrics — dcent_fleet_rollout_state')}
+            </span>
+          </div>
+          {rollout === 'unavailable' ? (
+            <div className="state-panel warning" data-testid="fleet-rollout-unavailable">
+              <div className="state-panel-row">
+                <div className="state-panel-main">
+                  <span className="state-panel-badge">!</span>
+                  <div className="state-panel-copy">
+                    <div className="state-panel-title">
+                      {t('fleet.rollout.unavailableTitle', 'Rollout state unavailable')}
+                    </div>
+                    <div className="state-panel-message">
+                      {t('fleet.rollout.unavailable', 'The configured fleet controller did not answer /metrics. Ring status is unknown for this snapshot — it is not shown as healthy.')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 10 }}>
+                <span className="ds-chip ds-info" data-testid="fleet-rollout-known">
+                  {t('fleet.rollout.knownDevices', 'Known devices')}: {rollout.knownDevices}
+                </span>
+                <span className="ds-chip ds-info" data-testid="fleet-rollout-enrolled">
+                  {t('fleet.rollout.enrolledDevices', 'Enrolled')}: {rollout.enrolledDevices}
+                </span>
+                <Tooltip content={t('fleet.rollout.egressNote', 'Refused network egress attempts by the controller guard. The no-cloud posture requires this to stay 0.')}>
+                  <span
+                    className={`ds-chip ${rollout.egressRefusedTotal > 0 ? 'ds-warning' : 'ds-info'}`}
+                    aria-label={`${t('fleet.rollout.egressRefused', 'Egress refused')}: ${rollout.egressRefusedTotal}`}
+                    data-testid="fleet-rollout-egress"
+                  >
+                    <span className="ds-dot" aria-hidden="true" />
+                    {t('fleet.rollout.egressRefused', 'Egress refused')}: {rollout.egressRefusedTotal}
+                  </span>
+                </Tooltip>
+              </div>
+              {rollout.rings.length === 0 ? (
+                <EmptyState
+                  title={t('fleet.rollout.noneTitle', 'No active rollouts reported')}
+                  hint={t('fleet.rollout.none', 'The controller is not publishing any rollout ring state right now. Ring phases appear here while a staged upgrade campaign runs.')}
+                  data-testid="fleet-rollout-empty"
+                />
+              ) : (
+                <table className="fleet-table" aria-label={t('fleet.rollout.title', 'Fleet Rollout')} data-testid="fleet-rollout-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">{t('fleet.rollout.campaign', 'Campaign')}</th>
+                      <th scope="col">{t('fleet.rollout.ring', 'Ring')}</th>
+                      <th scope="col">{t('fleet.rollout.phase', 'Phase')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rollout.rings.map((ring) => (
+                      <tr key={`${ring.campaign}-${ring.ring}`} data-testid={`fleet-rollout-ring-${ring.campaign}-${ring.ring}`}>
+                        <td data-label={t('fleet.rollout.campaign', 'Campaign')}>{ring.campaign}</td>
+                        <td data-label={t('fleet.rollout.ring', 'Ring')}>{ring.ring}</td>
+                        <td data-label={t('fleet.rollout.phase', 'Phase')}>
+                          <span className={`status-chip ${rolloutPhaseTone(ring.phase)}`}>
+                            {rolloutPhaseLabel(ring.phase, t)}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {rollout.haltedCampaigns.length > 0 && (
+                <div className="state-panel danger" data-testid="fleet-rollout-halted" style={{ marginTop: 10 }}>
+                  <div className="state-panel-row">
+                    <div className="state-panel-main">
+                      <span className="state-panel-badge">!</span>
+                      <div className="state-panel-copy">
+                        <div className="state-panel-title">
+                          {t('fleet.rollout.haltedTitle', 'Rollout halted — no further rings will be dispatched')}
+                        </div>
+                        <div className="state-panel-message">
+                          {rollout.haltedCampaigns.join(', ')}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       <div className="section">
         <div className="section-title section-title-inline">

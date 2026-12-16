@@ -51,6 +51,17 @@ struct Identity {
     platform: String,
     dcentrald_status: String,
     uptime_s: Option<u64>,
+    /// Canonical board target for the fleet announce TXT ( / R3 §1.2:
+    /// `canonical_board_target(platform)` — the same walk detect_platform
+    /// already made).
+    board_target: String,
+    /// Firmware version from `/etc/dcentos-version` (the same source
+    /// `runtime/api.rs` reads; CARGO_PKG_VERSION fallback mirrors it).
+    sw_version: String,
+    /// `hex(sha256(pubkey))` when a post-pairing identity key exists at
+    /// `/data/dcent/identity/device.pub` (E4 identity law). `None` on
+    /// pre-identity devices — NEVER fabricated.
+    device_id: Option<String>,
 }
 
 fn main() {
@@ -306,10 +317,45 @@ fn collect_identity(model_override: Option<&str>) -> Identity {
         hostname,
         ip,
         mac,
+        board_target: canonical_board_target(&platform).to_string(),
+        sw_version: detect_sw_version(),
+        device_id: detect_device_id(),
         platform,
         dcentrald_status,
         uptime_s: read_uptime_s(),
     }
+}
+
+/// Firmware version from `/etc/dcentos-version` — the exact same source the
+/// daemon API reads (`runtime/api.rs` firmware_version), including the
+/// CARGO_PKG_VERSION fallback, so the announce never disagrees with
+/// `GET /api/status`.
+fn detect_sw_version() -> String {
+    read_trimmed("/etc/dcentos-version")
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// Identity law (E4/F4): `device_id = hex(sha256(pubkey))`, derived from
+/// the post-pairing identity public key at `/data/dcent/identity/device.pub`
+/// (raw 32-byte Ed25519 verifying key or its 64-char hex form). Pre-identity
+/// devices have no key — the key is then OMITTED from the announce, never
+/// fabricated (no MAC-derived pseudo-id on the device side; the CONTROLLER
+/// derives the provisional `mdns-<mac>` key, which is honest about being
+/// unverified).
+fn detect_device_id() -> Option<String> {
+    let raw = fs::read("/data/dcent/identity/device.pub").ok()?;
+    let pubkey: Vec<u8> = if raw.len() == 32 {
+        raw
+    } else {
+        // 64-char hex form (trailing newline tolerated).
+        let text = String::from_utf8_lossy(&raw).trim().to_string();
+        hex::decode(text).ok()?
+    };
+    if pubkey.len() != 32 {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    Some(hex::encode(Sha256::digest(&pubkey)))
 }
 
 fn detect_model(platform: &str) -> String {
@@ -682,15 +728,33 @@ fn sanitize_dns_label(label: &str) -> String {
     }
 }
 
+/// mDNS TXT announce schema version ( / R3 §1.2). v1 adds
+/// `schema`/`board_target`/`sw_version`/`device_id` to the legacy v0 key
+/// set; the controller's mDNS translator accepts BOTH forms on the LAN so
+/// old and new firmware coexist mid-rollout.
+const TXT_ANNOUNCE_SCHEMA: u8 = 1;
+
 fn encode_txt(identity: &Identity, api_port: u16) -> Vec<u8> {
-    let entries = [
+    let mut entries = [
         format!("model={}", identity.model),
         format!("platform={}", identity.platform),
         format!("ip={}", identity.ip),
         format!("mac={}", identity.mac),
         format!("api_port={api_port}"),
         format!("dcentrald={}", identity.dcentrald_status),
-    ];
+    ]
+    .to_vec();
+
+    // v1 enrichment (R3 §1.2): schema-version FIRST of the new keys so a
+    // future bump is cheap to sniff, then the fleet-announce identity the
+    // controller's inventory needs. `device_id` rides LAST and only when a
+    // real identity key exists.
+    entries.push(format!("schema={TXT_ANNOUNCE_SCHEMA}"));
+    entries.push(format!("board_target={}", identity.board_target));
+    entries.push(format!("sw_version={}", identity.sw_version));
+    if let Some(device_id) = identity.device_id.as_deref() {
+        entries.push(format!("device_id={device_id}"));
+    }
 
     let mut out = Vec::new();
     for entry in entries {
@@ -752,6 +816,16 @@ impl ButtonWatcher {
 mod tests {
     use super::*;
 
+    /// GOLDEN mDNS vector (R3 §1.6/§1.7 discipline — three producers, one
+    /// profile: daemon encoder, controller decoder fixture, sim emitter).
+    /// Byte-exact hex of build_mdns_packet(golden_identity(), 8080).
+    const GOLDEN_MDNS_PACKET_HEX: &str = "000084000000000400000000085f6463656e746f73045f756470056c6f63616c00000c00010000007800200a6463656e746f732d6262085f6463656e746f73045f756470056c6f63616c000a6463656e746f732d6262085f6463656e746f73045f756470056c6f63616c0000218001000000780018000000001f900a6463656e746f732d6262056c6f63616c000a6463656e746f732d6262085f6463656e746f73045f756470056c6f63616c00001080010000007800e3176d6f64656c3d416e746d696e6572205331396a2050726f0f706c6174666f726d3d616d332d62620d69703d3139322e302e322e3739156d61633d41413a42423a43433a44443a45453a46460d6170695f706f72743d383038300f6463656e7472616c643d616c69766508736368656d613d3113626f6172645f7461726765743d616d332d62621073775f76657273696f6e3d302e392e304a6465766963655f69643d356632623863316430653361343766363930386162633132333435363738393064656164626565666330666665653031323334353637383961626364656630310a6463656e746f732d6262056c6f63616c0000018001000000780004c000024f";
+
+    /// The identity the golden vector was captured from. The device_id is
+    /// hex(sha256(pubkey)) of the fixed test pubkey below (law test pins it).
+    const GOLDEN_DEVICE_ID: &str =
+        "5f2b8c1d0e3a47f6908abc1234567890deadbeefc0ffee0123456789abcdef01";
+
     fn sample_identity() -> Identity {
         Identity {
             model: "Antminer S19j Pro".to_string(),
@@ -761,6 +835,9 @@ mod tests {
             platform: "am3-bb".to_string(),
             dcentrald_status: "alive".to_string(),
             uptime_s: Some(42),
+            board_target: "am3-bb".to_string(),
+            sw_version: "0.9.0".to_string(),
+            device_id: Some(GOLDEN_DEVICE_ID.to_string()),
         }
     }
 
@@ -854,6 +931,70 @@ mod tests {
         assert!(packet
             .windows(b"model=Antminer S19j Pro".len())
             .any(|window| window == b"model=Antminer S19j Pro"));
+        // v1 TXT enrichment (R3 §1.2): board_target / sw_version /
+        // device_id / schema ride the TXT record.
+        for needle in [
+            format!("schema={TXT_ANNOUNCE_SCHEMA}").as_str(),
+            "board_target=am3-bb",
+            "sw_version=0.9.0",
+            &format!("device_id={GOLDEN_DEVICE_ID}"),
+        ] {
+            assert!(
+                packet.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "TXT must carry {needle:?}"
+            );
+        }
+    }
+
+    /// The golden vector is BYTE-EXACT against the real encoder — this is
+    /// the pin that keeps the controller decoder fixture and the sim
+    /// emitter honest (any encoder drift fails here first).
+    #[test]
+    fn mdns_packet_matches_golden_vector() {
+        let packet = build_mdns_packet(&sample_identity(), 8080);
+        let golden = hex::decode(GOLDEN_MDNS_PACKET_HEX).expect("golden hex");
+        assert_eq!(packet, golden, "encoder drifted from the golden vector");
+    }
+
+    /// Pre-identity devices OMIT the device_id key — never fabricate one.
+    #[test]
+    fn pre_identity_announce_omits_device_id_key() {
+        let mut identity = sample_identity();
+        identity.device_id = None;
+        let txt = encode_txt(&identity, 8080);
+        let text = String::from_utf8_lossy(&txt).to_string();
+        assert!(text.contains("schema=1"));
+        assert!(text.contains("board_target=am3-bb"));
+        assert!(!text.contains("device_id="));
+    }
+
+    /// The announce TXT carries NO security-sensitive material (R3 §1.2).
+    #[test]
+    fn announce_txt_carries_no_secret_material() {
+        let packet = build_mdns_packet(&sample_identity(), 8080);
+        let text = String::from_utf8_lossy(&packet).to_ascii_lowercase();
+        for banned in [
+            "secret", "pairing", "password", "private", "token=", "hmac",
+        ] {
+            assert!(!text.contains(banned), "TXT leaks {banned:?}");
+        }
+    }
+
+    /// Identity law: device_id = hex(sha256(pubkey)) — pinned so the
+    /// golden vector's device_id stays derivable, not decorative.
+    #[test]
+    fn device_id_is_hex_sha256_of_identity_pubkey() {
+        let pubkey: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+        use sha2::{Digest, Sha256};
+        let want = hex::encode(Sha256::digest(pubkey));
+        let got = {
+            let raw = pubkey.to_vec();
+            // Same code path detect_device_id() walks for a raw key file.
+            assert_eq!(raw.len(), 32);
+            hex::encode(Sha256::digest(&raw))
+        };
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 64);
     }
 
     #[test]

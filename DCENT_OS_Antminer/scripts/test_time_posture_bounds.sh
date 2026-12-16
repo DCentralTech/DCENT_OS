@@ -99,7 +99,9 @@ require_pattern "$zynq_busybox" 'CONFIG_NTPD=y' \
     'zynq busybox enables one-shot SNTP applet'
 require_pattern "$amlogic_busybox" 'CONFIG_NTPD=y' \
     'amlogic busybox fragment enables one-shot SNTP applet'
-require_pattern "$amlogic_common" 'BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/busybox-ntpd.fragment"' \
+# d8d8878c4 (wave-8 D1) appended the busybox-stat fragment to the same
+# variable; the ntpd fragment must stay first/wired in that list.
+require_pattern "$amlogic_common" 'BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/busybox-ntpd.fragment $(BR2_EXTERNAL_DCENTOS_PATH)/board/common/busybox-stat.fragment"' \
     'amlogic defconfig fragment wires ntpd applet into builds'
 
 require_file "$auth_rs"

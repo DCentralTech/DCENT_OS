@@ -269,7 +269,7 @@ impl MeshSoloController {
     fn clear_epoch(&mut self) {
         self.current_job = None;
         self.current_work = None;
-        self.work_builder.reset_extranonce2();
+        self.work_builder.reset_extranonce2_for_solo();
     }
 
     /// Offer a mesh tip. Clock-free; ordering via [`tip_supersedes`] (height).
@@ -319,7 +319,10 @@ impl MeshSoloController {
             .ok_or(MeshSoloError::Build(SoloError::BadNbits))?;
         self.work_builder.set_version_mask(BIP320_VERSION_MASK);
         self.work_builder.set_difficulty(1.0);
-        let mut work = self.work_builder.next_work(&job);
+        let mut work = self
+            .work_builder
+            .next_work(&job)
+            .ok_or(MeshSoloError::Build(SoloError::ExtranonceExhausted))?;
         work.share_target = target;
         self.current_job = Some(job.clone());
         self.current_work = Some(work.clone());
@@ -336,6 +339,7 @@ impl MeshSoloController {
     ) -> Result<SoloBlockCandidate, MeshSoloError> {
         let work = self.current_work.as_ref().ok_or(MeshSoloError::NoWork)?;
         let share = ShareSubmission {
+            v1_work_epoch: None,
             job_id: work.job_id.clone(),
             extranonce2: work.extranonce2.clone(),
             ntime: format!("{:08x}", work.ntime),
@@ -586,6 +590,7 @@ mod tests {
         // Share claims first epoch's en2 while controller current is second —
         // reconstruction must still use share.en2 for coinbase/merkle.
         let share = ShareSubmission {
+            v1_work_epoch: None,
             job_id: e1.work.job_id.clone(),
             extranonce2: e1.work.extranonce2.clone(),
             ntime: format!("{:08x}", e1.work.ntime),
@@ -624,6 +629,7 @@ mod tests {
         c.admit_tip(tip(3));
         let epoch = c.next_work().unwrap();
         let share = ShareSubmission {
+            v1_work_epoch: None,
             job_id: "solo-regtest-999".into(),
             extranonce2: epoch.work.extranonce2.clone(),
             ntime: format!("{:08x}", epoch.work.ntime),

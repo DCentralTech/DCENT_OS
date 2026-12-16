@@ -3,21 +3,31 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
+import extract_am2_s17_kernel as held_boot
+from held_assets import held_root
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BUILDER = SCRIPT_DIR / "build_am2_s19jpro_sd_disk_image.sh"
 BAKED_CONFIG = (
     SCRIPT_DIR.parent / "dcentrald/configs/dcentrald_s19jpro_xil_baked_default.toml"
 )
+
+
+@functools.lru_cache(maxsize=1)
+def held_boot_files():
+    donor = held_root(SCRIPT_DIR.parents[2]) / "firmware-archive/braiins-os_am2-s17_sd.img"
+    held_boot.admit_donor(donor)
+    return held_boot._fat16_files(donor.read_bytes())
 
 
 class Am2S19jproSdBuilderHardeningTests(unittest.TestCase):
@@ -68,10 +78,13 @@ class Am2S19jproSdBuilderHardeningTests(unittest.TestCase):
         artifacts = root / "artifacts"
         artifacts.mkdir()
         values = {
-            "BOOT.bin": b"B" * 20_000,
+            "BOOT.bin": held_boot_files()["BOOT.BIN"],
+            "u-boot.img": held_boot_files()["U-BOOT.IMG"],
             "uImage": b"\x27\x05\x19\x56" + b"K" * 65_532,
             "devicetree.dtb": b"\xd0\x0d\xfe\xed" + b"D" * 60,
-            "system.bit": b"isolated-bitstream-input-fixture",
+            # A hash-bound filename is not fabric authority. Use the exact held
+            # compressed partition and exercise the production normalizer.
+            "system.bit": (held_root(SCRIPT_DIR.parents[2]) / "extractions/s19j/fpga_bitstream.bit").read_bytes(),
         }
         records: dict[str, object] = {}
         for name, value in values.items():
@@ -169,7 +182,7 @@ class Am2S19jproSdBuilderHardeningTests(unittest.TestCase):
             )
 
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("[mining] enabled='true'", result.stderr)
+            self.assertIn("[pool] url=", result.stderr)
             self.assertFalse(
                 (root / "output/sd_card_am2_s19jpro/dcentos-am2-s19jpro.img").exists()
             )

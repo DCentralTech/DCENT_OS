@@ -1,6 +1,6 @@
 //! S17-family BM1397 native AM2/Zynq runtime and retained pure wire helpers.
 //!
-//! Campaign `2026-08-27-antminer17-unlock-armada` (agent B1, 2026-08-27).
+//! Campaign `2026-08-27-antminer17-unlock-armada` (2026-08-27).
 //! The native lifecycle lives in `s17_native_runtime.rs`; factory EEPROM
 //! defaults and raw-source provenance live in `s17_factory_profile.rs` and
 //! .
@@ -62,6 +62,13 @@ use dcentrald_hal::platform::HardwareMutationGateOwner;
 mod native;
 pub(crate) use native::S17SafeOffEvidence;
 
+static CRASH_CUT: crate::native_crash_cut::NativeCrashCut =
+    crate::native_crash_cut::NativeCrashCut::new();
+
+pub(crate) fn panic_teardown() {
+    CRASH_CUT.panic_cut();
+}
+
 /// Dependency-free wire-dialect leaf (controller frames, APW9 law, executor,
 /// chain I/O seam, work ledger). R05 runtime lane moved the pure layer here so
 /// `tests/r05_*.rs` can `#[path]`-include the exact production implementation
@@ -76,7 +83,8 @@ pub(crate) use wire::{
     dspic_g2a_read_rail_frame, dspic_g2a_safe_off_frame, dspic_g2a_set_voltage_frame, framed_reply,
     next_bm1397_job_id, pic16_g2b_get_version_frame, pic16_g2b_heartbeat_frame,
     pic16_g2b_safe_off_frame, pic16_g2b_set_voltage_frame, register_read, register_write,
-    s17_pic_i2c_addr, work_queue_has_complete_frame_space, BM1397_JOB_HEADER, BM1397_JOB_PACKET_LEN,
+    s17_pic_i2c_addr, s17_ticket_difficulty, work_queue_has_complete_frame_space,
+    BM1397_JOB_HEADER, BM1397_JOB_PACKET_LEN,
     BM1397_MIDSTATE_SLOTS, ChainIo, REGISTER_WAIT, S17_APW9_DAC_SUBADDR, S17_APW9_I2C_ADDR,
     S17_BRING_UP_FREQ_MHZ, S17_BRING_UP_VOLTAGE_CV, S17_DEGRADED_DSPIC_FW,
     S17_EEPROM_WRITE_DENYLIST, S17_PIC16_LOADER_MODE_FW, S17_PIC_VOLTAGE_MAX_CV,
@@ -698,8 +706,12 @@ mod tests {
             let mut config: crate::config::DcentraldConfig = toml::from_str(text).unwrap();
             config.mining.model = Some(model.into());
             config.mining.serial_chip_count = Some(chips);
-            assert!(!config.mining.enabled);
+            assert!(
+                config.mining.enabled,
+                "A7 ships mining.enabled = true while blank pool keeps the image idle"
+            );
             assert!(!config.has_configured_pool());
+            assert!(!config.mining_start_enabled());
             config.validate().expect("idle image config");
             config.pool.url = "stratum+tcp://127.0.0.1:3333".into();
             config.pool.worker = "beta-test".into();
@@ -1199,8 +1211,11 @@ mod tests {
 
     #[test]
     fn nonce_chip_address_decoding_matches_the_driver() {
-        // nonce bits [24:17] carry the chip address (drivers/bm1397.rs).
-        let nonce = (0x2Au32 << 17) | 0x1234;
+        // nonce bits [21:14] carry the chip address (drivers/bm1397.rs; stock
+        // T17/S17e cgminer get_asic_id@23378 + S17 jig BHB07601_check_nonce:
+        // `(uint8)(nonce >> 14) / gChain_Asic_Interval`). Corrected 2026-10-11
+        // from the wrong S19-generation [24:17] field.
+        let nonce = (0x2Au32 << 14) | 0x1234;
         assert_eq!(bm1397_chip_addr_from_nonce(nonce), 0x2A);
         assert_eq!(bm1397_chip_index_from_nonce(nonce, 5), 8); // 42/5
         assert_eq!(bm1397_chip_index_from_nonce(nonce, 3), 14); // 42/3

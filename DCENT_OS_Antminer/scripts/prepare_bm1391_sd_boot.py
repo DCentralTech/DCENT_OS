@@ -16,12 +16,16 @@ import struct
 import subprocess
 import zlib
 
+from held_assets import held_root
+
 # These two helpers operate on Zynq PS device-tree properties and regular
 # pinned files. S15/T15 and C43 supply byte-identical Linux DTBs and kernels;
 # no C43 PL register layout, FPGA payload or mining recipe is imported.
 from prepare_c43_sd_image import add_native_watchdog, checked_input, fdt_properties
 
 TARGETS = ("am1-s15", "am1-t15")
+WORKSPACE = Path(__file__).resolve().parents[3]
+HELD_DONOR = Path("extractions/mskminers/s15-1.2.2-sd/bin")
 PINS = {
     "BOOT.bin": (2735664, "e6b85d66e226856203588794afb56da458716129852848c2c6069cb0ba84ab32"),
     "uImage": (4006832, "85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f"),
@@ -130,16 +134,26 @@ def boot_environment(target: str) -> dict[str, str]:
     }
 
 
+def held_boot_donor() -> Path:
+    """Locate the held input directory. Boot preparation verifies each pin."""
+    return held_root(WORKSPACE) / HELD_DONOR
+
+
 def prepare_boot(output: Path, donor: Path, target: str,
-                 mkimage: str = "mkimage", fdtput: str = "fdtput") -> dict:
+                 mkimage: str = "mkimage", fdtput: str = "fdtput", *, create_output: bool = False) -> dict:
     environment = boot_environment(target)
-    if output.is_symlink() or not output.is_dir() or any(output.iterdir()):
+    if create_output:
+        if os.path.lexists(output):
+            raise FileExistsError(f"boot output directory already exists: {output}")
+    elif output.is_symlink() or not output.is_dir() or any(output.iterdir()):
         raise ValueError("empty regular boot staging directory required")
     if donor.is_symlink() or not donor.is_dir():
         raise ValueError("regular donor directory required")
     held = {name: checked_input(donor / name, *pin) for name, pin in PINS.items()}
     payload = extract_fpga(held["BOOT.bin"])
     verify_kernel(held["uImage"])
+    if create_output:
+        output.mkdir(mode=0o700, parents=False, exist_ok=False)
     for name, data in held.items():
         (output / ("BOOT.BIN" if name == "BOOT.bin" else name)).write_bytes(data)
     (output / "devicetree-stock.dtb").write_bytes(held["devicetree.dtb"])
@@ -182,13 +196,14 @@ def prepare_boot(output: Path, donor: Path, target: str,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=TARGETS)
-    parser.add_argument("--donor", required=True, type=Path, help="directory containing the pinned resident BOOT/kernel/DTB")
+    parser.add_argument("--donor", type=Path,
+                        help="directory containing the pinned resident BOOT/kernel/DTB (defaults to held assets)")
     parser.add_argument("--output", required=True, type=Path, help="new private directory to create")
     parser.add_argument("--mkimage", default="mkimage")
     parser.add_argument("--fdtput", default="fdtput")
     args = parser.parse_args()
-    args.output.mkdir(mode=0o700, parents=False, exist_ok=False)
-    manifest = prepare_boot(args.output, args.donor, args.target, args.mkimage, args.fdtput)
+    manifest = prepare_boot(args.output, args.donor or held_boot_donor(), args.target,
+                            args.mkimage, args.fdtput, create_output=True)
     print(json.dumps(manifest, indent=2))
 
 

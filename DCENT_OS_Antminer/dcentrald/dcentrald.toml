@@ -19,11 +19,21 @@ protocol = "sv1"
 worker = ""
 password = "x"
 # Failover-robustness knobs (operator-settable since 2026-06-09; unset keeps
-# the shipped defaults shown below -- behavior byte-identical to prior builds):
+# the shipped defaults shown below):
 # primary_return_stability_secs = 900   # anti-flap cool-down before re-preferring the primary; 0 = legacy round-robin
-# no_notify_failover_secs = 300         # no new job for this long -> fail the session into failover; 0 = disabled
+# no_notify_failover_secs = 90          # no new job for this long -> fail the session into failover; 0 = disabled
+#                                        # FIX-H 2026-11-03: default 300 -> 90 (3x the ~30 s notify cadence; dead-pool
+#                                        # failover in the cgminer 45-90 s class, paired with TCP keepalive 45s/15sx3
+#                                        # on every pool socket). The old 300 remains selectable via this knob.
 # reject_rate_failover_pct = 0          # 0 = DISABLED (highest flap risk; opt-in, 1-100)
 # reject_rate_failover_min_samples = 100  # min post-handshake shares before reject-rate failover may act
+# Sub-1.0 share difficulties (wave 11, 2026-10-13): default/unset = false = any
+# pool difficulty <= 1.0 is clamped to the difficulty-1 target (byte-identical
+# to historical behavior). true = a sub-1.0 pool difficulty gates shares at its
+# TRUE fractional target floor(pdiff_1/d) — for pools that genuinely send
+# fractional difficulties to low-hashrate miners. See
+#  before enabling.
+# honor_fractional_difficulty = false
 
 [mining]
 # Home mining: 500 MHz keeps 3-chain S9 under 1000W
@@ -118,11 +128,10 @@ active = "standard"
 
 [autotuner]
 # Per-chip frequency auto-tuning (TABS algorithm)
-# DCENTos tunes all 63 chips in parallel in ~15 seconds
-# VNish takes 3-6 hours doing it one chip at a time
+# Experimental S9 opt-in is frequency-only.
 # 3s windows caused false "0 nonces" readings; 6s matches the crate default.
 # target_mode=efficiency is the home default.
-# Autotune is ON by default (operator decision 2026-09-01). Safety contract:
+# Autotune ships off by default (D19). Safety contract:
 # the tuner REFUSES to tune blind — every frequency/voltage step validates
 # against the variant's BoardDesc cut-ladder + published envelope BEFORE
 # execution, and variants with unknown/missing envelope datums surface
@@ -130,7 +139,7 @@ active = "standard"
 # profile until health + fans + temp-in-envelope (+ ExperimentalOptIn
 # operator ack) pass. Voltage autotune on am2 stays behind the
 # DCENT_AM2_VOLTAGE_AUTOTUNE live-safety fence.
-enabled = true
+enabled = false
 preset = "balanced_home"
 target_mode = "efficiency"       # hashrate | power | efficiency
 measurement_window_s = 6         # seconds per binary search step
@@ -176,7 +185,7 @@ end_hour = 7
 [mqtt]
 enabled = false                       # master switch for the MQTT publisher + subscriber
 broker = "mqtt://203.0.113.100:1883"  # broker URL (mqtt:// or mqtts://)
-topic_prefix = "dcentrald"            # base topic; entities live under <prefix>/<name>
+topic_prefix = ""                    # automatic dcentrald/<device-mac>; custom prefixes are preserved
 discovery = true                      # publish HA MQTT-discovery configs on connect
 # username = "homeassistant"          # optional broker credentials
 # password = "secret"
@@ -189,4 +198,8 @@ publish_interval_s = 10               # stats publish cadence (seconds)
 enabled = false
 url = "https://example.com/dcentos-hook"
 # events = ["mining_started", "pool_failover", "lucky_share", "share_milestone", "ota"]
-miner_name = "dcentos"                # label included in every payload
+# NOTE (config-robust lane 2026-10-13): `miner_name` is NOT a config key — the
+# payload label is derived from the hostname at dispatch (runtime/notifications).
+# The stale key made this shipped template UNPARSEABLE against the strict
+# schema (deny_unknown_fields); it is kept here, commented, as the drift record.
+# miner_name = "dcentos"

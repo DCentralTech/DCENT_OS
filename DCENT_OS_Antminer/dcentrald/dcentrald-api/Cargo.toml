@@ -102,6 +102,10 @@ async-trait = "0.1"
 # runner serializes the restore-to-stock RESTORE_LOCK + STATUS tests
 # without bespoke gate machinery.
 serial_test = "3"
+#  / P4 (R6 T3 telemetry): the golden grammar-parity test pins the
+# daemon's strict receipt envelope byte-identical to the sim device's
+# (same-workspace path dep; zero new crates.io entries).
+dcent-fleet-sim = { path = "../dcent-fleet-sim" }
 # W6.2 (2026-05-07): share-submission e2e regression test consumes
 # `dcentrald-stratum` public surface (already in `[dependencies]`) plus
 # a localhost mock pool and per-chip-family golden midstate fixtures.

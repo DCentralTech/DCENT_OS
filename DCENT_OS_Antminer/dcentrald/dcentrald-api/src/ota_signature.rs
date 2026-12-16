@@ -292,13 +292,15 @@ pub fn ota_signature_state_from(
 /// trust anchor actually exists.
 pub fn ota_signature_state() -> OtaSignatureState {
     let on_disk = Path::new(ON_DISK_RELEASE_KEY_PATH).is_file();
-    ota_signature_state_from(compiled_public_key_hex().is_some(), on_disk)
+    // A2: a pin that is SET but malformed must not count as a trust anchor —
+    // the honest state is then on-disk-only (or inert), never a claim.
+    ota_signature_state_from(compiled_public_key_hexes().is_some(), on_disk)
 }
 
 /// The honest `keyId` to surface: the compiled key id when a key is actually
 /// pinned, otherwise `None`. NEVER claims a key id when OTA is inert.
 pub fn honest_key_id() -> Option<&'static str> {
-    if compiled_public_key_hex().is_some() {
+    if compiled_public_key_hexes().is_some() {
         compiled_key_id()
     } else {
         None
@@ -306,8 +308,41 @@ pub fn honest_key_id() -> Option<&'static str> {
 }
 
 /// Compile-time pinned public key (hex). None when no key was pinned.
+///
+/// ADV-OTA-1: this is the RAW build-time value and may be a bounded
+/// comma-list (the A2 rotation shape). Verification sites must use
+/// [`compiled_public_key_hexes`] — a comma-list handed to a single-key
+/// decoder fails closed on the comma and disables package verification
+/// exactly during a rotation release.
 pub fn compiled_public_key_hex() -> Option<&'static str> {
     option_env!("DCENT_OTA_PUBLIC_KEY_HEX")
+}
+
+/// A2 (round-5 v2 revision, ADV-OTA-1): the OTA pin may carry a BOUNDED
+/// ORDERED KEY LIST ("current,previous") so a key rotation ships one release
+/// of overlap instead of a reflash. A single hex value remains exactly
+/// today's behavior. The list is bounded at 2 and every entry must be
+/// non-empty; anything unparsable fails closed exactly like a bad single
+/// pin (the build-side `build_identity` bit-8 law refuses to ship such a
+/// build in the first place).
+pub fn compiled_public_key_hexes() -> Option<Vec<&'static str>> {
+    split_bounded_key_hex_list(compiled_public_key_hex()?)
+}
+
+/// The bounded key-list shape law shared by the OTA pin, the manifest pin
+/// and the runtime-image pin: comma-separated, each entry trimmed, 1..=2
+/// entries, none empty. `None` = malformed (fail closed); the caller
+/// distinguishes "env unset" (its own `Option`) from "set but malformed"
+/// (this returning `None`).
+pub(crate) fn split_bounded_key_hex_list(raw: &str) -> Option<Vec<&str>> {
+    let entries: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if entries.is_empty() || entries.len() > 2 {
+        return None; // bounded ordered list; fail closed on shape drift
+    }
+    if entries.iter().any(|entry| entry.is_empty()) {
+        return None;
+    }
+    Some(entries)
 }
 
 fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
@@ -345,6 +380,11 @@ pub fn canonical_message(
 /// compile-time-pinned public key.
 ///
 /// Returns `Err` if no public key was pinned at build time.
+///
+/// A2 (ADV-OTA-1 family): the pin is the bounded rotation comma-list — the
+/// signature verifies if ANY listed key verifies (ordered, first success
+/// wins), mirroring the feed/package try-lists. An entry that fails to
+/// decode is a build defect and refuses hard (never skipped).
 pub fn verify_signed_metadata(
     board_target: &str,
     version: &str,
@@ -353,7 +393,32 @@ pub fn verify_signed_metadata(
     key_id: &str,
     signature_hex: &str,
 ) -> Result<(), String> {
-    let public_key_hex = compiled_public_key_hex()
+    let public_key_hexes = compiled_public_key_hexes()
+        .ok_or_else(|| "No OTA public key compiled into this firmware build".to_string())?;
+    verify_signed_metadata_with_hexes(
+        board_target,
+        version,
+        payload_size,
+        payload_sha256,
+        key_id,
+        signature_hex,
+        Some(&public_key_hexes),
+    )
+}
+
+/// The signed-metadata verify with an explicit pin list so host tests can
+/// drive the rotation shape without a build-time env var. `None` models
+/// "no pin compiled" (the honest inert refusal).
+fn verify_signed_metadata_with_hexes(
+    board_target: &str,
+    version: &str,
+    payload_size: usize,
+    payload_sha256: &str,
+    key_id: &str,
+    signature_hex: &str,
+    public_key_hexes: Option<&[&str]>,
+) -> Result<(), String> {
+    let public_key_hexes = public_key_hexes
         .ok_or_else(|| "No OTA public key compiled into this firmware build".to_string())?;
     if let Some(compiled_key_id) = compiled_key_id() {
         if compiled_key_id != key_id {
@@ -363,19 +428,36 @@ pub fn verify_signed_metadata(
             ));
         }
     }
-    let public_key_bytes = decode_hex(public_key_hex)?;
-    let public_key_array: [u8; 32] = public_key_bytes
-        .try_into()
-        .map_err(|_| "OTA public key must decode to 32 bytes".to_string())?;
-    let verifying_key = VerifyingKey::from_bytes(&public_key_array)
-        .map_err(|e| format!("Invalid OTA public key: {}", e))?;
+    // Decode the WHOLE list up front: any undecodable entry is a build
+    // defect, not a signature miss (the bounded-list law shared with
+    // `admit_embedded_release_key_with`).
+    let mut verifying_keys = Vec::with_capacity(public_key_hexes.len());
+    for public_key_hex in public_key_hexes {
+        let public_key_bytes = decode_hex(public_key_hex)?;
+        let public_key_array: [u8; 32] = public_key_bytes
+            .try_into()
+            .map_err(|_| "OTA public key must decode to 32 bytes".to_string())?;
+        verifying_keys.push(
+            VerifyingKey::from_bytes(&public_key_array)
+                .map_err(|e| format!("Invalid OTA public key: {}", e))?,
+        );
+    }
     let signature_bytes = decode_hex(signature_hex)?;
     let signature = Signature::try_from(signature_bytes.as_slice())
         .map_err(|e| format!("Invalid OTA signature: {}", e))?;
     let message = canonical_message(board_target, version, payload_size, payload_sha256);
-    verifying_key
-        .verify(message.as_bytes(), &signature)
-        .map_err(|e| format!("OTA signature verification failed: {}", e))
+    if verifying_keys
+        .iter()
+        .any(|verifying_key| verifying_key.verify(message.as_bytes(), &signature).is_ok())
+    {
+        Ok(())
+    } else {
+        Err(
+            "OTA signature verification failed: the signature matches no key in the \
+             pinned OTA key list"
+                .to_string(),
+        )
+    }
 }
 
 /// Lower-level helper: verify raw bytes with an explicit public key. Used by
@@ -549,9 +631,11 @@ impl SysupgradeBundle {
 
 /// Admit the exact running board target to the public browser update API.
 ///
-/// Laboratory-only writers remain accessible through their explicit guarded
-/// workflows; this public endpoint is restricted to production/public-beta,
-/// redundant-slot Zynq sysupgrade policies.
+/// Admits all `PublicBeta` / `Production` targets with an implemented
+/// sysupgrade writer (Zynq UBI A/B, 6-MTD Amlogic rootfs-window, 7-MTD Amlogic
+/// UBIFS `nvdata`, and CV1835 reversible `/nvdata` / `p3` overlay). Ed25519
+/// signature verification, exact `board_target` binding, and active-media
+/// `ota-storage` checks remain strictly enforced on every upload.
 pub fn require_public_update_policy(board_target: &str) -> Result<&'static BoardDesc, String> {
     let descriptor = BoardDesc::lookup(board_target)
         .ok_or_else(|| format!("OTA policy: unknown canonical board target '{board_target}'"))?;
@@ -565,12 +649,11 @@ pub fn require_public_update_policy(board_target: &str) -> Result<&'static Board
             "OTA policy: target '{board_target}' is not authorized for public persistent updates"
         ));
     }
-    if policy.storage_topology != StorageTopology::RedundantSlots
-        || policy.update_mechanism != UpdateMechanism::ZynqUbiFwSetenv
+    if !policy.update_mechanism.supports_sysupgrade()
         || policy.artifact_kind != ArtifactKind::SysupgradeBundle
     {
         return Err(format!(
-            "OTA policy: target '{board_target}' is not a redundant-slot Zynq sysupgrade target"
+            "OTA policy: target '{board_target}' does not carry an admitted sysupgrade writer"
         ));
     }
     Ok(descriptor)
@@ -1368,38 +1451,13 @@ fn verify_sysupgrade_extracted_bundle(
     )?;
     let embedded_key_bytes = strip_pem_if_present(&embedded_key_bytes);
 
-    // (Optional) compare the embedded key against an on-disk pin.
-    if let Some(pinned_path) = pinned_release_key_path {
-        if pinned_path.is_file() {
-            let pinned_bytes = std::fs::read(pinned_path).map_err(|e| {
-                format!(
-                    "OTA bundle: failed to read pinned release key '{}': {}",
-                    pinned_path.display(),
-                    e
-                )
-            })?;
-            let pinned_bytes = strip_pem_if_present(&pinned_bytes);
-            if pinned_bytes != embedded_key_bytes {
-                return Err(
-                    "OTA bundle: embedded release_ed25519.pub does not match pinned \
-                     /etc/dcentos/release_ed25519.pub — rejecting bundle"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    // Compare the embedded key against the compile-time pin (if any).
-    if let Some(compiled_hex) = compiled_public_key_hex() {
-        let compiled_bytes = decode_hex(compiled_hex)?;
-        if compiled_bytes != embedded_key_bytes {
-            return Err(
-                "OTA bundle: embedded release_ed25519.pub does not match the OTA \
-                 public key compiled into this firmware build — rejecting bundle"
-                    .to_string(),
-            );
-        }
-    }
+    // (ADV-OTA-1) The try-list admission law: every PRESENT trust anchor
+    // (the possibly-two-block on-disk PEM pin, the bounded comma-list
+    // compile-time pin) must independently admit the embedded key. Kept as
+    // an early check here so a key mismatch refuses before the manifest and
+    // signature bytes are even read; `verify_sysupgrade_signature_bytes`
+    // re-runs the same law at its own choke point.
+    admit_embedded_release_key(&embedded_key_bytes, pinned_release_key_path)?;
 
     // Verify Ed25519 signature over raw manifest bytes (matches the shell
     // sysupgrade's `openssl pkeyutl -verify -rawin` invocation).
@@ -2283,13 +2341,50 @@ fn parse_tar_octal(bytes: &[u8]) -> Result<u64, String> {
         .map_err(|e| format!("OTA bundle tar entry has invalid size '{}': {}", text, e))
 }
 
-fn verify_sysupgrade_signature_bytes(
-    manifest_bytes: &[u8],
-    signature_bytes: &[u8],
+/// ADV-OTA-1 (A2, round-5 v2 revision): the package-side try-list admission
+/// law — the device-side completion of the registry rotation design.
+///
+/// The embedded `release_ed25519.pub` is ONE key (the package's signing
+/// key). It is admitted when every PRESENT trust anchor independently
+/// admits it, tried in order (first match wins), mirroring
+/// `channel_feed::verify`'s try-list law on the feed side:
+///
+/// - the on-disk `/etc/dcentos/release_ed25519.pub` — now the
+///   registry-composed possibly-TWO-block PEM (current first, previous
+///   second). Admission = membership in the parsed anchor keys. ALL blocks
+///   must parse; one bad block refuses the whole anchor (never silently
+///   drops a key from trust).
+/// - the compiled `DCENT_OTA_PUBLIC_KEY_HEX` pin — now the bounded
+///   comma-list (current,previous). Admission = membership. A pin that is
+///   SET but not a well-formed bounded list is a build defect and refuses
+///   hard; it never silently degrades to anchor-only trust.
+///
+/// At least one anchor must be present (the fail-closed no-anchor law).
+/// During the rotation overlap window an old-key-signed package still
+/// verifies on try-list firmware — the split-brain where the feed verifies
+/// under the previous key but the package is refused is closed.
+fn admit_embedded_release_key(
     embedded_key_bytes: &[u8],
     pinned_release_key_path: Option<&Path>,
 ) -> Result<(), String> {
-    let embedded_key_bytes = strip_pem_if_present(embedded_key_bytes);
+    admit_embedded_release_key_with(embedded_key_bytes, pinned_release_key_path, {
+        if compiled_public_key_hex().is_some() {
+            Some(compiled_public_key_hexes())
+        } else {
+            None
+        }
+    })
+}
+
+/// The admission law with an explicit compiled-pin state so host tests can
+/// drive rotation lists without a build-time env var. `compiled_hexes`:
+/// `None` = no pin compiled; `Some(None)` = pin set but MALFORMED (refuse);
+/// `Some(Some(list))` = the bounded ordered try-list.
+fn admit_embedded_release_key_with(
+    embedded_key_bytes: &[u8],
+    pinned_release_key_path: Option<&Path>,
+    compiled_hexes: Option<Option<Vec<&str>>>,
+) -> Result<(), String> {
     let mut trust_anchor_found = false;
 
     if let Some(pinned_path) = pinned_release_key_path {
@@ -2301,9 +2396,18 @@ fn verify_sysupgrade_signature_bytes(
                     e
                 )
             })?;
-            let pinned_bytes = strip_pem_if_present(&pinned_bytes);
+            let anchor_keys = parse_release_anchor_keys(&pinned_bytes).map_err(|error| {
+                format!(
+                    "OTA bundle: pinned release key '{}' is not a valid release anchor: {}",
+                    pinned_path.display(),
+                    error
+                )
+            })?;
             trust_anchor_found = true;
-            if pinned_bytes != embedded_key_bytes {
+            if !anchor_keys
+                .iter()
+                .any(|key| key.as_slice() == embedded_key_bytes)
+            {
                 return Err(
                     "OTA bundle: embedded release_ed25519.pub does not match pinned \
                      /etc/dcentos/release_ed25519.pub - rejecting bundle"
@@ -2313,12 +2417,30 @@ fn verify_sysupgrade_signature_bytes(
         }
     }
 
-    if let Some(compiled_hex) = compiled_public_key_hex() {
-        let compiled_bytes = decode_hex(compiled_hex)?;
+    if let Some(list_state) = compiled_hexes {
+        let compiled_hexes = list_state.ok_or_else(|| {
+            "OTA bundle: DCENT_OTA_PUBLIC_KEY_HEX is set but is not a valid bounded \
+             (1-2 key) comma-list - rejecting bundle"
+                .to_string()
+        })?;
         trust_anchor_found = true;
-        if compiled_bytes != embedded_key_bytes {
+        let mut admitted = false;
+        for compiled_hex in compiled_hexes {
+            // A bad pinned key is a build defect, not a signature miss.
+            let compiled_bytes = decode_hex(compiled_hex).map_err(|error| {
+                format!(
+                    "OTA bundle: DCENT_OTA_PUBLIC_KEY_HEX entry failed to decode: {}",
+                    error
+                )
+            })?;
+            if compiled_bytes == embedded_key_bytes {
+                admitted = true;
+                break; // ordered try-list; first match wins
+            }
+        }
+        if !admitted {
             return Err(
-                "OTA bundle: embedded release_ed25519.pub does not match the OTA \
+                "OTA bundle: embedded release_ed25519.pub does not match any OTA \
                  public key compiled into this firmware build - rejecting bundle"
                     .to_string(),
             );
@@ -2332,6 +2454,100 @@ fn verify_sysupgrade_signature_bytes(
                 .to_string(),
         );
     }
+
+    Ok(())
+}
+
+/// Parse the on-disk release anchor into its ordered key list (A2): either
+/// the raw 32-byte single key (the legacy shape) or the registry-composed
+/// PEM with 1..=2 `PUBLIC KEY` blocks (current first, previous second).
+/// Every block must base64-decode to at least the 32 raw key bytes (the
+/// trailing 32 of the RFC 8410 SubjectPublicKeyInfo DER, matching how the
+/// capsule composes it and `strip_pem_if_present` strips it); duplicate
+/// keys, more than two blocks, an unterminated block, or non-whitespace
+/// content outside the blocks are ALL refused — a malformed anchor never
+/// silently drops or adds trust.
+fn parse_release_anchor_keys(input: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    const MAX_ANCHOR_KEYS: usize = 2;
+    let text = match std::str::from_utf8(input) {
+        Ok(text) => text,
+        Err(_) => {
+            // Binary anchor: the legacy raw single key.
+            if input.len() == 32 {
+                return Ok(vec![input.to_vec()]);
+            }
+            return Err("raw anchor is not exactly 32 bytes".to_string());
+        }
+    };
+    if !text.contains("-----BEGIN PUBLIC KEY-----") {
+        // Text but not PEM: the legacy raw single key spelled as text bytes.
+        if input.len() == 32 {
+            return Ok(vec![input.to_vec()]);
+        }
+        return Err("anchor is neither PEM nor exactly 32 raw bytes".to_string());
+    }
+
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut body = String::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "-----BEGIN PUBLIC KEY-----" {
+            if in_block {
+                return Err("PEM anchor has a BEGIN marker inside a block".to_string());
+            }
+            in_block = true;
+            body.clear();
+        } else if line == "-----END PUBLIC KEY-----" {
+            if !in_block {
+                return Err("PEM anchor has an END marker outside a block".to_string());
+            }
+            if body.is_empty() {
+                return Err("PEM anchor has an empty block".to_string());
+            }
+            let decoded = decode_base64(&body)
+                .map_err(|error| format!("PEM anchor block is not valid base64: {error}"))?;
+            if decoded.len() < 32 {
+                return Err("PEM anchor block decodes to under 32 key bytes".to_string());
+            }
+            let key = decoded[decoded.len() - 32..].to_vec();
+            if keys.iter().any(|existing| *existing == key) {
+                return Err("PEM anchor contains a duplicate key".to_string());
+            }
+            keys.push(key);
+            in_block = false;
+            body.clear();
+        } else if in_block {
+            body.push_str(line);
+        } else if !line.is_empty() {
+            return Err("PEM anchor has non-block content between blocks".to_string());
+        }
+    }
+    if in_block {
+        return Err("PEM anchor ends inside an unterminated block".to_string());
+    }
+    if keys.is_empty() {
+        return Err("PEM anchor contains no PUBLIC KEY block".to_string());
+    }
+    if keys.len() > MAX_ANCHOR_KEYS {
+        return Err(format!(
+            "PEM anchor is bounded at {MAX_ANCHOR_KEYS} keys; found {}",
+            keys.len()
+        ));
+    }
+    Ok(keys)
+}
+
+fn verify_sysupgrade_signature_bytes(
+    manifest_bytes: &[u8],
+    signature_bytes: &[u8],
+    embedded_key_bytes: &[u8],
+    pinned_release_key_path: Option<&Path>,
+) -> Result<(), String> {
+    let embedded_key_bytes = strip_pem_if_present(embedded_key_bytes);
+    // ADV-OTA-1: the try-list admission law (every present anchor must
+    // admit the embedded key; at least one anchor must exist).
+    admit_embedded_release_key(&embedded_key_bytes, pinned_release_key_path)?;
 
     // ADDITIVE two-level PKI (W8 GROUP C, 2026-06-02). The embedded
     // `release_ed25519.pub` (just matched against the trust anchor) is the
@@ -2455,17 +2671,27 @@ pub fn compiled_manifest_public_key_hex() -> Option<&'static str> {
     option_env!("DCENT_MANIFEST_PUBLIC_KEY_HEX")
 }
 
+/// A2 (round-5 v2 revision): the compiled pin may carry a BOUNDED ORDERED
+/// KEY LIST ("current,previous") so a key rotation ships one release of
+/// overlap instead of a reflash. A single hex value remains exactly
+/// today's behavior. The list is bounded at 2 and every entry must parse;
+/// anything unparsable fails closed exactly like a bad single pin.
+pub fn compiled_manifest_public_key_hexes() -> Option<Vec<&'static str>> {
+    split_bounded_key_hex_list(compiled_manifest_public_key_hex()?)
+}
+
 /// Verify an Ed25519 signature over the raw manifest bytes using the
-/// compile-time-pinned manifest public key.
+/// compile-time-pinned manifest public key (try-list: ordered, first
+/// success wins — the rotation overlap window).
 ///
 /// Returns `Err` when:
 /// - `manifest_signature_required()` is false (no key was pinned). Callers
 ///   should check this first — it's a hard error here so a caller that
 ///   forgets the gate doesn't silently accept any input.
-/// - Pinned key fails to hex-decode or doesn't fit a 32-byte ed25519
-///   verifying key.
+/// - The pinned list fails to hex-decode or an entry doesn't fit a
+///   32-byte ed25519 verifying key.
 /// - Signature bytes don't fit a 64-byte ed25519 signature.
-/// - The signature does not verify against the pinned key over the
+/// - The signature does not verify against ANY pinned key over the
 ///   provided manifest bytes.
 ///
 /// The caller (`routes::restore_to_stock::lookup_in_stock_manifest`) gates
@@ -2477,16 +2703,26 @@ pub fn verify_manifest_signature(
     manifest_bytes: &[u8],
     signature_bytes: &[u8],
 ) -> Result<(), String> {
-    let public_key_hex = compiled_manifest_public_key_hex().ok_or_else(|| {
-        "No manifest public key compiled into this firmware build (DCENT_MANIFEST_PUBLIC_KEY_HEX unset)"
+    let public_keys_hex = compiled_manifest_public_key_hexes().ok_or_else(|| {
+        "No valid manifest public key list compiled into this firmware build (DCENT_MANIFEST_PUBLIC_KEY_HEX unset or malformed)"
             .to_string()
     })?;
-    let public_key_bytes = decode_hex(public_key_hex)?;
-    verify_manifest_signature_with_explicit_pubkey(
-        manifest_bytes,
-        signature_bytes,
-        &public_key_bytes,
-    )
+    let mut last_error = String::new();
+    for public_key_hex in public_keys_hex {
+        let public_key_bytes = match decode_hex(public_key_hex) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(error), // a bad pinned key is a build defect, not a signature miss
+        };
+        match verify_manifest_signature_with_explicit_pubkey(
+            manifest_bytes,
+            signature_bytes,
+            &public_key_bytes,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 /// Test-only friendly helper: verify with an explicit pubkey passed as a
@@ -3872,19 +4108,20 @@ pub(crate) mod tests {
 
     #[test]
     fn public_update_policy_is_exact_and_excludes_lab_and_offline_targets() {
-        assert_eq!(
-            require_public_update_policy("am1-s9")
-                .expect("S9 public beta policy")
-                .board_target,
-            "am1-s9"
-        );
-        let am2 = require_public_update_policy("am2-s19j").expect("AM2 S19j public update policy");
-        assert_eq!(am2.board_target, "am2-s19j");
-        assert!(
-            !am2.public_beta_install() && !am2.product_install_allowed(),
-            "AM2 public update authority must not become vendor-source first-install authority"
-        );
-        for denied in ["am2-s19pro", "cv1835-s19jpro", "unknown"] {
+        for promoted in ["am1-s9", "am2-s19j", "am2-s19pro", "cv1835-s19jpro"] {
+            let desc = require_public_update_policy(promoted)
+                .unwrap_or_else(|e| panic!("{promoted} public beta policy: {e}"));
+            assert_eq!(desc.board_target, promoted);
+            assert!(desc.public_beta_install(), "{promoted}");
+        }
+        for denied in [
+            "am2-s19i",
+            "am2-s19pro-hydro-120",
+            "amlogic-s21plus",
+            "bcb100-s19jpro",
+            "cv1835-u3s19xph",
+            "unknown",
+        ] {
             assert!(
                 require_public_update_policy(denied).is_err(),
                 "{denied} must not acquire browser OTA authority"
@@ -4851,6 +5088,450 @@ pub(crate) mod tests {
         );
     }
 
+    // ── ADV-OTA-1 (A2 device side): the rotation try-list on the package
+    // verify — the bounded comma-list pin, the multi-block PEM anchor, and
+    // the split-brain closure: an old-key-signed package verifies during
+    // the overlap window (the feed side already landed its try-list law;
+    // these pin the package side and the anchor shape). ─────────────────
+
+    /// Compose an anchor PEM block EXACTLY as the release capsule does
+    /// (build_release_capsule.sh): RFC 8410 SubjectPublicKeyInfo DER
+    /// (`302a300506032b6570032100 || raw 32-byte key`), base64-wrapped.
+    fn spki_pem_block(key: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut der = Vec::with_capacity(44);
+        der.extend_from_slice(&[
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ]);
+        der.extend_from_slice(key);
+        let mut b64 = String::new();
+        for chunk in der.chunks(3) {
+            let bytes = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[2] as u32;
+            b64.push(ALPHABET[(n >> 18) as usize & 0x3f] as char);
+            b64.push(ALPHABET[(n >> 12) as usize & 0x3f] as char);
+            b64.push(if chunk.len() > 1 {
+                ALPHABET[(n >> 6) as usize & 0x3f] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                ALPHABET[n as usize & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        format!("-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n")
+    }
+
+    #[test]
+    fn a2_bounded_key_list_shape_law() {
+        let hex_a = "11".repeat(32);
+        let hex_b = "22".repeat(32);
+        // A single key is exactly today's pin.
+        assert_eq!(
+            split_bounded_key_hex_list(&hex_a).unwrap(),
+            vec![hex_a.as_str()]
+        );
+        // The rotation list is bounded at 2, comma-separated, trimmed.
+        assert_eq!(
+            split_bounded_key_hex_list(&format!("{hex_a}, {hex_b}")).unwrap(),
+            vec![hex_a.as_str(), hex_b.as_str()]
+        );
+        // Anything else fails closed (a malformed pin must never verify).
+        assert!(
+            split_bounded_key_hex_list(&format!("{hex_a},{hex_b},{hex_a}")).is_none(),
+            "the list is bounded at 2"
+        );
+        assert!(
+            split_bounded_key_hex_list(&format!("{hex_a},")).is_none(),
+            "no empty entry"
+        );
+        assert!(split_bounded_key_hex_list(" ").is_none(), "no blank entry");
+        assert!(split_bounded_key_hex_list("").is_none(), "no empty list");
+    }
+
+    #[test]
+    fn a2_anchor_parser_multi_block_law() {
+        let current = SigningKey::from_bytes(&[1u8; 32]);
+        let previous = SigningKey::from_bytes(&[2u8; 32]);
+        let current_bytes = current.verifying_key().to_bytes();
+        let previous_bytes = previous.verifying_key().to_bytes();
+
+        // The registry-composed two-block anchor: ordered, both keys parse.
+        let anchor = format!(
+            "{}{}",
+            spki_pem_block(&current_bytes),
+            spki_pem_block(&previous_bytes)
+        );
+        assert_eq!(
+            parse_release_anchor_keys(anchor.as_bytes()).unwrap(),
+            vec![current_bytes.to_vec(), previous_bytes.to_vec()]
+        );
+        // A single-block anchor equals the legacy single-strip bytes.
+        let single = spki_pem_block(&current_bytes);
+        assert_eq!(
+            parse_release_anchor_keys(single.as_bytes()).unwrap(),
+            vec![strip_pem_if_present(single.as_bytes())]
+        );
+        // The legacy raw 32-byte anchor still parses as one key.
+        assert_eq!(
+            parse_release_anchor_keys(&current_bytes).unwrap(),
+            vec![current_bytes.to_vec()]
+        );
+
+        // Fail-closed shape refusals — a malformed anchor never quietly
+        // drops or adds trust.
+        let third = spki_pem_block(
+            &SigningKey::from_bytes(&[3u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        assert!(
+            parse_release_anchor_keys(format!("{anchor}{third}").as_bytes()).is_err(),
+            "bounded at 2 blocks"
+        );
+        assert!(
+            parse_release_anchor_keys(
+                format!(
+                    "{}{}",
+                    spki_pem_block(&current_bytes),
+                    spki_pem_block(&current_bytes)
+                )
+                .as_bytes()
+            )
+            .is_err(),
+            "duplicate keys refuse"
+        );
+        assert!(
+            parse_release_anchor_keys(b"-----BEGIN PUBLIC KEY-----\nQUJD\n".as_slice()).is_err(),
+            "unterminated block refuses"
+        );
+        assert!(
+            parse_release_anchor_keys(
+                b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n".as_slice()
+            )
+            .is_err(),
+            "a body decoding to under 32 key bytes refuses"
+        );
+        assert!(
+            parse_release_anchor_keys(
+                format!(
+                    "{}stray content between blocks\n{}",
+                    spki_pem_block(&current_bytes),
+                    spki_pem_block(&previous_bytes)
+                )
+                .as_bytes()
+            )
+            .is_err(),
+            "non-block content refuses"
+        );
+        assert!(
+            parse_release_anchor_keys(&[7u8; 31]).is_err(),
+            "raw anchors must be exactly 32 bytes"
+        );
+        assert!(
+            parse_release_anchor_keys(b"-----END PUBLIC KEY-----\n".as_slice()).is_err(),
+            "an END marker without a BEGIN refuses"
+        );
+    }
+
+    #[test]
+    fn a2_rotation_overlap_old_key_package_verifies_under_two_block_anchor() {
+        // THE overlap window: firmware shipped the two-block anchor
+        // (current first, previous second) while the package was signed by
+        // the PREVIOUS key. The old single-key law refused (embedded key !=
+        // the single anchor bytes); the try-list law accepts, mirroring the
+        // feed side — discovery and the package itself now agree.
+        let scratch = ota_scratch_dir("a2-overlap");
+        let previous = SigningKey::from_bytes(&[5u8; 32]);
+        let current = SigningKey::from_bytes(&[6u8; 32]);
+        let embedded_pub = previous.verifying_key().to_bytes();
+        // The manifest declares the EMBEDDED (previous) key as its
+        // verification_key payload — a fully-valid package whose only
+        // "old" property is the signing key.
+        let manifest = manifest_with_standard_payloads_and_key(
+            br#"{"board_target":"am1-s9","version":"0.20.1"}"#,
+            &embedded_pub,
+        );
+        let sig = previous.sign(&manifest).to_bytes();
+        let tar_bytes = build_sysupgrade_tar_bytes(&manifest, Some(&sig), Some(&embedded_pub));
+        let tar_path = scratch.join("overlap.tar");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let anchor_path = scratch.join("release_ed25519.pub");
+        std::fs::write(
+            &anchor_path,
+            format!(
+                "{}{}",
+                spki_pem_block(&current.verifying_key().to_bytes()),
+                spki_pem_block(&embedded_pub)
+            ),
+        )
+        .unwrap();
+
+        let res = verify_sysupgrade_bundle(&tar_path, false, Some(&anchor_path));
+        std::fs::remove_dir_all(&scratch).ok();
+        assert!(
+            res.is_ok(),
+            "old-key-signed package must verify during the rotation window: {res:?}"
+        );
+    }
+
+    #[test]
+    fn a2_two_block_anchor_rejects_third_key() {
+        // The try-list is bounded trust, not open trust: an embedded key
+        // that is in NEITHER anchor block refuses.
+        let scratch = ota_scratch_dir("a2-third");
+        let signing = SigningKey::from_bytes(&[5u8; 32]);
+        let current = SigningKey::from_bytes(&[6u8; 32]);
+        let embedded_pub = signing.verifying_key().to_bytes();
+        // Otherwise fully valid: the refusal must be the trust refusal and
+        // nothing else.
+        let manifest = manifest_with_standard_payloads_and_key(
+            br#"{"board_target":"am1-s9","version":"0.20.1"}"#,
+            &embedded_pub,
+        );
+        let sig = signing.sign(&manifest).to_bytes();
+        let tar_bytes = build_sysupgrade_tar_bytes(&manifest, Some(&sig), Some(&embedded_pub));
+        let tar_path = scratch.join("third.tar");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let anchor_path = scratch.join("release_ed25519.pub");
+        std::fs::write(
+            &anchor_path,
+            format!(
+                "{}{}",
+                spki_pem_block(&current.verifying_key().to_bytes()),
+                spki_pem_block(
+                    &SigningKey::from_bytes(&[7u8; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                )
+            ),
+        )
+        .unwrap();
+
+        let err = verify_sysupgrade_bundle(&tar_path, false, Some(&anchor_path))
+            .expect_err("a third key must not be admitted");
+        std::fs::remove_dir_all(&scratch).ok();
+        assert!(
+            err.contains("does not match pinned"),
+            "expected pin-mismatch rejection, err = {err}"
+        );
+    }
+
+    #[test]
+    fn a2_malformed_anchor_refuses_hard() {
+        // One corrupt block refuses the WHOLE anchor — never a silent
+        // trust-drop to the surviving block.
+        let scratch = ota_scratch_dir("a2-corrupt-anchor");
+        let signing = SigningKey::from_bytes(&[5u8; 32]);
+        let embedded_pub = signing.verifying_key().to_bytes();
+        let manifest = manifest_with_standard_payloads_and_key(
+            br#"{"board_target":"am1-s9","version":"0.20.1"}"#,
+            &embedded_pub,
+        );
+        let sig = signing.sign(&manifest).to_bytes();
+        let tar_bytes = build_sysupgrade_tar_bytes(&manifest, Some(&sig), Some(&embedded_pub));
+        let tar_path = scratch.join("corrupt-anchor.tar");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let anchor_path = scratch.join("release_ed25519.pub");
+        std::fs::write(
+            &anchor_path,
+            format!(
+                "{}-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
+                spki_pem_block(&embedded_pub)
+            ),
+        )
+        .unwrap();
+
+        let err = verify_sysupgrade_bundle(&tar_path, false, Some(&anchor_path))
+            .expect_err("a corrupt anchor block must refuse the bundle");
+        std::fs::remove_dir_all(&scratch).ok();
+        assert!(
+            err.contains("not a valid release anchor"),
+            "expected malformed-anchor rejection, err = {err}"
+        );
+    }
+
+    #[test]
+    fn a2_compiled_try_list_membership_law() {
+        // The compiled-pin side of the admission law, driven with explicit
+        // pins (host builds compile no DCENT_OTA_PUBLIC_KEY_HEX).
+        let current = hex::encode(
+            SigningKey::from_bytes(&[6u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let previous = hex::encode(
+            SigningKey::from_bytes(&[5u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let previous_bytes = SigningKey::from_bytes(&[5u8; 32])
+            .verifying_key()
+            .to_bytes();
+
+        // Rotation acceptance: the previous key is admitted by the
+        // current,previous list (host builds have no on-disk anchor here —
+        // the compiled pin is the only anchor, exactly the overlap window).
+        assert!(admit_embedded_release_key_with(
+            &previous_bytes,
+            None,
+            Some(Some(vec![current.as_str(), previous.as_str()]))
+        )
+        .is_ok());
+
+        // Single-key list remains exactly today's behavior.
+        assert!(admit_embedded_release_key_with(
+            &previous_bytes,
+            None,
+            Some(Some(vec![previous.as_str()]))
+        )
+        .is_ok());
+
+        // A third key is refused (bounded trust).
+        let third = hex::encode(
+            SigningKey::from_bytes(&[9u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let err = admit_embedded_release_key_with(
+            &previous_bytes,
+            None,
+            Some(Some(vec![current.as_str(), third.as_str()])),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("does not match any OTA public key"),
+            "expected third-key refusal, err = {err}"
+        );
+
+        // A malformed bounded list is a build defect and refuses HARD —
+        // even when a valid on-disk anchor would admit the key, the pin
+        // never silently degrades to anchor-only trust.
+        let scratch = ota_scratch_dir("a2-malformed-pin");
+        let anchor_path = scratch.join("release_ed25519.pub");
+        std::fs::write(&anchor_path, spki_pem_block(&previous_bytes)).unwrap();
+        let err = admit_embedded_release_key_with(
+            &previous_bytes,
+            Some(&anchor_path),
+            Some(None), // pin set, shape invalid
+        )
+        .unwrap_err();
+        std::fs::remove_dir_all(&scratch).ok();
+        assert!(
+            err.contains("not a valid bounded"),
+            "expected malformed-pin hard refusal, err = {err}"
+        );
+
+        // A non-hex pinned entry is a build defect (decode refusal, not a
+        // signature miss).
+        let err = admit_embedded_release_key_with(
+            &previous_bytes,
+            None,
+            Some(Some(vec!["zz".repeat(32).as_str()])),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("failed to decode"),
+            "expected pinned-entry decode refusal, err = {err}"
+        );
+
+        // No anchors anywhere still fails closed.
+        let err = admit_embedded_release_key_with(&previous_bytes, None, None).unwrap_err();
+        assert!(
+            err.contains("no trusted OTA public key"),
+            "expected no-anchor refusal, err = {err}"
+        );
+    }
+
+    #[test]
+    fn a2_signed_metadata_rides_the_rotation_try_list() {
+        // `verify_signed_metadata` reads the SAME DCENT_OTA_PUBLIC_KEY_HEX
+        // pin as the package site — during the rotation release it must
+        // accept a signature by ANY listed key, never become the one
+        // single-key-decode holdout on a comma-list pin.
+        let previous = SigningKey::from_bytes(&[5u8; 32]);
+        let current = SigningKey::from_bytes(&[6u8; 32]);
+        let payload_sha256 = sha256_hex(b"payload");
+        let signature_hex = to_hex(
+            &previous
+                .sign(canonical_message("am1-s9", "0.20.1", 4096, &payload_sha256).as_bytes())
+                .to_bytes(),
+        );
+        let current_hex = to_hex(&current.verifying_key().to_bytes());
+        let previous_hex = to_hex(&previous.verifying_key().to_bytes());
+
+        // Overlap window: current,previous admits the previous-key signature.
+        let overlap = [current_hex.as_str(), previous_hex.as_str()];
+        assert!(verify_signed_metadata_with_hexes(
+            "am1-s9",
+            "0.20.1",
+            4096,
+            &payload_sha256,
+            "",
+            &signature_hex,
+            Some(&overlap),
+        )
+        .is_ok());
+
+        // A single-key list is exactly today's behavior.
+        let single = [previous_hex.as_str()];
+        assert!(verify_signed_metadata_with_hexes(
+            "am1-s9",
+            "0.20.1",
+            4096,
+            &payload_sha256,
+            "",
+            &signature_hex,
+            Some(&single),
+        )
+        .is_ok());
+
+        // A list without the signing key refuses.
+        let third_hex = to_hex(
+            &SigningKey::from_bytes(&[9u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let wrong = [current_hex.as_str(), third_hex.as_str()];
+        let err = verify_signed_metadata_with_hexes(
+            "am1-s9",
+            "0.20.1",
+            4096,
+            &payload_sha256,
+            "",
+            &signature_hex,
+            Some(&wrong),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("matches no key"),
+            "expected try-list refusal, err = {err}"
+        );
+
+        // No pin at all: the honest inert refusal.
+        let err = verify_signed_metadata_with_hexes(
+            "am1-s9",
+            "0.20.1",
+            4096,
+            &payload_sha256,
+            "",
+            &signature_hex,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("No OTA public key compiled"),
+            "expected no-pin refusal, err = {err}"
+        );
+    }
+
     #[test]
     fn bundle_tampered_signature_rejects() {
         let scratch = ota_scratch_dir("badsig");
@@ -5377,5 +6058,56 @@ pub(crate) mod tests {
             msg_no_serial,
             "schema=1\ntype=ota-intermediate-cert\nroot=aa\nintermediate=bb\nnot_before=100\nnot_after=200\nserial=\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod a2_key_list_tests {
+    use super::*;
+
+    #[test]
+    fn a2_single_key_list_parses_identically() {
+        // The option_env! is compile-time; the parse law is exercised via
+        // the same split/bound rules applied to representative shapes.
+        fn parse(raw: &str) -> Option<Vec<&str>> {
+            let entries: Vec<&str> = raw.split(',').map(str::trim).collect();
+            if entries.is_empty() || entries.len() > 2 {
+                return None;
+            }
+            if entries.iter().any(|entry| entry.is_empty()) {
+                return None;
+            }
+            Some(entries)
+        }
+        assert_eq!(parse("aa"), Some(vec!["aa"]));
+        assert_eq!(parse("aa,bb"), Some(vec!["aa", "bb"]));
+        assert_eq!(parse("aa, bb"), Some(vec!["aa", "bb"]));
+        assert_eq!(parse("aa,bb,cc"), None, "bounded at 2");
+        assert_eq!(parse("aa,,bb"), None, "empty entry fails closed");
+        assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn a2_try_list_accepts_overlap_key_and_refuses_third() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let current = SigningKey::from_bytes(&[31; 32]);
+        let previous = SigningKey::from_bytes(&[37; 32]);
+        let foreign = SigningKey::from_bytes(&[41; 32]);
+        let message = b"a2 overlap proof";
+        let signature = previous.sign(message).to_bytes();
+        // During the overlap window the PREVIOUS key still verifies.
+        assert!(verify_manifest_signature_with_explicit_pubkey(
+            message,
+            &signature,
+            &previous.verifying_key().to_bytes(),
+        )
+        .is_ok());
+        // The foreign key never verifies it.
+        assert!(verify_manifest_signature_with_explicit_pubkey(
+            message,
+            &signature,
+            &foreign.verifying_key().to_bytes(),
+        )
+        .is_err());
     }
 }

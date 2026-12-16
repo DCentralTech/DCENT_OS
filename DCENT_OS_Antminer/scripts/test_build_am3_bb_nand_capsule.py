@@ -53,6 +53,10 @@ def dev_authority(tmp_path: Path):
             serialization.NoEncryption(),
         )
     )
+    # 2a24e3ef0's fail-closed signer law refuses group/other-readable private
+    # keys on posix; a umask-022 write (0644) made this fixture unrunnable on
+    # WSL/Linux. Produce the perms the signing gate demands.
+    key_pem.chmod(0o600)
     pub_pem = tmp_path / "pub.pem"
     pub_pem.write_bytes(
         key.public_key().public_bytes(

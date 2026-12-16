@@ -1,0 +1,426 @@
+Subject: [PATCH] miner: verify each OTA payload after NAND programming
+
+Upstream-Status: Pending
+
+diff --git a/app/mm_ota.c b/app/mm_ota.c
+index 2d0c4b3..ada01c8 100644
+--- a/app/mm_ota.c
++++ b/app/mm_ota.c
+@@ -436,6 +436,7 @@ static int stage_flash(ota_mtd_ctx *ctx)
+     unsigned char buf[OTA_CHUNK];
+     struct stat   st;
+     long long     len, off;
++    int           rc;
+ 
+     if (fstat(ctx->stage_fd, &st) != 0 || st.st_size > ctx->partsize)
+         return -1;
+@@ -458,7 +459,12 @@ static int stage_flash(ota_mtd_ctx *ctx)
+         osif_log(OSIF_LOG_ERR, "OTA: writing the last page of '%s' failed", ctx->part);
+         return -1;
+     }
+-    osif_log(OSIF_LOG_INFO, "OTA: '%s' written, %lld bytes", ctx->part, len);
++    rc = mtd_dev_verify(ctx->mtdnum, ctx->stage_fd, len);
++    if (rc < 0) {
++        osif_log(OSIF_LOG_ERR, "OTA: '%s' readback failed: %s", ctx->part, strerror(-rc));
++        return -1;
++    }
++    osif_log(OSIF_LOG_INFO, "OTA: '%s' written and verified, %lld bytes", ctx->part, len);
+     return 0;
+ }
+ 
+diff --git a/hal/platform/linux/mtd_dev.c b/hal/platform/linux/mtd_dev.c
+index d9b817d..ae17478 100644
+--- a/hal/platform/linux/mtd_dev.c
++++ b/hal/platform/linux/mtd_dev.c
+@@ -18,6 +18,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -174,17 +175,18 @@ long long mtd_dev_size(int mtdnum)
+     return p ? p->size : -ENODEV;
+ }
+ 
+-static int part_open_rw(const mtd_part *p)
++static int part_open(const mtd_part *p, int mode)
+ {
+     char path[32];
+     int  fd;
+ 
+     snprintf(path, sizeof path, "/dev/mtd%d", p->num);
+-    fd = open(path, O_RDWR | O_CLOEXEC);
++    fd = open(path, mode | O_CLOEXEC);
+     if (fd < 0) {
+         int err = errno;
+ 
+-        osif_log(OSIF_LOG_ERR, "mtd%d: cannot open for writing: %s", p->num, strerror(err));
++        osif_log(OSIF_LOG_ERR, "mtd%d: cannot open for %s: %s", p->num,
++                mode == O_RDONLY ? "readback" : "writing", strerror(err));
+         return -err;
+     }
+     return fd;
+@@ -250,7 +252,7 @@ int mtd_dev_erase(int mtdnum, long long start, long long size)
+     if (size > p->size - start)
+         return -EINVAL;
+ 
+-    fd = part_open_rw(p);
++    fd = part_open(p, O_RDWR);
+     if (fd < 0)
+         return fd;
+     blk  = (int)(start / p->ebsize);
+@@ -404,7 +406,7 @@ static int stream_open(const mtd_part *p, long long offset)
+     g_st.buf = malloc(p->ebsize);
+     if (g_st.buf == NULL)
+         return -ENOMEM;
+-    fd = part_open_rw(p);
++    fd = part_open(p, O_RDWR);
+     if (fd < 0) {
+         stream_close();
+         return fd;
+@@ -482,3 +484,102 @@ int mtd_dev_write_end(int mtdnum, int commit)
+     stream_close();
+     return rc;
+ }
++
++static int read_exact(int fd, unsigned char *buf, size_t len, off_t off)
++{
++    while (len > 0) {
++        ssize_t n = pread(fd, buf, len, off);
++
++        if (n < 0 && errno == EINTR)
++            continue;
++        if (n <= 0)
++            return n < 0 ? -errno : -EIO;
++        buf += n;
++        len -= (size_t)n;
++        off += n;
++    }
++    return 0;
++}
++
++static int nand_read_exact(int fd, unsigned char *buf, size_t len, off_t off)
++{
++    /* Plain reads can hide uncorrectable ECC errors on an MTD char device. */
++    for (;;) {
++        struct mtd_read_req req = {
++            .start = (uint64_t)off,
++            .len = len,
++            .usr_data = (uintptr_t)buf,
++            .mode = MTD_OPS_PLACE_OOB,
++        };
++        int rc = ioctl(fd, MEMREAD, &req);
++
++        if (rc < 0 && errno == EINTR)
++            continue;
++        if (rc < 0 && errno != EUCLEAN)
++            return -errno;
++        if (req.ecc_stats.uncorrectable_errors != 0)
++            return -EBADMSG;
++        return req.len == len ? 0 : -EIO;
++    }
++}
++
++int mtd_dev_verify(int mtdnum, int expected_fd, long long len)
++{
++    const mtd_part *p = part_get(mtdnum);
++    unsigned char actual[4096], expected[sizeof actual];
++    long long     logical = 0;
++    int           fd, rc = 0;
++
++    if (p == NULL)
++        return -ENODEV;
++    if (expected_fd < 0 || len < 0 || len > p->size)
++        return -EINVAL;
++    if (g_st.fd >= 0)
++        return -EBUSY;
++    if (len == 0)
++        return 0;
++    fd = part_open(p, O_RDONLY);
++    if (fd < 0)
++        return fd;
++
++    /* The OTA writer starts at offset zero and consumes good blocks in
++     * physical order. Recompute that map after it has retired failed blocks.
++     */
++    for (int blk = 0; blk < blk_count(p) && logical < len; blk++) {
++        int bad = blk_is_bad(fd, p, blk);
++
++        if (bad < 0) {
++            rc = bad;
++            break;
++        }
++        if (bad)
++            continue;
++        for (unsigned pos = 0; pos < p->ebsize && logical < len;) {
++            off_t  physical = (off_t)blk * p->ebsize + pos;
++            size_t n = p->ebsize - pos;
++
++            if (n > sizeof actual)
++                n = sizeof actual;
++            if ((long long)n > len - logical)
++                n = (size_t)(len - logical);
++            rc = read_exact(expected_fd, expected, n, (off_t)logical);
++            if (rc < 0)
++                goto out;
++            rc = p->nand ? nand_read_exact(fd, actual, n, physical) :
++                           read_exact(fd, actual, n, physical);
++            if (rc < 0)
++                goto out;
++            if (memcmp(actual, expected, n) != 0) {
++                rc = -EBADMSG;
++                goto out;
++            }
++            logical += (long long)n;
++            pos += (unsigned)n;
++        }
++    }
++    if (!rc && logical != len)
++        rc = -ENOSPC;
++out:
++    close(fd);
++    return rc;
++}
+diff --git a/hal/platform/linux/mtd_dev.h b/hal/platform/linux/mtd_dev.h
+index 29d9bdf..3b29608 100644
+--- a/hal/platform/linux/mtd_dev.h
++++ b/hal/platform/linux/mtd_dev.h
+@@ -22,6 +22,8 @@ long long mtd_dev_size(int mtdnum);
+ int       mtd_dev_erase(int mtdnum, long long start, long long size);
+ int       mtd_dev_write(int mtdnum, long long offset, const void *buf, size_t len);
+ int       mtd_dev_write_end(int mtdnum, int commit);
++/* Verify a flushed stream written from logical offset zero against expected_fd. */
++int       mtd_dev_verify(int mtdnum, int expected_fd, long long len);
+ void      mtd_dev_cleanup(void);
+ 
+ #endif /* MTD_DEV_H */
+diff --git a/hal/tests/test_mtd_dev.c b/hal/tests/test_mtd_dev.c
+index 7fb42c9..71d63e9 100644
+--- a/hal/tests/test_mtd_dev.c
++++ b/hal/tests/test_mtd_dev.c
+@@ -38,6 +38,7 @@
+ 
+ #define FD_BASE  1000 /* first descriptor the fake open returns */
+ #define FD_SLOTS 16   /* capacity of the descriptor table */
++#define VERIFY_FD 42  /* descriptor supplying the original payload */
+ 
+ #define MUST(c) \
+     do { \
+@@ -84,12 +85,16 @@ static int g_shape_bad; /* writes not exactly one aligned page */
+ static int g_open_inherit;
+ static int n_err_toomany; /* ERR logs reporting too many damaged blocks */
+ static int n_err_nocheck; /* ERR logs reporting a block that cannot be checked */
++static size_t verify_size;
++static int    verify_ecc_error;
++static int    verify_short_read;
+ 
+ /* Open fake descriptors, indexed by fd - FD_BASE */
+ static struct {
+     int    used;   /* 1 while the slot is open */
+     int    kind;   /* KIND_PROC or KIND_MTD */
+     int    mtdnum; /* N of /dev/mtdN */
++    int    mode;  /* descriptor access mode */
+     size_t pos;    /* read offset into g_proc, bytes */
+ } fdtab[FD_SLOTS];
+ 
+@@ -182,6 +187,7 @@ int open(const char *path, int flags, ...)
+         }
+         fdtab[s].kind   = KIND_MTD;
+         fdtab[s].mtdnum = atoi(path + 8);
++        fdtab[s].mode   = flags & O_ACCMODE;
+         if ((flags & O_ACCMODE) == O_RDWR)
+             nand.n_open++;
+         return FD_BASE + s;
+@@ -257,6 +263,28 @@ int ioctl(int fd, unsigned long req, ...)
+         nand.n_isbad++;
+         return (nand.factory_bad[eb] || nand.marked_bad[eb]) ? 1 : 0;
+     }
++    case MEMREAD: {
++        struct mtd_read_req *r = arg;
++        uint64_t             blk = r->start / nand.eb_size;
++
++        if (fdtab[s].mode != O_RDONLY || r->mode != MTD_OPS_PLACE_OOB || r->ooblen ||
++                r->start >= (uint64_t)nand.size || !r->len ||
++                r->len > (uint64_t)nand.eb_size - r->start % nand.eb_size ||
++                nand.factory_bad[blk] || nand.marked_bad[blk]) {
++            errno = EINVAL;
++            return -1;
++        }
++        if (verify_short_read)
++            r->len--;
++        memcpy((void *)(uintptr_t)r->usr_data, nand.img + r->start, r->len);
++        if (verify_ecc_error == EBADMSG)
++            r->ecc_stats.uncorrectable_errors = 1;
++        if (verify_ecc_error) {
++            errno = verify_ecc_error;
++            return -1;
++        }
++        return 0;
++    }
+     case MEMSETBADBLOCK: {
+         int eb = (int)(*(long long *)arg / nand.eb_size);
+ 
+@@ -301,6 +329,14 @@ ssize_t pread(int fd, void *buf, size_t count, off_t off)
+ {
+     int s = slot_of(fd);
+ 
++    if (fd == VERIFY_FD) {
++        if (off < 0 || (size_t)off >= verify_size)
++            return 0;
++        if (count > verify_size - (size_t)off)
++            count = verify_size - (size_t)off;
++        memcpy(buf, payload + off, count);
++        return (ssize_t)count;
++    }
+     if (s < 0 || fdtab[s].kind != KIND_MTD) {
+         errno = EBADF;
+         return -1;
+@@ -707,6 +743,35 @@ int main(void)
+     CHECK(mtd_dev_write_end(0, 1) == 0, "the restarted session commits");
+     mtd_dev_cleanup();
+ 
++    verify_size = 4096 + 513;
++    nand_reset(512, 4096, 16);
++    nand_bad(0);
++    nand_fail(1, 2);
++    CHECK(mtd_dev_init() == 0 && mtd_dev_erase(0, 0, 0) == 0 &&
++                    feed_irregular(payload, verify_size) == 0,
++            "readback fixture writes with factory and newly retired bad blocks");
++    CHECK(mtd_dev_verify(0, VERIFY_FD, (long long)verify_size) == -EBUSY,
++            "readback waits for the streaming writer to close");
++    CHECK(mtd_dev_write_end(0, 1) == 0 && nand.marked_bad[1],
++            "the last partial page and displaced data are flushed");
++    CHECK(mtd_dev_verify(0, VERIFY_FD, (long long)verify_size) == 0,
++            "readback skips both bad blocks and compares the unaligned payload tail");
++    verify_ecc_error = EUCLEAN;
++    CHECK(mtd_dev_verify(0, VERIFY_FD, (long long)verify_size) == 0,
++            "corrected ECC data is compared and accepted");
++    verify_ecc_error = EBADMSG;
++    CHECK(mtd_dev_verify(0, VERIFY_FD, (long long)verify_size) == -EBADMSG,
++            "uncorrectable ECC is refused even when the bytes happen to match");
++    verify_ecc_error = 0;
++    verify_short_read = 1;
++    CHECK(mtd_dev_verify(0, VERIFY_FD, (long long)verify_size) == -EIO,
++            "a short corrected read cannot verify a payload");
++    verify_short_read = 0;
++    nand.img[3 * 4096 + 512] ^= 1;
++    CHECK(mtd_dev_verify(0, VERIFY_FD, (long long)verify_size) == -EBADMSG,
++            "a corrupt byte at the end of a displaced partial page is refused");
++    mtd_dev_cleanup();
++
+     CHECK(g_shape_bad == 0,
+             "every page write in every scenario was one page-aligned min_io page "
+             "with no OOB (got %d)",
+diff --git a/miner_mgmt/tests/test_mm_ota.c b/miner_mgmt/tests/test_mm_ota.c
+index d41b966..0e0d455 100644
+--- a/miner_mgmt/tests/test_mm_ota.c
++++ b/miner_mgmt/tests/test_mm_ota.c
+@@ -20,6 +20,7 @@
+ #include "ota_state.h"
+ #include "ubootenv.h"
+ 
++#include <errno.h>
+ #include <stdarg.h>
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -102,6 +103,8 @@ static int           g_end_calls;    /* mtd_dev_write_end() call count */
+ static int           g_end_mtdnum;   /* last mtd_dev_write_end() MTD number; -99 none */
+ static int           g_end_commit;   /* last mtd_dev_write_end() commit flag; -1 none */
+ static int           g_end_rc;       /* mtd_dev_write_end() result */
++static int           g_verify_calls; /* mtd_dev_verify() call count */
++static int           g_corrupt_after_write;
+ static int           g_init_rc;      /* mtd_dev_init() result */
+ static int           g_cleanups;     /* mtd_dev_cleanup() call count */
+ static int           g_feed_calls;   /* ota_feed() call count */
+@@ -259,6 +262,8 @@ static void mtd_reset(void)
+     g_end_mtdnum   = -99;
+     g_end_commit   = -1;
+     g_end_rc       = 0;
++    g_verify_calls = 0;
++    g_corrupt_after_write = 0;
+     g_init_rc      = 0;
+     g_cleanups     = 0;
+ }
+@@ -328,9 +333,24 @@ int mtd_dev_write_end(int mtdnum, int commit)
+     g_end_calls++;
+     g_end_mtdnum = mtdnum;
+     g_end_commit = commit;
++    if (commit && g_corrupt_after_write)
++        g_flash[0] ^= 1;
+     return g_end_rc;
+ }
+ 
++int mtd_dev_verify(int mtdnum, int expected_fd, long long len)
++{
++    unsigned char expected[FLASH_CAP];
++
++    g_verify_calls++;
++    if (g_end_calls == 0 || g_end_commit != 1 || g_end_mtdnum != mtdnum ||
++            len < 0 || len > FLASH_CAP)
++        return -EIO;
++    if (pread(expected_fd, expected, (size_t)len, 0) != len)
++        return -EIO;
++    return memcmp(expected, g_flash, (size_t)len) == 0 ? 0 : -EBADMSG;
++}
++
+ size_t ota_state_size(void)
+ {
+     return 64;
+@@ -352,8 +372,10 @@ int ota_feed(ota_state_t *st, const void *buf, int len, int8_t *percent)
+         return UPGRADE_ALREADY_ERR;
+     if (percent)
+         *percent = g_feed_percent;
+-    if (g_feed_hook && g_feed_calls == 1)
+-        g_feed_hook();
++    if (g_feed_hook && g_feed_calls == 1 && g_feed_hook() < 0 && g_feed_rc == UPGRADE_SUCCEED) {
++        g_feed_done = 1;
++        return UPGRADE_IMAGE_ERR;
++    }
+     if (g_feed_rc != UPGRADE_PROCESS_OK)
+         g_feed_done = 1;
+     return g_feed_rc;
+@@ -530,7 +552,7 @@ static int feed_begin_only(void)
+     return mtd_sink_begin(g_serve_ctx, &b);
+ }
+ 
+-static int feed_write_fail(void)
++static int feed_with_payload(void)
+ {
+     static const unsigned char data[4];
+     struct aup_bin             b;
+@@ -1530,6 +1552,24 @@ int main(void)
+     CHECK(!strcmp(g_mtd_name[0], "rootfs_a"), "the spare slot was the one flashed");
+     CHECK(env_is("rootfs" OTA_ENV_SUFFIX, "A"), "a successful image commits the slot switch");
+     CHECK(g_reboot_calls == 1, "the reboot is armed");
++    CHECK(g_verify_calls == 1, "each bin is read back before publication");
++
++    latch_reset();
++    env_reset();
++    mtd_reset();
++    env_seed("rootfs" OTA_ENV_SUFFIX, "B");
++    g_corrupt_after_write = 1;
++    g_feed_hook = feed_with_payload;
++    g_reboot_calls = 0;
++    CHECK(serve_run("aup", 3, &msg) == 0 && msg.upgrade.error == UPGRADE_IMAGE_ERR,
++            "a corrupt readback fails an otherwise successful write");
++    CHECK(g_write_calls > 0 && g_end_calls == 1 && g_end_commit == 1 && g_verify_calls == 1,
++            "the fault is found only after a successful write and flush");
++    CHECK(env_is("rootfs" OTA_ENV_SUFFIX, "B") && g_list_calls == 0 && g_reboot_calls == 0,
++            "a readback failure retains the running slot and arms no reboot");
++    CHECK(g_ota_success == 0 && access(OTA_SUCCEED_FILE, F_OK) != 0,
++            "a failed readback latches no success");
++    g_feed_hook = feed_one_bin;
+ 
+     {
+         static char tail[OTA_CHUNK + 8];
+@@ -1633,7 +1673,7 @@ int main(void)
+     env_reset();
+     mtd_reset();
+     env_seed("rootfs" OTA_ENV_SUFFIX, "B");
+-    g_feed_hook    = feed_write_fail;
++    g_feed_hook    = feed_with_payload;
+     g_feed_rc      = UPGRADE_IMAGE_ERR;
+     g_write_rc     = -1;
+     g_reboot_calls = 0;

@@ -18,7 +18,7 @@
 #   - bos-tools:             INSTALLED (netcat subcommand only, no pause verb)
 #   - bosminer api pause:    EXISTS (CLI returns "Connection refused (os error 111)")
 #                            — CLI expects a TCP port the binary never opens outwardly
-#                            (only 0.0.0.0:8081 Prometheus). Known quirk; Agent 15 flagged it.
+#                            (only 0.0.0.0:8081 Prometheus). Known quirk; observed in diagnostics.
 #   - boser gRPC  :50051:    LISTENING (PID 1563). Exposes
 #                            braiins.bos.v1.ActionsService/{PauseMining,ResumeMining}
 #   - boser REST  :80:       LISTENING. /api/v1/actions/pauseMining defined in strings.

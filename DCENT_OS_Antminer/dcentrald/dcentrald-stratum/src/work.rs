@@ -33,6 +33,10 @@ pub struct MiningWork {
     /// Exact internal subscription/job generation for this work.
     pub work_generation: WorkGeneration,
 
+    /// Raw pool target for this exact job, independent of achieved difficulty
+    /// and effective hash-target clamping.
+    pub pool_target_difficulty: f64,
+
     /// Pre-computed SHA-256 midstate(s). One per version-rolled variant.
     /// midstates[0] = original version, midstates[1..3] = rolled versions.
     pub midstates: Vec<[u8; 32]>,
@@ -189,6 +193,7 @@ impl WorkBuilder {
 
         Ok(MiningWork {
             work_generation: job.work_generation,
+            pool_target_difficulty: job.pool_difficulty,
             midstates,
             merkle4,
             ntime: job.ntime,
@@ -578,13 +583,21 @@ pub fn validate_share(
 /// # Returns
 /// `true` if the double-SHA256 hash of the header meets the share target.
 pub fn validate_full_header(header: &[u8; 80], share_target: &[u8; 32]) -> bool {
-    let hash = double_sha256(header);
-    // Reverse to big-endian for comparison (SHA-256 output is LE in Bitcoin convention)
-    let mut hash_be = [0u8; 32];
-    for i in 0..32 {
-        hash_be[i] = hash[31 - i];
-    }
+    validate_full_header_targets(header, [share_target])[0]
+}
 
+/// Validate several big-endian targets against one double-SHA256 header hash.
+/// The target order is also the diagnostic order.
+pub fn validate_full_header_targets<const N: usize>(
+    header: &[u8; 80],
+    share_targets: [&[u8; 32]; N],
+) -> [bool; N] {
+    let mut hash_be = double_sha256(header);
+    hash_be.reverse();
+    share_targets.map(|target| validate_full_header_hash(&hash_be, target))
+}
+
+fn validate_full_header_hash(hash_be: &[u8; 32], share_target: &[u8; 32]) -> bool {
     let meets = hash_be.as_slice() <= share_target.as_slice();
 
     // DIAGNOSTIC: log first share validation at info level, rest at debug
@@ -675,6 +688,20 @@ pub fn validate_full_header(header: &[u8; 80], share_target: &[u8; 32]) -> bool 
 /// Returns a 32-byte big-endian target.
 pub fn difficulty_to_target(difficulty: f64) -> [u8; 32] {
     crate::v1::difficulty::difficulty_to_target(difficulty)
+}
+
+/// Policy variant of [`difficulty_to_target`] (delegates to
+/// `v1::difficulty::difficulty_to_target_with_policy`).
+///
+/// `honor_fractional_difficulty = false` (the shipped default) is
+/// byte-identical to [`difficulty_to_target`]; `true` additionally honors
+/// sub-1.0 pool difficulties with the exact fractional target
+/// `floor(pdiff_1 / d)`. Wired to `[pool].honor_fractional_difficulty`.
+pub fn difficulty_to_target_with_policy(
+    difficulty: f64,
+    honor_fractional_difficulty: bool,
+) -> [u8; 32] {
+    crate::v1::difficulty::difficulty_to_target_with_policy(difficulty, honor_fractional_difficulty)
 }
 
 #[cfg(test)]
@@ -1370,6 +1397,15 @@ mod tests {
             validate_full_header(&header, &hash_be),
             "hash exactly equal to target must accept (≤ semantics)"
         );
+        let harder = [0; 32];
+        assert_eq!(
+            validate_full_header_targets(&header, [&hash_be, &harder]),
+            [true, false]
+        );
+        assert_eq!(
+            validate_full_header_targets(&header, [&harder, &hash_be]),
+            [false, true]
+        );
     }
 
     #[test]
@@ -1583,4 +1619,7 @@ mod tests {
             "9595c9df90075148eb06860365df33584b75bff782a510c6cd4883a419833d50"
         );
     }
+
+    // Test-only B3 BeagleBone work-domain regression; production cfg omits this module.
+    include!("../tests/support/b3_bb_work_tests.rs");
 }

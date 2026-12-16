@@ -16,7 +16,7 @@ dcent-avalon-proto.workspace = true
 
 # Cross-workspace shared crates from BitAxe (DCENT_axe family). The
 # dcentaxe-mining + dcentaxe-stratum crates are 100% portable per Plan 1's
-# Phase 1 Explore agent report — no esp-idf deps. dcentaxe-asic provides
+# Phase 1 architecture note — no esp-idf deps. dcentaxe-asic provides
 # the AsicDriver trait; we enable the `asic-avalon` feature so the AsicModel
 # enum exposes the Avalon variant our shim driver reports.
 dcentaxe-asic    = { path = "../../../DCENT_OS_ESP/dcentaxe-asic", features = ["asic-avalon"] }

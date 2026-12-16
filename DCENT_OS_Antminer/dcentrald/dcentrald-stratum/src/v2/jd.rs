@@ -9,13 +9,39 @@
 //! # Honesty (DESK_NOW rank 12)
 //!
 //! [`JdClient::probe_once`] is **opt-in** (`JdConfig.enabled` default
-//! false). It is a supervisor / connectivity probe — **not** mining-work
-//! injection, **not** live accepted-share proof, and **not Braiins-parity**
-//! Job Declaration. Live SV2 accepted shares remain **BENCH_HOLD**. This
-//! module is SV2 JDP/TDP, **not** OCEAN DATUM
-//! ([`crate::types::DATUM_PROTOCOL_SUPPORTED`] is false).
+//! false) — a supervisor / connectivity probe. Since wave6d,
+//! [`JdClient::run_persistent_session`] replaces the reconnect-poll shape
+//! with long-lived Noise sessions + a single-use token ring (G8/G9) and is
+//! mock-proven end-to-end against the harness TP+JDS pair
+//! (`tests/sv2_multi_pool.rs`, JD Coinbase-only negotiate scenario). Since
+//! the jd-send-site lane (2026-10-13) the session loop also DRIVES the full
+//! Job Declaration exchange — `DeclareMiningJob` is sent from the production
+//! send site (the candidate-publication step of the persistent session, one
+//! declare per fresh token+template), `DeclareMiningJobSuccess/Error`,
+//! `ProvideMissingTransactions` → `ProvideMissingTransactionsSuccess` and
+//! `PushSolution` are handled on the wire (mock-proven e2e in the
+//! conformance D-series; Coinbase-only declares an empty txid list, the
+//! plan's named goal, while `FullTemplate` fetches the template's
+//! transactions over TDP `RequestTransactionData` and declares their
+//! wtxids). The daemon supervisor drives the persistent session for
+//! enabled+configured deployments (H6 swap in `dcentrald`'s
+//! `runtime/job_declaration.rs`). Since the jd-blockfound lane (2026-10-13)
+//! the daemon-side PRODUCER also feeds the PushSolution ingress channel:
+//! the SV2 client's share branch proves every custom-job share against the
+//! network target (`crate::v2::jd_block_found`) and pushes a `PushSolution`
+//! for each proven winner (the mining paths wire the channel
+//! `StratumRouter::with_jd_solution_tx` → `spawn_job_declaration_supervisor`
+//! → `JdClient::with_solution_rx`), emitting exactly one internal
+//! `StratumStatus::Sv2JdBlockFound` event per unique solution. This remains
+//! **not** mining-work injection proof, **not** live accepted-share proof,
+//! and **not Braiins-parity** Job Declaration. Live SV2 accepted shares
+//! remain **BENCH_HOLD**. This module is SV2 JDP/TDP, **not** OCEAN DATUM
+//! (the DATUM client lives in `src/datum/`, sim-proven since the Z4 D4
+//! flag flip — [`crate::types::DATUM_PROTOCOL_SUPPORTED`]; no wire code is
+//! shared, Z4 §2.6).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn};
 
@@ -249,6 +275,11 @@ pub struct CustomJobCandidateKey {
 /// not Braiins-parity; not DATUM.
 pub struct JdClient {
     config: JdConfig,
+    /// Optional solution ingress (production `PushSolution` send site):
+    /// solutions handed to the persistent session are forwarded to the JDS
+    /// over the live Noise connection. `None` (the default) keeps the
+    /// session on the token+declare path only — no behavior change.
+    solution_rx: Option<tokio::sync::mpsc::Receiver<PushSolution>>,
 }
 
 impl JdClient {
@@ -264,7 +295,28 @@ impl JdClient {
             mode = ?config.mode,
             "Job Declaration client configured"
         );
-        Self { config }
+        Self {
+            config,
+            solution_rx: None,
+        }
+    }
+
+    /// Attach the solution ingress channel for the production
+    /// `PushSolution` send site.
+    ///
+    /// Every [`PushSolution`] sent on this channel while the persistent
+    /// session holds a live JDS connection is forwarded to the Job
+    /// Declarator (JDP 0x60) so the pool-side can submit the block. Without
+    /// a channel the session never sends `PushSolution` — no behavior
+    /// change. The channel is consumed by
+    /// [`Self::run_persistent_session`]; dropping the sender closes the
+    /// ingress (the session keeps running).
+    pub fn with_solution_rx(
+        mut self,
+        rx: tokio::sync::mpsc::Receiver<PushSolution>,
+    ) -> Self {
+        self.solution_rx = Some(rx);
+        self
     }
 
     pub fn status(&self) -> JdStatus {
@@ -419,6 +471,625 @@ impl JdClient {
             let _ = status_tx.send(status);
             tokio::time::sleep(std::time::Duration::from_secs(interval_s as u64)).await;
         }
+    }
+
+    /// Persistent JD/TDP session supervisor (G8) — the production-shaped
+    /// replacement for the reconnect-poll `probe_once` loop.
+    ///
+    /// Instead of reconnecting every probe interval and racing 750 ms / 2 s
+    /// response windows, this holds LONG-LIVED Noise connections to both the
+    /// Template Provider and the Job Declarator Server:
+    ///
+    /// - TP templates stream in event-driven (`NewTemplate` /
+    ///   `SetNewPrevHash` arrive the moment bitcoind's chain moves, not on a
+    ///   poll cadence).
+    /// - JDS tokens come from a pre-allocation ring: consuming a token
+    ///   immediately requests the next one, so a candidate never waits on a
+    ///   round-trip and the ring doubles as solicited JDS keep-alive traffic
+    ///   (a half-open JDS surfaces on the next token write, not 5 minutes
+    ///   later).
+    /// - Token discipline (G9): one `mining_job_token` = one declared custom
+    ///   job. Consumed tokens are never re-sent, and a session's tokens die
+    ///   with the session — a fresh TCP connection is a fresh Noise session
+    ///   (SV2 has no resumption), so every reconnect starts from a clean
+    ///   `AllocateMiningJobToken` handshake. What persists across reconnects
+    ///   is only the miner-side bookkeeping (the mining client's
+    ///   consumed-token ring lives in `client.rs` and survives sessions).
+    /// - Reconnect uses the SAME V1-identical ±25% jittered backoff as the
+    ///   mining client (`client::jittered_backoff`) — no reconnect storm.
+    /// - Job declaration (jd-send-site lane): the candidate-publication
+    ///   step now SENDS `DeclareMiningJob` and only publishes the
+    ///   `CustomJobCandidate` downstream after `DeclareMiningJobSuccess`
+    ///   (with the JDS's possibly-rotated `new_mining_job_token`).
+    ///   `DeclareMiningJobError` is job-level (the template is abandoned,
+    ///   the session survives); `ProvideMissingTransactions` is answered
+    ///   from the template's TDP transaction data (FullTemplate mode).
+    /// - `PushSolution` send site: when [`Self::with_solution_rx`] attached
+    ///   an ingress channel, solutions are forwarded to the JDS on the live
+    ///   connection (one frame per solution).
+    ///
+    /// # Honesty
+    ///
+    /// Opt-in (`JdConfig.enabled` default false). Mock-pool proven
+    /// (`tests/sv2_multi_pool.rs` JD scenarios + the conformance D-series);
+    /// live accepted shares remain BENCH_HOLD. The daemon supervisor
+    /// drives this loop for enabled+configured deployments and, since the
+    /// jd-blockfound lane, attaches the solution ingress: the daemon-side
+    /// block-found producer (`crate::v2::jd_block_found`) feeds winning
+    /// custom-job shares through it (see the module docs).
+    pub async fn run_persistent_session(
+        mut self,
+        status_tx: tokio::sync::watch::Sender<JdStatus>,
+    ) {
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+        // Move the solution ingress out of `self` once; it is re-armed for
+        // every reconnect (the channel survives sessions, only the wire
+        // dies with them).
+        let mut solution_rx = self.solution_rx.take();
+
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let result = self
+                .run_jd_connection_pair(&status_tx, &mut solution_rx)
+                .await;
+            match result {
+                Ok(()) => {
+                    info!("JD: persistent session ended cleanly (peer closed) — reconnecting");
+                }
+                Err(ref error) => {
+                    warn!(%error, "JD: persistent session failed — reconnecting with jittered backoff");
+                }
+            }
+            // Session over ⇒ its tokens and template state are dead. Emit the
+            // disconnected status BEFORE the backoff sleep so the mining
+            // client sees `custom_job_candidate_ready=false` immediately.
+            let mut disconnected = self.status();
+            disconnected.runtime_state = "persistent_session_reconnecting".to_string();
+            disconnected.last_error = result.err();
+            let _ = status_tx.send(disconnected);
+
+            let delay = super::client::jittered_backoff(backoff);
+            tokio::time::sleep(delay).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    /// One full persistent-session lifetime: TP + JDS connections held open
+    /// until an error/EOF tears both down. Returns Ok(()) on clean peer
+    /// close, Err on any failure — the caller (`run_persistent_session`)
+    /// owns reconnect/backoff.
+    async fn run_jd_connection_pair(
+        &self,
+        status_tx: &tokio::sync::watch::Sender<JdStatus>,
+        solution_rx: &mut Option<tokio::sync::mpsc::Receiver<PushSolution>>,
+    ) -> Result<(), String> {
+        const TP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+        const TOKEN_RING_CAP: usize = 4;
+
+        // ── TP: setup + CoinbaseOutputConstraints ─────────────────────
+        let mut tp = self
+            .setup_endpoint(
+                "template_provider",
+                &self.config.template_provider_url,
+                PROTOCOL_TEMPLATE_DISTRIBUTION,
+                0,
+            )
+            .await?;
+        let constraints = CoinbaseOutputConstraints {
+            max_additional_size: self.config.coinbase_output_max_additional_size,
+            max_additional_sigops: self.config.coinbase_output_max_additional_sigops,
+        };
+        tp.write_frame(&constraints.to_frame())
+            .await
+            .map_err(|e| format!("template_provider: CoinbaseOutputConstraints send: {}", e))?;
+
+        // ── JDS: setup + first token request ───────────────────────────
+        let flags = if self.config.declare_tx_data || self.config.mode == JdMode::FullTemplate {
+            DECLARE_TX_DATA
+        } else {
+            0
+        };
+        let mut jds = self
+            .setup_endpoint(
+                "job_declarator",
+                &self.config.job_declarator_url,
+                PROTOCOL_JOB_DECLARATION,
+                flags,
+            )
+            .await?;
+
+        let mut rt = JdSessionRuntime {
+            template: TemplateProbe::default(),
+            token_ring: std::collections::VecDeque::new(),
+            next_request_id: 1,
+            last_token_request_id: None,
+            tokens_granted: 0,
+            templates_constructed: 0,
+            last_published_template_id: None,
+            pending_declare: None,
+            tx_data: None,
+            tx_data_requested_for: None,
+            declared_jobs: 0,
+            last_declare_error: None,
+        };
+        request_next_token(&mut jds, &self.token_user_identifier(), rt.next_request_id).await?;
+        rt.next_request_id = rt.next_request_id.saturating_add(1);
+        rt.last_token_request_id = Some(1);
+
+        let _ = status_tx.send(self.session_status(&rt, true, "persistent_session_connected", None));
+
+        // ── Event-driven main loop ─────────────────────────────────────
+        loop {
+            tokio::select! {
+                // TP frames: NewTemplate / SetNewPrevHash stream. The 300 s
+                // timeout mirrors the mining client's steady-read timeout —
+                // a TP that goes quiet for 5 minutes is half-open, not slow.
+                tp_frame = tokio::time::timeout(TP_READ_TIMEOUT, tp.read_frame()) => {
+                    let frame = tp_frame
+                        .map_err(|_| "template_provider: no frame for 300s — flow appears half-open".to_string())?
+                        .map_err(|e| format!("template_provider: frame read failed: {}", e))?;
+                    match frame.header.msg_type {
+                        template_distribution::NEW_TEMPLATE => {
+                            let new_template = NewTemplate::from_bytes(&frame.payload)
+                                .map_err(|e| format!("template_provider: parse NewTemplate: {}", e))?;
+                            info!(
+                                template_id = new_template.template_id,
+                                future_template = new_template.future_template,
+                                "JD: NewTemplate received"
+                            );
+                            if rt.last_published_template_id != Some(new_template.template_id) {
+                                // A new template invalidates any candidate
+                                // built from the previous one — drop the
+                                // stale candidate before noting the template.
+                                rt.last_published_template_id = None;
+                            }
+                            rt.templates_constructed = rt.templates_constructed.saturating_add(1);
+                            rt.template.note_new_template(&new_template);
+                        }
+                        template_distribution::SET_NEW_PREV_HASH => {
+                            let prev_hash = TemplateSetNewPrevHash::from_bytes(&frame.payload)
+                                .map_err(|e| format!("template_provider: parse SetNewPrevHash: {}", e))?;
+                            rt.template.note_prev_hash(&prev_hash);
+                        }
+                        template_distribution::REQUEST_TRANSACTION_DATA_SUCCESS => {
+                            // FullTemplate mode: the transaction data for a
+                            // previously requested template — the source for
+                            // the declared wtxid list and for
+                            // ProvideMissingTransactionsSuccess replies.
+                            let data = RequestTransactionDataSuccess::from_bytes(&frame.payload)
+                                .map_err(|e| format!("template_provider: parse RequestTransactionDataSuccess: {}", e))?;
+                            if Some(data.template_id) != rt.tx_data_requested_for {
+                                return Err(format!(
+                                    "template_provider: RequestTransactionDataSuccess for template {} was never requested",
+                                    data.template_id
+                                ));
+                            }
+                            info!(
+                                template_id = data.template_id,
+                                tx_count = data.transaction_list.len(),
+                                "JD: transaction data received for declaration"
+                            );
+                            rt.tx_data = Some(TemplateTxData {
+                                template_id: data.template_id,
+                                transaction_list: data.transaction_list,
+                            });
+                            rt.tx_data_requested_for = None;
+                        }
+                        template_distribution::REQUEST_TRANSACTION_DATA_ERROR => {
+                            // The TP cannot serve the transactions for a
+                            // template we wanted to declare. Job-level, not
+                            // session-level: the fetch is abandoned (the
+                            // template will never publish a candidate this
+                            // session) and the session keeps running for the
+                            // next template.
+                            let template_id = frame
+                                .payload
+                                .get(..8)
+                                .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                                .ok_or_else(|| {
+                                    "template_provider: truncated RequestTransactionDataError"
+                                        .to_string()
+                                })?;
+                            if Some(template_id) == rt.tx_data_requested_for {
+                                warn!(
+                                    template_id,
+                                    "JD: Template Provider refused transaction data — template will not be declared"
+                                );
+                                rt.tx_data_requested_for = None;
+                                if let Some(template) = rt.template.new_template.as_ref() {
+                                    if template.template_id == template_id {
+                                        rt.last_published_template_id = Some(template_id);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.maybe_publish_candidate(&mut rt, &mut jds, &mut tp, status_tx, TOKEN_RING_CAP)
+                        .await?;
+                }
+
+                // JDS frames: token responses (solicited — the ring request
+                // is the keep-alive, so no read timeout here) plus the job
+                // declaration exchange
+                // (Success/Error/ProvideMissingTransactions).
+                jds_frame = jds.read_frame() => {
+                    let frame = jds_frame
+                        .map_err(|e| format!("job_declarator: frame read failed: {}", e))?;
+                    match frame.header.msg_type {
+                        job_declaration::ALLOCATE_MINING_JOB_TOKEN_SUCCESS => {
+                            let success = AllocateMiningJobTokenSuccess::from_bytes(&frame.payload)
+                                .map_err(|e| format!("job_declarator: parse token response: {}", e))?;
+                            let expected_request_id = rt
+                                .last_token_request_id
+                                .ok_or_else(|| "job_declarator: token response with no outstanding token request".to_string())?;
+                            if success.request_id != expected_request_id {
+                                return Err(format!(
+                                    "job_declarator: token response request_id {} did not match {}",
+                                    success.request_id, expected_request_id
+                                ));
+                            }
+                            if success.mining_job_token.is_empty() {
+                                return Err(
+                                    "job_declarator: token granted with empty mining_job_token"
+                                        .to_string(),
+                                );
+                            }
+                            rt.last_token_request_id = None;
+                            rt.tokens_granted = rt.tokens_granted.saturating_add(1);
+                            if rt.token_ring.len() < TOKEN_RING_CAP {
+                                rt.token_ring.push_back(JdTokenProbe {
+                                    mining_job_token: success.mining_job_token,
+                                    coinbase_tx_outputs: success.coinbase_tx_outputs,
+                                });
+                            }
+                        }
+                        job_declaration::DECLARE_MINING_JOB_SUCCESS => {
+                            let success = DeclareMiningJobSuccess::from_bytes(&frame.payload)
+                                .map_err(|e| format!("job_declarator: parse DeclareMiningJobSuccess: {}", e))?;
+                            let pending = rt
+                                .pending_declare
+                                .take()
+                                .ok_or_else(|| format!(
+                                    "job_declarator: unsolicited DeclareMiningJobSuccess (request_id {})",
+                                    success.request_id
+                                ))?;
+                            if pending.request_id != success.request_id {
+                                return Err(format!(
+                                    "job_declarator: declare success request_id {} did not match {}",
+                                    success.request_id, pending.request_id
+                                ));
+                            }
+                            let mut candidate = pending.candidate;
+                            let token_rotated =
+                                !success.new_mining_job_token.is_empty()
+                                    && candidate.mining_job_token != success.new_mining_job_token;
+                            if !success.new_mining_job_token.is_empty() {
+                                candidate.mining_job_token = success.new_mining_job_token;
+                            }
+                            rt.last_published_template_id = Some(candidate.template_id);
+                            rt.declared_jobs = rt.declared_jobs.saturating_add(1);
+                            rt.last_declare_error = None;
+                            info!(
+                                request_id = pending.request_id,
+                                template_id = candidate.template_id,
+                                token_rotated,
+                                "JD: mining job DECLARED — publishing custom job candidate"
+                            );
+                            let mut status = self.session_status(
+                                &rt,
+                                true,
+                                "custom_job_candidate_ready",
+                                None,
+                            );
+                            status.custom_job_candidate_ready = true;
+                            status.last_declared_job_id = Some(pending.request_id);
+                            status.custom_job_last_request_id = Some(pending.request_id);
+                            status.custom_job_last_template_id = Some(candidate.template_id);
+                            status.custom_job_candidate = Some(candidate);
+                            let _ = status_tx.send(status);
+                        }
+                        job_declaration::DECLARE_MINING_JOB_ERROR => {
+                            let error = DeclareMiningJobError::from_bytes(&frame.payload)
+                                .map_err(|e| format!("job_declarator: parse DeclareMiningJobError: {}", e))?;
+                            match rt.pending_declare.take() {
+                                // Job-level refusal of a declaration we sent:
+                                // abandon THIS template (its single-use token
+                                // is consumed either way) and keep the
+                                // session alive for the next one.
+                                Some(pending) if pending.request_id == error.request_id => {
+                                    rt.last_published_template_id =
+                                        Some(pending.candidate.template_id);
+                                    rt.last_declare_error = Some(error.error_code.clone());
+                                    warn!(
+                                        request_id = error.request_id,
+                                        template_id = pending.candidate.template_id,
+                                        error_code = %error.error_code,
+                                        "JD: DeclareMiningJob rejected the job — template abandoned, session continues"
+                                    );
+                                    let mut status = self.session_status(
+                                        &rt,
+                                        true,
+                                        "declare_rejected",
+                                        Some(format!(
+                                            "job_declarator: declaration rejected [{}]",
+                                            error.error_code
+                                        )),
+                                    );
+                                    status.custom_job_last_request_id = Some(pending.request_id);
+                                    status.custom_job_last_template_id =
+                                        Some(pending.candidate.template_id);
+                                    let _ = status_tx.send(status);
+                                }
+                                // No matching declaration in flight: the JDS
+                                // is refusing the token allocation itself —
+                                // session-level failure (reconnect with a
+                                // fresh Noise session and id space).
+                                _ => {
+                                    return Err(format!(
+                                        "job_declarator: token allocation returned error {}",
+                                        error.error_code
+                                    ));
+                                }
+                            }
+                        }
+                        job_declaration::PROVIDE_MISSING_TRANSACTIONS => {
+                            let missing = ProvideMissingTransactions::from_bytes(&frame.payload)
+                                .map_err(|e| format!("job_declarator: parse ProvideMissingTransactions: {}", e))?;
+                            let pending = rt
+                                .pending_declare
+                                .as_ref()
+                                .ok_or_else(|| format!(
+                                    "job_declarator: unsolicited ProvideMissingTransactions (request_id {})",
+                                    missing.request_id
+                                ))?;
+                            if pending.request_id != missing.request_id {
+                                return Err(format!(
+                                    "job_declarator: missing-tx demand request_id {} did not match declaration {}",
+                                    missing.request_id, pending.request_id
+                                ));
+                            }
+                            // Positions index the declared wtxid list; we can
+                            // only satisfy them from the TDP transaction data
+                            // a FullTemplate declaration was built from.
+                            let mut transaction_list = Vec::with_capacity(
+                                missing.unknown_tx_position_list.len(),
+                            );
+                            for position in &missing.unknown_tx_position_list {
+                                let index = usize::from(*position);
+                                let transaction = pending.transaction_list.get(index).ok_or_else(|| format!(
+                                    "job_declarator: cannot satisfy ProvideMissingTransactions position {} — no transaction data (CoinbaseOnly declarations carry none)",
+                                    index
+                                ))?;
+                                transaction_list.push(transaction.clone());
+                            }
+                            info!(
+                                request_id = missing.request_id,
+                                positions = ?missing.unknown_tx_position_list,
+                                "JD: providing missing transactions for declaration"
+                            );
+                            let reply = ProvideMissingTransactionsSuccess {
+                                request_id: missing.request_id,
+                                transaction_list,
+                            };
+                            let frame = reply
+                                .to_frame()
+                                .map_err(|e| format!("job_declarator: encode ProvideMissingTransactionsSuccess: {}", e))?;
+                            jds.write_frame(&frame)
+                                .await
+                                .map_err(|e| format!("job_declarator: send ProvideMissingTransactionsSuccess: {}", e))?;
+                            // The declaration stays pending: the JDS follows
+                            // up with DeclareMiningJobSuccess/Error.
+                        }
+                        other => {
+                            return Err(format!(
+                                "job_declarator: unexpected message type 0x{:02x}",
+                                other
+                            ));
+                        }
+                    }
+                    self.maybe_publish_candidate(&mut rt, &mut jds, &mut tp, status_tx, TOKEN_RING_CAP)
+                        .await?;
+                }
+
+                // Solution ingress (production PushSolution send site):
+                // forward each solution to the JDS on the live connection.
+                solution = recv_jd_solution(solution_rx) => {
+                    match solution {
+                        Some(solution) => {
+                            let frame = solution
+                                .to_frame()
+                                .map_err(|e| format!("job_declarator: encode PushSolution: {}", e))?;
+                            jds.write_frame(&frame)
+                                .await
+                                .map_err(|e| format!("job_declarator: send PushSolution: {}", e))?;
+                            info!(
+                                nonce = solution.nonce,
+                                "JD: PushSolution forwarded to Job Declarator"
+                            );
+                        }
+                        // Producer dropped the channel: the ingress is
+                        // closed, the session keeps serving declarations.
+                        None => {
+                            *solution_rx = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// THE production send site for Job Declaration.
+    ///
+    /// When the template is complete, differs from the last published one,
+    /// and a FRESH ring token is available, this consumes the token
+    /// (single-use, G9; its replacement is requested immediately) and
+    /// SENDS `DeclareMiningJob` to the Job Declarator:
+    ///
+    /// - **CoinbaseOnly** (the plan's named goal): the declaration carries
+    ///   the coinbase prefix/suffix and an EMPTY txid list — the pool sees
+    ///   the payout commitment but not the transaction set.
+    /// - **FullTemplate**: the transaction set is first fetched over TDP
+    ///   (`RequestTransactionData`) and its wtxids (double-SHA256 of each
+    ///   serialized transaction) are declared, so a JDS
+    ///   `ProvideMissingTransactions` demand can be answered with the full
+    ///   transaction data at the demanded positions.
+    ///
+    /// The candidate is NOT published downstream here — that happens when
+    /// `DeclareMiningJobSuccess` arrives (with the JDS's possibly-rotated
+    /// `new_mining_job_token`). One declaration is in flight at a time.
+    async fn maybe_publish_candidate(
+        &self,
+        rt: &mut JdSessionRuntime,
+        jds: &mut JdConn,
+        tp: &mut JdConn,
+        status_tx: &tokio::sync::watch::Sender<JdStatus>,
+        token_ring_cap: usize,
+    ) -> Result<(), String> {
+        // One declaration in flight at a time: the JDS answers
+        // Success/Error/ProvideMissingTransactions for it before the next
+        // template may declare.
+        if rt.pending_declare.is_some() {
+            return Ok(());
+        }
+        let Some(template) = rt.template.new_template.as_ref() else {
+            return Ok(());
+        };
+        let publishable = rt.template.prev_hash_matches_template()
+            && !rt.token_ring.is_empty()
+            && rt.last_published_template_id != Some(template.template_id);
+        if !publishable {
+            return Ok(());
+        }
+        // Copy the id out so `template`'s borrow of `rt.template` ends
+        // before the runtime mutations below.
+        let template_id = template.template_id;
+
+        // FullTemplate: do not consume the token until the transaction data
+        // for THIS template is in hand (the declared wtxid list — and any
+        // ProvideMissingTransactions reply — is built from it).
+        let declared_txs: Option<Vec<Vec<u8>>> = match self.config.mode {
+            JdMode::CoinbaseOnly => None,
+            JdMode::FullTemplate => {
+                match rt.tx_data.as_ref() {
+                    Some(data) if data.template_id == template_id => {
+                        Some(data.transaction_list.clone())
+                    }
+                    _ => {
+                        // Not fetched yet (or a newer template arrived):
+                        // request it once; the TP reply re-enters this
+                        // function via the session loop.
+                        if rt.tx_data_requested_for != Some(template_id) {
+                            let request = RequestTransactionData { template_id };
+                            let frame = core_frame(
+                                template_distribution::REQUEST_TRANSACTION_DATA,
+                                request.to_bytes(),
+                            );
+                            tp.write_frame(&frame).await.map_err(|e| {
+                                format!("template_provider: send RequestTransactionData: {}", e)
+                            })?;
+                            rt.tx_data_requested_for = Some(template_id);
+                            info!(
+                                template_id,
+                                "JD: RequestTransactionData sent for full-template declaration"
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        };
+
+        // Consume the head token (single-use, G9) and immediately request
+        // its replacement so the next template never waits on a round-trip.
+        let Some(token) = rt.token_ring.pop_front() else {
+            return Err("JD: token ring unexpectedly empty".into());
+        };
+        if rt.token_ring.len() < token_ring_cap {
+            request_next_token(jds, &self.token_user_identifier(), rt.next_request_id).await?;
+            rt.last_token_request_id = Some(rt.next_request_id);
+            rt.next_request_id = rt.next_request_id.saturating_add(1);
+        }
+
+        let coinbase_value_remaining = rt
+            .template
+            .coinbase_value_remaining_sats
+            .unwrap_or(0);
+        let candidate = rt
+            .template
+            .to_custom_job_candidate(&token, coinbase_value_remaining)?;
+
+        // The declaration itself — one per fresh token+template.
+        let request_id = rt.next_request_id;
+        rt.next_request_id = rt.next_request_id.saturating_add(1);
+        let (wtxid_list, transaction_list) = match declared_txs {
+            None => (Vec::new(), Vec::new()),
+            Some(txs) => (txs.iter().map(|tx| tx_wtxid(tx)).collect::<Vec<_>>(), txs),
+        };
+        let transaction_list_len = transaction_list.len();
+        let declare = DeclareMiningJob {
+            request_id,
+            mining_job_token: candidate.mining_job_token.clone(),
+            version: candidate.version,
+            coinbase_tx_prefix: candidate.coinbase_prefix.clone(),
+            coinbase_tx_suffix: declare_coinbase_suffix(&candidate),
+            wtxid_list,
+            excess_data: Vec::new(),
+        };
+        let frame = declare
+            .to_frame()
+            .map_err(|e| format!("job_declarator: encode DeclareMiningJob: {}", e))?;
+        jds.write_frame(&frame)
+            .await
+            .map_err(|e| format!("job_declarator: send DeclareMiningJob: {}", e))?;
+        rt.pending_declare = Some(PendingDeclare {
+            request_id,
+            candidate,
+            transaction_list,
+        });
+        info!(
+            request_id,
+            template_id,
+            wtxids = transaction_list_len,
+            tokens_in_ring = rt.token_ring.len(),
+            "JD: DeclareMiningJob SENT — awaiting JDS verdict"
+        );
+        let mut status = self.session_status(rt, true, "declaring_mining_job", None);
+        status.custom_job_last_request_id = Some(request_id);
+        status.custom_job_last_template_id = Some(template_id);
+        let _ = status_tx.send(status);
+        Ok(())
+    }
+
+    /// Build a `JdStatus` snapshot reflecting persistent-session state.
+    fn session_status(
+        &self,
+        rt: &JdSessionRuntime,
+        connected: bool,
+        runtime_state: &str,
+        error: Option<String>,
+    ) -> JdStatus {
+        let now = unix_now_s();
+        let mut status = self.status();
+        status.connected = connected;
+        status.template_provider_connected = connected;
+        status.job_declarator_connected = connected;
+        status.mining_job_token_available = !rt.token_ring.is_empty();
+        status.templates_constructed = rt.templates_constructed;
+        status.current_template_id = rt.template.template_id;
+        status.template_prev_hash_ready = rt.template.prev_hash_matches_template();
+        status.current_tx_count = rt.template.current_tx_count;
+        status.coinbase_value_remaining_sats = rt.template.coinbase_value_remaining_sats;
+        status.coinbase_output_count = rt.template.coinbase_output_count;
+        status.custom_job_candidate_ready = false;
+        status.custom_job_injection_ready = connected;
+        status.runtime_state = runtime_state.to_string();
+        status.last_error = error;
+        status.last_connection_attempt_s = Some(now);
+        status.last_update_s = Some(now);
+        status
     }
 
     async fn probe_template_provider(&self) -> EndpointProbe {
@@ -722,6 +1393,131 @@ struct EndpointProbe {
     mining_job_token: Option<JdTokenProbe>,
     error: Option<String>,
 }
+
+/// Mutable state of one persistent JD session lifetime
+/// ([`JdClient::run_persistent_session`]). Everything in here dies with the
+/// TCP/Noise session: a reconnect is a fresh handshake (SV2 Noise has no
+/// resumption) with fresh request ids, an empty token ring, and reset
+/// template state.
+#[derive(Debug, Default)]
+struct JdSessionRuntime {
+    template: TemplateProbe,
+    /// Pre-allocated, not-yet-consumed `mining_job_token`s (cap 4). Head is
+    /// consumed by the next declared custom job; a replacement is requested
+    /// at consumption time.
+    token_ring: std::collections::VecDeque<JdTokenProbe>,
+    /// Monotonic per-session request id shared by every JDS request type
+    /// (`AllocateMiningJobToken`, `DeclareMiningJob`).
+    next_request_id: u32,
+    /// Request id of the outstanding `AllocateMiningJobToken`, if any —
+    /// token responses are matched against THIS, not against
+    /// `next_request_id - 1`, because a declaration may interleave between
+    /// the token request and its response.
+    last_token_request_id: Option<u32>,
+    tokens_granted: u64,
+    templates_constructed: u64,
+    /// `template_id` of the last template that finished the declaration
+    /// step (published OR abandoned) — dedup + stale-candidate drop on
+    /// template change.
+    last_published_template_id: Option<u64>,
+    /// The one in-flight `DeclareMiningJob` and everything needed to finish
+    /// the exchange (candidate to publish on Success, transaction data to
+    /// answer `ProvideMissingTransactions`).
+    pending_declare: Option<PendingDeclare>,
+    /// TDP transaction data for the current template (FullTemplate mode).
+    tx_data: Option<TemplateTxData>,
+    /// `template_id` an outstanding `RequestTransactionData` was sent for
+    /// (dedup guard until the reply arrives).
+    tx_data_requested_for: Option<u64>,
+    /// Count of declarations the JDS accepted this session.
+    declared_jobs: u64,
+    /// Error code of the last job-level `DeclareMiningJobError` (the
+    /// session survives it), for status surfacing.
+    last_declare_error: Option<String>,
+}
+
+/// One in-flight job declaration (the production send site's window).
+#[derive(Debug)]
+struct PendingDeclare {
+    request_id: u32,
+    candidate: CustomJobCandidate,
+    /// Full transactions aligned with the declared `wtxid_list` positions
+    /// (FullTemplate mode only; empty for CoinbaseOnly declarations, which
+    /// is exactly why a CoinbaseOnly session cannot satisfy a
+    /// `ProvideMissingTransactions` demand).
+    transaction_list: Vec<Vec<u8>>,
+}
+
+/// Template transaction data fetched over TDP for a full-template
+/// declaration.
+#[derive(Debug)]
+struct TemplateTxData {
+    template_id: u64,
+    transaction_list: Vec<Vec<u8>>,
+}
+
+/// Solution-ingress poller for the session `select!`: pends forever when no
+/// channel is attached (the default — no behavior change) and resolves
+/// `None` once the producer drops the channel (ingress closed, session
+/// keeps running).
+async fn recv_jd_solution(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<PushSolution>>,
+) -> Option<PushSolution> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => {
+            std::future::pending::<()>().await;
+            None
+        }
+    }
+}
+
+/// wtxid of a serialized transaction: double-SHA256 of the exact bytes the
+/// Template Provider handed us (the witness-inclusive serialization — the
+/// id the Job Declaration `tx_ids_list` carries).
+fn tx_wtxid(transaction: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut hasher = Sha256::new();
+    hasher.update(transaction);
+    let mid: [u8; 32] = hasher.finalize_reset().into();
+    hasher.update(mid);
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// The `DeclareMiningJob.coinbase_tx_suffix` for a candidate: the coinbase
+/// tail AFTER the extranonce — input nSequence, then the outputs blob
+/// (CompactSize count prefix included, pool + template outputs merged as
+/// [`build_custom_coinbase_outputs`] produced), then locktime. The
+/// counterpart prefix is the template's `coinbase_prefix` verbatim.
+fn declare_coinbase_suffix(candidate: &CustomJobCandidate) -> Vec<u8> {
+    let mut suffix = Vec::with_capacity(
+        4 + candidate.coinbase_tx_outputs.len() + 4,
+    );
+    suffix.extend_from_slice(&candidate.coinbase_tx_input_nsequence.to_le_bytes());
+    suffix.extend_from_slice(&candidate.coinbase_tx_outputs);
+    suffix.extend_from_slice(&candidate.coinbase_tx_locktime.to_le_bytes());
+    suffix
+}
+
+/// Send one `AllocateMiningJobToken` request on a live JDS connection.
+async fn request_next_token(
+    jds: &mut JdConn,
+    user_identifier: &str,
+    request_id: u32,
+) -> Result<(), String> {
+    let request = AllocateMiningJobToken {
+        user_identifier: user_identifier.to_string(),
+        request_id,
+    };
+    let frame = request
+        .to_frame()
+        .map_err(|e| format!("job_declarator: encode AllocateMiningJobToken: {}", e))?;
+    jds.write_frame(&frame)
+        .await
+        .map_err(|e| format!("job_declarator: send AllocateMiningJobToken: {}", e))
+}
+
 
 impl EndpointProbe {
     fn err(error: String) -> Self {
@@ -1099,6 +1895,16 @@ struct JdConn {
     /// `Some` ⇒ Noise transport active; `None` ⇒ trusted-local cleartext.
     noise: Option<NoiseSession>,
     recv_buf: Vec<u8>,
+    /// CANCEL-SAFETY STASH: the plaintext header of a frame whose payload
+    /// has not arrived yet. The header block was already consumed from the
+    /// wire (and, encrypted, already decrypted — its receive nonce is
+    /// spent). Stashing it here makes `read_frame` cancel-safe across the
+    /// session loop's `select!`: dropping a suspended read future and
+    /// re-polling it resumes from this point instead of losing the header
+    /// block and desynchronizing the AEAD nonce chain (which would kill the
+    /// session with an auth-tag mismatch). Same pattern as the mining
+    /// client's `pending_header` in `client.rs`.
+    pending_header: Option<Sv2FrameHeader>,
 }
 
 impl JdConn {
@@ -1140,6 +1946,7 @@ impl JdConn {
                 stream,
                 noise: None,
                 recv_buf: Vec::new(),
+                pending_header: None,
             });
         }
 
@@ -1153,6 +1960,7 @@ impl JdConn {
                 stream,
                 noise: None,
                 recv_buf: Vec::new(),
+                pending_header: None,
             });
         }
 
@@ -1214,6 +2022,7 @@ impl JdConn {
             stream,
             noise: Some(noise),
             recv_buf: Vec::new(),
+            pending_header: None,
         })
     }
 
@@ -1261,33 +2070,94 @@ impl JdConn {
     }
 
     /// Read one SV2 frame, transparently decrypting when Noise is active.
+    ///
+    /// CANCEL-SAFE (jd-send-site finding): the persistent-session `select!`
+    /// drops a suspended `read_frame` future whenever another branch wins —
+    /// for example a JDS frame arriving in the same poll window as a TP
+    /// template. The pre-deregulation read lost the already-consumed header
+    /// block (and its spent receive nonce) on that drop, and the re-polled
+    /// read then decrypted the frame's PAYLOAD bytes as a header —
+    /// auth-tag mismatch, session teardown. The `pending_header` stash
+    /// resumes exactly where the dropped future was, so a cancellation is
+    /// invisible on the wire. All awaits are plain `read()` calls, which
+    /// never consume bytes they do not return.
     async fn read_frame(&mut self) -> Result<Sv2Frame, String> {
         match self.noise.is_some() {
-            false => read_frame(&mut self.stream).await,
+            false => self.read_cleartext_frame().await,
             true => self.read_encrypted_frame().await,
         }
     }
 
-    async fn read_encrypted_frame(&mut self) -> Result<Sv2Frame, String> {
-        // Decrypt the 6-byte header block (22 bytes on the wire).
-        let header = self.read_decrypt_block(JD_ENCRYPTED_HEADER_SIZE).await?;
-        let fh = Sv2FrameHeader::from_bytes(&header).map_err(|e| format!("{:?}", e))?;
-        let enc_payload_len = fh.payload_len as usize + 16;
-        let payload = if fh.payload_len == 0 {
-            // A zero-length payload still arrives as a 16-byte AEAD tag.
-            self.read_decrypt_block(16).await?
-        } else {
-            self.read_decrypt_block(enc_payload_len).await?
+    /// Cancel-safe cleartext framing (trusted-local TP transport): buffer
+    /// bytes into `recv_buf` until the (stashed) header's payload is
+    /// complete, then drain both synchronously.
+    async fn read_cleartext_frame(&mut self) -> Result<Sv2Frame, String> {
+        let fh = match self.pending_header.clone() {
+            Some(fh) => fh,
+            None => {
+                let header = self.read_plain_block(FRAME_HEADER_SIZE).await?;
+                let fh = Sv2FrameHeader::from_bytes(&header).map_err(|e| format!("{:?}", e))?;
+                self.pending_header = Some(fh.clone());
+                fh
+            }
         };
+        let payload = self.read_plain_block(fh.payload_len as usize).await?;
+        self.pending_header = None;
         Ok(Sv2Frame {
             header: fh,
             payload,
         })
     }
 
-    /// Read exactly `enc_len` ciphertext bytes (buffering across TCP reads)
-    /// and return the decrypted plaintext.
-    async fn read_decrypt_block(&mut self, enc_len: usize) -> Result<Vec<u8>, String> {
+    /// Buffer until `len` plaintext bytes are available, then drain them.
+    /// Cancel-safe: bytes are only consumed from `recv_buf` once complete.
+    async fn read_plain_block(&mut self, len: usize) -> Result<Vec<u8>, String> {
+        let mut tmp = [0u8; 4096];
+        while self.recv_buf.len() < len {
+            let n = self
+                .stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("JD: connection closed mid-frame".into());
+            }
+            self.recv_buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(self.recv_buf.drain(..len).collect())
+    }
+
+    async fn read_encrypted_frame(&mut self) -> Result<Sv2Frame, String> {
+        // Decrypt the 6-byte header block (22 bytes on the wire) — unless a
+        // previously cancelled read already stashed it.
+        let fh = match self.pending_header.clone() {
+            Some(fh) => fh,
+            None => {
+                let header = self.read_cipher_block(JD_ENCRYPTED_HEADER_SIZE).await?;
+                let fh = Sv2FrameHeader::from_bytes(&header).map_err(|e| format!("{:?}", e))?;
+                // Stash BEFORE awaiting the payload: a cancellation here must
+                // resume from the header, not lose its spent receive nonce.
+                self.pending_header = Some(fh.clone());
+                fh
+            }
+        };
+        let payload = if fh.payload_len == 0 {
+            // A zero-length payload still arrives as a 16-byte AEAD tag.
+            self.read_cipher_block(16).await?
+        } else {
+            self.read_cipher_block(fh.payload_len as usize + 16).await?
+        };
+        self.pending_header = None;
+        Ok(Sv2Frame {
+            header: fh,
+            payload,
+        })
+    }
+
+    /// Read exactly `enc_len` ciphertext bytes (buffering across TCP
+    /// reads) and return the decrypted plaintext. Cancel-safe: ciphertext
+    /// is drained and decrypted only once the full block is buffered.
+    async fn read_cipher_block(&mut self, enc_len: usize) -> Result<Vec<u8>, String> {
         let mut tmp = [0u8; 4096];
         while self.recv_buf.len() < enc_len {
             let n = self
@@ -1507,6 +2377,15 @@ impl ProvideMissingTransactionsSuccess {
         write_seq_b0_16m_64k(&mut buf, &self.transaction_list)?;
         Ok(buf)
     }
+
+    /// Send-site frame builder (JDC → JDS, JDP 0x56): the reply to a
+    /// `ProvideMissingTransactions` demand.
+    pub fn to_frame(&self) -> CodecResult<Vec<u8>> {
+        Ok(core_frame(
+            job_declaration::PROVIDE_MISSING_TRANSACTIONS_SUCCESS,
+            self.to_bytes()?,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1529,6 +2408,13 @@ impl PushSolution {
         buf.extend_from_slice(&self.nbits.to_le_bytes());
         buf.extend_from_slice(&self.version.to_le_bytes());
         Ok(buf)
+    }
+
+    /// Send-site frame builder (JDC → JDS, JDP 0x60): pushed when a share
+    /// on a declared job meets the network target, so the pool-side Job
+    /// Declarator can submit the block.
+    pub fn to_frame(&self) -> CodecResult<Vec<u8>> {
+        Ok(core_frame(job_declaration::PUSH_SOLUTION, self.to_bytes()?))
     }
 }
 
@@ -1925,7 +2811,10 @@ mod tests {
         assert_eq!(status.runtime_state, "disabled");
         assert!(!status.connected);
         assert!(!status.custom_job_injection_active);
-        assert!(!crate::types::DATUM_PROTOCOL_SUPPORTED);
+        // Flipped pin (Z4 D4, 2026-11-07): the DATUM client now exists in
+        // `src/datum/` (sim-proven) — but THIS module stays SV2 JDP/TDP,
+        // not DATUM, and shares no wire code with it (Z4 §2.6).
+        assert!(crate::types::DATUM_PROTOCOL_SUPPORTED);
     }
 
     #[test]
@@ -2034,6 +2923,89 @@ mod tests {
                 port: 8443,
             }
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Job-declaration send-site helpers (jd-send-site lane).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn tx_wtxid_is_double_sha256_of_serialized_tx() {
+        // Pinned consensus vector: the wtxid the declaration carries for a
+        // transaction is exactly double-SHA256 of the serialized bytes the
+        // Template Provider handed over.
+        let tx: Vec<u8> = vec![
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00,
+            0xf2, 0x05, 0x2a, 0x01, 0x00, 0x00, 0x00, 0x19, 0x76, 0xa9, 0x14, 0xaa, 0xbb, 0xcc,
+            0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00,
+            0x11, 0x22, 0x33, 0x88, 0xac, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let expected: [u8; 32] = [
+            0x51, 0x71, 0x42, 0xba, 0xd1, 0x30, 0x8d, 0x3d, 0xef, 0x11, 0x63, 0xec, 0xb8, 0x18,
+            0xac, 0x0e, 0x41, 0xef, 0x1b, 0xe1, 0x2d, 0x5e, 0x00, 0x53, 0x14, 0xba, 0xe8, 0x8e,
+            0xab, 0x4c, 0xde, 0x17,
+        ];
+        assert_eq!(tx_wtxid(&tx), expected);
+    }
+
+    #[test]
+    fn declare_coinbase_suffix_is_nsequence_outputs_locktime() {
+        // The declared suffix is the coinbase tail AFTER the extranonce:
+        // input nSequence || outputs blob (count prefix included) ||
+        // locktime. Pin field order + content byte-for-byte.
+        let candidate = CustomJobCandidate {
+            template_id: 7,
+            mining_job_token: vec![1],
+            version: 0x2000_0000,
+            prev_hash: [0x11; 32],
+            min_ntime: 0,
+            nbits: 0,
+            target: [0; 32],
+            coinbase_tx_version: 2,
+            coinbase_prefix: vec![0x02, 0x00],
+            coinbase_tx_input_nsequence: 0xffff_fffe,
+            coinbase_tx_outputs: vec![0x02, 0xaa, 0xbb],
+            coinbase_tx_locktime: 0x1122_3344,
+            merkle_path: vec![],
+            tx_count: 0,
+            coinbase_value_remaining_sats: 0,
+        };
+        assert_eq!(
+            declare_coinbase_suffix(&candidate),
+            vec![
+                0xfe, 0xff, 0xff, 0xff, // nsequence LE
+                0x02, 0xaa, 0xbb, // outputs blob verbatim (count prefix inside)
+                0x44, 0x33, 0x22, 0x11, // locktime LE
+            ]
+        );
+    }
+
+    #[test]
+    fn send_site_frame_builders_ride_core_extension() {
+        // ProvideMissingTransactionsSuccess + PushSolution are JDC → JDS
+        // sends now that the production send site exists: both must frame
+        // on the core extension with their spec message types.
+        let pmt = ProvideMissingTransactionsSuccess {
+            request_id: 5,
+            transaction_list: vec![vec![0xca; 4]],
+        };
+        let frame = pmt.to_frame().unwrap();
+        assert_eq!(&frame[0..2], &EXTENSION_TYPE_CORE.to_le_bytes());
+        assert_eq!(frame[2], job_declaration::PROVIDE_MISSING_TRANSACTIONS_SUCCESS);
+
+        let push = PushSolution {
+            extranonce: vec![0xab; 8],
+            prev_hash: [0x77; 32],
+            nonce: 1,
+            ntime: 2,
+            nbits: 3,
+            version: 0x2000_0000,
+        };
+        let frame = push.to_frame().unwrap();
+        assert_eq!(&frame[0..2], &EXTENSION_TYPE_CORE.to_le_bytes());
+        assert_eq!(frame[2], job_declaration::PUSH_SOLUTION);
     }
 
     /// JD/TDP live-proof harness (encrypted path).

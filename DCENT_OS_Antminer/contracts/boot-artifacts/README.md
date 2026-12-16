@@ -101,3 +101,5 @@ duplicates, Git-LFS pointers, encrypted payloads, and conflicting model paths.
 Future expansion should add bounded, reviewed catalog entries and representation
 profiles for LFS pointers and encrypted recovery artifacts without inferring
 hardware identity from filenames.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

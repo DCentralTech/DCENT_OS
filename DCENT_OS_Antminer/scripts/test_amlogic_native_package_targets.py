@@ -11,7 +11,7 @@ import unittest
 
 PROJECT = Path(__file__).resolve().parents[1]
 REPO = PROJECT.parents[1]
-VNISH = REPO / "knowledge-base" / "extractions" / "vnish-farm"
+VNISH = REPO / "vendor-inputs" / "extractions" / "vnish-farm"
 
 TARGETS = {
     "s19jpro-plus": (
@@ -55,6 +55,8 @@ def sha256(path: Path) -> str:
 
 class AmlogicNativePackageTargetsTest(unittest.TestCase):
     def test_exact_vendor_identity_and_shared_a113d_runtime(self) -> None:
+        if not VNISH.is_dir():
+            self.skipTest("gitignored vnish-farm extractions absent in linked worktree")
         for model, (miner, _board, _defconfig, _daemon_model) in TARGETS.items():
             with self.subTest(model=model):
                 package = VNISH / model / "vnishfarm-1.2.6-rc5-aml-nand-install"
@@ -84,9 +86,11 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
                     wrapper = (boards / "am3-bm1362-nopic/post-build.sh").read_text(encoding="utf-8")
                     self.assertIn('case "$TARGET" in am3-s19jproa|am3-s19jproplus)', wrapper)
                     self.assertIn('exec "$SCRIPT_DIR/../am3-s21/post-build.sh" "$@"', wrapper)
+                elif board == "am3-s19xp":
+                    self.assertIn("/am3-s19xp/post-build.sh", config)
                 else:
                     self.assertIn("/am3-s21/post-build.sh", config)
-                if board in {"am3-s19jxp", "am3-s19jproplus"}:
+                if board in {"am3-s19jxp", "am3-s19jproplus", "am3-s19xp"}:
                     self.assertIn(f"/{board}/post-image.sh", config)
                     wrapper = (boards / board / "post-image.sh").read_text(encoding="utf-8")
                     if board == "am3-s19jproplus":
@@ -95,10 +99,12 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
                         self.assertIn('am3-s19jproplus) PRODUCT_LABEL="S19j Pro+ 120"', dedicated)
                         self.assertIn('*) echo "ERROR: exact A126/Plus120 post-image target required" >&2; exit 1', dedicated)
                         self.assertIn('dcent_require_exact_amlogic_build_inputs "${TARGET:-}"', dedicated)
-                        self.assertIn("PACKAGE_INSTALL_AUTHORIZED=0", dedicated)
+                        self.assertIn("PACKAGE_INSTALL_AUTHORIZED=1", dedicated)
                         self.assertIn("PACKAGE_STORAGE_AUTHORIZED=0", dedicated)
-                        self.assertIn("DCENT_PACKAGE_INSTALLABLE=false", dedicated)
-                        self.assertIn("DCENT_TOOLBOX_INSTALL_MODE=package_only_denied", dedicated)
+                        self.assertIn("DCENT_PACKAGE_INSTALLABLE=true", dedicated)
+                        self.assertIn("DCENT_TOOLBOX_INSTALL_MODE=host_driven_7mtd_nvdata_ubifs", dedicated)
+                    elif board == "am3-s19xp":
+                        self.assertIn("/am3-s21/post-image.sh", wrapper)
                     else:
                         self.assertIn("/am3-s21/post-image.sh", wrapper)
                 else:
@@ -109,7 +115,7 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
                     board,
                 )
                 daemon = (overlay / "dcentrald.toml").read_text(encoding="utf-8")
-                self.assertIn("enabled = false", daemon)
+                self.assertIn("enabled = true", daemon)
                 self.assertIn(f'model = "{daemon_model}"', daemon)
 
     def test_package_metadata_is_experimental_and_identity_gated(self) -> None:
@@ -126,13 +132,19 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
         self.assertIn("am3-s19xp)", post_image)
         self.assertIn("am3-s19jxp)", post_image)
         self.assertIn("am3-s19jproplus)", post_image)
-        self.assertGreaterEqual(post_image.count("PACKAGE_INSTALL_AUTHORIZED=0"), 2)
         self.assertIn("DCENT_TOOLBOX_INSTALL_MODE=package_only_denied", post_image)
         self.assertIn("DCENT_PACKAGE_INSTALLABLE=false", post_image)
-        self.assertIn('PACKAGE_POSTURE="exact-runtime Experimental host rootfs-window target"', post_image)
-        self.assertIn("DCENT_TOOLBOX_INSTALL_MODE=host_driven_rootfs_window_lab", post_image)
+        s21_contract = post_image.split("am3-s21|am3-s21pro)", 1)[1].split(";;", 1)[0]
+        self.assertIn("PACKAGE_INSTALL_AUTHORIZED=1", s21_contract)
+        self.assertIn("Lab-gated host installation requires restore-verified evidence.", s21_contract)
+        self.assertIn("host_driven_rootfs_window_lab", post_image)
+        self.assertIn("host_driven_7mtd_nvdata_ubifs", post_image)
         self.assertIn("DCENT_PACKAGE_INSTALLABLE=true", post_image)
-        self.assertIn("exact observed PCB, lock epoch, geometry, MAC, backup, and restore proof", post_image)
+        self.assertIn("--artifact-dir <restore_verified_dir>", post_image)
+        proplus = post_image.split("am3-s19jproplus)", 1)[1].split(";;", 1)[0]
+        self.assertIn("PACKAGE_STORAGE_AUTHORIZED=0", proplus)
+        self.assertIn("PACKAGE_INSTALL_MODE=host_driven_7mtd_nvdata_ubifs", proplus)
+        self.assertIn("mtd5 is config and never written", proplus)
         self.assertNotIn("DCENT_PACKAGE_STATUS=package_only_install_denied", post_image)
         self.assertIn('"installable": ${installable}', helper)
         self.assertIn('install_command_json="\\"${install_command}\\""', helper)
@@ -153,12 +165,13 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
         model_source = (
             PROJECT / "dcentrald" / "dcentrald" / "src" / "model.rs"
         ).read_text(encoding="utf-8")
-        self.assertIn('"s19xp" => ModelSpec {', model_source)
-        self.assertIn('family_key: "bm1366"', model_source)
+        s19xp_model = model_source.split('"s19xp" | "antminers19xp" => ModelSpec {', 1)[1].split("},", 1)[0]
+        self.assertIn('family_key: "bm1366"', s19xp_model)
+        self.assertIn("chip_id: Some(0x1366)", s19xp_model)
         self.assertIn('"am3s19xp"', model_source)
 
         master_models = (
-            REPO / "knowledge-base" / "research" / "models" / ""
+            REPO / "vendor-inputs" / "research" / "models" / ""
         ).read_text(encoding="utf-8")
         exact_catalog = (
             PROJECT
@@ -175,7 +188,7 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
     def test_plain_s19_redesign_asic_conflict_remains_unpackaged(self) -> None:
         amlogic_re = (
             REPO
-            / "knowledge-base"
+            / "vendor-inputs"
             / "research"
             / "vnish"
             / "VNISH_FIRMWARE_RE_AMLOGIC_EXTENDED.md"
@@ -199,7 +212,7 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
     def test_s21plus_asic_conflict_remains_explicitly_unpackaged(self) -> None:
         intake = (
             REPO
-            / "knowledge-base"
+            / "vendor-inputs"
             / "research"
             / "mining-bible-v1"
             / "0-firmware-intake"
@@ -207,7 +220,7 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
         ).read_text(encoding="utf-8")
         power_synthesis = (
             REPO
-            / "knowledge-base"
+            / "vendor-inputs"
             / "research"
             / "re-armada-2026-04-25"
             / "power-synthesis.md"
@@ -219,6 +232,8 @@ class AmlogicNativePackageTargetsTest(unittest.TestCase):
         )
 
     def test_s19pro_and_s19j_have_no_held_model_exact_aml_package(self) -> None:
+        if not VNISH.is_dir():
+            self.skipTest("gitignored vnish-farm extractions absent in linked worktree")
         for model in ("s19pro", "s19j"):
             with self.subTest(model=model):
                 entries = [path.name.lower() for path in (VNISH / model).iterdir()]

@@ -40,7 +40,7 @@ pub(super) const DCENT_PLATFORM_MARKER: &str = "/etc/dcentos-platform";
 /// S19k by substring, config, or adjacency evidence.
 pub(super) fn s19k_profile_from_dcent_marker(marker: &str) -> Option<AmlogicNoPicProfile> {
     match super::nopic_profile_for_dcentos_marker(marker) {
-        Some(profile @ AmlogicNoPicProfile::S19k) => Some(profile),
+        Some(profile @ (AmlogicNoPicProfile::S19k | AmlogicNoPicProfile::S19kPro)) => Some(profile),
         _ => None,
     }
 }
@@ -76,15 +76,20 @@ mod tests {
             s19k_profile_from_dcent_marker("am3-aml-s19k"),
             Some(AmlogicNoPicProfile::S19k)
         );
-        // The live S19k Pro alias shares the same single native profile.
+        // Distinct 7-MTD S19k Pro NoPic marker maps to its own profile, never
+        // conflated with 6-MTD am3-s19k.
         assert_eq!(
             s19k_profile_from_dcent_marker("am3-aml-s19kpro"),
-            Some(AmlogicNoPicProfile::S19k)
+            Some(AmlogicNoPicProfile::S19kPro)
         );
         // Trailing newline/whitespace is rootfs formatting, not identity.
         assert_eq!(
             s19k_profile_from_dcent_marker("am3-aml-s19k\n"),
             Some(AmlogicNoPicProfile::S19k)
+        );
+        assert_eq!(
+            s19k_profile_from_dcent_marker("am3-aml-s19kpro\n"),
+            Some(AmlogicNoPicProfile::S19kPro)
         );
         // A different SKU-qualified marker is a refusal, never a fallback.
         for other in [
@@ -106,6 +111,7 @@ mod tests {
             "am3-aml",
             "S19K Pro",
             "am3-s19k",
+            "am3-s19kpro",
             "am3-aml-s19k-extra",
             "bhb56902",
         ] {

@@ -413,7 +413,7 @@ fn aggregate_stratum_counters(
     }
 }
 
-fn device_mac_string() -> String {
+pub(crate) fn device_mac_string() -> String {
     let mut mac = [0u8; 6];
     let err = unsafe { esp_idf_svc::sys::esp_efuse_mac_get_default(mac.as_mut_ptr()) };
     if err == esp_idf_svc::sys::ESP_OK {
@@ -693,6 +693,36 @@ fn apply_shared_config_patch(
     patch: SharedConfigPatch,
 ) -> Result<SharedConfigSnapshot, String> {
     let mining_enabled_patch = patch.mining.as_ref().and_then(|mining| mining.enabled);
+    if mining_enabled_patch == Some(true)
+        && state
+            .telemetry
+            .lock()
+            .map_err(|_| "Failed to lock telemetry")?
+            .ds4432u_inhibited
+    {
+        return Err("DS4432U rail inhibited; review electrical consent and boot interlocks".into());
+    }
+    // WP-27: validate raw primary/fallback pool URLs BEFORE any config mutation
+    // so unsupported TLS/SSL schemes fail loud with a redacted transport error.
+    if let Some(raw) = patch
+        .primary_pool
+        .as_ref()
+        .and_then(|pool| pool.url.as_deref())
+    {
+        if !raw.trim().is_empty() {
+            dcentaxe_stratum::parse_pool_endpoint_url(raw).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(fb) = patch.fallback_pool.as_ref() {
+        if fb.enabled.unwrap_or(true) {
+            if let Some(raw) = fb.url.as_deref() {
+                if !raw.trim().is_empty() {
+                    dcentaxe_stratum::parse_pool_endpoint_url(raw).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
     let mut wifi_changed = false;
     {
         let mut config = state
@@ -907,6 +937,27 @@ fn update_metadata(state: &SharedState) -> UpdateMetadata {
     }
 }
 
+/// Apply revision-specific electrical evidence to the compiled family policy.
+fn effective_deployment(
+    ds4432u_ack_required: bool,
+) -> crate::capabilities::DeploymentPolicy<'static> {
+    let mut policy = crate::capabilities::DeploymentPolicy {
+        hardware_family: env!("DCENTAXE_HARDWARE_FAMILY"),
+        support_tier: env!("DCENTAXE_SUPPORT_TIER"),
+        runtime_mode: env!("DCENTAXE_RUNTIME_MODE"),
+        install_policy: env!("DCENTAXE_INSTALL_POLICY"),
+    };
+    if ds4432u_ack_required {
+        if matches!(policy.install_policy, "production" | "public-beta") {
+            policy.install_policy = "lab-only";
+        }
+        if matches!(policy.support_tier, "stable" | "production" | "beta") {
+            policy.support_tier = "experimental";
+        }
+    }
+    policy
+}
+
 /// GET /api/system/info — AxeOS-compatible system info.
 ///
 /// Returns ALL fields that ESP-Miner's GET_system_info handler returns so that
@@ -1119,7 +1170,7 @@ fn register_system_info(server: &mut EspHttpServer, state: SharedState) {
         // so no surface can present a per-chip voltage as a rail or vice versa.
         let voltage_domains_json = {
             let board = config.board_config();
-            let voltage = telem.voltage_mv as u32;
+            let voltage = telem.voltage_mv.map(|mv| mv as u32);
             let domains = (board.voltage_domains as usize).max(1);
             let chip_count = (board.asic_count as usize).max(1);
             // Ceil-divide so a count that doesn't divide evenly (only possible
@@ -1267,9 +1318,23 @@ fn register_system_info(server: &mut EspHttpServer, state: SharedState) {
         // Build script validates this registry-owned JSON before compiling the
         // image. Parse into an owned vector so the typed response can expose a
         // real array without duplicating target policy in firmware source.
-        let production_blockers: Vec<String> =
+        let mut production_blockers: Vec<String> =
             serde_json::from_str(env!("DCENTAXE_PRODUCTION_BLOCKERS_JSON"))
                 .unwrap_or_default();
+        let deployment = effective_deployment(telem.ds4432u_risk);
+        let compiled_evidence = env!("DCENTAXE_EVIDENCE_LEVEL");
+        let evidence_level = if telem.ds4432u_risk && compiled_evidence != "none" {
+            "host"
+        } else {
+            compiled_evidence
+        };
+        if telem.ds4432u_risk {
+            for blocker in ["unverified-physical-rail-cut", "unverified-ds4432u-vcore"] {
+                if !production_blockers.iter().any(|existing| existing == blocker) {
+                    production_blockers.push(blocker.into());
+                }
+            }
+        }
 
         // B-ESP-10 read-surface masking: the worker is the operator's FULL BTC
         // payout address and a pool URL can embed `user:pass@` creds. Mirror the
@@ -1339,7 +1404,20 @@ fn register_system_info(server: &mut EspHttpServer, state: SharedState) {
 
             // ---- Voltage / Frequency ----
             core_voltage: config.target_voltage_mv,
-            core_voltage_actual: telem.voltage_mv as u16,
+            core_voltage_actual: telem.voltage_mv.map(|mv| mv as u16),
+            ds4432u_ack_required: telem.ds4432u_ack_required,
+            ds4432u_risk: telem.ds4432u_risk.then_some(crate::rail_consent::WARNING),
+            ds4432u_inhibited: telem.ds4432u_inhibited,
+            ds4432u_accepted: telem.ds4432u_accepted,
+            work_admitted: telem.work_admitted,
+            resume_available: telem.resume_available,
+            owner_pool_saved: config.owner_pool_saved,
+            tps_verified_revision: telem.tps_verified_revision.as_deref(),
+            cutoff_attempted: telem.cutoff_attempted,
+            cutoff_error: telem.cutoff_error.as_deref(),
+            work_dispatched: telem.work_dispatched,
+            ds4432u_scope: telem.ds4432u_scope.as_deref(),
+            ds4432u_challenge: telem.ds4432u_scope.as_ref().map(|_| telem.ds4432u_challenge.as_str()),
             frequency: config.target_frequency,
 
             // ---- WiFi ----
@@ -1408,7 +1486,7 @@ fn register_system_info(server: &mut EspHttpServer, state: SharedState) {
             git_hash: env!("DCENTAXE_GIT_HASH"),
             git_dirty: env!("DCENTAXE_GIT_DIRTY") == "1",
             build_epoch: env!("DCENTAXE_BUILD_EPOCH").parse::<u64>().unwrap_or(0),
-            has_bap: cfg!(feature = "bap"),
+            has_bap: cfg!(all(feature = "bap", not(feature = "eth-w5500"))),
             display_name: config.board_config().model.name(),
             idf_version: idf_ver.as_str(),
             board_version: board_version.as_str(),
@@ -1418,6 +1496,9 @@ fn register_system_info(server: &mut EspHttpServer, state: SharedState) {
             reset_reason: telem.reset_reason.as_str(),
             safe_mode: telem.safe_mode,
             wdt_reset_count: telem.wdt_reset_count,
+            recovery_reset_count: telem.recovery_reset_count,
+            recovery_reason: telem.recovery_reason.as_deref(),
+            ota_trial_state: telem.ota_trial_state,
             coredump_present: telem.coredump_present,
             // last_panic / last_restart_reason use skip_serializing_if so when
             // None they are omitted — keeping wire format byte-identical to
@@ -1493,12 +1574,12 @@ fn register_system_info(server: &mut EspHttpServer, state: SharedState) {
                 build_device_model: build_device_model_key.as_str(),
                 build_board_version: build_board_version_str,
                 deployment: crate::api_system_info::DeploymentView {
-                    hardware_family: env!("DCENTAXE_HARDWARE_FAMILY"),
+                    hardware_family: deployment.hardware_family,
                     release_scope: env!("DCENTAXE_RELEASE_SCOPE"),
-                    support_tier: env!("DCENTAXE_SUPPORT_TIER"),
-                    evidence_level: env!("DCENTAXE_EVIDENCE_LEVEL"),
-                    runtime_mode: env!("DCENTAXE_RUNTIME_MODE"),
-                    install_policy: env!("DCENTAXE_INSTALL_POLICY"),
+                    support_tier: deployment.support_tier,
+                    evidence_level,
+                    runtime_mode: deployment.runtime_mode,
+                    install_policy: deployment.install_policy,
                     package_policy: env!("DCENTAXE_PACKAGE_POLICY"),
                     flash_layout: env!("DCENTAXE_FLASH_LAYOUT"),
                     promotion_receipt_id: option_env!("DCENTAXE_PROMOTION_RECEIPT_ID"),
@@ -1683,16 +1764,12 @@ fn register_capabilities(server: &mut EspHttpServer, state: SharedState) {
                 let descriptor = crate::capabilities::build_esp_capability_descriptor(
                     &config,
                     telem.mining_enabled,
+                    telem.ds4432u_inhibited,
                     state.board_limits.min_frequency,
                     state.board_limits.max_frequency,
                     state.board_limits.min_voltage_mv,
                     state.board_limits.max_voltage_mv,
-                    crate::capabilities::DeploymentPolicy {
-                        hardware_family: env!("DCENTAXE_HARDWARE_FAMILY"),
-                        support_tier: env!("DCENTAXE_SUPPORT_TIER"),
-                        runtime_mode: env!("DCENTAXE_RUNTIME_MODE"),
-                        install_policy: env!("DCENTAXE_INSTALL_POLICY"),
-                    },
+                    effective_deployment(telem.ds4432u_risk),
                 );
 
                 let mut resp = req.into_response(200, None, &JSON_HEADERS)?;
@@ -2494,7 +2571,27 @@ fn apply_config_updates(state: &SharedState, body: &[u8]) -> Result<(), String> 
                 );
             }
         }
-        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        // WP-27: validate raw pool URLs and TLS flags BEFORE normalization or
+        // mutation so unsupported TLS/SSL endpoints are rejected loudly.
+        for tls_flag in ["stratumTLS", "fallbackStratumTLS", "splitPoolTLS"] {
+            if updates
+                .get(tls_flag)
+                .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
+                == Some(true)
+            {
+                return Err(dcentaxe_stratum::EndpointParseError::UnsupportedTlsTransport.to_string());
+            }
+        }
+        for url_field in ["stratumURL", "fallbackStratumURL", "splitPoolURL"] {
+            if let Some(raw) = updates.get(url_field).and_then(|v| v.as_str()) {
+                if !raw.trim().is_empty() {
+                    dcentaxe_stratum::parse_pool_endpoint_url(raw).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        let mut current = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut config = current.clone();
         let mut pool_changed = false;
 
         // ---- Stratum primary ----
@@ -2658,6 +2755,7 @@ fn apply_config_updates(state: &SharedState, body: &[u8]) -> Result<(), String> 
                 .unwrap_or(config.split_pool.is_some());
 
             if !split_enabled {
+                if config.split_pool.is_some() { withdraw_running_consent(state)?; }
                 pool_changed |= config.split_pool.is_some();
                 config.split_pool = None;
             } else {
@@ -2723,6 +2821,7 @@ fn apply_config_updates(state: &SharedState, body: &[u8]) -> Result<(), String> 
                 }
 
                 if split.pool.url.trim().is_empty() {
+                    if config.split_pool.is_some() { withdraw_running_consent(state)?; }
                     pool_changed |= config.split_pool.is_some();
                     config.split_pool = None;
                 } else {
@@ -2737,6 +2836,7 @@ fn apply_config_updates(state: &SharedState, body: &[u8]) -> Result<(), String> 
                                 || existing.pool.password != split.pool.password
                         })
                         .unwrap_or(true);
+                    if config.split_pool.is_none() { withdraw_running_consent(state)?; }
                     config.split_pool = Some(split);
                 }
             }
@@ -2846,6 +2946,28 @@ fn apply_config_updates(state: &SharedState, body: &[u8]) -> Result<(), String> 
                         .to_string());
                 }
             }
+        }
+
+        // ---- Input fuse rating & AiO headroom (TPS5364x dynamic interlock) ----
+        if let Some(amps) = updates
+            .get("fuseRatedAmps")
+            .or_else(|| updates.get("fuse_rated_amps"))
+            .and_then(|v| v.as_u64())
+        {
+            if amps > 60 {
+                return Err("fuseRatedAmps must be 0 (board default) or <= 60".to_string());
+            }
+            config.fuse_rated_amps = amps as u8;
+        }
+        if let Some(headroom) = updates
+            .get("aioHeadroomW")
+            .or_else(|| updates.get("aio_headroom_w"))
+            .and_then(|v| v.as_f64())
+        {
+            if !headroom.is_finite() || headroom < 0.0 || headroom > 50.0 {
+                return Err("aioHeadroomW must be between 0.0 and 50.0".to_string());
+            }
+            config.aio_headroom_w = headroom as f32;
         }
 
         // ---- Overclock ----
@@ -3125,20 +3247,33 @@ fn apply_config_updates(state: &SharedState, body: &[u8]) -> Result<(), String> 
             }
         }
 
-        // Persist config to NVS so changes survive reboot
-        if let Ok(mut nvs_guard) = state.nvs.lock() {
-            if let Some(ref mut nvs) = *nvs_guard {
-                if let Err(e) = nvs_config::save_config(nvs, &config) {
-                    error!("API: NVS save failed: {}", e);
-                } else {
-                    info!("API: config saved to NVS");
-                }
-            } else {
-                error!("API: NVS handle not available for config save");
-            }
-        } else {
-            error!("API: failed to lock NVS for config save");
+        if pool_changed
+            && (!config.stratum.url.is_empty() || !config.stratum.worker_name.is_empty())
+            && !crate::config::owner_pool_ready(
+                &config.stratum.url,
+                config.stratum.port,
+                &config.stratum.worker_name,
+            )
+        {
+            return Err("Enter a valid primary pool URL, port and worker".into());
         }
+        let saved = state
+            .nvs
+            .lock()
+            .map_err(|_| "NVS unavailable".to_string())
+            .and_then(|mut guard| {
+                let nvs = guard
+                    .as_mut()
+                    .ok_or_else(|| "NVS unavailable".to_string())?;
+                nvs_config::save_config(nvs, &config)
+                    .map_err(|_| "Could not persist settings".to_string())
+            });
+        if saved.is_ok() {
+            *current = config;
+        }
+        drop(current);
+        wait_for_pending_rail_cut()?;
+        saved?;
 
         // Auto-reboot if WiFi credentials changed (must reconnect to new network)
         if wifi_changed {
@@ -3376,6 +3511,8 @@ fn register_setup_mode(server: &mut EspHttpServer, state: SharedState) {
             return auth::write_auth_failure(req, err);
         }
         info!("API: entering setup mode — clearing owner state, network, and pool secrets");
+        withdraw_running_consent(&state)?;
+        wait_for_pending_rail_cut()?;
 
         {
             let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -3397,7 +3534,8 @@ fn register_setup_mode(server: &mut EspHttpServer, state: SharedState) {
 
             if let Ok(mut nvs_guard) = state.nvs.lock() {
                 if let Some(ref mut nvs) = *nvs_guard {
-                    let auth_reset = auth::clear_owner_auth(nvs);
+                    let auth_reset = crate::rail_consent::invalidate(nvs)
+                        .map_err(|e| e.to_string()).and_then(|_| auth::clear_owner_auth(nvs).map_err(|e| e.to_string()));
                     let force_setup = nvs.set_u8("force_setup", 1u8);
                     let retry_reset = nvs.set_u8("wifi_retries", 0u8);
                     if let Err(e) = nvs_config::save_config(nvs, &config) {
@@ -3451,10 +3589,13 @@ fn register_owner_reset(server: &mut EspHttpServer, state: SharedState) {
                     return auth::write_auth_failure(req, err);
                 }
                 info!("API: owner-reset — clearing owner password and sessions");
+                withdraw_running_consent(&state)?;
+                wait_for_pending_rail_cut()?;
                 let cleared = {
                     if let Ok(mut guard) = state.nvs.lock() {
                         if let Some(nvs) = guard.as_mut() {
-                            let r = auth::clear_owner_auth(nvs);
+                            let r = crate::rail_consent::invalidate(nvs)
+                                .map_err(|e| e.to_string()).and_then(|_| auth::clear_owner_auth(nvs).map_err(|e| e.to_string()));
                             match r {
                                 Ok(()) => true,
                                 Err(e) => {
@@ -3779,8 +3920,8 @@ fn register_system_self_test(server: &mut EspHttpServer, state: SharedState) {
         .expect("Failed to register POST /api/system/self-test/cancel");
 }
 
-/// POST /api/system/clear-safe-mode — zero the task-WDT counter + reboot.
-/// Used after the user addresses whatever wedge caused repeated task-WDT resets.
+/// POST /api/system/clear-safe-mode — durably clear persisted crash counters + reboot.
+/// Refuses to return 200 or schedule a reboot if NVS clear/readback verification fails.
 fn register_system_clear_safe_mode(server: &mut EspHttpServer, state: SharedState) {
     server
         .fn_handler(
@@ -3790,13 +3931,27 @@ fn register_system_clear_safe_mode(server: &mut EspHttpServer, state: SharedStat
                 if let Err(err) = auth::authorize_rest_write(&req, &state) {
                     return auth::write_auth_failure(req, err);
                 }
-                // Reset persisted WDT counters so the next boot runs normally.
-                if let Ok(mut guard) = state.nvs.lock() {
-                    if let Some(nvs) = guard.as_mut() {
-                        crate::nvs_config::save_wdt_counters(nvs, 0, 0);
-                    }
+                // Durably reset and read-back-verify persisted crash counters before
+                // acknowledging or rebooting (WP-28).
+                let clear_result: Result<(), String> = match state.nvs.lock() {
+                    Ok(mut guard) => match guard.as_mut() {
+                        Some(nvs) => crate::nvs_config::clear_safe_mode_durable(nvs),
+                        None => Err("NVS handle unavailable".to_string()),
+                    },
+                    Err(_) => Err("NVS lock poisoned".to_string()),
+                };
+                if let Err(e) = clear_result {
+                    error!("API: failed to durably clear safe mode: {}", e);
+                    let body = serde_json::json!({
+                        "success": false,
+                        "message": format!("Failed to persist safe-mode clear: {}", e),
+                    })
+                    .to_string();
+                    let mut resp = req.into_response(500, Some("Safe mode clear failed"), &JSON_HEADERS)?;
+                    let _ = resp.write(body.as_bytes());
+                    return Ok(());
                 }
-                info!("API: safe mode cleared — rebooting");
+                info!("API: safe mode durably cleared — rebooting");
                 let mut resp = req.into_response(200, None, &COMPAT_HEADERS)?;
                 let _ = resp.write(b"{\"message\":\"Safe mode cleared. Rebooting.\"}");
                 std::thread::spawn(|| {
@@ -3859,10 +4014,38 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
     register_ota_get("/api/system/OTAWWW", state.clone(), server);
 
     // ── POST /api/system/OTA — receive and flash firmware binary ────────
+    // Serialize concurrent OTA uploads so two overlapping requests cannot
+    // race on flash erase/write or slot selection (#106 #16).
+    static OTA_IN_PROGRESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    struct OtaUploadGuard;
+    impl Drop for OtaUploadGuard {
+        fn drop(&mut self) {
+            OTA_IN_PROGRESS.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     let state_post = state.clone();
     server.fn_handler("/api/system/OTA", Method::Post, move |mut req| -> Result<(), Box<dyn std::error::Error>> {
         use esp_idf_svc::sys::*;
         use std::io::Read;
+
+        if OTA_IN_PROGRESS
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            warn!("API: concurrent POST /api/system/OTA rejected with 409 Conflict");
+            let body = r#"{"success":false,"message":"An OTA firmware update is already in progress."}"#;
+            let mut resp = req.into_response(409, Some("OTA in progress"), &JSON_HEADERS)?;
+            let _ = resp.write(body.as_bytes());
+            return Ok(());
+        }
+        let ota_upload_guard = OtaUploadGuard;
 
         if let Err(err) = auth::authorize_rest_write(&req, &state_post) {
             return auth::write_auth_failure(req, err);
@@ -3963,13 +4146,33 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
             return Ok(());
         }
 
+        // ── Resolve next OTA partition dynamically for size validation ──
+        let ota_partition = unsafe { esp_ota_get_next_update_partition(std::ptr::null()) };
+        if ota_partition.is_null() {
+            error!("API: OTA — no update partition found");
+            let msg = serde_json::json!({
+                "success": false,
+                "message": "No OTA update partition found. Check partition table.",
+            });
+            let body = serde_json::to_string(&msg).unwrap_or_default();
+            let mut resp = req.into_response(500, Some("No OTA partition"), &[("Content-Type", "application/json")])?;
+            let _ = resp.write(body.as_bytes());
+            return Ok(());
+        }
+
         // ── Size validation ─────────────────────────────────────────────
         let content_len: usize = req.header("Content-Length")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
         const MIN_FIRMWARE_SIZE: usize = 64 * 1024;      // 64 KB
-        const MAX_FIRMWARE_SIZE: usize = 3 * 1024 * 1024; // 3 MB (OTA partition size)
+        const MAX_FIRMWARE_SIZE: usize = 3 * 1024 * 1024; // 3 MB standard OTA fallback
+        let partition_size = unsafe { (*ota_partition).size as usize };
+        let max_firmware_size = if partition_size >= MIN_FIRMWARE_SIZE {
+            partition_size
+        } else {
+            MAX_FIRMWARE_SIZE
+        };
 
         if content_len > 0 && content_len < MIN_FIRMWARE_SIZE {
             warn!("API: OTA rejected — firmware too small ({} bytes, min {})", content_len, MIN_FIRMWARE_SIZE);
@@ -3983,11 +4186,11 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
             return Ok(());
         }
 
-        if content_len > MAX_FIRMWARE_SIZE {
-            warn!("API: OTA rejected — firmware too large ({} bytes, max {})", content_len, MAX_FIRMWARE_SIZE);
+        if content_len > max_firmware_size {
+            warn!("API: OTA rejected — firmware too large ({} bytes, max {})", content_len, max_firmware_size);
             let msg = serde_json::json!({
                 "success": false,
-                "message": format!("Firmware too large: {} bytes (max {} bytes = 3 MB OTA partition)", content_len, MAX_FIRMWARE_SIZE),
+                "message": format!("Firmware too large: {} bytes (max {} bytes for target OTA partition)", content_len, max_firmware_size),
             });
             let body = serde_json::to_string(&msg).unwrap_or_default();
             let mut resp = req.into_response(400, Some("Firmware too large"), &[("Content-Type", "application/json")])?;
@@ -4074,14 +4277,14 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
                 let _ = resp.write(body_str.as_bytes());
                 return Ok(());
             }
-            if *expected_size > MAX_FIRMWARE_SIZE {
+            if *expected_size > max_firmware_size {
                 error!(
                     "API: OTA rejected before flash write - signed size {} exceeds max {}",
-                    expected_size, MAX_FIRMWARE_SIZE
+                    expected_size, max_firmware_size
                 );
                 let msg = serde_json::json!({
                     "success": false,
-                    "message": format!("Signed OTA size {} exceeds max {} bytes.", expected_size, MAX_FIRMWARE_SIZE),
+                    "message": format!("Signed OTA size {} exceeds max {} bytes.", expected_size, max_firmware_size),
                 });
                 let body_str = serde_json::to_string(&msg).unwrap_or_default();
                 let mut resp =
@@ -4141,20 +4344,6 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
                 let _ = resp.write(body_str.as_bytes());
                 return Ok(());
             }
-        }
-
-        // ── Get next OTA partition ──────────────────────────────────────
-        let ota_partition = unsafe { esp_ota_get_next_update_partition(std::ptr::null()) };
-        if ota_partition.is_null() {
-            error!("API: OTA — no update partition found");
-            let msg = serde_json::json!({
-                "success": false,
-                "message": "No OTA update partition found. Check partition table.",
-            });
-            let body = serde_json::to_string(&msg).unwrap_or_default();
-            let mut resp = req.into_response(500, Some("No OTA partition"), &[("Content-Type", "application/json")])?;
-            let _ = resp.write(body.as_bytes());
-            return Ok(());
         }
 
         // ── Begin OTA ───────────────────────────────────────────────────
@@ -4243,12 +4432,18 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
             total_received += recv_len;
 
             // Reject if we exceed the OTA partition even without Content-Length
-            if total_received > MAX_FIRMWARE_SIZE {
-                error!("API: OTA firmware exceeds 3MB partition limit");
+            if total_received > max_firmware_size {
+                error!(
+                    "API: OTA firmware exceeds partition limit ({} > {} bytes)",
+                    total_received, max_firmware_size
+                );
                 unsafe { esp_ota_abort(ota_handle); }
                 let msg = serde_json::json!({
                     "success": false,
-                    "message": "Firmware exceeds 3 MB OTA partition limit. Upload aborted.",
+                    "message": format!(
+                        "Firmware exceeds {} byte OTA partition limit. Upload aborted.",
+                        max_firmware_size
+                    ),
                 });
                 let body_str = serde_json::to_string(&msg).unwrap_or_default();
                 let mut resp = req.into_response(400, Some("Firmware too large"), &[("Content-Type", "application/json")])?;
@@ -4429,6 +4624,13 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
             return Ok(());
         }
 
+        let ds_image = state_post.telemetry.lock().unwrap_or_else(|e| e.into_inner()).ds4432u_risk;
+        let consent_cleared = !ds_image || (withdraw_running_consent(&state_post).is_ok() && wait_for_rail_cut());
+        if !consent_cleared {
+            let mut resp = req.into_response(500, None, &JSON_HEADERS)?;
+            resp.write(br#"{"success":false,"message":"Cannot invalidate the outgoing rail consent"}"#)?;
+            return Ok(());
+        }
         let boot_err = unsafe { esp_ota_set_boot_partition(ota_partition) };
         if boot_err != ESP_OK {
             error!("API: esp_ota_set_boot_partition failed: {}", boot_err);
@@ -4442,15 +4644,14 @@ fn register_ota(server: &mut EspHttpServer, state: SharedState) {
             return Ok(());
         }
 
-        if let Some(version) = signed_version_for_floor {
-            if let Ok(mut nvs_guard) = state_post.nvs.lock() {
-                if let Some(nvs) = nvs_guard.as_mut() {
-                    if let Err(e) = nvs_config::update_ota_floor_if_newer(nvs, &version) {
-                        warn!("Failed to persist OTA rollback floor: {}", e);
-                    }
-                }
-            }
-        }
+        // WP-28: Do NOT bump the NVS anti-rollback floor before the newly
+        // scheduled image has booted and confirmed via
+        // `esp_ota_mark_app_valid_cancel_rollback()` after 120s healthy proof.
+        // Advancing the floor prematurely would lock out retries if the trial
+        // image rolls back automatically.
+        let _ = signed_version_for_floor;
+        // Keep OTA_IN_PROGRESS latched until esp_restart() completes.
+        std::mem::forget(ota_upload_guard);
 
         // ── Success — respond and schedule reboot ───────────────────────
         // Success here means the image was accepted and the next boot slot was
@@ -4571,6 +4772,18 @@ fn get_ota_info(state: &SharedState) -> serde_json::Value {
         )
     };
 
+    let next_part = unsafe { esp_ota_get_next_update_partition(std::ptr::null()) };
+    let dynamic_max_size = if !next_part.is_null() {
+        unsafe { (*next_part).size as usize }
+    } else {
+        3 * 1024 * 1024
+    };
+    let ota_trial_state = state
+        .telemetry
+        .lock()
+        .map(|t| t.ota_trial_state)
+        .unwrap_or("unknown");
+
     serde_json::json!({
         "firmware": {
             "version": app_version,
@@ -4589,7 +4802,7 @@ fn get_ota_info(state: &SharedState) -> serde_json::Value {
             "nextUpdate": next_label,
         },
         "ota": {
-            "maxSize": 3 * 1024 * 1024,
+            "maxSize": dynamic_max_size,
             "minSize": 64 * 1024,
             "magicByte": "0xE9",
             "signatureCapable": ota_signature_capable,
@@ -4597,6 +4810,7 @@ fn get_ota_info(state: &SharedState) -> serde_json::Value {
             "allowUnsigned": config.allow_unsigned_ota,
             "keyId": crate::ota_signature::compiled_key_id().unwrap_or(""),
             "rollbackFloor": rollback_floor,
+            "trialState": ota_trial_state,
         },
         "toolbox": update_metadata(state),
     })
@@ -4697,6 +4911,34 @@ fn register_presets(server: &mut EspHttpServer, state: SharedState) {
 
 /// POST /api/mining/stop — pause mining (sets flag; mining thread checks it)
 /// POST /api/mining/start — resume mining (sets flag; triggers reboot to reinit ASIC)
+fn withdraw_running_consent(state: &SharedState) -> Result<(), String> {
+    {
+        let mut telem = state.telemetry.lock().map_err(|_| "telemetry unavailable")?;
+        if !telem.ds4432u_risk { return Ok(()); }
+        crate::rail_consent::request_withdrawal();
+        telem.mining_enabled = false;
+        telem.ds4432u_inhibited = true;
+        telem.ds4432u_ack_required = true;
+        telem.ds4432u_accepted = false;
+        telem.ds4432u_challenge.clear();
+    }
+    let guard = state.nvs.lock().map_err(|_| "NVS unavailable")?;
+    let nvs = guard.as_ref().ok_or("NVS unavailable")?;
+    crate::rail_consent::invalidate(nvs).map_err(|e| e.to_string())
+}
+
+fn wait_for_pending_rail_cut() -> Result<(), String> {
+    if dcentaxe_hal::ds4432u_guard::DS_RAIL.wait_while_cut_pending(std::time::Duration::from_secs(12)) {
+        Ok(())
+    } else {
+        Err("Permission withdrawn. Hardware cut acknowledgement pending.".into())
+    }
+}
+
+fn wait_for_rail_cut() -> bool {
+    dcentaxe_hal::ds4432u_guard::DS_RAIL.wait_for_cut(std::time::Duration::from_secs(12))
+}
+
 fn register_mining_toggle(server: &mut EspHttpServer, state: SharedState) {
     let state_stop = state.clone();
     server
@@ -4731,11 +4973,78 @@ fn register_mining_toggle(server: &mut EspHttpServer, state: SharedState) {
                 if let Err(err) = auth::authorize_rest_write(&req, &state_start) {
                     return auth::write_auth_failure(req, err);
                 }
+                if let Some(action) = req.header("X-DCENT-Rail-Action") {
+                    use crate::rail_consent::{ACCEPT, KEY, REVOKE};
+                    if !crate::ota_signature::owner_action_authorized(
+                        auth::password_is_set(&state_start),
+                        auth::request_has_owner_session(&req, &state_start),
+                    ) {
+                        return auth::write_auth_failure(req, auth::AuthFailure::Unauthorized(
+                            "A claimed owner session is required for rail consent",
+                        ));
+                    }
+                    let mut telem = state_start.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                    let scope = telem.ds4432u_scope.as_deref();
+                    if !crate::rail_consent::matches_request(
+                        scope, &telem.ds4432u_challenge, action, req.header("X-DCENT-Rail-Scope"),
+                        req.header("X-DCENT-PCB-Revision"), req.header("X-DCENT-Rail-Challenge"),
+                    ) {
+                        let mut resp = req.into_response(409, None, &JSON_HEADERS)?;
+                        resp.write(br#"{"error":"Read the current electrical warning and verify device, PCB revision, route and image"}"#)?;
+                        return Ok(());
+                    }
+                    if action == REVOKE {
+                        crate::rail_consent::request_withdrawal();
+                        telem.ds4432u_inhibited = true;
+                        telem.ds4432u_ack_required = true;
+                        telem.ds4432u_accepted = false;
+                        telem.mining_enabled = false;
+                    }
+                    let binding = telem.ds4432u_scope.clone();
+                    // Serialize the persistent decision with a concurrent route
+                    // change. Consume the challenge before releasing telemetry.
+                    let guard = state_start.nvs.lock().unwrap_or_else(|e| e.into_inner());
+                    telem.ds4432u_challenge.clear();
+                    telem.mining_enabled = false;
+                    drop(telem);
+                    let saved = guard.as_ref().is_some_and(|nvs| match (action, binding.as_deref()) {
+                        (ACCEPT, Some(binding)) => nvs.set_str(KEY, binding)
+                            .and_then(|_| nvs.set_u8(crate::rail_consent::VALID, 1)).is_ok(),
+                        (REVOKE, _) => crate::rail_consent::invalidate(nvs).is_ok(),
+                        _ => false,
+                    });
+                    drop(guard);
+                    if !saved {
+                        let mut resp = req.into_response(500, None, &JSON_HEADERS)?;
+                        resp.write(br#"{"error":"Could not persist rail decision"}"#)?;
+                        return Ok(());
+                    }
+                    if action == REVOKE && !wait_for_rail_cut() {
+                        let mut resp = req.into_response(503, None, &JSON_HEADERS)?;
+                        resp.write(br#"{"error":"Permission withdrawn. Hardware cut acknowledgement pending."}"#)?;
+                        return Ok(());
+                    }
+                    // Boot owns rail sequencing. Reboot even if the response is lost.
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        unsafe { esp_idf_svc::sys::esp_restart(); }
+                    });
+                    let mut resp = req.into_response(202, None, &JSON_HEADERS)?;
+                    resp.write(br#"{"status":"Rail decision saved. Restarting."}"#)?;
+                    return Ok(());
+                }
                 {
                     let mut telem = state_start
                         .telemetry
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    if telem.ds4432u_inhibited {
+                        drop(telem);
+                        let mut resp =
+                            req.into_response(409, None, &[("Content-Type", "application/json")])?;
+                        resp.write(br#"{"error":"DS4432U rail inhibited; review electrical consent and boot interlocks"}"#)?;
+                        return Ok(());
+                    }
                     telem.mining_enabled = true;
                 }
                 let mut resp =
@@ -5180,7 +5489,7 @@ fn register_prometheus(server: &mut EspHttpServer, state: SharedState) {
                     air_delta_c,
                     power_w: telem.power_w,
                     current_ma: telem.current_ma,
-                    voltage_mv: telem.voltage_mv,
+                    voltage_mv: telem.voltage_mv.unwrap_or(f32::NAN),
                     input_voltage_mv: telem.input_voltage_mv,
                     max_power_w: power_limits.max_power_w,
                     max_current_a: power_limits.max_current_a,

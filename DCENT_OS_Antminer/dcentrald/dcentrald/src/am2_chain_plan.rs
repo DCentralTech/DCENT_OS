@@ -246,4 +246,46 @@ mod tests {
             assert_eq!(ctx.chain_id, idx as u8);
         }
     }
+
+    #[test]
+    fn ttyps_twin_flag_admits_exactly_tty_ps1_as_single_chain_slot_0() {
+        // Fold C1-F2 (QEMU emulation twin, DCENT_TWIN_SERIAL_TTYPS=1, never
+        // real hardware). (a) Default: ttyPS1 fails closed as an unrecognized
+        // PL UART path. (b) With the flag it plans ONE chain at slot 0 /
+        // dsPIC 0x20. (c) The flag admits only ttyPS1 — ttyPS0/ttyPS2/ttyUSB
+        // still fail. (d) Duplicates still fail with the flag set.
+        let _guard = crate::s19j_hybrid_mining::TWIN_TTYPS_ENV_TEST_LOCK
+            .lock()
+            .unwrap();
+
+        let err = build_am2_chain_plan(&["/dev/ttyPS1".to_string()])
+            .expect_err("ttyPS1 must fail closed without the twin flag");
+        assert!(
+            format!("{err:#}").contains("not a recognized PL UART path"),
+            "default refusal message: {err:#}"
+        );
+
+        std::env::set_var("DCENT_TWIN_SERIAL_TTYPS", "1");
+        let plan = build_am2_chain_plan(&["/dev/ttyPS1".to_string()]).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].serial_device, "/dev/ttyPS1");
+        assert_eq!(plan[0].am2_slot, 0);
+        assert_eq!(plan[0].dspic_addr, 0x20);
+        assert_eq!(plan[0].chain_id, 0);
+
+        for refused in ["/dev/ttyPS0", "/dev/ttyPS2", "/dev/ttyUSB0"] {
+            assert!(
+                build_am2_chain_plan(&[refused.to_string()]).is_err(),
+                "twin flag must not admit '{refused}'"
+            );
+        }
+        assert!(
+            build_am2_chain_plan(&["/dev/ttyPS1".to_string(), "/dev/ttyPS1".to_string()])
+                .expect_err("duplicates must fail even with the twin flag")
+                .to_string()
+                .contains("duplicate"),
+            "duplicate refusal must survive the twin flag"
+        );
+        std::env::remove_var("DCENT_TWIN_SERIAL_TTYPS");
+    }
 }

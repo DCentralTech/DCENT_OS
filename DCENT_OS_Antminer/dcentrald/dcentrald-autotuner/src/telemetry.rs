@@ -88,6 +88,76 @@ pub struct ConvergenceRungCounts {
     pub refused: u32,
 }
 
+/// Monotonic non-overlapping phase durations for one convergence session (WP-38 §7).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct ConvergencePhaseDurations {
+    pub characterization_s: f64,
+    pub thermal_refinement_s: f64,
+    pub target_apply_s: f64,
+    pub total_s: f64,
+}
+
+impl ConvergencePhaseDurations {
+    pub fn from_phases(characterization_s: f64, thermal_refinement_s: f64, target_apply_s: f64) -> Self {
+        let c = if characterization_s.is_finite() { characterization_s.max(0.0) } else { 0.0 };
+        let t = if thermal_refinement_s.is_finite() { thermal_refinement_s.max(0.0) } else { 0.0 };
+        let a = if target_apply_s.is_finite() { target_apply_s.max(0.0) } else { 0.0 };
+        Self {
+            characterization_s: c,
+            thermal_refinement_s: t,
+            target_apply_s: a,
+            total_s: c + t + a,
+        }
+    }
+}
+
+/// Time-weighted observed chip-time below configured nominal frequency (WP-38 §7).
+///
+/// Publishes numerator (`below_nominal_chip_seconds`), denominator
+/// (`covered_chip_seconds`), and explicit `missing_chip_seconds` so downstream
+/// offline scorers (WP-52) can reproduce or audit incomplete coverage.
+/// `fraction` is `None` when `covered_chip_seconds == 0.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct BelowNominalCoverage {
+    pub below_nominal_chip_seconds: f64,
+    pub covered_chip_seconds: f64,
+    pub missing_chip_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
+}
+
+impl BelowNominalCoverage {
+    pub fn new(below_nominal_chip_seconds: f64, covered_chip_seconds: f64, missing_chip_seconds: f64) -> Self {
+        let below = if below_nominal_chip_seconds.is_finite() {
+            below_nominal_chip_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let covered = if covered_chip_seconds.is_finite() {
+            covered_chip_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let missing = if missing_chip_seconds.is_finite() {
+            missing_chip_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let bounded_below = below.min(covered);
+        let fraction = if covered > 0.0 {
+            Some((bounded_below / covered).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        Self {
+            below_nominal_chip_seconds: bounded_below,
+            covered_chip_seconds: covered,
+            missing_chip_seconds: missing,
+            fraction,
+        }
+    }
+}
+
 /// Per-run convergence evidence for the dashboard.
 ///
 /// HONESTY CONTRACT (mirrors [`EfficiencySnapshot`]'s modeled-watts rule):
@@ -101,6 +171,17 @@ pub struct ConvergenceSnapshot {
     pub state: String,
     /// Unix timestamp when the run started (0 when parked before start).
     pub started_at: u64,
+    /// UTC Unix timestamp when the unit first reached a verified final
+    /// operating point after target & cap application (WP-38 §7).
+    /// `None` for failed, parked, refused, or partially unverified runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converged_at: Option<u64>,
+    /// Monotonic non-overlapping phase durations for this session (WP-38 §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_durations_s: Option<ConvergencePhaseDurations>,
+    /// Time-weighted fraction of observed chip-time below nominal (WP-38 §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below_nominal: Option<BelowNominalCoverage>,
     /// Rung counts (see [`ConvergenceRungCounts`]).
     pub rung_counts: ConvergenceRungCounts,
     /// Surfaced NotTunable reason, when the variant refused to tune.
@@ -392,6 +473,12 @@ fn default_efficiency_modeled() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AcceptedWorkSignal {
+    /// Owner-issued contiguous power/work window, renewed across route or feed changes.
+    #[serde(default)]
+    pub window_generation: u64,
+    /// Local monotonic evidence. Serialization cannot recreate freshness.
+    #[serde(skip)]
+    pub last_power_at: Option<std::time::Instant>,
     pub window_s: u64,
     pub accepted_share_count: u64,
     /// Compatibility alias for accepted pool target difficulty work.
@@ -952,5 +1039,73 @@ mod tests {
             !PowerAuthorityKind::from_source(&snapshot.power_basis, false).is_measured(),
             "modeled snapshot must not resolve to a measured authority"
         );
+    }
+
+    #[test]
+    fn wp38_convergence_uses_acknowledged_session_time() {
+        let phases = ConvergencePhaseDurations::from_phases(18.5, 120.0, 2.5);
+        assert!((phases.total_s - 141.0).abs() < 1e-9);
+        assert!(phases.characterization_s >= 0.0);
+        assert!(phases.thermal_refinement_s >= 0.0);
+        assert!(phases.target_apply_s >= 0.0);
+
+        // 10 chips run below nominal for 60 s out of 120 s covered, with 30 s missing coverage.
+        let coverage = BelowNominalCoverage::new(600.0, 1200.0, 300.0);
+        assert_eq!(coverage.fraction, Some(0.5));
+        assert_eq!(coverage.missing_chip_seconds, 300.0);
+
+        // Zero covered chip-seconds must report fraction = None (never 0.0 or NaN).
+        let empty_cov = BelowNominalCoverage::new(0.0, 0.0, 100.0);
+        assert_eq!(empty_cov.fraction, None);
+        assert_eq!(empty_cov.missing_chip_seconds, 100.0);
+
+        // Verified converged snapshot carries UTC converged_at, phases, and below_nominal.
+        let snap = ConvergenceSnapshot {
+            state: "Tuned".to_string(),
+            started_at: 1_760_000_000,
+            converged_at: Some(1_760_000_141),
+            phase_durations_s: Some(phases),
+            below_nominal: Some(coverage),
+            rung_counts: ConvergenceRungCounts {
+                tunable: 3,
+                not_tuned: 0,
+                not_tunable: 0,
+                refused: 0,
+            },
+            not_tunable_reason: None,
+            refusal_reasons: Vec::new(),
+            last_step: Some("target_apply".to_string()),
+            envelope_version: "c3a-1".to_string(),
+            envelope_source: Some("bm1387-pic16:documented-s9-band".to_string()),
+            estimated_efficiency_jth: Some(92.0),
+            efficiency_jth_estimated: true,
+        };
+        let json = serde_json::to_string(&snap).expect("serialize convergence snapshot");
+        let parsed: ConvergenceSnapshot = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.converged_at, Some(1_760_000_141));
+        assert_eq!(parsed.phase_durations_s, Some(phases));
+        assert_eq!(parsed.below_nominal, Some(coverage));
+
+        // Failed / parked / refused snapshots must leave converged_at = None.
+        let failed = ConvergenceSnapshot {
+            state: "Failed".to_string(),
+            converged_at: None,
+            ..snap.clone()
+        };
+        assert!(failed.converged_at.is_none());
+
+        // Legacy pre-WP-38 JSON without the new fields deserializes cleanly.
+        let legacy_json = r#"{
+            "state": "Tuned",
+            "started_at": 1700000000,
+            "rung_counts": {"tunable": 1, "not_tuned": 0, "not_tunable": 0, "refused": 0},
+            "refusal_reasons": [],
+            "envelope_version": "c3a-1",
+            "efficiency_jth_estimated": false
+        }"#;
+        let legacy: ConvergenceSnapshot = serde_json::from_str(legacy_json).expect("parse legacy");
+        assert_eq!(legacy.converged_at, None);
+        assert_eq!(legacy.phase_durations_s, None);
+        assert_eq!(legacy.below_nominal, None);
     }
 }

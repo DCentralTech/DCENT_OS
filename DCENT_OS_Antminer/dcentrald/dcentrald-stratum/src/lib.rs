@@ -22,6 +22,18 @@ pub mod acceptance_tracker;
 // the Bitcoin/SHA-256d path is left entirely untouched (it is the default coin).
 #[cfg(feature = "scrypt-l7")]
 pub mod coin;
+// Z4 DATUM lanes D1-D4 (2026-11-06 → 2026-11-07): the OCEAN DATUM client —
+// wire grammar + crypto (D1), handshake/session FSM + the in-process double
+// (D2), TCP transport + the datum→V1 fallback ladder + the additive
+// `[datum]` config section (D3), and the regtest-proven mining loop +
+// template engine (D4). The `datum` cargo feature stays default-OFF (the
+// client is OPT-IN — "DATUM client, sim-proven, opt-in"); since the D4
+// atomic flip `DATUM_PROTOCOL_SUPPORTED` is `true` and
+// `refuse_datum_protocol` follows the feature cut (the tier-2 law — the
+// live ocean.xyz round-trip, the public parity claim, matrix promotion —
+// stays operator-gated, D5). Normative source pinned in the module docs.
+#[cfg(feature = "datum")]
+pub mod datum;
 // W4.5 (dcent-pack Change B, staged): pure heartbeat-field derivations —
 // BIP34 coinbase height, session-best difficulty + compact formatting, and the
 // block-found (share-meets-network-target) predicate. Host-testable; the daemon
@@ -37,6 +49,13 @@ pub mod pool_quality;
 // docs and
 // §RE-006.
 pub mod pool_failover;
+// H-04 / T-03 / M-04 (adversarial campaign wave 4, 2026-11-04): pure
+// quota-weighted pool-group scheduler (Braiins `pool.proto` Quota
+// semantics, cgminer quota scheduling, Mujina's registered-source shape).
+// Arbitration only — the V1 client owns every connection and consults
+// this core at its existing pool-selection seams. V1-only; opt-in via
+// `routing_mode = "quota"` with ≥ 2 configured pools.
+pub mod quota_scheduler;
 pub mod router;
 pub mod scrypt;
 /// Pure share-pipeline façade (ADR-0009). Prefer this module name in new code.

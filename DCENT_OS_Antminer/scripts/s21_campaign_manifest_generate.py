@@ -115,7 +115,7 @@ PHASES: list[dict[str, object]] = [
         "DCENT_EE",
         ["variant-matrix-closure"],
         "Consolidate the TAS5782M NoPic PSU-control map with the software source-of-truth (S21-class logical 1=ON, SafeOff=0) and the explicit open item that neither polarity has been DMM-measured on a rail; forbid transplanting am3-s19k (0=ON) evidence.",
-        owns=[""],
+        owns=["vendor-inputs/research/s21/"],
     ),
     # -- S21 (Amlogic) lane --------------------------------------------------
     phase(

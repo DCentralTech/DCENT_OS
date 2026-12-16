@@ -25,6 +25,8 @@ nix = { version = "0.29", features = ["fs", "ioctl"] }
 
 # Shared protocol crate (mm_pkg + aup + ascset + transport)
 dcent-avalon-proto = { path = "../../../shared/dcent-avalon-proto" }
+# Clean-room A3197S engine, Stage-2 autotuner, Core-1 watchdog, and streaming OTA updater
+dcent-avalon-a3197s = { path = "../../../shared/dcent-avalon-a3197s" }
 
 [profile.release]
 strip = true

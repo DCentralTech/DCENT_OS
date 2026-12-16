@@ -3,21 +3,10 @@
 //! Provides direct mmap access to the stock Bitmain S9 FPGA register block
 //! at physical address 0x43C00000 (352 bytes) via /dev/axi_fpga_dev (major 245).
 //!
-//! This is the stock FPGA backend -- fundamentally different from the BraiinsOS
-//! s9io FPGA used by `FpgaChain`:
-//!
-//!   - **Single flat register space** (352 bytes) for ALL 3 chains, vs BraiinsOS's
-//!     per-chain register blocks (4 KB each).
-//!   - **ASIC commands** via BC_WRITE_COMMAND (offset 0x0C0), vs BraiinsOS's
-//!     per-chain CMD TX/RX FIFOs.
-//!   - **Work dispatch** via DHASH accelerator + DMA (0x1F000000), vs BraiinsOS's
-//!     per-chain Work TX FIFOs.
-//!   - **Nonce collection** via shared RETURN_NONCE FIFO (offset 0x010), vs
-//!     BraiinsOS's per-chain Work RX FIFOs.
-//!   - **PIC I2C** via FPGA IIC_COMMAND register (offset 0x030), vs BraiinsOS's
-//!     Xilinx AXI IIC IP at 0x41600000.
-//!   - **Fan control** via FPGA FAN_CONTROL register (offset 0x084), vs BraiinsOS's
-//!     AXI Timer PWM at 0x42800000.
+//! The stock backend uses one 352-byte register space for all three chains. ASIC commands use
+//! BC_WRITE_COMMAND (0x0C0), work uses DHASH and DMA (0x1F000000), and all chains share the
+//! RETURN_NONCE FIFO (0x010). PIC I2C uses IIC_COMMAND (0x030) and fans use FAN_CONTROL (0x084).
+//! For the per-chain s9io register layout see `FpgaChain`.
 //!
 //! Register map source: S9_STOCK_FPGA_REGISTER_MAP.md (live probe of .82, V1.3.39)
 //! and S9_STOCK_BMMINER_RE.md (bmminer symbol extraction).
@@ -272,6 +261,21 @@ pub(crate) fn stock_fpga_register_offset_valid(offset: u32, region_size: usize) 
             .is_some_and(|end| end <= region_size)
 }
 
+/// Decode stock-fabric logical presence selectors without assuming a model's
+/// connector count. Recovered S9D SHA256 a3be9cd0… reads byte offset 0x08
+/// at 0x469a0; 0x488a8 rejects negative read values and scans exactly 16 bits.
+/// Upper positive bits are not selectors. This does not attest physical topology.
+pub fn stock_fpga_chain_selectors(mask: u32) -> Result<Vec<u8>> {
+    if mask & 0x8000_0000 != 0 {
+        return Err(HalError::Platform(format!(
+            "stock FPGA HASH_ON_PLUG read error: 0x{mask:08X}"
+        )));
+    }
+    Ok((0u8..16)
+        .filter(|selector| mask & (1u32 << selector) != 0)
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // StockFpga — core register access
 // ---------------------------------------------------------------------------
@@ -296,6 +300,18 @@ unsafe impl Send for StockFpga {}
 unsafe impl Sync for StockFpga {}
 
 impl StockFpga {
+    /// Scope a fake MMIO allocation to one test operation. The backing slice
+    /// outlives every volatile access; the inert file is never a device bus.
+    #[cfg(test)]
+    pub(crate) fn with_test_registers<T>(registers: &mut [u32], run: impl FnOnce(&Self) -> T) -> T {
+        let fpga = Self {
+            regs: registers.as_mut_ptr(),
+            _regs_file: std::fs::File::open("/dev/null").expect("inert test handle"),
+            regs_size: std::mem::size_of_val(registers),
+        };
+        run(&fpga)
+    }
+
     /// Open the stock FPGA register interface.
     ///
     /// Opens /dev/axi_fpga_dev and mmaps the 352-byte register block.
@@ -418,13 +434,30 @@ impl StockFpga {
         self.read_reg(REG_HASH_ON_PLUG)
     }
 
+    /// Read one presence register and return the announced logical selectors.
+    /// No PIC command, chain reset or other register write occurs. Consumers
+    /// still need a target-specific binding to physical boards and fabric ABI.
+    pub fn present_chain_selectors(&self) -> Result<Vec<u8>> {
+        if !stock_fpga_register_offset_valid(REG_HASH_ON_PLUG, self.regs_size) {
+            return Err(HalError::RegisterOutOfBounds {
+                device: DEV_AXI_FPGA.into(),
+                offset: REG_HASH_ON_PLUG,
+                size: self.regs_size,
+            });
+        }
+        stock_fpga_chain_selectors(self.read_hash_on_plug())
+    }
+
     /// Check if a specific chain connector has a board plugged in.
     ///
     /// Stock firmware uses chains 5, 6, 7 (bits 5, 6, 7 in HASH_ON_PLUG).
     /// These map to physical connectors J6, J7, J8 respectively.
     pub fn is_board_present(&self, stock_chain_id: u8) -> bool {
+        if stock_chain_id >= 16 {
+            return false;
+        }
         let plug = self.read_hash_on_plug();
-        plug & (1 << stock_chain_id) != 0
+        plug & 0x8000_0000 == 0 && plug & (1 << stock_chain_id) != 0
     }
 
     /// Read the CRC error counter.
@@ -472,6 +505,69 @@ impl Drop for StockFpga {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_presence_decodes_s9_and_noncontiguous_sixteen_slot_masks() {
+        for (mask, expected) in [
+            (0, vec![]),
+            (0xe0, vec![5, 6, 7]),
+            (0x8421, vec![0, 5, 10, 15]),
+            (
+                0xffff,
+                vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            ),
+            (0x4001_0081, vec![0, 7]),
+        ] {
+            assert_eq!(stock_fpga_chain_selectors(mask).unwrap(), expected);
+        }
+        assert!(stock_fpga_chain_selectors(0x8000_8421).is_err());
+        assert!(stock_fpga_chain_selectors(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn stock_presence_reads_exact_register_and_leaves_fake_mmio_unchanged() {
+        let mut registers = [0xa5a5_a5a5; FPGA_REGS_SIZE / 4];
+        registers[2] = 0x8421;
+        let before = registers;
+        StockFpga::with_test_registers(&mut registers, |fpga| {
+            assert_eq!(fpga.present_chain_selectors().unwrap(), vec![0, 5, 10, 15]);
+            assert!(fpga.is_board_present(15));
+            for invalid in [16, 31, 32, 255] {
+                assert!(!fpga.is_board_present(invalid));
+            }
+        });
+        assert_eq!(registers, before);
+    }
+
+    #[test]
+    fn stock_presence_preserves_reserved_bits_and_reports_read_errors() {
+        for (mask, expected) in [
+            (0x4001_0081, Some(vec![0, 7])),
+            (0, Some(vec![])),
+            (0x8000_8421, None),
+            (u32::MAX, None),
+        ] {
+            let mut registers = [0xa5a5_a5a5; FPGA_REGS_SIZE / 4];
+            registers[2] = mask;
+            let before = registers;
+            StockFpga::with_test_registers(&mut registers, |fpga| match &expected {
+                Some(selectors) => assert_eq!(&fpga.present_chain_selectors().unwrap(), selectors),
+                None => {
+                    assert!(fpga.present_chain_selectors().is_err());
+                    assert!(!fpga.is_board_present(0));
+                }
+            });
+            assert_eq!(registers, before);
+        }
+        let mut truncated = [0x1234_5678; 2];
+        StockFpga::with_test_registers(&mut truncated, |fpga| {
+            assert!(matches!(
+                fpga.present_chain_selectors(),
+                Err(HalError::RegisterOutOfBounds { .. })
+            ));
+        });
+        assert_eq!(truncated, [0x1234_5678; 2]);
+    }
 
     #[test]
     fn buffer_space_offset_matches_pure_axi_word_three() {

@@ -3,6 +3,7 @@
 
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ def source(slot=1):
     return {
         **ota.fabric.nand_boot_environment(slot, "run nandboot_recovery"),
         "firmware": str(slot),
+        "bootcmd": "run $modeboot",
         "miner_hwid": "retained-unit",
         "ethaddr": "02:00:00:00:00:01",
     }
@@ -39,6 +41,64 @@ def full(receipt, state):
 
 
 class NativeTransactionTests(unittest.TestCase):
+    def test_payload_readback_requires_the_authenticated_extent(self):
+        payload = b"AM2 payload extent\0" * 17000
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "volume"
+            path.write_bytes(payload)
+            ota.verify_payload_bytes(path, len(payload), digest)
+            path.write_bytes(payload + b"\xff" * 4096)
+            ota.verify_payload_bytes(path, len(payload), digest, volume_prefix=True)
+            with self.assertRaisesRegex(ValueError, "authenticated size"):
+                ota.verify_payload_bytes(path, len(payload), digest)
+            path.write_bytes(payload[:-1])
+            with self.assertRaisesRegex(ValueError, "ended before"):
+                ota.verify_payload_bytes(
+                    path, len(payload), digest, volume_prefix=True
+                )
+            path.write_bytes(b"\0" + payload[1:])
+            with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+                ota.verify_payload_bytes(
+                    path, len(payload), digest, volume_prefix=True
+                )
+
+    def test_payload_readback_handles_short_reads_and_reports_io_failure(self):
+        class ShortReads(io.BytesIO):
+            def read(self, size=-1):
+                return super().read(min(size, 17))
+
+        class ReadFailure(ShortReads):
+            def read(self, size=-1):
+                if self.tell() >= 17:
+                    raise OSError("fixture read error")
+                return super().read(size)
+
+        payload = b"bounded test payload\0" * 31
+        self.assertEqual(
+            ota.hash_payload_extent(ShortReads(payload), len(payload)),
+            hashlib.sha256(payload).hexdigest(),
+        )
+        with self.assertRaisesRegex(OSError, "fixture read error"):
+            ota.hash_payload_extent(ReadFailure(payload), len(payload))
+
+    def test_actual_payload_readback_cli_detects_truncation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "volume"
+            payload = b"verified prefix\0" * 29
+            path.write_bytes(payload)
+            cmd = [
+                sys.executable, str(Path(ota.__file__)), "verify-payload-bytes",
+                str(path), "--size", str(len(payload)), "--sha256",
+                hashlib.sha256(payload).hexdigest(), "--volume-prefix",
+            ]
+            result = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path.write_bytes(payload[:-1])
+            result = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("ended before its authenticated size", result.stderr)
+
     def test_complete_forward_and_rollback_preserve_unrelated_keys_and_absence(self):
         for current in (1, 2):
             receipt, forward, rollback = ota.transition(source(current), current, NONCE)
@@ -276,13 +336,26 @@ class PreparedJobBindingTests(unittest.TestCase):
     "Linux libubootenv ordinary-file transaction fixtures",
 )
 class ExecutedEnvironmentCommitTests(unittest.TestCase):
-    def invoke(self, failure):
+    def invoke(self, failure, *, slot=1, preparation="exact"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            before = source()
-            receipt, forward, _ = ota.transition(before, 1, NONCE)
+            before = source(slot)
+            receipt, forward, _ = ota.transition(before, slot, NONCE)
             (root / "receipt.json").write_text(json.dumps(receipt))
-            (root / "env.change").write_bytes(forward)
+            (root / "retained").mkdir()
+            shutil.copyfile(root / "receipt.json", root / "retained/receipt.json")
+            (root / "env.change").write_bytes(forward[:-3])
+            (root / "env.expected").write_bytes(forward)
+            observed = list(before.items())
+            if preparation == "reordered":
+                observed.reverse()
+            elif preparation == "missing-key":
+                observed = [(key, value) for key, value in observed if key != "miner_hwid"]
+            elif preparation == "duplicate":
+                observed.append(("firmware", str(slot)))
+            elif preparation == "receipt-differs":
+                (root / "retained/receipt.json").write_text(json.dumps(receipt) + "\n")
+            (root / "env.preflip").write_text("".join(f"{key}={value}\n" for key, value in observed))
             raw = b"".join(f"{k}={v}\0".encode() for k, v in before.items()) + b"\0"
             raw = raw.ljust(131072 - 5, b"\0")
             record = struct.pack("<IB", zlib.crc32(raw), 1) + raw
@@ -300,6 +373,7 @@ class ExecutedEnvironmentCommitTests(unittest.TestCase):
 set -eu
 . "$PARTICIPANT"
 fw_setenv() {
+    printf 'attempted\n' > "$AM2_OTA_DIR/store.attempted"
     case "$FAILURE" in
         unchanged) return 9 ;;
         partial) "$REAL_SETENV" -c "$FW_ENV_CONFIG" firmware 2; return 9 ;;
@@ -315,11 +389,19 @@ fw_printenv() {
     "$REAL_PRINTENV" "$@" || return $?
     if [ "$FAILURE" = read-warning ]; then echo warning >&2; fi
 }
+if ! am2_ota_commit_script; then
+    [ ! -e "$FW_SETENV_SCRIPT" ]
+    echo PREPARE=refused
+    exit 0
+fi
+cmp "$FW_SETENV_SCRIPT" "$AM2_OTA_DIR/env.expected"
 if am2_ota_apply_environment; then result=0; else result=$?; fi
 printf 'RESULT=%s:%s\n' "$result" "$AM2_OTA_ENV_RESULT"
 """
             result = subprocess.run(
                 ["sh", "-c", script],
+                check=False,
+                timeout=30,
                 env={
                     **os.environ,
                     "PARTICIPANT": str(participant),
@@ -328,14 +410,31 @@ printf 'RESULT=%s:%s\n' "$result" "$AM2_OTA_ENV_RESULT"
                     "REAL_PRINTENV": shutil.which("fw_printenv"),
                     "AM2_OTA_TOOL": str(Path(ota.__file__)),
                     "AM2_OTA_DIR": str(root),
+                    "AM2_OTA_SAVE": str(root / "retained"),
+                    "ENV_PRE_TEMP": str(root / "env.preflip"),
                     "FW_ENV_CONFIG": str(config),
-                    "FW_SETENV_SCRIPT": str(root / "env.change"),
+                    "FW_SETENV_SCRIPT": str(root / "env.commit"),
                 },
                 text=True,
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            if "PREPARE=refused" in result.stdout:
+                self.assertFalse((root / "store.attempted").exists())
+                self.assertEqual((root / "env").read_bytes(), record * 2)
             return result.stdout, result.stderr
+
+    def test_reordered_readback_regenerates_the_exact_script_for_both_slots(self):
+        for slot in (1, 2):
+            with self.subTest(slot=slot):
+                output, errors = self.invoke("none", slot=slot, preparation="reordered")
+                self.assertIn("RESULT=0:committed", output, errors)
+
+    def test_source_drift_or_receipt_mismatch_refuses_before_store(self):
+        for preparation in ("missing-key", "duplicate", "receipt-differs"):
+            with self.subTest(preparation=preparation):
+                output, errors = self.invoke("none", preparation=preparation)
+                self.assertIn("PREPARE=refused", output, errors)
 
     def test_real_redundant_commit_and_late_error_both_prove_complete_success(self):
         for failure in ("none", "late-error"):
@@ -369,7 +468,7 @@ class ExactFitTests(unittest.TestCase):
     def setUpClass(cls):
         archive = (
             WORKSPACE
-            / ""
+            / "vendor-inputs/firmware-archive/braiins-26.08.1/braiins-os_zynq-bm3-am2_ssh_2026-08-20-0-33fea20e-26.08.1-plus.tar.gz"
         )
         with tarfile.open(archive) as handle:
             member = next(
@@ -387,7 +486,7 @@ class ExactFitTests(unittest.TestCase):
         self.assertIn(hashlib.sha256(self.raw).digest(), fit)
 
     def test_container_form_inflates_to_the_same_admitted_fit(self):
-        # The s19j knowledge-base extraction is a padded 2 MiB partition read
+        # The s19j vendor-inputs extraction is a padded 2 MiB partition read
         # whose first bytes are the gzip member (W8-BITSTREAM-PROVENANCE
         # 4.2 F-2); the producer delivers that container byte-for-byte via
         # DCENT_AM2_S19J_BITSTREAM. The admission pins the INFLATED member.
@@ -466,7 +565,7 @@ class ExactFitTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux transparent command adapter")
 class ExecutedNativeBootTests(unittest.TestCase):
-    def invoke(self, previous, stage="0", failure="", selected=None):
+    def invoke(self, previous, stage="0", failure="", selected=None, shell=None):
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "trace"
             env = ota.native_environment(previous, NONCE)
@@ -483,13 +582,18 @@ class ExecutedNativeBootTests(unittest.TestCase):
 TRACE=$1
 FAILURE=$2
 PREVIOUS=$3
-setenv() { local key=$1; shift; printf -v "$key" '%s' "$*"; }
-run() { local key=$1; eval "${!key}"; }
-mw.l() { echo "MW $*" >> "$TRACE"; }
+# Command-name aliases are transparent hardware adapters: the producer's
+# U-Boot scripts remain byte-exact, including dotted U-Boot command names.
+if [ -n "${BASH_VERSION:-}" ]; then shopt -s expand_aliases; fi
+alias mw.l=mw_l
+alias cmp.b=cmp_b
+setenv() { local key=$1; shift; export "$key=$*"; }
+run() { local key=$1 value; eval 'value=${'"$key"'-}'; eval "$value"; }
+mw_l() { echo "MW $*" >> "$TRACE"; }
 nand() { echo "NAND $*" >> "$TRACE"; [ "$FAILURE" != all ] && { [ "$firmware" = "$PREVIOUS" ] || [ "$FAILURE" != nand ]; }; }
 fdt() { case "${3:-}" in dcent_hash_algo) dcent_hash_algo=sha256 ;; dcent_hash_size) dcent_hash_size=0x20 ;; dcent_hash_addr) dcent_hash_addr=0x011ffff0 ;; esac; }
 itest() { [ "$1" = "$3" ]; }
-cmp.b() { [ "$firmware" = "$PREVIOUS" ] || [ "$FAILURE" != digest ]; }
+cmp_b() { [ "$firmware" = "$PREVIOUS" ] || [ "$FAILURE" != digest ]; }
 imxtract() { echo EXTRACT >> "$TRACE"; filesize=0x1fcc13; [ "$firmware" = "$PREVIOUS" ] || [ "$FAILURE" != extract ]; }
 fpga() { echo FPGA >> "$TRACE"; [ "$firmware" = "$PREVIOUS" ] || [ "$FAILURE" != fpga ]; }
 ubi() { echo "UBI $*" >> "$TRACE"; [ "$firmware" = "$PREVIOUS" ] || [ "$FAILURE" != kernel ]; }
@@ -501,7 +605,7 @@ saveenv() { echo "SAVE firmware=$firmware stage=$upgrade_stage first=$first_boot
             )
             result = subprocess.run(
                 [
-                    "bash",
+                    *(shell or ["bash"]),
                     "-c",
                     script,
                     "native-boot",
@@ -512,7 +616,7 @@ saveenv() { echo "SAVE firmware=$firmware stage=$upgrade_stage first=$first_boot
                 capture_output=True,
                 text=True,
             )
-            return result.returncode, trace.read_text(), result.stderr
+            return result.returncode, trace.read_text() if trace.exists() else "", result.stderr
 
     def test_both_slots_program_before_kernel_and_arm_once(self):
         for previous in (1, 2):
@@ -523,6 +627,7 @@ saveenv() { echo "SAVE firmware=$firmware stage=$upgrade_stage first=$first_boot
             self.assertLess(trace.index("FPGA"), trace.index("UBI"))
             self.assertIn(f"ubi.mtd={9 - previous}", trace)
             self.assertIn("dcent.fpga_load_completed=1", trace)
+            self.assertIn(" panic=5 ", trace)
 
     def test_every_failed_new_boot_tries_previous_native_once(self):
         for previous in (1, 2):
@@ -552,6 +657,46 @@ saveenv() { echo "SAVE firmware=$firmware stage=$upgrade_stage first=$first_boot
         rc, trace, error = self.invoke(1, stage="")
         self.assertEqual(rc, 0, error)
         self.assertNotIn("SAVE", trace)
+
+    def exercise_ash(self, shell):
+        # Linux ash is an independent parser/evaluator for the actual authored
+        # hush-shaped text. MMIO/NAND/FPGA calls remain adapters, not real HW.
+        for previous in (1, 2):
+            rc, trace, error = self.invoke(previous, shell=shell)
+            self.assertEqual(rc, 0, error)
+            self.assertIn(f"SAVE firmware={3 - previous} stage=1 first=yes", trace)
+            self.assertIn(" panic=5 ", trace)
+            self.assertLess(trace.index("FPGA"), trace.index("UBI"))
+            # The persisted attempt stage observed above is the next-reset
+            # input; no NAND durability is inferred from this shell oracle.
+            rc, trace, error = self.invoke(previous, stage="1", shell=shell)
+            self.assertEqual(rc, 0, error)
+            self.assertNotIn(f"fpga{3 - previous} ", trace)
+            self.assertIn(f"SAVE firmware={previous} stage= first=", trace)
+            for failure in ("nand", "digest", "extract", "fpga", "kernel", "returned"):
+                with self.subTest(previous=previous, failure=failure):
+                    rc, trace, error = self.invoke(previous, failure=failure, shell=shell)
+                    self.assertEqual(rc, 0, error)
+                    self.assertEqual(trace.count(f"NAND read 0x01000000 fpga{previous} "), 1)
+            rc, trace, _ = self.invoke(previous, failure="save", shell=shell)
+            self.assertNotEqual(rc, 0)
+            self.assertNotIn("NAND", trace)
+            rc, trace, _ = self.invoke(previous, failure="all", shell=shell)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(trace.count("NAND read"), 2)
+
+    @unittest.skipUnless(shutil.which("busybox"), "BusyBox ash required")
+    def test_busybox_ash_executes_the_native_dispatch_and_every_failure_edge(self):
+        self.exercise_ash([shutil.which("busybox"), "ash"])
+        # Optional second independent parser is deliberately within this test:
+        # default blocking gates must execute host ash without claiming a
+        # missing corpus/qemu leg as a skipped or successful stock proof.
+        stock = os.environ.get("DCENT_AM2_STOCK_ROOTFS")
+        if stock:
+            self.assertTrue(shutil.which("qemu-arm"))
+            binary = Path(stock) / "bin/busybox"
+            self.assertTrue(binary.is_file())
+            self.exercise_ash([shutil.which("qemu-arm"), "-L", stock, str(binary), "ash"])
 
 
 if __name__ == "__main__":

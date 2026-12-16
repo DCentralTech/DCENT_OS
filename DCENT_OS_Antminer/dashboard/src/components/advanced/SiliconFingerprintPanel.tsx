@@ -62,6 +62,11 @@ function SiliconGradeReportSection() {
   // that truthfully instead of an imbalance KPI that implies active protection.
   const supervisor = useMemo(() => classifyThermalSupervisor(thermal), [thermal]);
   const imbalance = supervisor.imbalance;
+  // Round-5 lane L-O §4.2: the coolant row — rendered ONLY when the
+  // supervisor document carries a hydro custody snapshot (a hydro platform
+  // unit). Air units render no coolant row at all: absent capability,
+  // never a false. Measured-or-None: absent feeds show as "no live feed".
+  const coolant = supervisor.hydro;
 
   if (!loaded) {
     return (
@@ -163,6 +168,38 @@ function SiliconGradeReportSection() {
             </div>
           )}
         </>
+      )}
+
+      {coolant && (
+        <div className="sf-supervisor" role="group" aria-label="Hydro coolant custody">
+          <header className="sf-report-head">
+            <div className="hacker-inspector-eyebrow">// hydro coolant custody</div>
+            <span className={`hacker-status-chip ${coolant.gate === 'armed' && coolant.permit === 'granted' ? 'success' : 'danger'}`}>
+              {coolant.gate === 'armed' ? 'GATE ARMED' : coolant.gate.toUpperCase()}
+            </span>
+          </header>
+          <div className="sf-imbalance" role="group" aria-label="Coolant loop temperatures">
+            <div className="glass-card sf-kpi">
+              <span className="sf-kpi-label">Water inlet / outlet</span>
+              <span className="sf-kpi-value">
+                {coolant.inletC !== null ? `${coolant.inletC.toFixed(1)} °C` : 'no live feed'}
+                {' / '}
+                {coolant.outletC !== null ? `${coolant.outletC.toFixed(1)} °C` : 'no live feed'}
+                {coolant.deltaC !== null && ` (Δ ${coolant.deltaC.toFixed(1)} °C)`}
+              </span>
+            </div>
+            <div className="glass-card sf-kpi">
+              <span className="sf-kpi-label">Water permit</span>
+              <span className="sf-kpi-value">{coolant.permit}</span>
+            </div>
+          </div>
+          {coolant.frozenWatchdogTrips > 0 && (
+            <div className="sf-report-note" role="note">
+              Frozen-feed watchdog episodes: {coolant.frozenWatchdogTrips}. A water channel
+              that stopped moving was treated as missing (fail-closed), never trusted stale.
+            </div>
+          )}
+        </div>
       )}
 
       {supervisor.availability !== 'unavailable' && (

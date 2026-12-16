@@ -7,8 +7,7 @@
 // for offline rendering, setup wizard preview, and profitability
 // estimates before the miner reports `systemInfo`.
 //
-// Convention: modes are "heater" | "standard"
-// | "hacker" (rendered as "Space Heater" / "Mining" / "Hacker"). Never
+// The stable heater / standard / hacker keys display as Heating / Standard / Advanced. Never
 // introduce new mode keys here; mode UI copy lives in
 // `utils/constants.ts :: MODE_DESCRIPTIONS`.
 //
@@ -22,13 +21,7 @@
 // both sides together on any firmware spec update.
 
 import type { SupportTier } from '../api/generated/capability';
-
-// BTU/h per watt (IEEE / U.S. convention: 1 W = 3.412142 BTU/h). This is the
-// ONE canonical BTU/h-per-watt constant per the Terminology Lexicon (TERM-3
-// §3.3) — identical to thermal.ts :: WATTS_TO_BTU. The precomputed
-// ratedBtuPerHour integers below are unchanged by the extra precision (the
-// rounded result is identical for every model profile).
-const BTU_PER_WATT = 3.412142;
+import { wattsToBtu } from './thermal';
 
 /**
  * Rendering-oriented model profile. Mirrors a subset of the firmware
@@ -101,7 +94,7 @@ export interface ModelProfile {
 
 /** Convert watts to BTU/h. Use for ad-hoc rendering outside a fixed profile. */
 export function wattsToBtuPerHour(watts: number): number {
-  return Math.round(watts * BTU_PER_WATT);
+  return wattsToBtu(watts);
 }
 
 export function isModelProfileProven(profile: ModelProfile): boolean {
@@ -136,7 +129,7 @@ export const S19J_PRO_AM2_PROFILE: ModelProfile = {
     heater: {
       powerFraction: 0.6,
       summary:
-        'Home fan cap request with a conservative 60% power target. Acoustic proof needs live RPM. BTU/h shown live.',
+        'Heating fan cap request with a conservative 60% power target. Acoustic proof needs live RPM. BTU/h shown live.',
     },
     standard: {
       powerFraction: 1.0,
@@ -155,7 +148,7 @@ export const S19J_PRO_AM2_PROFILE: ModelProfile = {
 //  (2026-05-13): additional per-platform profiles for the new
 // `PlatformOverviewCard`. Constants mirror `dcentrald/src/model.rs`'s
 // `MODEL_TABLE` + extended-spec entries, sourced from
-// hardware reference and per-platform knowledge-base research.
+// hardware reference and per-platform vendor-inputs research.
 //
 // Convention: each profile carries `modelKey` (firmware `Model::model_key()`),
 // `platformKey` (firmware `Model::platform_key()`), an operator-facing
@@ -221,7 +214,7 @@ export const S17_AM1_PROFILE: ModelProfile = {
     heater: {
       powerFraction: 0.55,
       summary:
-        '~1.4 kW home heater profile, fans pinned to home-mode ceiling. dsPIC voltage tracked.',
+        '~1.4 kW home heater profile, fans pinned to Heating fan ceiling. dsPIC voltage tracked.',
     },
     standard: {
       powerFraction: 1.0,

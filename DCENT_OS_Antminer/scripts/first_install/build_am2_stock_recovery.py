@@ -17,8 +17,11 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2] / "dcent-toolbox/src"))
+sys.path.insert(0, str(HERE.parent))
 from dcent_toolbox.core.flattened_device_tree import FdtLimits, parse_fdt  # noqa: E402
 from dcent_toolbox.core.am2_first_install_executor import validate_static_arm_writer  # noqa: E402
+from dcent_toolbox.core.am2_xil_first_install import MAX_MEMBER_BYTES  # noqa: E402
+from runtime_image_manifest import regular_bytes  # noqa: E402
 
 HELD_OUTER_SHA256 = "dc795c621c0a70fd92c560f54434ab1e4617fe3da97c7e2795780b2bcb7af492"
 HELD_RAMDISK_SHA256 = "946d1a1d66956134ed3e355d20a7ff1f78784df09521535da142f2e1ad1907d5"
@@ -112,7 +115,17 @@ def repack_fit(raw: bytes, ramdisk: bytes) -> bytes:
 def build(archive: Path, writer: Path, output: Path, scratch: Path) -> dict:
     if output.exists() or output.is_symlink():
         raise ValueError("recovery template output already exists")
-    validate_static_arm_writer(writer.read_bytes())
+    # Preserve existing symlink/hardlink inputs, then retain one bounded snapshot.
+    # Validation, packaged helper and composition receipt bind these same bytes.
+    writer_bytes = regular_bytes(writer.resolve(strict=True), 4 * 1024**2,
+                                 single_link=False)
+    validate_static_arm_writer(writer_bytes)
+    # The stock8 capsule consumer admits handler members up to this same bound.
+    handler_bytes = {
+        name: regular_bytes((HERE / name).resolve(strict=True), MAX_MEMBER_BYTES,
+                            single_link=False)
+        for name in ("am2_stock_bootstrap.sh", "am2_stock_stage2.sh")
+    }
     with tarfile.open(archive, "r:gz") as tar:
         matches = [member for member in tar if member.name == "firmware/uImage.itb"]
         if len(matches) != 1 or not matches[0].isfile() or matches[0].size > 8 * 1048576:
@@ -125,14 +138,13 @@ def build(archive: Path, writer: Path, output: Path, scratch: Path) -> dict:
         original.write_bytes(ramdisk)
         root = folder / "root"
         subprocess.run(["unsquashfs", "-processors", "2", "-d", str(root), str(original)], check=True)
-        for name in ("am2_stock_bootstrap.sh", "am2_stock_stage2.sh"):
-            source = HERE / name
+        for name, source_bytes in handler_bytes.items():
             destination = root / "usr/sbin" / name.replace("am2_", "dcent_").replace("_", "-").removesuffix(".sh")
-            destination.write_bytes(source.read_bytes())
+            destination.write_bytes(source_bytes)
             destination.chmod(0o755)
         helper = root / "usr/libexec/dcent-am2-nand-window"
         helper.parent.mkdir(parents=True, exist_ok=True)
-        helper.write_bytes(writer.read_bytes())
+        helper.write_bytes(writer_bytes)
         helper.chmod(0o755)
         dropbear = root / "etc/init.d/dropbear"
         script = dropbear.read_text()
@@ -169,10 +181,10 @@ def build(archive: Path, writer: Path, output: Path, scratch: Path) -> dict:
             handle.flush()
             os.fsync(handle.fileno())
         return {"schema": "dcentos.am2-stock8-recovery-template.v1",
-                "source_sha256": _sha(raw), "writer_sha256": _sha(writer.read_bytes()),
+                "source_sha256": _sha(raw), "writer_sha256": _sha(writer_bytes),
                 "transition_sha256": _sha(packed), "transition_bytes": len(packed),
-                "bootstrap_sha256": _sha((HERE / "am2_stock_bootstrap.sh").read_bytes()),
-                "stage2_sha256": _sha((HERE / "am2_stock_stage2.sh").read_bytes())}
+                "bootstrap_sha256": _sha(handler_bytes["am2_stock_bootstrap.sh"]),
+                "stage2_sha256": _sha(handler_bytes["am2_stock_stage2.sh"])}
 
 
 if __name__ == "__main__":

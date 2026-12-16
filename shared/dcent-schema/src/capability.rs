@@ -49,6 +49,7 @@ pub const INSTALL_CAPABILITY_VALUES: &[&str] = &[
     "t21-write-readback-proof",
     "t21-rollback-witness",
     "bb-nand-first-install-capsule",
+    "stock95-signed-capsule",
 ];
 
 pub const PLANNER_OUTCOME_VALUES: &[&str] =
@@ -64,6 +65,7 @@ pub const PROOF_SCOPE_VALUES: &[&str] = &[
     "desk_evidence_only",
     "physical_media_required",
     "upload_only_boot_pending",
+    "signed_stock95_capsule_device_attestation_required",
 ];
 
 pub const READ_ONLY_RUNTIME_CAPABILITIES: &[RuntimeCapability] = &[
@@ -192,6 +194,8 @@ pub enum InstallCapability {
     T21RollbackWitness,
     #[serde(rename = "bb-nand-first-install-capsule")]
     BbNandFirstInstallCapsule,
+    #[serde(rename = "stock95-signed-capsule")]
+    Stock95SignedCapsule,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -224,6 +228,8 @@ pub enum ProofScope {
     PhysicalMediaRequired,
     #[serde(rename = "upload_only_boot_pending")]
     UploadOnlyBootPending,
+    #[serde(rename = "signed_stock95_capsule_device_attestation_required")]
+    SignedStock95CapsuleDeviceAttestationRequired,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -922,11 +928,22 @@ mod tests {
         let install_backup =
             serde_json::to_string(&InstallCapability::Backup).expect("serialize install backup");
         assert_eq!(runtime_backup, install_backup);
-        assert_ne!(
-            RUNTIME_CAPABILITY_VALUES.len(),
-            INSTALL_CAPABILITY_VALUES.len(),
-            "the two capability axes overlap on backup only; do not collapse them"
-        );
+        // The axes are separate vocabularies that share exactly one wire
+        // value: "backup". Length inequality was the original (accidental)
+        // proxy for "not collapsed" and started failing when dfb46dbcb
+        // legitimately registered five typed evidence-gap install
+        // preconditions (20 == 20). Assert the invariant itself instead:
+        // every wire value shared between the axes must be "backup".
+        for value in RUNTIME_CAPABILITY_VALUES {
+            if INSTALL_CAPABILITY_VALUES.contains(value) {
+                assert_eq!(
+                    *value, "backup",
+                    "the two capability axes overlap on backup only; do not collapse them"
+                );
+            }
+        }
+        assert!(RUNTIME_CAPABILITY_VALUES.contains(&"backup"));
+        assert!(INSTALL_CAPABILITY_VALUES.contains(&"backup"));
     }
 
     #[test]

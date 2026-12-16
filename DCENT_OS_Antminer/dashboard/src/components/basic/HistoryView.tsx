@@ -262,10 +262,10 @@ export function HistoryView() {
 
         <div className="history-profitability-link-wrap">
           <button
-            onClick={() => { void startTaskHandoff('standard', 'earnings', { returnLabel: 'Back to Heat History' }); }}
+            onClick={() => { void startTaskHandoff('standard', 'earnings', { returnLabel: 'Back to Heating history' }); }}
             className="history-profitability-link"
           >
-            Open Profitability Breakdown In Mining Mode
+            Open Profitability Breakdown in Standard mode
           </button>
         </div>
       </div>

@@ -292,6 +292,27 @@ class NativeOwnerVerifierTests(unittest.TestCase):
         )
 
     def test_cooling_freshness_and_generation_drift_are_rejected(self) -> None:
+        corpus = owner.load_source_corpus()
+        serial = corpus[owner.SERIAL_SOURCE].decode()
+        airflow = corpus[owner.AIRFLOW_SOURCE].decode()
+        owner._audit_four_fan_admission(serial, airflow)
+        # Exercise this law independently of the other frozen owner contracts.
+        for needle in (
+            "s19k_native_four_fan_rpm_admitted(&readings)",
+            "admit_bm1366_airflow(None, readings).is_ok()",
+        ):
+            with self.subTest(needle=needle), self.assertRaises(owner.NativeOwnerError):
+                owner._audit_four_fan_admission(serial.replace(needle, "true", 1), airflow)
+        for needle in (
+            "if readings.len() != 4",
+            ".get_mut(usize::from(channel))",
+            "if *slot || rpm < BM1366_MIN_FAN_RPM",
+            "*slot = true",
+            "pub const BM1366_MIN_FAN_RPM: u32 = 2_000;",
+            'return Err("BM1366 air cooling requires all four tach channels")',
+        ):
+            with self.subTest(needle=needle), self.assertRaises(owner.NativeOwnerError):
+                owner._audit_four_fan_admission(serial, airflow.replace(needle, "return Ok(())", 1))
         self._changed_source(
             b"const S19K_NATIVE_MIN_FAN_RPM: u32 = 2_000;",
             b"const S19K_NATIVE_MIN_FAN_RPM: u32 = 300;",
@@ -302,15 +323,18 @@ class NativeOwnerVerifierTests(unittest.TestCase):
             b"const S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE: Duration = Duration::MAX;",
             owner.SERIAL_SOURCE,
         )
+        for observations in (b"pre_observed", b"powered_observed"):
+            check = b"s19k_native_observations_fresh(" + observations + b".0, " + observations + b".1, Instant::now())"
+            self._changed_source(check, b"true", owner.SERIAL_SOURCE)
         self._changed_source(
             b"s19k_native_four_fan_rpm_admitted(&readings)",
             b"true /* exact channel admission bypassed */",
             owner.SERIAL_SOURCE,
         )
         self._changed_source(
-            b"if *slot || rpm < S19K_NATIVE_MIN_FAN_RPM",
-            b"if rpm < S19K_NATIVE_MIN_FAN_RPM /* duplicate channel accepted */",
-            owner.SERIAL_SOURCE,
+            b"if *slot || rpm < BM1366_MIN_FAN_RPM",
+            b"if rpm < BM1366_MIN_FAN_RPM /* duplicate channel accepted */",
+            owner.AIRFLOW_SOURCE,
         )
         self._changed_source(
             b"Arc::ptr_eq(power_generation, &self.generation)",

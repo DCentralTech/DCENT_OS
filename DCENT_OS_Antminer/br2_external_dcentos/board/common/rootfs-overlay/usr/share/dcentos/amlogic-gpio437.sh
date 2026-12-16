@@ -19,6 +19,7 @@ dcent_gpio437_drive_levels() {
         'am3-s19jproa') printf '%s\n' '0 1 high' ;;
         'am3-s19jproplus') printf '%s\n' '0 1 high' ;;
         'am3-s19jpro-aml') printf '%s\n' '0 1 high' ;;
+        'am3-t21') printf '%s\n' '0 1 high' ;;
         *) return 2 ;;
     esac
 }
@@ -38,6 +39,7 @@ dcent_gpio437_policy_state() {
         'am3-s19jproa') printf '%s\n' 'qualified-software' ;;
         'am3-s19jproplus') printf '%s\n' 'qualified-software' ;;
         'am3-s19jpro-aml') printf '%s\n' 'qualified-software' ;;
+        'am3-t21') printf '%s\n' 'qualified-software' ;;
         *) return 2 ;;
     esac
 }

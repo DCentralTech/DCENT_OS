@@ -102,11 +102,12 @@
 // References:
 //   -  (Plan 2)
 //   -  §5
-//
-//
+//   -
+//   -
 //
 
 #[cfg(unix)]
+#[allow(deprecated)]
 mod unix_driver {
     use crate::validate_avalon_frequency_mhz;
     use dcent_avalon_proto::mm_pkg::{
@@ -140,6 +141,9 @@ mod unix_driver {
     /// Phase 1 implementation: single-chain only. Industrial multi-hashboard
     /// mux (TCA9546A I2C) lives in `DCENT_OS_AvalonMiner/.../dcentrald-avalon-asic`
     /// and is deferred to a future plan.
+    #[deprecated(
+        note = "Lab-only Phase-1 shim depending on Canaan's BUSL/encrypted RT-Smart blob; use clean-room dcent-avalon-a3197s for shipping images"
+    )]
     pub struct AvalonShimDriver {
         msgq: SysVMsgQ,
         chip_count: u8,
@@ -905,6 +909,7 @@ mod unix_driver {
 }
 
 #[cfg(unix)]
+#[allow(deprecated)]
 pub use unix_driver::AvalonShimDriver;
 
 pub fn validate_avalon_frequency_mhz(
@@ -923,11 +928,15 @@ pub fn validate_avalon_frequency_mhz(
 // ── Non-Unix stub so the crate compiles on Windows hosts during dev ──────────
 
 #[cfg(not(unix))]
+#[allow(deprecated)]
 mod stub {
     use super::validate_avalon_frequency_mhz;
     use dcentaxe_asic::common::{AsicError, AsicResult, MiningJob, RegisterData};
     use dcentaxe_asic::AsicDriver;
 
+    #[deprecated(
+        note = "Lab-only Phase-1 shim depending on Canaan's BUSL/encrypted RT-Smart blob; use clean-room dcent-avalon-a3197s for shipping images"
+    )]
     pub struct AvalonShimDriver;
 
     impl AvalonShimDriver {
@@ -977,6 +986,7 @@ mod stub {
 }
 
 #[cfg(not(unix))]
+#[allow(deprecated)]
 pub use stub::AvalonShimDriver;
 
 #[cfg(test)]

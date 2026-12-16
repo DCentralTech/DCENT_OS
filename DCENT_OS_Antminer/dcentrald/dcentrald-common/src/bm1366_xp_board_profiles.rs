@@ -731,6 +731,8 @@ mod tests {
         for (profile, target, chips, domains, per_domain, per_unit) in expected {
             assert_eq!(profile.board_target, target);
             assert_eq!(profile.chips_per_chain, chips);
+            assert_eq!(profile.domains_per_board, domains);
+            assert_eq!(profile.chips_per_domain, per_domain);
             assert_eq!(
                 (profile.domains_per_board * profile.chips_per_domain) as u16,
                 chips

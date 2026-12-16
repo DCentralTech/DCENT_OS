@@ -1,5 +1,7 @@
 import { DCENT_DOCS_URL, fundContributeUrl } from '../../utils/links';
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
 import React, { useEffect, useState } from 'react';
+import { effectiveMode, nextDashboardMode } from '../../utils/platformCapabilities';
 import { useMinerStore } from '../../store/miner';
 import { getPrimaryPage } from '../../utils/router';
 import { useSetupReadiness } from '../../hooks/useSetupReadiness';
@@ -148,41 +150,34 @@ interface NavSection {
 // states (collapsed previously had only a bare title=).
 export const NAV_SECTIONS: NavSection[] = [
   {
-    // Kit `Operations` eyebrow — the 6-item primary set, 1:1 with the
-    // kit's Dashboard / Mining / Earnings / Shares / System / Logs.
-    header: 'Operations',
+    header: 'Telemetry',
     items: [
-      { id: 'dashboard', label: 'Dashboard', icon: 'dashboard', blurb: 'Live overview of miner health, hashrate, and power.' },
-      { id: 'tuning', label: 'Mining', icon: 'tuning', blurb: 'Pools, cooling, performance presets and advanced flags.' },
+      { id: 'dashboard', label: 'Dashboard', icon: 'dashboard', blurb: 'Live overview of miner health, hashrate, power, and efficiency.' },
+      { id: 'temperature', label: 'Temp & Fans', icon: 'temperature', blurb: 'Die and board temperatures, fan PWM, and cut-hash-before-noise safety.' },
       { id: 'earnings', label: 'Earnings', icon: 'earnings', blurb: 'Sats earned, USD value, electricity cost, halving timeline.' },
-      // NAV/IA contract UINAV-2/§3.3: `pools` is the Pool concept. `Shares`
-      // is a SUB-VIEW of Pool (the in-page TabbedPage tab in
-      // StandardDashboard's `pools` case), never a top-level alias.
-      { id: 'pools', label: 'Pools', icon: 'pools', blurb: 'Pool config, plus accepted / rejected / stale shares (Pool-Target vs Achieved) as a sub-view.' },
-      // UINAV-2/§3.3: the `settings` route is configuration — it must read
-      // `Settings`, not `System` (the `system` route below carries that label).
-      { id: 'settings', label: 'Settings', icon: 'settings', blurb: 'General, security, network, backup, appearance and firmware.' },
       { id: 'logs', label: 'Logs', icon: 'logs', blurb: 'Runtime messages, warnings and events.' },
+      { id: 'evidence', label: 'Evidence', icon: 'evidence', blurb: 'Receipts-only: read-only proof of state, backups and telemetry.' },
     ],
   },
   {
-    // Extra production pages the kit has no slot for — kept REACHABLE
-    // under a secondary section eyebrow rather than deleted.
-    header: 'More',
+    header: 'Control',
     items: [
-      { id: 'fleet', label: 'Fleet View', icon: 'fleet', blurb: 'Every miner on one screen — per-unit hashrate, power, temperature and health at a glance.' },
-      { id: 'temperature', label: 'Temp & Fans', icon: 'temperature', blurb: 'Die and board temperatures, fan PWM, and the cut-hash-before-noise safety posture.' },
-      { id: 'autotuner', label: 'Autotuner', icon: 'tuning', blurb: 'The live optimizer — phase, convergence and per-chip health. Tuning takes time; that is expected.' },
+      { id: 'tuning', label: 'Mining', icon: 'tuning', blurb: 'Universal power, efficiency, immersion/hydro profiles and tuning controls.' },
+      { id: 'autotuner', label: 'Autotuner', icon: 'tuning', blurb: 'Opt-in silicon optimizer — 4-stage convergence and per-chip frontier.' },
+      { id: 'pools', label: 'Pools', icon: 'pools', blurb: 'Pool config, DATUM/SV2 templates, and accepted / rejected / stale shares.' },
       { id: 'energy', label: 'Energy Tools', icon: 'demand', blurb: 'Time-of-use scheduling, solar/green mining, demand response and circuit math.' },
       { id: 'offgrid', label: 'Off-Grid', icon: 'green', blurb: 'Battery-protective curtailment and direct-DC operation for off-grid setups.' },
-      { id: 'integrations', label: 'Integrations', icon: 'fleet', blurb: 'pyasic / hass-miner / MQTT / data export — the stable API surface for third-party tools.' },
-      { id: 'evidence', label: 'Evidence', icon: 'evidence', blurb: 'Receipts-only: read-only proof of state, backups and telemetry — never a derived guess.' },
       { id: 'profiles', label: 'Silicon Profiles', icon: 'profiles', blurb: 'Imported per-chip silicon profiles you can apply per hashboard.' },
-      // UINAV-2/§3.3: the `system` route IS the System page. `Danger Zone`
-      // is an in-page SUB-SECTION (the restore-to-stock / irreversible area),
-      // not the whole page's name. Keep the warning icon so the gated
-      // irreversible nature stays visible.
-      { id: 'system', label: 'System', icon: 'danger', blurb: 'Device info and management, including the gated Danger Zone — restore-to-stock and other irreversible actions.' },
+    ],
+  },
+  {
+    header: 'Sovereign',
+    items: [
+      { id: 'system/firmware', label: 'Firmware & Slots', icon: 'evidence', blurb: 'Unified A/B boot slots, Ed25519 signature verification, OTA and rollback.' },
+      { id: 'fleet', label: 'Fleet View', icon: 'fleet', blurb: 'Every miner on one screen — per-unit hashrate, power, temperature and health.' },
+      { id: 'integrations', label: 'Integrations', icon: 'fleet', blurb: 'pyasic / hass-miner / MQTT / data export — local API surface.' },
+      { id: 'settings', label: 'Settings', icon: 'settings', blurb: 'General, security, network, backup, appearance and preferences.' },
+      { id: 'system', label: 'System', icon: 'danger', blurb: 'Device info and management, including the gated Danger Zone and restore-to-stock.' },
     ],
   },
 ];
@@ -222,7 +217,7 @@ export function Sidebar({ mobileOpen, onNavigate, sidebarId, sidebarRef }: Sideb
   const collapsed = useMinerStore(s => s.sidebarCollapsed);
   const toggleSidebar = useMinerStore(s => s.toggleSidebar);
   const systemInfo = useMinerStore(s => s.systemInfo);
-  const mode = useMinerStore(s => s.mode);
+  const mode = useMinerStore(effectiveMode);
   const { switchMode } = useModeNavigation();
 
   const [readinessOpen, setReadinessOpen] = useState(false);
@@ -323,7 +318,9 @@ export function Sidebar({ mobileOpen, onNavigate, sidebarId, sidebarRef }: Sideb
               <div className="nav-section-divider" aria-hidden="true" />
             )}
             {section.items.map(item => {
-              const isActive = activePage === item.id;
+              const isActive = item.id.includes('/')
+                ? currentPage === item.id
+                : (activePage === item.id && currentPage !== 'system/firmware');
               return (
                 <Tooltip
                   key={item.id}
@@ -386,17 +383,17 @@ export function Sidebar({ mobileOpen, onNavigate, sidebarId, sidebarRef }: Sideb
               compact
             />
           ) : (
-            <Tooltip placement="right" content={`Mode: ${mode} (click to cycle)`}>
+            <Tooltip placement="right" content={`Mode: ${MODE_DESCRIPTIONS[mode].title} (click to cycle)`}>
               <button
                 type="button"
                 className="nav-item"
                 onClick={() => {
-                  void switchMode(mode === 'standard' ? 'hacker' : mode === 'hacker' ? 'heater' : 'standard');
+                  void switchMode(nextDashboardMode(useMinerStore.getState()));
                 }}
-                aria-label={`Current mode: ${mode}. Click to switch mode.`}
+                aria-label={`Current mode: ${MODE_DESCRIPTIONS[mode].title}. Click to switch mode.`}
               >
                 <span className="nav-icon sidebar-mode-compact-icon">
-                  {mode === 'heater' ? 'HTR' : mode === 'standard' ? 'STD' : 'ADV'}
+                  {MODE_DESCRIPTIONS[mode].shortTitle}
                 </span>
               </button>
             </Tooltip>

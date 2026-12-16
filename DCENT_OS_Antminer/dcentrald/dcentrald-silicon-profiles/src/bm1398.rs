@@ -37,9 +37,20 @@ pub fn stock_profile(
         "am2-t19" => Some(Model::T19),
         "am2-s19a" => Some(Model::S19a),
         "am2-s19plus" => Some(Model::S19Plus),
+        "am2-s19apro" => Some(Model::S19aPro),
         _ => None,
     }
 }
+
+/// Official `Antminer-S19a-Pro-release-202212061831.bmu` (sha256
+/// `72eef8ea…d7b983f`) stock topology + VNish 1.3.5 / awesome 1.2.6 hwscan
+/// corroboration: BHB28501 carries 100 BM1398S chips per chain in ten voltage
+/// domains of ten chips at address interval 2, AWP12 versions
+/// `[67,113,116,117,118]` @ `0x10`, `PIC1704 @ 0x20`, `GPIO907`.
+pub const S19A_PRO_DOCUMENTED_CHIPS: u16 = 100;
+pub const S19A_PRO_DOCUMENTED_VOLTAGE_DOMAINS: u8 = 10;
+pub const S19A_PRO_DOCUMENTED_CHIPS_PER_DOMAIN: u8 = 10;
+pub const S19A_PRO_DOCUMENTED_ADDR_INTERVAL: u8 = 2;
 
 /// The held Bitmain S19+ maintenance guide, section IV.1, states 80
 /// BM1398AC chips in ten domains of eight. Its copied NBS1902 jig filename
@@ -830,5 +841,31 @@ mod tests {
         assert!(BM1398_PLL_RANGES.refdiv.contains(2));
         assert!(!BM1398_PLL_RANGES.refdiv.contains(0));
         assert!(!BM1398_PLL_RANGES.refdiv.contains(3));
+    }
+
+    #[test]
+    fn s19apro_stock_profile_matches_bhb28501_100chip_geometry() {
+        use dcentrald_api_types::bm1398_protocol::S19A_PRO_BHB28501_BOARD_GEOMETRY as geometry;
+        let profile = stock_profile("am2-s19apro").expect("am2-s19apro profile registered");
+        assert_eq!(profile.board_target(), "am2-s19apro");
+        assert_eq!(profile.stock_board_names(), &["BHB28501"]);
+        assert_eq!(profile.chips_per_chain(), S19A_PRO_DOCUMENTED_CHIPS);
+        assert_eq!(profile.chips_per_chain(), geometry.expected_chip_count);
+        assert_eq!(profile.address_interval(), S19A_PRO_DOCUMENTED_ADDR_INTERVAL);
+        assert_eq!(profile.address_interval(), geometry.address_interval);
+        assert_eq!(
+            geometry.voltage_domain_count,
+            S19A_PRO_DOCUMENTED_VOLTAGE_DOMAINS
+        );
+        assert_eq!(
+            geometry.chips_per_voltage_domain,
+            S19A_PRO_DOCUMENTED_CHIPS_PER_DOMAIN
+        );
+        let default = profile.default_operating_point();
+        assert!(profile.stock_levels().contains(&default));
+        for &(freq, cv) in profile.stock_levels() {
+            assert!(cv <= 1450);
+            assert!(dcentrald_common::resolve_bm1398_pll(freq).is_some());
+        }
     }
 }

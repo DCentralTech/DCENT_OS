@@ -136,6 +136,8 @@ run_case() {
     printf '%s\n' 'first_boot=' 'upgrade_stage=' > "$work/expected-stdin"
     : > "$work/fw_setenv.log"
     printf '%s\n' dcent-s99upgrade-offline-test-v1 >"$work/offline.marker"
+    printf '%s\n' 'ubi.mtd=7 root=/dev/ubiblock0_1' > "$work/cmdline"
+    printf '%s\n' 7 > "$work/ubi0-mtd-num"
     cat >"$work/uboot-env-admission.sh" <<'EOF'
 dcent_zynq_uboot_env_admit() { [ "$#" -eq 4 ]; }
 EOF
@@ -172,6 +174,8 @@ EOF
     DCENTOS_FW_ENV_CONFIG="$work/fw_env.config" \
     DCENTOS_S99_OFFLINE_TEST=1 \
     DCENTOS_S99_OFFLINE_MARKER="$work/offline.marker" \
+    DCENTOS_S99_PROC_CMDLINE="$work/cmdline" \
+    DCENTOS_S99_UBI0_MTD_NUM="$work/ubi0-mtd-num" \
     DCENTOS_UBOOT_ENV_ADMISSION_HELPER="$work/uboot-env-admission.sh" \
     DCENTOS_UBOOT_ENV_PROC_MTD="$work/proc-mtd" \
     DCENTOS_UBOOT_ENV_SYSFS_MTD_ROOT="$work/sys-class-mtd" \

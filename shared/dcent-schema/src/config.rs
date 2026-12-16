@@ -213,7 +213,7 @@ mod tests {
         // Pin the wire-format field names so a downstream JSON consumer
         // (dashboard JS, toolbox) doesn't break when the Rust field
         // names change but the on-wire contract should stay stable.
-        let json = serde_json::to_value(&sample_snapshot()).unwrap();
+        let json = serde_json::to_value(sample_snapshot()).unwrap();
         assert!(json.get("schema").is_some());
         assert!(json.get("family").is_some());
         assert!(json.get("deviceModel").is_some());
@@ -242,7 +242,7 @@ mod tests {
         // ship password material. The boolean `password_set` is the
         // contract; if anyone changes the type to `password: Option<String>`
         // operator credentials would leak through `/api/config` snapshots.
-        let json = serde_json::to_value(&sample_snapshot()).unwrap();
+        let json = serde_json::to_value(sample_snapshot()).unwrap();
 
         // Inside primary_pool: passwordSet exists, password does NOT.
         let pool = &json["primaryPool"];

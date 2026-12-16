@@ -183,6 +183,7 @@ fn sample(index: usize) -> (MiningWork, [u8; 80]) {
                 session: 9,
                 job: index as u64,
             },
+            pool_target_difficulty: 1.0,
             midstates: vec![dcentrald_stratum::work::compute_midstate_from_prefix(
                 &bytes[..64].try_into().unwrap(),
             )],

@@ -35,10 +35,23 @@ if native_assets=$(python3 scripts/held_assets.py --repo-root ../..) \
 else
     fail 'test_prepare_bm1396_sd_image.py'
 fi
+if sh scripts/test_native_s19j_idle_rust.sh; then
+    pass 'test_native_s19j_idle_rust.sh'
+else
+    fail 'test_native_s19j_idle_rust.sh'
+fi
 if sh scripts/test_software_closeout_integration.sh; then
     pass 'test_software_closeout_integration.sh'
 else
     fail 'test_software_closeout_integration.sh'
+fi
+# Default-posture no-egress proof (axis-6 gap-closer: promote the no-egress
+# falsification test into CI). Same build + namespace discipline as the
+# closeout suite above; tier rationale in the .py module docstring.
+if sh scripts/test_no_egress_default_posture.sh; then
+    pass 'test_no_egress_default_posture.sh'
+else
+    fail 'test_no_egress_default_posture.sh'
 fi
 
 # FIT archive checks need the held donor; blocking explicitly runs the four
@@ -64,10 +77,15 @@ if python3 -m pytest -q scripts/test_am2_beta_image_policy.py; then
 else
     fail 'test_am2_beta_image_policy.py'
 fi
-if python3 -m pytest -q scripts/test_am2_fabric_boot.py; then
+if python3 -m pytest -q -rs scripts/test_am2_fabric_boot.py; then
     pass 'test_am2_fabric_boot.py'
 else
     fail 'test_am2_fabric_boot.py'
+fi
+if python3 -m pytest -q scripts/test_am2_sd_recovery.py; then
+    pass 'test_am2_sd_recovery.py'
+else
+    fail 'test_am2_sd_recovery.py'
 fi
 if python3 -m pytest -q scripts/test_am2_s17_build_input.py; then
     pass 'test_am2_s17_build_input.py'
@@ -83,6 +101,17 @@ if python3 -m pytest -q scripts/test_amlogic_native_boot_profiles.py; then
     pass 'test_amlogic_native_boot_profiles.py'
 else
     fail 'test_amlogic_native_boot_profiles.py'
+fi
+# L12 Classic-SD-boot/six-MTD-installation proof bundle (a38b23356). Created
+# 2026-09-15 without a gate invocation, so the comprehensive tier silently
+# carried the anti-orphan FAIL until 2026-10-08 (J2R2 wiring). The four
+# unittest modules and the two post-image syntax checks have no other active
+# gate path, and wave-8 route_proof_coverage.py cites this suite as desk
+# proof for the RC4-AML-PACKAGE-SELF-UPDATE package-only posture.
+if sh scripts/test_l12_amlogic_install.sh; then
+    pass 'test_l12_amlogic_install.sh'
+else
+    fail 'test_l12_amlogic_install.sh'
 fi
 if python3 -m pytest -q scripts/test_bm1362_nopic_image.py; then
     pass 'test_bm1362_nopic_image.py'
@@ -228,6 +257,11 @@ if python3 -m pytest -q scripts/test_persisted_network.py; then
     pass 'test_persisted_network.py'
 else
     fail 'test_persisted_network.py'
+fi
+if python3 -m pytest -q scripts/test_boot_startup_latency.py scripts/test_network_link_failure.py scripts/test_amlogic_service_status.py; then
+    pass 'boot startup identity, reset hold, and nonblocking network behavior'
+else
+    fail 'boot startup identity, reset hold, and nonblocking network behavior'
 fi
 if python3 -m pytest -q scripts/test_prepare_bm1391_sd_boot.py; then
     pass 'test_prepare_bm1391_sd_boot.py'
@@ -403,6 +437,30 @@ if python3 -m pytest -q scripts/tests/test_native_zynq_sd_boot.py; then
     pass 'tests/test_native_zynq_sd_boot.py'
 else
     fail 'tests/test_native_zynq_sd_boot.py'
+fi
+if native_assets=$(python3 scripts/held_assets.py --repo-root ../..) \
+    && DCENT_HELD_ASSETS="$native_assets" python3 -m pytest -q scripts/tests/test_current_am1_sd_boot.py; then
+    pass 'tests/test_current_am1_sd_boot.py'
+else
+    fail 'tests/test_current_am1_sd_boot.py'
+fi
+if native_assets=$(python3 scripts/held_assets.py --repo-root ../..) \
+    && DCENT_HELD_ASSETS="$native_assets" python3 -m pytest -q scripts/tests/test_current_s9_native_sd.py; then
+    pass 'tests/test_current_s9_native_sd.py'
+else
+    fail 'tests/test_current_s9_native_sd.py'
+fi
+if native_assets=$(python3 scripts/held_assets.py --repo-root ../..) \
+    && DCENT_HELD_ASSETS="$native_assets" python3 -m pytest -q scripts/tests/test_current_s9_release_recipe.py; then
+    pass 'tests/test_current_s9_release_recipe.py'
+else
+    fail 'tests/test_current_s9_release_recipe.py'
+fi
+if native_assets=$(python3 scripts/held_assets.py --repo-root ../..) \
+    && DCENT_HELD_ASSETS="$native_assets" python3 -m pytest -q scripts/test_native_sd_development.py; then
+    pass 'test_native_sd_development.py'
+else
+    fail 'test_native_sd_development.py'
 fi
 if python3 -m pytest -q scripts/tests/test_native_zynq_sd_data.py; then
     pass 'tests/test_native_zynq_sd_data.py'

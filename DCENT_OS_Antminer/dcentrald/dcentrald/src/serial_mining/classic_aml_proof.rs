@@ -157,6 +157,21 @@ mod tests {
         assert!(publish_at(&path, &health, &[1, 2], || true).is_err());
         assert!(publish_at(&path, &health, &[2], || false).is_err());
         assert!(!path.exists());
+        // The positive atomic-publication half needs the root-owned parent
+        // directory that `publish_at` demands (on the target that is
+        // /run/dcentos, root:root, non-group/world-writable). Only a root
+        // test process can create such a fixture — the unprivileged desk
+        // user cannot chown a directory to root, by design. Under the desk
+        // user the refusal halves above still run; the publication half is
+        // skipped rather than faked by weakening the directory contract
+        // (the root-owned proof directory is a load-bearing safety check).
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!(
+                "skipped: atomic publication requires a root-owned parent \
+                 directory; run as root to exercise the positive half"
+            );
+            return;
+        }
         // A three-board scan has at least3.35s of source-mandated waits.
         // Preserve that original age instead of substituting completion time.
         health.observed_from -= Duration::from_millis(3500);

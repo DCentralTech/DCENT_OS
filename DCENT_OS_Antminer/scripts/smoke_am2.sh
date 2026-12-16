@@ -20,7 +20,7 @@
 # This script is READ-ONLY. It does not modify the miner. Safe to run on
 # a live S19j Pro at any time.
 #
-# Phase 5B extensions (Agent E):
+# Phase 5B extensions:
 #   - FPGA CTRL dual-offset check (+0x00 vs +0x08 disambiguates am2/am1 layout)
 #   - Braiins glitch mirror verification (am2 Braiins bitstream only — 0x43D00030 / 0x43D00034)
 #   - PSU heartbeat delta sampled via Prometheus /metrics
@@ -65,7 +65,7 @@ $1|$2|$3"
 }
 
 # ---- identity ----
-# /etc/bos_platform is BraiinsOS's source-of-truth (Agent α/δ read this too).
+# /etc/bos_platform is BraiinsOS's source-of-truth (main.rs reads this too).
 # /etc/dcentos/platform is DCENT_OS's copy (written by our post-build.sh).
 # Expected on am2-s19jpro: bos_platform="zynq-bm3-am2" (dcentrald auto-route
 # trigger), dcentos platform="zynq-bm3-am2".

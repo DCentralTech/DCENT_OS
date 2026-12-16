@@ -101,7 +101,19 @@ use crate::bm1362::wire_uart_trans::{
 //       — `nonce`   = u32::from_le_bytes([n0..n3] in wire order) per the
 //         ESP-Miner convention the proven path mimics
 //         (`u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])`).
-//       — `result`  : job_id = (result & 0xF0) >> 1, small_core = result & 0x0F
+//       — `result`  : job_id = (result & 0xF0) >> 1; low nibble is the
+//         small-core wire field: small_core = result & 0x07 (3 meaningful
+//         bits on BM1362 — stock `core_small_core_num: 8`, E15 nonce doc
+//         §2/§5.2) + bit 3, the field MSB, kept separately as
+//         [`Bm1362SerialNonce::small_core_lane_bit3`] (stock jigs mask the
+//         full nibble `& 0xF` and bounds-check vs
+//         `Small_Core_Num_In_Big_Core`; on 16-small BM1368/BM1370 all 4
+//         bits are index bits — see that field's doc for the 2026-10-12
+//         stock-consumer evidence). NOTE (E15 §9.6, 2026-10-13): this is
+//         NOT the nibble stock production miners split `cmp #3` on —
+//         production's 4-slot key is the nonce word's low nibble, the
+//         CHAIN tag (hashboard 0..3); our single-chain serial frames carry
+//         no chain byte and no consumer of this byte exists in production.
 //       — `vbits`   : big-endian; reconstruct rolled version via
 //         `((vbits as u32) << 13) & 0x1FFF_E000`
 //       — `flags`   : bit7 = 1 ⇒ job response (else skip); bits[4:0] = CRC5
@@ -166,6 +178,48 @@ pub fn bip320_reconstruct_rolled_version(base_version: u32, version_bits_raw: u1
 
 /// Upper bound for a per-chain serial RX carry buffer after parsing.
 const BM1362_SERIAL_RX_MAX_BUFFER: usize = BM1362_SERIAL_NONCE_FRAME_LEN * 8;
+/// Bound the synchronous work for each chain before servicing its peers.
+const BM1362_SERIAL_RX_READS_PER_POLL: usize = 8;
+
+// ---------------------------------------------------------------------------
+// Per-chip nonce attribution (E6, 2026-10-11)
+// ---------------------------------------------------------------------------
+//
+// The BM1362 serial nonce frame carries no explicit chip-address field, but
+// the S19-generation nonce-space division law embeds the identity IN the
+// nonce: every (chip, core) lane searches only nonces whose identifying bit
+// fields equal its own address/core id, and the winning nonce is submitted
+// to the pool unchanged. Decode spec (exact bit math, evidence-cited):
+//
+// §4.4 — family law proven for BM1366 (ESP-Miner P8) + the S21-generation
+// Bitmain jigs (P7), family-inferred for BM1362 itself (no held BM1362
+// binary); chain geometry (126 chips, stride-2 ladder) live-proven on `a lab unit`.
+//
+//   N          = u32::from_be_bytes(frame[2..6])   // == serial `nonce`.swap_bytes()
+//   chip_addr  = (N >> 17) & 0xFF                  // bits [24:17]
+//   chip_index = chip_addr / addr_interval          // interval = floor(256/chip_count) = 2
+//   big_core   = N >> 25                            // bits [31:25]; BM1362 uses <= 4
+//   free bits  = [16:0]                             // per-(chip,core) search freedom
+//
+// The division law is why the old "per-chip attribution is impossible on the
+// serial path" posture (true only about an EXPLICIT response field) was
+// replaced: the attribution channel is the nonce bits themselves. Valid
+// guard: `chip_index < chain chip_count`, else count a HW-error/misframe,
+// NEVER a chip sample.
+
+/// Address interval (stride) of the BM1362 serial path: the live-proven
+/// `SET_ADDRESS 0x00, 0x02, ... 0xFC` ladder (`floor(256/126) = 2`).
+/// Pure SSOT with the driver constant — see `drivers::bm1362::ADDRESS_INTERVAL`.
+pub const BM1362_SERIAL_ADDR_INTERVAL: u8 = crate::drivers::bm1362::ADDRESS_INTERVAL;
+
+/// Dense BM1362 chip index from the raw 8-bit address field: the S19-family
+/// division law `chip_addr / addr_interval` (E6 §4.4). Returns `None` on a
+/// zero interval (no addressable geometry) so callers can fail safe instead
+/// of dividing by zero. Delegates to the generation-shared SSOT
+/// [`crate::drivers::bm139x::chip_index_for_addr_interval`].
+pub const fn bm1362_chip_index_for_interval(chip_addr: u8, addr_interval: u8) -> Option<u8> {
+    crate::drivers::bm139x::chip_index_for_addr_interval(chip_addr, addr_interval)
+}
 
 /// Per-chain cumulative BM1362 serial RX counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -197,15 +251,78 @@ pub struct Bm1362SerialNonce {
     /// without another live UART capture.
     pub raw_frame: [u8; BM1362_SERIAL_NONCE_FRAME_LEN],
     /// Found nonce, interpreted as `u32::from_le_bytes` of the 4 wire bytes
-    /// (the ESP-Miner / proven-path convention).
+    /// (the ESP-Miner / proven-path convention). THIS is the share-path word:
+    /// its LE bytes are the header nonce bytes that go back on the wire to
+    /// the pool — attribution never rewrites it. For per-chip attribution
+    /// use [`Self::attribution_word`] / the `chip_*` fields below, which are
+    /// defined over the big-endian view of the SAME wire bytes.
     pub nonce: u32,
+    /// Chip address field: bits `[24:17]` of the BE attribution word
+    /// (`(N >> 17) & 0xFF`, N = [`Self::attribution_word`]) — the S19-family
+    /// nonce-space division law (E6 §4.4; family-inferred for BM1362,
+    /// twin-validated by the emu-twin lane-true capture).
+    pub chip_addr: u8,
+    /// Dense chip index `chip_addr / BM1362_SERIAL_ADDR_INTERVAL` (the
+    /// live-proven stride-2 ladder, 126 chips). Post-division dense index —
+    /// the SAME convention the FPGA `decode_nonce` path and
+    /// `work_dispatcher::normalize_tracker_chip_index` use, so trackers bin
+    /// by dense index, not hardware address. A garbage/misframed nonce can
+    /// still produce an out-of-range value here: callers MUST apply the
+    /// `chip_index < chip_count` guard before binning (E6 §4.4).
+    pub chip_index: u8,
+    /// Big core index: bits `[31:25]` of the BE attribution word
+    /// (`N >> 25`); BM1362 has 65 big cores (stock `asic_core_num`,
+    /// E15 stock evidence 2026-10-12), so the 7-bit field is comfortably
+    /// within range.
+    pub big_core: u8,
     /// Job id echoed by the chip: `(result_byte & 0xF0) >> 1`.
     pub job_id: u8,
-    /// Raw RESULT byte. High nibble carries echoed job id bits; low nibble is
-    /// the small-core index.
+    /// Raw RESULT byte. High nibble carries echoed job id bits; low nibble
+    /// splits into the small-core lane (bits 2:0) + bit 3.
     pub result_byte: u8,
-    /// Small-core index: `result_byte & 0x0F` (BM1362 has 16 small cores).
+    /// Small-core index: `result_byte & 0x07` — 3 bits, 8 lanes per big
+    /// core, per the first-party stock `topol.conf` `core_small_core_num: 8`
+    /// (S19j/S19j Pro zynq images, sha256 `61a6404b…`; E15 nonce doc
+    /// §5.2/§2, closing its §8.2 open question "our codec 4 bits/16 small
+    /// vs BM1366 3 bits/8"). The previous `& 0x0F` read ("BM1362 has 16
+    /// small cores") spanned one bit too many.
     pub small_core: u8,
+    /// Bit 3 of the RESULT byte's low nibble — `(result_byte >> 3) & 0x01`,
+    /// the MSB of the 4-bit small-core wire field. **Stock-consumer law
+    /// (2026-10-12 ghidra-quad lane, replacing the earlier domain-selector
+    /// hypothesis): every located stock JIG consumer masks the full nibble
+    /// `& 0xF` as the small-core index and bounds-checks it against the
+    /// board config `Small_Core_Num_In_Big_Core`** — S21 jig
+    /// `check_nonce@0x5e680` and U3S21EXPH (S21 XP Hyd) jig
+    /// `check_nonce@0x9c508` (bitmain-antminer-binaries `.dec` trees),
+    /// config plumbed via `get_conf@0x60290`.
+    ///
+    /// **2026-10-13 domain-re lane correction (E15 §9.6): the held
+    /// production miners' `cmp #3` 4-slot accounting is NOT about this
+    /// byte.** S19j Pro `bmminer` (sha256 `c761fbe2…`) consumer
+    /// `FUN_0003448c` masks the nonce word's own low nibble
+    /// (nonce[3:0] — the chain tag; its out-of-range path logs
+    /// `"chain = %d, chip = %d, core = %d"` with that nibble as the
+    /// chain argument, and the "4 × 528-byte" structs it indexes are
+    /// `runtime_chain[4]`, allocator string `"malloc %d runtime_chain
+    /// failed"`); the S21 jig gates the same field against
+    /// `ctx->config->chain` ("receive nonce from chain"). Production
+    /// slots 0..3 = hashboard index 0..3 (threshold 3 tracks the
+    /// Zynq 4-chain max — hence identical on 8- and 16-small parts),
+    /// and values 4..15 are error-binned as impossible chains. The
+    /// wire RESULT byte this field decodes is never consumed by the
+    /// production miners at all; its consumers are the jigs (small-core
+    /// law above). Geometry (E15 topol table, stock `topol.conf`):
+    /// BM1362 = 8 small/core, so bit 3 must be 0 in healthy traffic
+    /// and stock jig logic error-counts nibble values >= 8;
+    /// BM1368/BM1370 = 16 small/core, where bit 3 is a genuine
+    /// small-core index bit. (The jigs' designated `abnormal_core`
+    /// carve-out rejects small_core <= 3 for one hardcoded core via
+    /// seed-and-reject exclusion — the producer seeds those lanes'
+    /// midstates so they cannot yield the golden nonce; no nibble
+    /// remap anywhere — E15 §9.2.)
+    /// `small_core | (bit3 << 3)` reconstructs the full low nibble.
+    pub small_core_lane_bit3: u8,
     /// Midstate slot index (always 0 for the 1-midstate full-header form).
     pub midstate_idx: u8,
     /// Raw version-rolling bits, big-endian. Reconstruct the rolled version:
@@ -214,6 +331,25 @@ pub struct Bm1362SerialNonce {
     /// FLAGS byte: bit7 = job-response, bits[4:0] = CRC5. The caller should
     /// skip frames where `flags & 0x80 == 0`.
     pub flags: u8,
+}
+
+impl Bm1362SerialNonce {
+    /// The big-endian attribution word `N = nonce.swap_bytes()` — the view the
+    /// S19-generation nonce-space division law is defined over (E6 §4.4).
+    /// Computed, not stored, so the LE share-path word stays the single
+    /// retained copy of the nonce.
+    #[inline]
+    pub fn attribution_word(&self) -> u32 {
+        self.nonce.swap_bytes()
+    }
+
+    /// Re-derive the dense chip index under a non-default runtime address
+    /// interval — e.g. `dcentrald_common::bm1397plus_addr_interval(chip_count)`
+    /// for a population whose ladder stride is not 2. Returns `None` on a
+    /// zero interval.
+    pub fn chip_index_with_interval(&self, addr_interval: u8) -> Option<u8> {
+        bm1362_chip_index_for_interval(self.chip_addr, addr_interval)
+    }
 }
 
 /// Parse an 11-byte BM1362 serial-wire nonce frame.
@@ -234,12 +370,23 @@ pub fn parse_bm1362_serial_nonce(raw: &[u8]) -> Option<Bm1362SerialNonce> {
     let id_byte = b[5];
     let mut raw_frame = [0u8; BM1362_SERIAL_NONCE_FRAME_LEN];
     raw_frame.copy_from_slice(&raw[..BM1362_SERIAL_NONCE_FRAME_LEN]);
+    // E6 §4.4: attribution fields live in the BE view of the SAME 4 wire
+    // bytes the LE share-path nonce comes from. Additive + fail-safe: the
+    // `nonce` field below is byte-for-byte what the proven path consumed
+    // before these fields existed.
+    let attribution_word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let chip_addr = ((attribution_word >> 17) & 0xFF) as u8;
     Some(Bm1362SerialNonce {
         raw_frame,
         nonce: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        chip_addr,
+        chip_index: bm1362_chip_index_for_interval(chip_addr, BM1362_SERIAL_ADDR_INTERVAL)
+            .unwrap_or(u8::MAX),
+        big_core: (attribution_word >> 25) as u8,
         job_id: (id_byte & 0xF0) >> 1,
         result_byte: id_byte,
-        small_core: id_byte & 0x0F,
+        small_core: id_byte & 0x07,
+        small_core_lane_bit3: (id_byte >> 3) & 0x01,
         midstate_idx: b[4],
         version_bits_raw: u16::from_be_bytes([b[6], b[7]]),
         flags: b[8],
@@ -532,6 +679,21 @@ impl<U: ChainUart> Am335xUartTransport<U> {
         Ok(true)
     }
 
+    /// Write a pre-built control/register command frame (for example a dynamic
+    /// `0xA4` negotiated version-mask broadcast) through the owning UART without
+    /// occupying an in-flight work slot, advancing `next_slot`, or disturbing
+    /// work-dispatch pacing.
+    pub fn write_control_frame(
+        &mut self,
+        chain_idx: usize,
+        frame: &[u8],
+    ) -> Result<(), UartTransportError> {
+        if chain_idx >= self.chains.len() {
+            return Err(UartTransportError::ChainOutOfRange);
+        }
+        self.chains[chain_idx].write_frame(frame)
+    }
+
     /// Poll every chain's RX for **BM1362 serial-wire nonce frames**
     /// (`[0xAA 0x55][...]`, 11 bytes — the PROVEN format; see the "R7-3"
     /// module note above).
@@ -544,13 +706,15 @@ impl<U: ChainUart> Am335xUartTransport<U> {
     /// preamble byte advances the scanner by one (resync); a parsed 11-byte
     /// frame advances by 11. Incomplete tails are carried across polls because
     /// AM335x UART reads can split an 11-byte BM1362 response across multiple
-    /// zero-timeout `read_avail` calls. This is the BM1362-serial counterpart to
+    /// short-timeout `read_avail` calls. Each poll visits every chain and
+    /// reads at most eight chunks per chain, including short reads. This is
+    /// the BM1362-serial counterpart to
     /// [`Self::recv_nonces`] (which parses the different/wrong W14.B 10-byte
     /// `0x55`-led codec).
     pub fn recv_bm1362_serial_nonces(&mut self) -> Vec<(usize, Bm1362SerialNonce)> {
         let mut out = Vec::new();
         for chain_idx in 0..self.chains.len() {
-            loop {
+            for _ in 0..BM1362_SERIAL_RX_READS_PER_POLL {
                 let n = self.chains[chain_idx].read_avail(&mut self.rx_scratch);
                 if n == 0 {
                     break;
@@ -1489,11 +1653,41 @@ mod tests {
         assert_eq!(nr.job_id, 24, "(0x36 & 0xF0) >> 1 == 0x18 == 24");
         assert_eq!(nr.result_byte, 0x36);
         assert_eq!(nr.small_core, 6);
+        assert_eq!(nr.small_core_lane_bit3, 0);
         assert_eq!(nr.midstate_idx, 0);
         assert_eq!(nr.version_bits_raw, 0x0A00);
         assert_eq!(nr.flags & 0x80, 0x80);
         // Verify the nonce bytes are LE-interpreted (ESP-Miner convention).
         assert_eq!(&raw[2..6], &[0x78, 0x56, 0x34, 0x12]);
+    }
+
+    /// E15 §5.2 small-core lane-width pin (2026-10-12): the stock census
+    /// `core_small_core_num: 8` (S19j/S19j Pro `topol.conf`, sha256
+    /// `61a6404b…`) makes the RESULT byte's small-core lane 3 bits
+    /// (`& 0x07`), with bit 3 a separate, semantics-unresolved field —
+    /// NOT a 4-bit / 16-lane nibble. The old `& 0x0F` read is pinned out.
+    #[test]
+    fn small_core_lane_is_three_bits_with_bit3_separate() {
+        // Full low-nibble sweep: every nibble value must split as
+        // small_core = nibble & 0x07, bit3 = nibble >> 3, and reconstruct.
+        for nibble in 0u8..=0x0F {
+            let raw = make_bm1362_serial_nonce(1, 0, 24, nibble, 0, true);
+            let nr = parse_bm1362_serial_nonce(&raw).expect("frame parses");
+            assert_eq!(nr.small_core, nibble & 0x07, "nibble {nibble:#x}");
+            assert_eq!(nr.small_core_lane_bit3, nibble >> 3, "nibble {nibble:#x}");
+            assert!(nr.small_core < 8, "3-bit lane: at most 8 small cores per big core");
+            // No wire information lost: the full low nibble reconstructs.
+            let rebuilt = nr.small_core | (nr.small_core_lane_bit3 << 3);
+            assert_eq!(rebuilt, nibble & 0x0F);
+            assert_eq!(rebuilt, nr.result_byte & 0x0F);
+        }
+        // Retired-value pins: the decode must never report a small_core
+        // >= 8 (the "16 small cores" era), and bit 3 must not leak into
+        // the lane.
+        let raw = make_bm1362_serial_nonce(1, 0, 24, 0x0D, 0, true); // nibble 13
+        let nr = parse_bm1362_serial_nonce(&raw).expect("frame parses");
+        assert_eq!(nr.small_core, 5, "0x0D & 0x07 == 5");
+        assert_eq!(nr.small_core_lane_bit3, 1, "0x0D >> 3 == 1");
     }
 
     #[test]
@@ -1509,6 +1703,224 @@ mod tests {
         let raw = make_bm1362_serial_nonce(7, 0, 0, 0, 0, false);
         let nr = parse_bm1362_serial_nonce(&raw).expect("parses; caller filters on flags");
         assert_eq!(nr.flags & 0x80, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // E6 per-chip nonce attribution pins (2026-10-11)
+    // Spec:
+    // 2026-10-11-per-chip-nonce-attribution-re.md §4.4 + §5 T6.
+    // -----------------------------------------------------------------------
+
+    /// Make a nonce frame whose 4 wire bytes are the BE encoding of `n_be`
+    /// (the attribution word view) — the byte shape a lane-true chip emits
+    /// for `N = (core << 25) | (addr << 17) | k`.
+    fn make_lane_true_frame(n_be: u32, job_id: u8, small_core: u8) -> [u8; 11] {
+        let mut f = [0u8; 11];
+        f[0] = 0xAA;
+        f[1] = 0x55;
+        f[2..6].copy_from_slice(&n_be.to_be_bytes());
+        f[7] = ((job_id << 1) & 0xF0) | (small_core & 0x0F);
+        f[10] = 0x80;
+        f
+    }
+
+    #[test]
+    fn bm1362_serial_attribution_decodes_lane_true_nonces() {
+        // N = (core << 25) | (addr << 17) | k — the S19-family division law.
+        let cases = [
+            // (core, chip_addr, k)
+            (3u8, 0x30u8, 0x0001u32), // chip 48 -> dense index 24
+            (0, 0x00, 0x1FFFF),       // chip 0,  maximal free bits
+            (1, 0xFC, 0x2A5A),        // chip 252 -> dense index 126 (OUT of range for 126 chips)
+            (2, 0x87, 0x0),           // odd field 0x87 -> 135 (garbage/misframe shape)
+        ];
+        for (core, chip_addr, k) in cases {
+            let n_be = ((core as u32) << 25) | ((chip_addr as u32) << 17) | k;
+            let raw = make_lane_true_frame(n_be, 24, 5);
+            let nr = parse_bm1362_serial_nonce(&raw).expect("lane-true frame parses");
+            // The share-path word is the LE interpretation of the same bytes:
+            // attribution NEVER rewrites it.
+            assert_eq!(nr.nonce, u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]));
+            assert_eq!(nr.attribution_word(), n_be);
+            assert_eq!(nr.big_core, core, "core = N >> 25");
+            assert_eq!(nr.chip_addr, chip_addr, "chip_addr = (N >> 17) & 0xFF");
+            let expected_index = chip_addr / BM1362_SERIAL_ADDR_INTERVAL;
+            assert_eq!(nr.chip_index, expected_index, "dense index = addr / interval");
+            // Runtime-interval re-derivation for non-126 populations.
+            assert_eq!(
+                nr.chip_index_with_interval(1),
+                Some(chip_addr),
+                "interval 1: the raw field IS the dense index"
+            );
+            assert_eq!(
+                nr.chip_index_with_interval(4),
+                Some(chip_addr / 4),
+                "interval 4 population"
+            );
+            assert_eq!(nr.chip_index_with_interval(0), None, "zero interval fails safe");
+        }
+        // The stride-2 ladder constant itself.
+        assert_eq!(BM1362_SERIAL_ADDR_INTERVAL, 2);
+        assert_eq!(
+            bm1362_chip_index_for_interval(0xFC, 2),
+            Some(126),
+            "0xFC is the last ladder address; dense index 126 is OUT of range \
+             for a 126-chip chain — callers must apply the chip_count guard"
+        );
+    }
+
+    #[test]
+    fn bm1362_serial_attribution_share_path_word_is_unchanged() {
+        // E6 §5 T4(e): the LE nonce consumed by the stratum share path is
+        // byte-for-byte the value the proven path used before attribution
+        // existed. Pin it against a fixed vector.
+        let raw = make_bm1362_serial_nonce(0xDEAD_BEEF, 0, 24, 6, 0, true);
+        let nr = parse_bm1362_serial_nonce(&raw).expect("parses");
+        assert_eq!(nr.nonce, 0xDEAD_BEEF);
+        assert_eq!(&nr.raw_frame[..], &raw[..]);
+        // Attribution view of the same wire bytes (BE) — different word, same
+        // 4 bytes, proving the two views cannot contaminate each other.
+        assert_eq!(nr.attribution_word(), 0xEFBE_ADDE);
+        assert_eq!(nr.nonce.swap_bytes(), nr.attribution_word());
+    }
+
+    /// E6 §5 T6 corpus cross-check pins: the exact decode equations of every
+    /// family the RE adjudicated, as literals, so a future refactor cannot
+    /// silently shift a field. BM1387 pin is the LIVE stock-FPGA probe
+    /// (P2, S9 V2.55, three nonces all from chip 33); BM1393 pin is the S9k
+    /// stock `nonce_calc` law (P4); BM1397/1398 pin is the S17e stock
+    /// `get_asic_id`/`get_core_id` law (P6). These pin the FAMILY LAW (the
+    /// RE result) — our production BM1362 decode above implements the S19
+    /// row and is pinned separately by the lane-true tests.
+    #[test]
+    fn e6_nonce_division_law_corpus_pins() {
+        // BM1387 (S9, hw stride 4): chip = (N >> 2) & 0x3F; core = (N >> 24) & 0x7F.
+        for (n, core) in [(0xC847_0487u32, 72u8), (0xFAF2_0286, 122), (0xC610_0187, 70)] {
+            assert_eq!(
+                ((n >> 2) & 0x3F) as u8,
+                33,
+                "live probe nonce {n:#010X} must decode to chip 33"
+            );
+            assert_eq!(((n >> 24) & 0x7F) as u8, core);
+        }
+        // BM1393 (S9k/S9SE, addrInterval = 4): core = N & 0xFF; chip = ((N >> 8) & 0xFF) / 4.
+        let n = 0x1234_5678u32;
+        assert_eq!((n & 0xFF) as u8, 0x78);
+        assert_eq!(
+            (((n >> 8) & 0xFF) as u8) / 4,
+            21,
+            "0x56 / 4 = 21; bits [9:8] are the free bits"
+        );
+        // BM1397/1398 (S17/T17 family exception): chip = ((N >> 14) & 0xFF) / interval;
+        // small_core = {bits[30:22], bit 15} < 672.
+        let n = 0x0055_5555u32;
+        assert_eq!(((n >> 14) & 0xFF) as u8 / 4, 21);
+        let small_core = (((n >> 22) & 0x1FF) << 1) | ((n >> 15) & 1);
+        assert_eq!(small_core, 2);
+        assert!(small_core < 672);
+    }
+
+    // -----------------------------------------------------------------------
+    // E6 end-to-end proof, decode leg: the committed emu-twin lane-true
+    // capture (T1/T2/T3 twin, generated by
+    // DCENT_OS_Antminer/emu-twin/harness/generate_lane_capture.py from the
+    // twin's REAL sha256d lane search) decoded by the production parse +
+    // attribution path and graded against the ground-truth ledger.
+    // The daemon-loop leg of the proof (per-chip bins + HW-error EWMA via
+    // `Am2SerialChainState::ingest_rx`) lives in the `dcentrald` crate's
+    // s19j_hybrid_mining tests. No live daemon<->chain_server harness
+    // exists yet for BM1362 serial, so the proof is at the library
+    // boundary: decode function vs recorded twin capture.
+    // -----------------------------------------------------------------------
+
+    /// Twin-side HW-error masks (chain_server.py), in INT space (the LE
+    /// nonce word): "free" keeps the BE identity fields intact, "field"
+    /// (0x0000_5A5A int) maps to BE bits {17,18,20,23,25,27,28,30} — chip
+    /// field [24:17] + core field [31:25].
+    const TWIN_HW_ERR_FIELD_MASK_INT: u32 = 0x0000_5A5A;
+
+    #[test]
+    fn twin_lane_capture_decodes_to_ledger_ground_truth() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "twin_lane_capture.json"
+        ))
+        .expect("committed twin capture parses");
+        let chip_count = fixture["chip_count"].as_u64().expect("chip_count") as usize;
+        assert_eq!(chip_count, 126);
+        assert_eq!(
+            fixture["addr_interval"].as_u64().expect("addr_interval"),
+            BM1362_SERIAL_ADDR_INTERVAL as u64
+        );
+
+        let mut covered = [false; 126];
+        let mut clean_or_free = 0usize;
+        for chain in fixture["chains"].as_array().expect("chains") {
+            let mode = chain["hw_error_mode"].as_str().expect("mode");
+            for frame in chain["frames"].as_array().expect("frames") {
+                let hex = frame["hex"].as_str().expect("hex");
+                let raw = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+                    .collect::<Vec<u8>>();
+                let ledger_nonce = u32::from_str_radix(
+                    frame["nonce"].as_str().expect("nonce").trim_start_matches("0x"),
+                    16,
+                )
+                .expect("u32");
+                let ledger_chip = frame["chip"].as_u64().expect("chip") as usize;
+                let ledger_core = frame["core"].as_u64().expect("core") as u8;
+                let corruption = frame["corrupted"].as_str().expect("corruption");
+
+                let nr = parse_bm1362_serial_nonce(&raw).expect("twin frame parses");
+                // Share-path word is the ledger nonce, byte-for-byte.
+                assert_eq!(nr.nonce, ledger_nonce, "LE nonce word == ledger nonce");
+                match corruption {
+                    "none" | "free" => {
+                        // T4a exact match: 100% of clean AND free-corrupted
+                        // nonces decode to the ledger chip/core.
+                        assert_eq!(
+                            nr.chip_index as usize, ledger_chip,
+                            "{mode} frame: decode {} vs ledger {ledger_chip} (nonce {ledger_nonce:#010X})",
+                            nr.chip_index
+                        );
+                        assert_eq!(nr.big_core, ledger_core);
+                        // T4c: zero out-of-range chip indices on clean/free
+                        // runs (the free mask cannot move the identity).
+                        assert!((nr.chip_index as usize) < chip_count);
+                        covered[nr.chip_index as usize] = true;
+                        clean_or_free += 1;
+                    }
+                    "field" => {
+                        // T3b: the decode moved EXACTLY as the mask predicts;
+                        // undoing the corruption recovers the ledger chip.
+                        assert_ne!(
+                            nr.chip_index as usize, ledger_chip,
+                            "field corruption must move the decoded chip"
+                        );
+                        let mut raw2 = raw.clone();
+                        let n = u32::from_le_bytes([raw2[2], raw2[3], raw2[4], raw2[5]])
+                            ^ TWIN_HW_ERR_FIELD_MASK_INT;
+                        raw2[2..6].copy_from_slice(&n.to_le_bytes());
+                        let undo = parse_bm1362_serial_nonce(&raw2)
+                            .expect("undone frame parses");
+                        assert_eq!(
+                            undo.chip_index as usize, ledger_chip,
+                            "undoing the field mask recovers the ledger chip"
+                        );
+                    }
+                    other => panic!("unknown corruption tag {other}"),
+                }
+            }
+        }
+        // T4b: over the capture's jobs, every one of the 126 ladder slots
+        // was attributed at least once (a bit-position/shift error would
+        // cluster or clip).
+        let missing: Vec<usize> = covered.iter().enumerate().filter(|(_, c)| !**c).map(|(i, _)| i).collect();
+        assert!(missing.is_empty(), "slots never attributed: {missing:?}");
+        assert!(
+            clean_or_free > 700,
+            "capture too small to be a proof: {clean_or_free}"
+        );
     }
 
     #[test]
@@ -1693,6 +2105,92 @@ mod tests {
         assert_eq!(counters[0].raw_bytes, BM1362_SERIAL_NONCE_FRAME_LEN as u64);
         assert_eq!(counters[0].parsed_frames, 1);
         assert_eq!(counters[0].buffered_bytes, 0);
+    }
+
+    #[test]
+    fn recv_bm1362_serial_nonces_bounds_a_busy_chain_before_serving_its_peer() {
+        let mut busy = Vec::new();
+        for nonce in 1..=19 {
+            busy.extend_from_slice(&make_bm1362_serial_nonce(nonce, 0, 8, 1, 0, true));
+        }
+        let peer = make_bm1362_serial_nonce(0x7c2b_ac1d, 0, 16, 2, 0, true);
+        let third = make_bm1362_serial_nonce(0x2026_1120, 0, 24, 3, 0, true);
+        let mut first = MockUart::with_rx(&busy);
+        first.rx_chunk = BM1362_SERIAL_NONCE_FRAME_LEN;
+        let mut transport = Am335xUartTransport::new(
+            vec![first, MockUart::with_rx(&peer), MockUart::with_rx(&third)],
+            MIN_DISPATCH_INTERVAL_US,
+        );
+
+        let first_poll = transport.recv_bm1362_serial_nonces();
+        let counters = transport.bm1362_serial_rx_counters();
+        assert_eq!(
+            counters[0].parsed_frames, 8,
+            "busy chain must yield after eight reads"
+        );
+        assert_eq!(counters[1].parsed_frames, 1, "peer served in the same poll");
+        assert_eq!(
+            counters[2].parsed_frames, 1,
+            "third chain served in the same poll"
+        );
+        assert_eq!(
+            first_poll.get(8).map(|(slot, nonce)| (*slot, nonce.nonce)),
+            Some((1, 0x7c2b_ac1d))
+        );
+        assert_eq!(
+            first_poll.last().map(|(slot, nonce)| (*slot, nonce.nonce)),
+            Some((2, 0x2026_1120))
+        );
+
+        let mut busy_nonces: Vec<_> = first_poll
+            .into_iter()
+            .filter_map(|(slot, nonce)| (slot == 0).then_some(nonce.nonce))
+            .collect();
+        for _ in 0..3 {
+            busy_nonces.extend(transport.recv_bm1362_serial_nonces().into_iter().map(
+                |(slot, nonce)| {
+                    assert_eq!(slot, 0);
+                    nonce.nonce
+                },
+            ));
+        }
+        assert_eq!(busy_nonces, (1..=19).collect::<Vec<_>>());
+        assert!(transport.recv_bm1362_serial_nonces().is_empty());
+        assert_eq!(transport.bm1362_serial_rx_counters()[0].dropped_bytes, 0);
+    }
+
+    #[test]
+    fn recv_bm1362_serial_nonces_retains_a_frame_split_by_the_poll_budget() {
+        let bytes: Vec<_> = (1..=4)
+            .flat_map(|nonce| make_bm1362_serial_nonce(nonce, 0, 8, 1, 0, true))
+            .collect();
+        let mut uart = MockUart::with_rx(&bytes);
+        uart.rx_chunk = 4; // eight short reads consume 32 bytes, ten into frame three
+        let mut transport = Am335xUartTransport::new(vec![uart], MIN_DISPATCH_INTERVAL_US);
+        let first = transport.recv_bm1362_serial_nonces();
+        assert_eq!(
+            first
+                .into_iter()
+                .map(|(_, nonce)| nonce.nonce)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let counters = transport.bm1362_serial_rx_counters();
+        assert_eq!(counters[0].raw_bytes, 32);
+        assert_eq!(counters[0].buffered_bytes, 10);
+
+        let second = transport.recv_bm1362_serial_nonces();
+        assert_eq!(
+            second
+                .into_iter()
+                .map(|(_, nonce)| nonce.nonce)
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
+        let counters = transport.bm1362_serial_rx_counters();
+        assert_eq!(counters[0].raw_bytes, 44);
+        assert_eq!(counters[0].buffered_bytes, 0);
+        assert_eq!(counters[0].dropped_bytes, 0);
     }
 
     #[test]

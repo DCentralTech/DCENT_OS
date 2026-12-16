@@ -137,6 +137,7 @@ impl<R: Registers> CommittedWork<R> {
         (
             Some(ValidShare {
                 work_generation: self.work.work_generation,
+                pool_target_difficulty: self.work.pool_target_difficulty,
                 worker_name: worker.into(),
                 job_id: self.work.job_id.clone(),
                 extranonce2: self.work.extranonce2.clone(),

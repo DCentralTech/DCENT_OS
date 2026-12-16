@@ -25,6 +25,133 @@
 use crate::chip_init::ChipFamily;
 use serde::{Deserialize, Serialize};
 
+/// Canonical evidence provenance class shared across tuning catalogs and APIs (WP-38).
+///
+/// Separates vendor-supplied expectations and modeled/reconstructed points from
+/// verified first-party DCENT wall-meter + accepted-work measurements.
+/// Construction of a receipt-backed `DcentosMeasured` claim requires a verified
+/// non-zero SHA-256 receipt via [`MeasuredEvidenceReceipt::try_new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceClass {
+    /// First-party DCENT wall-meter + pool-accepted-work measurement bound to
+    /// a verified non-zero SHA-256 receipt digest.
+    DcentosMeasured,
+    /// Third-party firmware profile, vendor RE catalog, or manufacturer nameplate.
+    /// Never carries measured DCENT power authority.
+    VendorObserved,
+    /// Model-extrapolated, reconstructed, or public-data placeholder estimate.
+    ModeledReconstructed,
+    /// Missing or unverified datum (documented gap).
+    UnknownGap,
+}
+
+impl EvidenceClass {
+    /// Stable wire representation matching serde `snake_case`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DcentosMeasured => "dcentos_measured",
+            Self::VendorObserved => "vendor_observed",
+            Self::ModeledReconstructed => "modeled_reconstructed",
+            Self::UnknownGap => "unknown_gap",
+        }
+    }
+
+    /// True only for verified first-party DCENT measurements.
+    pub const fn is_dcentos_measured(self) -> bool {
+        matches!(self, Self::DcentosMeasured)
+    }
+}
+
+/// Validated receipt binding required before any surface may claim
+/// [`EvidenceClass::DcentosMeasured`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeasuredEvidenceReceipt {
+    receipt_sha256_hex: String,
+    source_id: String,
+    artifact_id: String,
+    measurement_scope: String,
+}
+
+impl MeasuredEvidenceReceipt {
+    /// Construct a validated measured-evidence receipt.
+    ///
+    /// Rejects empty, non-64-hex, or all-zero digests, empty identifiers, and
+    /// synthetic or vendor-table scopes so a digestless or vendor-sourced
+    /// `dcentos_measured` claim cannot be constructed.
+    pub fn try_new(
+        receipt_sha256_hex: impl Into<String>,
+        source_id: impl Into<String>,
+        artifact_id: impl Into<String>,
+        measurement_scope: impl Into<String>,
+    ) -> Result<Self, &'static str> {
+        let digest = receipt_sha256_hex.into();
+        let trimmed_digest = digest.trim();
+        if trimmed_digest.len() != 64
+            || !trimmed_digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || trimmed_digest.bytes().all(|b| b == b'0')
+        {
+            return Err("dcentos_measured requires a non-zero 64-hex SHA-256 receipt digest");
+        }
+        let source = source_id.into();
+        let artifact = artifact_id.into();
+        let scope = measurement_scope.into();
+        if source.trim().is_empty() || artifact.trim().is_empty() || scope.trim().is_empty() {
+            return Err("dcentos_measured requires non-empty source, artifact, and scope metadata");
+        }
+        let scope_lower = scope.to_ascii_lowercase();
+        if scope_lower.contains("vendor")
+            || scope_lower.contains("synthetic")
+            || scope_lower.contains("luxos")
+            || scope_lower.contains("vnish")
+            || scope_lower.contains("placeholder")
+        {
+            return Err("vendor or synthetic scopes cannot qualify as dcentos_measured");
+        }
+        Ok(Self {
+            receipt_sha256_hex: trimmed_digest.to_ascii_lowercase(),
+            source_id: source,
+            artifact_id: artifact,
+            measurement_scope: scope,
+        })
+    }
+
+    pub fn receipt_sha256_hex(&self) -> &str {
+        &self.receipt_sha256_hex
+    }
+
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    pub fn artifact_id(&self) -> &str {
+        &self.artifact_id
+    }
+
+    pub fn measurement_scope(&self) -> &str {
+        &self.measurement_scope
+    }
+
+    pub const fn evidence_class(&self) -> EvidenceClass {
+        EvidenceClass::DcentosMeasured
+    }
+}
+
+const fn default_preset_evidence_class() -> EvidenceClass {
+    EvidenceClass::VendorObserved
+}
+
+/// Wire projection for a preset row carrying explicit evidence provenance
+/// (for REST / dashboard consumers).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PowerProfileWireRow {
+    pub watts: u32,
+    pub hashrate_th: f32,
+    pub j_per_th: f32,
+    pub evidence_class: EvidenceClass,
+    pub is_measured: bool,
+}
+
 /// One preset point on a model's power/hashrate curve.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PowerProfile {
@@ -34,14 +161,44 @@ pub struct PowerProfile {
     pub hashrate_th: f32,
     /// Efficiency in joules-per-terahash (lower = more efficient).
     pub j_per_th: f32,
+    /// Provenance class of this preset point (never `DcentosMeasured` for static
+    /// vendor or reconstructed catalog rows).
+    #[serde(default = "default_preset_evidence_class")]
+    pub evidence_class: EvidenceClass,
 }
 
 impl PowerProfile {
     pub const fn new(watts: u32, hashrate_th: f32, j_per_th: f32) -> Self {
+        Self::with_evidence(watts, hashrate_th, j_per_th, EvidenceClass::VendorObserved)
+    }
+
+    pub const fn with_evidence(
+        watts: u32,
+        hashrate_th: f32,
+        j_per_th: f32,
+        evidence_class: EvidenceClass,
+    ) -> Self {
+        // Static preset constructors cannot mint a receiptless `DcentosMeasured` claim.
+        let safe_class = match evidence_class {
+            EvidenceClass::DcentosMeasured => EvidenceClass::VendorObserved,
+            other => other,
+        };
         Self {
             watts,
             hashrate_th,
             j_per_th,
+            evidence_class: safe_class,
+        }
+    }
+
+    /// Construct a wire row carrying explicit evidence class and `is_measured` flag.
+    pub const fn to_wire_row(&self) -> PowerProfileWireRow {
+        PowerProfileWireRow {
+            watts: self.watts,
+            hashrate_th: self.hashrate_th,
+            j_per_th: self.j_per_th,
+            evidence_class: self.evidence_class,
+            is_measured: self.evidence_class.is_dcentos_measured(),
         }
     }
 
@@ -108,25 +265,27 @@ pub const S19J_PRO_PLUS_PROFILES: &[PowerProfile] = &[
 ];
 
 /// Antminer S9 (BM1387). Reconstructed from `dcentrald-silicon-profiles::bm1387`
-/// ( BM1387 silicon profile). 7 row from -3 to +3.
+/// ( BM1387 silicon profile). 7 rows from -3 to +3.
+/// Step 0 reflects Bitmain nameplate (`VendorObserved`); extrapolated steps are
+/// `ModeledReconstructed`.
 pub const S9_PROFILES: &[PowerProfile] = &[
-    PowerProfile::new(620, 5.36, 115.7),  // step -3 (eco-low)
-    PowerProfile::new(750, 7.5, 100.0),   // step -2
-    PowerProfile::new(880, 9.64, 91.3),   // step -1 (sweet spot)
-    PowerProfile::new(1320, 13.50, 97.8), // step 0 (nameplate)
-    PowerProfile::new(1500, 14.43, 103.9),
-    PowerProfile::new(1720, 15.40, 111.7),
-    PowerProfile::new(1980, 16.30, 121.5),
+    PowerProfile::with_evidence(620, 5.36, 115.7, EvidenceClass::ModeledReconstructed),  // step -3 (eco-low)
+    PowerProfile::with_evidence(750, 7.5, 100.0, EvidenceClass::ModeledReconstructed),   // step -2
+    PowerProfile::with_evidence(880, 9.64, 91.3, EvidenceClass::ModeledReconstructed),   // step -1 (sweet spot)
+    PowerProfile::with_evidence(1320, 13.50, 97.8, EvidenceClass::VendorObserved),       // step 0 (nameplate)
+    PowerProfile::with_evidence(1500, 14.43, 103.9, EvidenceClass::ModeledReconstructed),
+    PowerProfile::with_evidence(1720, 15.40, 111.7, EvidenceClass::ModeledReconstructed),
+    PowerProfile::with_evidence(1980, 16.30, 121.5, EvidenceClass::ModeledReconstructed),
 ];
 
 /// Antminer S21 (BM1368). Public-data sourced placeholder until live
 /// LuxOS / VNish capture from the .135 unit. Will refine in +.
 pub const S21_PROFILES: &[PowerProfile] = &[
-    PowerProfile::new(2700, 150.0, 18.0),
-    PowerProfile::new(2950, 165.0, 17.9),
-    PowerProfile::new(3120, 175.0, 17.8),
-    PowerProfile::new(3300, 188.0, 17.6),
-    PowerProfile::new(3500, 200.0, 17.5),
+    PowerProfile::with_evidence(2700, 150.0, 18.0, EvidenceClass::ModeledReconstructed),
+    PowerProfile::with_evidence(2950, 165.0, 17.9, EvidenceClass::ModeledReconstructed),
+    PowerProfile::with_evidence(3120, 175.0, 17.8, EvidenceClass::ModeledReconstructed),
+    PowerProfile::with_evidence(3300, 188.0, 17.6, EvidenceClass::ModeledReconstructed),
+    PowerProfile::with_evidence(3500, 200.0, 17.5, EvidenceClass::VendorObserved),
 ];
 
 /// Discrete miner-model identifier.
@@ -472,5 +631,68 @@ mod tests {
     fn efficiency_consistent_rejects_zero_hashrate() {
         let bad = PowerProfile::new(1000, 0.0, 25.0);
         assert!(!bad.efficiency_consistent());
+    }
+
+    #[test]
+    fn wp38_presets_never_claim_digestless_dcentos_measured() {
+        for model in ALL_MODELS {
+            for preset in model.presets() {
+                assert_ne!(
+                    preset.evidence_class,
+                    EvidenceClass::DcentosMeasured,
+                    "{:?} static preset must never claim dcentos_measured",
+                    model
+                );
+                let wire = preset.to_wire_row();
+                assert!(!wire.is_measured);
+                assert_eq!(wire.evidence_class, preset.evidence_class);
+            }
+            if let Some(sweet) = model.sweet_spot() {
+                assert_ne!(sweet.evidence_class, EvidenceClass::DcentosMeasured);
+                assert!(!sweet.to_wire_row().is_measured);
+            }
+        }
+        // Static constructor refuses digestless DcentosMeasured promotion.
+        let attempted =
+            PowerProfile::with_evidence(1714, 62.1, 27.6, EvidenceClass::DcentosMeasured);
+        assert_eq!(attempted.evidence_class, EvidenceClass::VendorObserved);
+
+        // S9 reconstructed rows and S21 placeholder rows keep ModeledReconstructed.
+        assert_eq!(S9_PROFILES[0].evidence_class, EvidenceClass::ModeledReconstructed);
+        assert_eq!(S9_PROFILES[3].evidence_class, EvidenceClass::VendorObserved);
+        assert_eq!(S21_PROFILES[0].evidence_class, EvidenceClass::ModeledReconstructed);
+        assert_eq!(S21_PROFILES[4].evidence_class, EvidenceClass::VendorObserved);
+
+        // MeasuredEvidenceReceipt requires non-zero 64-hex digest and non-vendor scope.
+        assert!(MeasuredEvidenceReceipt::try_new("", "src", "art", "wall_meter").is_err());
+        assert!(
+            MeasuredEvidenceReceipt::try_new("0".repeat(64), "src", "art", "wall_meter").is_err()
+        );
+        assert!(
+            MeasuredEvidenceReceipt::try_new("a".repeat(63), "src", "art", "wall_meter").is_err()
+        );
+        assert!(MeasuredEvidenceReceipt::try_new(
+            "a".repeat(64),
+            "luxos",
+            "art",
+            "vendor_table_luxos"
+        )
+        .is_err());
+        assert!(MeasuredEvidenceReceipt::try_new(
+            "a".repeat(64),
+            "replay",
+            "art",
+            "synthetic_replay"
+        )
+        .is_err());
+        let valid = MeasuredEvidenceReceipt::try_new(
+            "a".repeat(64),
+            "s9-bench-wall-meter",
+            "dcentrald-0.11.0-arm",
+            "physical_ac_wall_meter_and_pool_receipt",
+        )
+        .expect("verified physical receipt");
+        assert_eq!(valid.evidence_class(), EvidenceClass::DcentosMeasured);
+        assert!(valid.evidence_class().is_dcentos_measured());
     }
 }

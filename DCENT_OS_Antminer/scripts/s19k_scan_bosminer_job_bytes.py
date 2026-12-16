@@ -5,7 +5,7 @@ ELF has NULs — do not use ripgrep. Prints offsets + context. Clean-room:
 offsets and hex only, no decompilation.
 
 Default input:
-  
+  vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 DEFAULT_REL = Path(
-    ""
+    "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked"
 )
 
 PATTERNS = {

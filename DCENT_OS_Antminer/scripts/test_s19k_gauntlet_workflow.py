@@ -132,7 +132,7 @@ class S19kGauntletWorkflowTests(unittest.TestCase):
             },
         )
 
-    def test_agent_wave_has_bounded_owner_review_and_separate_operator_gate(self) -> None:
+    def test_lane_wave_has_bounded_owner_review_and_separate_operator_gate(self) -> None:
         manifest, manifest_sha = self.manifest_with_repo_fixture()
         with tempfile.TemporaryDirectory() as raw_temp:
             report = workflow.evaluate(
@@ -141,8 +141,8 @@ class S19kGauntletWorkflowTests(unittest.TestCase):
                 Path(raw_temp) / "evidence",
                 None,
             )
-        wave = workflow.emit_agent_tasks(manifest, report)
-        self.assertEqual(wave["max_parallel_agents"], 3)
+        wave = workflow.emit_lane_tasks(manifest, report)
+        self.assertEqual(wave["max_parallel_lanes"], 3)
         self.assertEqual(len(wave["tasks"]), 6)
         self.assertEqual(wave["tasks"][0]["expert"], "DCENT_Release")
         self.assertEqual(wave["tasks"][1]["role"], "independent-review")
@@ -403,7 +403,7 @@ class S19kGauntletWorkflowTests(unittest.TestCase):
                 }
             ],
         }
-        wave = workflow.emit_agent_tasks(self.manifest, report)
+        wave = workflow.emit_lane_tasks(self.manifest, report)
         self.assertEqual(wave["operator_gates"], [])
         self.assertEqual(wave["tasks"][0]["role"], "verifier-owner")
         self.assertEqual(

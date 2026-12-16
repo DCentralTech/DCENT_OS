@@ -16,7 +16,10 @@ describe('bundled operator help and shared support destinations', () => {
     for (const mode of ['heater', 'standard', 'hacker'] as const) {
       expect(normalizePageForMode(mode, 'help/AMLOGIC.md')).toBe('help/AMLOGIC.md');
     }
-    useMinerStore.setState({ currentPage: 'help', mode: 'heater' });
+    useMinerStore.setState({
+      currentPage: 'help', mode: 'heater',
+      status: { mining_capable: true, mining_operation: { consent: 'covered', interlock: 'clear', pool_configured: true, hashing: true } } as import('../../api/types').StatusResponse,
+    });
     const result = render(<HelpPage />);
     expect(screen.getByRole('heading', { level: 1 }).textContent).toContain('beta quickstart');
     const links = Array.from(screen.getByRole('navigation', { name: 'Help guides' }).querySelectorAll('a'));

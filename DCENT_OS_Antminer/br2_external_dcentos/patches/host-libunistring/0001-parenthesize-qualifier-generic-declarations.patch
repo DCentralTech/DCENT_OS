@@ -1,0 +1,35 @@
+From: D-Central Technologies <dev@d-central.tech>
+Subject: [PATCH] gnulib: protect generic bsearch and wmemchr declarations
+
+The bundled GCC 15 declarations expand glibc 2.43 function-like macros
+in declaration context. Parenthesize the function declarators, preserving
+the public macros and ABI. The memchr declaration already has a macro guard.
+Apply only to host libunistring 1.4.1; target sources are unchanged.
+
+The compatibility mechanism is described upstream:
+https://lists.gnu.org/archive/html/bug-gnulib/2025-11/msg00220.html
+
+Signed-off-by: D-Central Technologies <dev@d-central.tech>
+
+--- a/lib/stdlib.in.h
++++ b/lib/stdlib.in.h
+@@ -224,7 +224,7 @@
+ 
+ /* Declarations for ISO C N3322.  */
+ #if defined __GNUC__ && __GNUC__ >= 15 && !defined __clang__
+-_GL_EXTERN_C void *bsearch (const void *__key,
++_GL_EXTERN_C void *(bsearch) (const void *__key,
+                             const void *__base, size_t __nmemb, size_t __size,
+                             int (*__compare) (const void *, const void *))
+   _GL_ATTRIBUTE_NONNULL_IF_NONZERO (2, 3) _GL_ARG_NONNULL ((5));
+--- a/lib/wchar.in.h
++++ b/lib/wchar.in.h
+@@ -301,7 +301,7 @@
+   _GL_ATTRIBUTE_NONNULL_IF_NONZERO (1, 3)
+   _GL_ATTRIBUTE_NONNULL_IF_NONZERO (2, 3);
+ # ifndef __cplusplus
+-_GL_EXTERN_C wchar_t *wmemchr (const wchar_t *__s, wchar_t __wc, size_t __n)
++_GL_EXTERN_C wchar_t *(wmemchr) (const wchar_t *__s, wchar_t __wc, size_t __n)
+   _GL_ATTRIBUTE_NONNULL_IF_NONZERO (1, 3);
+ # endif
+ _GL_EXTERN_C wchar_t *wmemset (wchar_t *__s, wchar_t __wc, size_t __n)

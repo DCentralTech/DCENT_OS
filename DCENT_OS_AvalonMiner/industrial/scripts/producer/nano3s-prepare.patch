@@ -1,0 +1,102 @@
+Subject: [PATCH] native Nano 3S producer: pin clock/suffix and stop before signing
+
+Upstream-Status: Inappropriate [two-stage release custody]
+
+--- a/build.sh
++++ b/build.sh
+@@ -392,7 +392,7 @@
+     fi
+     printf '%s\n' "${sha:0:8}"
+ }
+-CANAAN_GIT_REV="$(git_rev "$SDK_ROOT")"
++CANAAN_GIT_REV="$(git -C "$SDK_ROOT" rev-parse --short=8 HEAD)"
+ export CANAAN_GIT_REV
+ if [[ -n "${CANAAN_BUILD_REV_SUFFIX:-}" && ! "$CANAAN_BUILD_REV_SUFFIX" =~ ^[0-9A-Za-z]+$ ]]; then
+     echo "error: CANAAN_BUILD_REV_SUFFIX '$CANAAN_BUILD_REV_SUFFIX' is not letters and digits" >&2
+@@ -401,7 +401,7 @@
+ CANAAN_BUILD_REV="${CANAAN_GIT_REV}${CANAAN_BUILD_REV_SUFFIX:+_$CANAAN_BUILD_REV_SUFFIX}"
+ export CANAAN_BUILD_REV
+ 
+-_date="$(date +%Y%m%d_%H%M)"
++_date="$(date -u -d "@${SOURCE_DATE_EPOCH:?}" +%Y%m%d_%H%M)"
+ MINER_BUILD_TIME="${_date/_/}"
+ export MINER_BUILD_TIME
+ MINER_BUILD_PASS="$MINER_BUILD_PASS MINER_BUILD_TIME"
+@@ -513,7 +513,7 @@
+         if [[ -e "$src.kdimg" ]]; then
+             cp -f "$src.kdimg" "$OUT_DIR/${BASENAME}.kdimg"
+             # gzip after the rename, so the archive records the versioned name.
+-            gzip -9 -f "$OUT_DIR/${BASENAME}.kdimg"
++            gzip -n -9 -f "$OUT_DIR/${BASENAME}.kdimg"
+         fi
+         if [[ -e "$src.aup" ]]; then
+             # A hard link, not a symlink: the next build rewrites the deploy
+--- a/product/k230/miner/avalon-home/nano3s/scripts/gen-spinand.sh
++++ b/product/k230/miner/avalon-home/nano3s/scripts/gen-spinand.sh
+@@ -164,7 +164,7 @@
+ echo "==> building linux_system.bin"
+ FW_TEXT_START="$(cat "$TOOLS_DIR/FW_TEXT_START")"
+ cp "$FW_PAYLOAD" "$WORK_DIR/fw_payload.bin"
+-gzip -9 -k -f "$WORK_DIR/fw_payload.bin"
++gzip -n -9 -k -f "$WORK_DIR/fw_payload.bin"
+ # Set the gzip CM byte to 0x09 so U-Boot decompresses with the K230 hardware
+ # engine; it falls back to software zlib if that fails.
+ printf '\x09' | dd of="$WORK_DIR/fw_payload.bin.gz" \
+@@ -295,51 +295,12 @@
+     exit 1
+ fi
+ 
+-AUP_VER="${AUP_VER:-01}"
+-AUP_TYPE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["product"])' \
+-    "$AUP_CFG" 2>/dev/null || true)"
+-AUP_SHA="${CANAAN_BUILD_REV:-}"
+-if [[ -z "$AUP_SHA" ]]; then
+-    echo "ERROR: no .aup — CANAAN_BUILD_REV is not set; run through build.sh" >&2
+-    exit 1
+-fi
+-AUP_SIGN=()
+-if [[ -n "${AUP_SIGN_CMD:-}" ]]; then
+-    AUP_SIGN=(--sign-cmd "$AUP_SIGN_CMD" --verify-key "${AUP_VERIFY_KEY:-}")
+-fi
+-echo "==> building OTA .aup"
+-rm -rf "$WORK_DIR/aup"
+-mkdir -p "$WORK_DIR/aup"
+-AUP_JSON="$WORK_DIR/aup-ota.json"
+-sed -e "s/CONFIG_IMG_HW/$HW_TYPE/g" -e "s/CONFIG_IMG_SW/$SW_TYPE/g" \
+-    "$AUP_CFG" > "$AUP_JSON"
+-if grep -q 'CONFIG_IMG_' "$AUP_JSON"; then
+-    echo "ERROR: no .aup — $AUP_CFG has CONFIG_IMG_* left after" >&2
+-    echo "       expansion from $BOARDCONF" >&2
+-    exit 1
+-fi
+-if [[ -z "$AUP_TYPE" ]]; then
+-    echo "ERROR: no .aup — $AUP_CFG declares no \"product\"" >&2
+-    exit 1
+-fi
+-if ! python3 "$GEN_AUP" -f "$AUP_JSON" -i "$ROOT" -o "$WORK_DIR/aup" \
+-        -t "$AUP_TYPE" -r "$CANAAN_IMAGE_TYPE" -v "$AUP_VER" -m "$AUP_SHA" \
+-        --firmware "$APP_IMG_ROOTFS/mntapp/release/linux/app/mm_miner" "${AUP_SIGN[@]}"; then
+-    echo "ERROR: no .aup — $GEN_AUP failed" >&2
+-    exit 1
+-fi
+-aup_src=""
+-for f in "$WORK_DIR/aup"/*.aup; do
+-    if [[ -e "$f" ]]; then
+-        aup_src="$f"
+-        break
+-    fi
+-done
+-if [[ -z "$aup_src" ]]; then
+-    echo "ERROR: no .aup — $GEN_AUP wrote no file" >&2
+-    exit 1
+-fi
+-mv -f "$aup_src" "$OUTPUT_AUP"
++# Preserve header and payloads before cleanup. WP-33s supplies the signature.
++python3 "${DCENT_NANO3S_PRODUCER:?}" prepare --root "$ROOT" \
++    --mm-miner "$APP_IMG_ROOTFS/mntapp/release/linux/app/mm_miner" \
++    --epoch "${SOURCE_DATE_EPOCH:?}" --suffix "${CANAAN_BUILD_REV_SUFFIX:?}" \
++    --trusted-public "${DCENT_NANO3S_AUP_PUBLIC:?}" --profile production \
++    --image-type "${CANAAN_IMAGE_TYPE:?}" --prepared "${DCENT_NANO3S_PREPARED:?}"
+ 
+ rm -rf "$WORK_DIR"
+ 

@@ -66,7 +66,7 @@
 //!     treat as "NerdQAxePlus early bring-up, needs live S23 verification",
 //!     NOT final.
 //!   - DCENT `drivers/bm1370.rs` (verified BM1370 predecessor structure)
-//!
+//!   -
 
 use crate::drivers::{ChipDriver, MiningWork, NonceResult, PllConfig};
 use crate::pic::PicController;

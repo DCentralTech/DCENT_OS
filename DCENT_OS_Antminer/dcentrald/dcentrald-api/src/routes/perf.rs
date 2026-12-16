@@ -250,7 +250,7 @@ async fn post_calibrate(
 
     Json(serde_json::json!({
         "status": "ok",
-        "message": "Operator J/TH calibration saved. EfficiencyJTH tuner mode now uses this as the source of truth.",
+        "message": "Operator J/TH calibration saved for this operating point. Measured tuning requires qualified power and work windows.",
         "enabled": true,
         "operator_confirmed": true,
         "measured_wall_watts": measured_wall_watts,

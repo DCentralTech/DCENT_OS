@@ -1117,7 +1117,7 @@ pub fn revoke_session(auth: &mut AuthData, session_id: &str) -> bool {
 /// Resolve the authorization role for a valid bearer token, if any. Returns
 /// `None` when no password is configured or the token does not match an active,
 /// non-idle session.
-fn role_for_token(token: &str) -> Option<SessionRole> {
+pub(crate) fn role_for_token(token: &str) -> Option<SessionRole> {
     let auth_data = load_auth()?;
     session_for_token(&auth_data, token).map(|session| session.role)
 }

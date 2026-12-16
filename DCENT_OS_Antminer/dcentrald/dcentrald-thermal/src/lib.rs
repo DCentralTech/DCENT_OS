@@ -15,6 +15,18 @@
 
 pub mod battery;
 pub mod controller;
+// Cooling-mode profile-switching arbiter ( / R1 tier 2): a pure,
+// HAL-free, tick-driven FSM that re-selects the active preset slug from
+// (declared medium × supervisor thermal class × hydro coolant band),
+// executed by the caller via the existing `ApplySiliconProfile` path.
+// DEFAULT-OFF (`[thermal.cooling_switch].auto_profile_switch = false` ⇒ no
+// arbiter, zero emissions, zero store writes). The cooling MEDIUM stays
+// operator-declared forever: detection signals are structurally demoted to
+// corroboration-only (the tick input carries no detection field), the only
+// automatic medium movement is the fail-safe external-loop → air fallback,
+// and the persisted state carries ONLY the oscillation budget (C8-F10) so a
+// reboot can never resurrect an external-loop posture.
+pub mod cooling_switch;
 pub mod curtailment;
 // Per-chip die-temperature calibration (R-13, BM1362 / am2-s19jpro-zynq).
 // DEFAULT-OFF, fail-safe-to-raw calibration of the on-die ADC against an
@@ -24,13 +36,26 @@ pub mod curtailment;
 // the am2 hybrid supervisor's XADC die read; see `die_calibration.rs`.
 pub mod die_calibration;
 pub mod heater;
-// Immersion / hydro cooling mode (W8 parity gap: DCENT ❌/⚠️ vs LuxOS/VNish ✅).
+/// Round-5 lane L-O (HYDRO-PLATFORM-DESIGN §4.3): `[thermal.hydro]` operator
+/// config + the owner's published snapshot types. Default-OFF, additive-key;
+/// lives here (not common) because dcentrald-common is deliberately
+/// serde-free — see the module docs for the recorded design deviation.
+pub mod hydro_config;
+/// Round-5 lane L-O (HYDRO-PLATFORM-DESIGN §2): the hydro/immersion
+/// cooling-custody platform owner. Pure, HAL-free, no I/O, no clock — the
+/// daemon thermal task drives `tick` at the 5 s cadence and injects a
+/// `HydroSensorSource`; the owner never touches hardware directly (it
+/// emits actions for the existing SafeOff/rail-cut custody chain).
+pub mod hydro_owner;
+// Immersion / hydro cooling mode.
 // EXPLICIT, default-OFF opt-in that bypasses air-fan RAMP behavior for
 // immersion/hydro rigs (no chassis fans) while KEEPING the thermal SAFETY net
 // (still monitors die/chip temp, still fails closed on dangerous/stale temp by
 // cutting hash — never by blasting nonexistent fans). Refuses to activate on a
 // platform that looks air-cooled unless the operator explicitly acknowledges.
 pub mod immersion;
+/// Non-overridable liquid loop monitor and hash-cut policy.
+pub mod liquid;
 // Off-grid battery telemetry consumes `dcentrald_hal::adc::AdcReading`, so it is
 // the only module gated behind the `hal` feature (default-on). Pure thermal logic
 // (controller/supervisor/profiles/battery/curtailment/heater) stays HAL-free

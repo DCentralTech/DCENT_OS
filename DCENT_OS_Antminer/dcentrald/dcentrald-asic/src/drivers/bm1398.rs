@@ -57,6 +57,20 @@ use super::bm139x;
 /// BM1398 chip ID.
 pub const CHIP_ID: u16 = 0x1398;
 
+/// Raw BM1398 chip address field from the big-endian nonce word: nonce bits
+/// `[23:16]` (`BYTE2` in the stock source), divided by the chain address
+/// interval by the caller. Corpus evidence (adjudication
+///  §9 "Adjudication (2026-10-11)"`):
+/// the held S19 Pro (NBP1901, BM1398) stock bmminer `bitmain_c5_scanhash`
+/// computes `which_asic_nonce = (uint8)(BYTE2(nonce3) / asic_addr_interval)`
+/// (`get_voltage_status@0x51978`, divisor from the `"asic_addr_interval"`
+/// config key). Its core field is nonce bits `[15:8]` (`HIBYTE`, stock
+/// `get_high_byte@0x51970`). NOT the S17-era `[21:14]` law (BM1396/97) and
+/// NOT the S19j+/S21 `[24:17]` law (BM1362/66/68/70).
+pub const fn bm1398_chip_addr_from_nonce(nonce: u32) -> u8 {
+    ((nonce >> 16) & 0xFF) as u8
+}
+
 /// BM1398 default chips per chain (S19 Pro).
 /// S19 Pro has 114 chips per chain (3 chains = 342 chips total).
 /// S19 (non-Pro) has 76 chips. MinerProfile overrides this at runtime.
@@ -142,16 +156,20 @@ pub mod regs {
 /// Returns (reg_value, actual_freq_mhz, fb_div, ref_div, postdiv1, postdiv2).
 fn bm1398_pll_calc(target_mhz: u16) -> (u32, u16, u16, u8, u8, u8) {
     // G19 R2: nearest pure-admitted discrete only (no invent-525 outside envelope).
-    let (sol, div) = dcentrald_common::resolve_bm1398_pll_nearest_admitted(target_mhz)
-        .expect("BM1398 discrete list always contains admitted mining freqs");
-    (
-        sol.register_value,
-        sol.actual_freq_mhz,
-        div.fb_div,
-        div.ref_div,
-        div.post_div1,
-        div.post_div2,
-    )
+    // Fallback tuple is the exact 50 MHz safe-floor admitted BM1398 PLL0
+    // solution (fb=168, ref=2, VCO=2100 MHz, post1=7, post2=6 -> 50 MHz).
+    dcentrald_common::resolve_bm1398_pll_nearest_admitted(target_mhz)
+        .map(|(sol, div)| {
+            (
+                sol.register_value,
+                sol.actual_freq_mhz,
+                div.fb_div,
+                div.ref_div,
+                div.post_div1,
+                div.post_div2,
+            )
+        })
+        .unwrap_or((0x40A8_0276, 50, 168, 2, 7, 6))
 }
 
 /// Get the sorted list of discrete PLL frequencies the BM1398 can generate (MHz).
@@ -491,14 +509,23 @@ impl ChipDriver for Bm1398Driver {
         tracing::info!("Steps 5-6: SKIP PLL3+FastUART (staying at 115200, default 25MHz CLKI)");
 
         // --- Step 7: Set Ticket Mask (difficulty filter) ---
-        let mask = self.ticket_mask(256);
+        // M-01: engine default difficulty 256 (MinerProfile SSOT), resolvable
+        // by the adaptive share-difficulty policy (default OFF = 256
+        // byte-identical).
+        let ticket_difficulty = dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+            &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+            MinerProfile::for_chip(CHIP_ID)
+                .map(|profile| profile.hardware_difficulty)
+                .unwrap_or(dcentrald_common::ticket_mask::BM1398_DEFAULT_TICKET_DIFFICULTY),
+        );
+        let mask = self.ticket_mask(ticket_difficulty);
         let (w0, w1) = fifo_bm1398_write_reg_bcast(regs::TICKET_MASK, mask);
         tracing::info!(
             reg = format_args!("0x{:02X}", regs::TICKET_MASK),
             mask = format_args!("0x{:08X}", mask),
             "TicketMask write -- difficulty {} (only 1 in {} hashes reported)",
-            mask + 1,
-            mask + 1,
+            ticket_difficulty,
+            ticket_difficulty,
         );
         chain.write_cmd(w0);
         chain.write_cmd(w1);
@@ -982,8 +1009,21 @@ impl ChipDriver for Bm1398Driver {
                 ))
             })?;
 
-        // BM1398 chip address in nonce bits [24:17] (8 bits).
-        let chip_addr = ((nonce >> 17) & 0xFF) as u8;
+        // BM1398 chip address in nonce bits [23:16] (8 bits) — the S19/S19 Pro
+        // law, corrected 2026-10-11 (this code previously read the
+        // S19j/S21-generation `[24:17]` field). Verified corpus evidence: the
+        // held S19 Pro (NBP1901, BM1398, 114 ASICs) stock bmminer
+        // `bitmain_c5_scanhash` attributes every validated share via
+        // `which_asic_nonce = (uint8)(BYTE2(nonce3) / asic_addr_interval)` and
+        // `which_core_nonce = HIBYTE(nonce3)` (`get_voltage_status@0x51978` /
+        // `get_high_byte@0x51970`; the divisor global is initialized from the
+        // literal config key `"asic_addr_interval"`;
+        // ).
+        // BYTE2 = nonce bits [23:16]; HIBYTE = nonce bits [15:8] (the core
+        // field is NOT decoded into NonceResult). Full adjudication with the
+        // per-generation table:
+        //  §9 "Adjudication (2026-10-11)"`.
+        let chip_addr = bm1398_chip_addr_from_nonce(nonce);
 
         Ok(NonceResult {
             nonce,
@@ -1021,6 +1061,15 @@ impl ChipDriver for Bm1398Driver {
             dcentrald_common::TicketMaskEncoding::BitReversed,
             difficulty,
         )
+    }
+
+    fn write_runtime_ticket_mask(&self, chain: &mut FpgaChain, mask: u32) -> Result<()> {
+        // M-01 adaptive policy hook: same FIFO broadcast write class
+        // init_chain's Step 7 uses.
+        let (w0, w1) = fifo_bm1398_write_reg_bcast(regs::TICKET_MASK, mask);
+        chain.write_cmd(w0);
+        chain.write_cmd(w1);
+        Ok(())
     }
 
     fn pll_params(&self, freq_mhz: u16) -> PllConfig {
@@ -1203,5 +1252,76 @@ mod tests {
             "cold-boot WORK_TIME (4 ms) must NOT equal inherited-CTRL WORK_TIME (8 ms)"
         );
         assert_eq!(inherited_8ms, 0x8DC8D, "8-midstate WORK_TIME drifted");
+    }
+}
+
+#[cfg(test)]
+mod s19_pro_nonce_field_tests {
+    //! Constant-regression pins for the BM1398 nonce field law, corrected
+    //! 2026-10-11 (lane `prod-ready/bm1397-decode-20261011`). Evidence: the
+    //! held S19 Pro (NBP1901 hashboard, BM1398, 114 ASICs —
+    //! ) stock bmminer:
+    //! `bitmain_c5_scanhash` attributes every validated share with
+    //! `which_asic_nonce = (uint8)(BYTE2(nonce3) / asic_addr_interval)` and
+    //! `which_core_nonce = HIBYTE(nonce3)`
+    //! (`get_voltage_status@0x51978` / `get_high_byte@0x51970`; the divisor
+    //! global is loaded from the literal config key `"asic_addr_interval"`) —
+    //! .
+    //! In IDA macro semantics BYTE2 = nonce bits **[23:16]**, HIBYTE = bits
+    //! **[15:8]** (calibrated in-corpus against the S9k `nonce_calc`
+    //! HIBYTE/chip-field decode). Adjudication:
+    //!  §9 "Adjudication (2026-10-11)"`.
+    use super::*;
+
+    /// The chip byte is `BYTE2(nonce)` = bits [23:16]; bits [31:24] (free)
+    /// and bits [15:8] (the stock core field) must not leak in. The pin also
+    /// proves the retired `[24:17]` (S19j/S21) window disagrees on the same
+    /// vector, so it can never pass vacuously.
+    #[test]
+    fn bm1398_chip_field_is_s19_pro_byte2() {
+        let nonce = (0xABu32 << 24) | (0xE2u32 << 16) | (0x37u32 << 8) | 0x5A;
+        assert_eq!(
+            bm1398_chip_addr_from_nonce(nonce),
+            0xE2,
+            "chip field must read nonce bits [23:16] (stock BYTE2)"
+        );
+        // Stock core field (documented; NOT decoded into NonceResult):
+        assert_eq!(((nonce >> 8) & 0xFF) as u8, 0x37, "HIBYTE core field");
+        // The old wrong [24:17] window reads different bits on this vector.
+        assert_ne!(((nonce >> 17) & 0xFF) as u8, 0xE2);
+        // And it is not the S17-era [21:14] field either.
+        assert_ne!(((nonce >> 14) & 0xFF) as u8, 0xE2);
+        // Boundary values of the 8-bit field.
+        assert_eq!(bm1398_chip_addr_from_nonce(0x0000_FFFF), 0x00);
+        assert_eq!(bm1398_chip_addr_from_nonce(0x00FF_FFFF), 0xFF);
+    }
+
+    /// Division law through the generation-shared SSOT helper for both held
+    /// BM1398 populations: S19 Pro 114 ASICs -> interval 2 (max address 226),
+    /// S19 classic 76 ASICs -> interval 3 (`board_desc` NBS1902 profile).
+    #[test]
+    fn bm1398_chip_index_division_matches_both_populations() {
+        use crate::drivers::bm139x::chip_index_for_addr_interval;
+        assert_eq!(chip_index_for_addr_interval(0xE2, 2), Some(113), "226/2 last S19 Pro chip");
+        assert_eq!(chip_index_for_addr_interval(0xE2, 3), Some(75), "226/3 = last 76-chip ordinal 75");
+        assert_eq!(chip_index_for_addr_interval(0, 2), Some(0));
+        assert_eq!(chip_index_for_addr_interval(0xE2, 0), None, "zero interval fails safe");
+    }
+
+    /// End-to-end `decode_nonce_with_context`: `chip_index` carries the RAW
+    /// wire address (caller divides via `LinearAddressPlan::dense_index`),
+    /// work-id decode untouched by the field correction.
+    #[test]
+    fn bm1398_decode_nonce_with_context_returns_raw_byte2_address() {
+        let driver = Bm1398Driver::new();
+        let nonce = (0xABu32 << 24) | (0xE2u32 << 16) | (0x37u32 << 8) | 0x5A;
+        let w1 = (0x0157u32 << 8) | 0x5a;
+        let res = driver
+            .decode_nonce_with_context(&[nonce, w1], FpgaNonceDecodeContext::try_new(2).unwrap())
+            .expect("four-midstate context decode");
+        assert_eq!(res.nonce, nonce);
+        assert_eq!(res.chip_index, 0xE2, "raw BYTE2 wire address");
+        assert_eq!(res.work_id, 0x55, "work-id decode unchanged");
+        assert_eq!(res.midstate_idx, 3, "midstate decode unchanged");
     }
 }

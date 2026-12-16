@@ -32,7 +32,7 @@
 //!
 //! ## References
 //!
-//!
+//! -
 //! - Memory: ,
 //!   ,
 
@@ -998,6 +998,11 @@ pub struct BeagleBonePlatform {
 }
 
 impl BeagleBonePlatform {
+    /// Open the same fan owner with access to individually qualified tach slots.
+    pub fn open_fan_with_tach_slots(&self) -> Result<Box<dyn BeagleBoneFanAccess>> {
+        Ok(Box::new(BeagleBoneFan::new()?))
+    }
+
     /// Create a new BeagleBone platform.
     ///
     /// **Side-effect-free apart from a `tracing` line.** No GPIO export, no
@@ -1381,7 +1386,7 @@ impl Platform for BeagleBonePlatform {
     }
 
     fn open_fan(&self) -> Result<Box<dyn FanAccess>> {
-        Ok(Box::new(BeagleBoneFan::new()?))
+        Ok(self.open_fan_with_tach_slots()?)
     }
 
     fn open_gpio(&self) -> Result<Box<dyn GpioAccess>> {
@@ -1413,7 +1418,7 @@ impl Platform for BeagleBonePlatform {
         //   in lockstep is out of B2 scope. The platform-layer parts
         //   (subtype detection, runtime probe, classification cache,
         //   `voltage_controller()` accessor, EEPROM denylist) ARE in
-        //   place and ready for the daemon-side wiring agent.
+        //   place and ready for daemon-side wiring.
         self.config.voltage_controller
     }
 }
@@ -1588,6 +1593,28 @@ impl BeagleBoneFan {
     }
 }
 
+/// Current per-slot motion evidence from the BeagleBone tach sampler.
+pub trait BeagleBoneFanAccess: FanAccess {
+    /// Publication sequence and measured RPM, including zero, by physical slot.
+    /// Consumers can detect a stalled sampler even if its last values were positive.
+    fn observed_slot_rpms(&self) -> (u32, [Option<u32>; 4]);
+}
+
+impl BeagleBoneFanAccess for BeagleBoneFan {
+    fn observed_slot_rpms(&self) -> (u32, [Option<u32>; 4]) {
+        let first = self.tach.state.window.load(Ordering::Acquire);
+        let slots = self.tach.read_per_fan_observations()
+            .map(|slot| slot.available.then_some(slot.rpm));
+        // Keep the slot loads inside the two sequence reads on weakly ordered ARM.
+        std::sync::atomic::fence(Ordering::Acquire);
+        let last = self.tach.state.window.load(Ordering::Relaxed);
+        if first != last || last % 2 != 0 {
+            return (last, [None; 4]);
+        }
+        (last, slots)
+    }
+}
+
 impl FanAccess for BeagleBoneFan {
     fn set_speed(&self, pwm: u8) {
         if let Err(error) = self.set_speed_checked(pwm) {
@@ -1735,6 +1762,9 @@ struct BeagleBoneFanTachObservation {
 /// deliberately kept out of this `Arc` so cloning sampling state cannot detach
 /// or extend the thread lifetime.
 struct BeagleBoneFanTachState {
+    // Odd during publication. Each completed measurement window advances the
+    // even sequence, including windows whose RPMs are numerically unchanged.
+    window: AtomicU32,
     observations: [AtomicU32; 4],
 }
 
@@ -1744,6 +1774,7 @@ impl BeagleBoneFanTachState {
 
     fn new() -> Self {
         Self {
+            window: AtomicU32::new(0),
             observations: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -1970,6 +2001,7 @@ impl BeagleBoneFanTach {
             let sample_window_start = window_start.get_or_insert_with(Instant::now);
             if sample_window_start.elapsed() >= FAN_TACH_WINDOW {
                 let elapsed_ms = sample_window_start.elapsed().as_millis().max(1) as u32;
+                state.window.fetch_add(1, Ordering::AcqRel);
                 for (idx, pulse_count) in pulse_counts.iter_mut().enumerate() {
                     let available = valid_since[idx]
                         .is_some_and(|since| since.elapsed() >= FAN_TACH_WINDOW)
@@ -1982,6 +2014,7 @@ impl BeagleBoneFanTach {
                     state.store_observation(idx, available, rpm);
                     *pulse_count = 0;
                 }
+                state.window.fetch_add(1, Ordering::Release);
                 window_start = Some(Instant::now());
             }
 
@@ -2594,9 +2627,18 @@ mod tests {
             ]),
         };
 
+        let first = std::cell::Cell::new(None);
         assert!(wait_for_condition(
             FAN_TACH_WINDOW + Duration::from_millis(500),
-            || fan.tach.read_per_fan_observations()[0].available
+            || {
+                let (window, slots) = fan.observed_slot_rpms();
+                if fan.tach.read_per_fan_observations()[0].available
+                    && slots == [Some(0), None, None, None]
+                {
+                    first.set(Some(window));
+                }
+                first.get().is_some()
+            }
         ));
         assert!(
             !fan.tach_available(),
@@ -2608,6 +2650,11 @@ mod tests {
             "one observable fan must not mask three unavailable fans"
         );
         assert_eq!(fan.get_per_fan_rpm(), vec![(0, 0), (1, 0), (2, 0), (3, 0)]);
+        let window = first.get().unwrap();
+        assert!(wait_for_condition(FAN_TACH_WINDOW + Duration::from_millis(500), || {
+            let (next, slots) = fan.observed_slot_rpms();
+            next != window && slots == [Some(0), None, None, None]
+        }));
         drop(fan);
         fs::remove_dir_all(root).expect("remove tach fixture");
     }

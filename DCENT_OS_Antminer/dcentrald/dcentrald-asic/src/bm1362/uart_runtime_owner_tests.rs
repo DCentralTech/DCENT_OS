@@ -41,6 +41,38 @@ fn cancelled_and_timed_out_close_retains_actual_task_and_never_restarts_owner_dr
         assert_eq!(actual.started_at, close.started_at);
         assert_eq!(actual.owner_drop_returned_at, close.owner_drop_returned_at);
         assert!(actual.caller_joined_at.is_some());
+
+        // WP-37 (F18): missing close record at join must permanently fence
+        // without panicking, must not fabricate a successful close proof, and
+        // must never restart owner drop.
+        let (mut runtime, _master, _slave) = pty();
+        runtime.execute(UartRequest::Hold, due()).await.unwrap();
+        let gate = Gate::new();
+        let _release = Release(gate.clone());
+        let worker_gate = gate.clone();
+        let mut pending = Box::pin(runtime.close_with(due(), move || worker_gate.wait()));
+        tokio::select! {
+            _ = &mut pending => panic!("close caller returned while deliberately retained"),
+            _ = gate.wait_entered() => {},
+        }
+        drop(pending);
+        lock(&runtime.state, &runtime.stop).close = None;
+        gate.release();
+        assert!(
+            !runtime.close_until(due()).await,
+            "missing close record must never certify successful close"
+        );
+        let fenced = runtime.snapshot();
+        assert!(fenced.dispatch.permanently_stopped);
+        assert!(fenced
+            .stopped_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("close record missing")));
+        assert!(fenced.close.is_none());
+        assert!(
+            !runtime.close_until(due()).await,
+            "fenced missing-owner close must not restart owner drop"
+        );
     });
 }
 
@@ -235,6 +267,31 @@ fn returned_record_is_not_promoted_until_the_retained_actual_task_joins() {
         assert!(!state.caller_pending);
         let record = state.last_complete.unwrap();
         assert!(record.returned_at.unwrap() <= record.joined_at.unwrap());
+        assert!(runtime.close_until(due()).await);
+
+        // WP-37 (F18): missing latest record at join must permanently fence
+        // without panicking and must not promote a new last_complete record.
+        let (mut runtime, _master, _slave) = pty();
+        let gate = Gate::new();
+        let _release = Release(gate.clone());
+        let worker_gate = gate.clone();
+        let deadline = due();
+        runtime
+            .start_with(UartRequest::Hold, deadline, perform, move || {
+                worker_gate.wait()
+            })
+            .unwrap();
+        gate.wait_entered().await;
+        lock(&runtime.state, &runtime.stop).latest = None;
+        gate.release();
+        assert!(runtime.join_until(deadline, true).await);
+        let fenced = runtime.snapshot();
+        assert!(fenced.dispatch.permanently_stopped);
+        assert!(fenced.last_complete.is_none());
+        assert!(fenced
+            .stopped_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("caller record missing")));
         assert!(runtime.close_until(due()).await);
     });
 }

@@ -1,0 +1,2 @@
+board:am2-s19j
+env:firmware=2

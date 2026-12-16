@@ -116,8 +116,6 @@ pub const HDR_INACTIVE_ALL: u8 = 0x53;
 pub const VIL_LEN_SHORT: u8 = 5;
 pub const CRC5_POLY: u8 = 0x05;
 pub const CRC5_INIT: u8 = 0x1F;
-pub const CRC5_SHORT_BITS: u32 = 27;
-pub const ISSUE2_BC_WORD0: u32 = 0x4205_781C;
 
 pub const FPGA_BC_WRITE: u32 = 0x0C0;
 pub const FPGA_BC_BUF0: u32 = 0x0C4;
@@ -138,7 +136,6 @@ pub enum S9SeGauntletError {
     AliasedToAm1S15,
     ChipIdNot1393 { observed: u16 },
     TreatedAsBm1387,
-    MiningDefaultOn,
     InstallNotDenied,
     ActiveTransport { observed: String },
     WorkEngineNotManagementOnly,
@@ -177,25 +174,10 @@ pub fn admit_s9se_last_chip_addr(addr: u8) -> Result<(), S9SeGauntletError> {
     Ok(())
 }
 
+/// Check that the VIL builder reproduces the reported Issue #2 words (FU-49).
 pub fn admit_s9se_issue2_crc5_capture() -> Result<(), S9SeGauntletError> {
-    let frame = [
-        (ISSUE2_BC_WORD0 >> 24) as u8,
-        (ISSUE2_BC_WORD0 >> 16) as u8,
-        (ISSUE2_BC_WORD0 >> 8) as u8,
-        ISSUE2_BC_WORD0 as u8,
-    ];
-    if frame[0] != HDR_READ_SINGLE || frame[1] != VIL_LEN_SHORT {
-        return Err(S9SeGauntletError::Crc5Mismatch);
-    }
-    // Preserve the historical short-frame CRC capture at address 0x78. It
-    // does not identify the last populated ASIC in the production address plan.
-    if frame[2] != crate::s9se_enum::S9SE_LAST_CHIP_ADDR_CAPTURED {
-        return Err(S9SeGauntletError::Crc5Mismatch);
-    }
-    if s9se_crc5_bits(&frame[..3], CRC5_SHORT_BITS) != frame[3] {
-        return Err(S9SeGauntletError::Crc5Mismatch);
-    }
-    Ok(())
+    crate::s9se_vil::admit_issue2_captured_short_frame()
+        .map_err(|_| S9SeGauntletError::Crc5Mismatch)
 }
 
 pub fn refuse_fpga_offset_as_uart_opcode(byte: u8) -> Result<(), S9SeGauntletError> {
@@ -265,17 +247,12 @@ pub fn admit_s9se_board_desc_fail_closed(d: &BoardDesc) -> Result<(), S9SeGauntl
             observed: d.asic_protocol.to_chip_id().unwrap_or(0),
         });
     }
-    if d.mining_default_enabled {
-        return Err(S9SeGauntletError::MiningDefaultOn);
-    }
-    // C43-native refresh (2026-09): the row owns the exact stock-FPGA BM1393
-    // composition (its independently pinned C43 fabric), so the old
-    // transport-None / management-only park is stale. Fail-closed now means:
-    // the exact C43 lane, install authorization still Denied (only the
-    // removable-media facet is LabOnly), and the generic protocol admit must
+    // C43-native refresh + v0.11.0 PublicBeta promotion: the row owns the exact
+    // stock-FPGA BM1393 composition (its independently pinned C43 fabric) with
+    // PublicBeta install authorization, while the generic protocol admit must
     // still refuse the fabric.
-    if d.public_beta_install()
-        || d.enablement.install_authorization != InstallAuthorization::Denied
+    if !d.public_beta_install()
+        || d.enablement.install_authorization != InstallAuthorization::PublicBeta
     {
         return Err(S9SeGauntletError::InstallNotDenied);
     }
@@ -871,9 +848,8 @@ mod tests {
     use super::*;
     use crate::board_desc::BoardDesc;
     use crate::s9se_cooling::supervisor_tach_available_for_target;
-    use crate::s9se_vil::{
-        admit_issue2_captured_short_frame, pack_chain_inactive_vil, pack_read_single_nonvil,
-    };
+    use crate::s9se_regs::pack_read_vil;
+    use crate::s9se_vil::{admit_issue2_captured_short_frame, pack_chain_inactive_vil};
 
     #[test]
     fn wave0_issue2_crc5_and_geometry() {
@@ -882,6 +858,7 @@ mod tests {
         assert!(admit_s9se_last_chip_addr(0x7A).is_err());
         admit_s9se_open_core_geometry().unwrap();
         assert_eq!(S9SE_CORES_PER_CHIP, 208);
+        assert_eq!(0x78 / S9SE_ADDR_INTERVAL, 30);
         assert_eq!(s9se_crc5_bits(&[0x42, 0x05, 0x78], 24), 0x11);
     }
 
@@ -954,9 +931,15 @@ mod tests {
     #[test]
     fn wave2_vil_frames_match_issue2_and_stock() {
         admit_issue2_captured_short_frame().unwrap();
-        assert_eq!(pack_read_single_nonvil(0x78), [0x42, 0x05, 0x78, 0x1C]);
+        assert_eq!(
+            pack_read_vil(0x78, 0x1c, false),
+            [0x42, 0x05, 0x78, 0x1c, 0]
+        );
+        let [cmd, len, addr, ..] = crate::s9se_vil::ISSUE2_CAPTURED_REGISTER_READ;
+        let short_crc = s9se_crc5_bits(&[cmd, len, addr], 27);
+        assert_eq!(short_crc, 0x1C);
+        assert_eq!([cmd, len, addr, short_crc], [0x42, 0x05, 0x78, 0x1C]);
         assert_eq!(pack_chain_inactive_vil()[0], 0x53);
-        assert_eq!(s9se_crc5_bits(&[0x42, 0x05, 0x78], CRC5_SHORT_BITS), 0x1C);
     }
 
     #[test]

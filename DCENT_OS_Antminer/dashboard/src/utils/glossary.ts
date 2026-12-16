@@ -1,5 +1,5 @@
 /* ────────────────────────────────────────────────────────────────────────────
- * DCENT_OS — Canonical plain-language glossary  ( / Agent F1, 2026-05-17)
+ * DCENT_OS — Canonical plain-language glossary (2026-05-17)
  *
  * THE single source of truth for every hover explanation in the dashboard.
  * Centralising honest definitions here means the Tooltip primitive REINFORCES
@@ -7,8 +7,8 @@
  *
  * Truth-contracts encoded here (NEVER soften these for aesthetics — Wave
  * 9D/9E/9F/9G/9H/9J/9K + W11/W13 +  W2):
- *   - connecting ≠ connected ≠ mining-capable        ()
- *   - pool-target-difficulty ≠ achieved-difficulty   ()
+ *   - connecting ≠ connected ≠ mining-capable        
+ *   - pool-target-difficulty ≠ achieved-difficulty   
  *   - "lucky" = achieved ≥ 4× pool target            (LUCKY_THRESHOLD = 4)
  *   - staged ≠ written ≠ flashed ≠ booted            (Wave 9D7/9D8/W2)
  *   - scheduled ≠ booted                             (Wave 9D8)
@@ -17,7 +17,7 @@
  *   - autotuner never claims convergence w/o evidence (W3 finish)
  *   - cut hash power before raising fan noise         (quiet-home posture)
  *
- * Phase-3 agents: call `glossary('hashrate_local_vs_pool')` to get the text,
+ * Phase-engineering review: call `glossary('hashrate_local_vs_pool')` to get the text,
  * or `<InfoDot term="hashrate_local_vs_pool" />` / `[data-tooltip]` to render
  * it. Add a new key here (not an inline string) when you need a new explainer.
  * ──────────────────────────────────────────────────────────────────────────── */
@@ -50,7 +50,7 @@ export interface GlossaryEntry {
   tag?: GlossaryTag;
 }
 
-/* The registry. Keys are stable string IDs Phase-3 agents reference. */
+/* The registry. Keys are stable string IDs Phase-engineering review reference. */
 export const GLOSSARY = {
   /* ── Hashrate / mining basics ─────────────────────────────────────────── */
   hashrate_local: {
@@ -89,13 +89,9 @@ export const GLOSSARY = {
   efficiency_jth: {
     term: 'Efficiency (J/TH)',
     body:
-      'Joules of electricity spent per trillion hashes — watts ÷ ' +
-      'TH/s. Lower is better. A modern S19-class board lands roughly in the ' +
-      '20–35 J/TH range depending on tune; the DCENT_OS efficiency ' +
-      'sweet-spot target is around 27.6 J/TH.',
+      'Joules of electricity used per trillion hashes. Divide watts by hashrate in TH/s.',
     note:
-      'Lower J/TH = more Bitcoin work per kWh. The autotuner’s ' +
-      'Efficiency mode optimises toward this, not toward raw hashrate.',
+      'Lower values mean less energy per hash. When power is modeled, efficiency is an estimate.',
     tag: 'shared',
   },
   wall_power: {
@@ -147,9 +143,8 @@ export const GLOSSARY = {
   sv2_fellback: {
     term: 'Stratum V2 → fell back to V1',
     body:
-      'A Stratum V2 connection was attempted but the session is currently ' +
-      'running on Stratum V1 instead. Mining still works; the V2 benefits ' +
-      '(better privacy / job negotiation) are not active right now.',
+      'Stratum V1 is the default. The experimental V2 connection requires explicit opt-in. ' +
+      'A fallback means the current session uses V1.',
   },
 
   /* ── Shares / difficulty ( truth-contract) ─────────────────────── */
@@ -259,9 +254,8 @@ export const GLOSSARY = {
   tuner_mode_efficiency: {
     term: 'Efficiency mode',
     body:
-      'Optimises toward the lowest J/TH (best Bitcoin work per kWh), not the ' +
-      'highest raw hashrate. This is the default posture for a home/space-' +
-      'heater unit.',
+      'Requests less energy per hash. Autotuning ships off by default. ' +
+      'S9 per-chip frequency tuning is an Experimental opt-in.',
   },
   voltage_soft_warn: {
     term: 'Voltage soft-warning',
@@ -480,7 +474,7 @@ export const GLOSSARY = {
   },
 
   /* ════════════════════════════════════════════════════════════════════════
-   *  additions (Agent F6, 2026-05-17 — APPEND-ONLY).
+   *  additions (2026-05-17 — APPEND-ONLY).
    * Formalize the niche inline literals the recon audit (§6) catalogued.
    * Every body is byte-faithful in MEANING to the truthful inline string it
    * replaces — chrome only, never softened. Truth-contracts reinforced:
@@ -587,7 +581,7 @@ export const GLOSSARY = {
       '(kWh × seasonal factor) and is never added to sats.',
     note:
       'BTC value uses the manual price you set; it does not change actual ' +
-      'mining. Donation defaults to 2% and is disableable.',
+      'mining. Donation is off (0%) by default.',
   },
   sats_estimate: {
     term: 'Sats estimate',
@@ -629,7 +623,7 @@ export const GLOSSARY = {
   },
 
   /* ════════════════════════════════════════════════════════════════════════
-   *  additions (Agent 1A, 2026-05-22 — APPEND-ONLY).
+   *  additions (2026-05-22 — APPEND-ONLY).
    * PSU Override wizard step (Loki / bare-APW3 / stock-APW12). Truth-contract
    * reinforced via the SE+DevOps Option B vocabulary: declared-not-autodetect,
    * byte-identical Rust config for loki and bare-apw3, fleet-inventory tag.
@@ -746,7 +740,7 @@ export const GLOSSARY = {
    * docs/design-system/DCENT_DESIGN_LANGUAGE/terminology-lexicon.md.
    *
    * These keys make `glossary.ts` the tagged STRUCTURAL MODEL (TERM-7): each
-   * entry carries the cross-firmware `tag` so a future agent can never silently
+   * entry carries the cross-firmware `tag` so a future maintainer can never silently
    * collapse a `[shared]` word, clone an `[OS-only]` industrial term onto axe,
    * or absorb an `[axe-only]` solo term into OS. Bodies mirror the lexicon's
    * exact truth phrasing — connecting ≠ connected ≠ mining; scheduled ≠ booted;
@@ -768,20 +762,19 @@ export const GLOSSARY = {
   tuner_mode_best_efficiency: {
     term: 'Best Efficiency',
     body:
-      'Find the lowest J/TH sweet spot, typically 60–70% of the max frequency.',
+      'Request less energy per hash when tuning is available.',
     tag: 'shared',
   },
   tuner_mode_target_watts: {
     term: 'Target Watts',
     body:
-      'Hit a power budget and squeeze the best hashrate under that ceiling.',
+      'Save a power budget. Check runtime status to see whether the target was applied.',
     tag: 'shared',
   },
   tuner_mode_target_temp: {
     term: 'Target Temp',
     body:
-      'Keep the chip at a chosen temperature — the autotuner raises frequency ' +
-      'until it is just warm enough.',
+      'Request a chip temperature target on a runtime that supports it.',
     tag: 'shared',
   },
 
@@ -805,7 +798,7 @@ export const GLOSSARY = {
   tuner_preset_advanced_manual: {
     term: 'Advanced Manual',
     body:
-      'OS-only Hacker-tier preset: the operator sets frequency/voltage by hand ' +
+      'OS-only Advanced-mode preset: the operator sets frequency/voltage by hand ' +
       'instead of letting a policy drive them. Part of OS\'s industrial ' +
       'per-chip control surface; not present on axe.',
     tag: 'OS-only',
@@ -1036,7 +1029,7 @@ export const GLOSSARY = {
   },
 
   /* ── Shared-word / different-scope register (TERM §9) — OS scope stated in
-     the body so a future agent can never conflate it with axe\'s scope. ──── */
+     the body so a future maintainer can never conflate it with axe\'s scope. ──── */
   swarm_os_fleet: {
     term: 'Swarm (fleet)',
     body:
@@ -1047,9 +1040,9 @@ export const GLOSSARY = {
     tag: 'OS-only',
   },
   advanced_os_tier: {
-    term: 'Advanced (Hacker tier)',
+    term: 'Advanced (dashboard mode)',
     body:
-      'On DCENT_OS, "Advanced" is the Hacker tool-tier — raw FPGA/register/I²C ' +
+      'On DCENT_OS, "Advanced" is the dashboard mode for advanced tools — raw FPGA/register/I²C ' +
       'access and per-chip control. This is the OS-scoped meaning. On ' +
       'DCENT_axe "Advanced" is just an inline disclosure; the two are not the ' +
       'same surface and must not be merged.',
@@ -1143,13 +1136,13 @@ export const GLOSSARY = {
   appearance_theme: {
     term: 'Appearance (light / dark)',
     body:
-      'Light or dark surface palette. Independent of the Basic / Standard / ' +
+      'Light or dark surface palette. Independent of the Heating / Standard / ' +
       'Advanced operating-mode skins — it only changes surface lightness, not ' +
       'which mode you’re in.',
     note:
       'Saved locally per browser; defaults to dark. Light recolors the ' +
-      'Standard skin and shared chrome; the Advanced (terminal) and Basic ' +
-      '(heater) skins keep their signature palettes by design.',
+      'Standard skin and shared chrome; the Advanced and Heating ' +
+      'skins keep their signature palettes by design.',
     tag: 'OS-only',
   },
 
@@ -1188,12 +1181,28 @@ export const GLOSSARY = {
       'the miner in any way.',
     tag: 'shared',
   },
+  /* ── Qualification receipts (wave 9, W9-D2 G7) — the opt-in trust program.
+     Truth-contract: a PUBLIC key verifies packs, it grants nothing and is
+     never the private half; receipts never feed a control decision. ──────── */
+  telemetry_device_receipt_pubkey: {
+    term: 'Device receipt public key',
+    body:
+      'The PUBLIC half (64 hex characters) of the Ed25519 key your device ' +
+      'generated locally for signing qualification receipts. A receiver uses ' +
+      'it to VERIFY device-signed evidence packs — the same relation as a ' +
+      'Bitcoin address to its spending key.',
+    note:
+      'Sharing this key is safe: it can only verify, never sign. The private ' +
+      'half never leaves the device and no DCENT_OS component ever transmits ' +
+      'either — a pack leaves the miner only by your explicit act.',
+    tag: 'OS-only',
+  },
 } as const satisfies Record<string, GlossaryEntry>;
 
 export type GlossaryKey = keyof typeof GLOSSARY;
 
 /**
- * Resolve a glossary entry. Phase-3 agents: prefer the typed key form
+ * Resolve a glossary entry. Phase-engineering review: prefer the typed key form
  * `glossary('efficiency_jth')`. Returns `undefined` for an unknown key so a
  * caller can fall back to a literal string without throwing.
  */

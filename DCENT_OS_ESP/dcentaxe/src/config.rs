@@ -12,6 +12,10 @@ use dcentaxe_stratum::StratumConfig;
 use dcentaxe_lora::config::MeshConfig;
 use serde::{Deserialize, Serialize};
 
+pub mod axeos_pools {
+    include!("axeos_pools.rs");
+}
+
 fn default_true() -> bool {
     true
 }
@@ -465,16 +469,9 @@ pub fn migrate_config(config: &mut DcentAxeConfig) {
 // "looks odd" shapes: DNS / `connect` is the real authority and over-rejection
 // would lock a legitimate operator value out of provisioning.
 pub fn validate_pool_endpoint(url: &str, port: u16) -> Result<(), String> {
-    if url.trim().is_empty() {
-        return Err("Pool URL is required".to_string());
-    }
-    if port == 0 {
-        return Err("Pool port must be non-zero".to_string());
-    }
-    if dcentaxe_stratum::endpoint_host_from_url(url).is_empty() {
-        return Err("Pool URL has no host (scheme without a hostname)".to_string());
-    }
-    Ok(())
+    dcentaxe_stratum::parse_pool_endpoint(url, port)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // ── CFG-8 — UTF-8-correct percent/`+` URL decoder ────────────────────────────
@@ -566,13 +563,27 @@ const BM1373_VOLTAGES: &[u16] = &[1000, 1050, 1100, 1150];
 // not at the absolute ceiling.
 const Q1373_FREQUENCIES: &[u16] = &[250, 300, 350, 400, 475, 550];
 const Q1373_VOLTAGES: &[u16] = &[980, 1000, 1010, 1030, 1050, 1080];
-// NerdQX (BM1370). Upstream's table starts at 495 MHz / 1085 mV (its eco point)
-// and reaches 1000 MHz / 1350 mV — but ONLY on a board whose TMP451 mux
-// answered. With no mux probe wired yet, the options stop at the clamped
-// 495 MHz / 1150 mV that upstream itself falls back to. Widening this list is
-// gated on the probe, not on a config edit.
+// NerdQX (BM1370). Unverified boots stay clamped to 495 MHz / 1150 mV; once
+// the TMP451 diode mux on GPIO2/GPIO3 @ 0x4C is proven at boot,
+// `NERDQX_VERIFIED_*` unlocks upstream's full 495..1000 MHz / 1085..1350 mV
+// table (default 777 MHz / 1200 mV, 240 W).
 const NERDQX_FREQUENCIES: &[u16] = &[495];
 const NERDQX_VOLTAGES: &[u16] = &[1085, 1120, 1130, 1140, 1150];
+const NERDQX_VERIFIED_FREQUENCIES: &[u16] = &[
+    495, 500, 525, 550, 575, 600, 625, 650, 675, 700, 725, 750, 777, 800, 825, 850, 875, 900, 925,
+    950, 975, 1000,
+];
+const NERDQX_VERIFIED_VOLTAGES: &[u16] = &[
+    1085, 1120, 1130, 1140, 1150, 1160, 1170, 1180, 1190, 1200, 1225, 1250, 1275, 1300, 1325, 1350,
+];
+const NERDQAXE_PP_REV7_FREQUENCIES: &[u16] = &[
+    500, 515, 525, 550, 575, 590, 600, 625, 650, 675, 700, 725, 750, 775, 800, 825, 850, 875, 900,
+    925, 950, 975, 1000,
+];
+const NERDQAXE_PP_REV7_VOLTAGES: &[u16] = &[
+    1120, 1130, 1140, 1150, 1160, 1170, 1180, 1190, 1200, 1210, 1220, 1230, 1240, 1250, 1260, 1270,
+    1280, 1290, 1300,
+];
 // NerdAxe-γ carries its own tables rather than the shared BM1370 pair.
 // `m_asicVoltages` is 1120..=1200 in 10 mV steps, so the shared
 // BM1370_VOLTAGES would offer this board both 1000 mV (below its
@@ -973,6 +984,34 @@ pub struct DcentAxeConfig {
     /// a tachometer; this only scopes WHICH headers the proof is demanded from.
     #[serde(default)]
     pub fans_populated: FanPopulation,
+    /// True once the owner explicitly confirmed or migrated a non-factory pool.
+    #[serde(default)]
+    pub owner_pool_saved: bool,
+    /// Owner-confirmed PCB revision string when distinct from default profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_revision: Option<String>,
+    /// Per-endpoint Stratum V1 legacy version-mask XOR convention overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_xor_pools: Vec<dcentaxe_stratum::submit_version::Endpoint>,
+    /// Operator-confirmed input fuse rating in amperes (0 = board default;
+    /// 1..=19 = Standard15A; >=20 = ConfirmedHighCurrent).
+    #[serde(default)]
+    pub fuse_rated_amps: u8,
+    /// Un-metered AiO pump/accessory headroom in watts subtracted from the
+    /// dynamic fused input-power budget.
+    #[serde(default)]
+    pub aio_headroom_w: f32,
+    /// Runtime-only: set at boot when NerdQX TMP451 diode mux answers on I2C.
+    #[serde(skip)]
+    pub nerdqx_tmp451_verified: bool,
+    /// Runtime-only: set at boot when NerdQAxe++ Rev 7 dual-TPS546 answers at 0x24.
+    #[serde(skip)]
+    pub nerdqaxe_pp_rev7: bool,
+    /// Runtime-only redacted reason why a migrated AxeOS config must enter
+    /// owner setup before mining (e.g. factory worker, unsupported TLS pool,
+    /// corrupt selector, or unverified flash write). Never persisted in NVS.
+    #[serde(skip)]
+    pub migration_setup_reason: Option<String>,
 }
 
 fn default_mqtt_port() -> u16 {
@@ -1386,10 +1425,47 @@ pub struct BoardProfileResolution {
     pub mining_allowed_without_lab_bypass: bool,
 }
 
+/// Owner fields shared by the captive portal's JSON and form submissions.
+pub fn provisioning_pool_json(json: &serde_json::Value) -> Result<(String, String), String> {
+    let field = |a: &str, b: &str| match json.get(a).or_else(|| json.get(b)) {
+        Some(value) => value
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("{a} must be text")),
+        None => Ok(String::new()),
+    };
+    Ok((
+        field("pool_url", "stratumURL")?,
+        field("worker", "stratumUser")?,
+    ))
+}
+
+pub fn provisioning_pool_form(body: &str) -> (String, String) {
+    let (mut url, mut worker) = (String::new(), String::new());
+    for (key, value) in body.split('&').filter_map(|p| p.split_once('=')) {
+        match key {
+            "pool_url" | "stratumURL" => url = url_decode(value),
+            "worker" | "stratumUser" => worker = url_decode(value),
+            _ => {}
+        }
+    }
+    (url, worker)
+}
+
+pub fn owner_pool_ready(url: &str, port: u16, worker: &str) -> bool {
+    !axeos_pools::is_reserved_factory_worker(worker) && validate_pool_endpoint(url, port).is_ok()
+}
+
 impl DcentAxeConfig {
     /// Returns true if this config has WiFi credentials set.
     pub fn is_configured(&self) -> bool {
         !self.wifi_ssid.is_empty()
+    }
+
+    /// True when the loaded configuration is eligible for normal configured
+    /// boot (WiFi configured and no unresolved migration/owner-pool setup gate).
+    pub fn is_ready_for_configured_boot(&self) -> bool {
+        self.is_configured() && self.migration_setup_reason.is_none()
     }
 
     /// Parse the board model string into a BitAxeModel.
@@ -1489,7 +1565,8 @@ impl DcentAxeConfig {
 
     pub fn support_status(&self) -> &'static str {
         if self.board_identity_recognized() {
-            self.board_config().model.support_status()
+            let board = self.board_config();
+            if board.ds4432u_declared() { "experimental" } else { board.model.support_status() }
         } else {
             "unknown"
         }
@@ -1515,6 +1592,16 @@ impl DcentAxeConfig {
         }
         if self.asic_count > 0 {
             board.asic_count = self.asic_count;
+        }
+        if self.nerdqx_tmp451_verified && board.model == BitAxeModel::NerdQX {
+            board.apply_nerdqx_tmp451_identity(true);
+        }
+        if self.nerdqaxe_pp_rev7 && board.model == BitAxeModel::NerdQaxePP {
+            board.board_version = "502".to_string();
+            board.power_controller = dcentaxe_hal::board::PowerControllerKind::Tps546;
+            board.voltage_domains = 2;
+            board.default_voltage_mv = 1200;
+            board.power_consumption_target_w = 120;
         }
         self.apply_hardware_override_if_unrecognized(&mut board, "board_config");
         // XPSAFE-8: fan POPULATION is per-unit physical truth, not row topology,
@@ -1773,9 +1860,72 @@ impl DcentAxeConfig {
         self.board_config().asic_count
     }
 
+    /// Derive the effective input-fuse rating for TPS5364x dynamic power
+    /// interlocks: honors explicit operator confirmation (`fuse_rated_amps`),
+    /// otherwise selects the board-appropriate default rating so 240-350 W
+    /// Nerd boards are not falsely killed at 180 W by a hardcoded 15 A limit.
+    pub fn effective_fuse_rating(&self, board: &BoardConfig) -> dcentaxe_hal::safety::FuseRating {
+        use dcentaxe_hal::safety::FuseRating;
+        if self.fuse_rated_amps >= dcentaxe_hal::safety::FUSE_CONFIRMED_HIGH_MIN_AMPS {
+            return FuseRating::ConfirmedHighCurrent {
+                rated_amps: self.fuse_rated_amps,
+            };
+        }
+        if self.fuse_rated_amps > 0 {
+            return FuseRating::Standard15A;
+        }
+        match board.model {
+            BitAxeModel::NerdEko => FuseRating::ConfirmedHighCurrent { rated_amps: 35 },
+            BitAxeModel::NerdOctaxeGamma | BitAxeModel::NerdHaxeGamma => {
+                FuseRating::ConfirmedHighCurrent { rated_amps: 30 }
+            }
+            BitAxeModel::NerdQX => FuseRating::ConfirmedHighCurrent { rated_amps: 25 },
+            _ => FuseRating::Standard15A,
+        }
+    }
+
+    /// Stock ASIC settings reflecting runtime-verified NerdQX / NerdQAxe++ Rev 7 identities.
+    pub fn effective_stock_asic_settings(&self, model: BitAxeModel) -> StockAsicSettings {
+        if self.nerdqx_tmp451_verified && model == BitAxeModel::NerdQX {
+            return StockAsicSettings {
+                default_frequency: 777,
+                frequency_options: NERDQX_VERIFIED_FREQUENCIES,
+                default_voltage_mv: 1200,
+                voltage_options: NERDQX_VERIFIED_VOLTAGES,
+            };
+        }
+        if self.nerdqaxe_pp_rev7 && model == BitAxeModel::NerdQaxePP {
+            return StockAsicSettings {
+                default_frequency: 600,
+                frequency_options: NERDQAXE_PP_REV7_FREQUENCIES,
+                default_voltage_mv: 1200,
+                voltage_options: NERDQAXE_PP_REV7_VOLTAGES,
+            };
+        }
+        stock_asic_settings(model)
+    }
+
     /// Get safe power limits based on overclock mode.
     pub fn power_limits(&self) -> PowerLimits {
         let model = self.board_config().model;
+        if self.nerdqx_tmp451_verified && model == BitAxeModel::NerdQX {
+            return PowerLimits {
+                max_power_w: 240.0,
+                max_current_a: 20.0,
+                max_frequency: if self.overclock_enabled { 1250.0 } else { 1000.0 },
+                default_frequency: 777.0,
+                max_voltage_mv: if self.overclock_enabled { 1375 } else { 1350 },
+            };
+        }
+        if self.nerdqaxe_pp_rev7 && model == BitAxeModel::NerdQaxePP {
+            return PowerLimits {
+                max_power_w: 120.0,
+                max_current_a: 10.0,
+                max_frequency: if self.overclock_enabled { 1000.0 } else { 800.0 },
+                default_frequency: 600.0,
+                max_voltage_mv: if self.overclock_enabled { 1300 } else { 1250 },
+            };
+        }
         if self.overclock_enabled {
             PowerLimits::overclock(model)
         } else {
@@ -1790,7 +1940,7 @@ impl DcentAxeConfig {
         surface: ControlSurface,
     ) -> QualifiedOperatingPoint {
         let board = self.board_config();
-        let stock = stock_asic_settings(board.model);
+        let stock = self.effective_stock_asic_settings(board.model);
         let limits = self.power_limits();
         let mut min_frequency = stock.frequency_options.iter().copied().min().unwrap_or(50) as f32;
         let mut max_frequency = limits.max_frequency.min(
@@ -1818,9 +1968,12 @@ impl DcentAxeConfig {
                 .unwrap_or(limits.max_voltage_mv),
         );
 
-        // Gamma Turbo is qualified in live testing at 625 MHz / 1150 mV in
-        // safe mode. Keep higher voltages behind explicit overclock mode.
-        if board.model == BitAxeModel::GammaTurbo && !self.overclock_enabled {
+        // Gamma Turbo and GT Touch are electrically identical 2x BM1370 12V boards
+        // qualified in live testing at 625 MHz / 1150 mV in safe mode. Keep higher
+        // voltages behind explicit overclock mode on BOTH variants.
+        if matches!(board.model, BitAxeModel::GammaTurbo | BitAxeModel::GtTouch)
+            && !self.overclock_enabled
+        {
             max_voltage_mv = max_voltage_mv.min(board.default_voltage_mv);
         }
 
@@ -1941,7 +2094,11 @@ impl Default for DcentAxeConfig {
         Self {
             wifi_ssid: String::new(),
             wifi_password: String::new(),
-            stratum: StratumConfig::default(),
+            stratum: StratumConfig {
+                url: String::new(),
+                worker_name: String::new(),
+                ..StratumConfig::default()
+            },
             mining_mode: MiningMode::default(),
             board_model: default_model_for_build().canonical_key().into(),
             board_version: profile.board_version.into(),
@@ -1975,8 +2132,16 @@ impl Default for DcentAxeConfig {
             allow_unsigned_ota: false,
             room_temp_source: RoomTempSource::Local,
             schema_version: SCHEMA_VERSION,
-            // XPSAFE-8: the reference build populates both headers.
-            fans_populated: FanPopulation::Both,
+            // XPSAFE-8 / #9: default fan population follows board hardware truth.
+            fans_populated: profile.default_fan_population(),
+            owner_pool_saved: false,
+            confirmed_revision: None,
+            legacy_xor_pools: Vec::new(),
+            fuse_rated_amps: 0,
+            aio_headroom_w: 0.0,
+            nerdqx_tmp451_verified: false,
+            nerdqaxe_pp_rev7: false,
+            migration_setup_reason: None,
         }
     }
 }
@@ -4285,10 +4450,83 @@ mod tests {
     }
 
     #[test]
+    fn validate_pool_endpoint_rejects_tls() {
+        for tls_url in [
+            "stratum+ssl://pool.example.com",
+            "stratum+tls://pool.example.com:3333",
+            "ssl://owner:pass@pool.example.com:443",
+            "tls://pool.example.com",
+            "STRATUM+SSL://POOL.EXAMPLE.COM",
+            "Stratum+Tls://pool.example.com:3333",
+            "SSL://pool.example.com",
+            "TLS://pool.example.com",
+        ] {
+            let err = validate_pool_endpoint(tls_url, 3333)
+                .expect_err("TLS Stratum endpoint must be rejected");
+            assert!(
+                err.contains("TLS") && err.contains("plain TCP"),
+                "expected transport-specific error, got: {err}"
+            );
+            assert!(
+                !err.contains("pool.example.com") && !err.contains("owner"),
+                "error must be redacted: {err}"
+            );
+            assert!(
+                dcentaxe_stratum::endpoint_host_from_url(tls_url).is_empty(),
+                "resolver used before DNS and normalization must not treat scheme as host"
+            );
+        }
+
+        // Supported plain V1/V2 spellings and authority/port forms keep working.
+        assert!(validate_pool_endpoint("public-pool.io", 21496).is_ok());
+        assert!(validate_pool_endpoint("stratum+tcp://public-pool.io", 3333).is_ok());
+        assert!(validate_pool_endpoint("STRATUM+TCP://solo.ckpool.org:3333", 3333).is_ok());
+        assert!(validate_pool_endpoint("stratum://pool.example.com:3333", 3333).is_ok());
+        assert!(validate_pool_endpoint("tcp://pool.example.com", 3333).is_ok());
+        assert!(validate_pool_endpoint("stratum2+tcp://sv2.example.com:34254", 34254).is_ok());
+        assert!(validate_pool_endpoint("sv2://sv2.example.com", 34254).is_ok());
+        assert!(validate_pool_endpoint("user:pass@pool.example.com:3333", 3333).is_ok());
+    }
+
+    #[test]
+    fn factory_wifi_setup_has_no_owner_pool() {
+        let mut cfg = DcentAxeConfig::default();
+        cfg.wifi_ssid = "local-fixture".into();
+        assert!(cfg.is_configured());
+        assert_eq!(cfg.stratum.url, "");
+        assert_eq!(cfg.stratum.worker_name, "");
+    }
+
+    #[test]
     fn cfg12_provisioning_validates_pool_endpoint_before_save() {
         // build_submission must reject an unconnectable pool endpoint BEFORE it
         // constructs + returns the config the POST handler saves and renders
         // "Configuration Saved!" for. Mirror cfg6's byte-ordering pin.
+        let blank = (String::new(), String::new());
+        assert_eq!(provisioning_pool_form("ssid=fixture"), blank);
+        assert_eq!(
+            provisioning_pool_json(&serde_json::json!({"ssid": "fixture"})).unwrap(),
+            blank
+        );
+        let pair =
+            provisioning_pool_form("stratumURL=fixture.invalid&stratumUser=owner%2Eworker");
+        assert_eq!(
+            provisioning_pool_json(&serde_json::json!({
+                "pool_url": "fixture.invalid",
+                "worker": "owner.worker"
+            }))
+            .unwrap(),
+            pair
+        );
+        assert_eq!(pair.1, "owner.worker");
+        assert!(owner_pool_ready(&pair.0, 3333, &pair.1));
+        assert!(!owner_pool_ready("", 3333, &pair.1));
+        assert!(!owner_pool_ready(&pair.0, 0, &pair.1));
+        assert!(!owner_pool_ready(&pair.0, 3333, ""));
+        assert!(!owner_pool_ready("public-pool.io", 21496, "dcentaxe"));
+        assert!(provisioning_pool_json(&serde_json::json!({"worker": 4})).is_err());
+        assert!(PROVISIONING_RS.contains("crate::config::provisioning_pool_json(&json)?"));
+        assert!(PROVISIONING_RS.contains("crate::config::provisioning_pool_form(body)"));
         let call_idx = PROVISIONING_RS
             .find("crate::config::validate_pool_endpoint(&pool_url, pool_port)")
             .expect("build_submission must call validate_pool_endpoint(&pool_url, pool_port)");
@@ -4654,7 +4892,9 @@ mod tests {
                         .max()
                         .unwrap_or(limits.max_voltage_mv),
                 );
-                if board.model == BitAxeModel::GammaTurbo && !overclock {
+                if matches!(board.model, BitAxeModel::GammaTurbo | BitAxeModel::GtTouch)
+                    && !overclock
+                {
                     cap = cap.min(board.default_voltage_mv);
                 }
                 assert!(

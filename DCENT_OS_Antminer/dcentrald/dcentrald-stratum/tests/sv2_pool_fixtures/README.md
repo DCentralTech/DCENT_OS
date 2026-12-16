@@ -1,5 +1,7 @@
 # SV2 broad-pool test fixtures
 
+[Support DCENT_OS](https://d-central.tech/fund/)
+
 Companion data for `tests/sv2_multi_pool.rs`.
 
 ## Why the fixtures live in code, not on disk

@@ -203,8 +203,8 @@ class PortableReleaseEvidenceTests(unittest.TestCase):
 
     def _write_fixture_repo(self) -> None:
         paths = {
-            "": b"kernel\n",
-            "": b"dtb\n",
+            "vendor-inputs/extractions/s9/kernel.bin": b"kernel\n",
+            "vendor-inputs/extractions/s9/s9_devicetree.dtb": b"dtb\n",
         }
         for relative, raw in paths.items():
             path = self.repo / relative

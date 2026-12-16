@@ -15,6 +15,9 @@ import {
   stripCredentialFields,
   migrateLegacyCredentials,
 } from '../api/credentials';
+import { savedDashboardMode } from '../utils/modeMigration';
+import { effectiveMode } from '../utils/platformCapabilities';
+import { HEATER_PAGES, normalizePageForMode, parseHash } from '../utils/router';
 import { RingBuffer } from './ringBuffer';
 import { flashAlert } from '../fx/titleTicker';
 
@@ -114,6 +117,8 @@ interface MinerStore {
   // Core status
   mode: OperatingMode;
   status: StatusResponse | null;
+  statusEpoch: number;       // Changes whenever the previous connection's status is invalidated
+  telemetryOnly: boolean;    // Partial WS data has arrived ahead of the first REST status
   systemInfo: SystemInfoResponse | null;
   stats: StatsResponse | null;
   autotunerStatus: AutotunerStatusResponse | null;
@@ -130,6 +135,8 @@ interface MinerStore {
   // UI state
   currentPage: string;
   sidebarCollapsed: boolean;
+  consoleDrawerOpen: boolean;
+  shortcutHudOpen: boolean;
   alerts: Alert[];
   authenticated: boolean;  // For Advanced mode password gate
   navState: { heater: string; standard: string; hacker: string };  // Per-mode page memory
@@ -158,7 +165,7 @@ interface MinerStore {
   markRestPoll: (at: number) => void;
   refreshTransportState: (now: number) => void;
   setMode: (m: OperatingMode) => void;
-  setStatus: (s: StatusResponse) => void;
+  setStatus: (s: StatusResponse | null, source?: 'ws') => void;
   setSystemInfo: (i: SystemInfoResponse) => void;
   setStats: (s: StatsResponse) => void;
   setSetupStatus: (s: SetupStatusResponse | null) => void;
@@ -169,6 +176,9 @@ interface MinerStore {
   setNightMode: (n: NightModeResponse) => void;
   setCurrentPage: (p: string) => void;
   toggleSidebar: () => void;
+  toggleConsoleDrawer: () => void;
+  setConsoleDrawerOpen: (v: boolean) => void;
+  setShortcutHudOpen: (v: boolean) => void;
   addAlert: (level: Alert['level'], message: string) => void;
   dismissAlert: (id: string) => void;
   upsertHealthAlert: (alert: { key: string; level: Alert['level']; message: string }) => void;
@@ -213,14 +223,26 @@ function loadSettings(): DashboardSettings {
   let persisted: Partial<DashboardSettings> = {};
   try {
     const raw = localStorage.getItem('dcentos-settings');
-    if (raw) persisted = JSON.parse(raw) as Partial<DashboardSettings>;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        persisted = stripCredentialFields(parsed);
+        if ('mode' in persisted) {
+          const mode = savedDashboardMode(persisted.mode) ?? DEFAULT_SETTINGS.mode;
+          if (mode !== persisted.mode) {
+            persisted.mode = mode;
+            localStorage.setItem('dcentos-settings', JSON.stringify(persisted));
+          }
+        }
+      }
+    }
   } catch { /* ignore */ }
   // Credentials live in api/credentials, never the persisted blob. Strip any
   // that slipped in (legacy / hand-edited) and rehydrate from the dedicated
   // session-token + in-memory-password stores.
   return {
     ...DEFAULT_SETTINGS,
-    ...stripCredentialFields(persisted),
+    ...persisted,
     apiToken: getSessionToken(),
     password: getVolatilePassword(),
   };
@@ -281,15 +303,21 @@ function triggerAlertEffects(alert: Alert, settings: DashboardSettings) {
 }
 
 // Compute initial navState and currentPage based on saved mode
-function initNavState(): { navState: { heater: string; standard: string; hacker: string }; currentPage: string } {
+function initNavState(mode: OperatingMode): { navState: { heater: string; standard: string; hacker: string }; currentPage: string } {
+  const storage = typeof window === 'undefined' ? undefined : window.localStorage;
   const navState = {
-    heater: localStorage.getItem('dcentos-nav-heater') || 'heater-home',
-    standard: localStorage.getItem('dcentos-nav-standard') || 'dashboard',
-    hacker: localStorage.getItem('dcentos-nav-hacker') || 'dashboard',
+    heater: storage?.getItem('dcentos-nav-heater') || 'heater-home',
+    standard: storage?.getItem('dcentos-nav-standard') || 'dashboard',
+    hacker: storage?.getItem('dcentos-nav-hacker') || 'dashboard',
   };
-  const mode = (loadSettings().mode || 'standard') as keyof typeof navState;
   // Use saved currentPage if available, otherwise fall back to the mode's default
-  const currentPage = localStorage.getItem('dcentos-current-page') || navState[mode];
+  const currentPage = storage?.getItem('dcentos-current-page') || navState[mode];
+  if (mode === 'heater') {
+    const deepLink = typeof window === 'undefined' ? '' : parseHash();
+    if (HEATER_PAGES.has(deepLink)) navState.heater = deepLink;
+    else if (HEATER_PAGES.has(currentPage)) navState.heater = currentPage;
+    if (HEATER_PAGES.has(currentPage)) return { navState, currentPage: navState.standard };
+  }
   return { navState, currentPage };
 }
 
@@ -297,7 +325,8 @@ function initNavState(): { navState: { heater: string; standard: string; hacker:
 // layout BEFORE the store hydrates from `dcentos-settings`.
 migrateLegacyCredentials();
 
-const { navState: initialNavState, currentPage: initialPage } = initNavState();
+const initialSettings = loadSettings();
+const { navState: initialNavState, currentPage: initialPage } = initNavState(initialSettings.mode);
 
 export const useMinerStore = create<MinerStore>((set, get) => ({
   wsConnected: false,
@@ -305,8 +334,10 @@ export const useMinerStore = create<MinerStore>((set, get) => ({
   lastWsFrameAt: 0,
   lastRestPollAt: 0,
   lastUpdate: 0,
-  mode: loadSettings().mode || 'standard',
+  mode: initialSettings.mode,
   status: null,
+  statusEpoch: 0,
+  telemetryOnly: false,
   systemInfo: null,
   stats: null,
   autotunerStatus: null,
@@ -317,11 +348,13 @@ export const useMinerStore = create<MinerStore>((set, get) => ({
   nightMode: null,
   currentPage: initialPage,
   sidebarCollapsed: false,
+  consoleDrawerOpen: false,
+  shortcutHudOpen: false,
   alerts: [],
   authenticated: false,
   navState: initialNavState,
   taskHandoff: null,
-  settings: loadSettings(),
+  settings: initialSettings,
   hashrateHistory: [],
   tempHistory: [],
   powerHistory: [],
@@ -348,10 +381,11 @@ export const useMinerStore = create<MinerStore>((set, get) => ({
   }),
   setMode: (m) => {
     // Save current page to old mode's navState
-    const { mode: oldMode, currentPage, navState, settings } = get();
+    const oldMode = effectiveMode(get());
+    const { currentPage, navState, settings } = get();
     const updatedNavState = { ...navState, [oldMode]: currentPage };
     // Restore page from new mode's navState
-    const restoredPage = updatedNavState[m];
+    const restoredPage = updatedNavState[effectiveMode({ ...get(), mode: m })];
     // Persist mode to localStorage so it survives page refresh and API overwrites
     const nextSettings = { ...settings, mode: m };
     saveSettings(nextSettings);
@@ -360,7 +394,18 @@ export const useMinerStore = create<MinerStore>((set, get) => ({
     set({ mode: m, settings: nextSettings, currentPage: restoredPage, navState: updatedNavState });
   },
   // CRITICAL: Do NOT overwrite mode from API response — mode is a client-side UI preference
-  setStatus: (s) => set({ status: s, lastUpdate: Date.now(), dataLoaded: true }),
+  setStatus: (status, source) => set(s => {
+    const telemetryOnly = source === 'ws' && (!s.status || s.telemetryOnly);
+    const mode = effectiveMode({ mode: s.mode, status, telemetryOnly });
+    const changePage = mode !== effectiveMode(s) && s.currentPage.split('/')[0] !== 'help';
+    return {
+      status,
+      telemetryOnly,
+      ...(changePage && { currentPage: s.navState[mode] }),
+      ...(status ? { lastUpdate: Date.now(), dataLoaded: true }
+        : { statusEpoch: s.statusEpoch + 1, lastRestPollAt: 0, lastUpdate: 0 }),
+    };
+  }),
   setSystemInfo: (i) => set({ systemInfo: i }),
   setStats: (s) => set({ stats: s }),
   setSetupStatus: (s) => set({ setupStatus: s }),
@@ -400,7 +445,12 @@ export const useMinerStore = create<MinerStore>((set, get) => ({
   setHeaterPresetScope: (s) => set({ heaterPresetScope: s }),
   setNightMode: (n) => set({ nightMode: n }),
   setCurrentPage: (p) => {
-    const { mode, navState } = get();
+    const state = get();
+    const { navState } = state;
+    const mode = effectiveMode(state);
+    if (mode !== state.mode) {
+      p = HEATER_PAGES.has(p) ? navState.standard : normalizePageForMode(mode, p);
+    }
     const updatedNavState = { ...navState, [mode]: p };
     localStorage.setItem('dcentos-current-page', p);
     localStorage.setItem(`dcentos-nav-${mode}`, p);
@@ -470,6 +520,9 @@ export const useMinerStore = create<MinerStore>((set, get) => ({
     alerts: s.alerts.filter(alert => !(alert.source === 'health' && alert.dedupeKey === key)),
   })),
   setAuthenticated: (v) => set({ authenticated: v }),
+  toggleConsoleDrawer: () => set((s) => ({ consoleDrawerOpen: !s.consoleDrawerOpen })),
+  setConsoleDrawerOpen: (v) => set({ consoleDrawerOpen: v }),
+  setShortcutHudOpen: (v) => set({ shortcutHudOpen: v }),
   setTaskHandoff: (taskHandoff) => set({ taskHandoff }),
   clearTaskHandoff: () => set({ taskHandoff: null }),
   updateSettings: (partial) => {

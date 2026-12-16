@@ -181,31 +181,28 @@ mining_autostart_disabled() {
     [ -f "$cfg" ] || return 1
 
     awk '
-        BEGIN { result = 1 }
         /^[[:space:]]*\[/ {
+            section = $0
+            sub(/#.*/, "", section)
+            gsub(/[[:space:]]/, "", section)
+        }
+        {
             line = $0
+            sub(/#.*/, "", line)
             gsub(/[[:space:]]/, "", line)
-            in_mining = (line == "[mining]")
-        }
-        in_mining {
-            line = $0
-            sub(/[[:space:]]*#.*/, "", line)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-            split(line, kv, "=")
-            key = kv[1]
-            gsub(/[[:space:]]/, "", key)
-            if (key == "enabled") {
-                value = kv[2]
-                gsub(/[[:space:]]/, "", value)
-                if (value == "false") {
-                    result = 0
-                } else {
-                    result = 1
-                }
-                exit
+            if (section == "[mining]" && line ~ /^enabled=/) {
+                n_enabled++
+                enabled = line
             }
+            if (section == "[pool]" && line ~ /^url=/) { n_url++; url = line }
+            if (section == "[pool]" && line ~ /^worker=/) { n_worker++; worker = line }
         }
-        END { exit result }
+        END {
+            paused = enabled == "enabled=false"
+            blank = enabled == "enabled=true" && n_url == 1 && url == "url=\"\"" &&
+                    n_worker == 1 && worker == "worker=\"\""
+            exit !(n_enabled == 1 && (paused || blank))
+        }
     ' "$cfg"
 }
 
@@ -251,12 +248,12 @@ am2_management_only_quiet_idle() {
 }
 
 emit_am2_management_only_skips() {
-    emit_check V6 true "AM2 management-only quiet idle: voltage-controller mining proof skipped (PWR_CONTROL de-asserted)"
+    emit_check V6 true "AM2 management-only quiet idle: voltage-controller mining proof skipped (see separate GPIO observation)"
     emit_check V7 true "AM2 management-only quiet idle: chain-yield mining proof skipped"
     emit_check V8 true "AM2 management-only quiet idle: stratum-handshake mining proof skipped"
     emit_check V9 true "AM2 management-only quiet idle: first-nonce mining proof skipped"
     emit_check V10 true "AM2 management-only quiet idle: first-share mining proof skipped"
-    emit_check V12 true "AM2 management-only quiet idle: thermal mining proof skipped; hashboards unpowered"
+    emit_check V12 true "AM2 management-only quiet idle: thermal mining proof skipped; rail state unmeasured"
     emit_check V13 true "AM2 management-only quiet idle: no-nonce-stall mining proof skipped"
 }
 
@@ -362,7 +359,7 @@ detect_platform() {
             case "$bt" in
                 am2-*|zynq-bm3-am2) BOARD_FAMILY="$bt" ;;
                 am3-bb-*)           BOARD_FAMILY="$bt" ;;
-                am3-aml-*|am3-s21|am3-s19kpro) BOARD_FAMILY="$bt" ;;
+                am3-aml-*|am3-s21|am3-s21pro|am3-s21xp|am3-s19k|am3-s19kpro|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s19jpro-aml|am3-t21) BOARD_FAMILY="$bt" ;;
                 cv1835-*)           BOARD_FAMILY="$bt" ;;
             esac
         fi
@@ -382,7 +379,7 @@ detect_platform() {
     case "$BOARD_FAMILY" in
         zynq-bm3-am2|am2-*) PLATFORM="am2" ;;
         am3-bb*)            PLATFORM="am3-bb" ;;
-        am3-aml*|am3-s21|am3-s19kpro) PLATFORM="am3-aml" ;;
+        am3-aml*|am3-s21|am3-s21pro|am3-s21xp|am3-s19k|am3-s19kpro|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s19jpro-aml|am3-t21) PLATFORM="am3-aml" ;;
         cv1835*)            PLATFORM="cv1835" ;;
         *)                  PLATFORM="unknown" ;;
     esac
@@ -615,8 +612,26 @@ check_pic_fw() {
             # Voltage-controller classification is independent of rail polarity.
             # Classic PIC handling above always requires its retained owner proof.
             case "$bt" in
-                am3-s19k|am3-s19kpro|am3-aml-s19kpro|am3-s21|am3-s21pro|am3-s21xp|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus)
+                am3-s19k|am3-s19kpro|am3-aml-s19kpro|am3-s21|am3-s21pro|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus)
                     emit_check V6 true "Declared native NoPic route (board_target=$bt); V6 is not GPIO437 admission"
+                    ;;
+                am3-s21xp)
+                    # A3HB70501 declares PIC1704 in retained topology; never falsely claim NoPic.
+                    fw=$(read_state_key "pic1704_fw_byte")
+                    case "$fw" in
+                        0x60)
+                            emit_check V6 true "am3-s21xp PIC1704 in APPLICATION mode (daemon snapshot=$fw)"
+                            ;;
+                        0xCC|0xcc)
+                            emit_check V6 false "am3-s21xp PIC1704 in BOOTLOADER mode (daemon snapshot=$fw)"
+                            ;;
+                        "")
+                            emit_check V6 false "am3-s21xp PIC1704/NoPic rail-controller state unproven in daemon snapshot (do not assume NoPic)"
+                            ;;
+                        *)
+                            emit_check V6 false "am3-s21xp PIC1704 daemon snapshot=$fw outside validated state set"
+                            ;;
+                    esac
                     ;;
                 *)
                     emit_check V6 false "am3-aml V6 refused: board_target=$bt has no exact native NoPic identity"
@@ -998,7 +1013,7 @@ run_verify() {
         case "$BOARD_FAMILY" in
             zynq-bm3-am2|am2-*) PLATFORM="am2" ;;
             am3-bb*)            PLATFORM="am3-bb" ;;
-            am3-aml*|am3-s21|am3-s19kpro) PLATFORM="am3-aml" ;;
+            am3-aml*|am3-s21|am3-s21pro|am3-s21xp|am3-s19k|am3-s19kpro|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s19jpro-aml|am3-t21) PLATFORM="am3-aml" ;;
             cv1835*)            PLATFORM="cv1835" ;;
             *)                  detect_platform ;;
         esac

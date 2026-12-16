@@ -45,12 +45,11 @@ HEALTH_OK=true
 [ -f /lib/functions/system.sh ] && . /lib/functions/system.sh
 
 # Local flag comes from system.sh mtd_device_offset (adds the 6 MiB
-# mtd0â†’mtd1 hole). Refuse the naive 0x05300000 size-sum pairing.
+# mtd0->mtd1 hole) on 6-MTD layouts. Checked inside the 6-MTD branch so 7-MTD
+# nvdata UBIFS commits are not blocked by an unused mtd5 offset.
 RECOVERY_FLAG_OFFSET=${DCENTOS_LOCAL_RECOVERY_FLAGS_OFFSET:-}
-if [ -z "$RECOVERY_FLAG_OFFSET" ]; then
-    echo "ERROR: S99upgrade: DCENTOS_LOCAL_RECOVERY_FLAGS_OFFSET unset; refuse naive 0x05300000" >&2
-    HEALTH_OK=false
-fi
+PROC_MTD=${DCENTOS_PROC_MTD:-/proc/mtd}
+SYS_MTD_ROOT=${DCENTOS_SYS_MTD_ROOT:-/sys/class/mtd}
 RECOVERY_MTD=${DCENTOS_SYSTEM_MTD:-/dev/mtd5}
 RECOVERY_ERASESIZE_EXPECTED=${DCENTOS_RECOVERY_ERASESIZE_EXPECTED:-131072}
 RECOVERY_STAGING_ROOT=${DCENTOS_RECOVERY_STAGING_ROOT:-/data}
@@ -68,6 +67,8 @@ BOARD_TARGET_FILE=${DCENTOS_BOARD_TARGET_FILE:-/etc/dcentos/board_target}
 # Independent live platform marker. Neither package metadata nor board_target
 # alone is authority for raw NAND mutation.
 PLATFORM_FILE=${DCENTOS_PLATFORM_FILE:-/etc/dcentos-platform}
+PRIMARY_CONFIG_PATH=${DCENTOS_PRIMARY_CONFIG_PATH:-/data/dcentrald.toml}
+DCENTRALD_LOG_PATH=${DCENTOS_DCENTRALD_LOG_PATH:-/var/log/dcentrald.log}
 
 wait_for_http() {
     LABEL="$1"
@@ -123,6 +124,40 @@ daemon_real_health_verdict() {
         echo "unhealthy"
     fi
     return 0
+}
+
+# P0-4 (OTA safety): refuse to commit a new slot if a previously-mining
+# persistent config unexpectedly fell back to `management_only_default()`.
+previously_mining_config_present() {
+    [ -f "$PRIMARY_CONFIG_PATH" ] && [ -r "$PRIMARY_CONFIG_PATH" ] || return 1
+    awk '
+        /^[[:space:]]*\[/ {
+            in_mining = ($0 ~ /^[[:space:]]*\[mining\][[:space:]]*(#.*)?$/)
+            next
+        }
+        in_mining && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/ {
+            found = 1
+            exit 0
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$PRIMARY_CONFIG_PATH" 2>/dev/null
+}
+
+daemon_fell_back_to_management_only_default() {
+    if command -v wget > /dev/null 2>&1; then
+        _status_body=$(wget -q -T 4 -O - "http://127.0.0.1:8080/api/status" 2>/dev/null || true)
+        case "$_status_body" in
+            *"safe_defaults"*|*"SafeDefaults"*|*"management-only-default"*|*"management_only_default"*|*"\"config_fallback\":true"*|*"\"config_fallback\": true"*)
+                return 0
+                ;;
+        esac
+    fi
+    if [ -f "$DCENTRALD_LOG_PATH" ] && [ -r "$DCENTRALD_LOG_PATH" ]; then
+        if grep -qE 'entering MANAGEMENT-ONLY with safe defaults|<management-only-default:' "$DCENTRALD_LOG_PATH" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
 }
 
 check_health() {
@@ -222,6 +257,14 @@ check_health() {
             ;;
     esac
 
+    # Check 6b (P0-4): refuse commit if a previously-mining config unexpectedly
+    # fell back to management_only_default() after OTA/upgrade.
+    if previously_mining_config_present && daemon_fell_back_to_management_only_default; then
+        echo "  [FAIL] previously-mining config fell back to management_only_default(); refusing upgrade commit"
+        HEALTH_OK=false
+        return
+    fi
+
     # Check 7 (W8 parity): BOOT-SUCCESS WINDOW. Require dcentrald to stay up for
     # MIN_HEALTHY_UPTIME_S as the SAME PID. Catches a bind-then-exit failure:
     # /api/status answers the instant the socket binds, but if the daemon then
@@ -262,7 +305,10 @@ check_health() {
 # identities keep the WAL fail-closed gate.
 s19k_firstboot_is_wal_companion_only() {
     require_amlogic_ota08_identity || return 1
-    [ "$AML_OTA08_IDENTITY" = "am3-aml-s19k:am3-s19k" ]
+    case "$AML_OTA08_IDENTITY" in
+        am3-aml-s19k:am3-s19k|am3-aml-s19kpro:am3-s19kpro) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 require_amlogic_ota08_identity() {
@@ -279,9 +325,13 @@ require_amlogic_ota08_identity() {
     AML_OTA08_IDENTITY="$PLATFORM:$BT"
     case "$AML_OTA08_IDENTITY" in
         am3-aml-s19k:am3-s19k) ;;
+        am3-aml-s19kpro:am3-s19kpro) ;;
+        am3-aml-s19xp:am3-s19xp) ;;
+        am3-aml-s19jxp:am3-s19jxp) ;;
         am3-aml-s19jpro:am3-s19jpro-aml) ;;
         am3-aml-s21:am3-s21) ;;
         am3-aml-s21pro:am3-s21pro) ;;
+        am3-aml-s21xp:am3-s21xp) ;;
         *)
             echo "  *** ERROR: live platform:target='$AML_OTA08_IDENTITY' is not an exact admitted Amlogic identity; refuse OTA-08 NAND ***"
             return 1
@@ -293,30 +343,202 @@ require_amlogic_ota08_identity() {
 require_ota_mutation_policy() {
     POLICY_TARGET=$(tr -d ' \t\r\n' < "$BOARD_TARGET_FILE" 2>/dev/null || true)
     POLICY_PLATFORM=$(tr -d ' \t\r\n' < "$PLATFORM_FILE" 2>/dev/null || true)
-    case "$POLICY_PLATFORM:$POLICY_TARGET" in
-        am3-aml-s19jproa:*|*:am3-s19jproa|am3-aml-s19jproplus:*|*:am3-s19jproplus)
-            echo "  *** ERROR: A126/Plus120 nvdata image does not admit legacy OTA-08 environment/NAND commits ***"
-            return 1
-            ;;
-    esac
-    case "$POLICY_TARGET" in
-        am3-s19jpro-aml)
-            # This candidate mounts the exact seven-partition nvdata layout.
-            # The legacy system-partition flag/WAL is a different contract;
-            # neither an inherited pending file nor missing policy admits it.
-            echo "  *** ERROR: Classic AML nvdata image does not admit legacy OTA-08 environment/NAND commits ***"
-            return 1
-            ;;
-    esac
     if [ ! -r "$MUTATION_POLICY_HELPER" ]; then
-        echo "  *** ERROR: mutation-policy helper is missing; refuse OTA/recovery mutation ***"
+        case "$POLICY_PLATFORM:$POLICY_TARGET" in
+            *:am3-s19jpro-aml)
+                echo "  *** ERROR: Classic AML nvdata image lacks mutation-policy helper; refuse OTA/recovery mutation ***"
+                ;;
+            am3-aml-s19jproa:*|*:am3-s19jproa|am3-aml-s19jproplus:*|*:am3-s19jproplus)
+                echo "  *** ERROR: A126/Plus120 nvdata image lacks mutation-policy helper; refuse OTA/recovery mutation ***"
+                ;;
+            *)
+                echo "  *** ERROR: mutation-policy helper is missing; refuse OTA/recovery mutation ***"
+                ;;
+        esac
         return 1
     fi
     . "$MUTATION_POLICY_HELPER"
     if ! dcent_mutation_policy_has "$MUTATION_POLICY_FILE" ota-storage; then
-        echo "  *** ERROR: ota-storage capability is missing or insecure; refuse OTA/recovery mutation ***"
+        case "$POLICY_PLATFORM:$POLICY_TARGET" in
+            *:am3-s19jpro-aml)
+                echo "  *** ERROR: Classic AML nvdata image lacks ota-storage capability; refuse OTA/recovery mutation ***"
+                ;;
+            am3-aml-s19jproa:*|*:am3-s19jproa|am3-aml-s19jproplus:*|*:am3-s19jproplus)
+                echo "  *** ERROR: A126/Plus120 nvdata image lacks ota-storage capability; refuse OTA/recovery mutation ***"
+                ;;
+            *)
+                echo "  *** ERROR: ota-storage capability is missing or insecure; refuse OTA/recovery mutation ***"
+                ;;
+        esac
         return 1
     fi
+    return 0
+}
+
+# Dynamic /proc/mtd classifier for 6-MTD vs 7-MTD mutual exclusion.
+# Emits "7mtd", "6mtd", "unknown", or "absent" (when /proc/mtd has no mtd rows
+# in host-side offline 6-MTD fixtures).
+detect_amlogic_mtd_layout() {
+    if [ ! -r "$PROC_MTD" ] || ! grep -q '^mtd[0-9]' "$PROC_MTD" 2>/dev/null; then
+        echo "absent"
+        return 0
+    fi
+    _mtd_rows=$(awk 'NR == 1 && $0 ~ /^dev:/ { next } NF { $1=$1; print }' "$PROC_MTD" 2>/dev/null) || {
+        echo "unknown"
+        return 0
+    }
+    _six_expected='mtd0: 00200000 00020000 "bootloader"
+mtd1: 00800000 00020000 "tpl"
+mtd2: 03200000 00020000 "stock_system"
+mtd3: 00500000 00020000 "stock_config"
+mtd4: 02000000 00020000 "overlay"
+mtd5: 09900000 00020000 "system"'
+    _seven_expected='mtd0: 00200000 00020000 "bootloader"
+mtd1: 00800000 00020000 "tpl"
+mtd2: 00200000 00020000 "misc"
+mtd3: 01000000 00020000 "recovery"
+mtd4: 02000000 00020000 "boot"
+mtd5: 00500000 00020000 "config"
+mtd6: 0b900000 00020000 "nvdata"'
+    if [ "$_mtd_rows" = "$_seven_expected" ]; then
+        if [ -r "$SYS_MTD_ROOT/mtd5/name" ] && [ "$(tr -d ' \t\r\n' < "$SYS_MTD_ROOT/mtd5/name")" != "config" ]; then
+            echo "unknown"
+            return 0
+        fi
+        if [ -r "$SYS_MTD_ROOT/mtd6/name" ] && [ "$(tr -d ' \t\r\n' < "$SYS_MTD_ROOT/mtd6/name")" != "nvdata" ]; then
+            echo "unknown"
+            return 0
+        fi
+        echo "7mtd"
+        return 0
+    fi
+    if [ "$_mtd_rows" = "$_six_expected" ]; then
+        if [ -r "$SYS_MTD_ROOT/mtd5/name" ] && [ "$(tr -d ' \t\r\n' < "$SYS_MTD_ROOT/mtd5/name")" != "system" ]; then
+            echo "unknown"
+            return 0
+        fi
+        echo "6mtd"
+        return 0
+    fi
+    echo "unknown"
+}
+
+require_amlogic_7mtd_identity() {
+    if [ ! -r "$PLATFORM_FILE" ]; then
+        echo "  *** ERROR: missing live $PLATFORM_FILE; refuse 7-MTD commit ***"
+        return 1
+    fi
+    if [ ! -r "$BOARD_TARGET_FILE" ]; then
+        echo "  *** ERROR: missing live $BOARD_TARGET_FILE; refuse 7-MTD commit ***"
+        return 1
+    fi
+    PLATFORM=$(tr -d ' \t\r\n' < "$PLATFORM_FILE")
+    BT=$(tr -d ' \t\r\n' < "$BOARD_TARGET_FILE")
+    AML_7MTD_IDENTITY="$PLATFORM:$BT"
+    case "$AML_7MTD_IDENTITY" in
+        am3-aml-s19jpro:am3-s19jpro-aml|\
+        am3-aml-s19jproa:am3-s19jproa|\
+        am3-aml-s19jproplus:am3-s19jproplus|\
+        am3-aml-s19kpro:am3-s19kpro|\
+        am3-aml-s19k:am3-s19k|\
+        am3-aml-s19xp:am3-s19xp|\
+        am3-aml-s19jxp:am3-s19jxp|\
+        am3-aml-s21:am3-s21|\
+        am3-aml-s21pro:am3-s21pro|\
+        am3-aml-s21xp:am3-s21xp)
+            return 0
+            ;;
+        *)
+            echo "  *** ERROR: live platform:target='$AML_7MTD_IDENTITY' is not an admitted 7-MTD Amlogic identity; refuse commit ***"
+            return 1
+            ;;
+    esac
+}
+
+commit_7mtd_uboot_env() {
+    if ! command -v fw_setenv > /dev/null 2>&1 || ! command -v fw_printenv > /dev/null 2>&1; then
+        echo "  *** ERROR: fw_setenv/fw_printenv missing - cannot commit 7-MTD dcent_boot_pending=0 ***"
+        return 1
+    fi
+    if ! fw_setenv dcent_boot_pending 0 2>/dev/null; then
+        echo "  *** ERROR: failed to set dcent_boot_pending=0 in /dev/nand_env ***"
+        return 1
+    fi
+    if PENDING_RB=$(fw_printenv dcent_boot_pending 2>/dev/null) &&
+       printf '%s\n' "$PENDING_RB" | grep -q '^dcent_boot_pending=0$'; then
+        echo "  [OK] 7-MTD U-Boot env dcent_boot_pending=0 committed (ZERO mtd5 writes)"
+    else
+        echo "  *** ERROR: dcent_boot_pending did not read back as 0 after fw_setenv ***"
+        return 1
+    fi
+    clear_firstboot_pending || return 1
+    return 0
+}
+
+run_7mtd_nvdata_commit() {
+    # 7-MTD UBIFS health-commit path: NEVER touches /dev/mtd5 or runs
+    # nanddump/flash_erase/nandwrite. Commits dcent_boot_pending=0 via
+    # fw_setenv and clears /data/.firstboot-pending only after full 25s
+    # same-PID health verification passes.
+    require_amlogic_7mtd_identity || return 1
+    if ! command -v fw_printenv > /dev/null 2>&1 || ! command -v fw_setenv > /dev/null 2>&1; then
+        echo "  *** ERROR: fw_printenv/fw_setenv missing on 7-MTD target; refuse boot commit ***"
+        return 1
+    fi
+    PENDING_LINE=$(fw_printenv dcent_boot_pending 2>/dev/null || true)
+    PENDING_VAL=$(printf '%s\n' "$PENDING_LINE" | sed -n 's/^dcent_boot_pending=//p' | head -1)
+    SLOT_LINE=$(fw_printenv dcent_slot 2>/dev/null || true)
+    SLOT_VAL=$(printf '%s\n' "$SLOT_LINE" | sed -n 's/^dcent_slot=//p' | head -1)
+    STOCK_LINE=$(fw_printenv dcent_stock_bootcmd 2>/dev/null || true)
+    STOCK_VAL=$(printf '%s\n' "$STOCK_LINE" | sed -n 's/^dcent_stock_bootcmd=//p' | head -1)
+
+    case "$PENDING_VAL" in
+        0)
+            if [ -f "$FIRSTBOOT_PENDING_FILE" ]; then
+                echo "[WAL] 7-MTD dcent_boot_pending=0 already committed - clearing pending WAL $FIRSTBOOT_PENDING_FILE"
+                finish_transaction clear_firstboot_pending || return $?
+            fi
+            return 0
+            ;;
+        1|2)
+            case "$SLOT_VAL" in
+                a|b) ;;
+                *)
+                    echo "  *** ERROR: 7-MTD dcent_slot='$SLOT_VAL' invalid (expected a or b); refuse commit ***"
+                    return 1
+                    ;;
+            esac
+            if [ -z "$STOCK_VAL" ]; then
+                echo "  *** ERROR: 7-MTD dcent_stock_bootcmd missing; refuse commit ***"
+                return 1
+            fi
+            if [ "$PENDING_VAL" = "2" ]; then
+                echo "7-MTD trial boot (dcent_slot=$SLOT_VAL, dcent_boot_pending=2) - running health checks before committing..."
+            else
+                echo "7-MTD armed boot (dcent_slot=$SLOT_VAL, dcent_boot_pending=1) - running health checks before committing..."
+            fi
+            check_health
+            if [ "$HEALTH_OK" != "true" ]; then
+                echo "  *** HEALTH CHECK FAILED - leaving 7-MTD dcent_boot_pending=$PENDING_VAL uncommitted ***"
+                echo "  *** next reboot will automatically roll back via U-Boot (dcent_prev_slot / dcent_stock_bootcmd) ***"
+                return 0
+            fi
+            echo "Health checks passed - committing 7-MTD dcent_boot_pending=0..."
+            finish_transaction commit_7mtd_uboot_env || return $?
+            return 0
+            ;;
+        '')
+            if [ -f "$FIRSTBOOT_PENDING_FILE" ]; then
+                echo "  *** ERROR: 7-MTD $FIRSTBOOT_PENDING_FILE present but dcent_boot_pending is unset; refuse commit ***"
+                return 1
+            fi
+            return 0
+            ;;
+        *)
+            echo "  *** ERROR: unexpected 7-MTD dcent_boot_pending='$PENDING_VAL'; refuse commit ***"
+            return 1
+            ;;
+    esac
 }
 
 read_recovery_flag() {
@@ -542,7 +764,8 @@ clear_uboot_env() {
     fi
 
     # Short-circuit if already cleared (idempotent replay).
-    if fw_printenv firstboot 2>/dev/null | grep -q '^firstboot=0$'; then
+    if FIRSTBOOT_VALUE=$(fw_printenv firstboot 2>/dev/null) &&
+       printf '%s\n' "$FIRSTBOOT_VALUE" | grep -q '^firstboot=0$'; then
         echo "  [OK] U-Boot env firstboot already 0 (no write needed)"
         return 0
     fi
@@ -551,7 +774,8 @@ clear_uboot_env() {
         echo "  *** WARN: failed to set firstboot=0 in /dev/nand_env ***"
         return 1
     fi
-    if fw_printenv firstboot 2>/dev/null | grep -q '^firstboot=0$'; then
+    if FIRSTBOOT_VALUE=$(fw_printenv firstboot 2>/dev/null) &&
+       printf '%s\n' "$FIRSTBOOT_VALUE" | grep -q '^firstboot=0$'; then
         echo "  [OK] U-Boot env firstboot=0 committed"
     else
         echo "  *** WARN: firstboot did not read back as 0 after fw_setenv ***"
@@ -603,9 +827,117 @@ mark_firstboot_pending() {
 
 clear_firstboot_pending() {
     if [ -f "$FIRSTBOOT_PENDING_FILE" ]; then
-        rm -f "$FIRSTBOOT_PENDING_FILE" 2>/dev/null
-        sync
+        if ! rm -f "$FIRSTBOOT_PENDING_FILE" 2>/dev/null; then
+            echo "  *** WARN: WAL removal failed; clearance is unproven: $FIRSTBOOT_PENDING_FILE ***"
+            return 1
+        fi
+        if ! sync; then
+            echo "  *** WARN: WAL removed visibly but directory durability is unproven: $FIRSTBOOT_PENDING_FILE ***"
+            return 1
+        fi
     fi
+    return 0
+}
+
+# A failed erase/program can already have changed NAND. Before replaying the
+# companion env intent, reconcile the existing retained transaction against a
+# fresh complete readback. Never infer 0x02 from a nonzero command status.
+RECONCILED_RECOVERY_TRANSACTION=
+reconcile_retained_recovery_transaction() {
+    RECONCILED_RECOVERY_TRANSACTION=
+    # Preserve the old no-pending-work path if /data has not been mounted.
+    [ -e "$RECOVERY_STAGING_ROOT" ] || [ -L "$RECOVERY_STAGING_ROOT" ] || return 0
+    if [ ! -d "$RECOVERY_STAGING_ROOT" ] || [ -L "$RECOVERY_STAGING_ROOT" ]; then
+        echo "  *** ERROR: recovery staging directory unavailable for reconciliation ***"
+        return 1
+    fi
+    for TXN in "$RECOVERY_STAGING_ROOT"/.s99-recovery-flag.*; do
+        [ -e "$TXN" ] || [ -L "$TXN" ] || continue
+        if [ -n "$RECONCILED_RECOVERY_TRANSACTION" ] || [ ! -d "$TXN" ] || [ -L "$TXN" ]; then
+            echo "  *** ERROR: ambiguous retained recovery transaction; env/WAL unchanged ***"
+            return 1
+        fi
+        RECONCILED_RECOVERY_TRANSACTION=$TXN
+    done
+    [ -n "$RECONCILED_RECOVERY_TRANSACTION" ] || return 0
+    TXN=$RECONCILED_RECOVERY_TRANSACTION
+    for ENTRY in "$TXN"/* "$TXN"/.[!.]* "$TXN"/..?*; do
+        [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+        case "${ENTRY##*/}" in
+            eraseblock.before.bin|eraseblock.before-duplicate.bin|eraseblock.expected.bin|eraseblock.readback.bin)
+                [ -f "$ENTRY" ] && [ ! -L "$ENTRY" ] || return 1 ;;
+            *) echo "  *** ERROR: unexpected retained transaction entry; env/WAL unchanged ***"; return 1 ;;
+        esac
+    done
+    for LEAF in eraseblock.before.bin eraseblock.before-duplicate.bin eraseblock.expected.bin; do
+        if [ ! -f "$TXN/$LEAF" ] || [ -L "$TXN/$LEAF" ] ||
+           [ "$(wc -c < "$TXN/$LEAF" | tr -d ' \t\r\n')" != 131072 ]; then
+            echo "  *** ERROR: invalid retained recovery snapshot; env/WAL unchanged ***"
+            return 1
+        fi
+    done
+    if ! cmp -s "$TXN/eraseblock.before.bin" "$TXN/eraseblock.before-duplicate.bin"; then
+        echo "  *** ERROR: retained recovery snapshots disagree; env/WAL unchanged ***"
+        return 1
+    fi
+    # The same sealed geometry/identity gates precede this function in start.
+    case "$RECOVERY_FLAG_OFFSET" in
+        0x*|0X*) RECON_HEX=${RECOVERY_FLAG_OFFSET#??} ;;
+        *) RECON_HEX= ;;
+    esac
+    case "$RECON_HEX" in ''|*[!0-9A-Fa-f]*) return 1 ;; esac
+    if [ "$RECOVERY_FLAG_OFFSET" = 0x05300000 ] || [ "$RECOVERY_ERASESIZE_EXPECTED" != 131072 ]; then
+        echo "  *** ERROR: invalid recovery geometry for reconciliation ***"
+        return 1
+    fi
+    RECON_MTD_NAME=${RECOVERY_MTD##*/}
+    if [ -r "/sys/class/mtd/$RECON_MTD_NAME/erasesize" ] &&
+       [ "$(tr -d ' \t\r\n' < "/sys/class/mtd/$RECON_MTD_NAME/erasesize")" != 131072 ]; then
+        echo "  *** ERROR: live recovery erasesize changed; env/WAL unchanged ***"
+        return 1
+    fi
+    RECON_DEC=$((RECOVERY_FLAG_OFFSET))
+    RECON_START_DEC=$((RECON_DEC / 131072 * 131072))
+    RECON_IN_BLOCK=$((RECON_DEC - RECON_START_DEC))
+    RECON_START=$(printf '0x%08X' "$RECON_START_DEC")
+    if [ "$(dd if="$TXN/eraseblock.before.bin" bs=1 skip="$RECON_IN_BLOCK" count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 02 ]; then
+        echo "  *** ERROR: retained recovery preimage is not 0x02; env/WAL unchanged ***"
+        return 1
+    fi
+    RECON_DIR=$(mktemp -d "$RECOVERY_STAGING_ROOT/.s99-recovery-reconcile.XXXXXX") || return 1
+    chmod 0700 "$RECON_DIR" || return 1
+    if ! cp "$TXN/eraseblock.before.bin" "$RECON_DIR/expected.bin" ||
+       ! printf '\003' | dd of="$RECON_DIR/expected.bin" bs=1 seek="$RECON_IN_BLOCK" conv=notrunc 2>/dev/null ||
+       ! cmp -s "$RECON_DIR/expected.bin" "$TXN/eraseblock.expected.bin"; then
+        echo "  *** ERROR: retained intended image is not the single-byte transition; evidence at $RECON_DIR ***"
+        return 1
+    fi
+    if ! nanddump --bb=padbad --omitoob -s "$RECON_START" -l 131072 "$RECOVERY_MTD" > "$RECON_DIR/readback.bin" ||
+       [ "$(wc -c < "$RECON_DIR/readback.bin" | tr -d ' \t\r\n')" != 131072 ] ||
+       ! cmp -s "$RECON_DIR/readback.bin" "$TXN/eraseblock.expected.bin" ||
+       [ "$(read_recovery_flag)" != 0x03 ]; then
+        echo "  *** ERROR: recovery post-state is unverified; transaction/WAL retained, fresh evidence at $RECON_DIR ***"
+        return 1
+    fi
+    rm -f "$RECON_DIR/expected.bin" "$RECON_DIR/readback.bin"
+    rmdir "$RECON_DIR" || return 1
+    echo "  [OK] retained recovery transaction matches fresh complete intended eraseblock"
+    return 0
+}
+
+clear_reconciled_recovery_transaction() {
+    [ -n "$RECONCILED_RECOVERY_TRANSACTION" ] || return 0
+    # Only known transaction files are removed, after env readback and WAL clear.
+    TXN=$RECONCILED_RECOVERY_TRANSACTION
+    if [ -e "$FIRSTBOOT_PENDING_FILE" ] || [ -L "$FIRSTBOOT_PENDING_FILE" ]; then
+        echo "  *** WARN: WAL remains; reconciled transaction retained at $TXN ***"
+        return 1
+    fi
+    rm -f "$TXN/eraseblock.before.bin" "$TXN/eraseblock.before-duplicate.bin" \
+          "$TXN/eraseblock.expected.bin" "$TXN/eraseblock.readback.bin" || return 1
+    rmdir "$TXN" || return 1
+    sync || return 1
+    RECONCILED_RECOVERY_TRANSACTION=
     return 0
 }
 
@@ -614,10 +946,11 @@ replay_pending_env_clear() {
     # commit_recovery_flag and clear_uboot_env, $FIRSTBOOT_PENDING_FILE
     # exists and we owe a fw_setenv firstboot=0. Idempotent â€” safe to
     # invoke whether or not the file exists.
-    [ -f "$FIRSTBOOT_PENDING_FILE" ] || return 0
+    [ -f "$FIRSTBOOT_PENDING_FILE" ] || [ -n "$RECONCILED_RECOVERY_TRANSACTION" ] || return 0
     echo "[WAL] $FIRSTBOOT_PENDING_FILE present - replaying firstboot=0 commit"
     if clear_uboot_env; then
-        clear_firstboot_pending
+        clear_firstboot_pending || return 1
+        clear_reconciled_recovery_transaction || return 1
         echo "  [OK] WAL replay succeeded; intent file cleared"
         return 0
     fi
@@ -626,14 +959,92 @@ replay_pending_env_clear() {
 }
 # --------------------------------------------------------------------------
 
+# A pending TERM belongs to the start shell. The foreground transaction
+# ignores TERM from admission through full readback and WAL disposition, so
+# an ordinary shutdown cannot split erase/program or leave replay half done.
+finish_transaction() {
+    COMMIT_TERM=0
+    trap 'COMMIT_TERM=1' TERM
+    (
+        trap '' TERM
+        [ "$COMMIT_TERM" = 0 ] || exit 143
+        "$@"
+    )
+    COMMIT_RC=$?
+    trap - TERM
+    [ "$COMMIT_RC" -eq 0 ] || return "$COMMIT_RC"
+    [ "$COMMIT_TERM" = 0 ] || return 143
+    return 0
+}
+
+commit_first_boot() {
+    #  B2: write WAL intent BEFORE commit_recovery_flag so
+    # a crash during the mtd5 write or anywhere between here and
+    # successful clear_uboot_env leaves a replay marker. The
+    # marker is cleared only after fw_printenv confirms firstboot=0.
+    if ! mark_firstboot_pending; then
+        if s19k_firstboot_is_wal_companion_only; then
+            echo "  *** WARN: firstboot WAL not proven; S19k bootcmd ignores firstboot; proceeding to 0x02->0x03 ***"
+        else
+            echo "  *** ERROR: durable WAL intent was not proven - refusing recovery-flag commit ***"
+            echo "  *** Slot remains uncommitted at recovery flag 0x02; next reboot is recover_to_stock ***"
+            return 1
+        fi
+    fi
+
+    if ! commit_recovery_flag; then
+        echo "  *** ERROR: recovery flag commit failed - NAND post-state is unverified ***"
+        echo "  *** Recovery transaction and any WAL intent retained for fresh whole-block reconciliation ***"
+        # An erase/program error does not prove unchanged NAND.
+        # Do not clear intent or claim the flag is still 0x02.
+        return 1
+    fi
+    if ! clear_uboot_env; then
+        if s19k_firstboot_is_wal_companion_only; then
+            echo "  *** WARN: firstboot=0 failed after 0x03; S19k recover_to_stock is already disarmed by flag 0x03 ***"
+            # S19k accepts the verified 0x03 as authoritative.
+        else
+            echo "  *** ERROR: U-Boot env commit failed after recovery flag commit ***"
+            echo "  *** WAL marker $FIRSTBOOT_PENDING_FILE retained for next-boot replay ***"
+            return 1
+        fi
+    fi
+    # Close the WAL after verified env clearance or the S19k exception.
+    clear_firstboot_pending || return 1
+}
+
 case "$1" in
     start)
         # This gate precedes WAL replay because replay can call fw_setenv.
         # Target policy therefore blocks every env/NAND mutation, not only the
         # later recovery-flag commit.
         require_ota_mutation_policy || exit 1
+
+        MTD_LAYOUT=$(detect_amlogic_mtd_layout)
+        if [ "$MTD_LAYOUT" = "7mtd" ]; then
+            run_7mtd_nvdata_commit || exit $?
+            exit 0
+        fi
+        if [ "$MTD_LAYOUT" = "unknown" ]; then
+            echo "  *** ERROR: unrecognized Amlogic /proc/mtd layout; refuse OTA/recovery commit ***"
+            exit 1
+        fi
+
+        # 7-MTD-only targets must NEVER fall through to legacy 6-MTD mtd5 OTA-08!
+        LIVE_BT_GUARD=$(tr -d ' \t\r\n' < "$BOARD_TARGET_FILE" 2>/dev/null || true)
+        case "$LIVE_BT_GUARD" in
+            am3-s19jpro-aml|am3-s19jproa|am3-s19jproplus)
+                echo "  *** ERROR: 7-MTD target '$LIVE_BT_GUARD' requires 7-MTD /proc/mtd (observed '$MTD_LAYOUT'); refuse 6-MTD OTA-08 ***"
+                exit 1
+                ;;
+        esac
+
+        if [ -z "$RECOVERY_FLAG_OFFSET" ]; then
+            echo "ERROR: S99upgrade: DCENTOS_LOCAL_RECOVERY_FLAGS_OFFSET unset; refuse naive 0x05300000" >&2
+            HEALTH_OK=false
+        fi
         if [ ! -e "$RECOVERY_MTD" ]; then
-            # No mtd5 â€” not on Amlogic NAND. Nothing to do.
+            # No mtd5 — not on Amlogic 6-MTD NAND. Nothing to do.
             exit 0
         fi
         require_amlogic_ota08_identity || exit 1
@@ -642,7 +1053,10 @@ case "$1" in
         # previous boot succeeded at commit_recovery_flag but failed at
         # clear_uboot_env, the recovery flag is now 0x03 and the 0x02 case
         # below would skip env clearing entirely. The replay closes that gap.
-        replay_pending_env_clear
+        # Retained write-failure evidence takes priority over companion replay,
+        # even if a prior S19k WAL publication failed before the write.
+        reconcile_retained_recovery_transaction || exit 1
+        finish_transaction replay_pending_env_clear || exit $?
 
         FLAG=$(read_recovery_flag)
         case "$FLAG" in
@@ -657,38 +1071,7 @@ case "$1" in
                 fi
                 echo "Health checks passed - committing recovery flag..."
 
-                #  B2: write WAL intent BEFORE commit_recovery_flag so
-                # a crash during the mtd5 write or anywhere between here and
-                # successful clear_uboot_env leaves a replay marker. The
-                # marker is cleared only after fw_printenv confirms firstboot=0.
-                if ! mark_firstboot_pending; then
-                    if s19k_firstboot_is_wal_companion_only; then
-                        echo "  *** WARN: firstboot WAL not proven; S19k bootcmd ignores firstboot; proceeding to 0x02->0x03 ***"
-                    else
-                        echo "  *** ERROR: durable WAL intent was not proven - refusing recovery-flag commit ***"
-                        echo "  *** Slot remains uncommitted at recovery flag 0x02; next reboot is recover_to_stock ***"
-                        exit 1
-                    fi
-                fi
-
-                if ! commit_recovery_flag; then
-                    echo "  *** ERROR: recovery flag commit failed - leftover 0x02 is recover_to_stock on next reboot ***"
-                    # Recovery flag is still 0x02; clear WAL marker since no env
-                    # commit will be attempted this boot.
-                    clear_firstboot_pending
-                    exit 1
-                fi
-                if ! clear_uboot_env; then
-                    if s19k_firstboot_is_wal_companion_only; then
-                        echo "  *** WARN: firstboot=0 failed after 0x03; S19k recover_to_stock is already disarmed by flag 0x03 ***"
-                    else
-                        echo "  *** ERROR: U-Boot env commit failed after recovery flag commit ***"
-                        echo "  *** WAL marker $FIRSTBOOT_PENDING_FILE retained for next-boot replay ***"
-                        exit 1
-                    fi
-                fi
-                # Both halves succeeded; clear the WAL marker.
-                clear_firstboot_pending
+                finish_transaction commit_first_boot || exit $?
                 ;;
             0x03)
                 # Already committed â€” normal boot, nothing to do.

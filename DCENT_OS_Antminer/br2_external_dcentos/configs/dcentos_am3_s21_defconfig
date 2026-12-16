@@ -26,3 +26,7 @@ BR2_TARGET_GENERIC_ISSUE="DCENTos for S21 (am3-aml NoPic) - D-Central Technologi
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_DCENTOS_PATH)/board/common/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/am3-s21/rootfs-overlay"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/am3-s21/post-build.sh $(BR2_EXTERNAL_DCENTOS_PATH)/board/common/prune-runtime-research-tools.sh"
 BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/am3-s21/post-image.sh"
+
+# Exact base-S21 RELEASE persistent owner attaches only existing mtd4 UBI.
+BR2_PACKAGE_MTD_UBIATTACH=y
+BR2_PACKAGE_S21_MTD_WINDOW=y

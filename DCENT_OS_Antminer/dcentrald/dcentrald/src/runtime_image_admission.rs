@@ -39,6 +39,32 @@ pub(crate) async fn load(
     board: &BoardDesc,
     lab_requested: bool,
 ) -> Result<RuntimeImageAuthority, String> {
+    if board.release_channel.is_trial() {
+        if lab_requested {
+            return Err("signed SD trial cannot run through laboratory authority".into());
+        }
+        let policy = dcentrald_common::runtime_policy::BoardRuntimePolicy::for_board(board)
+            .ok_or("signed SD trial requires an exact registered board")?;
+        if !policy.daemon_hardware || !policy.boot_safeoff || policy.ota_storage || policy.persistent_update_allowed {
+            return Err("signed SD trial requires a registered removable-media work engine".into());
+        }
+        let image = verify_installed_runtime_image(board.board_target, env!("CARGO_PKG_VERSION")).await?;
+        if image.channel() != board.release_channel
+            || !image.b6_profile().is_some_and(|profile| {
+                use dcentrald_common::runtime_policy::{permits_sd_trial_work, TrialWorkBinding};
+                profile.matches_stock(board.board_target) && permits_sd_trial_work(board, TrialWorkBinding {
+                    stock_sha256: &profile.stock_sha256,
+                    member_sha256: &profile.member_sha256,
+                    selector: &profile.selector,
+                    engine: &profile.engine,
+                    route: &profile.route,
+                })
+            })
+        {
+            return Err("signed SD trial channel or stock work profile differs".into());
+        }
+        return Ok(RuntimeImageAuthority::Signed(image));
+    }
     if !board.release_channel.is_publishable() {
         return Err(format!("{} has no implemented work engine", board.board_target));
     }

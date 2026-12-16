@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { classifyThermalSupervisor } from './thermalSupervisor';
-import type { ThermalSupervisorSnapshot, BoardStateSnapshot } from '../api/types';
+import { classifyHydroCustody, classifyThermalSupervisor } from './thermalSupervisor';
+import type { ThermalSupervisorSnapshot, BoardStateSnapshot, HydroCustodySnapshot } from '../api/types';
 
 // Omega P3-37: the dashboard must surface the thermal supervisor's disabled /
 // empty state honestly, and carry the load-bearing die-fallback caveat (a >=70
@@ -84,5 +84,50 @@ describe('classifyThermalSupervisor', () => {
       }),
     );
     expect(v.imbalance?.flagged).toBe(true);
+  });
+});
+
+describe('classifyHydroCustody', () => {
+  function hydro(overrides: Partial<HydroCustodySnapshot> = {}): HydroCustodySnapshot {
+    return {
+      hydro_inlet_c: 32,
+      hydro_outlet_c: 37,
+      delta_c: 5,
+      gate_state: 'armed',
+      permit: 'granted',
+      frozen_watchdog_trips: 0,
+      s9_average_c: null,
+      per_chain_sensor_verdicts: [],
+      ...overrides,
+    };
+  }
+
+  it('renders the granted API variant with its measured coolant values', () => {
+    expect(classifyHydroCustody(hydro())).toEqual({
+      inletC: 32,
+      outletC: 37,
+      deltaC: 5,
+      gate: 'armed',
+      permit: 'granted',
+      frozenWatchdogTrips: 0,
+    });
+  });
+
+  it('preserves the refused API reason, cutoff cause and unavailable measurements', () => {
+    expect(classifyHydroCustody(hydro({
+      hydro_inlet_c: null,
+      hydro_outlet_c: null,
+      delta_c: null,
+      gate_state: { latched: { cause: 'monitor_lost' } },
+      permit: { refused: { reason: 'cutoff_latched' } },
+      frozen_watchdog_trips: 2,
+    }))).toEqual({
+      inletC: null,
+      outletC: null,
+      deltaC: null,
+      gate: 'latched: monitor_lost',
+      permit: 'refused: cutoff_latched',
+      frozenWatchdogTrips: 2,
+    });
   });
 });

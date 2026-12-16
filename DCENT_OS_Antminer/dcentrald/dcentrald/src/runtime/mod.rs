@@ -38,6 +38,8 @@
 
 pub mod api;
 pub(crate) mod cold_activation;
+pub(crate) mod mining_risk;
+pub(crate) mod native_s19j_sd_idle;
 pub mod efficiency;
 pub mod hardware_info;
 pub mod impls;

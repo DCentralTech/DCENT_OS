@@ -1,0 +1,44 @@
+# DCENTos shared BusyBox config FRAGMENT — enable `stat` and custom formats.
+# D-Central Technologies, 2026.
+#
+# WHY (wave-8 M1 capsule defect D1, found by the K1 class-D twin on the
+# drop-1 am3-s19k capsule 2026-10-08): every family that does NOT set
+# BR2_PACKAGE_BUSYBOX_CONFIG (the whole amlogic-aarch64 family and the two
+# am3-bb defconfigs) inherits Buildroot's DEFAULT busybox config, which ships
+# `# CONFIG_STAT is not set` (buildroot/package/busybox/busybox.config at the
+# pinned BUILDROOT_COMMIT 7c8edc1b402e). The capsule census proved it live:
+# the drop-1 busybox (280 applets) has no `stat`, while the SHIPPED overlay
+# scripts under board/common/rootfs-overlay and board/amlogic/*/rootfs-overlay
+# shell out to `stat -c` for their fail-closed file-shape checks:
+#
+#   usr/libexec/dcentos/mutation-policy.sh            (uid/mode/links/size —
+#     the S37board_setup boot-safe receipt gate and S82dcentrald
+#     require_runtime_authority gate: `stat: not found` → fail-closed → the
+#     boot-safe receipt can NEVER be written — on any platform)
+#   usr/libexec/dcentos/dcentrald-deploy-recovery.sh  (29 call sites)
+#   usr/libexec/dcentos/dcentrald-firstlight-config.sh
+#   usr/libexec/dcentos/dcentrald-deploy-upgrade-guard.sh
+#   usr/sbin/dcent-s19k-data-mount (am3-s19kpro overlay)
+#   etc/init.d/S43logrotate (amlogic overlay), S50dropbear (s19kpro overlay)
+#
+# The Zynq family already ships CONFIG_STAT=y in board/zynq/busybox.config:49
+# (and native-sd:43), which is why only the default-config families were hit.
+#
+# This fragment is the standard Buildroot ADDITIVE mechanism
+# (BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES): merged OVER the default
+# config. Both CONFIG_STAT and CONFIG_FEATURE_STAT_FORMAT are required:
+# enabling only the applet leaves Buildroot's explicitly disabled formatter
+# disabled and produces `stat [-lt] FILE`, which rejects every `stat -c`
+# authority check. With the formatter enabled, BusyBox supports the format
+# specifiers these scripts use (%u %g %a %h %s %t %T %d %i %Y). Fixing the
+# dependency only: no policy/strictness change to any consuming script.
+#
+# Wired into: configs/dcentos_am3_aml_common.fragment (whole amlogic-aarch64
+# family) and both am3-bb defconfigs. Pinned by
+# scripts/test_busybox_applet_coverage.py.
+#
+# Build-verify note: the busybox rebuild that picks this up must run on a
+# Linux Buildroot host (cannot be verified on the Windows dev host) — same
+# deferred-build-verify standard as busybox-ntpd.fragment.
+CONFIG_STAT=y
+CONFIG_FEATURE_STAT_FORMAT=y

@@ -6,9 +6,7 @@
 // `Hashrate` (TH/s-greedy). Hacker mode keeps Hashrate.
 //
 // Rationale (DCENT_Bitcoin): home miners pay for electricity per kWh.
-// A 1350 W S9 saves ~$175-236/year at $0.10/kWh when the autotuner
-// targets J/TH instead of TH/s. Competitor firmwares (BraiinsOS, VNish)
-// default to hashrate. We don't.
+// The prompt explains which efficiency target the owner selected.
 //
 // Donation default = 0% opt-in (C6, 2026-09-01). NOT touched by this prompt.
 //
@@ -16,6 +14,8 @@
 // fires exactly once. Hacker mode is never prompted (it already opts
 // into Hashrate by mode).
 
+import { fromApiMode } from '../../api/client';
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
 import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { OverlayDialog } from '../common/OverlayDialog';
@@ -215,8 +215,8 @@ export function EfficiencyMigrationPrompt() {
           Your current setting:&nbsp;
           <code className="efficiency-migration-code">{target.active}</code>
           &nbsp;in&nbsp;
-          <code className="efficiency-migration-code">{target.operating_mode}</code>
-          &nbsp;mode. Hacker mode is unaffected.
+          <code className="efficiency-migration-code">{MODE_DESCRIPTIONS[fromApiMode(target.operating_mode)].title}</code>
+          &nbsp;mode. Advanced mode is unaffected.
         </p>
         <div className="efficiency-migration-actions">
           <button

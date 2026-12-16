@@ -71,8 +71,72 @@ cp -a /root/. /run/bm1396-root/
 mount --bind /run/bm1396-etc /etc
 mount --bind /run/bm1396-root /root
 chmod 0700 /root
-if [ -x /usr/sbin/seed-entropy ] && [ -e /data/keys/random-seed ]; then
-    /usr/sbin/seed-entropy /data/keys/random-seed || true
+if [ -x /usr/sbin/seed-entropy ]; then
+    # The public seed can be absent during a durable rotation. Let the
+    # helper reconcile every known transaction name, including dangling links.
+    for dcent_seed_state in random-seed .random-seed.consumed .random-seed.credited \
+        .random-seed.born .random-seed.born.new .random-seed.new; do
+        if [ -e "/data/keys/$dcent_seed_state" ] || [ -L "/data/keys/$dcent_seed_state" ]; then
+            if ! /usr/sbin/seed-entropy /data/keys/random-seed; then
+                echo "BM1396 saved entropy reconciliation deferred." >&2
+            fi
+            break
+        fi
+    done
 fi
 printf '%s\n' "$dcent_data_uuid" > /run/dcentos/bm1396-sd-data-ready
+dcent_write_mining_installed_handoff() {
+    _default_route="${1:-sd_trial_boot_only}"
+    [ -r /proc/sys/kernel/random/boot_id ] || return 0
+    [ -r /etc/dcentos/board_target ] || return 0
+    _boot_id=$(tr -cd 'A-Za-z0-9._:-' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    _board=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/board_target 2>/dev/null || true)
+    [ -n "$_boot_id" ] && [ -n "$_board" ] || return 0
+    if [ -d /data ] && [ ! -L /data ]; then
+        mkdir -p /data/dcentos 2>/dev/null && chmod 0755 /data/dcentos 2>/dev/null || true
+    fi
+    _sha=""
+    if [ -r /etc/dcentos/image_sha256 ]; then
+        _sha=$(tr -cd '0-9a-f' < /etc/dcentos/image_sha256 2>/dev/null || true)
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /etc/dcentos/runtime-image.json ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /etc/dcentos/runtime-image.json 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /usr/local/bin/dcentrald ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /usr/local/bin/dcentrald 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    [ "${#_sha}" -eq 64 ] || return 0
+    _device=""
+    if [ -r /etc/dcentos/device_id ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/device_id 2>/dev/null || true)
+    elif [ -r /sys/class/net/eth0/address ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /sys/class/net/eth0/address 2>/dev/null || true)
+    fi
+    if [ -z "$_device" ] && [ -r /etc/hostname ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/hostname 2>/dev/null || true)
+    fi
+    [ -n "$_device" ] || _device="$_board"
+    _rev=""
+    if [ -r /etc/dcentos/revision ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos/revision 2>/dev/null || true)
+    elif [ -r /etc/dcentos-version ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos-version 2>/dev/null || true)
+    fi
+    [ -n "$_rev" ] || _rev="0.11.0"
+    _route=""
+    if [ -r /etc/dcentos/install_route ]; then
+        _route=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/install_route 2>/dev/null || true)
+    fi
+    [ -n "$_route" ] || _route="$_default_route"
+    mkdir -p /run/dcentos 2>/dev/null || return 0
+    chmod 0755 /run/dcentos 2>/dev/null || true
+    _tmp="/run/dcentos/.mining-installed.json.tmp.$$"
+    printf '{"boot_id":"%s","device":"%s","board_target":"%s","revision":"%s","image_sha256":"%s","install_route":"%s"}\n' \
+        "$_boot_id" "$_device" "$_board" "$_rev" "$_sha" "$_route" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" /run/dcentos/mining-installed.json 2>/dev/null || rm -f "$_tmp"
+}
+dcent_write_mining_installed_handoff sd_trial_boot_only
 echo "BM1396 native SD storage and device nodes ready."

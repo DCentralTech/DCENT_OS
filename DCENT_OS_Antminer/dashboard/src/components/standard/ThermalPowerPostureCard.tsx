@@ -1,11 +1,32 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../../api/client';
-import type { ThermalPowerPostureResponse, ThermalPostureStatus } from '../../api/types';
+import type {
+  ThermalPostureControlBoardReading,
+  ThermalPowerPostureResponse,
+  ThermalPostureStatus,
+} from '../../api/types';
 import { useTemp } from '../../hooks/useTemp';
 import { formatWatts } from '../../utils/format';
 import { SectionSkeleton } from '../common/skeletons';
 
 const REFRESH_MS = 30000;
+const XADC_REFRESH_MS = 2000;
+const XADC_MAX_AGE_MS = 6000;
+
+function currentControlBoardReading(
+  reading: ThermalPostureControlBoardReading | null | undefined,
+  requestElapsedMs: number,
+): { tempC: number; remainingMs: number } | null {
+  if (reading?.source !== 'zynq_xadc' || reading.available !== true) return null;
+  const { temp_c: tempC, age_ms: ageMs } = reading;
+  if (typeof tempC !== 'number' || !Number.isFinite(tempC)
+    || typeof ageMs !== 'number' || !Number.isFinite(ageMs) || ageMs < 0) return null;
+
+  // Charge the full request duration to the sample so clock skew and response
+  // latency cannot extend the server-side lifetime.
+  const remainingMs = XADC_MAX_AGE_MS - ageMs - requestElapsedMs;
+  return remainingMs > 0 ? { tempC, remainingMs } : null;
+}
 
 function postureTone(status?: ThermalPostureStatus): 'success' | 'warning' | 'danger' | 'muted' {
   if (status === 'critical' || status === 'sensor_limited') return 'danger';
@@ -42,26 +63,40 @@ function SourcePill({ children }: { children: React.ReactNode }) {
 export function ThermalPowerPostureCard({ variant = 'full' }: { variant?: 'full' | 'compact' }) {
   const temp = useTemp();
   const [posture, setPosture] = useState<ThermalPowerPostureResponse | null>(null);
+  const [controlBoardTemp, setControlBoardTemp] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
+    let expiryTimer: number | undefined;
+    let refreshMs = REFRESH_MS;
 
     const load = async () => {
+      const startedAt = performance.now();
       try {
         const next = await api.getThermalPowerPosture();
         if (cancelled) return;
+        const controlBoard = next.thermal.control_board;
+        refreshMs = controlBoard?.source === 'zynq_xadc' ? XADC_REFRESH_MS : REFRESH_MS;
+        const current = currentControlBoardReading(controlBoard, performance.now() - startedAt);
+        if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
+        setControlBoardTemp(current?.tempC ?? null);
+        if (current) {
+          expiryTimer = window.setTimeout(() => setControlBoardTemp(null), current.remainingMs);
+        }
         setPosture(next);
         setError(null);
       } catch (err) {
         if (cancelled) return;
+        if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
+        setControlBoardTemp(null);
         setError(err instanceof Error ? err.message : 'Thermal posture endpoint unavailable.');
       } finally {
         if (!cancelled) {
           setLoading(false);
-          timer = window.setTimeout(load, REFRESH_MS);
+          timer = window.setTimeout(load, refreshMs);
         }
       }
     };
@@ -70,7 +105,8 @@ export function ThermalPowerPostureCard({ variant = 'full' }: { variant?: 'full'
 
     return () => {
       cancelled = true;
-      if (timer) window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
+      if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
     };
   }, []);
 
@@ -83,12 +119,16 @@ export function ThermalPowerPostureCard({ variant = 'full' }: { variant?: 'full'
   const runtimeLimitCount = posture?.power.dispatcher_limit_count ?? 0;
   const hasLimiter = Boolean(posture?.runtime_ownership.thermal_related_limit || posture?.runtime_ownership.power_cap_active);
   const powerNote = posture?.power.note ?? posture?.power.reason;
+  const hasControlBoard = posture?.thermal.control_board?.source === 'zynq_xadc';
+  const controlBoardCopy = controlBoardTemp === null
+    ? 'Control board temperature unavailable'
+    : `Control board ${temp.format(controlBoardTemp)}`;
 
   const thermalCopy = useMemo(() => {
-    if (maxTemp === null) return 'Temperature unavailable';
+    if (maxTemp === null) return hasControlBoard ? 'Hashboard temperature unavailable' : 'Temperature unavailable';
     const avg = avgTemp === null ? 'avg unavailable' : `avg ${temp.format(avgTemp)}`;
     return `max ${temp.format(maxTemp)} / ${avg}`;
-  }, [avgTemp, maxTemp, temp]);
+  }, [avgTemp, hasControlBoard, maxTemp, temp]);
 
   if (variant === 'compact') {
     return (
@@ -96,6 +136,7 @@ export function ThermalPowerPostureCard({ variant = 'full' }: { variant?: 'full'
         <div>
           <span>Thermal / Power</span>
           <strong>{thermalCopy}</strong>
+          {hasControlBoard && <p>{controlBoardCopy}</p>}
         </div>
         <StatusChip status={posture?.status} />
         <p>
@@ -126,6 +167,7 @@ export function ThermalPowerPostureCard({ variant = 'full' }: { variant?: 'full'
           <span>Thermal</span>
           <strong>{thermalCopy}</strong>
           <p>{label(posture?.thermal.reason)}</p>
+          {hasControlBoard && <p>{controlBoardCopy}</p>}
         </div>
         <div className="thermal-posture-tile">
           <span>Cooling</span>

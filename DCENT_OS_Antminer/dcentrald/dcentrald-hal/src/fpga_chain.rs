@@ -301,6 +301,116 @@ pub static CARRIER_FIFO_FABRIC: &[CarrierFifoFabric] = &[
         fifo_fabric_hz: None,
         provenance: "UNDECLARED: no am2 FIFO serializer clock declared",
     },
+    CarrierFifoFabric {
+        board_target: "am1-r4",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am1-s9d",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am1-t9",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19apro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19exp-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19pro-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19pro-hydro-120",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19pro-plus-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19proa",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19xp-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s19xp-plus-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s21-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s21e-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s21e-xp-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s21plus-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s21plus-hydro-hv",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s21xp-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-s21xp-hydro-hv",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-t19-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-t19pro-hydro",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
+    CarrierFifoFabric {
+        board_target: "am2-u3s21exph",
+        fifo_fabric_hz: None,
+        provenance: "UNDECLARED: capture-first target, no bitstream probe",
+    },
 ];
 
 /// Look up the declared FIFO fabric clock for a carrier. Unknown targets and
@@ -365,7 +475,7 @@ pub const CTRL_MIDSTATE_SHIFT: u32 = 1;
 /// (chain1 @ 0x43C00000 and chain4 @ 0x43C30000) read the identical value
 /// `0x00901002` while sustaining ~69 TH/s with zero HW errors.
 ///
-///.
+/// See .
 ///
 /// S9 (am1) uses a different layout (`CTRL_BM139X | CTRL_ENABLE |
 /// CTRL_MIDSTATE_SHIFT`) and is NOT compatible with these bits. Keep both
@@ -1888,7 +1998,7 @@ mod tests {
     #[test]
     fn ctrl_am2_default_matches_live_probe() {
         // Live-captured CTRL value from S19j Pro .139 bosminer on 2026-04-20.
-        //
+        // See
         assert_eq!(ctrl_am2::BM1362_DEFAULT, 0x0090_1002);
     }
 

@@ -10,7 +10,7 @@ import build_am3_bbctrl_recovery_dtb as producer
 
 
 ROOT = Path(__file__).resolve().parents[3]
-DONOR = ROOT/""
+DONOR = ROOT/"vendor-inputs/firmware-archive/vnish-farm-2026-05-01/stock/x19/s19j/Antminer-S19j-Release-sd2nand-BBCtrl-20210622.zip"
 ARTIFACT = ROOT/"DCENT_OS_Antminer/output/i02-recovery-artifacts-v4/devicetree.dtb"
 NAND = "/ocp/gpmc@50000000/nand@0,0"
 

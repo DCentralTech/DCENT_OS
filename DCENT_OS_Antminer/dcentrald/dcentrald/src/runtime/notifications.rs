@@ -83,6 +83,10 @@ impl From<crate::config::MqttConfig> for RuntimeMqttConfig {
 }
 
 impl RuntimeMqttConfig {
+    fn redacted_broker(&self) -> &str {
+        dcentrald_api::mqtt::broker_address_for_display(&self.broker).unwrap_or("invalid address")
+    }
+
     pub fn publisher_config(&self) -> dcentrald_api::mqtt::MqttPublisherConfig {
         dcentrald_api::mqtt::MqttPublisherConfig {
             broker: self.broker.clone(),
@@ -125,9 +129,12 @@ pub struct MqttPublisherTask {
 }
 
 impl MqttPublisherTask {
-    pub fn cancel(self) {
+    pub async fn stop(mut self) {
         self.shutdown.cancel();
-        std::mem::drop(self.handle);
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.handle).await.is_err() {
+            self.handle.abort();
+            let _ = self.handle.await;
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -226,6 +233,248 @@ fn webhook_dispatch_config(
 ///
 /// The MQTT half is behaviour-equivalent to the pre-P1-4 inline `daemon.rs`
 /// block; the webhook dispatcher is purely additive.
+/// Prepared notification stack whose event-bus subscription (`mining_sync_rx`)
+/// is established synchronously before the first event can fire (WP-37).
+///
+/// Poll [`Self::run`] inside the owning API listener task so aborting or
+/// stopping the API owner tears down the webhook dispatcher, mining-sync
+/// bridge, optional MQTT publisher, and 5 s reload loop together.
+pub struct PreparedNotificationStack {
+    initial: RuntimeNotificationConfig,
+    reload_path: Option<String>,
+    mac: String,
+    miner_name: String,
+    stats_broadcast_tx: broadcast::Sender<String>,
+    mining_sync_rx: broadcast::Receiver<String>,
+    shutdown: CancellationToken,
+    command_sink: Option<MqttCommandSinkHandle>,
+}
+
+/// Subscribe to `mining_sync_tx` synchronously and return an owned
+/// [`PreparedNotificationStack`] future runner.
+pub fn prepare_notification_stack(
+    initial: RuntimeNotificationConfig,
+    reload_path: Option<String>,
+    mac: String,
+    miner_name: String,
+    stats_broadcast_tx: broadcast::Sender<String>,
+    mining_sync_tx: broadcast::Sender<String>,
+    shutdown: CancellationToken,
+    command_sink: Option<MqttCommandSinkHandle>,
+) -> PreparedNotificationStack {
+    let mining_sync_rx = mining_sync_tx.subscribe();
+    PreparedNotificationStack {
+        initial,
+        reload_path,
+        mac,
+        miner_name,
+        stats_broadcast_tx,
+        mining_sync_rx,
+        shutdown,
+        command_sink,
+    }
+}
+
+impl PreparedNotificationStack {
+    /// Run the webhook dispatcher, mining-sync bridge, optional MQTT publisher,
+    /// and 5 s config reload loop inside the caller's owned task.
+    pub async fn run(self) {
+        let Self {
+            initial,
+            reload_path,
+            mac,
+            miner_name,
+            stats_broadcast_tx,
+            mining_sync_rx,
+            shutdown,
+            command_sink,
+        } = self;
+
+        let (webhook_cfg_tx, webhook_cfg_rx) =
+            tokio::sync::watch::channel(webhook_dispatch_config(&initial.webhook, &miner_name));
+        let (webhook_handle, webhook_rx) = dcentrald_api::webhook::webhook_channel();
+
+        if initial.webhook.enabled && !initial.webhook.url.trim().is_empty() {
+            tracing::info!(
+                // Redact the embedded token (Discord/Telegram put a secret in the path).
+                url = %crate::daemon::sanitize_webhook_url(&initial.webhook.url),
+                events = ?initial.webhook.events,
+                "Webhook event dispatcher enabled — share milestones / lucky shares will POST to configured URL"
+            );
+        } else {
+            tracing::debug!(
+                "Webhook event dispatcher idle at startup (default-OFF) — daemon will poll for config changes"
+            );
+        }
+
+        let mut mqtt_runtime = initial.mqtt;
+        if mqtt_runtime.enabled {
+            tracing::info!(
+                broker = %mqtt_runtime.redacted_broker(),
+                prefix = %mqtt_runtime.topic_prefix,
+                discovery = mqtt_runtime.discovery,
+                "MQTT publisher configured at startup"
+            );
+        } else {
+            tracing::debug!("MQTT disabled at startup — daemon will poll for config changes");
+        }
+
+        let dispatcher_fut = dcentrald_api::webhook::run_webhook_dispatcher(
+            webhook_rx,
+            webhook_cfg_rx,
+            dcentrald_api::webhook::WebhookDispatchTuning::default(),
+            shutdown.child_token(),
+        );
+        let bridge_fut = dcentrald_api::webhook::run_mining_sync_bridge(
+            webhook_handle,
+            mining_sync_rx,
+            WEBHOOK_SHARE_MILESTONE_EVERY,
+            shutdown.child_token(),
+        );
+        let reload_and_mqtt_fut = async move {
+            let mut reload_timer = tokio::time::interval(NOTIFICATION_RELOAD_INTERVAL);
+            reload_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut publisher = mqtt_runtime.enabled.then(|| {
+                spawn_mqtt_publisher(
+                    &mqtt_runtime,
+                    &stats_broadcast_tx,
+                    &mac,
+                    &shutdown,
+                    command_sink.clone(),
+                )
+            });
+
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        if let Some(task) = publisher.take() {
+                            task.stop().await;
+                        }
+                        break;
+                    }
+                    _ = reload_timer.tick() => {
+                        // No reload path (transient /tmp bring-up): keep the stack
+                        // running on the initial config.
+                        let Some(ref path) = reload_path else { continue };
+                        match RuntimeNotificationConfig::load(path) {
+                            Ok(runtime) => {
+                                // Webhook dispatcher hot-reload (watch push). A torn-down
+                                // dispatcher (all handles dropped) makes this a no-op.
+                                let _ = webhook_cfg_tx
+                                    .send(webhook_dispatch_config(&runtime.webhook, &miner_name));
+
+                                // MQTT publisher hot-reload — behaviour-equivalent to the
+                                // pre-P1-4 inline S9 logic.
+                                if runtime.mqtt != mqtt_runtime {
+                                    let old_runtime = mqtt_runtime.clone();
+                                    mqtt_runtime = runtime.mqtt;
+
+                                    if let Some(task) = publisher.take() {
+                                        task.stop().await;
+                                    }
+
+                                    if old_runtime.enabled && old_runtime.discovery
+                                        && (!mqtt_runtime.enabled || old_runtime.broker != mqtt_runtime.broker)
+                                    {
+                                        if let Err(error) = dcentrald_api::mqtt::withdraw_device_discovery(
+                                            &old_runtime.publisher_config(), &mac,
+                                        ).await {
+                                            tracing::warn!(%error, "Could not retire MQTT discovery on the previous broker");
+                                        }
+                                    }
+
+                                    if mqtt_runtime.enabled {
+                                        publisher = Some(spawn_mqtt_publisher(
+                                            &mqtt_runtime,
+                                            &stats_broadcast_tx,
+                                            &mac,
+                                            &shutdown,
+                                            command_sink.clone(),
+                                        ));
+                                    }
+
+                                    tracing::info!(
+                                        old_enabled = old_runtime.enabled,
+                                        new_enabled = mqtt_runtime.enabled,
+                                        broker = %mqtt_runtime.redacted_broker(),
+                                        prefix = %mqtt_runtime.topic_prefix,
+                                        discovery = mqtt_runtime.discovery,
+                                        interval_s = mqtt_runtime.publish_interval_s,
+                                        "Reloaded MQTT config from dcentrald.toml"
+                                    );
+                                } else if mqtt_runtime.enabled
+                                    && publisher.as_ref().is_some_and(MqttPublisherTask::is_finished)
+                                {
+                                    tracing::warn!(
+                                        "MQTT publisher exited unexpectedly — restarting with current config"
+                                    );
+                                    publisher = Some(spawn_mqtt_publisher(
+                                        &mqtt_runtime,
+                                        &stats_broadcast_tx,
+                                        &mac,
+                                        &shutdown,
+                                        command_sink.clone(),
+                                    ));
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = %error,
+                                    path = %path,
+                                    "Failed to reload MQTT config — keeping previous runtime settings"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        tokio::join!(dispatcher_fut, bridge_fut, reload_and_mqtt_fut);
+    }
+}
+
+/// Forward live `MinerState` updates onto `stats_broadcast_tx` using the same
+/// stats formatter and energy accumulator as the standard daemon publisher.
+///
+/// Only wired for standalone runtimes that do not run their own stats publisher
+/// (`has_external_stats_producer == false`), so standard mode never duplicates
+/// frames and idle modes without a live producer emit nothing synthetic.
+pub async fn run_live_stats_producer(
+    mut state_rx: tokio::sync::watch::Receiver<dcentrald_api::MinerState>,
+    power_rx: tokio::sync::watch::Receiver<dcentrald_autotuner::LivePowerEstimate>,
+    stats_broadcast_tx: broadcast::Sender<String>,
+    shutdown: CancellationToken,
+) {
+    let mut energy_acc = dcentrald_api::websocket::EnergyAccumulator::new();
+    let mut energy_last_tick = Instant::now();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            changed = state_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let state = state_rx.borrow_and_update().clone();
+                let power = power_rx.borrow().clone();
+                let now = Instant::now();
+                let elapsed_s = now.duration_since(energy_last_tick).as_secs_f64().min(60.0);
+                energy_last_tick = now;
+                let energy_kwh = energy_acc.add_sample(
+                    dcentrald_api::websocket::energy_integration_watts(&power),
+                    elapsed_s,
+                );
+                let ws_msg = dcentrald_api::websocket::build_stats_message(
+                    &state,
+                    &power,
+                    energy_kwh,
+                );
+                let _ = stats_broadcast_tx.send(ws_msg);
+            }
+        }
+    }
+}
+
 pub fn spawn_notification_stack(
     initial: RuntimeNotificationConfig,
     reload_path: Option<String>,
@@ -236,144 +485,17 @@ pub fn spawn_notification_stack(
     shutdown: CancellationToken,
     command_sink: Option<MqttCommandSinkHandle>,
 ) {
-    // ---- Event-bus → webhook dispatcher (+ mining-sync bridge) ----
-    // The dispatcher reads its config from a `watch` channel so a live
-    // `[webhook]` toggle applies without a restart (same UX as the MQTT
-    // reload). The bridge subscribes to the mining-sync broadcast and forwards
-    // share-milestone / lucky-share events; it holds a `WebhookHandle` clone,
-    // which keeps the dispatcher task alive for the lifetime of the stack.
-    let (webhook_cfg_tx, webhook_cfg_rx) =
-        tokio::sync::watch::channel(webhook_dispatch_config(&initial.webhook, &miner_name));
-    let webhook_dispatcher = dcentrald_api::webhook::WebhookDispatcher::spawn(
-        webhook_cfg_rx,
-        dcentrald_api::webhook::WebhookDispatchTuning::default(),
-        shutdown.child_token(),
+    let prepared = prepare_notification_stack(
+        initial,
+        reload_path,
+        mac,
+        miner_name,
+        stats_broadcast_tx,
+        mining_sync_tx,
+        shutdown,
+        command_sink,
     );
-    let _webhook_bridge = dcentrald_api::webhook::spawn_mining_sync_bridge(
-        webhook_dispatcher.handle(),
-        mining_sync_tx.subscribe(),
-        WEBHOOK_SHARE_MILESTONE_EVERY,
-        shutdown.child_token(),
-    );
-
-    if initial.webhook.enabled && !initial.webhook.url.trim().is_empty() {
-        tracing::info!(
-            // Redact the embedded token (Discord/Telegram put a secret in the path).
-            url = %crate::daemon::sanitize_webhook_url(&initial.webhook.url),
-            events = ?initial.webhook.events,
-            "Webhook event dispatcher enabled — share milestones / lucky shares will POST to configured URL"
-        );
-    } else {
-        tracing::debug!(
-            "Webhook event dispatcher idle at startup (default-OFF) — daemon will poll for config changes"
-        );
-    }
-
-    // ---- MQTT publisher (+ unified 5 s live-reload) ----
-    let mut mqtt_runtime = initial.mqtt;
-    if mqtt_runtime.enabled {
-        tracing::info!(
-            broker = %dcentrald_stratum::pool_api::sanitize_pool_url(&mqtt_runtime.broker),
-            prefix = %mqtt_runtime.topic_prefix,
-            discovery = mqtt_runtime.discovery,
-            "MQTT publisher started — your miner will appear in Home Assistant automatically"
-        );
-    } else {
-        tracing::debug!("MQTT disabled at startup — daemon will poll for config changes");
-    }
-
-    tokio::spawn(async move {
-        // Hold the dispatcher + its config sender for the task's lifetime so the
-        // webhook stack lives as long as the notification task.
-        let _webhook_dispatcher = webhook_dispatcher;
-
-        let mut reload_timer = tokio::time::interval(NOTIFICATION_RELOAD_INTERVAL);
-        reload_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut publisher = mqtt_runtime.enabled.then(|| {
-            spawn_mqtt_publisher(
-                &mqtt_runtime,
-                &stats_broadcast_tx,
-                &mac,
-                &shutdown,
-                command_sink.clone(),
-            )
-        });
-
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => {
-                    if let Some(task) = publisher.take() {
-                        task.cancel();
-                    }
-                    break;
-                }
-                _ = reload_timer.tick() => {
-                    // No reload path (transient /tmp bring-up): keep the stack
-                    // running on the initial config.
-                    let Some(ref path) = reload_path else { continue };
-                    match RuntimeNotificationConfig::load(path) {
-                        Ok(runtime) => {
-                            // Webhook dispatcher hot-reload (watch push). A torn-down
-                            // dispatcher (all handles dropped) makes this a no-op.
-                            let _ = webhook_cfg_tx
-                                .send(webhook_dispatch_config(&runtime.webhook, &miner_name));
-
-                            // MQTT publisher hot-reload — behaviour-equivalent to the
-                            // pre-P1-4 inline S9 logic.
-                            if runtime.mqtt != mqtt_runtime {
-                                let old_runtime = mqtt_runtime.clone();
-                                mqtt_runtime = runtime.mqtt;
-
-                                if let Some(task) = publisher.take() {
-                                    task.cancel();
-                                }
-
-                                if mqtt_runtime.enabled {
-                                    publisher = Some(spawn_mqtt_publisher(
-                                        &mqtt_runtime,
-                                        &stats_broadcast_tx,
-                                        &mac,
-                                        &shutdown,
-                                        command_sink.clone(),
-                                    ));
-                                }
-
-                                tracing::info!(
-                                    old_enabled = old_runtime.enabled,
-                                    new_enabled = mqtt_runtime.enabled,
-                                    broker = %dcentrald_stratum::pool_api::sanitize_pool_url(&mqtt_runtime.broker),
-                                    prefix = %mqtt_runtime.topic_prefix,
-                                    discovery = mqtt_runtime.discovery,
-                                    interval_s = mqtt_runtime.publish_interval_s,
-                                    "Reloaded MQTT config from dcentrald.toml"
-                                );
-                            } else if mqtt_runtime.enabled
-                                && publisher.as_ref().is_some_and(MqttPublisherTask::is_finished)
-                            {
-                                tracing::warn!(
-                                    "MQTT publisher exited unexpectedly — restarting with current config"
-                                );
-                                publisher = Some(spawn_mqtt_publisher(
-                                    &mqtt_runtime,
-                                    &stats_broadcast_tx,
-                                    &mac,
-                                    &shutdown,
-                                    command_sink.clone(),
-                                ));
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                path = %path,
-                                "Failed to reload MQTT config — keeping previous runtime settings"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    });
+    tokio::spawn(prepared.run());
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +523,8 @@ pub enum AlertEvent {
     /// Dangerous-temp / emergency-cut event. Wire name `thermal_safety`.
     #[serde(alias = "emergency_shutdown")]
     ThermalSafety {
-        temp_c: f32,
+        /// Measured temperature in Celsius when available.
+        temp_c: Option<f32>,
         chain_id: u8,
     },
     FanFailure {
@@ -1243,7 +1366,7 @@ mod alert_mapping_tests {
     #[test]
     fn redact_alert_event_is_noop_for_non_secret_variants() {
         let mut ev = AlertEvent::ThermalSafety {
-            temp_c: 75.0,
+            temp_c: Some(75.0),
             chain_id: 1,
         };
         let before = serde_json::to_string(&ev).unwrap();
@@ -1260,7 +1383,7 @@ mod alert_mapping_tests {
         let samples = [
             (
                 AlertEvent::ThermalSafety {
-                    temp_c: 72.0,
+                    temp_c: Some(72.0),
                     chain_id: 2,
                 },
                 "thermal_safety",
@@ -1345,7 +1468,7 @@ mod alert_mapping_tests {
     #[test]
     fn thermal_safety_is_canonical_json_and_keeps_emergency_shutdown_alias() {
         let ev = AlertEvent::ThermalSafety {
-            temp_c: 72.5,
+            temp_c: Some(72.5),
             chain_id: 2,
         };
         assert_eq!(ev.event_name(), "thermal_safety");
@@ -1365,7 +1488,7 @@ mod alert_mapping_tests {
         let from_canonical: AlertEvent = serde_json::from_value(json.clone()).unwrap();
         match from_canonical {
             AlertEvent::ThermalSafety { temp_c, chain_id } => {
-                assert_eq!(temp_c, 72.5);
+                assert_eq!(temp_c, Some(72.5));
                 assert_eq!(chain_id, 2);
             }
             other => panic!("expected ThermalSafety, got {other:?}"),
@@ -1378,7 +1501,7 @@ mod alert_mapping_tests {
         .unwrap();
         match from_legacy {
             AlertEvent::ThermalSafety { temp_c, chain_id } => {
-                assert_eq!(temp_c, 81.0);
+                assert_eq!(temp_c, Some(81.0));
                 assert_eq!(chain_id, 0);
             }
             other => panic!("legacy emergency_shutdown must parse as ThermalSafety, got {other:?}"),
@@ -1386,6 +1509,24 @@ mod alert_mapping_tests {
 
         let mapped = alert_event_to_webhook_event(&ev);
         assert_eq!(mapped.event_name(), ev.event_name());
+    }
+
+    #[test]
+    fn blind_thermal_safety_serializes_null_and_keeps_sensor_absence_when_mapped() {
+        let event: AlertEvent = serde_json::from_value(serde_json::json!({
+            "event": "emergency_shutdown",
+            "data": { "temp_c": null, "chain_id": 0 }
+        }))
+        .unwrap();
+        let expected = serde_json::json!({
+            "event": "thermal_safety",
+            "data": { "temp_c": null, "chain_id": 0 }
+        });
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        assert_eq!(
+            serde_json::to_value(alert_event_to_webhook_event(&event)).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -1524,7 +1665,7 @@ mod notification_stack_tests {
         );
         assert!(tx
             .try_send(AlertEvent::ThermalSafety {
-                temp_c: 80.0,
+                temp_c: Some(80.0),
                 chain_id: 0,
             })
             .is_ok());

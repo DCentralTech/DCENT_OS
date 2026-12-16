@@ -37,6 +37,37 @@ am2_ota_validate_package()
     python3 "$AM2_OTA_TOOL" verify-payload "$PACKAGE_BITSTREAM"
 }
 
+# Both checks take expectations captured from the authenticated manifest.
+# UBI dynamic volumes can expose erase padding past the payload's extent.
+am2_ota_verify_payload_bytes()
+{
+    _am2_payload_path=$1
+    _am2_payload_size=$2
+    _am2_payload_sha=$3
+    shift 3
+    python3 "$AM2_OTA_TOOL" verify-payload-bytes "$_am2_payload_path" \
+        --size "$_am2_payload_size" --sha256 "$_am2_payload_sha" "$@"
+}
+
+# Caller holds the private transaction workspace and deployment lock. Failed
+# captures may remain until normal workspace cleanup; never retry/reuse them.
+am2_ota_capture_fpga()
+{
+    [ "$#" = 2 ] || return 1
+    case "$1" in 1|2) ;; *) return 1 ;; esac
+    dcent_sysupgrade_workspace_require_absent "$2" || return 1
+    "$AM2_OTA_WRITER" read dual10 "fpga$1" "$2" || return 1
+}
+
+am2_ota_plan_rollback()
+{
+    AM2_OTA_PREVIOUS_CAPTURE=$(dcent_sysupgrade_workspace_path am2-native-previous-fpga) || return 1
+    am2_ota_capture_fpga "$PREVIOUS_FW" "$AM2_OTA_PREVIOUS_CAPTURE" || return 1
+    python3 "$AM2_OTA_TOOL" rollback-script --receipt "$AM2_OTA_DIR/receipt.json" \
+        --environment "$AM2_OTA_DIR/env.current" --cmdline /proc/cmdline --current "$CURRENT_FW" \
+        --previous-fpga-capture "$AM2_OTA_PREVIOUS_CAPTURE" --output "$AM2_OTA_DIR/env.rollback" || return 1
+}
+
 am2_ota_prepare()
 {
     [ -r "$AM2_OTA_TOOL" ] && [ -x "$AM2_OTA_WRITER" ] || {
@@ -49,9 +80,18 @@ am2_ota_prepare()
     dcent_sysupgrade_workspace_require_absent "$AM2_OTA_PRE" || return 1
     fw_printenv -c "$FW_ENV_CONFIG" > "$AM2_OTA_PRE" 2> "$AM2_OTA_ERRORS" || return 1
     [ ! -s "$AM2_OTA_ERRORS" ] || return 1
+    # Direct SSH updates must prove their own boot recovery before even the
+    # read-only MTD admission/capture. Native AM2 uses its exact two-slot
+    # dispatcher, not the stock auto_recovery script or a substring test.
+    # The complete replacement carries panic=5; old exact tuples migrate
+    # atomically with the selector under the caller's armed journal.
+    python3 "$AM2_OTA_TOOL" admit-source --environment "$AM2_OTA_PRE" \
+        --current "$CURRENT_FW" || return 1
     "$AM2_OTA_WRITER" check dual10 "fpga$INACTIVE_FW" || return 1
+    AM2_OTA_ACTIVE_CAPTURE=$(dcent_sysupgrade_workspace_path am2-native-active-fpga) || return 1
+    am2_ota_capture_fpga "$CURRENT_FW" "$AM2_OTA_ACTIVE_CAPTURE" || return 1
     python3 "$AM2_OTA_TOOL" prepare --bitstream "$PACKAGE_BITSTREAM" \
-        --active-fpga "/dev/mtd$((CURRENT_FW + 1))" --environment "$AM2_OTA_PRE" \
+        --active-fpga-capture "$AM2_OTA_ACTIVE_CAPTURE" --environment "$AM2_OTA_PRE" \
         --package-sha256 "$AM2_OTA_PACKAGE_SHA256" \
         --cmdline "$PROC_CMDLINE_PATH" --current "$CURRENT_FW" --output "$AM2_OTA_DIR" || return 1
 }
@@ -83,10 +123,15 @@ am2_ota_write_fabric()
 
 am2_ota_commit_script()
 {
-    # Bind the initial source boot tuple to the snapshot immediately before
-    # commit, including unrelated keys that must remain untouched.
-    cmp "$AM2_OTA_PRE" "$ENV_PRE_TEMP" || return 1
-    cp "$AM2_OTA_DIR/env.change" "$FW_SETENV_SCRIPT"
+    # The durable rollback receipt and the transaction must agree before
+    # using either. The parsed comparison covers every record and tolerates
+    # different fw_printenv display order.
+    if ! cmp -s "$AM2_OTA_DIR/receipt.json" "$AM2_OTA_SAVE/receipt.json"; then
+        echo "Error: retained native OTA receipt is missing or differs from the prepared transaction." >&2
+        return 1
+    fi
+    python3 "$AM2_OTA_TOOL" commit-script --receipt "$AM2_OTA_SAVE/receipt.json" \
+        --environment "$ENV_PRE_TEMP" --output "$FW_SETENV_SCRIPT"
 }
 
 am2_ota_verify_snapshot()
@@ -113,6 +158,7 @@ am2_ota_apply_environment()
     [ ! -s "$_am2_errors" ] || return 1
     if am2_ota_verify_snapshot after "$_am2_readback" 2> "$AM2_OTA_DIR/env.verify-after.errors"; then
         AM2_OTA_ENV_RESULT=committed
+        echo "  Native AM2 recovery env readback verified (CRC-valid boot-env configured; physical fallback unverified): previous-slot fallback, panic=5"
         if [ "$AM2_OTA_ENV_WRITE_RC" -ne 0 ]; then
             echo "WARNING: fw_setenv returned an error; complete CRC-valid readback proves the new boot environment." >&2
         fi

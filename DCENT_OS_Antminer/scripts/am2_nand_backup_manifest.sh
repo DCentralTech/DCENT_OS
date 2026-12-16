@@ -4,7 +4,7 @@
 # checked-in read-only evidence. Modeled after am3_bb_mtd_backup_manifest.sh.
 #
 # AM2 partition layout (per `a lab unit` U-Boot env extraction at
-# ):
+# `vendor-inputs/extractions/s19j-am2-139/uboot_env.txt`):
 #   mtd0  boot              8 MiB
 #   mtd1  boot-failover    12 MiB
 #   mtd2  fpga1             2 MiB

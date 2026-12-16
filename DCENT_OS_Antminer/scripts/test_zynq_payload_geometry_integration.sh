@@ -129,20 +129,23 @@ done
 require_pattern "$PACKAGE" '. "$SCRIPT_DIR/lib/sysupgrade_zynq_geometry.sh"' \
     "legacy S9/AM2 producer sources canonical geometry"
 require_order "$PACKAGE" 'ROOTFS_SIZE=' \
-    'dcent_zynq_geometry_require_payload_fit "$BOARD_NAME" rootfs "$ROOTFS_SIZE"' \
+    'dcent_zynq_geometry_require_storage_payload_fit "$BOARD_NAME" "$S9_STORAGE_PROFILE" rootfs "$ROOTFS_SIZE"' \
     "legacy producer measures rootfs before geometry admission"
 require_order "$PACKAGE" 'KERNEL_SIZE=' \
-    'dcent_zynq_geometry_require_payload_fit "$BOARD_NAME" kernel "$KERNEL_SIZE"' \
+    'dcent_zynq_geometry_require_storage_payload_fit "$BOARD_NAME" "$S9_STORAGE_PROFILE" kernel "$KERNEL_SIZE"' \
     "legacy producer measures kernel before geometry admission"
 require_order "$PACKAGE" \
-    'dcent_zynq_geometry_require_payload_fit "$BOARD_NAME" kernel "$KERNEL_SIZE"' \
+    'dcent_zynq_geometry_require_storage_payload_fit "$BOARD_NAME" "$S9_STORAGE_PROFILE" kernel "$KERNEL_SIZE"' \
     'header "Building Sysupgrade Package"' \
     "legacy producer admits payloads before package staging"
+require_pattern "$PACKAGE" \
+    'stock95 package exceeds its explicit 8MiB/20MiB payload capacities' \
+    "stock95 producer refuses oversized stock95 payloads outright"
 
 require_pattern "$PRE_FLASH" 'SCRIPT_DIR/lib/sysupgrade_zynq_geometry.sh' \
     "package-only validator sources canonical host geometry"
 require_pattern "$PRE_FLASH" \
-    'am1-s9|am2-s19j|am2-s19jpro|am2-s19pro|am2-s17p)' \
+    'am1-s9|am2-s19j|am2-s19jpro|am2-s19pro|am2-s17p|am2-s17plus|am2-t17|am2-t17plus)' \
     "package-only validator covers every admitted Zynq board identity"
 
 require_pattern "$AM1_MANIFEST" 'am1_nand_backup_manifest.py' \
@@ -307,23 +310,49 @@ do
     require_pattern "$_dcent_geometry_sysupgrade" \
         'ZYNQ_GEOMETRY_HELPER="/usr/libexec/dcentos/sysupgrade-zynq-geometry.sh"' \
         "$_dcent_geometry_variant binds the installed geometry ABI"
-    require_pattern "$_dcent_geometry_sysupgrade" \
-        'dcent_zynq_geometry_tar_preextract_ceiling "$EXPECTED_BOARD"' \
-        "$_dcent_geometry_variant delegates archive ceiling policy"
-    require_pattern "$_dcent_geometry_sysupgrade" \
-        'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" rootfs "$ROOTFS_SIZE"' \
-        "$_dcent_geometry_variant gates extracted rootfs bytes"
-    require_pattern "$_dcent_geometry_sysupgrade" \
-        'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" kernel "$PACKAGE_KERNEL_SIZE"' \
-        "$_dcent_geometry_variant gates extracted package-kernel bytes"
-    require_order "$_dcent_geometry_sysupgrade" \
-        'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" rootfs "$ROOTFS_SIZE"' \
-        'if [ "$TEST_ONLY" = "1" ]; then' \
-        "$_dcent_geometry_variant admits canonical rootfs geometry before test-only success"
-    require_order "$_dcent_geometry_sysupgrade" \
-        'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" kernel "$PACKAGE_KERNEL_SIZE"' \
-        'if [ "$TEST_ONLY" = "1" ]; then' \
-        "$_dcent_geometry_variant admits canonical kernel geometry before test-only success"
+    case "$_dcent_geometry_sysupgrade" in
+        */zynq/rootfs-overlay/*)
+            # STOCK95 epoch: the base S9 writer delegates through the
+            # storage-profile-scoped geometry calls (legacy windows unchanged
+            # under profile=legacy; stock95 adds its explicit 8/20MiB windows).
+            require_pattern "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_tar_storage_ceiling "$EXPECTED_BOARD"' \
+                "$_dcent_geometry_variant delegates storage-profile archive ceiling policy"
+            require_pattern "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_storage_payload_fit "$EXPECTED_BOARD" "$PACKAGE_STORAGE_PROFILE" rootfs "$ROOTFS_SIZE"' \
+                "$_dcent_geometry_variant gates extracted rootfs bytes per storage profile"
+            require_pattern "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_storage_payload_fit "$EXPECTED_BOARD" "$PACKAGE_STORAGE_PROFILE" kernel "$PACKAGE_KERNEL_SIZE"' \
+                "$_dcent_geometry_variant gates extracted package-kernel bytes per storage profile"
+            require_order "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_storage_payload_fit "$EXPECTED_BOARD" "$PACKAGE_STORAGE_PROFILE" rootfs "$ROOTFS_SIZE"' \
+                'if [ "$TEST_ONLY" = "1" ]; then' \
+                "$_dcent_geometry_variant admits profile-scoped rootfs geometry before test-only success"
+            require_order "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_storage_payload_fit "$EXPECTED_BOARD" "$PACKAGE_STORAGE_PROFILE" kernel "$PACKAGE_KERNEL_SIZE"' \
+                'if [ "$TEST_ONLY" = "1" ]; then' \
+                "$_dcent_geometry_variant admits profile-scoped kernel geometry before test-only success"
+            ;;
+        *)
+            require_pattern "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_tar_preextract_ceiling "$EXPECTED_BOARD"' \
+                "$_dcent_geometry_variant delegates archive ceiling policy"
+            require_pattern "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" rootfs "$ROOTFS_SIZE"' \
+                "$_dcent_geometry_variant gates extracted rootfs bytes"
+            require_pattern "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" kernel "$PACKAGE_KERNEL_SIZE"' \
+                "$_dcent_geometry_variant gates extracted package-kernel bytes"
+            require_order "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" rootfs "$ROOTFS_SIZE"' \
+                'if [ "$TEST_ONLY" = "1" ]; then' \
+                "$_dcent_geometry_variant admits canonical rootfs geometry before test-only success"
+            require_order "$_dcent_geometry_sysupgrade" \
+                'dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" kernel "$PACKAGE_KERNEL_SIZE"' \
+                'if [ "$TEST_ONLY" = "1" ]; then' \
+                "$_dcent_geometry_variant admits canonical kernel geometry before test-only success"
+            ;;
+    esac
     require_pattern "$_dcent_geometry_sysupgrade" 'payload_fits_ubi_volume' \
         "$_dcent_geometry_variant retains runtime volume-fit defense"
 done

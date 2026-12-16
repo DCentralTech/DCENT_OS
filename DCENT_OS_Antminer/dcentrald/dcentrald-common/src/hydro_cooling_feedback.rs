@@ -58,6 +58,206 @@
 
 use std::sync::Mutex;
 
+#[path = "hydro_source_epoch.rs"]
+mod source_epoch;
+pub use source_epoch::{CoolingSourceBinding, CoolingSourceEpoch, CoolingSourceRevision, CoolingSourceRevoker};
+
+/// Liquid product families. These describe cooling, not a carrier, wire
+/// identity, work codec, PSU polarity, or permission to energize a board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiquidFamily {
+    S9Hydro,
+    S19Hydro,
+    T19Hydro,
+    S19ProHydro,
+    S19ProHydro120,
+    S19ProPlusHydro,
+    S19XpHydro,
+    S19XpPlusHydro,
+    S21Hydro,
+    S21PlusHydro,
+    S21XpHydro,
+    S21eXpHydro,
+    S21eHydro,
+    S21Immersion,
+    S21XpImmersion,
+}
+
+/// Exact product rows; never select a liquid policy from a carrier prefix
+/// or from the word `immersion` in an air board's optional cooling modes.
+/// HHB rows are joined to held stock profiles; later/immersion identities
+/// come from vnish_thermal_matrix_1_2_7.json. No geometry is invented here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiquidBoardRow {
+    pub board_target: &'static str,
+    pub model_code: &'static str,
+    pub family: LiquidFamily,
+    pub board_names: &'static [&'static str],
+}
+
+//  registration (HYDRO-PLATFORM-DESIGN §3 "row-key reconciliation"):
+// rows are keyed by their SUPPORT_MATRIX names — the historical `am3-*`
+// prefixes were re-keyed to `am2-*`, the four missing rows
+// (`am2-t19-hydro`, `am2-s19pro-hydro-120`, `am2-s21e-xp-hydro`,
+// `am2-s19xp-plus-hydro`) were added, and the in-tree `am3-s21e-hydro` row
+// was re-keyed to `amlogic-s21ehydro` per the wave-3 board-set adjudication
+// (its H6HB708xx board set IS the S21e Hydro product = design row #15; see
+// the census comments). Old keys resolve through
+// [`DEPRECATED_LIQUID_BOARD_ROW_ALIASES`] for one release.
+pub const LIQUID_BOARD_ROWS: &[LiquidBoardRow] = &[
+    LiquidBoardRow { board_target: "am1-s9-hydro", model_code: "s9-hydro", family: LiquidFamily::S9Hydro, board_names: &[] },
+    LiquidBoardRow { board_target: "am2-s19-hydro", model_code: "s19-hydro", family: LiquidFamily::S19Hydro, board_names: &["HHB28601"] },
+    // #3 (§1.5): the base T19 Hydro — the S19 Hydro's topology twin
+    // (HHB28602, identical sensor block; two-vendor hwscan decode joining
+    // the official 202212121629 image stamp).
+    LiquidBoardRow { board_target: "am2-t19-hydro", model_code: "t19-hydro", family: LiquidFamily::T19Hydro, board_names: &["HHB28602"] },
+    LiquidBoardRow { board_target: "am2-s19pro-hydro", model_code: "s19pro-hydro", family: LiquidFamily::S19ProHydro, board_names: &["HHB42601", "HHB42602", "HHB42631", "HHB42701", "HHB42711", "TH401"] },
+    // #5 (§1.5): the 120-chip VNish-only variant (HHB30601, BM1360) — a
+    // distinct row from the BM1362 family base, never an alias.
+    LiquidBoardRow { board_target: "am2-s19pro-hydro-120", model_code: "s19pro-hydro-120", family: LiquidFamily::S19ProHydro120, board_names: &["HHB30601"] },
+    LiquidBoardRow { board_target: "am2-s19pro-plus-hydro", model_code: "s19pro-plus-hydro", family: LiquidFamily::S19ProPlusHydro, board_names: &["HHB42601", "HHB42602", "HHB42631", "HHB42701", "HHB42711", "TH401"] },
+    // Serves census rows #7/#8/#9 (the HHB56 machine family is shared by
+    // s19xp / s19exp / t19pro — one wire-identity roster, three products).
+    LiquidBoardRow { board_target: "am2-s19xp-hydro", model_code: "s19xp-hydro", family: LiquidFamily::S19XpHydro, board_names: &["HHB56601", "HHB56611", "HHB56701", "HHB56603", "HHB56613", "HHB56702", "H6HB56702", "H1HB56703"] },
+    // HHB68701 is SHARED with `am2-s19xp-plus-hydro` (row #14): the held
+    // s21-hydro stock topol enumerates it (jt 19.00, BM1368 3x180) AND the
+    // VNish hwscan names it the S19 XP+ Hydro board. Stock stands where
+    // held (row #10 keeps it); the v-only row #14 keeps it too — the
+    // operator-declared platform row + its differing rosters are the bench
+    // discriminator (§1.4-4, bench card row-14 delta).
+    LiquidBoardRow { board_target: "am2-s21-hydro", model_code: "s21-hydro", family: LiquidFamily::S21Hydro, board_names: &["HHB68601", "HHB68602", "HHB68501", "HHB68502", "HHB68503", "HHB68504", "HHB68701"] },
+    LiquidBoardRow { board_target: "am2-s21plus-hydro", model_code: "s21plus-hydro", family: LiquidFamily::S21PlusHydro, board_names: &["H6HB70701", "H6HB70702", "H6HB70704"] },
+    // H6HB70601 overlaps the legacy feedback row #13. The shared stock
+    // topology catalog lists it. The signed 20250106 bmminer maps it to
+    // S21 Pro Hydro, H6HB70501 to S21 XP Hydro and H6HB70602 to S21e XP Hydro.
+    LiquidBoardRow { board_target: "am2-s21xp-hydro", model_code: "s21xp-hydro", family: LiquidFamily::S21XpHydro, board_names: &["H6HB70601", "H6HB70602", "H6HB70501", "H1HB70601"] },
+    // #13 (§1.5): legacy feedback matching from the earlier vendor census.
+    // The exact held H6 S21e XP Hydro identity is H6HB70602. The rooted
+    // U3S21EXPH release identifies its H1 selectors separately. The
+    // H6HB708xx set belongs to the distinct S21e Hydro row.
+    LiquidBoardRow { board_target: "am2-s21e-xp-hydro", model_code: "s21e-xp-hydro", family: LiquidFamily::S21eXpHydro, board_names: &["H6HB70601", "H1HB70602"] },
+    // #14 (§1.5): the 2025 "+"-generation hydro (HHB687xx, BM1368 3x180;
+    // VNish-only, FR-1.27 .bmu held but undecoded).
+    LiquidBoardRow { board_target: "am2-s19xp-plus-hydro", model_code: "s19xp-plus-hydro", family: LiquidFamily::S19XpPlusHydro, board_names: &["HHB68701", "HHB68702", "HHB68703"] },
+    // #15 (§1.5): the S21e Hydro (H6HB70801/02, Amlogic A113D carrier
+    // class; stock FR-1.42 topol enumerates exactly these two machines).
+    // Re-keyed from the in-tree `am3-s21e-hydro` key whose board set this
+    // always was.
+    LiquidBoardRow { board_target: "amlogic-s21ehydro", model_code: "s21e-hydro", family: LiquidFamily::S21eHydro, board_names: &["H6HB70801", "H6HB70802"] },
+    LiquidBoardRow { board_target: "am3-s21-imm", model_code: "s21-imm", family: LiquidFamily::S21Immersion, board_names: &["IHB68601"] },
+    LiquidBoardRow { board_target: "am3-s21xp-imm", model_code: "s21xp-imm", family: LiquidFamily::S21XpImmersion, board_names: &["M1HB70601", "M1HB70602"] },
+];
+
+/// Historical `am3-*` → SUPPORT_MATRIX `am2-*`/`amlogic-*` row keys (the
+/// wave-3 re-key, kept for one release). Aliases resolve ONLY through
+/// [`liquid_board_row`] lookups; nothing mints them.
+const DEPRECATED_LIQUID_BOARD_ROW_ALIASES: &[(&str, &str)] = &[
+    ("am3-s19xp-hydro", "am2-s19xp-hydro"),
+    ("am3-s21-hydro", "am2-s21-hydro"),
+    ("am3-s21plus-hydro", "am2-s21plus-hydro"),
+    ("am3-s21xp-hydro", "am2-s21xp-hydro"),
+    ("am3-s21e-hydro", "amlogic-s21ehydro"),
+];
+
+pub fn liquid_board_row(board_target: &str) -> Option<&'static LiquidBoardRow> {
+    LIQUID_BOARD_ROWS
+        .iter()
+        .find(|row| row.board_target == board_target)
+        .or_else(|| {
+            DEPRECATED_LIQUID_BOARD_ROW_ALIASES
+                .iter()
+                .find(|(old, _)| *old == board_target)
+                .and_then(|(_, new)| LIQUID_BOARD_ROWS.iter().find(|row| row.board_target == *new))
+        })
+}
+
+impl LiquidBoardRow {
+    /// An external loop has no chassis-fan rung. Its terminal response is
+    /// always hash power removal, even when no fan actuator exists.
+    pub const fn cut_ladder(&self) -> &'static [crate::cooling_medium::CutRung] {
+        crate::cooling_medium::CANONICAL_EXTERNAL_LOOP_LADDER
+    }
+
+    pub const fn medium(&self) -> crate::cooling_medium::CoolingMedium {
+        use crate::cooling_medium::CoolingMedium;
+        match self.family {
+            LiquidFamily::S21Immersion | LiquidFamily::S21XpImmersion => CoolingMedium::Immersion,
+            _ => CoolingMedium::Hydro,
+        }
+    }
+
+    /// S9 has generation evidence but still needs wire identity/population.
+    /// An empty roster never admits an arbitrary hashboard name.
+    pub fn matches_decoded_identity(&self, board_name: &str) -> bool {
+        self.board_names.contains(&board_name)
+    }
+
+    pub const fn chip_cutoff_c(&self) -> i16 {
+        match self.family {
+            // 79 C stock compare; cut AT the bound (conservative).
+            LiquidFamily::S9Hydro => 79,
+            // VNish's 90 C ceiling is stricter than S19 stock's 100 C.
+            _ => 90,
+        }
+    }
+
+    /// Board-temperature channel coverage per populated chain and exact SKU.
+    /// S19 Hydro's six NCT218 channels are separate from its two LM75A PIC
+    /// channels. Other counts follow the held per-model thermal sensor rows;
+    /// adapters with additional stock channels must supply those too.
+    pub fn board_sensor_count(&self, decoded_board_name: Option<&str>) -> Option<usize> {
+        if self.family == LiquidFamily::S9Hydro {
+            // Cooling-only generation profile; never invent a wire identity.
+            return decoded_board_name.is_none().then_some(0);
+        }
+        let name = decoded_board_name?;
+        if !self.matches_decoded_identity(name) { return None; }
+        Some(match self.family {
+            LiquidFamily::S9Hydro => unreachable!(),
+            // HHB28 twins: six NCT218 board-direct channels per chain.
+            LiquidFamily::S19Hydro | LiquidFamily::T19Hydro => 6,
+            // VNish-only variants: the 120-chip HHB30601 pic pair; the
+            // HHB687xx "+"-generation direct pair.
+            LiquidFamily::S19ProHydro120 | LiquidFamily::S19XpPlusHydro => 2,
+            LiquidFamily::S21Hydro => 2,
+            LiquidFamily::S21PlusHydro if name == "H6HB70701" => 4,
+            LiquidFamily::S21PlusHydro | LiquidFamily::S21eHydro => 7,
+            // U3S21EXPH container boards: VNish decodes H1HB70602 with 8
+            // switched channels; the shared H6HB70601 keeps its 4-channel
+            // s21xp-hydro decode (bench reconciles the segment map, ◆ S4).
+            LiquidFamily::S21eXpHydro if name == "H6HB70601" => 4,
+            LiquidFamily::S21eXpHydro => 8,
+            _ => 4,
+        })
+    }
+}
+
+/// Official S9 Hydro 2019-09-20 bmminer, .data 0x83a20.
+pub const S9_HYDRO_MIN_PWM_PERCENT: u8 = 25;
+/// Stock S19 Hydro HHB28601 topol.conf, APW11 (spelled AWP11 in stock).
+/// These versions are specific to this product, not an APW family wildcard.
+pub const S19_HYDRO_APW11_VERSIONS: &[u8] = &[97, 98, 66, 100, 101, 102];
+/// Raw `levels.json` tokens. The triage calls these mV, while the existing
+/// S19 stock module uses centivolts. Retain the raw units; this is NOT a
+/// voltage command or permission to reuse an air PSU conversion/ceiling.
+pub const S19_HYDRO_STOCK_VOLTAGE_RANGE: (u16, u16) = (1880, 2080);
+/// NCT218 sensor locations on EACH HHB28601 chain (stock topol.conf).
+pub const S19_HYDRO_NCT218_ASIC_INDICES: &[u16] = &[0, 12, 24, 79, 91, 103];
+pub const S19_HYDRO_LM75A_ADDRESSES: &[u8] = &[0x48, 0x49];
+
+/// Held S19 Hydro fused-water interval, distinct from the 30..180 s
+/// startup temperature-spread wait. This value alone grants no permission.
+pub const S19_HYDRO_FLOW_FUSE_S: u64 = 100;
+
+/// Exact symmetric S19 Hydro water law over the same global PIC cache.
+/// This is only the temperature predicate: freshness, bounds, timer, actual
+/// source ownership and power/work authority belong to their real owners.
+pub fn s19_hydro_fused_water_healthy(a: i16, b: i16) -> bool {
+    let warmest = a.max(b);
+    let delta = a.abs_diff(b);
+    (warmest <= 55 && delta <= 2) || (warmest <= 38 && delta <= 4)
+}
+
 /// How fresh a sample must be for the permit law. Abstract tick (the
 /// caller's monotonic clock unit — seconds at the daemon's choice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +344,21 @@ pub struct WaterPermitBounds {
 }
 
 impl WaterPermitBounds {
+    /// Fleet inputs may narrow the safe window, including to an empty
+    /// window, but cannot relax any of the composition's safety bounds.
+    pub fn tightened(self) -> Self {
+        let ceiling = Self::conservative_default();
+        Self {
+            min_water_c: self.min_water_c.max(ceiling.min_water_c),
+            max_water_c: self.max_water_c.min(ceiling.max_water_c),
+            max_inlet_outlet_delta_c: self.max_inlet_outlet_delta_c
+                .clamp(0, ceiling.max_inlet_outlet_delta_c),
+            freshness: FreshnessBound {
+                max_age_ticks: self.freshness.max_age_ticks.min(ceiling.freshness.max_age_ticks),
+            },
+        }
+    }
+
     /// The composition's declared defaults (policy floor, not a stock
     /// constant extraction).
     pub const fn conservative_default() -> Self {
@@ -275,6 +490,22 @@ impl OperatorResetToken {
     }
 }
 
+/// The wave-3 operator-command surface (HYDRO-PLATFORM-DESIGN §4.2): the
+/// ONE function outside `OperatorResetToken`'s private mint that can
+/// produce a token, so `POST /api/thermal/hydro/reset` can clear a latched
+/// hydro gate AFTER the operator's physical verification of the loop.
+///
+/// Authority boundary, stated honestly: this moves the mint capability
+/// from "nobody outside this module" to "exactly this named function" —
+/// the mining path still cannot construct a token (the type stays
+/// field-private; the doctest pin below still fails to compile) and the
+/// ONLY caller is the daemon's audited operator-reset command handler,
+/// which refuses unless the request explicitly acknowledges the physical
+/// verification. Every mint is an auditable act at the caller.
+pub fn operator_reset_token_for_operator_surface() -> OperatorResetToken {
+    OperatorResetToken::mint_after_operator_physical_verification()
+}
+
 /// Gate state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoffState {
@@ -320,7 +551,7 @@ impl ExternalCutoffGate {
     pub fn monitor_tick(&self, now: u64) {
         let mut inner = self.lock();
         if let Some(last) = inner.last_monitor_tick {
-            if now.saturating_sub(last) > self.freshness.max_age_ticks {
+            if now < last || now - last > self.freshness.max_age_ticks {
                 if inner.state == CutoffState::Armed {
                     inner.state = CutoffState::Latched { cause: CutoffCause::MonitorLost };
                     inner.trips += 1;
@@ -412,6 +643,7 @@ impl CoolingSupervisor {
         generation: crate::hydro_immersion_profiles::HydroFeedbackGeneration,
         bounds: WaterPermitBounds,
     ) -> Self {
+        let bounds = bounds.tightened();
         Self { authority, generation, bounds, gate: ExternalCutoffGate::armed(bounds.freshness) }
     }
 
@@ -432,6 +664,15 @@ impl CoolingSupervisor {
     /// → fresh → flow → temp window → delta. Work may only (re)start on
     /// `Granted`; any refusal leaves mining off.
     pub fn water_permit(&self, now: u64, snapshot: &WaterSnapshot, flow: Option<FlowObservation>) -> PermitDecision {
+        self.evaluate_water_permit(now, snapshot, flow, true)
+    }
+
+    /// Assess the same permit for telemetry without changing the cutoff gate.
+    pub fn inspect_water_permit(&self, now: u64, snapshot: &WaterSnapshot, flow: Option<FlowObservation>) -> PermitDecision {
+        self.evaluate_water_permit(now, snapshot, flow, false)
+    }
+
+    fn evaluate_water_permit(&self, now: u64, snapshot: &WaterSnapshot, flow: Option<FlowObservation>, latch: bool) -> PermitDecision {
         // 0. Authority: an Unproven composition never permits.
         if self.authority == FeedbackAuthority::Unproven {
             return PermitDecision::Refused(WaterPermitRefusal::FeedbackAuthorityUnproven);
@@ -446,8 +687,10 @@ impl CoolingSupervisor {
         //    re-takes it (a non-reentrant Mutex would deadlock).
         let last_tick = self.gate.lock().last_monitor_tick;
         match last_tick {
-            Some(last) if now.saturating_sub(last) > self.bounds.freshness.max_age_ticks => {
-                self.gate.trip(CutoffCause::MonitorLost, now);
+            Some(last) if now < last || now - last > self.bounds.freshness.max_age_ticks => {
+                if latch {
+                    self.gate.trip(CutoffCause::MonitorLost, now);
+                }
                 return PermitDecision::Refused(WaterPermitRefusal::MonitorLost);
             }
             Some(_) => {}
@@ -507,7 +750,9 @@ impl CoolingSupervisor {
                 // Reverse flow trips the gate at EVERY generation (the
                 // G5 jig law proves the immediate power-off; older gens
                 // get the strictly-safer same treatment).
-                self.gate.trip(CutoffCause::WaterFlowReverse, now);
+                if latch {
+                    self.gate.trip(CutoffCause::WaterFlowReverse, now);
+                }
                 return PermitDecision::Refused(WaterPermitRefusal::FlowReverse);
             }
             Some(FlowObservation::Flowing) => {}
@@ -565,17 +810,465 @@ impl CoolingSupervisor {
                 WaterPermitRefusal::InletOutletDeltaTooLarge { .. } => Some(CutoffCause::InletOutletDelta),
                 WaterPermitRefusal::NotFlowing => Some(CutoffCause::FlowLost),
                 WaterPermitRefusal::MonitorLost => Some(CutoffCause::MonitorLost),
-                // Absent/stale sensors and unproven authority are
-                // startup-refusals; while mining they also fail closed
-                // but do not name a physical cause (the latch records
-                // MonitorLost semantics only for a true liveness miss).
-                _ => None,
+                // Returning Armed here would let an active caller keep
+                // hashing without a valid permit. Missing authority or
+                // telemetry is loss of monitoring, even with heartbeats.
+                WaterPermitRefusal::SensorAbsent(_)
+                | WaterPermitRefusal::SensorStale(_)
+                | WaterPermitRefusal::FeedbackAuthorityUnproven => Some(CutoffCause::MonitorLost),
+                WaterPermitRefusal::CutoffLatched(_) => None,
             };
             if let Some(cause) = cause {
                 self.gate.trip(cause, now);
             }
         }
         self.gate.state()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-model hydro sensor census (round-5 lane L-O,
+//  §1.5) — the
+// acquisition-side roster that joins [`LIQUID_BOARD_ROWS`] to the held
+// sensor bytes. Pure data, no I/O: the hal sensor sources
+// (dcentrald-hal `hydro_sensors`) and the thermal owner
+// (dcentrald-thermal `hydro_owner`) both key off these rows.
+//
+// Sources per row (the design's source column): `t` = held stock
+// `topol.conf` (paths + sha256 in HYDRO-PLATFORM-DESIGN §1.2/§9.2, oracle
+// fixture `emu-twin/corpus/stock_immersion_hydro_policy.json`), `e` = held
+// bmminer ELF strings, `v` = VNish 1.2.7 hwscan matrix
+// (`dcentrald-silicon-profiles/src/vnish_thermal_matrix_1_2_7.json` field
+// `sensor_access`), `r` = acquisition/board_desc registry notes. Per the e6
+// adjudication, STOCK TOPOL STANDS WHERE HELD; VNish is the only source for
+// rows with no held stock topol, and every such row carries the
+// single-vendor bench-reconcile marker.
+//
+// Row keys are the SUPPORT_MATRIX names (§1.5). The wave-3 registration
+// re-keyed the historical `am3-*` LIQUID_BOARD_ROWS keys to these names and
+// added the four missing rows, so every census row now names its serving
+// liquid row (`hydro_census_for_liquid_row` joins the FIRST table row that
+// names a key — the shared machine families #7/#8/#9 and #10/#14 resolve to
+// their primary).
+// ---------------------------------------------------------------------------
+
+/// Which sensor silicon a roster slot carries (held `device`/`stock_type`
+/// strings; NCT218 and TMP451 appear exactly where the census found them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HydroSensorChip {
+    Lm75a,
+    Nct218,
+    Tmp451,
+}
+
+/// How a hydro row's coolant sensors are reached. The three values are the
+/// VNish 1.2.7 `sensor_access` census terms; stock topol implies `ViaPic`
+/// for `pic.sensor[]`/`chain.sensor[]` and direct control-board I²C for
+/// `ctrlboardsensor[]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HydroSensorAccess {
+    /// Chain PIC1704 sensor-path reads (`read_sensor_on_pic`, held-strings
+    /// operation name) over the FPGA UART relay.
+    ViaPic,
+    /// Control-board local I²C (zynq `ps7_i2c@e0005000`; AML `i2c@1e000`).
+    DirectI2c,
+    /// Bus-switch segment select then per-segment reads.
+    ViaBusSwitch,
+}
+
+/// One censused sensor slot outside the PIC path (`chain.sensor[]` /
+/// `ctrlboardsensor[]`): chip, exact I²C address, verbatim placement, and
+/// how it is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HydroSensorSlot {
+    pub chip: HydroSensorChip,
+    pub i2c_addr: u8,
+    /// Verbatim placement from the held bytes (topol `x`/`y`, VNish
+    /// `front`/`back`, or `bind_asic:<index>` for the S19 NCT218 roster).
+    pub placement: &'static str,
+    pub access: HydroSensorAccess,
+}
+
+/// Where a census row's data comes from. VNish-only rows follow the R2
+/// single-vendor precedent and stay bench-reconcile-marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HydroCensusProvenance {
+    /// Held stock topol.conf + held bmminer ELF of the same image.
+    StockTopolAndHeldElf,
+    /// VNish 1.2.7 matrix only (single-vendor; bench reconciles).
+    VnishOnly,
+    /// Held ELF/config bytes only, no stock topol exists (the S9 G0 row:
+    /// the 2019 tree predates topol.conf; policy is compiled into bmminer).
+    HeldElfConfigOnly,
+}
+
+/// One §1.5 census row: the per-model sensor contract for the hydro
+/// platform. `per_chain_pic` is the topol `pic.sensor[]` roster (restated
+/// from [`crate::hydro_immersion_profiles`] — same held bytes, no second
+/// source); `per_chain_board` is `chain.sensor[]` (the S19 NCT218
+/// law); `ctrlboard` is the control-board local pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HydroSensorCensus {
+    /// SUPPORT_MATRIX row name (§1.5; `am2-*` / `amlogic-*`).
+    pub row: &'static str,
+    /// Decoded hashboard names this row covers (wire-identity join).
+    pub boards: &'static [&'static str],
+    /// `None` = law-only row (no coolant sensors are declared anywhere:
+    /// the S9 G0 row and the immersion twins carry no water law).
+    pub access: Option<HydroSensorAccess>,
+    /// Held water-feedback law generation; `None` where no generation law
+    /// is held (G0 S9 avg-temp/PWM law only; immersion per §7).
+    pub generation: Option<crate::hydro_immersion_profiles::HydroFeedbackGeneration>,
+    pub per_chain_pic: &'static [crate::hydro_immersion_profiles::HydroPicSensor],
+    pub per_chain_board: &'static [HydroSensorSlot],
+    pub ctrlboard: &'static [HydroSensorSlot],
+    /// The in-tree [`LIQUID_BOARD_ROWS`] key serving this row (the wave-3
+    /// registration; `None` only where no liquid row exists).
+    pub liquid_board_target: Option<&'static str>,
+    pub provenance: HydroCensusProvenance,
+}
+
+/// S19 Hydro (HHB28) board-direct NCT218 roster: six sensors at 0x98, one
+/// per bound ASIC index (stock topol `chain.sensor[].bind_asic`). The
+/// indices are the in-tree [`S19_HYDRO_NCT218_ASIC_INDICES`] law.
+const S19_HYDRO_NCT218_SLOTS: &[HydroSensorSlot] = &[
+    HydroSensorSlot { chip: HydroSensorChip::Nct218, i2c_addr: 0x98, placement: "bind_asic:0", access: HydroSensorAccess::ViaPic },
+    HydroSensorSlot { chip: HydroSensorChip::Nct218, i2c_addr: 0x98, placement: "bind_asic:12", access: HydroSensorAccess::ViaPic },
+    HydroSensorSlot { chip: HydroSensorChip::Nct218, i2c_addr: 0x98, placement: "bind_asic:24", access: HydroSensorAccess::ViaPic },
+    HydroSensorSlot { chip: HydroSensorChip::Nct218, i2c_addr: 0x98, placement: "bind_asic:79", access: HydroSensorAccess::ViaPic },
+    HydroSensorSlot { chip: HydroSensorChip::Nct218, i2c_addr: 0x98, placement: "bind_asic:91", access: HydroSensorAccess::ViaPic },
+    HydroSensorSlot { chip: HydroSensorChip::Nct218, i2c_addr: 0x98, placement: "bind_asic:103", access: HydroSensorAccess::ViaPic },
+];
+
+/// s21-hydro / s21xp-hydro control-board local pair (stock topol
+/// `ctrlboardsensor[]`): LM75A @0x48 + @0x4C, direct — the G4-direct
+/// water inlet/outlet pair (0x48 front/inlet, 0x4C back/outlet per the
+/// directional pin of HYDRO-PLATFORM-DESIGN §1.4-3).
+const S21_HYDRO_CTRLBOARD_PAIR: &[HydroSensorSlot] = &[
+    HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x48, placement: "left-top (front)", access: HydroSensorAccess::DirectI2c },
+    HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "right-top (back)", access: HydroSensorAccess::DirectI2c },
+];
+
+/// s19pro-hydro-120 (VNish `HHBXXX` row): 2x LM75A @0x48/0x49 via PIC.
+const S19PRO_120_PIC_SLOTS: &[crate::hydro_immersion_profiles::HydroPicSensor] = &[
+    crate::hydro_immersion_profiles::HydroPicSensor { index: 0, stock_type: "LM75A", i2c_addr: 72, x: "back", y: "" },
+    crate::hydro_immersion_profiles::HydroPicSensor { index: 1, stock_type: "LM75A", i2c_addr: 73, x: "back", y: "" },
+];
+
+/// s19xp-plus-hydro direct pair (VNish HHB687xx rows: `direct`, 0x48
+/// front / 0x4C back).
+const S19XP_PLUS_CTRLBOARD_PAIR: &[HydroSensorSlot] = &[
+    HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x48, placement: "front", access: HydroSensorAccess::DirectI2c },
+    HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::DirectI2c },
+];
+
+/// The 15 §1.5 L-O rows plus the two immersion twins (§1.5 adjacent note /
+/// §7), in table order. This is the COMPLETE census — "one platform,
+/// fifteen cells" made executable.
+pub const HYDRO_SENSOR_CENSUS: &[HydroSensorCensus] = &[
+    // #1 am1-s9-hydro: no coolant sensors declared anywhere; G0 strong-
+    // liquid PWM floor (25%) + avg-temp law only (held unstripped ELF).
+    HydroSensorCensus {
+        row: "am1-s9-hydro",
+        boards: &[],
+        access: None,
+        generation: None,
+        per_chain_pic: &[],
+        per_chain_board: &[],
+        ctrlboard: &[],
+        liquid_board_target: Some("am1-s9-hydro"),
+        provenance: HydroCensusProvenance::HeldElfConfigOnly,
+    },
+    // #2 am2-s19-hydro (HHB28, reference class-A row): topol 9baf4e82.
+    HydroSensorCensus {
+        row: "am2-s19-hydro",
+        boards: &["HHB28601"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen1PicTempMinOnly),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB28,
+        per_chain_board: S19_HYDRO_NCT218_SLOTS,
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s19-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #3 am2-t19-hydro: identical sensor block to #2 (one machine-code
+    // delta); its own LIQUID_BOARD_ROWS row since the wave-3 registration.
+    HydroSensorCensus {
+        row: "am2-t19-hydro",
+        boards: &["HHB28602"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen1PicTempMinOnly),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB28,
+        per_chain_board: S19_HYDRO_NCT218_SLOTS,
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-t19-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #4 am2-s19pro-hydro (HHB42): the only TMP451 in the stock corpus.
+    HydroSensorCensus {
+        row: "am2-s19pro-hydro",
+        boards: &["HHB42601", "HHB42602", "HHB42631", "HHB42701", "HHB42711", "TH401"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen2WaterPermitGate),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB42,
+        per_chain_board: &[],
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s19pro-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #5 am2-s19pro-hydro-120 (HHB30601, BM1360): VNish-only census (the
+    // `HHBXXX` row: via_pic, 0x48/0x49) — no stock topol held.
+    HydroSensorCensus {
+        row: "am2-s19pro-hydro-120",
+        boards: &["HHB30601"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen2WaterPermitGate),
+        per_chain_pic: S19PRO_120_PIC_SLOTS,
+        per_chain_board: &[],
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s19pro-hydro-120"),
+        provenance: HydroCensusProvenance::VnishOnly,
+    },
+    // #6 am2-s19pro-plus-hydro: same HHB42 sensor block as #4.
+    HydroSensorCensus {
+        row: "am2-s19pro-plus-hydro",
+        boards: &["HHB42601", "HHB42602", "HHB42631", "HHB42701", "HHB42711", "TH401"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen2WaterPermitGate),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB42,
+        per_chain_board: &[],
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s19pro-plus-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #7 am2-s19xp-hydro (HHB56 family): 4x LM75A quadrants via PIC.
+    HydroSensorCensus {
+        row: "am2-s19xp-hydro",
+        boards: &["HHB56601", "HHB56611", "HHB56701", "HHB56603", "HHB56613", "HHB56702", "H6HB56702", "H1HB56703"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen3WaterInTempField),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB56_68_70,
+        per_chain_board: &[],
+        ctrlboard: &[],
+        // Re-keyed am3-s19xp-hydro → am2-s19xp-hydro (wave-3); the old key
+        // resolves through the deprecated-alias table.
+        liquid_board_target: Some("am2-s19xp-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #8 am2-s19exp-hydro: shares the HHB566 machine set (topol byte-set
+    // identical to t19-pro); joins the shared am2-s19xp-hydro liquid row.
+    HydroSensorCensus {
+        row: "am2-s19exp-hydro",
+        boards: &["H6HB56702"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen3WaterInTempField),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB56_68_70,
+        per_chain_board: &[],
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s19xp-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #9 am2-t19pro-hydro: same sensor block as #7/#8.
+    HydroSensorCensus {
+        row: "am2-t19pro-hydro",
+        boards: &["HHB56601", "HHB56611", "HHB56701", "HHB56603", "HHB56613", "HHB56702"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen3WaterInTempField),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB56_68_70,
+        per_chain_board: &[],
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s19xp-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #10 am2-s21-hydro (HHB68): 4x quadrants via PIC + the ctrlboard
+    // direct pair (stock topol f182b84b; VNish agrees `direct` 0x48/0x4C).
+    // HHB68701 is ALSO censused under row #14 (the shared-board law: the
+    // s21-hydro stock topol enumerates it AND the VNish hwscan names it
+    // the S19 XP+ Hydro board — stock stands, both rows carry it, the
+    // rosters differ and the bench discriminates).
+    HydroSensorCensus {
+        row: "am2-s21-hydro",
+        boards: &["HHB68601", "HHB68602", "HHB68501", "HHB68502", "HHB68503", "HHB68504", "HHB68701"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen4InletOutletAndReverse),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB56_68_70,
+        per_chain_board: &[],
+        ctrlboard: S21_HYDRO_CTRLBOARD_PAIR,
+        liquid_board_target: Some("am2-s21-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #11 am2-s21xp-hydro (HHB70): stock t = quadrants via PIC + ctrlboard
+    // direct pair; VNish says via_bus_switch 4x @0x4C — conflict, STOCK
+    // STANDS, bench reconciles (design §1.4-4).
+    HydroSensorCensus {
+        row: "am2-s21xp-hydro",
+        boards: &["H6HB70601", "H6HB70602", "H6HB70501", "H1HB70601"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen5WaterScopedVoltageAndJigCutoff),
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB56_68_70,
+        per_chain_board: &[],
+        ctrlboard: S21_HYDRO_CTRLBOARD_PAIR,
+        liquid_board_target: Some("am2-s21xp-hydro"),
+        provenance: HydroCensusProvenance::StockTopolAndHeldElf,
+    },
+    // #12 am2-s21plus-hydro: VNish-only (FR-1.23 BMU held but undecoded,
+    // AMLSECU key = lane L-Q dependency). Census per the VNish H6HB70701
+    // row (4x @0x4C via bus switch; H6HB70702/04 rows carry 7 — the
+    // "4-8x" range, bench reconciles).
+    HydroSensorCensus {
+        row: "am2-s21plus-hydro",
+        boards: &["H6HB70701", "H6HB70702", "H6HB70704"],
+        access: Some(HydroSensorAccess::ViaBusSwitch),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen5WaterScopedVoltageAndJigCutoff),
+        per_chain_pic: &[],
+        per_chain_board: &[
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "front", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "front", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+        ],
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s21plus-hydro"),
+        provenance: HydroCensusProvenance::VnishOnly,
+    },
+    // #13 am2-s21e-xp-hydro: this legacy census is based on VNish's
+    // H1HB70602 sensor declaration and its historical matching overlap
+    // with row #11. Exact rooted stock identifies the H6 S21e XP Hydro
+    // selector as H6HB70602. Its sensor roster still needs physical H6
+    // evidence. H6HB70801/02 belong to the separate S21e Hydro row #15.
+    HydroSensorCensus {
+        row: "am2-s21e-xp-hydro",
+        boards: &["H6HB70601", "H1HB70602"],
+        access: Some(HydroSensorAccess::ViaBusSwitch),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen5WaterScopedVoltageAndJigCutoff),
+        per_chain_pic: &[],
+        per_chain_board: &[
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "front", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+        ],
+        ctrlboard: &[],
+        liquid_board_target: Some("am2-s21e-xp-hydro"),
+        provenance: HydroCensusProvenance::VnishOnly,
+    },
+    // #14 am2-s19xp-plus-hydro (HHB687xx): VNish HHB68701 row = `direct`
+    // 0x48 front / 0x4C back; its own LIQUID_BOARD_ROWS row since the
+    // wave-3 registration. HHB68701 is the SHARED board (row #10 keeps it
+    // stock-side; this v-only row keeps it VNish-side) — bench reconciles.
+    HydroSensorCensus {
+        row: "am2-s19xp-plus-hydro",
+        boards: &["HHB68701", "HHB68702", "HHB68703"],
+        access: Some(HydroSensorAccess::DirectI2c),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen4InletOutletAndReverse),
+        per_chain_pic: &[],
+        per_chain_board: &[],
+        ctrlboard: S19XP_PLUS_CTRLBOARD_PAIR,
+        liquid_board_target: Some("am2-s19xp-plus-hydro"),
+        provenance: HydroCensusProvenance::VnishOnly,
+    },
+    // #15 amlogic-s21ehydro (H6HB708xx, Amlogic A113D): sensors behind the
+    // AML `i2c@1e000` (the only `okay` I2C of the meson-axg DTB, sha
+    // 540c1770…). The design adjudicates class B (direct LM75A on AML) —
+    // VNish hwscan says via_bus_switch for H6HB708xx; conflict recorded,
+    // bench reconciles. FR-1.42 topol enumerates boards (H6HB70801/70802 —
+    // exactly this row's set, the wave-3 adjudication), no pic entry,
+    // APW11@0x10. Census count per the VNish H6HB70801 row (7x @0x4C).
+    HydroSensorCensus {
+        row: "amlogic-s21ehydro",
+        boards: &["H6HB70801", "H6HB70802"],
+        access: Some(HydroSensorAccess::DirectI2c),
+        generation: Some(crate::hydro_immersion_profiles::HydroFeedbackGeneration::Gen5WaterScopedVoltageAndJigCutoff),
+        per_chain_pic: &[],
+        per_chain_board: &[
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::DirectI2c },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::DirectI2c },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "front", access: HydroSensorAccess::DirectI2c },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::DirectI2c },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::DirectI2c },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::DirectI2c },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::DirectI2c },
+        ],
+        ctrlboard: &[],
+        liquid_board_target: Some("amlogic-s21ehydro"),
+        provenance: HydroCensusProvenance::VnishOnly,
+    },
+    // Immersion twin (§1.5 adjacent note, §7 — same platform, no water
+    // law): IHB68601, 4x LM75A @0x48-0x4B via PIC (VNish IHB68601 row).
+    HydroSensorCensus {
+        row: "am3-s21-imm",
+        boards: &["IHB68601"],
+        access: Some(HydroSensorAccess::ViaPic),
+        generation: None,
+        per_chain_pic: crate::hydro_immersion_profiles::PIC_SENSORS_HHB56_68_70,
+        per_chain_board: &[],
+        ctrlboard: &[],
+        liquid_board_target: Some("am3-s21-imm"),
+        provenance: HydroCensusProvenance::VnishOnly,
+    },
+    // Immersion twin: M1HB7060x, 4x @0x4C via bus switch (VNish rows).
+    HydroSensorCensus {
+        row: "am3-s21xp-imm",
+        boards: &["M1HB70601", "M1HB70602"],
+        access: Some(HydroSensorAccess::ViaBusSwitch),
+        generation: None,
+        per_chain_pic: &[],
+        per_chain_board: &[
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "front", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "front", access: HydroSensorAccess::ViaBusSwitch },
+            HydroSensorSlot { chip: HydroSensorChip::Lm75a, i2c_addr: 0x4C, placement: "back", access: HydroSensorAccess::ViaBusSwitch },
+        ],
+        ctrlboard: &[],
+        liquid_board_target: Some("am3-s21xp-imm"),
+        provenance: HydroCensusProvenance::VnishOnly,
+    },
+];
+
+/// Census row lookup by SUPPORT_MATRIX row name (exact match).
+pub fn hydro_census_row(row_name: &str) -> Option<&'static HydroSensorCensus> {
+    HYDRO_SENSOR_CENSUS.iter().find(|c| c.row == row_name)
+}
+
+/// The primary census row for an in-tree [`LIQUID_BOARD_ROWS`] key: the
+/// first table row whose `liquid_board_target` join names it. `None` for
+/// keys no census row serves.
+pub fn hydro_census_for_liquid_row(board_target: &str) -> Option<&'static HydroSensorCensus> {
+    HYDRO_SENSOR_CENSUS
+        .iter()
+        .find(|c| c.liquid_board_target == Some(board_target))
+}
+
+impl HydroSensorCensus {
+    /// True iff this row declares no coolant sensors at all (law-only:
+    /// the S9 G0 row and the immersion twins).
+    pub const fn law_only(&self) -> bool {
+        self.access.is_none()
+    }
+
+    /// Every I²C address the roster can reach (deduplicated, table
+    /// order). This is the C1 bench sweep surface — "no un-rostered
+    /// sensor on 0x48-0x4C/0x98" — and the validation set for operator
+    /// channel-map hints (which may only RE-label roster addresses,
+    /// never invent channels).
+    pub fn all_slot_addresses(&self) -> Vec<u8> {
+        let mut addresses: Vec<u8> = Vec::new();
+        let push = |addr: u8, addresses: &mut Vec<u8>| {
+            if !addresses.contains(&addr) {
+                addresses.push(addr);
+            }
+        };
+        for sensor in self.per_chain_pic {
+            push(sensor.i2c_addr, &mut addresses);
+        }
+        for slot in self.per_chain_board.iter().chain(self.ctrlboard.iter()) {
+            push(slot.i2c_addr, &mut addresses);
+        }
+        addresses
     }
 }
 
@@ -852,6 +1545,21 @@ mod tests {
         assert_eq!(gate.trips(), 1, "idempotent trip must not double-count");
     }
 
+    /// The wave-3 operator-command surface (§4.2): the ONE public mint,
+    /// usable by the daemon's audited reset handler only. It clears a
+    /// latched gate exactly like the module-internal mint; the token type
+    /// itself stays unconstructable outside this module (the compile_fail
+    /// doctest on `OperatorResetToken`).
+    #[test]
+    fn operator_surface_mint_clears_a_latch_and_is_the_only_public_mint() {
+        let gate = ExternalCutoffGate::armed(BOUNDS.freshness);
+        gate.monitor_tick(0);
+        gate.trip(CutoffCause::MonitorLost, 1);
+        assert_eq!(gate.state(), CutoffState::Latched { cause: CutoffCause::MonitorLost });
+        gate.operator_reset(operator_reset_token_for_operator_surface(), 2);
+        assert_eq!(gate.state(), CutoffState::Armed);
+    }
+
     #[test]
     fn operator_reset_requires_fresh_permit_for_every_feedback_generation() {
         for generation in [
@@ -945,10 +1653,7 @@ mod tests {
 
     #[test]
     fn bounds_cannot_widen_the_laws_only_narrow() {
-        // The bounds struct exists so a fleet may tighten; the laws apply
-        // at whatever bounds are configured. A widened window simply
-        // passes different samples — but the LAWS (check order, flow,
-        // gate, authority) always run. Verify a tightened bound bites.
+        // A fleet may narrow the window; construction clamps widened inputs.
         let tight = WaterPermitBounds {
             min_water_c: 20,
             max_water_c: 50,
@@ -969,5 +1674,346 @@ mod tests {
             sup.water_permit(4, &snap3, flow),
             PermitDecision::Refused(WaterPermitRefusal::SensorStale(WaterChannel::InletWater))
         );
+    }
+
+    #[test]
+    fn widened_bounds_are_clamped_before_evaluating_permits() {
+        let loose = WaterPermitBounds {
+            min_water_c: i16::MIN, max_water_c: i16::MAX,
+            max_inlet_outlet_delta_c: i16::MAX,
+            freshness: FreshnessBound { max_age_ticks: u64::MAX },
+        };
+        assert_eq!(loose.tightened(), BOUNDS);
+        let sup = CoolingSupervisor::new(FeedbackAuthority::HeldStockLaw, Gen::Gen4InletOutletAndReverse, loose);
+        sup.gate().monitor_tick(0);
+        let (mut cold, flow) = healthy(0);
+        cold.inlet_water = Some(sample(0, 4));
+        assert!(matches!(sup.water_permit(0, &cold, flow), PermitDecision::Refused(WaterPermitRefusal::WaterTooLow { .. })));
+        let negative_delta = WaterPermitBounds { max_inlet_outlet_delta_c: -1, ..BOUNDS };
+        assert_eq!(negative_delta.tightened().max_inlet_outlet_delta_c, 0);
+    }
+
+    #[test]
+    fn active_sensor_loss_and_unproven_authority_latch_instead_of_returning_armed() {
+        for case in 0..4 {
+            let authority = if case == 3 { FeedbackAuthority::Unproven } else { FeedbackAuthority::HeldStockLaw };
+            let sup = CoolingSupervisor::new(authority, Gen::Gen4InletOutletAndReverse, BOUNDS);
+            sup.gate().monitor_tick(0);
+            let (mut snap, flow) = healthy(10);
+            match case {
+                0 => snap.inlet_water = None,
+                1 => snap.outlet_board = Some(sample(11, 40)),
+                2 => snap.inlet_board = Some(sample(0, 40)),
+                _ => (),
+            }
+            let now = if case == 2 { sup.gate().monitor_tick(10); 11 } else { 10 };
+            assert_eq!(sup.ingest_while_mining(now, &snap, flow), CutoffState::Latched { cause: CutoffCause::MonitorLost });
+            let (fresh, flow) = healthy(now + 1);
+            assert_eq!(sup.ingest_while_mining(now + 1, &fresh, flow), CutoffState::Latched { cause: CutoffCause::MonitorLost });
+        }
+    }
+
+    #[test]
+    fn rollback_trips_both_heartbeat_and_permit_paths() {
+        for heartbeat in [false, true] {
+            let sup = CoolingSupervisor::new(FeedbackAuthority::HeldStockLaw, Gen::Gen1PicTempMinOnly, BOUNDS);
+            sup.gate().monitor_tick(20);
+            let (snap, flow) = healthy(19);
+            if heartbeat { sup.gate().monitor_tick(19); }
+            assert!(matches!(sup.water_permit(19, &snap, flow), PermitDecision::Refused(_)));
+            assert_eq!(sup.gate().state(), CutoffState::Latched { cause: CutoffCause::MonitorLost });
+        }
+    }
+
+    #[test]
+    fn liquid_rows_are_exact_and_do_not_admit_air_or_invent_s9_identity() {
+        assert_eq!(LIQUID_BOARD_ROWS.len(), 15);
+        for (i, row) in LIQUID_BOARD_ROWS.iter().enumerate() {
+            assert!(!LIQUID_BOARD_ROWS[..i].iter().any(|other| other.board_target == row.board_target));
+            assert_eq!(liquid_board_row(row.board_target), Some(row));
+            assert!(!row.medium().has_fan_actuator());
+            assert!(crate::cooling_medium::validate_cut_ladder(Some(row.medium()), row.cut_ladder()).is_ok());
+            assert!(!row.cut_ladder().iter().any(|rung| rung.is_fan_raise()));
+            assert!(!row.matches_decoded_identity("BHB68603"));
+            for name in row.board_names { assert!(row.matches_decoded_identity(name)); }
+        }
+        assert!(!LIQUID_BOARD_ROWS[0].matches_decoded_identity("S9 HASH board"));
+        assert_eq!(liquid_board_row("am3-s21"), None);
+        assert_eq!(S19_HYDRO_APW11_VERSIONS, &[97, 98, 66, 100, 101, 102]);
+        assert_eq!(S19_HYDRO_STOCK_VOLTAGE_RANGE, (1880, 2080));
+        assert_eq!(S19_HYDRO_NCT218_ASIC_INDICES, &[0, 12, 24, 79, 91, 103]);
+        assert_eq!(S19_HYDRO_LM75A_ADDRESSES, &[0x48, 0x49]);
+    }
+
+    // ---- §1.5 sensor census -------------------------------------------------
+
+    #[test]
+    fn hydro_census_is_fifteen_l_o_rows_plus_the_immersion_twins() {
+        // The 15 L-O cells of HYDRO-PLATFORM-DESIGN §1.5 + the two
+        // immersion twins recorded for completeness (§1.5 adjacent note).
+        assert_eq!(HYDRO_SENSOR_CENSUS.len(), 17);
+        for (i, census) in HYDRO_SENSOR_CENSUS.iter().enumerate() {
+            assert!(!HYDRO_SENSOR_CENSUS[..i].iter().any(|other| other.row == census.row), "{} duplicate", census.row);
+            assert_eq!(hydro_census_row(census.row), Some(census));
+            // Law-only rows declare no sensors and no generation law.
+            assert_eq!(census.law_only(), census.access.is_none());
+            if census.law_only() {
+                assert!(census.generation.is_none(), "{}: law-only row carries no generation", census.row);
+                assert!(census.per_chain_pic.is_empty() && census.per_chain_board.is_empty() && census.ctrlboard.is_empty());
+            } else {
+                // Every sensing HYDRO row carries a held generation law;
+                // the immersion twins sense but carry no water law (§7:
+                // flow structurally None, permit degrades to the
+                // temperature-window + per-chain laws).
+                if census.generation.is_none() {
+                    assert!(
+                        census.row.ends_with("-imm"),
+                        "{}: sensing row without a generation law must be an immersion twin",
+                        census.row
+                    );
+                }
+            }
+            // Roster addresses stay inside the censused 0x48-0x4C / 0x98
+            // space (C1: no un-rostered sensor address may appear).
+            for addr in census.all_slot_addresses() {
+                assert!(
+                    (0x48..=0x4C).contains(&addr) || addr == 0x98,
+                    "{}: roster address 0x{addr:02X} outside the censused sensor space",
+                    census.row
+                );
+            }
+        }
+        // The S9 row is the only HeldElfConfigOnly row.
+        assert_eq!(
+            hydro_census_row("am1-s9-hydro").map(|c| c.provenance),
+            Some(HydroCensusProvenance::HeldElfConfigOnly)
+        );
+    }
+
+    #[test]
+    fn hydro_census_stock_rows_match_the_held_topol_law() {
+        // #2 s19-hydro: 2x LM75A @0x48/0x49 (pic side) + 6x NCT218 @0x98 —
+        // the in-tree constants law (design §1.2 pins the identity).
+        let s19 = hydro_census_row("am2-s19-hydro").unwrap();
+        assert_eq!(s19.per_chain_pic, crate::hydro_immersion_profiles::PIC_SENSORS_HHB28);
+        assert_eq!(s19.per_chain_pic.len(), 2);
+        assert_eq!(
+            s19.per_chain_pic.iter().map(|s| s.i2c_addr).collect::<Vec<_>>(),
+            S19_HYDRO_LM75A_ADDRESSES,
+            "census pic roster must equal S19_HYDRO_LM75A_ADDRESSES"
+        );
+        assert_eq!(s19.per_chain_board.len(), S19_HYDRO_NCT218_ASIC_INDICES.len());
+        for (slot, asic) in s19.per_chain_board.iter().zip(S19_HYDRO_NCT218_ASIC_INDICES.iter()) {
+            assert_eq!(slot.chip, HydroSensorChip::Nct218);
+            assert_eq!(slot.i2c_addr, 0x98);
+            assert!(slot.placement.ends_with(&asic.to_string()), "bind_asic {asic} missing");
+        }
+        assert_eq!(s19.access, Some(HydroSensorAccess::ViaPic));
+        assert_eq!(s19.generation, Some(Gen::Gen1PicTempMinOnly));
+        assert_eq!(s19.all_slot_addresses(), vec![0x48, 0x49, 0x98]);
+
+        // #4/#6 s19pro(+) — the only TMP451 (@0x4C) in the corpus.
+        for row in ["am2-s19pro-hydro", "am2-s19pro-plus-hydro"] {
+            let pro = hydro_census_row(row).unwrap();
+            assert_eq!(pro.per_chain_pic, crate::hydro_immersion_profiles::PIC_SENSORS_HHB42);
+            assert_eq!(pro.per_chain_pic[3].stock_type, "TMP451");
+            assert_eq!(pro.per_chain_pic[3].i2c_addr, 0x4C);
+            assert_eq!(pro.generation, Some(Gen::Gen2WaterPermitGate));
+            assert!(pro.ctrlboard.is_empty());
+        }
+
+        // #7/#8/#9 HHB56 family quadrants.
+        for row in ["am2-s19xp-hydro", "am2-s19exp-hydro", "am2-t19pro-hydro"] {
+            let xp = hydro_census_row(row).unwrap();
+            assert_eq!(xp.per_chain_pic, crate::hydro_immersion_profiles::PIC_SENSORS_HHB56_68_70);
+            assert_eq!(xp.generation, Some(Gen::Gen3WaterInTempField));
+        }
+
+        // #10/#11 s21(+xp): quadrants + the ctrlboard direct pair
+        // (0x48/0x4C — the G4-direct inlet/outlet pair).
+        for row in ["am2-s21-hydro", "am2-s21xp-hydro"] {
+            let s21 = hydro_census_row(row).unwrap();
+            assert_eq!(s21.ctrlboard.len(), 2);
+            assert_eq!(s21.ctrlboard[0].i2c_addr, 0x48);
+            assert_eq!(s21.ctrlboard[1].i2c_addr, 0x4C);
+            assert!(s21.ctrlboard.iter().all(|s| s.access == HydroSensorAccess::DirectI2c));
+            assert_eq!(s21.all_slot_addresses(), vec![0x4A, 0x48, 0x49, 0x4B, 0x4C]);
+        }
+        assert_eq!(hydro_census_row("am2-s21-hydro").unwrap().generation, Some(Gen::Gen4InletOutletAndReverse));
+        assert_eq!(
+            hydro_census_row("am2-s21xp-hydro").unwrap().generation,
+            Some(Gen::Gen5WaterScopedVoltageAndJigCutoff)
+        );
+
+        // #5 VNish-only 2x LM75A; #14 direct pair; #15 AML direct.
+        assert_eq!(hydro_census_row("am2-s19pro-hydro-120").unwrap().per_chain_pic.len(), 2);
+        assert_eq!(hydro_census_row("am2-s19xp-plus-hydro").unwrap().access, Some(HydroSensorAccess::DirectI2c));
+        assert_eq!(hydro_census_row("amlogic-s21ehydro").unwrap().access, Some(HydroSensorAccess::DirectI2c));
+
+        // VNish-only rows carry the single-vendor marker (R2 precedent).
+        for row in ["am2-s19pro-hydro-120", "am2-s21plus-hydro", "am2-s21e-xp-hydro", "am2-s19xp-plus-hydro", "amlogic-s21ehydro"] {
+            assert_eq!(
+                hydro_census_row(row).map(|c| c.provenance),
+                Some(HydroCensusProvenance::VnishOnly),
+                "{row} is single-vendor and must stay bench-reconcile-marked"
+            );
+        }
+    }
+
+    #[test]
+    fn hydro_census_liquid_row_join_covers_every_in_tree_row() {
+        // Every in-tree LIQUID row must be served by a census row (the
+        // wave-3 registration closed every pending join).
+        for row in LIQUID_BOARD_ROWS {
+            let census = hydro_census_for_liquid_row(row.board_target)
+                .unwrap_or_else(|| panic!("{} has no census row", row.board_target));
+            assert_eq!(census.liquid_board_target, Some(row.board_target));
+        }
+        // Every census row names an existing LIQUID row key (no dangling
+        // joins, no `am3-*` keys left in the join column).
+        for census in HYDRO_SENSOR_CENSUS {
+            let target = census
+                .liquid_board_target
+                .unwrap_or_else(|| panic!("{} joins nothing", census.row));
+            assert!(
+                LIQUID_BOARD_ROWS.iter().any(|row| row.board_target == target),
+                "{} joins unknown key {target}",
+                census.row
+            );
+            assert!(
+                !matches!(
+                    target,
+                    "am3-s19xp-hydro" | "am3-s21-hydro" | "am3-s21plus-hydro"
+                        | "am3-s21xp-hydro" | "am3-s21e-hydro"
+                ),
+                "{} joins a pre-re-key key {target}",
+                census.row
+            );
+        }
+        // The re-keyed joins resolve to their new primary rows.
+        assert_eq!(
+            hydro_census_for_liquid_row("am2-s19xp-hydro").unwrap().row,
+            "am2-s19xp-hydro"
+        );
+        assert_eq!(hydro_census_for_liquid_row("am2-t19-hydro").unwrap().row, "am2-t19-hydro");
+        assert_eq!(
+            hydro_census_for_liquid_row("am2-s19pro-hydro-120").unwrap().row,
+            "am2-s19pro-hydro-120"
+        );
+        assert_eq!(hydro_census_for_liquid_row("am2-s21-hydro").unwrap().row, "am2-s21-hydro");
+        assert_eq!(hydro_census_for_liquid_row("am2-s21xp-hydro").unwrap().row, "am2-s21xp-hydro");
+        assert_eq!(
+            hydro_census_for_liquid_row("am2-s21plus-hydro").unwrap().row,
+            "am2-s21plus-hydro"
+        );
+        // The wave-3 board-set adjudication: the in-tree am3-s21e-hydro
+        // row (H6HB708xx) serves the S21e Hydro product (#15), NOT the
+        // U3S21EXPH row (#13) — #13 got its own added row.
+        assert_eq!(
+            hydro_census_for_liquid_row("am2-s21e-xp-hydro").unwrap().row,
+            "am2-s21e-xp-hydro"
+        );
+        assert_eq!(
+            hydro_census_for_liquid_row("amlogic-s21ehydro").unwrap().row,
+            "amlogic-s21ehydro"
+        );
+        assert_eq!(
+            hydro_census_for_liquid_row("am2-s19xp-plus-hydro").unwrap().row,
+            "am2-s19xp-plus-hydro"
+        );
+        assert_eq!(hydro_census_for_liquid_row("am3-s21-imm").unwrap().row, "am3-s21-imm");
+        assert_eq!(hydro_census_for_liquid_row("am3-s21xp-imm").unwrap().row, "am3-s21xp-imm");
+        assert_eq!(hydro_census_for_liquid_row("am1-s9-hydro").unwrap().row, "am1-s9-hydro");
+        assert_eq!(hydro_census_for_liquid_row("am2-s19-hydro").unwrap().row, "am2-s19-hydro");
+        assert_eq!(hydro_census_for_liquid_row("am2-s19pro-hydro").unwrap().row, "am2-s19pro-hydro");
+        assert_eq!(hydro_census_for_liquid_row("am2-s19pro-plus-hydro").unwrap().row, "am2-s19pro-plus-hydro");
+        assert_eq!(hydro_census_for_liquid_row("not-a-row"), None);
+        // Census board names join the wire-identity law: every censused
+        // board is admitted by the row the census joins (the shared-board
+        // rows #10/#14 and #11/#13 admit the shared names from BOTH sides —
+        // the adjudicated dual-listing, bench-discriminated).
+        for census in HYDRO_SENSOR_CENSUS {
+            let target = census.liquid_board_target.unwrap();
+            let row = liquid_board_row(target).unwrap();
+            for board in census.boards {
+                assert!(
+                    row.matches_decoded_identity(board),
+                    "{} board {board} not admitted by joined row {target}",
+                    census.row
+                );
+            }
+        }
+        // The shared boards are admitted from BOTH sides of each
+        // disagreement (stock-side row and v-only row) — pinned, so a
+        // future "tidy" cannot silently drop a vendor's claim.
+        let s21 = liquid_board_row("am2-s21-hydro").unwrap();
+        let xp_plus = liquid_board_row("am2-s19xp-plus-hydro").unwrap();
+        assert!(s21.matches_decoded_identity("HHB68701"));
+        assert!(xp_plus.matches_decoded_identity("HHB68701"));
+        let s21xp = liquid_board_row("am2-s21xp-hydro").unwrap();
+        let s21e_xp = liquid_board_row("am2-s21e-xp-hydro").unwrap();
+        assert!(s21xp.matches_decoded_identity("H6HB70601"));
+        assert!(s21e_xp.matches_decoded_identity("H6HB70601"));
+        // Deprecated am3-* aliases resolve to the re-keyed rows for one
+        // release; unknown keys still refuse.
+        assert_eq!(liquid_board_row("am3-s19xp-hydro").unwrap().board_target, "am2-s19xp-hydro");
+        assert_eq!(liquid_board_row("am3-s21-hydro").unwrap().board_target, "am2-s21-hydro");
+        assert_eq!(liquid_board_row("am3-s21plus-hydro").unwrap().board_target, "am2-s21plus-hydro");
+        assert_eq!(liquid_board_row("am3-s21xp-hydro").unwrap().board_target, "am2-s21xp-hydro");
+        assert_eq!(liquid_board_row("am3-s21e-hydro").unwrap().board_target, "amlogic-s21ehydro");
+        assert_eq!(liquid_board_row("am3-s21"), None);
+    }
+
+    /// The wave-3 registration's per-row sensor-count pins (the §1.5 census
+    /// as a board_sensor_count contract for the NEW rows).
+    #[test]
+    fn new_liquid_rows_carry_their_censused_board_sensor_counts() {
+        let t19 = liquid_board_row("am2-t19-hydro").unwrap();
+        assert_eq!(t19.board_sensor_count(Some("HHB28602")), Some(6));
+        let v120 = liquid_board_row("am2-s19pro-hydro-120").unwrap();
+        assert_eq!(v120.board_sensor_count(Some("HHB30601")), Some(2));
+        let xp_plus = liquid_board_row("am2-s19xp-plus-hydro").unwrap();
+        assert_eq!(xp_plus.board_sensor_count(Some("HHB68701")), Some(2));
+        assert_eq!(xp_plus.board_sensor_count(Some("HHB68702")), Some(2));
+        let s21e_xp = liquid_board_row("am2-s21e-xp-hydro").unwrap();
+        // Shared H6HB70601 keeps its 4-channel s21xp-hydro decode; the
+        // U3 board carries 8 switched channels.
+        assert_eq!(s21e_xp.board_sensor_count(Some("H6HB70601")), Some(4));
+        assert_eq!(s21e_xp.board_sensor_count(Some("H1HB70602")), Some(8));
+        let aml = liquid_board_row("amlogic-s21ehydro").unwrap();
+        assert_eq!(aml.board_sensor_count(Some("H6HB70801")), Some(7));
+        // A board name outside the row's roster refuses (never inherited).
+        assert_eq!(t19.board_sensor_count(Some("HHB28601")), None);
+        assert_eq!(xp_plus.board_sensor_count(Some("HHB68601")), None);
+    }
+}
+
+#[cfg(test)]
+mod s19_fused_water_law_tests {
+    use super::s19_hydro_fused_water_healthy;
+
+    #[test]
+    fn held_thresholds_and_both_channel_orders_stay_exact() {
+        for (a, b, expected) in [
+            (55, 53, true),
+            (56, 54, false),
+            (38, 34, true),
+            (39, 35, false),
+            (38, 33, false),
+            (55, 52, false),
+            (20, 20, true),
+            (60, 60, false),
+        ] {
+            assert_eq!(s19_hydro_fused_water_healthy(a, b), expected);
+            assert_eq!(s19_hydro_fused_water_healthy(b, a), expected);
+        }
+    }
+
+    #[test]
+    fn signed_input_does_not_overflow_and_predicate_is_not_a_water_permit() {
+        assert!(!s19_hydro_fused_water_healthy(i16::MIN, i16::MAX));
+        // The held expression alone accepts cold equal channels; its caller
+        // must still apply real lower-water and freshness bounds.
+        assert!(s19_hydro_fused_water_healthy(-128, -128));
     }
 }

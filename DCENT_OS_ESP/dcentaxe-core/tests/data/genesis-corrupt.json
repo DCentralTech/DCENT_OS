@@ -1,0 +1,12 @@
+{
+  "source": "Synthetic mutation of Bitcoin genesis full header. The Avalon test contains the held coinbase split. Increment the return nonce in little endian while keeping the job and issued TX unchanged.",
+  "base_fixture_sha256": "39387345ec80bb445e597d8ebbb698f70819f4c5908a61306c0fe795fff7a057",
+  "held_coinbase_source": "projects/dcent-avalon-a3197s/tests/stratum_replay.rs",
+  "held_coinbase_sha256": "44d4f84e8577ba101320b4a33eb4045097f59fa5a9648e57303f71add1d20198",
+  "nonce": "1eac2b7c",
+  "header": "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1eac2b7c",
+  "hash": "9b227a4a5daa0cbae6874144bc5d7797d0513e320aceadeb3b06304971a41b1c",
+  "bm1397_rx": "aa551eac2b7c000097",
+  "full_rx": "aa551eac2b7c000000009c",
+  "crc5": "Most significant bit first, initial 31, polynomial 5. Select a nonce-type tail with zero remainder."
+}

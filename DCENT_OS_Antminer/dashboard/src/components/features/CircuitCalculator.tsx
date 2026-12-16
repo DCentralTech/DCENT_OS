@@ -78,8 +78,8 @@ export function CircuitCalculator() {
     <div className="feat-page">
       <TaskHandoffBanner
         expectedMode="standard"
-        title="Power safety task opened from Heater mode"
-        copy="Validate the safe circuit budget here, then return to Heat view once the install ceiling is confirmed."
+        title="Power safety task opened from Heating mode"
+        copy="Validate the safe circuit budget here, then return to Heating view once the install ceiling is confirmed."
       />
 
       <div className="feat-header">

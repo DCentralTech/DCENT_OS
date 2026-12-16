@@ -200,12 +200,25 @@ require_literal "$INIT" 'libc::clock_nanosleep(' \
     'PID 1 shutdown watchdog uses a monotonic absolute sleep'
 require_literal "$INIT" 'libc::TIMER_ABSTIME' \
     'PID 1 shutdown deadline cannot be reset by EINTR retries'
-ARM_LINE=$(grep -n -F 'arm_emergency_watchdog(rb_action, SHUTDOWN_WATCHDOG_MS);' "$INIT" | head -n 1 | cut -d: -f1)
-SHUTDOWN_LOG_LINE=$(grep -n -F '"[init] Shutdown requested (signal {} -> {})"' "$INIT" | head -n 1 | cut -d: -f1)
-ORDERLY_LINE=$(grep -n -F 'do_shutdown(service_posture, &external_started_services);' "$INIT" | head -n 1 | cut -d: -f1)
-if [ -n "$ARM_LINE" ] && [ -n "$SHUTDOWN_LOG_LINE" ] && [ -n "$ORDERLY_LINE" ] \
-    && [ "$ARM_LINE" -lt "$SHUTDOWN_LOG_LINE" ] && [ "$SHUTDOWN_LOG_LINE" -lt "$ORDERLY_LINE" ]; then
-    pass 'PID 1 arms its terminal deadline before shutdown logging or orderly work'
+DEADLINE_BODY=$(sed -n '/^fn shutdown_deadline(/,/^}/p' "$INIT")
+ENTRY_BODY=$(sed -n '/^fn shutdown_if_requested(/,/^}/p' "$INIT")
+WAITER_BODY=$(sed -n '/^fn wait_pid1_children(/,/^}/p' "${INIT%/*}/child_wait.rs")
+require_literal "$INIT" 'SHUTDOWN_DEADLINE.get_or_init(||' \
+    'PID 1 initializes its shutdown watchdog once'
+require_literal "$INIT" 'if requested && std::process::id() == 1 {' \
+    'only PID 1 arms the watchdog on first observation'
+ARM_LINE=$(printf '%s\n' "$ENTRY_BODY" | grep -nF 'shutdown_deadline();' | head -n 1 | cut -d: -f1)
+SHUTDOWN_LOG_LINE=$(printf '%s\n' "$ENTRY_BODY" | grep -nF '"[init] Shutdown requested (signal {} -> {})"' | head -n 1 | cut -d: -f1)
+ORDERLY_LINE=$(printf '%s\n' "$ENTRY_BODY" | grep -nF 'do_shutdown(service_posture, external_started_services, startup_services);' | head -n 1 | cut -d: -f1)
+OBSERVE_LINE=$(printf '%s\n' "$WAITER_BODY" | grep -nF 'super::shutdown_requested()' | head -n 1 | cut -d: -f1)
+TERM_LINE=$(printf '%s\n' "$WAITER_BODY" | grep -nF 'libc::kill(awaited_pid, libc::SIGTERM)' | head -n 1 | cut -d: -f1)
+SETTLE_LINE=$(printf '%s\n' "$WAITER_BODY" | grep -nF 'settle_start(child, settle_until)' | head -n 1 | cut -d: -f1)
+if printf '%s\n' "$DEADLINE_BODY" | grep -Fq 'arm_emergency_watchdog(rb_action, SHUTDOWN_WATCHDOG_MS);' \
+    && [ -n "$ARM_LINE" ] && [ -n "$SHUTDOWN_LOG_LINE" ] && [ -n "$ORDERLY_LINE" ] \
+    && [ "$ARM_LINE" -lt "$SHUTDOWN_LOG_LINE" ] && [ "$SHUTDOWN_LOG_LINE" -lt "$ORDERLY_LINE" ] \
+    && [ -n "$OBSERVE_LINE" ] && [ -n "$TERM_LINE" ] && [ -n "$SETTLE_LINE" ] \
+    && [ "$OBSERVE_LINE" -lt "$TERM_LINE" ] && [ "$TERM_LINE" -lt "$SETTLE_LINE" ]; then
+    pass 'PID 1 arms its terminal deadline before startup settlement, shutdown logging and orderly work'
 else
     fail 'PID 1 can block before its terminal shutdown deadline exists'
 fi
@@ -260,7 +273,7 @@ require_literal "$INSTALL_PERSISTENT" 'refusing NAND mutation' \
 # transaction; inside that one target-side shell, binding and hashing the root
 # inode plus the final live SafeOff check must all precede erase, which must
 # precede the FD-backed write.
-CLEAR_FOR_FLASH_LINE=$(grep -n -F -x 'CLEAR_FOR_FLASH=false' "$INSTALL_PERSISTENT" | head -n 1 | cut -d: -f1)
+CLEAR_FOR_FLASH_LINE=$(grep -n -F -x 'CLEAR_FOR_FLASH=true' "$INSTALL_PERSISTENT" | head -n 1 | cut -d: -f1)
 SAFEOFF_LINE=$(grep -n -F 'Step 7b/10: GPIO437 PWR_EN SafeOff' "$INSTALL_PERSISTENT" | head -n 1 | cut -d: -f1)
 ROOT_FD_LINE=$(grep -n -F "exec 3< '\$REMOTE_PREFIX/root'" "$INSTALL_PERSISTENT" | head -n 1 | cut -d: -f1)
 ROOT_FD_HASH_LINE=$(grep -n -F 'sha256sum /proc/self/fd/3' "$INSTALL_PERSISTENT" | head -n 1 | cut -d: -f1)

@@ -1,33 +1,38 @@
 """Exercise real FIT/DTB tools and the image's BusyBox receipt producer."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import prepare_bm1391_sd_boot as IMAGE
+from held_assets import held_root
 
-WORKSPACE = Path(__file__).resolve().parents[3]
-DONOR = WORKSPACE / "tmp/bm1391-evidence/s15-msk-sd/bin"
 HELPER = Path(__file__).resolve().parents[1] / "br2_external_dcentos/board/zynq/bm1391/rootfs-overlay/usr/libexec/dcentos/bm1391-fabric-identity.sh"
 BOOT_ID = "12345678-1234-1234-1234-123456789abc"
 
 
 class BootComponents(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.donor = IMAGE.held_boot_donor()
+
     def test_both_real_boot_packages_preserve_inputs_and_reserve_dma_with_ps_watchdog(self):
-        original = IMAGE.fdt_properties((DONOR / "devicetree.dtb").read_bytes())
+        original = IMAGE.fdt_properties((self.donor / "devicetree.dtb").read_bytes())
         with tempfile.TemporaryDirectory() as temporary:
             for target in IMAGE.TARGETS:
                 output = Path(temporary) / target
                 output.mkdir()
-                manifest = IMAGE.prepare_boot(output, DONOR, target)
+                manifest = IMAGE.prepare_boot(output, self.donor, target)
                 self.assertEqual(manifest["board_target"], target)
                 for name in ("BOOT.bin", "uImage"):
                     staged = output / ("BOOT.BIN" if name == "BOOT.bin" else name)
-                    self.assertEqual(staged.read_bytes(), (DONOR / name).read_bytes())
+                    self.assertEqual(staged.read_bytes(), (self.donor / name).read_bytes())
                 changed = IMAGE.fdt_properties((output / "devicetree.dtb").read_bytes())
                 self.assertEqual({key: changed[key] for key in original}, original)
                 added = changed.keys() - original.keys()
@@ -43,15 +48,15 @@ class BootComponents(unittest.TestCase):
                 payload = fit[("/images/bm1391-raw", "data")]
                 self.assertEqual(len(payload), IMAGE.BITSTREAM_SIZE)
                 self.assertEqual(hashlib.sha256(payload).hexdigest(), IMAGE.BITSTREAM_SHA256)
-                self.assertEqual(payload, (DONOR / "BOOT.bin").read_bytes()[104256:2188000])
+                self.assertEqual(payload, (self.donor / "BOOT.bin").read_bytes()[104256:2188000])
                 subprocess.run(["dumpimage", "-l", str(output / "bm1391-fabric.itb")], check=True, capture_output=True)
                 self.assertEqual(json.loads((output / "boot-components.json").read_text()), manifest)
                 # A completed staging directory cannot be reused or overwritten.
                 with self.assertRaisesRegex(ValueError, "empty regular"):
-                    IMAGE.prepare_boot(output, DONOR, target)
+                    IMAGE.prepare_boot(output, self.donor, target)
                 repeated = Path(temporary) / (target + "-repeat")
                 repeated.mkdir()
-                IMAGE.prepare_boot(repeated, DONOR, target)
+                IMAGE.prepare_boot(repeated, self.donor, target)
                 self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()},
                                  {p.name: p.read_bytes() for p in repeated.iterdir()})
 
@@ -59,7 +64,7 @@ class BootComponents(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             dtb = Path(temporary) / "test.dtb"
             for kind in ("existing", "different-size"):
-                dtb.write_bytes((DONOR / "devicetree.dtb").read_bytes())
+                dtb.write_bytes((self.donor / "devicetree.dtb").read_bytes())
                 if kind == "existing":
                     subprocess.run(["fdtput", "-c", str(dtb), "/reserved-memory"], check=True)
                     subprocess.run(["fdtput", "-t", "x", str(dtb), "/reserved-memory", "#address-cells", "1"], check=True)
@@ -70,27 +75,55 @@ class BootComponents(unittest.TestCase):
                     IMAGE.reserve_native_dma(dtb)
                 self.assertEqual(dtb.read_bytes(), before)
 
-    def test_recovery_boot_with_different_fpga_is_rejected_before_output(self):
+    def test_bm1396_boot_with_different_fpga_is_rejected_before_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             donor = Path(temporary) / "donor"
             output = Path(temporary) / "out"
             donor.mkdir()
             output.mkdir()
             for name in IMAGE.PINS:
-                shutil.copyfile(DONOR / name, donor / name)
-            shutil.copyfile(DONOR.parent / "BOOT.bin", donor / "BOOT.bin")
-            with self.assertRaisesRegex(ValueError, "exact regular donor"):
+                shutil.copyfile(self.donor / name, donor / name)
+            foreign = held_root(IMAGE.WORKSPACE) / "extractions/asicminingsupplies/s17e-om-20210108/fw/BOOT.bin"
+            shutil.copyfile(foreign, donor / "BOOT.bin")
+            with self.assertRaisesRegex(ValueError, "donor SHA256 mismatch"):
                 IMAGE.prepare_boot(output, donor, "am1-s15")
             self.assertEqual(list(output.iterdir()), [])
 
     def test_kernel_header_and_payload_corruption_are_rejected(self):
-        kernel = (DONOR / "uImage").read_bytes()
+        kernel = (self.donor / "uImage").read_bytes()
         IMAGE.verify_kernel(kernel)
         for offset in (0, 4, 16, 1000, len(kernel) - 1):
             damaged = bytearray(kernel)
             damaged[offset] ^= 1
             with self.assertRaisesRegex(ValueError, "legacy header/CRC"):
                 IMAGE.verify_kernel(damaged)
+
+    def test_cli_resolves_held_assets_from_outside_workspace_and_pins_before_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            assets = directory / "assets"
+            donor = assets / IMAGE.HELD_DONOR
+            donor.mkdir(parents=True)
+            for name in IMAGE.PINS:
+                shutil.copyfile(self.donor / name, donor / name)
+            command = [sys.executable, IMAGE.__file__, "--target", "am1-t15", "--output"]
+            env = dict(os.environ, DCENT_HELD_ASSETS=str(assets))
+            completed = subprocess.run([*command, "built"], cwd=directory, env=env,
+                                       capture_output=True, text=True, timeout=45)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            record = json.loads((directory / "built/boot-components.json").read_text())
+            self.assertEqual(record["board_target"], "am1-t15")
+            self.assertEqual(record["inputs"]["BOOT.bin"]["sha256"], IMAGE.PINS["BOOT.bin"][1])
+
+            dtb = donor / "devicetree.dtb"
+            wrong = bytearray(dtb.read_bytes())
+            wrong[-1] ^= 1
+            dtb.write_bytes(wrong)
+            refused = subprocess.run([*command, "refused"], cwd=directory, env=env,
+                                     capture_output=True, text=True, timeout=45)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("donor SHA256 mismatch", refused.stderr)
+            self.assertFalse((directory / "refused").exists())
 
 
 class FabricIdentity(unittest.TestCase):

@@ -13,8 +13,11 @@
 #
 # Safety:
 #   - Writes go to the unmounted inactive slot (no resource-busy errors)
-#   - The U-Boot env flip is verified before reboot. Power-cycle ONLY reverts
-#     if a serial/SD recovery path is staged and used to flip back manually.
+#   - The U-Boot env flip is verified before reboot. RESCUE-PHASE-1
+#     (2026-11-05): a ladder-bearing env makes a failed first boot
+#     auto-revert on the next reset (stock auto_recovery); a ladderless env
+#     is migrated or the flip is refused (DCENT_ALLOW_LADDERLESS_OTA=1 is
+#     the explicit serial/SD-risk acknowledgment).
 #   - The old firmware remains intact until overwritten by a future update
 #
 # Firmware slots:
@@ -25,12 +28,329 @@
 
 set -e
 
+# BEGIN stock95 authenticated capsule bootstrap (generated; byte-pinned)
+STOCK95_CAPSULE_VERIFIED=0
+STOCK95_BOOTSTRAP_MANIFEST_SHA=
+STOCK95_BOOTSTRAP_CAPSULE_SHA=
+if [ -n "${DCENT_STOCK95_CAPSULE_ROOT:-}" ] || [ -n "${DCENT_STOCK95_CAPSULE_ARCHIVE:-}" ]; then
+    STOCK95_BOOTSTRAP_AUTH=$(python3 - "$0" "${DCENT_STOCK95_CAPSULE_ROOT:-}" "${DCENT_STOCK95_CAPSULE_ARCHIVE:-}" "$@" <<'DCENT_STOCK95_BOOTSTRAP_PY'
+"""Canonical source of the early, standalone stock95 capsule verifier.
+
+Embedded byte-for-byte into sysupgrade: verification cannot import code from
+the unverified capsule. Only the installed pinned key grants staging authority.
+The filesystem-root parameter is library I/O composition; the embedded entry
+always uses '/', exposes no override and requires root.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+ED25519_SPKI_DER_BYTES = len(ED25519_SPKI_PREFIX) + 32
+MAX_ANCHOR_BYTES = 16384
+MAX_ANCHOR_KEYS = 2
+PEM_BEGIN = "-----BEGIN PUBLIC KEY-----"
+PEM_END = "-----END PUBLIC KEY-----"
+
+MEMBERS = (
+    "launch", "sysupgrade",
+    "libexec/dcentos/sysupgrade-persistent-state.sh",
+    "libexec/dcentos/sysupgrade-transaction-lock.sh",
+    "libexec/dcentos/sysupgrade-transaction-workspace.sh",
+    "libexec/dcentos/sysupgrade-package-input.sh",
+    "libexec/dcentos/sysupgrade-archive-admission.sh",
+    "libexec/dcentos/sysupgrade-manifest-json.py",
+    "libexec/dcentos/sysupgrade-ubi-identity.sh",
+    "libexec/dcentos/sysupgrade-ubi-node.sh",
+    "libexec/dcentos/sysupgrade-zynq-geometry.sh",
+    "libexec/dcentos/sysupgrade-uboot-env-admission.sh",
+    "libexec/dcentos/dcentrald-session-latch.sh",
+    "libexec/dcentos/dcentos-deploy-lock",
+    "libexec/dcentos/dcentrald-deploy-upgrade-guard.sh",
+    "libexec/dcentos/sysupgrade-s9-stock95.py",
+    "libexec/dcentos/s9-nand-window",
+)
+CAPSULE_MAX = 16 * 1024 * 1024
+PACKAGE_MAX = 8 * 1024 * 1024 + 20 * 1024 * 1024 + CAPSULE_MAX + 8 * 1024 * 1024
+
+
+def insist(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_ed25519_pem_keys(raw, max_keys=MAX_ANCHOR_KEYS):
+    insist(isinstance(raw, (bytes, bytearray)) and 0 < len(raw) <= MAX_ANCHOR_BYTES,
+           "installed release key PEM size out of bounds")
+    insist(b"\x00" not in raw, "installed release key PEM contains NUL bytes")
+    try:
+        text = bytes(raw).decode("ascii", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError("installed release key PEM must be strict ASCII") from exc
+    keys = []
+    seen = set()
+    in_block = False
+    body_lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not in_block:
+            if not stripped:
+                continue
+            insist(stripped == PEM_BEGIN, "unexpected content outside installed release key PEM block")
+            in_block = True
+            body_lines = []
+            continue
+        insist(stripped != PEM_BEGIN, "nested BEGIN marker in installed release key PEM")
+        if stripped == PEM_END:
+            insist(bool(body_lines), "empty installed release key PEM block")
+            try:
+                der = base64.b64decode("".join(body_lines).encode("ascii"), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("invalid base64 in installed release key PEM") from exc
+            insist(len(der) == ED25519_SPKI_DER_BYTES and der.startswith(ED25519_SPKI_PREFIX),
+                   "installed release key PEM is not a strict Ed25519 SPKI")
+            raw_key = der[len(ED25519_SPKI_PREFIX):]
+            insist(raw_key not in seen, "duplicate key in installed release key PEM")
+            insist(len(keys) < max_keys, "installed release key PEM exceeds maximum key count")
+            seen.add(raw_key)
+            keys.append(raw_key)
+            in_block = False
+            body_lines = []
+            continue
+        insist(not stripped.startswith("-----"), "malformed marker in installed release key PEM")
+        insist(bool(stripped) and not any(ch in " \t" for ch in stripped),
+               "invalid base64 line in installed release key PEM")
+        body_lines.append(stripped)
+    insist(not in_block and bool(keys), "unterminated or empty installed release key PEM")
+    return keys
+
+
+def select_anchor_member(anchor_raw, package_key_raw):
+    package_keys = parse_ed25519_pem_keys(package_key_raw, max_keys=1)
+    anchor_keys = parse_ed25519_pem_keys(anchor_raw, max_keys=MAX_ANCHOR_KEYS)
+    matched = package_keys[0]
+    insist(matched in anchor_keys, "installed release key rejects package signer")
+    b64 = base64.b64encode(ED25519_SPKI_PREFIX + matched).decode("ascii")
+    return matched, f"{PEM_BEGIN}\n{b64}\n{PEM_END}\n".encode("ascii")
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        insist(key not in result, "duplicate decoded manifest member")
+        result[key] = value
+    return result
+
+
+def protected_read(path, limit, private=False):
+    before = path.lstat()
+    insist(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
+           and before.st_nlink == 1 and not before.st_mode & 0o022
+           and 0 < before.st_size <= limit, "unsafe input identity/size")
+    if private:
+        insist(stat.S_IMODE(before.st_mode) in (0o600, 0o700), "nonprivate capsule input")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        insist((opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino), "input changed before open")
+        data = handle.read(limit + 1)
+    after = path.lstat()
+    insist((before.st_dev, before.st_ino, before.st_mode, before.st_uid,
+            before.st_nlink, before.st_size, before.st_mtime_ns)
+           == (after.st_dev, after.st_ino, after.st_mode, after.st_uid,
+               after.st_nlink, after.st_size, after.st_mtime_ns)
+           and len(data) == before.st_size, "input changed during read")
+    return data
+
+
+def protected_archive(path, limit):
+    before = path.lstat()
+    insist(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
+           and before.st_nlink == 1 and stat.S_IMODE(before.st_mode) == 0o600
+           and 0 < before.st_size <= limit, "unsafe archive identity/size")
+    handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+    opened = os.fstat(handle.fileno())
+    insist((opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino), "archive changed before open")
+    return handle, before
+
+
+def stream_digest(handle):
+    value = hashlib.sha256()
+    while True:
+        block = handle.read(65536)
+        if not block:
+            return value.hexdigest()
+        value.update(block)
+
+
+def verify(script, root, archive, arguments, filesystem=Path("/")):
+    def actual(value):
+        return filesystem / str(Path(value)).lstrip("/")
+
+    insist(bool(re.fullmatch(r"/data/\.dcent-stock95\.[0-9a-f]{64}", root)), "noncanonical capsule root")
+    insist(script == root + "/sysupgrade" and archive == root + "/stock95-updater.tar", "capsule location mismatch")
+    for directory in ("/data", root, root + "/libexec", root + "/libexec/dcentos"):
+        info = actual(directory).lstat()
+        insist(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+               and not info.st_mode & 0o022, "unsafe capsule ancestry")
+        if directory != "/data":
+            insist(stat.S_IMODE(info.st_mode) == 0o700, "capsule directory is not private")
+    package = None
+    nonce = None
+    index = 0
+    while index < len(arguments):
+        value = arguments[index]
+        if value == "--request-nonce":
+            index += 1
+            insist(index < len(arguments) and nonce is None, "invalid request nonce option")
+            nonce = arguments[index]
+        elif value in ("-f", "--force", "-T", "--test", "--stop-miner"):
+            pass
+        else:
+            insist(not value.startswith("-") and package is None, "invalid capsule invocation")
+            package = value
+        index += 1
+    insist(package == root + "/package.tar" and nonce == root.rsplit(".", 1)[1], "package/request custody differs")
+    insist("--stop-miner" in arguments, "capsule must own health-to-SafeOff handover")
+    package_handle, package_before = protected_archive(actual(package), PACKAGE_MAX)
+    top = "sysupgrade-am1-s9"
+    allowed = {top + "/" + leaf for leaf in (
+        "MANIFEST.json", "MANIFEST.sig", "release_ed25519.pub", "METADATA", "SHA256SUMS", "kernel", "root",
+        "fpga_bitstream.bit", "system.bit.gz", "stock95-updater.tar", "recovery.itb")}
+    files = {}
+    with package_handle, tarfile.open(fileobj=package_handle, mode="r:") as tar:
+        package_names = set()
+        for member in tar:
+            name = member.name.rstrip("/")
+            insist(name not in package_names and len(package_names) < 32, "duplicate/overfull package inventory")
+            package_names.add(name)
+            if member.isdir():
+                insist(member.name.rstrip("/") == top, "unexpected package directory")
+                continue
+            insist(member.isfile() and member.name in allowed and member.name not in files,
+                   "foreign/duplicate/special package member")
+            files[member.name] = member
+        insist(top + "/MANIFEST.json" in files and top + "/MANIFEST.sig" in files
+               and top + "/release_ed25519.pub" in files, "missing detached authority")
+        insist(files[top + "/MANIFEST.json"].size <= 256 * 1024
+               and files[top + "/MANIFEST.sig"].size <= 8192
+               and 0 < files[top + "/release_ed25519.pub"].size <= MAX_ANCHOR_BYTES,
+               "oversized detached authority")
+        manifest_bytes = tar.extractfile(files[top + "/MANIFEST.json"]).read()
+        signature = tar.extractfile(files[top + "/MANIFEST.sig"]).read()
+        package_key_bytes = tar.extractfile(files[top + "/release_ed25519.pub"]).read()
+        manifest = json.loads(manifest_bytes, object_pairs_hook=unique)
+        # Signed stock95-only recovery contract: recovery.itb is admitted in the
+        # outer inventory only when this signed storage profile is present.
+        insist(manifest.get("manifest_profile") == "dcentos.sysupgrade-authority/v1"
+               and manifest.get("storage_profile") == "am1-s9-stock95-v1"
+               and manifest.get("initialize_inactive") is True
+               and manifest.get("board") == manifest.get("board_target") == "am1-s9"
+               and manifest.get("toolbox", {}).get("install_mode") == "target_sysupgrade",
+               "not explicit signed stock95 update authority")
+        key = actual("/etc/dcentos/release_ed25519.pub")
+        anchor_bytes = protected_read(key, MAX_ANCHOR_BYTES)  # Package-supplied/self-signed keys grant nothing.
+        _, selected_pem = select_anchor_member(anchor_bytes, package_key_bytes)
+        with tempfile.TemporaryDirectory(prefix="stock95-bootstrap-", dir=actual("/run")) as temporary:
+            message = Path(temporary) / "manifest"
+            detached = Path(temporary) / "signature"
+            selected = Path(temporary) / "selected_key.pem"
+            message.write_bytes(manifest_bytes)
+            detached.write_bytes(signature)
+            fd = os.open(selected, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(selected_pem)
+            result = subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(selected),
+                                     "-sigfile", str(detached), "-in", str(message)], capture_output=True)
+            insist(result.returncode == 0, "installed release key rejects capsule authority")
+        artifact = manifest.get("artifacts", {}).get("updater", {})
+        insist(artifact.get("file") == "stock95-updater.tar" and type(artifact.get("size")) is int
+               and 0 < artifact["size"] <= CAPSULE_MAX, "invalid updater artifact declaration")
+        capsule = protected_read(actual(archive), CAPSULE_MAX, private=True)
+        insist(len(capsule) == artifact["size"] and digest(capsule) == artifact.get("sha256"), "capsule digest differs")
+        outer_member = files.get(top + "/stock95-updater.tar")
+        insist(outer_member is not None and outer_member.size == len(capsule)
+               and stream_digest(tar.extractfile(outer_member)) == digest(capsule), "staged capsule differs from package member")
+        package_after = actual(package).lstat()
+        insist((package_before.st_dev, package_before.st_ino, package_before.st_size, package_before.st_mtime_ns)
+               == (package_after.st_dev, package_after.st_ino, package_after.st_size, package_after.st_mtime_ns),
+               "package changed during authority verification")
+    seen = set()
+    with tarfile.open(fileobj=io.BytesIO(capsule), mode="r:") as tar:
+        capsule_names = set()
+        for member in tar:
+            name = member.name.rstrip("/")
+            insist(name not in capsule_names and len(capsule_names) < 32, "duplicate/overfull capsule inventory")
+            capsule_names.add(name)
+            if member.isdir():
+                insist(member.name.rstrip("/") in ("libexec", "libexec/dcentos"), "foreign capsule directory")
+                continue
+            insist(member.isfile() and member.name in MEMBERS and member.name not in seen
+                   and 0 < member.size <= CAPSULE_MAX and not member.mode & ~0o700,
+                   "foreign/duplicate/special capsule member")
+            seen.add(member.name)
+            staged = protected_read(actual(root + "/" + member.name), CAPSULE_MAX, private=True)
+            insist(len(staged) == member.size and digest(staged) == digest(tar.extractfile(member).read()),
+                   "staged runtime member differs from signed capsule")
+    insist(seen == set(MEMBERS), "capsule runtime closure incomplete")
+    actual_files = set()
+    for current, directories, filenames in os.walk(actual(root), followlinks=False):
+        for directory in directories:
+            path = Path(current) / directory
+            insist(not path.is_symlink(), "symlink capsule directory")
+            insist(str(path.relative_to(actual(root))) in ("libexec", "libexec/dcentos"), "extra capsule directory")
+        for filename in filenames:
+            actual_files.add(str((Path(current) / filename).relative_to(actual(root))))
+    insist(actual_files == set(MEMBERS) | {"package.tar", "stock95-updater.tar"}, "extra/missing capsule input")
+    return digest(manifest_bytes), digest(capsule)
+
+
+def main():
+    try:
+        insist(os.geteuid() == 0, "capsule bootstrap requires root")
+        manifest_sha, capsule_sha = verify(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:])
+        print(manifest_sha)
+        print(capsule_sha)
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+        print(f"stock95 bootstrap: refusing: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+DCENT_STOCK95_BOOTSTRAP_PY
+    ) || exit 1
+    STOCK95_BOOTSTRAP_MANIFEST_SHA=$(printf '%s\n' "$STOCK95_BOOTSTRAP_AUTH" | sed -n '1p')
+    STOCK95_BOOTSTRAP_CAPSULE_SHA=$(printf '%s\n' "$STOCK95_BOOTSTRAP_AUTH" | sed -n '2p')
+    STOCK95_CAPSULE_VERIFIED=1
+fi
+# END stock95 authenticated capsule bootstrap
+
 ROOTFS=""
 ROOTFS_ORIGINAL=""
 PACKAGE_INPUT_IS_TAR=0
 FORCE=0
 TEST_ONLY=0
 STOP_MINER=0
+MINER_STOP_REQUESTED=0
+STOCK95_PROVISION_INFLIGHT=0
 MINER_INIT=/etc/init.d/S82dcentrald
 EXPECTED_BOARD=am1-s9
 EXPECTED_KERNEL_MIN_LEBS=32
@@ -41,6 +361,9 @@ PACKAGE_MANIFEST=""
 PACKAGE_SIG=""
 PACKAGE_RELEASE_KEY=""
 PACKAGE_STATUS=""
+PACKAGE_STORAGE_PROFILE=legacy
+STOCK95_REQUEST_NONCE=
+STOCK95_MANIFEST_SHA=
 ALLOW_LAB_UNSIGNED=${DCENT_ALLOW_UNSIGNED_SYSUPGRADE:-0}
 ALLOW_DOWNGRADE=${DCENT_ALLOW_DOWNGRADE:-0}
 RELEASE_PUBKEY="/etc/dcentos/release_ed25519.pub"
@@ -60,6 +383,7 @@ UBI_NODE_HELPER="/usr/libexec/dcentos/sysupgrade-ubi-node.sh"
 ZYNQ_GEOMETRY_HELPER="/usr/libexec/dcentos/sysupgrade-zynq-geometry.sh"
 UBOOT_ENV_ADMISSION_HELPER="/usr/libexec/dcentos/sysupgrade-uboot-env-admission.sh"
 SESSION_LATCH_HELPER="/usr/libexec/dcentos/dcentrald-session-latch.sh"
+S9_STOCK95_HELPER="/usr/libexec/dcentos/sysupgrade-s9-stock95.py"
 DEPLOY_LOCK_HELPER="/usr/libexec/dcentos/dcentos-deploy-lock"
 DEPLOY_UPGRADE_GUARD="/usr/libexec/dcentos/dcentrald-deploy-upgrade-guard.sh"
 FW_ENV_CONFIG="/etc/fw_env.config"
@@ -70,6 +394,12 @@ PERSIST_SOURCE_ROOT="/data"
 PERSIST_MOUNT_ROOT=""
 PROC_MOUNTS_PATH="/proc/mounts"
 SYSUPGRADE_LOCK_DIR="/run/dcentos-sysupgrade.lock"
+# OTA-4 (2026-11-05): durable mirror of the env-flip transaction phase. The
+# /run lock journal is tmpfs and only blocks same-boot retries; this marker
+# survives a crash+reboot so the next boot (S99upgrade) can report that an
+# environment flip was in flight WITHOUT serial. Observability only — the
+# repair path remains the serial/SD runbook; nothing auto-repairs from it.
+SYSUPGRADE_ENV_FLIP_MIRROR="/data/dcent/sysupgrade/env-flip"
 SYSUPGRADE_WORKSPACE_ROOT="/tmp"
 PROC_ROOT="/proc"
 BOOT_ID_PATH="/proc/sys/kernel/random/boot_id"
@@ -105,6 +435,7 @@ if [ "${DCENT_SYSUPGRADE_OFFLINE_HARNESS:-0}" = "1" ]; then
     ZYNQ_GEOMETRY_HELPER="${DCENT_SYSUPGRADE_ZYNQ_GEOMETRY_HELPER:-$ZYNQ_GEOMETRY_HELPER}"
     UBOOT_ENV_ADMISSION_HELPER="${DCENT_SYSUPGRADE_UBOOT_ENV_ADMISSION_HELPER:-$UBOOT_ENV_ADMISSION_HELPER}"
     SESSION_LATCH_HELPER="${DCENT_SYSUPGRADE_SESSION_LATCH_HELPER:-$SESSION_LATCH_HELPER}"
+    S9_STOCK95_HELPER="${DCENT_SYSUPGRADE_S9_STOCK95_HELPER:-$S9_STOCK95_HELPER}"
     MINER_INIT="${DCENT_SYSUPGRADE_MINER_INIT:-$MINER_INIT}"
     FW_ENV_CONFIG="${DCENT_SYSUPGRADE_FW_ENV_CONFIG:-$FW_ENV_CONFIG}"
     UBOOT_ENV_PROC_MTD="${DCENT_SYSUPGRADE_UBOOT_ENV_PROC_MTD:-$UBOOT_ENV_PROC_MTD}"
@@ -113,8 +444,33 @@ if [ "${DCENT_SYSUPGRADE_OFFLINE_HARNESS:-0}" = "1" ]; then
     PERSIST_SOURCE_ROOT="${DCENT_SYSUPGRADE_PERSIST_SOURCE_ROOT:-$PERSIST_SOURCE_ROOT}"
     PROC_MOUNTS_PATH="${DCENT_SYSUPGRADE_PROC_MOUNTS_PATH:-$PROC_MOUNTS_PATH}"
     SYSUPGRADE_LOCK_DIR="${DCENT_SYSUPGRADE_LOCK_DIR:-$SYSUPGRADE_LOCK_DIR}"
+    SYSUPGRADE_ENV_FLIP_MIRROR="${DCENT_SYSUPGRADE_ENV_FLIP_MIRROR:-$SYSUPGRADE_ENV_FLIP_MIRROR}"
     PROC_ROOT="${DCENT_SYSUPGRADE_PROC_ROOT:-$PROC_ROOT}"
     BOOT_ID_PATH="${DCENT_SYSUPGRADE_BOOT_ID_PATH:-$BOOT_ID_PATH}"
+fi
+
+# Only the independently authenticated, exact runtime closure can relocate
+# helper ownership and workspace. Installed invocation has no freeform override.
+if [ "$STOCK95_CAPSULE_VERIFIED" = 1 ]; then
+    [ "${DCENT_SYSUPGRADE_OFFLINE_HARNESS:-0}" != 1 ] || exit 1
+    _STOCK95_LIBEXEC="$DCENT_STOCK95_CAPSULE_ROOT/libexec/dcentos"
+    PERSIST_HELPER="$_STOCK95_LIBEXEC/sysupgrade-persistent-state.sh"
+    TRANSACTION_LOCK_HELPER="$_STOCK95_LIBEXEC/sysupgrade-transaction-lock.sh"
+    TRANSACTION_WORKSPACE_HELPER="$_STOCK95_LIBEXEC/sysupgrade-transaction-workspace.sh"
+    PACKAGE_INPUT_HELPER="$_STOCK95_LIBEXEC/sysupgrade-package-input.sh"
+    ARCHIVE_ADMISSION_HELPER="$_STOCK95_LIBEXEC/sysupgrade-archive-admission.sh"
+    MANIFEST_JSON_HELPER="$_STOCK95_LIBEXEC/sysupgrade-manifest-json.py"
+    UBI_IDENTITY_HELPER="$_STOCK95_LIBEXEC/sysupgrade-ubi-identity.sh"
+    UBI_NODE_HELPER="$_STOCK95_LIBEXEC/sysupgrade-ubi-node.sh"
+    ZYNQ_GEOMETRY_HELPER="$_STOCK95_LIBEXEC/sysupgrade-zynq-geometry.sh"
+    UBOOT_ENV_ADMISSION_HELPER="$_STOCK95_LIBEXEC/sysupgrade-uboot-env-admission.sh"
+    SESSION_LATCH_HELPER="$_STOCK95_LIBEXEC/dcentrald-session-latch.sh"
+    DEPLOY_LOCK_HELPER="$_STOCK95_LIBEXEC/dcentos-deploy-lock"
+    DEPLOY_UPGRADE_GUARD="$_STOCK95_LIBEXEC/dcentrald-deploy-upgrade-guard.sh"
+    S9_STOCK95_HELPER="$_STOCK95_LIBEXEC/sysupgrade-s9-stock95.py"
+    # Keep extraction on the deployed 64MiB /tmp tmpfs. The authenticated
+    # archive is FD-pinned in /data without a copy; extracting beside it
+    # exhausts a normal stock95 rootfs_data bank before the 8MiB slack gate.
 fi
 
 if [ "${DCENT_SYSUPGRADE_OFFLINE_HARNESS:-0}" != "1" ]; then
@@ -280,6 +636,14 @@ fi
 cleanup_package() {
     cleanup_status=$?
     trap - EXIT HUP INT TERM
+    # A signal can interrupt the parent while its provisioning child is in
+    # an env store. Preserve exclusion conservatively until serial/SD review;
+    # never infer that command-substitution failure means nothing was stored.
+    if [ "$STOCK95_PROVISION_INFLIGHT" = 1 ] && \
+       [ "${DCENT_SYSUPGRADE_LOCK_PHASE:-}" = active ]; then
+        dcent_sysupgrade_lock_require_cleanup || \
+            echo "Error: recovery provisioning custody is unresolved; retain the transaction lock" >&2
+    fi
     if ! dcent_sysupgrade_input_close; then
         echo "Error: sysupgrade package descriptor could not be closed safely" >&2
         [ "$cleanup_status" -ne 0 ] || cleanup_status=1
@@ -296,6 +660,15 @@ cleanup_package() {
     elif ! dcent_sysupgrade_lock_release; then
         echo "Error: sysupgrade transaction lock could not be released safely" >&2
         [ "$cleanup_status" -ne 0 ] || cleanup_status=1
+    fi
+    if [ "$cleanup_status" -ne 0 ] && [ "$MINER_STOP_REQUESTED" = 1 ]; then
+        echo "Recovery: mining may remain stopped after this update attempt; the updater does not restart it automatically." >&2
+        case "${DCENT_SYSUPGRADE_LOCK_PHASE:-}" in
+            active|'')
+                echo "  After confirming the complete active boot environment, the original active selector and no unresolved hardware session, use a supervised reboot to resume mining." >&2 ;;
+            *)
+                echo "  Recovery or transaction state is unresolved. DO NOT power-cycle; inspect the complete CRC-valid environment and retained receipts through serial/SD recovery first." >&2 ;;
+        esac
     fi
     exit "$cleanup_status"
 }
@@ -523,7 +896,7 @@ validate_extracted_package_leaves() {
             if (leaf != "kernel" && leaf != "root" && leaf != "METADATA" &&
                 leaf != "SHA256SUMS" && leaf != "MANIFEST.json" &&
                 leaf != "MANIFEST.sig" && leaf != "release_ed25519.pub" &&
-                leaf != "fpga_bitstream.bit") {
+                leaf != "fpga_bitstream.bit" && leaf != "stock95-updater.tar" && leaf != "system.bit.gz" && leaf != "recovery.itb") {
                 print
                 exit
             }
@@ -534,7 +907,7 @@ validate_extracted_package_leaves() {
         return 1
     fi
 
-    for _payload_leaf in kernel root METADATA SHA256SUMS MANIFEST.json MANIFEST.sig release_ed25519.pub fpga_bitstream.bit; do
+    for _payload_leaf in kernel root METADATA SHA256SUMS MANIFEST.json MANIFEST.sig release_ed25519.pub fpga_bitstream.bit stock95-updater.tar system.bit.gz recovery.itb; do
         _payload_file="$PACKAGE_SUBDIR/$_payload_leaf"
         if [ -e "$_payload_file" ] || [ -L "$_payload_file" ]; then
             if [ ! -f "$_payload_file" ] || [ -L "$_payload_file" ]; then
@@ -624,7 +997,7 @@ fi
 SYSUPGRADE_TAR_SLACK_BYTES=$ZYNQ_SYSUPGRADE_TAR_SLACK_BYTES
 
 sysupgrade_tar_preextract_ceiling() {
-    dcent_zynq_geometry_tar_preextract_ceiling "$EXPECTED_BOARD"
+    dcent_zynq_geometry_tar_storage_ceiling "$EXPECTED_BOARD"
 }
 
 validate_sysupgrade_tar_preextract() {
@@ -716,17 +1089,27 @@ PACKAGE_WORK_DIR=$(dcent_sysupgrade_workspace_path package) || exit 1
 KERNEL_TEMP=$(dcent_sysupgrade_workspace_path active-kernel.bin) || exit 1
 ENV_PRE_TEMP=$(dcent_sysupgrade_workspace_path uboot-env-pre.txt) || exit 1
 FW_SETENV_SCRIPT=$(dcent_sysupgrade_workspace_path fw-setenv.env) || exit 1
+ENV_MIGRATION_SCRIPT=$(dcent_sysupgrade_workspace_path env-migration.env) || exit 1
+STOCK95_ENV_TEMP=$(dcent_sysupgrade_workspace_path stock95-env.txt) || exit 1
 PERSIST_MOUNT_ROOT=$(dcent_sysupgrade_workspace_path inactive-data) || exit 1
 
 # Parse arguments
-for arg in "$@"; do
+while [ "$#" -gt 0 ]; do
+    arg=$1
     case "$arg" in
         -f|--force) FORCE=1 ;;
         -T|--test) TEST_ONLY=1 ;;
         --stop-miner) STOP_MINER=1 ;;
+        --request-nonce)
+            [ "$#" -ge 2 ] && [ -z "$STOCK95_REQUEST_NONCE" ] || exit 1
+            STOCK95_REQUEST_NONCE=$2
+            [ "${#STOCK95_REQUEST_NONCE}" = 64 ] || exit 1
+            case "$STOCK95_REQUEST_NONCE" in *[!0-9a-f]*) exit 1 ;; esac
+            shift ;;
         -*) echo "Unknown option: $arg"; exit 1 ;;
         *) ROOTFS="$arg" ;;
     esac
+    shift
 done
 ROOTFS_ORIGINAL=$ROOTFS
 
@@ -933,16 +1316,20 @@ if tar tf "$ROOTFS" >/dev/null 2>&1; then
             echo "Error: release public key not found at $RELEASE_PUBKEY"
             exit 1
         fi
-        PACKAGE_KEY_SHA=$(sha256sum "$PACKAGE_RELEASE_KEY" | awk '{print $1}')
-        RELEASE_KEY_SHA=$(sha256sum "$RELEASE_PUBKEY" | awk '{print $1}')
-        if [ "$PACKAGE_KEY_SHA" != "$RELEASE_KEY_SHA" ]; then
+        SELECTED_RELEASE_KEY=$(dcent_sysupgrade_workspace_path selected-release-key.pem) || exit 1
+        rm -f "$SELECTED_RELEASE_KEY"
+        dcent_sysupgrade_workspace_require_absent "$SELECTED_RELEASE_KEY" || exit 1
+        if ! python3 "$MANIFEST_JSON_HELPER" select-anchor-key "$RELEASE_PUBKEY" "$PACKAGE_RELEASE_KEY" "$SELECTED_RELEASE_KEY" >/dev/null 2>&1; then
+            rm -f "$SELECTED_RELEASE_KEY"
             echo "Error: Package release_ed25519.pub does not match embedded release key"
             exit 1
         fi
-        if ! openssl pkeyutl -verify -rawin -pubin -inkey "$RELEASE_PUBKEY" -sigfile "$PACKAGE_SIG" -in "$PACKAGE_MANIFEST" >/dev/null 2>&1; then
+        if ! openssl pkeyutl -verify -rawin -pubin -inkey "$SELECTED_RELEASE_KEY" -sigfile "$PACKAGE_SIG" -in "$PACKAGE_MANIFEST" >/dev/null 2>&1; then
+            rm -f "$SELECTED_RELEASE_KEY"
             echo "Error: Package signature verification failed"
             exit 1
         fi
+        rm -f "$SELECTED_RELEASE_KEY"
         echo "  Verified MANIFEST.sig against embedded release key"
     else
         echo "  WARNING: Unsigned package allowed by DCENT_ALLOW_UNSIGNED_SYSUPGRADE=1"
@@ -1071,6 +1458,19 @@ if tar tf "$ROOTFS" >/dev/null 2>&1; then
         echo "Error: Kernel hash does not match package manifest"
         exit 1
     fi
+    [ -r "$S9_STOCK95_HELPER" ] || { echo "Error: stock95 route validator is unavailable"; exit 1; }
+    PACKAGE_STORAGE_PROFILE=$(python3 "$S9_STOCK95_HELPER" contract --manifest "$PACKAGE_MANIFEST") || exit 1
+    if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+        STOCK95_MANIFEST_SHA=$(sha256sum "$PACKAGE_MANIFEST" | awk '{print $1}')
+        if [ "$STOCK95_CAPSULE_VERIFIED" = 1 ]; then
+            [ "$STOCK95_MANIFEST_SHA" = "$STOCK95_BOOTSTRAP_MANIFEST_SHA" ] || {
+                echo "Error: package differs from authenticated capsule authority"; exit 1;
+            }
+        fi
+    elif [ -e "$PACKAGE_SUBDIR/stock95-updater.tar" ] || [ -e "$PACKAGE_SUBDIR/system.bit.gz" ] || [ -e "$PACKAGE_SUBDIR/recovery.itb" ]; then
+        echo "Error: stock95 artifacts require the explicit signed storage profile"
+        exit 1
+    fi
     if [ -f "$PACKAGE_SIG" ] && ! verify_sha256 "$PACKAGE_RELEASE_KEY" "$RELEASE_KEY_SHA"; then
         echo "Error: Package release_ed25519.pub does not match signed manifest"
         exit 1
@@ -1123,13 +1523,13 @@ if [ "$PACKAGE_INPUT_IS_TAR" = 1 ]; then
 else
     ROOTFS_SIZE=$DCENT_SYSUPGRADE_INPUT_SIZE
 fi
-if ! dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" rootfs "$ROOTFS_SIZE"; then
+if ! dcent_zynq_geometry_require_storage_payload_fit "$EXPECTED_BOARD" "$PACKAGE_STORAGE_PROFILE" rootfs "$ROOTFS_SIZE"; then
     echo "Error: rootfs payload exceeds the evidence-backed package window."
     exit 1
 fi
 if [ -n "$PACKAGE_KERNEL" ]; then
     PACKAGE_KERNEL_SIZE=$(wc -c < "$PACKAGE_KERNEL" | tr -d '[:space:]')
-    if ! dcent_zynq_geometry_require_payload_fit "$EXPECTED_BOARD" kernel "$PACKAGE_KERNEL_SIZE"; then
+    if ! dcent_zynq_geometry_require_storage_payload_fit "$EXPECTED_BOARD" "$PACKAGE_STORAGE_PROFILE" kernel "$PACKAGE_KERNEL_SIZE"; then
         echo "Error: package kernel exceeds the evidence-backed package window."
         exit 1
     fi
@@ -1199,7 +1599,159 @@ dcent_persist_preflight "$PERSIST_SOURCE_ROOT" || {
     echo "  Refusing before any inactive-slot mutation."
     exit 1
 }
+if ! dcent_zynq_uboot_env_admit \
+    "$FW_ENV_CONFIG" "$UBOOT_ENV_PROC_MTD" \
+    "$UBOOT_ENV_SYSFS_MTD_ROOT" "$UBOOT_ENV_MTD4_DEVICE"; then
+    echo "Error: canonical U-Boot environment identity admission failed."
+    echo "  Refusing before any inactive-slot mutation."
+    exit 1
+fi
+
+# BEGIN stock_ladder_shell (generated; executable anti-drift test)
+_LADDER_AUTO_RECOVERY='if test x${upgrade_stage} = x0; then echo Trying to boot system after upgrade... && setenv upgrade_stage 1 && saveenv; elif test x${upgrade_stage} = x1; then echo Revert to previous firmware after unsuccessful upgrade... && if test x${firmware} = x1; then setenv firmware 2; else setenv firmware 1; fi; setenv upgrade_stage && setenv first_boot && saveenv && reset; else exit 0; fi'
+_LADDER_FIRMWARE_SELECT='if test x${firmware} = x1; then setenv bitstream fpga1 && setenv firmware_name firmware1 && setenv firmware_mtd 7; else setenv bitstream fpga2 && setenv firmware_name firmware2 && setenv firmware_mtd 8; fi'
+_LADDER_PREFIX='run firmware_select && run auto_recovery && '
+_LEGACY_TRANSITION_NANDBOOT='echo Copying FIT from NAND flash to RAM... && run uenv_load; test x${sd_boot} = xyes && run sdboot; run set_bootargs && run load_fpga && nand read ${load_addr} ${kernel_off} ${kernel_size} && bootm ${load_addr}'
+_MIG_TRANSITION_NANDBOOT='echo Copying FIT from NAND flash to RAM... && run uenv_load; test x${sd_boot} = xyes && run sdboot; run firmware_select && run auto_recovery && run set_bootargs && run load_fpga && nand read ${load_addr} ${kernel_off} ${kernel_size} && bootm ${load_addr}'
+_LEGACY_AM2_VENDOR_NANDBOOT='echo Copying FIT from NAND flash to RAM... && if test x${recovery} = xyes; then recovery=${recovery}; recovery_mtdparts=${recovery_mtdparts}; env set recovery; env set recovery_mtdparts; saveenv; fi; test x${first_boot} != xyes && run uenv_load; test x${factory_reset} = xyes && run uenv_reset; test x${sd_boot} = xyes && run sdboot; test x${recovery} = xyes && run nandboot_recovery; setenv bootargs console=ttyPS0,115200 noinitrd ubi.mtd=${firmware_mtd} ubi.block=0,1 root=/dev/ubiblock0_1 r rootfstype=squashfs rootwait ${mtdparts} earlyprintk && mw.l 0xF8000008 0x0000DF0D && mw.l 0xF8000170 0x00400400 && mw.l 0xF8000004 0x0000767B && nand read ${load_addr} ${bitstream} ${bitstream_size} && unzip ${load_addr} ${bitstream_addr} && fpga loadb 0 ${bitstream_addr} ${bitstream_size} && run nandboot_mode_select && ubi part ${firmware_name} && ubi read ${load_addr} kernel && gpio set ${led_green}; bootm ${load_addr}'
+_MIG_AM2_VENDOR_NANDBOOT='echo Copying FIT from NAND flash to RAM... && if test x${recovery} = xyes; then recovery=${recovery}; recovery_mtdparts=${recovery_mtdparts}; env set recovery; env set recovery_mtdparts; saveenv; fi; test x${first_boot} != xyes && run uenv_load; test x${factory_reset} = xyes && run uenv_reset; test x${sd_boot} = xyes && run sdboot; test x${recovery} = xyes && run nandboot_recovery; run firmware_select && run auto_recovery && setenv bootargs console=ttyPS0,115200 noinitrd ubi.mtd=${firmware_mtd} ubi.block=0,1 root=/dev/ubiblock0_1 r rootfstype=squashfs rootwait ${mtdparts} earlyprintk && mw.l 0xF8000008 0x0000DF0D && mw.l 0xF8000170 0x00400400 && mw.l 0xF8000004 0x0000767B && nand read ${load_addr} ${bitstream} ${bitstream_size} && unzip ${load_addr} ${bitstream_addr} && fpga loadb 0 ${bitstream_addr} ${bitstream_size} && run nandboot_mode_select && ubi part ${firmware_name} && ubi read ${load_addr} kernel && gpio set ${led_green}; bootm ${load_addr}'
+_LEGACY_S9_VENDOR_NANDBOOT='echo Copying FIT from NAND flash to RAM... && if test x${recovery} = xyes; then recovery=${recovery}; recovery_mtdparts=${recovery_mtdparts}; env set recovery; env set recovery_mtdparts; saveenv; fi; test x${first_boot} != xyes && run uenv_load; test x${factory_reset} = xyes && run uenv_reset; test x${sd_boot} = xyes && run sdboot; test x${recovery} = xyes && run nandboot_recovery; setenv bootargs console=ttyPS0,115200 noinitrd ubi.mtd=${firmware_mtd} ubi.block=0,1 root=/dev/ubiblock0_1 r rootfstype=squashfs rootwait ${mtdparts} earlyprintk && nand read ${load_addr} ${bitstream} ${bitstream_size} && unzip ${load_addr} ${bitstream_addr} && fpga loadb 0 ${bitstream_addr} ${bitstream_size} && run nandboot_mode_select && ubi part ${firmware_name} && ubi read ${load_addr} kernel && gpio set ${led_green}; bootm ${load_addr}'
+_MIG_S9_VENDOR_NANDBOOT='echo Copying FIT from NAND flash to RAM... && if test x${recovery} = xyes; then recovery=${recovery}; recovery_mtdparts=${recovery_mtdparts}; env set recovery; env set recovery_mtdparts; saveenv; fi; test x${first_boot} != xyes && run uenv_load; test x${factory_reset} = xyes && run uenv_reset; test x${sd_boot} = xyes && run sdboot; test x${recovery} = xyes && run nandboot_recovery; run firmware_select && run auto_recovery && setenv bootargs console=ttyPS0,115200 noinitrd ubi.mtd=${firmware_mtd} ubi.block=0,1 root=/dev/ubiblock0_1 r rootfstype=squashfs rootwait ${mtdparts} earlyprintk && nand read ${load_addr} ${bitstream} ${bitstream_size} && unzip ${load_addr} ${bitstream_addr} && fpga loadb 0 ${bitstream_addr} ${bitstream_size} && run nandboot_mode_select && ubi part ${firmware_name} && ubi read ${load_addr} kernel && gpio set ${led_green}; bootm ${load_addr}'
+_LEGACY_MINIMAL_NAND_BOOT='ubi part firmware${firmware} && ubi read 0x3000000 kernel && bootm 0x3000000'
+_LEGACY_LADDER_MINIMAL_NAND_BOOT='run firmware_select && run auto_recovery && ubi part firmware${firmware} && ubi read 0x3000000 kernel && bootm 0x3000000'
+_MIG_MINIMAL_NAND_BOOT='if run firmware_select && run auto_recovery && nand read 0x3000000 ${bitstream} 0x282da && unzip 0x3000000 0x100000 && fpga loadb 0 0x100000 ${filesize} && setenv bootargs console=ttyPS0,115200 noinitrd ubi.mtd=${firmware_mtd} ubi.block=0,1 root=/dev/ubiblock0_1 ro rootfstype=squashfs rootwait ${mtdparts} earlyprintk panic=5 && ubi part firmware${firmware} && ubi read 0x3000000 kernel; then bootm 0x3000000; fi; run auto_recovery; run dcent_s9_first_install_recovery'
+_MINIMAL_MTDPARTS='mtdparts=pl35x-nand:512k(boot),2560k(uboot),2m(fpga1),2m(fpga2),512k(uboot_env),512k(miner_cfg),22m(recovery),95m(firmware1),95m(firmware2),36m(factory)'
+_MINIMAL_MTDIDS=nand0=pl35x-nand
+_MINIMAL_RECOVERY='nand read 0x3000000 fpga1 0x282da && unzip 0x3000000 0x100000 && fpga loadb 0 0x100000 ${filesize} && setenv bootargs console=ttyPS0,115200 root=/dev/ram0 r rootfstype=squashfs ${mtdparts} earlyprintk panic=5 && nand read 0x3000000 0xb000000 0x59db04 && iminfo 0x3000000 && bootm 0x3000000'
+_PARTITION_RECOVERY='nand read 0x3000000 fpga1 0x282da && unzip 0x3000000 0x100000 && fpga loadb 0 0x100000 ${filesize} && setenv bootargs console=ttyPS0,115200 root=/dev/ram0 r rootfstype=squashfs ${mtdparts} earlyprintk panic=5 && nand read 0x3000000 recovery 0x59db04 && iminfo 0x3000000 && bootm 0x3000000'
+_LEGACY_MINIMAL_BOOTARGS='console=ttyPS0,115200 root=ubi0:rootfs rootfstype=squashfs ubi.mtd=firmware${firmware}'
+_MIG_MINIMAL_BOOTARGS='console=ttyPS0,115200 root=ubi0:rootfs rootfstype=squashfs ubi.mtd=firmware${firmware} panic=5'
+_LEGACY_TRANSITION_SET_BOOTARGS='setenv bootargs console=ttyPS0,115200 root=/dev/ram0 r rootfstype=squashfs ${mtdparts},256m@0x0(nand) earlyprintk'
+_MIG_TRANSITION_SET_BOOTARGS='setenv bootargs console=ttyPS0,115200 root=/dev/ram0 r rootfstype=squashfs ${mtdparts},256m@0x0(nand) earlyprintk panic=5'
+_LADDER_TABLE_END=1
+_dcent_ladder_classify() {
+    _LC_NAND_OK=0
+    _LC_SCRIPT_OK=0
+    _LC_BOOT_ROUTE_OK=0
+    _LC_VENDOR_BYPASS=0
+    _LC_BOOT_KEY=
+    _lc_boot=
+    # Reject ambiguous full snapshots before selecting any script.
+    if ! printf '%s\n' "$1" | awk '
+        index($0, "=") < 2 { exit 1 }
+        { name = substr($0, 1, index($0, "=") - 1); if (seen[name]++) exit 1 }
+    '; then
+        return 0
+    fi
+    _lc_cmd=$(printf '%s\n' "$1" | sed -n 's/^bootcmd=//p')
+    _lc_mode=$(printf '%s\n' "$1" | sed -n 's/^modeboot=//p')
+    case "$_lc_cmd" in
+        'run nandboot') _LC_BOOT_KEY=nandboot ;;
+        'run nand_boot') _LC_BOOT_KEY=nand_boot ;;
+        'run $modeboot'|'run ${modeboot}')
+            case "$_lc_mode" in
+                nandboot) _LC_BOOT_KEY=nandboot ;;
+                '')
+                    [ -z "$(printf '%s\n' "$1" | sed -n '/^modeboot=/p')" ] || return 0
+                    _LC_BOOT_KEY=nandboot ;;
+                *) return 0 ;;
+            esac ;;
+        *) return 0 ;;
+    esac
+    case "$_LC_BOOT_KEY" in
+        nandboot) _lc_boot=$(printf '%s\n' "$1" | sed -n 's/^nandboot=//p') ;;
+        nand_boot) _lc_boot=$(printf '%s\n' "$1" | sed -n 's/^nand_boot=//p') ;;
+    esac
+    [ -n "$_lc_boot" ] || return 0
+    _LC_BOOT_ROUTE_OK=1
+    # Only these exact vendor paths consume these flags before the
+    # ladder. Minimal/native scripts may retain dormant stock flags.
+    case "$_LC_BOOT_KEY:$_lc_boot" in
+        "nandboot:$_MIG_AM2_VENDOR_NANDBOOT"|"nandboot:$_MIG_S9_VENDOR_NANDBOOT"|\
+        "nandboot:$_LEGACY_AM2_VENDOR_NANDBOOT"|"nandboot:$_LEGACY_S9_VENDOR_NANDBOOT")
+            for _lc_flag in sd_boot recovery factory_reset; do
+                if [ "$(printf '%s\n' "$1" | sed -n "s/^$_lc_flag=//p")" = yes ]; then
+                    _LC_VENDOR_BYPASS=1
+                fi
+            done ;;
+    esac
+    if { [ "$_LC_BOOT_KEY" = nand_boot ] && [ "$_lc_boot" = "$_MIG_MINIMAL_NAND_BOOT" ] &&
+         [ "$(printf '%s\n' "$1" | sed -n 's/^mtdparts=//p')" = "$_MINIMAL_MTDPARTS" ] &&
+         [ "$(printf '%s\n' "$1" | sed -n 's/^mtdids=//p')" = "$_MINIMAL_MTDIDS" ] &&
+         { [ "$(printf '%s\n' "$1" | sed -n 's/^dcent_s9_first_install_recovery=//p')" = "$_MINIMAL_RECOVERY" ] ||
+           [ "$(printf '%s\n' "$1" | sed -n 's/^dcent_s9_first_install_recovery=//p')" = "$_PARTITION_RECOVERY" ]; }; } ||
+       { [ "$_LC_BOOT_KEY" = nandboot ] && {
+           [ "$_lc_boot" = "$_MIG_AM2_VENDOR_NANDBOOT" ] ||
+           [ "$_lc_boot" = "$_MIG_S9_VENDOR_NANDBOOT" ]; }; }; then
+        [ "$_LC_VENDOR_BYPASS" = 1 ] || _LC_NAND_OK=1
+    fi
+    _lc_script=$(printf '%s\n' "$1" | sed -n 's/^auto_recovery=//p')
+    _lc_select=$(printf '%s\n' "$1" | sed -n 's/^firmware_select=//p')
+    if [ "$_lc_script" = "$_LADDER_AUTO_RECOVERY" ] &&
+       [ "$_lc_select" = "$_LADDER_FIRMWARE_SELECT" ]; then
+        _LC_SCRIPT_OK=1
+    fi
+}
+# END stock_ladder_shell
+
+# BEGIN prewrite boot-trial admission
+# The inactive slot is the rollback image until the running trial is healthy.
+# A second update must not erase that only fallback while upgrade_stage is
+# pending. Read warning-free, unique full env state BEFORE even attaching UBI.
+if ! command -v fw_printenv >/dev/null 2>&1 ||
+   ! command -v fw_setenv >/dev/null 2>&1; then
+    echo "Error: environment tools unavailable; refusing before inactive-slot mutation."
+    exit 1
+fi
+_PREWRITE_ENV_RC=0
+_PREWRITE_ENV_SNAPSHOT=$(fw_printenv -c "$FW_ENV_CONFIG" 2>&1) || _PREWRITE_ENV_RC=$?
+if [ "$_PREWRITE_ENV_RC" -ne 0 ] ||
+   ! printf '%s\n' "$_PREWRITE_ENV_SNAPSHOT" | awk '
+       index($0, "=") < 2 { exit 1 }
+       { name = substr($0, 1, index($0, "=") - 1); if (seen[name]++) exit 1 }
+   '; then
+    echo "Error: unreadable, warning-bearing, malformed or duplicated source boot environment."
+    echo "  Refusing before inactive-slot mutation."
+    exit 1
+fi
+_PREWRITE_FW=$(printf '%s\n' "$_PREWRITE_ENV_SNAPSHOT" | sed -n 's/^firmware=//p')
+_PREWRITE_STAGE=$(printf '%s\n' "$_PREWRITE_ENV_SNAPSHOT" | sed -n '/^upgrade_stage=/p')
+_PREWRITE_FIRST=$(printf '%s\n' "$_PREWRITE_ENV_SNAPSHOT" | sed -n '/^first_boot=/p')
+if [ "$_PREWRITE_FW" != "$CURRENT_FW" ]; then
+    echo "Error: source boot selector does not match the running slot; refusing before inactive-slot mutation."
+    exit 1
+fi
+# first_boot=no is the held legacy nontrial posture. New S99 commits delete
+# both keys; yes or an unknown value is not an admitted committed source.
+if [ -n "$_PREWRITE_STAGE" ] || {
+    [ -n "$_PREWRITE_FIRST" ] && [ "$_PREWRITE_FIRST" != first_boot=no ]; }; then
+    echo "Error: source boot trial is pending or ambiguous; refusing before inactive-slot mutation."
+    echo "  Preserve its rollback slot. Complete the healthy boot commit or follow recovery first."
+    exit 1
+fi
+_dcent_ladder_classify "$_PREWRITE_ENV_SNAPSHOT"
+if [ "$_LC_VENDOR_BYPASS" = 1 ]; then
+    echo "Error: active stock pre-ladder boot bypass; refusing before inactive-slot mutation."
+    echo "  Preserve the source boot flags and resolve the selected SD/recovery/factory-reset path first."
+    exit 1
+fi
+# END prewrite boot-trial admission
+
+# The source is still running here. A stock95 owner must qualify positive
+# health and arm exact-instance custody BEFORE its own graceful stop.
+if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+    [ "$STOP_MINER" = 1 ] || { echo "Error: stock95 requires --stop-miner for qualified handover"; exit 1; }
+    if [ -z "$STOCK95_REQUEST_NONCE" ]; then
+        STOCK95_REQUEST_NONCE=$(python3 -c 'import secrets; print(secrets.token_hex(32))') || exit 1
+    fi
+    printf '%s\n' "$_PREWRITE_ENV_SNAPSHOT" | python3 "$S9_STOCK95_HELPER" attest \
+        --manifest "$PACKAGE_MANIFEST" --request-nonce "$STOCK95_REQUEST_NONCE" >/dev/null || exit 1
+    echo "DCENT_STOCK95_ATTESTATION=$STOCK95_REQUEST_NONCE"
+    printf '%s\n' "$_PREWRITE_ENV_SNAPSHOT" | python3 "$S9_STOCK95_HELPER" prestop \
+        --manifest "$PACKAGE_MANIFEST" || exit 1
+fi
 if [ "$STOP_MINER" = "1" ]; then
+    MINER_STOP_REQUESTED=1
     [ -x "$MINER_INIT" ] && "$MINER_INIT" stop || {
         echo "Error: graceful miner stop did not complete; no inactive-slot write attempted."
         exit 1
@@ -1211,12 +1763,42 @@ fi
     echo "  The recorded hardware session is active or unresolved; no inactive-slot write attempted."
     exit 1
 }
-if ! dcent_zynq_uboot_env_admit \
-    "$FW_ENV_CONFIG" "$UBOOT_ENV_PROC_MTD" \
-    "$UBOOT_ENV_SYSFS_MTD_ROOT" "$UBOOT_ENV_MTD4_DEVICE"; then
-    echo "Error: canonical U-Boot environment identity admission failed."
-    echo "  Refusing before any inactive-slot mutation."
-    exit 1
+
+# Explicit signed stock95 initialization is one bounded child transaction.
+# It returns with the target detached; the existing verified writer owns all
+# following payload, persistence and complete-snapshot env commit operations.
+if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+    # Arm on disk BEFORE the child can mutate recovery or either env copy.
+    # A killed parent cannot leave an apparently reclaimable `active` lock
+    # while an orphan child still writes. The dedicated durable recovery
+    # receipt brackets these stores before an inactive-bank mirror exists.
+    dcent_sysupgrade_lock_arm_env_commit || exit 1
+    STOCK95_PROVISION_INFLIGHT=1
+    _STOCK95_PROVISION_RC=0
+    dcent_sysupgrade_workspace_require_absent "$STOCK95_ENV_TEMP" || exit 1
+    # Direct pipeline keeps Python's PPID bound to this updater. A command
+    # substitution introduces an intermediate shell and breaks exact owner
+    # custody on both BusyBox ash and dash.
+    (umask 077; set -C; : >"$STOCK95_ENV_TEMP") || exit 1
+    printf '%s\n' "$_PREWRITE_ENV_SNAPSHOT" | \
+        python3 "$S9_STOCK95_HELPER" provision --manifest "$PACKAGE_MANIFEST" \
+        >"$STOCK95_ENV_TEMP" || _STOCK95_PROVISION_RC=$?
+    if [ "$_STOCK95_PROVISION_RC" -ne 0 ]; then
+        # Exit 1 is a typed clean refusal; exit 3 means an unresolved env
+        # store/child failure. Signals and other outcomes remain unknown.
+        if [ "$_STOCK95_PROVISION_RC" -eq 1 ]; then
+            dcent_sysupgrade_lock_abort_env_commit || exit 1
+            STOCK95_PROVISION_INFLIGHT=0
+        fi
+        exit 1
+    fi
+    dcent_sysupgrade_lock_abort_env_commit || exit 1
+    STOCK95_PROVISION_INFLIGHT=0
+    # The authenticated child changes exactly the verified rescue pointer
+    # and its pair-completion marker before the old raw FIT can be erased.
+    # Its full returned snapshot becomes the later env-drift barrier.
+    _PREWRITE_ENV_SNAPSHOT=$(cat "$STOCK95_ENV_TEMP") || exit 1
+    rm -f "$STOCK95_ENV_TEMP"
 fi
 
 # --- Step 1: Attach inactive MTD as UBI ---
@@ -1274,6 +1856,12 @@ fi
 echo "  OK: exact root-only ubi1 device and semantic volume nodes admitted"
 
 # --- Step 1b: S9 UBI volume layout pre-flight (brick guard) ---
+if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+    _STOCK95_LEB=$(ubi_dev_leb_size 1)
+    case "$_STOCK95_LEB" in ''|*[!0-9]*|0) echo "Error: invalid stock95 LEB size"; exit 1 ;; esac
+    EXPECTED_KERNEL_MIN_LEBS=$(((8 * 1024 * 1024 + _STOCK95_LEB - 1) / _STOCK95_LEB))
+    EXPECTED_ROOTFS_LEBS=$(((20 * 1024 * 1024 + _STOCK95_LEB - 1) / _STOCK95_LEB))
+fi
 KERNEL_LEBS=$(ubi_vol_lebs 1 0)
 ROOTFS_LEBS=$(ubi_vol_lebs 1 1)
 ROOTFS_DATA_LEBS=$(ubi_vol_lebs 1 2)
@@ -1521,12 +2109,18 @@ dcent_ubi_detach_device 1 || preflip_fail "inactive UBI detach failed after pers
 # the WRITE MECHANISM changes. Serial/SD recovery remains the reliable backstop.
 # See am2 uboot env flip must use fw setenv rule.
 #
-# AUTO-RECOVERY IS NOT A RELIABLE BACKSTOP ON THIS U-BOOT — DO NOT TRUST IT.
-# `upgrade_stage=0` is field-disproven as a power-cycle auto-revert (the lab-unit
-# S9 brick incident: two AC power-cycles did NOT auto-revert; recovery needed
-# an SD card / serial console). So the post-flip fw_printenv verify gate below
-# IS the primary brick defense and MUST fail-closed on every unknown.
-# fw_setenv being redundant-copy-atomic is STRICTLY SAFER than the old
+# AUTO-RECOVERY POSTURE (RESCUE-PHASE-1 reconciliation, 2026-11-05): the
+# old "field-disproven" note described the lab-unit S9 brick incident
+# BEFORE the S9-UBOOT-LADDER-RE lane proved the law from held bytes: the
+# ladder executes whenever the effective env's boot script runs
+# auto_recovery — the incident unit was ladderless (2014.01 vintage, a
+# corrupted/Bad-CRC env, or one of OUR OWN pre-law ladderless authored
+# envs; S9-UBOOT-LADDER-RE §6). The law is now ENFORCED, not assumed: the
+# classification above GATES the flip, the rescue-env migration installs
+# the stock ladder into known pre-law DCENT envs before the flip, and the
+# post-flip fw_printenv verify gate below REMAINS the primary brick
+# defense and still fails closed on every unknown. fw_setenv being
+# redundant-copy-atomic is STRICTLY SAFER than the old
 # erase-both-then-rewrite: a genuinely-failed transaction leaves the prior
 # valid copy intact, so the unit stays bootable on its current/ACTIVE slot.
 #
@@ -1577,6 +2171,12 @@ if [ "$_PRECHK_RC" -ne 0 ]; then
     _recovery_hint
     exit 1
 fi
+if [ "$_PRECHK" != "$_PREWRITE_ENV_SNAPSHOT" ]; then
+    echo "Error: source boot environment changed after prewrite admission."
+    echo "  The inactive payload was written but no environment store is attempted."
+    echo "  Resolve the complete boot state before retrying; no selector flip is authorized."
+    exit 1
+fi
 case "$_PRECHK" in
     *"Bad CRC"*|*"using default environment"*)
         echo "Error: fw_printenv reports an INVALID current U-Boot env"
@@ -1609,11 +2209,508 @@ if [ "$_CUR_FW_NOW" != "$CURRENT_FW" ]; then
     _recovery_hint
     exit 1
 fi
+# S9-UBOOT-LADDER classification (2026-11-05; RESCUE-PHASE-1 same day): the
+# flip below writes upgrade_stage=0 — the ARMED trial value on the UBI-era
+# (2016.03) stock U-Boot whose auto_recovery env script bumps 0->1 + saveenv
+# BEFORE bootm and reverts (firmware 1<->2 flip, markers deleted) on any
+# later boot that still sees stage=1; S99upgrade's healthy clear (a key
+# DELETE, never a stage=0 write) commits. Units on the ladderless 2014.01
+# vintage — or a saved env whose boot script never calls auto_recovery —
+# have NO auto-revert.
+#
+# CONTRACT CHANGE (RESCUE-PHASE-1, deliberate pin move): until 2026-11-05
+# this block INFORMED and never gated (pinned by
+# scripts/test_sysupgrade_ladder_classification.py — rewritten same day).
+# It now GATES the flip through the rescue-env migration below
+# (OTA2-RESCUE-DESIGN §3.1(b)): ladderless -> migrate -> still ladderless ->
+# REFUSE unless DCENT_ALLOW_LADDERLESS_OTA=1 (the operator acknowledgment
+# the fleet rail's --ack-no-ladder discipline names — the device-side gate
+# is the backstop for direct SSH runs).
+#
+# The law is rendered from toolbox core/uboot_env.py and checked against
+# held bytes: exact recovery + selector helpers, an exact known NAND script,
+# and a bootcmd that reaches it. Merely containing 'run auto_recovery' or
+# x0/x1 text proves nothing (a no-op or unreachable call used to pass).
+# Fixed-offset phase-1 loaders are not protected A/B OTA routes.
+
+_dcent_ladder_classify "$_PRECHK"
+if [ "$_LC_NAND_OK" = 1 ] && [ "$_LC_SCRIPT_OK" = 1 ]; then
+    echo "  [ladder] auto-revert ladder PRESENT (boot script runs auto_recovery"
+    echo "  and its script carries the x0/x1 stage law): this flip's upgrade_stage=0 is"
+    echo "  the ARMED trial state — a hung first boot auto-reverts on the next"
+    echo "  reset; S99upgrade's healthy clear commits."
+else
+    echo "  [ladder] NO auto-revert ladder detected (ladderless u-boot vintage,"
+    echo "  default-env fallback, or a pre-2026-11-05 DCENT-authored env):"
+    echo "  attempting the rescue-env migration before any flip decision."
+fi
+# OTA-4 (2026-11-05) — the durable env-flip journal mirror.
+#
+# The armed/committed transaction phases live in /run (tmpfs): after a
+# crash+reboot that evidence is gone, and the fw_setenv ambiguous-outcome
+# branch ("readback cannot prove either complete tuple") used to require
+# serial just to LEARN that a flip was in flight. This mirror writes the
+# phase into the durable /data journal tree BEFORE fw_setenv runs, so the
+# next boot can surface "an environment flip was in flight" from userspace.
+# It is a text receipt in the same shape language as the lock receipt; it
+# is NEVER interpreted as boot state (only surfaced), and nothing
+# auto-repairs from it — the repair path stays the serial/SD runbook.
+#
+# Phases mirrored: env-commit-armed (BEFORE fw_setenv) and env-committed
+# (after the verified readback). The abort path (proven old tuple intact)
+# REMOVES the mirror: that flip provably never happened.
+_dcent_env_flip_mirror_write() (
+    # Both /data trees are slot-local. Reopen ONLY the already-verified
+    # inactive data volume; never recopy persistent state or rotate its seed.
+    # Every successful publication/removal ends with a complete read-only
+    # verification and detach, BEFORE an environment store may proceed.
+    [ "$#" -eq 1 ] || return 1
+    _efmw_phase=$1
+    case "$_efmw_phase" in
+        env-commit-armed|env-committed|remove) ;;
+        *) return 1 ;;
+    esac
+    [ "$SYSUPGRADE_ENV_FLIP_MIRROR" = "$PERSIST_SOURCE_ROOT/dcent/sysupgrade/env-flip" ] || return 1
+    _efmw_inactive="$PERSIST_MOUNT_ROOT/dcent/sysupgrade/env-flip"
+    _efmw_attached=0
+    _efmw_mounted=0
+    _efmw_mountpoint=0
+    _efmw_payload=
+    _efmw_temp=
+    _efmw_payload_owned=0
+    _efmw_temp_owned=0
+    _efmw_mode=rw
+    _efmw_cleanup() {
+        _efmw_clean=0
+        [ "$_efmw_temp_owned" = 0 ] || rm -f "$_efmw_temp" || _efmw_clean=1
+        [ "$_efmw_payload_owned" = 0 ] || rm -f "$_efmw_payload" || _efmw_clean=1
+        if [ "$_efmw_mounted" = 1 ]; then
+            if persist_mount_has_mode ubi1:rootfs_data "$PERSIST_MOUNT_ROOT" "$_efmw_mode" &&
+               umount "$PERSIST_MOUNT_ROOT"; then
+                _efmw_mounted=0
+            else
+                echo "Error: dual-bank env-flip mirror mount cleanup is unproven." >&2
+                _efmw_clean=1
+            fi
+        fi
+        if [ "$_efmw_attached" = 1 ] && [ "$_efmw_mounted" = 0 ]; then
+            if dcent_ubi_semantic_identity_admit 1 "$INACTIVE_MTD" &&
+               dcent_ubi_detach_device 1; then
+                _efmw_attached=0
+            else
+                echo "Error: dual-bank env-flip mirror detach is unproven." >&2
+                _efmw_clean=1
+            fi
+        fi
+        if [ "$_efmw_mountpoint" = 1 ] && [ "$_efmw_mounted" = 0 ]; then
+            rmdir "$PERSIST_MOUNT_ROOT" || _efmw_clean=1
+        fi
+        [ "$_efmw_clean" = 0 ]
+    }
+    trap '_efmw_status=$?; trap - EXIT HUP INT TERM; _efmw_cleanup || _efmw_status=1; exit "$_efmw_status"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    persist_mount_has_mode ubi0:rootfs_data "$PERSIST_SOURCE_ROOT" rw || return 1
+    dcent_ubi_attachment_require_absent /sys/class/ubi 1 "$INACTIVE_MTD" || return 1
+    dcent_ubi_attach_mtd "$INACTIVE_MTD" 1 || return 1
+    _efmw_attached=1
+    dcent_ubi_semantic_identity_admit 1 "$INACTIVE_MTD" || return 1
+    dcent_ubi_volume_admit 1 2 || return 1
+    dcent_sysupgrade_workspace_require_absent "$PERSIST_MOUNT_ROOT" || return 1
+    mkdir -m 700 "$PERSIST_MOUNT_ROOT" || return 1
+    _efmw_mountpoint=1
+    mount -t ubifs -o rw ubi1:rootfs_data "$PERSIST_MOUNT_ROOT" || return 1
+    _efmw_mounted=1
+    persist_mount_has_mode ubi1:rootfs_data "$PERSIST_MOUNT_ROOT" rw || return 1
+
+    if [ "$_efmw_phase" != remove ]; then
+        _efmw_payload=$(dcent_sysupgrade_workspace_path env-flip-receipt) || return 1
+        dcent_sysupgrade_workspace_require_absent "$_efmw_payload" || return 1
+        (umask 077; set -C; : >"$_efmw_payload") || return 1
+        _efmw_payload_owned=1
+        _efmw_now=$(date +%s 2>/dev/null) || return 1
+        # Construct ONE receipt so both banks have identical bytes, including
+        # timestamp. No independent per-bank regeneration may drift the pair.
+        if ! (
+            umask 077
+            {
+                printf '%s\n' 'schema=dcentos-sysupgrade-env-flip-v1' &&
+                printf 'boot_id=%s\n' "$DCENT_SYSUPGRADE_LOCK_BOOT_ID" &&
+                printf 'pid=%s\n' "$DCENT_SYSUPGRADE_LOCK_PID" &&
+                printf 'phase=%s\n' "$_efmw_phase" &&
+                printf 'flip_firmware=%s\n' "$INACTIVE_FW" &&
+                if [ -n "${DCENT_UPDATE_JOB_ID:-}" ]; then
+                    printf 'update_job_id=%s\n' "$DCENT_UPDATE_JOB_ID"
+                fi &&
+                printf 'written_at=%s\n' "$_efmw_now" &&
+                printf '%s\n' 'owner=zynq-sysupgrade'
+            } >"$_efmw_payload"
+        ); then
+            return 1
+        fi
+        chmod 600 "$_efmw_payload" || return 1
+    fi
+
+    for _efmw_target in "$SYSUPGRADE_ENV_FLIP_MIRROR" "$_efmw_inactive"; do
+        _efmw_root=${_efmw_target%/dcent/sysupgrade/env-flip}
+        for _efmw_dir in "$_efmw_root/dcent" "$_efmw_root/dcent/sysupgrade"; do
+            if [ -e "$_efmw_dir" ] || [ -L "$_efmw_dir" ]; then
+                [ -d "$_efmw_dir" ] && [ ! -L "$_efmw_dir" ] || return 1
+            else
+                mkdir -m 700 "$_efmw_dir" || return 1
+            fi
+            chmod 700 "$_efmw_dir" || return 1
+        done
+        if [ -e "$_efmw_target" ] || [ -L "$_efmw_target" ]; then
+            [ -f "$_efmw_target" ] && [ ! -L "$_efmw_target" ] || return 1
+        fi
+        if [ "$_efmw_phase" = remove ]; then
+            rm -f "$_efmw_target" || return 1
+            # A successful command alone is not a desired-state proof.
+            [ ! -e "$_efmw_target" ] && [ ! -L "$_efmw_target" ] || return 1
+        else
+            _efmw_temp="${_efmw_target%/*}/.env-flip.new.$$"
+            (umask 077; set -C; : >"$_efmw_temp") || return 1
+            _efmw_temp_owned=1
+            cat "$_efmw_payload" >"$_efmw_temp" || return 1
+            chmod 600 "$_efmw_temp" || return 1
+            touch -r "$_efmw_payload" "$_efmw_temp" || return 1
+            sync || return 1
+            mv -f "$_efmw_temp" "$_efmw_target" || return 1
+            _efmw_temp=
+            _efmw_temp_owned=0
+            sync || return 1
+            cmp -s "$_efmw_payload" "$_efmw_target" || return 1
+        fi
+    done
+    # Full persistence admission compares metadata too. Align ONLY ancestors
+    # changed by this publication/removal, never stamp unrelated state.
+    touch -r "$PERSIST_SOURCE_ROOT/dcent/sysupgrade" \
+        "$PERSIST_MOUNT_ROOT/dcent/sysupgrade" || return 1
+    touch -r "$PERSIST_SOURCE_ROOT/dcent" "$PERSIST_MOUNT_ROOT/dcent" || return 1
+    sync || return 1
+    dcent_persist_verify "$PERSIST_SOURCE_ROOT" "$PERSIST_MOUNT_ROOT" || return 1
+    umount "$PERSIST_MOUNT_ROOT" || return 1
+    _efmw_mounted=0
+    _efmw_mode=ro
+    dcent_ubi_semantic_identity_admit 1 "$INACTIVE_MTD" || return 1
+    dcent_ubi_volume_admit 1 2 || return 1
+    mount -t ubifs -o ro ubi1:rootfs_data "$PERSIST_MOUNT_ROOT" || return 1
+    _efmw_mounted=1
+    persist_mount_has_mode ubi1:rootfs_data "$PERSIST_MOUNT_ROOT" ro || return 1
+    dcent_persist_verify "$PERSIST_SOURCE_ROOT" "$PERSIST_MOUNT_ROOT" || return 1
+    # Full equality alone permits two equally stale receipts. Bind the
+    # read-only reread to the intended removal/publication on BOTH banks.
+    for _efmw_target in "$SYSUPGRADE_ENV_FLIP_MIRROR" "$_efmw_inactive"; do
+        if [ "$_efmw_phase" = remove ]; then
+            [ ! -e "$_efmw_target" ] && [ ! -L "$_efmw_target" ] || return 1
+        else
+            [ -f "$_efmw_target" ] && [ ! -L "$_efmw_target" ] &&
+                cmp -s "$_efmw_payload" "$_efmw_target" || return 1
+        fi
+    done
+    # The EXIT cleanup checks exact identity, unmounts, then detaches. A
+    # failed barrier changes this return to failure; no env store follows.
+    return 0
+)
+
+_dcent_env_flip_mirror_remove() {
+    _dcent_env_flip_mirror_write remove
+}
+
+# RESCUE-PHASE-1 (2026-11-05): one env-commit transaction arms ONCE and
+# brackets EVERY fw_setenv store in this run — the rescue-env migration
+# below and THE FLIP. The /run journal and the durable /data mirror are
+# both written BEFORE the first store, so a crash between stores still
+# leaves the in-flight evidence (same discipline the flip alone had).
+_ENV_TXN_ARMED=0
+_env_txn_arm() {
+    [ "$_ENV_TXN_ARMED" = 1 ] && return 0
+    dcent_sysupgrade_lock_arm_env_commit || return 1
+    if ! _dcent_env_flip_mirror_write env-commit-armed; then
+        if _dcent_env_flip_mirror_remove; then
+            dcent_sysupgrade_lock_abort_env_commit || \
+                echo "WARNING: journal disarm failed; same-boot retries remain blocked." >&2
+        else
+            echo "WARNING: dual-bank journal cleanup is unproven; transaction journal retained." >&2
+        fi
+        return 1
+    fi
+    _ENV_TXN_ARMED=1
+    return 0
+}
+
+# ── RESCUE-PHASE-1: the rescue-env migration (OTA2-RESCUE-DESIGN §3.1(b)2) ──
+#
+# WHY THIS EXISTS: our own pre-2026-11-05 installs authored LADDERLESS saved
+# envs (the S9 two-reboot flow's transition env and final mtd4 env —
+# dcent_toolbox/core/uboot_env.py before RESCUE-PHASE-1). On such a unit the
+# flip's upgrade_stage=0 is INERT: no auto_recovery consumer exists, so a
+# bad first boot has NO auto-revert and recovers only by serial/SD — the
+# ADV-OTA-2 exposure. The migration installs the STOCK ladder into the
+# ladderless saved env BEFORE the flip, as one fw_setenv --script store in
+# the SAME armed transaction, verified by ONE readback snapshot.
+#
+# BYTE-SHAPE PROVENANCE (held receipts, read-only vendor-inputs):
+#   am1 — extractions/s9/mtd1_uboot.bin, the UBI-era 2016.03 default env
+#         @0x64A9E (sha256 69d9a257…ed681; S9-UBOOT-LADDER-RE.md §3.1);
+#   am2 — extractions/s19j-am2-139/uboot_env.txt, the held .139 S19j Pro
+#         saved env (byte-identical scripts; its nandboot runs the ladder).
+# The dcent_toolbox core/uboot_env.py constants and tests byte-pin the same
+# texts (three-way anti-drift: receipts <-> toolbox <-> this script).
+#
+# REFUSAL LAW: exact-match splice against our known pre-law texts ONLY; an
+# unknown boot-script or bootargs shape refuses the migration, and the gate
+# below then refuses the flip unless the operator acknowledged. NEVER guess
+# at a vendor env — the operator path for unknown vintages is serial/SD.
+_LADDER_MIGRATED=0
+_LADDER_MIG_REFUSED=0
+if [ "$_LC_NAND_OK" != 1 ] || [ "$_LC_SCRIPT_OK" != 1 ]; then
+    _MIG_KEY=$_LC_BOOT_KEY
+    _MIG_VALUE=${_lc_boot:-}
+    _MIG_NEW_BOOT=""
+    _MIG_WRITE_BOOT=0
+    if [ "$_LC_BOOT_ROUTE_OK" != 1 ]; then
+        _LADDER_MIG_REFUSED=1
+        echo "  [ladder] migration REFUSED: unknown or unreachable NAND boot dispatch."
+    elif [ "$_MIG_KEY" = nandboot ] && {
+        [ "$_MIG_VALUE" = "$_LEGACY_TRANSITION_NANDBOOT" ] ||
+        [ "$_MIG_VALUE" = "$_MIG_TRANSITION_NANDBOOT" ]; }; then
+        # First-install scaffolding loads a fixed kernel_off. A firmware
+        # selector flip cannot select an older image on that path, even if
+        # its script carries the ladder. Never retrofit a fake A/B promise.
+        _LADDER_MIG_REFUSED=1
+        echo "  [ladder] migration REFUSED: phase-1 fixed-offset loader has no proven A/B fallback."
+    elif [ "$_LC_NAND_OK" = 1 ]; then
+        # The exact known boot script reaches the ladder but one of its
+        # helper scripts differs: write the pinned
+        # script keys only — no boot splice, bootargs untouched (stock).
+        _MIG_WRITE_BOOT=0
+    elif [ -z "$_MIG_KEY" ]; then
+        _LADDER_MIG_REFUSED=1
+        echo "  [ladder] migration REFUSED: no known NAND boot script in the"
+        echo "  saved env (unknown vintage)."
+    elif [ "$_MIG_KEY" = nandboot ] && [ "$_MIG_VALUE" = "$_LEGACY_AM2_VENDOR_NANDBOOT" ]; then
+        _MIG_NEW_BOOT=$_MIG_AM2_VENDOR_NANDBOOT; _MIG_WRITE_BOOT=1
+    elif [ "$_MIG_KEY" = nandboot ] && [ "$_MIG_VALUE" = "$_LEGACY_S9_VENDOR_NANDBOOT" ]; then
+        _MIG_NEW_BOOT=$_MIG_S9_VENDOR_NANDBOOT; _MIG_WRITE_BOOT=1
+    elif [ "$_MIG_KEY" = nand_boot ] && {
+        [ "$_MIG_VALUE" = "$_LEGACY_MINIMAL_NAND_BOOT" ] ||
+        [ "$_MIG_VALUE" = "$_LEGACY_LADDER_MINIMAL_NAND_BOOT" ] ||
+        [ "$_MIG_VALUE" = "$_MIG_MINIMAL_NAND_BOOT" ]; }; then
+        _MIG_NEW_BOOT=$_MIG_MINIMAL_NAND_BOOT; _MIG_WRITE_BOOT=1
+    else
+        _LADDER_MIG_REFUSED=1
+        echo "  [ladder] migration REFUSED: the saved ${_MIG_KEY} is not a"
+        echo "  known pre-law DCENT text (exact-match splice only)."
+    fi
+    _MIG_WRITE_SET_BOOTARGS=0
+    _MIG_WRITE_BOOTARGS=0
+    _MIG_WRITE_MTDPARTS=0
+    _MIG_WRITE_MTDIDS=0
+    _MIG_WRITE_RECOVERY=0
+    if [ "$_LADDER_MIG_REFUSED" != 1 ] && [ "$_MIG_KEY" = nand_boot ]; then
+        _MIG_MP=$(printf '%s\n' "$_PRECHK" | sed -n 's/^mtdparts=//p')
+        _MIG_MI=$(printf '%s\n' "$_PRECHK" | sed -n 's/^mtdids=//p')
+        _MIG_RESCUE=$(printf '%s\n' "$_PRECHK" | sed -n 's/^dcent_s9_first_install_recovery=//p')
+        { [ "$_MIG_RESCUE" = "$_MINIMAL_RECOVERY" ] ||
+          [ "$_MIG_RESCUE" = "$_PARTITION_RECOVERY" ]; } || _MIG_WRITE_RECOVERY=1
+        if [ -z "$_MIG_MP" ]; then
+            _MIG_WRITE_MTDPARTS=1
+        elif [ "$_MIG_MP" != "$_MINIMAL_MTDPARTS" ]; then
+            _LADDER_MIG_REFUSED=1
+            echo "  [ladder] migration REFUSED: unknown minimal mtdparts geometry."
+        fi
+        if [ -z "$_MIG_MI" ]; then
+            _MIG_WRITE_MTDIDS=1
+        elif [ "$_MIG_MI" != "$_MINIMAL_MTDIDS" ]; then
+            _LADDER_MIG_REFUSED=1
+            echo "  [ladder] migration REFUSED: unknown minimal mtdids geometry."
+        fi
+    fi
+    if [ "$_LADDER_MIG_REFUSED" != 1 ] && [ "$_MIG_WRITE_BOOT" = 1 ]; then
+        # panic=5 guard: only the known authored bootargs forms are spliced;
+        # an unknown form without a panic= policy refuses the migration.
+        _MIG_SB=$(printf '%s\n' "$_PRECHK" | sed -n 's/^set_bootargs=//p')
+        if [ -n "$_MIG_SB" ] && ! printf '%s' "$_MIG_SB" | grep -q 'panic='; then
+            if [ "$_MIG_SB" = "$_LEGACY_TRANSITION_SET_BOOTARGS" ]; then
+                _MIG_WRITE_SET_BOOTARGS=1
+            else
+                _LADDER_MIG_REFUSED=1
+                echo "  [ladder] migration REFUSED: unknown set_bootargs shape."
+            fi
+        fi
+        _MIG_BA=$(printf '%s\n' "$_PRECHK" | sed -n 's/^bootargs=//p')
+        if [ "$_LADDER_MIG_REFUSED" != 1 ] && [ -n "$_MIG_BA" ] && \
+           ! printf '%s' "$_MIG_BA" | grep -q 'panic='; then
+            if [ "$_MIG_BA" = "$_LEGACY_MINIMAL_BOOTARGS" ]; then
+                _MIG_WRITE_BOOTARGS=1
+            else
+                _LADDER_MIG_REFUSED=1
+                echo "  [ladder] migration REFUSED: unknown bootargs shape."
+            fi
+        fi
+    fi
+    if [ "$_LADDER_MIG_REFUSED" != 1 ]; then
+        dcent_sysupgrade_workspace_require_absent "$ENV_MIGRATION_SCRIPT" || exit 1
+        {
+            printf 'auto_recovery=%s\n' "$_LADDER_AUTO_RECOVERY"
+            printf 'firmware_select=%s\n' "$_LADDER_FIRMWARE_SELECT"
+            [ "$_MIG_WRITE_BOOT" = 0 ] || printf '%s=%s\n' "$_MIG_KEY" "$_MIG_NEW_BOOT"
+            [ "$_MIG_WRITE_SET_BOOTARGS" = 0 ] || printf 'set_bootargs=%s\n' "$_MIG_TRANSITION_SET_BOOTARGS"
+            [ "$_MIG_WRITE_BOOTARGS" = 0 ] || printf 'bootargs=%s\n' "$_MIG_MINIMAL_BOOTARGS"
+            [ "$_MIG_WRITE_MTDPARTS" = 0 ] || printf 'mtdparts=%s\n' "$_MINIMAL_MTDPARTS"
+            [ "$_MIG_WRITE_MTDIDS" = 0 ] || printf 'mtdids=%s\n' "$_MINIMAL_MTDIDS"
+            [ "$_MIG_WRITE_RECOVERY" = 0 ] || printf 'dcent_s9_first_install_recovery=%s\n' "$_MINIMAL_RECOVERY"
+        } >"$ENV_MIGRATION_SCRIPT" || exit 1
+        if ! _env_txn_arm; then
+            rm -f "$ENV_MIGRATION_SCRIPT"
+            echo "Error: could not arm the boot-environment transaction journal."
+            _recovery_hint
+            exit 1
+        fi
+        if ! fw_setenv -c "$FW_ENV_CONFIG" --script "$ENV_MIGRATION_SCRIPT"; then
+            rm -f "$ENV_MIGRATION_SCRIPT"
+            # A safe abort requires the COMPLETE original snapshot. Checking
+            # only the ladder keys misses bootargs or selector drift and can
+            # incorrectly erase the journal after a partially failed store.
+            _MIGFAIL_RC=0
+            _MIGFAIL=$(fw_printenv -c "$FW_ENV_CONFIG" 2>&1) || _MIGFAIL_RC=$?
+            _MIGFAIL_UNTOUCHED=0
+            case "$_MIGFAIL" in
+                *"Bad CRC"*|*"using default environment"*) ;;
+                *)
+                    if [ "$_MIGFAIL_RC" -eq 0 ] && [ "$_MIGFAIL" = "$_PRECHK" ]; then
+                        _MIGFAIL_UNTOUCHED=1
+                    fi
+                    ;;
+            esac
+            if [ "$_MIGFAIL_UNTOUCHED" = 1 ]; then
+                if [ "$_ENV_TXN_ARMED" = 1 ]; then
+                    if _dcent_env_flip_mirror_remove; then
+                        dcent_sysupgrade_lock_abort_env_commit || \
+                            echo "WARNING: journal disarm failed; same-boot retries remain blocked." >&2
+                    else
+                        echo "WARNING: dual-bank journal cleanup is unproven; transaction journal retained." >&2
+                    fi
+                fi
+                echo "Error: rescue-env migration store failed, but one CRC-valid"
+                echo "  readback proved the complete environment unchanged. The env is"
+                echo "  untouched; the unit keeps booting firmware=$CURRENT_FW."
+                _recovery_hint
+            else
+                echo "Error: rescue-env migration store failed and readback did NOT"
+                echo "  prove the env untouched. The environment may be partially"
+                echo "  migrated. The armed journal is retained to block unsafe"
+                echo "  same-boot retries. DO NOT power-cycle. Inspect the complete"
+                echo "  CRC-valid tuple from serial/SD recovery."
+            fi
+            exit 1
+        fi
+        rm -f "$ENV_MIGRATION_SCRIPT"
+        # ONE-snapshot verified readback of the migration (U-Boot's own
+        # criterion via fw_printenv; values cannot mix generations).
+        _MIGCHK_RC=0
+        _MIGCHK=$(fw_printenv -c "$FW_ENV_CONFIG" 2>&1) || _MIGCHK_RC=$?
+        _MIGCHK_AR=$(printf '%s\n' "$_MIGCHK" | sed -n 's/^auto_recovery=//p')
+        _MIGCHK_FS=$(printf '%s\n' "$_MIGCHK" | sed -n 's/^firmware_select=//p')
+        _MIGCHK_BOOT=$(printf '%s\n' "$_MIGCHK" | sed -n "s/^${_MIG_KEY}=//p")
+        _MIGCHK_SB=$(printf '%s\n' "$_MIGCHK" | sed -n 's/^set_bootargs=//p')
+        _MIGCHK_BA=$(printf '%s\n' "$_MIGCHK" | sed -n 's/^bootargs=//p')
+        _MIGCHK_MP=$(printf '%s\n' "$_MIGCHK" | sed -n 's/^mtdparts=//p')
+        _MIGCHK_MI=$(printf '%s\n' "$_MIGCHK" | sed -n 's/^mtdids=//p')
+        _MIGCHK_RESCUE=$(printf '%s\n' "$_MIGCHK" | sed -n 's/^dcent_s9_first_install_recovery=//p')
+        _MIG_KEEP_FILTER='/^auto_recovery=/d;/^firmware_select=/d'
+        [ "$_MIG_WRITE_BOOT" = 0 ] || _MIG_KEEP_FILTER="$_MIG_KEEP_FILTER;/^${_MIG_KEY}=/d"
+        [ "$_MIG_WRITE_SET_BOOTARGS" = 0 ] || _MIG_KEEP_FILTER="$_MIG_KEEP_FILTER;/^set_bootargs=/d"
+        [ "$_MIG_WRITE_BOOTARGS" = 0 ] || _MIG_KEEP_FILTER="$_MIG_KEEP_FILTER;/^bootargs=/d"
+        [ "$_MIG_WRITE_MTDPARTS" = 0 ] || _MIG_KEEP_FILTER="$_MIG_KEEP_FILTER;/^mtdparts=/d"
+        [ "$_MIG_WRITE_MTDIDS" = 0 ] || _MIG_KEEP_FILTER="$_MIG_KEEP_FILTER;/^mtdids=/d"
+        [ "$_MIG_WRITE_RECOVERY" = 0 ] || _MIG_KEEP_FILTER="$_MIG_KEEP_FILTER;/^dcent_s9_first_install_recovery=/d"
+        _MIGCHK_RETAINED=$(printf '%s\n' "$_MIGCHK" | sed "$_MIG_KEEP_FILTER")
+        _MIGPRE_RETAINED=$(printf '%s\n' "$_PRECHK" | sed "$_MIG_KEEP_FILTER")
+        _MIGCHK_OK=0
+        case "$_MIGCHK" in
+            *"Bad CRC"*|*"using default environment"*) ;;
+            *)
+                if [ "$_MIGCHK_RC" -eq 0 ] && \
+                   [ "$_MIGCHK_RETAINED" = "$_MIGPRE_RETAINED" ] && \
+                   printf '%s\n' "$_MIGCHK" | awk '
+                       index($0, "=") < 2 { exit 1 }
+                       { name = substr($0, 1, index($0, "=") - 1); if (seen[name]++) exit 1 }
+                   ' && \
+                   [ "$_MIGCHK_AR" = "$_LADDER_AUTO_RECOVERY" ] && \
+                   [ "$_MIGCHK_FS" = "$_LADDER_FIRMWARE_SELECT" ] && \
+                   { [ "$_MIG_WRITE_BOOT" = 0 ] || [ "$_MIGCHK_BOOT" = "$_MIG_NEW_BOOT" ]; } && \
+                   { [ "$_MIG_WRITE_SET_BOOTARGS" = 0 ] || [ "$_MIGCHK_SB" = "$_MIG_TRANSITION_SET_BOOTARGS" ]; } && \
+                   { [ "$_MIG_WRITE_MTDPARTS" = 0 ] || [ "$_MIGCHK_MP" = "$_MINIMAL_MTDPARTS" ]; } && \
+                   { [ "$_MIG_WRITE_MTDIDS" = 0 ] || [ "$_MIGCHK_MI" = "$_MINIMAL_MTDIDS" ]; } && \
+                   { [ "$_MIG_WRITE_RECOVERY" = 0 ] || [ "$_MIGCHK_RESCUE" = "$_MINIMAL_RECOVERY" ]; } && \
+                   { [ "$_MIG_WRITE_BOOTARGS" = 0 ] || [ "$_MIGCHK_BA" = "$_MIG_MINIMAL_BOOTARGS" ]; }; then
+                    _MIGCHK_OK=1
+                fi
+                ;;
+        esac
+        if [ "$_MIGCHK_OK" != 1 ]; then
+            echo "Error: rescue-env migration readback FAILED — fw_printenv did"
+            echo "  not confirm the ladder-bearing env from one snapshot. The"
+            echo "  armed journal is retained to block unsafe same-boot retries."
+            echo "  DO NOT power-cycle. Inspect the env from serial/SD recovery."
+            exit 1
+        fi
+        _LADDER_MIGRATED=1
+        _dcent_ladder_classify "$_MIGCHK"
+        echo "  [ladder] rescue-env migration COMMITTED (stock ladder installed,"
+        echo "  verified from one readback snapshot): this flip is ladder-armed."
+    fi
+fi
+
+# ── RESCUE-PHASE-1: the ladder GATE at the flip decision ──
+# The classification GATES the flip (contract change 2026-11-05 — see the
+# classification block above for the pin-move receipt). Ladderless + no
+# migration + no operator acknowledgment = REFUSE, with the env untouched.
+if [ "$_LC_NAND_OK" = 1 ] && [ "$_LC_SCRIPT_OK" = 1 ]; then
+    :
+elif [ "${DCENT_ALLOW_LADDERLESS_OTA:-0}" = "1" ]; then
+    echo "  [ladder] WARNING: proceeding WITHOUT the auto-revert ladder —"
+    echo "  DCENT_ALLOW_LADDERLESS_OTA=1 acknowledged the serial/SD recovery"
+    echo "  posture (the fleet rail's --ack-no-ladder names the same risk)."
+else
+    if [ "$_ENV_TXN_ARMED" = 1 ]; then
+        if _dcent_env_flip_mirror_remove; then
+            dcent_sysupgrade_lock_abort_env_commit || \
+                echo "WARNING: journal disarm failed; same-boot retries remain blocked." >&2
+        else
+            echo "WARNING: dual-bank journal cleanup is unproven; transaction journal retained." >&2
+        fi
+    fi
+    echo "Error: REFUSING to flip a ladderless U-Boot environment."
+    echo "  A bad first boot on this unit would have NO auto-revert; recovery"
+    echo "  would be serial/SD only. Cure: let this sysupgrade migrate a known"
+    echo "  pre-law DCENT env to the stock ladder (automatic above), or export"
+    echo "  DCENT_ALLOW_LADDERLESS_OTA=1 to explicitly acknowledge the risk."
+    _recovery_hint
+    exit 1
+fi
+
 # Forensic-only snapshot of the pre-flip env (harmless text; NOT a raw
 # ECC-blind image — we never restore a raw dd image). The genuine recovery
-# is `fw_setenv firmware $CURRENT_FW`.
+# is `fw_setenv firmware $CURRENT_FW`. Taken AFTER the rescue-env migration
+# so the receipt records the env the flip actually acts on.
+if [ "$_LADDER_MIGRATED" = 1 ]; then
+    _PREFLIP_SNAPSHOT=$_MIGCHK
+else
+    _PREFLIP_SNAPSHOT=$_PRECHK
+fi
 dcent_sysupgrade_workspace_require_absent "$ENV_PRE_TEMP" || exit 1
-printf '%s\n' "$_PRECHK" >"$ENV_PRE_TEMP" || exit 1
+printf '%s\n' "$_PREFLIP_SNAPSHOT" >"$ENV_PRE_TEMP" || exit 1
+
+# Read-only last barrier: both admitted FPGA payloads must still be present.
+if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+    printf '%s\n' "$_PREFLIP_SNAPSHOT" | python3 "$S9_STOCK95_HELPER" verify-fabrics || exit 1
+fi
 
 # THE FLIP — a single libubootenv redundant-environment transaction. The
 # library is designed to update the inactive copy before changing selection,
@@ -1623,17 +2720,22 @@ printf '%s\n' "$_PRECHK" >"$ENV_PRE_TEMP" || exit 1
 # (first_boot yes + upgrade_stage 0 + firmware <inactive>) — identical to the
 # old switch_firmware.py --with-stage semantics, only the write mechanism
 # changed. switch_firmware.py is no longer invoked on the write path.
+# RESCUE-PHASE-1: the journal+mirror arming is shared with the rescue-env
+# migration above (_env_txn_arm arms ONCE for the whole transaction).
 dcent_sysupgrade_workspace_require_absent "$FW_SETENV_SCRIPT" || exit 1
 cat >"$FW_SETENV_SCRIPT" <<EOF
 first_boot=yes
 upgrade_stage=0
 firmware=${INACTIVE_FW}
 EOF
-dcent_sysupgrade_lock_arm_env_commit || {
+if ! _env_txn_arm; then
     rm -f "$FW_SETENV_SCRIPT"
-    echo "Error: could not arm the boot-environment transaction journal."
+    echo "Error: could not arm the boot-environment transaction journal"
+    echo "  (journal or durable /data mirror unwritable). Refusing to start"
+    echo "  the environment flip without a durable in-flight record."
+    _recovery_hint
     exit 1
-}
+fi
 if ! fw_setenv -c "$FW_ENV_CONFIG" --script "$FW_SETENV_SCRIPT"; then
     rm -f "$FW_SETENV_SCRIPT"
     _POSTFAIL_RC=0
@@ -1649,6 +2751,7 @@ if ! fw_setenv -c "$FW_ENV_CONFIG" --script "$FW_SETENV_SCRIPT"; then
         *"Bad CRC"*|*"using default environment"*) ;;
         *)
             if [ "$_POSTFAIL_RC" -eq 0 ] && \
+               [ "$_POSTFAIL" = "$_PREFLIP_SNAPSHOT" ] && \
                [ "$_POSTFAIL_FW_COUNT" = 1 ] && \
                [ "$_POSTFAIL_STG_COUNT" = "$_CUR_STG_COUNT" ] && \
                [ "$_POSTFAIL_FIRST_COUNT" = "$_CUR_FIRST_COUNT" ] && \
@@ -1660,10 +2763,15 @@ if ! fw_setenv -c "$FW_ENV_CONFIG" --script "$FW_SETENV_SCRIPT"; then
             ;;
     esac
     if [ "$_POSTFAIL_OLD_TUPLE" = 1 ]; then
-        dcent_sysupgrade_lock_abort_env_commit || \
-            echo "WARNING: old env tuple is intact, but transaction journal disarm failed; same-boot retries remain blocked." >&2
+        # Remove BOTH durable records before allowing same-boot retry.
+        if _dcent_env_flip_mirror_remove; then
+            dcent_sysupgrade_lock_abort_env_commit || \
+                echo "WARNING: old env is intact, but journal disarm failed; same-boot retries remain blocked." >&2
+        else
+            echo "WARNING: dual-bank journal cleanup is unproven; transaction journal retained." >&2
+        fi
         echo "Error: fw_setenv failed, but one successful CRC-valid readback"
-        echo "  confirmed the complete prior boot-selector tuple. The active"
+        echo "  confirmed the complete prior environment unchanged. The active"
         echo "  slot remains firmware=$CURRENT_FW."
         _recovery_hint
     else
@@ -1690,6 +2798,9 @@ _FWP=$(fw_printenv -c "$FW_ENV_CONFIG" 2>&1) || _FWP_RC=$?
 _FW_COUNT=$(printf '%s\n' "$_FWP" | sed -n 's/^firmware=//p' | wc -l | tr -d ' ')
 _STG_COUNT=$(printf '%s\n' "$_FWP" | sed -n 's/^upgrade_stage=//p' | wc -l | tr -d ' ')
 _FIRST_BOOT_COUNT=$(printf '%s\n' "$_FWP" | sed -n 's/^first_boot=//p' | wc -l | tr -d ' ')
+_FLIP_RETAINED_FILTER='/^firmware=/d;/^upgrade_stage=/d;/^first_boot=/d'
+_FLIP_PRE_RETAINED=$(printf '%s\n' "$_PREFLIP_SNAPSHOT" | sed "$_FLIP_RETAINED_FILTER")
+_FLIP_POST_RETAINED=$(printf '%s\n' "$_FWP" | sed "$_FLIP_RETAINED_FILTER")
 case "$_FWP" in
     *"Bad CRC"*|*"using default environment"*)
         _VERIFY_OK=0 ;;
@@ -1698,6 +2809,11 @@ case "$_FWP" in
         _STG_VAL=$(printf '%s\n' "$_FWP" | sed -n 's/^upgrade_stage=//p')
         _FIRST_BOOT_VAL=$(printf '%s\n' "$_FWP" | sed -n 's/^first_boot=//p')
         if [ "$_FWP_RC" -eq 0 ] && \
+           [ "$_FLIP_POST_RETAINED" = "$_FLIP_PRE_RETAINED" ] && \
+           printf '%s\n' "$_FWP" | awk '
+               index($0, "=") < 2 { exit 1 }
+               { name = substr($0, 1, index($0, "=") - 1); if (seen[name]++) exit 1 }
+           ' && \
            [ "$_FW_COUNT" = 1 ] && [ "$_STG_COUNT" = 1 ] && \
            [ "$_FIRST_BOOT_COUNT" = 1 ] && \
            [ "$_FW_VAL" = "$INACTIVE_FW" ] && \
@@ -1707,6 +2823,20 @@ case "$_FWP" in
         fi
         ;;
 esac
+
+# RESCUE-PHASE-1: surface the ladder state in the post-flip verify line
+# from the SAME one-snapshot readback that verified the flip tuple, so
+# `dcent ota update-fleet` can require ladder=armed per target (the
+# OTA-ADVERSARIAL fix-3 operational close). armed = the boot script runs
+# auto_recovery AND the script carries the x0/x1 law in the live env.
+_dcent_ladder_classify "$_FWP"
+if [ "$_LC_NAND_OK" = 1 ] && [ "$_LC_SCRIPT_OK" = 1 ]; then
+    _FLIP_LADDER_STATE=armed
+else
+    _FLIP_LADDER_STATE=absent
+    # A prior admission cannot authorize a changed/unprotected readback.
+    [ "${DCENT_ALLOW_LADDERLESS_OTA:-0}" = 1 ] || _VERIFY_OK=0
+fi
 
 if [ "$_VERIFY_OK" != "1" ]; then
     echo "Error: U-Boot env verification FAILED — fw_printenv did NOT"
@@ -1727,14 +2857,35 @@ rm -f "$ENV_PRE_TEMP" 2>/dev/null
 # post-flip/pre-reboot interval if the reboot command is delayed or fails.
 dcent_sysupgrade_lock_preserve || exit 1
 
-echo "  U-Boot env updated: firmware=$INACTIVE_FW"
+# OTA-4 dual-bank correction: the selected slot's /data must carry the SAME
+# committed receipt as the running slot. Failure can leave a partial pair;
+# keep the journal and refuse an automatic reboot until data is reconciled.
+# The earlier durable armed pair still records the in-flight transaction.
+if ! _dcent_env_flip_mirror_write env-committed; then
+    echo "Error: the env flip is verified, but dual-bank journal publication failed."
+    echo "  The armed transaction journal is retained. No automatic reboot."
+    echo "  Reconcile both data copies and the CRC-valid boot tuple before restarting."
+    exit 1
+fi
+
+echo "  U-Boot env updated: firmware=$INACTIVE_FW ladder=$_FLIP_LADDER_STATE"
 
 # --- Step 5: Reboot ---
+if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+    echo "DCENT_STOCK95_ENV_COMMITTED nonce=$STOCK95_REQUEST_NONCE manifest_sha256=$STOCK95_MANIFEST_SHA firmware=$INACTIVE_FW"
+fi
 echo "[5/5] Update complete! Rebooting..."
 echo ""
 echo "  The miner will boot into firmware $INACTIVE_FW (mtd$INACTIVE_MTD)."
-echo "  Power-cycle ONLY reverts if a serial/SD console recovery path is"
-echo "  staged — U-Boot auto-recovery is field-disproven on this platform."
+if [ "$_FLIP_LADDER_STATE" = armed ]; then
+    echo "  ladder=armed: a failed first boot auto-reverts to"
+    echo "  firmware=$CURRENT_FW on the next reset (stock auto_recovery; the"
+    echo "  S13 watchdog + panic=5 authored bootargs supply that reset)."
+else
+    echo "  ladder=absent (operator-acknowledged ladderless posture): a"
+    echo "  power-cycle does NOT auto-revert; recovery is the serial/SD"
+    echo "  runbook."
+fi
 echo "  SSH will reconnect in ~90 seconds."
 echo ""
 sleep 2

@@ -15,8 +15,6 @@ use crate::serial_chain_proof::{
 
 pub const S9SE_CHIPS_PER_CHAIN: u8 = 60;
 pub const S9SE_ADDR_INTERVAL: u8 = 4;
-/// An address in the historical operator experiment; not the production last ASIC.
-pub const S9SE_LAST_CHIP_ADDR_CAPTURED: u8 = 0x78;
 /// Production `for i in 0..60 { i * 4 }` last populated address.
 pub const S9SE_LAST_CHIP_ADDR_START_AT_ZERO: u8 = 0xec;
 pub const S9SE_LAST_CHIP_ADDR: u8 = S9SE_LAST_CHIP_ADDR_START_AT_ZERO;

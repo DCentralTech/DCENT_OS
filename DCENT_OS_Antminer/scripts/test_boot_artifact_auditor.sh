@@ -7,7 +7,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 WORKSPACE_DIR=$(CDPATH= cd -- "$PROJECT_DIR/../.." && pwd)
 CATALOG="$PROJECT_DIR/contracts/boot-artifacts/v1/amlogic.json"
-RAW_ENV="$WORKSPACE_DIR/knowledge-base/extractions/s19k/live-probe-78-2026-04-29/00-system/nand_env.bin"
+RAW_ENV="$WORKSPACE_DIR/vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/nand_env.bin"
 
 command -v python3 >/dev/null 2>&1 || {
     echo "ERROR: boot-artifact auditor tests require python3" >&2

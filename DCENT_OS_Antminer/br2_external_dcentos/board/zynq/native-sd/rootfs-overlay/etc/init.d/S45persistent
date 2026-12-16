@@ -1,16 +1,104 @@
 #!/bin/sh
 # SD data only. The root startup completed before normal PID1 services began.
 set -eu
+umask 077
+STATE=/run/dcentos/seed-entropy
+WORKER=/usr/libexec/dcentos/native-zynq-sd-entropy.py
+
+safe_state() {
+    [ ! -L /run ] && [ ! -L /run/dcentos ] || return 1
+    case "$(stat -c '%u:%a' /run)" in 0:755|0:700) ;; *) return 1 ;; esac
+    case "$(stat -c '%u:%a' /run/dcentos)" in 0:755|0:700) ;; *) return 1 ;; esac
+    if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then
+        mkdir -m 700 "$STATE" || return 1
+    fi
+    [ -d "$STATE" ] && [ ! -L "$STATE" ] &&
+        [ "$(stat -c '%u:%a' "$STATE")" = 0:700 ] || return 1
+    for name in control.lock worker.lock cancel worker.log; do
+        [ ! -L "$STATE/$name" ] || return 1
+        if [ -e "$STATE/$name" ]; then
+            [ -f "$STATE/$name" ] &&
+                [ "$(stat -c '%u:%a:%h' "$STATE/$name")" = 0:600:1 ] || return 1
+        fi
+    done
+}
+
+start_seed_worker() {
+    if [ ! -x /usr/sbin/seed-entropy ] || [ ! -x "$WORKER" ] ||
+       [ ! -x /usr/bin/flock ] || [ ! -x /usr/bin/timeout ]; then
+        echo "  [DEFER] optional saved-seed reconciliation is unavailable" >&2
+        return 0
+    fi
+    safe_state || return 1
+    exec 8>"$STATE/control.lock" || return 1
+    /usr/bin/flock -n 8 || return 0
+    rm -f "$STATE/cancel" || return 1
+    (
+        exec 8>&-
+        exec 9>"$STATE/worker.lock"
+        /usr/bin/flock -n 9 || exit 0
+        # Exclusion and the interpreter watchdog exist BEFORE Python starts.
+        # BusyBox timeout supervises this interpreter PID, not its descendants.
+        # The worker separately times out its sole C child and retries.
+        exec /usr/bin/timeout -s KILL 190 /usr/bin/python3 -I -S "$WORKER" --worker
+    ) >>"$STATE/worker.log" 2>&1 </dev/null &
+    exec 8>&-
+}
+
+cancel_seed_worker() {
+    if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then
+        return 0
+    fi
+    safe_state || return 1
+    exec 8>"$STATE/control.lock"
+    count=0
+    until /usr/bin/flock -n 8; do
+        count=$((count + 1))
+        [ "$count" -lt 8 ] || return 1
+        sleep 1
+    done
+    printf '%s\n' "$BOOT" >"$STATE/cancel"
+    exec 9>"$STATE/worker.lock"
+    count=0
+    until /usr/bin/flock -n 9; do
+        count=$((count + 1))
+        if [ "$count" -ge 8 ]; then
+            echo "  [DEFER] seed worker is still stopping; no shutdown initializer started" >&2
+            return 1
+        fi
+        sleep 1
+    done
+    # Keep both locks until the ordinary shutdown initializer has finished.
+}
+
 case "${1:-}" in
     start|stop)
         [ -f /run/dcentos/native-zynq-sd-ready ] &&
             [ ! -L /run/dcentos/native-zynq-sd-ready ] || exit 1
-        [ "$(cat /run/dcentos/native-zynq-sd-ready)" = \
-          "$(cat /proc/sys/kernel/random/boot_id)" ] || exit 1
-        /usr/bin/python3 /usr/libexec/dcentos/native-zynq-sd-storage.py --verify
+        BOOT=$(cat /proc/sys/kernel/random/boot_id)
+        [ "$(cat /run/dcentos/native-zynq-sd-ready)" = "$BOOT" ] || exit 1
+        # Start admission belongs inside the watchdog-protected worker, so a
+        # foreground interpreter delay cannot prevent that worker launching.
+        # Stop preserves the existing storage check before initialization.
+        if [ "$1" = stop ]; then
+            if [ -x /usr/bin/timeout ]; then
+                /usr/bin/timeout -s KILL 10 /usr/bin/python3 \
+                    /usr/libexec/dcentos/native-zynq-sd-storage.py --verify
+            else
+                /usr/bin/python3 /usr/libexec/dcentos/native-zynq-sd-storage.py --verify
+            fi
+        fi
         if [ "$1" = stop ] && [ -x /usr/sbin/seed-entropy ]; then
-            /usr/sbin/seed-entropy --initialize-if-missing /data/keys/random-seed
+            cancel_seed_worker
+            if [ -x /usr/bin/timeout ]; then
+                /usr/bin/timeout -s KILL 10 /usr/sbin/seed-entropy \
+                    --initialize-if-missing /data/keys/random-seed 8>&- 9>&-
+            else
+                /usr/sbin/seed-entropy --initialize-if-missing /data/keys/random-seed
+            fi
             sync
+        elif [ "$1" = start ]; then
+            start_seed_worker || echo "  [DEFER] saved-seed worker state is unsafe" >&2
         fi
         ;;
     restart) exec "$0" start ;;

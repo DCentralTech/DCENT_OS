@@ -1,4 +1,4 @@
-# K210 unlock workflow — dynamic multi-agent orchestration
+# K210 unlock workflow — dynamic lane orchestration
 
 This is the dispatch plan for enabling DCENT_OS on the Canaan AvalonMiner
 A1246 (K210). It is executed by the **workflow orchestrator**
@@ -7,10 +7,9 @@ lane-completion ledger (`gauntlet/unlock_state.json`) plus the live gauntlet
 gate state and emits the current wave manifest
 (`gauntlet/K210_UNLOCK_WAVE.{md,json}`).
 
-**Design contract.** Desk lanes are executed by expert agents under a
-coordinating session. Operator nodes pause the workflow until the operator
+**Design contract.** Desk lanes are executed by parallel workstreams under a coordinated release plan. Operator nodes pause the workflow until the operator
 confirms the runbook step — these are physical actions on operator-owned
-hardware (key ceremony, bench sessions, capture campaigns) that no agent may
+hardware (key ceremony, bench sessions, capture campaigns) that no automated desk check may
 perform or simulate. Nothing in this workflow qualifies gauntlet gates by
 itself: gates advance only through the signed receipt layers, exactly as the
 gauntlet enforces. "By all means" therefore means *every* desk lane is
@@ -102,7 +101,7 @@ terminal claim reconstructs all 12 discovery-through-release bundle arguments,
 rejects cross-lane bundle-path
 splicing, and reruns the production gate instead of being trusted.
 Duplicate-key state JSON is rejected. State changes are lock-protected and
-atomically replaced so concurrent agents cannot lose one another's
+atomically replaced so concurrent runs cannot lose one another's
 completions; every completion also regenerates the JSON/Markdown wave pair.
 The registry enforces unique ids, acyclic dependencies, runbooks on operator
 lanes, mission-specific verify commands on every desk lane including terminal,
@@ -115,7 +114,7 @@ wave 0 (done 2026-08-23):  d0-ingest d0-census d0-soc d0-crossera
                            d0-registry d0-rail d0-runbooks d0-bspplan
 wave 1 (desk):
   w1-bspa          sealed BSP Phase A         (done)
-  w1-capture       .k210cap ingest + tests    (done)
+  w1-capture.k210cap ingest + tests    (done)
   w1-installplan   locked install planner     (done)
   w1-discoverytool 4028 collector + drill gen (done)
   w1-renode        emulation feasibility      (done)

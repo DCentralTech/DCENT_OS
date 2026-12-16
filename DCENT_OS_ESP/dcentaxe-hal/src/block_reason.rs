@@ -147,6 +147,8 @@ pub enum BlockReason {
     /// The board has no enable GPIO and its regulator cannot cut the rail over
     /// I2C.
     RailNoI2cCut,
+    /// The DS4432U electrical risk requires owner acknowledgement.
+    RailDs4432u,
     /// `PowerManager::new` failed after its retries.
     PowerInit,
     /// The core-voltage write failed.
@@ -154,6 +156,8 @@ pub enum BlockReason {
     /// A hardware safety gate refused without naming itself — the fallback, and
     /// the only variant no assignment site selects.
     SafetyGate,
+    /// WiFi setup completed with no usable owner pool.
+    AwaitOwnerPool,
 }
 
 /// One row of the reason table: what the panel shows, what to do, and the full
@@ -254,6 +258,11 @@ static REASONS: [ReasonRow; BlockReason::COUNT] = [
         summary: "No enable GPIO and no I2C-cuttable regulator",
     },
     ReasonRow {
+        code: "RAIL:DS4432U",
+        action: "Check rail risk",
+        summary: "DS4432U rail inhibited. Check electrical consent, pool and regulator",
+    },
+    ReasonRow {
         code: "POWER:INIT",
         action: RETRY_POWER_CYCLE,
         summary: "Power init failed",
@@ -268,12 +277,17 @@ static REASONS: [ReasonRow; BlockReason::COUNT] = [
         action: SEE_DASHBOARD,
         summary: "Hardware safety gate",
     },
+    ReasonRow {
+        code: "POOL:WAIT",
+        action: SEE_DASHBOARD,
+        summary: "Waiting for the owner to configure a pool and worker",
+    },
 ];
 
 impl BlockReason {
     /// How many reasons exist. Kept next to [`REASONS`] so the array length and
     /// [`BlockReason::ALL`] cannot drift apart silently.
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 21;
 
     /// Every reason, in discriminant order.
     pub const ALL: [BlockReason; BlockReason::COUNT] = [
@@ -293,9 +307,11 @@ impl BlockReason {
         BlockReason::RailBuck,
         BlockReason::RailNoActuator,
         BlockReason::RailNoI2cCut,
+        BlockReason::RailDs4432u,
         BlockReason::PowerInit,
         BlockReason::PowerSetVoltage,
         BlockReason::SafetyGate,
+        BlockReason::AwaitOwnerPool,
     ];
 
     #[inline]
@@ -359,6 +375,20 @@ pub fn code_line(reason: BlockReason, count: u8) -> String {
 /// the composed row never exceeds the panel.
 pub fn code_row(reason: BlockReason, count: u8) -> String {
     let line = code_line(reason, count);
+    fit_line(&[MARKER, line.as_str()], &[], TEXT_COLUMNS)
+}
+
+/// Compose a bounded 21-column OLED safe-mode code row reflecting the observed
+/// crash cause (`WDT`, `PANIC`, `BOUT`, `CRASH`) plus occurrence count.
+pub fn safe_mode_code_row(cause: &str, count: u8) -> String {
+    let tag = match cause {
+        "Panic" | "PANIC" => "SAFE-MODE PANIC",
+        "Brownout" | "BROWNOUT" => "SAFE-MODE BOUT",
+        "Task watchdog" | "Interrupt watchdog" | "TASK_WDT" | "INT_WDT" => "SAFE-MODE WDT",
+        _ => "SAFE-MODE CRASH",
+    };
+    let tail = format!("x{count}");
+    let line = fit_line(&[tag], &[tail.as_str()], CODE_COLUMNS);
     fit_line(&[MARKER, line.as_str()], &[], TEXT_COLUMNS)
 }
 

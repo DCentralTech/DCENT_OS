@@ -20,7 +20,17 @@ import sign_release_artifact
 DROP_FIELDS = {"manifest_profile", "drop", "source_commit", "release_channel",
                "complete_selected_beta", "fund_url", "targets"}
 ROW_FIELDS = {"producer", "board_target", "release_channel", "version", "source_commit",
-              "hardware_recipe", "install_route", "reproducibility", "files"}
+              "hardware_recipe", "install_route", "install_mode", "reproducibility", "files"}
+
+# A3a (round-5 v2 revision): the packaged artifact's typed install mode
+# drives the feed route. Only a target_sysupgrade artifact may carry a
+# self-update route; every other mode (the typed denial, the lab window,
+# the denied package) maps ONE-WAY to an informational route.
+SELF_UPDATE_FEED_ROUTES = {"first_install_and_self_update", "self_update_only"}
+INFORMATIONAL_FEED_ROUTES = {"operator_staged", "sd_trial_boot_only"}
+PACKAGED_INSTALL_MODES = {"target_sysupgrade", "host_driven_rootfs_window_lab",
+                          "host_driven_7mtd_nvdata_ubifs",
+                          "first_install_only", "package_only_denied"}
 
 
 def payload_from_drop(document: dict, minimum_version: str) -> dict:
@@ -37,10 +47,33 @@ def payload_from_drop(document: dict, minimum_version: str) -> dict:
         if not isinstance(row, dict) or row.keys() != ROW_FIELDS:
             raise feed.FeedError("malformed cumulative target")
         producer = get_producer(row["producer"])
-        if (row["board_target"] != producer.board_target or row["install_route"] != producer.install_route
+        if (row["board_target"] != producer.board_target
                 or row["release_channel"] != "beta" or row["source_commit"] != document["source_commit"]
                 or row["board_target"] in seen):
             raise feed.FeedError("cumulative row differs from its exact producer/source/channel")
+        # A3a one-way route law: the row's route must describe the PACKAGED
+        # artifact's actual capability, not the producer's aspiration. A
+        # capable artifact keeps its producer route (self-update OR a
+        # policy-informational route); a denial/lab artifact may only ride
+        # as informational — a self-update route on a typed denial is the
+        # exact lie the adversarial review struck.
+        if row["install_mode"] not in PACKAGED_INSTALL_MODES:
+            raise feed.FeedError(
+                f"row {producer.board_target}: packaged install_mode "
+                f"{row['install_mode']!r} is outside the typed contract"
+            )
+        if row["install_mode"] == "target_sysupgrade":
+            if row["install_route"] != producer.install_route:
+                raise feed.FeedError(
+                    f"row {producer.board_target}: a self-update-capable artifact must "
+                    "carry its exact producer route"
+                )
+        elif row["install_route"] not in INFORMATIONAL_FEED_ROUTES:
+            raise feed.FeedError(
+                f"row {producer.board_target}: artifact sealed install_mode="
+                f"{row['install_mode']!r} cannot carry the self-update route "
+                f"{row['install_route']!r} — informational routes only (the one-way map)"
+            )
         runtime.registry_channel(producer.board_target, "beta")
         seen.add(producer.board_target)
         if not isinstance(row["files"], list) or not 4 <= len(row["files"]) <= 68:
@@ -68,14 +101,32 @@ def payload_from_drop(document: dict, minimum_version: str) -> dict:
         primary = names[name]
         targets.append({"board_target": producer.board_target, "version": row["version"],
             "minimum_version": minimum_version, "release_channel": "beta",
-            "artifact_kind": producer.artifact_kind, "install_route": producer.install_route,
+            "artifact_kind": producer.artifact_kind, "install_route": row["install_route"],
             "hardware_recipe": row["hardware_recipe"], "sha256": primary["sha256"],
-            "url": primary["url"], "size": primary["size"]})
+            "url": primary["url"], "size": primary["size"], "yanked": False})
     expected = {board for board, channel in load_admissions().items() if channel == "Beta"}
     if seen != expected:
         raise feed.FeedError("channel feed must include every registered Beta row exactly once")
+    admitted = {row["board_target"] for row in targets
+                if row["install_route"] in SELF_UPDATE_FEED_ROUTES}
+    if not admitted:
+        raise feed.FeedError(
+            "channel feed admits no self-update target — every row is "
+            "informational; refusing to publish a feed no device can act on"
+        )
+    rev_keys, rev_rels = [], []
+    registry_path = SCRIPT / "release_key_registry.json"
+    if registry_path.is_file():
+        sys.path.insert(0, str(SCRIPT / "lib"))
+        from release_key_registry import load_registry_document, revoked_key_ids, revoked_releases
+        doc = load_registry_document(registry_path)
+        rev_keys = revoked_key_ids(doc)
+        rev_rels = revoked_releases(doc)
     return feed.validate_payload({"schema": 1, "product": "DCENT_OS", "release_channel": "beta",
-        "source_commit": document["source_commit"], "targets": sorted(targets, key=lambda row: row["board_target"])}, "beta")
+        "source_commit": document["source_commit"],
+        "revoked_key_ids": rev_keys,
+        "revoked_releases": rev_rels,
+        "targets": sorted(targets, key=lambda row: row["board_target"])}, "beta")
 
 
 def emit(manifest: Path, output: Path, key: Path, pubkey: Path, minimum_version: str) -> dict:

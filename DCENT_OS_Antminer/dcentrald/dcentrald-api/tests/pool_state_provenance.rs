@@ -269,3 +269,85 @@ fn prv12_share_events_do_not_override_connection_state_projection() {
     assert_eq!(pool.status, stratum_state_status_str(&StratumState::Mining));
     assert_eq!(pool.status, "mining");
 }
+
+// ---------------------------------------------------------------------------
+// Donation-observability lane (wave 11): DonationMetricsUpdated events flow
+// event -> pool_quality reducer -> PoolState projection, verbatim, with the
+// STRATUM_STATUS provenance tag — the same path serial/hybrid publishers use.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn donation_metrics_event_projects_onto_pool_state_verbatim() {
+    let mut pool: PoolState =
+        serde_json::from_value(legacy_pool_payload()).expect("legacy pool payload");
+    assert!(
+        pool.donation_metrics.is_none(),
+        "honest None before the first donation metrics event"
+    );
+    assert!(pool.donation_metrics_source.is_none());
+
+    let mut quality = PoolQualitySnapshot::default();
+    apply_stratum_status(
+        &mut quality,
+        &StratumStatus::DonationMetricsUpdated(dcentrald_stratum::types::DonationMetrics {
+            enabled: true,
+            percent: 2.0,
+            cycle_duration_s: 3600,
+            phase: "donation".to_string(),
+            windows: 2,
+            donated_time_s: 144,
+            shares_submitted: 3,
+            shares_accepted: 3,
+            shares_rejected: 0,
+            user_to_donation_switches: 2,
+            donation_to_user_switches: 1,
+            transitions_total: 3,
+            fallback_switches: 0,
+            on_fallback: false,
+            last_fallback_reason: None,
+            last_transition_from: Some("user".to_string()),
+            last_transition_to: Some("donation".to_string()),
+            last_transition_reason: Some("cycle_boundary".to_string()),
+            telemetry_source: "stratum_v1_client".to_string(),
+        }),
+    );
+
+    pool.apply_quality_snapshot(&quality);
+
+    let metrics = pool
+        .donation_metrics
+        .as_ref()
+        .expect("metrics snapshot must project");
+    assert_eq!(metrics.phase, "donation");
+    assert_eq!(metrics.windows, 2);
+    assert_eq!(metrics.donated_time_s, 144);
+    assert_eq!(metrics.shares_accepted, 3);
+    assert_eq!(
+        metrics.last_transition_reason.as_deref(),
+        Some("cycle_boundary")
+    );
+    assert_eq!(
+        pool.donation_metrics_source.as_deref(),
+        Some(PoolQualitySource::STRATUM_STATUS)
+    );
+
+    // The wire shape: the nested object serializes with every counter, and
+    // a legacy payload (no donation_metrics) still deserializes.
+    let value = serde_json::to_value(&pool).expect("serialize pool");
+    assert_eq!(value["donation_metrics"]["phase"], json!("donation"));
+    assert_eq!(value["donation_metrics"]["donated_time_s"], json!(144));
+    assert_eq!(
+        value["donation_metrics_source"],
+        json!(PoolQualitySource::STRATUM_STATUS)
+    );
+}
+
+#[test]
+fn legacy_pool_state_json_still_deserializes_without_donation_metrics() {
+    // Old dashboards/serialized payloads predate the lane; the field is
+    // serde-default so the legacy payload parses with None.
+    let pool: PoolState =
+        serde_json::from_value(legacy_pool_payload()).expect("legacy pool payload");
+    assert!(pool.donation_metrics.is_none());
+    assert!(pool.donation_metrics_source.is_none());
+}

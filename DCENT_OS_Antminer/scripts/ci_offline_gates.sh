@@ -15,7 +15,7 @@ FAIL_FAST=0
 TIER=full
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --blocking|--nightly)
+        --blocking|--nightly|--toolbox-signatures)
             if [ "$TIER" != full ]; then
                 printf 'ERROR: choose only one gate tier.\n' >&2
                 exit 2
@@ -29,10 +29,11 @@ while [ "$#" -gt 0 ]; do
             FAIL_FAST=1
             ;;
         -h|--help)
-            printf 'Usage: %s [--blocking|--nightly|--static-only] [--fail-fast]\n' "$0"
+            printf 'Usage: %s [--blocking|--nightly|--static-only|--toolbox-signatures] [--fail-fast]\n' "$0"
             printf '  --blocking     Run local behavior, signing and storage safety tests.\n'
             printf '  --nightly      Run blocking tests, then all comprehensive gates.\n'
             printf '  --static-only  Keep legacy comprehensive checks without optional Cargo/cross probes.\n'
+            printf '  --toolbox-signatures  Check the four Toolbox signature requirements.\n'
             printf '  --fail-fast    Exit immediately after the first failed gate.\n'
             exit 0
             ;;
@@ -51,11 +52,13 @@ fi
 
 # Keep the comprehensive path below intact. Literal shell delegation also lets
 # the shell and Python ownership checkers follow every blocking test.
+# The blocking runner is bash: its bounded-parallel scheduler needs bash job
+# control (bash is itself a checked runner prerequisite).
 if [ "$TIER" = blocking ]; then
-    exec sh scripts/test_blocking_gates.sh "$FAIL_FAST"
+    exec bash scripts/test_blocking_gates.sh "$FAIL_FAST"
 fi
 if [ "$TIER" = nightly ]; then
-    sh scripts/test_blocking_gates.sh "$FAIL_FAST"
+    bash scripts/test_blocking_gates.sh "$FAIL_FAST"
     sh scripts/test_nightly_gates.sh "$FAIL_FAST"
 fi
 
@@ -97,6 +100,19 @@ require_pattern() {
         fail "$label: missing pattern '$pattern' in $file"
     fi
 }
+
+toolbox_signature_checks() {
+    require_pattern '../dcent-toolbox/src/dcent_toolbox/core/install_package.py' 'def signature_status' 'toolbox install package exposes a central signature_status'
+    require_pattern '../dcent-toolbox/src/dcent_toolbox/core/install_package.py' 'board_identity_signed' 'toolbox install package tracks board-bound signature identity'
+    require_pattern '../dcent-toolbox/src/dcent_toolbox/core/installer.py' '_sig_status != "signed"' 'toolbox target-sysupgrade executor refuses unsigned packages by default'
+    require_pattern '../dcent-toolbox/src/dcent_toolbox/core/installer.py' 'allow_unsigned_lab=_allow_unsigned_lab' 'toolbox target-sysupgrade writer receives only explicit unsigned-lab override'
+}
+
+if [ "$TIER" = toolbox-signatures ]; then
+    toolbox_signature_checks
+    [ "$failures" -eq 0 ]
+    exit $?
+fi
 
 require_line_regex() {
     file=$1
@@ -1087,6 +1103,12 @@ require_pattern 'scripts/build_am2_s19jpro_sd_disk_image.sh' 'image_sha256' 'am2
 require_pattern 'scripts/build_am2_s19jpro_sd_disk_image.sh' 'stale signature' 'am2 SD builder refuses stale sibling signatures before rewrite'
 require_pattern 'scripts/build_am2_s19jpro_sd_disk_image.sh' '"BOOT.bin"' 'am2 SD manifest records BOOT.bin presence'
 require_pattern 'scripts/build_am2_s19jpro_sd_disk_image.sh' '"uEnv.txt"' 'am2 SD manifest records uEnv presence'
+require_pattern 'scripts/build_am2_s19jpro_sd_disk_image.sh' 'prepare_am2_s19j_sd_boot.py' 'am2 S19j SD builder delegates exact boot/fabric normalization'
+require_pattern 'scripts/prepare_am2_s19j_sd_boot.py' 'am2_ota_boot.fit_from_raw(raw)' 'am2 S19j SD fabric reuses the canonical verified FIT serializer'
+require_pattern 'scripts/prepare_am2_s19j_sd_boot.py' 'fabric.boot_environment()' 'am2 S19j SD commands reuse the native FIT digest-pin verifier'
+require_pattern 'scripts/build_am2_s19jpro_sd_disk_image.sh' '"runtime_data_path_verified": false' 'am2 S19j legacy SD does not claim functional persistence'
+require_pattern 'scripts/build_am2_s19jpro_sd_disk_image.sh' '"runtime_root_nand_isolation_verified": false' 'am2 S19j legacy SD keeps root isolation unqualified'
+
 require_pattern 'scripts/build_am3_bb_sd_vnish_bootbin_image.sh' 'not eligible for DCENT_OS release signing' 'VNish builder refuses release signing while vendor and RSA gates remain open'
 reject_pattern 'scripts/build_am3_bb_sd_vnish_bootbin_image.sh' 'release_ed25519.pub' 'VNish builder does not reopen and copy a mutable public-key sidecar'
 require_pattern 'scripts/build_in_docker.sh' 'dcent_sd_require_complete_manifest_for_signing' 'docker SD signing path requires complete AM2 manifest before signing'
@@ -1292,6 +1314,28 @@ if run_python_script scripts/check_no_orphan_power_backends.py --self-test; then
     pass 'no-orphan backend gate self-test (orphan/live/dead-glob/allowlist-reason controls)'
 else
     fail 'no-orphan backend gate self-test failed'
+fi
+# WP-03 / RG-05 never-regress trace (0.11.0): every load-bearing item of the 11
+# feedback_*never_regress*.md checklists maps to one exact selector in
+# docs/release/never-regress-trace.json that its platform's production runtime
+# reaches (hop chain bound to one impl, inside its own lane), or is a gap.
+# Static mode fails on a missing/renamed/cfg'd-out/#[ignore]d/skipped,
+# presence-only, vacuous, constant-only or wrong-target selector, a static
+# contract without a quoted basis, anchored code that is gone or commented out,
+# an unbound templated PASS label and an unexecuted selector. Gaps are reported,
+# not failed (--strict once burned down). Execution proof is RG-05.
+# Deliberately WITHOUT >/dev/null so FAIL reasons reach CI logs.
+require_file 'scripts/check_never_regress_trace.py'
+require_file 'docs/release/never-regress-trace.json'
+if run_python_script scripts/check_never_regress_trace.py --self-test; then
+    pass 'never-regress trace gate self-test (missing, ignored/skipped, presence-only, constant-only, text/comment-anchor, runtime-reach, impl-binding, lane-ownership, unexecuted, receipt, plan and gap controls)'
+else
+    fail 'never-regress trace gate self-test failed'
+fi
+if run_python_script scripts/check_never_regress_trace.py; then
+    pass 'never-regress trace: every traced memory item resolves to an exact, runnable, wired, non-presence-only selector its platform runtime reaches (gaps reported)'
+else
+    fail 'never-regress trace: a selector is missing, never runs, is presence-only, constant-only or wrong-target, is not run by its tier, or anchored code is gone (reasons printed above)'
 fi
 require_pattern 'scripts/run_all_gates.sh' 'dcentrald-asic' 'run_all_gates host tests execute dcentrald-asic behavioral safety tests'
 require_pattern 'scripts/run_all_gates.sh' 'dcentrald-thermal --no-default-features' 'run_all_gates host tests execute dcentrald-thermal safety tests'
@@ -1556,8 +1600,8 @@ require_pattern '../dcentos-esp/dcentaxe-hal/src/board.rs' 'lucky_lv07_lv08_requ
 # dead code on the Rust side). The drift gate must fail loudly at the
 # collision instead.
 require_pattern '../dcent-toolbox/tests/test_board_catalog_consistency.py' 'duplicate board_version key(s) in BoardVersionProfile::ALL' 'toolbox ESP drift gate fails loudly on a duplicate board_version key'
-require_pattern '../dcentos-esp/knowledge-base/upstream/esp-miner/fixture_manifest.json' 'last_synced_on' 'ESP-Miner fixture manifest records last sync date'
-require_pattern '../dcentos-esp/knowledge-base/upstream/esp-miner/fixture_manifest.json' 'no_network_fetch_in_ci' 'ESP-Miner fixture drift gate stays source-only'
+require_pattern '../dcentos-esp/vendor-inputs/upstream/esp-miner/fixture_manifest.json' 'last_synced_on' 'ESP-Miner fixture manifest records last sync date'
+require_pattern '../dcentos-esp/vendor-inputs/upstream/esp-miner/fixture_manifest.json' 'no_network_fetch_in_ci' 'ESP-Miner fixture drift gate stays source-only'
 require_pattern '../dcentos-esp/docs/DCENT_AXE_OPERATOR_BENCH_RUNBOOK.md' 'ESP-9: ESP-Miner Fixture Sync Review' 'operator runbook carries ESP-Miner fixture sync checklist'
 require_pattern '../../.github/workflows/bitaxe-build-matrix.yml' './scripts/build-matrix.sh' 'root bitaxe build workflow runs the ESP public build matrix'
 require_pattern '../../.github/workflows/bitaxe-build-matrix.yml' 'WAVE9D7_XTENSA_ICE_QUARANTINE.md' 'root bitaxe build workflow points to xtensa ICE quarantine policy'
@@ -1567,10 +1611,7 @@ require_pattern '../dcentos-esp/docs/WAVE9D7_XTENSA_ICE_QUARANTINE.md' 'Wave 9D7
 require_pattern '../dcentos-esp/docs/WAVE9D7_XTENSA_ICE_QUARANTINE.md' 'Public targets must not be silently skipped' 'xtensa quarantine policy forbids silent public-target skips'
 require_pattern '../dcentos-esp/dcentaxe-hal/src/power_convert.rs' 'ds4432u_operator_bench_measurements_accept_meter_log' 'DS4432U ignored operator bench harness is present'
 require_pattern '../dcentos-esp/docs/DCENT_AXE_OPERATOR_BENCH_RUNBOOK.md' 'DCENT_DS4432U_BENCH_MV_CSV' 'operator runbook documents the DS4432U bench harness input'
-require_pattern '../dcent-toolbox/src/dcent_toolbox/core/install_package.py' 'def signature_status' 'toolbox install package exposes a central signature_status'
-require_pattern '../dcent-toolbox/src/dcent_toolbox/core/install_package.py' 'board_identity_signed' 'toolbox install package tracks board-bound signature identity'
-require_pattern '../dcent-toolbox/src/dcent_toolbox/core/installer.py' '_sig_status != "signed"' 'toolbox target-sysupgrade executor refuses unsigned packages by default'
-require_pattern '../dcent-toolbox/src/dcent_toolbox/core/installer.py' 'allow_unsigned_lab=_allow_unsigned_lab' 'toolbox target-sysupgrade writer receives only explicit unsigned-lab override'
+toolbox_signature_checks
 require_pattern '../dcent-toolbox/tests/test_install_signing_gate.py' 'test_unsigned_package_blocks_plan' 'toolbox planner signature gate blocks unsigned packages'
 require_pattern '../dcent-toolbox/tests/test_install_signing_gate.py' 'test_unverifiable_package_blocks_plan' 'toolbox planner signature gate blocks unverifiable packages'
 require_pattern '../dcent-toolbox/tests/test_install_inline_signature_board_binding.py' 'test_detached_manifest_sig_is_board_bound_and_relabel_invalidates' 'toolbox package signature tests pin detached manifest board binding'
@@ -1684,7 +1725,7 @@ require_pattern 'br2_external_dcentos/board/zynq/am2-s19jpro/post-build.sh' 'dce
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-build.sh' 'dcent_require_dcentrald_version_match' 'am3-s19k post-build enforces dcentrald version gate'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s21/post-build.sh' 'dcent_require_dcentrald_version_match' 'am3-s21 post-build enforces dcentrald version gate'
 require_pattern 'br2_external_dcentos/board/beaglebone/am3-bb/post-build.sh' 'dcent_require_dcentrald_version_match' 'am3-bb post-build enforces dcentrald version gate'
-require_pattern 'scripts/build_in_docker.sh' 'build_in_docker Phase 5' 'build_in_docker validates staged dcentrald version before Buildroot'
+require_pattern 'scripts/phase5_stage_binaries.sh' 'build_in_docker Phase 5' 'build_in_docker Phase 5 staging (delivered as a volume file by 23310e305) validates staged dcentrald version before Buildroot'
 require_pattern 'scripts/build_in_docker.sh' 's9|am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21|am2-s19jpro|am2-s19pro)' 'build_in_docker applies package validation to every declared tar target'
 require_pattern 'scripts/build_in_docker.sh' 'pre_flash_validate.sh --package-only' 'build_in_docker runs am3 package-only validation'
 require_pattern 'scripts/build_amlogic_native_install.sh' 'pre_flash_validate.sh" --package-only' 'amlogic native image builder validates sysupgrade package before extraction'
@@ -2057,7 +2098,7 @@ require_pattern 'br2_external_dcentos/board/zynq/am2-s19jpro/post-build.sh' 'sto
 # runtime roles — dcentrald-api/assets/stock-bitmain-manifest.json is BAKED into
 # the binary (include_str!, the restore-to-stock fallback used when
 # /etc/dcentos/stock-bitmain-manifest.json is missing), while the 13 buildroot
-# post-build.sh scripts SHIP
+# post-build.sh scripts SHIP vendor-inputs/firmware-archive/stock-bitmain-manifest.json
 # to the target rootfs (the primary on-disk copy). They MUST stay byte-identical,
 # but nothing enforced it ("identical by luck"): editing one (e.g. to populate a
 # restore SHA) would silently desync the baked fallback from the shipped copy.
@@ -2066,11 +2107,11 @@ require_pattern 'br2_external_dcentos/board/zynq/am2-s19jpro/post-build.sh' 'sto
 # remain byte-identical.
 require_identical \
     'dcentrald/dcentrald-api/assets/stock-bitmain-manifest.json' \
-    '../../knowledge-base/firmware-archive/stock-bitmain-manifest.json' \
+    '../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json' \
     'baked (assets) and shipped (firmware-archive) stock-bitmain manifests are byte-identical'
 require_identical \
     'dcentrald/dcentrald-api/assets/stock-bitmain-manifest.json.sig' \
-    '../../knowledge-base/firmware-archive/stock-bitmain-manifest.json.sig' \
+    '../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig' \
     'baked and shipped stock-bitmain manifest signatures are byte-identical'
 # R-F6: the legacy SSH flashers write ACTIVE firmware paths (brick risk) and are
 # DISABLED with an early error+exit. Pin the disable guard in each so it cannot be
@@ -2123,13 +2164,16 @@ reject_pattern 'scripts/build_rootfs_s21.sh' 'nandwrite -p -s $ROOTFS_OFFSET_HEX
 reject_pattern 'scripts/build_rootfs_s21.sh' '0x5100000' 'legacy S21 rootfs builder does not carry stale am3 rootfs offset'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-build.sh' 'usr/bin/telnet' 'am3 post-build removes telnet client tooling'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-build.sh' 'usr/sbin/telnetd' 'am3 post-build removes telnet daemon'
-require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'Rootfs audit: witnessed access services present; unsigned S46 and telnet paths absent' 'am3 post-image runs rootfs service-surface audit'
+require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'Rootfs audit: persistent operator access services present; historical witness, unsigned S46 and telnet paths absent' 'am3 post-image runs rootfs service-surface audit'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'DCENT_TOOLBOX_INSTALL_MODE=host_driven_rootfs_window_lab' 'am3-s19k package is host-driven and rootfs-window scoped'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'DCENT_TARGET_SIDE_SYSUPGRADE=false' 'am3-s19k manifest disables target-side sysupgrade claim'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'DCENT_PACKAGE_INSTALLABLE=true' 'am3-s19k package is structurally installable by the host-driven path'
-require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'DCENT_S19K_EXPECTED_RELEASE_KEY_SHA256' 'am3-s19k release key identity is externally pinned'
-require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 's19k_persistent_image_verify.py' 'am3-s19k package runs the dependency-bound image contract verifier'
-require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'CLEAR_FOR_FLASH=false' 'am3-s19k package retains a disabled NAND writer'
+# 143555234 moved the external release-key pin, the persistent-image contract
+# verifier and the writer-less package posture out of the Buildroot post-image
+# hook into the hermetic build/release-gate path; pin them where they live now.
+require_pattern 'scripts/s19k_hermetic_build_inner.sh' 'DCENT_S19K_EXPECTED_RELEASE_KEY_SHA256' 'am3-s19k release key identity is externally pinned'
+require_pattern 'scripts/s19k_release_gate.py' 's19k_persistent_image_verify.py' 'am3-s19k release gate runs the dependency-bound image contract verifier'
+require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'grants no writer' 'am3-s19k package retains a disabled NAND writer'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'dcent_write_sysupgrade_manifest' 'am3-s19k post-image uses shared manifest helper'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'require_rootfs_path "etc/init.d/S50dropbear"' 'am3 rootfs audit requires Dropbear init'
 require_pattern 'br2_external_dcentos/board/amlogic/am3-s19kpro/post-image.sh' 'require_rootfs_path "root/web/mcp_server.py"' 'am3 rootfs audit requires MCP server'
@@ -2354,7 +2398,7 @@ require_pattern '../../.github/workflows/dcentos-offline-gates.yml' 'cargo test 
 #).
 #   2. ASIC drivers must not regrow `.swap_bytes()` adjacent to `midstate`
 #      tokens in non-comment Rust code (regression-pin for the 2026-03-17
-#      first-accepted-shares fix in bm1387.rs:1460-1483; CE-agent analysis
+#      first-accepted-shares fix in bm1387.rs:1460-1483; engineering analysis
 #      that re-suggested this swap was wrong, all shares rejected
 #      "Above target").
 #   3. dev_deploy.sh must keep `kill -9` of bosminer platform-conditional —
@@ -2569,7 +2613,7 @@ pic16_i2c_rdwr_ban_check
 # that name the banned tokens are allowed so the gate stays green after
 # that rewrite. Scope is DCENT_OS_Antminer/scripts/*.py plus the
 # switch_firmware.sh twin operators actually run. Test files that assert
-# the ban (`reject_pattern ... nandwrite`) and knowledge-base historical
+# the ban (`reject_pattern ... nandwrite`) and vendor-inputs historical
 # docs are out of scope. nandsim harnesses that program a simulator are
 # not operator helpers.
 mtd4_raw_nand_helper_ban_check() {
@@ -3287,7 +3331,16 @@ bip320_rejection_guard_check() {
             dcentrald/dcentrald/src/am3_bb_mining.rs
             dcentrald/dcentrald/src/serial_mining.rs
             dcentrald/dcentrald/src/work_dispatcher.rs
+            dcentrald/dcentrald/src/c43_bm1393_mining.rs
+            dcentrald/dcentrald/src/c43_bm1393_work.rs
+            dcentrald/dcentrald/src/bm1391_mining_dispatch.rs
+            dcentrald/dcentrald/tests/sim_support/share_oracle.rs
+            dcentrald/dcentrald/examples/b1_c43_pool.rs
         '
+        if [ -f dcentrald/dcentrald/src/serial_mining/cv1835.rs ]; then
+            targets="dcentrald/dcentrald/src/serial_mining/cv1835.rs
+$targets"
+        fi
     fi
     hits=''
     for f in $targets; do
@@ -3298,10 +3351,10 @@ bip320_rejection_guard_check() {
         # continue ... }` on a single line. The `[._a-zA-Z0-9 ]*`
         # tolerance around the identifier accepts `nr.version_bits_raw`,
         # `entry .version_bits_raw`, `version_bits_raw as u32`, etc.
-        # Requires `continue` after the `{` so a non-guard boolean use
-        # (`let x = ... version_bits_raw != 0;`) never matches.
+        # Requires `continue` or `return None` after the `{` so a non-guard
+        # boolean use (`let x = ... version_bits_raw != 0;`) never matches.
         oneline=$(grep -nE \
-            'if[[:space:]].*version_bits_raw[[:space:]._a-zA-Z0-9()]*!=[[:space:]]*0[^{]*\{[^}]*continue' \
+            'if[[:space:]].*(version_bits_raw|version_be)[[:space:]._a-zA-Z0-9()]*!=[[:space:]]*0[^{]*\{[^}]*(continue|return[[:space:]]+None)' \
             "$f" 2>/dev/null \
             | awk -v fn="$f" '{
                 orig=$0
@@ -3334,13 +3387,13 @@ bip320_rejection_guard_check() {
                 if (code == "") { next }
 
                 if (pending_open) {
-                    if (code ~ /^continue[[:space:]]*;/) {
+                    if (code ~ /^(continue|return[[:space:]]+None)[[:space:]]*;/) {
                         print FILENAME ":" open_lineno ": " open_text
                     }
                     pending_open = 0
                 }
 
-                if (code ~ /if[[:space:]].*version_bits_raw[[:space:]._a-zA-Z0-9()]*!=[[:space:]]*0[^{]*\{[[:space:]]*$/) {
+                if (code ~ /if[[:space:]].*(version_bits_raw|version_be)[[:space:]._a-zA-Z0-9()]*!=[[:space:]]*0[^{]*\{[[:space:]]*$/) {
                     pending_open = 1
                     open_lineno = FNR
                     open_text = code
@@ -3562,6 +3615,10 @@ nopic_post_build_release_delegate_ok() {
     # Each admitted wrapper's non-comment program text is pinned byte-exact.
     case "$_nopic_wrapper" in
         br2_external_dcentos/board/amlogic/am3-bm1362-nopic/post-build.sh)
+            _nopic_prep=${_nopic_wrapper%/*}/prepare-dropbear-mountpoint.sh
+            [ -f "$_nopic_prep" ] && [ ! -L "$_nopic_prep" ] || return 1
+            _nopic_prep_hash=$(sha256sum < "$_nopic_prep") || return 1
+            [ "${_nopic_prep_hash%% *}" = "be67c0d57122987b9b66cdec9b932d3d9893f68e9a802f652ca5df04981ec4fe" ] || return 1
             _nopic_expected=$(cat <<'DCENT_NOPIC_RELEASE_PROGRAM_BM1362'
 set -eu
 TARGET_DIR=$1
@@ -3576,6 +3633,7 @@ for required in etc/dcentos-early-init.sh etc/init.d/S45persistent \
     }
     chmod 0755 "$TARGET_DIR/$required"
 done
+sh "$SCRIPT_DIR/prepare-dropbear-mountpoint.sh" "$TARGET_DIR"
 exec "$SCRIPT_DIR/../am3-s21/post-build.sh" "$@"
 DCENT_NOPIC_RELEASE_PROGRAM_BM1362
 )
@@ -4072,7 +4130,7 @@ bm1387_misc_ctrl_triple_write_check
 # that contract: each scaffold driver's `init_chain` MUST fail closed (return
 # an Err), so a scaffold can never bring up a chain without an explicit code
 # change AND the operator's confirmation. It also records the required env-gate
-# name so a future agent wiring the live path knows what to add.
+# name so a future maintainer wiring the live path knows what to add.
 #
 # (Scope note: this is a CI/grep check per the RE-007 task framing. The Rust
 # is owned by other groups; this gate documents + enforces the contract, it
@@ -4128,8 +4186,8 @@ stale_binary_guard_check() {
         'CI-GATE-STALE-BINARY: host resolves helper-verified canonical export paths'
     require_pattern "$f" '--field path-sha256' \
         'CI-GATE-STALE-BINARY: host atomically queries verified paths and digests for Phase 5'
-    require_pattern "$f" 'destination digest mismatch' \
-        'CI-GATE-STALE-BINARY: Phase 5 proves destination bytes equal the verified export'
+    require_pattern 'scripts/phase5_stage_binaries.sh' 'destination digest mismatch' \
+        'CI-GATE-STALE-BINARY: Phase 5 volume script proves destination bytes equal the verified export'
     reject_pattern "$f" 'RECEIPT_HELPER=/build/dcentos/scripts/binary_build_receipt.py' \
         'CI-GATE-STALE-BINARY: Phase 5 does not trust the mutable recopied helper'
     require_pattern "$f" 'export-snapshot-capability-path' \
@@ -5273,9 +5331,11 @@ if [ -f "$base/skus.conf" ]; then
         'hw-acceptance: AM3-BB assignment-only evidence remains pending'
     require_pattern "$base/dcent-accept.sh" 'external-media/all|external-media/backup|external-media/firstlight|external-media/ota' \
         'hw-acceptance: AM3-BB generic deploy, backup, and OTA phases refuse before helpers'
-    require_pattern 'dcentrald/dcentrald/src/am3_bb_mining.rs' 'AM3_BB_TOPOLOGY_CAPTURE_RECEIPT schema=v2' \
+    # Receipts bumped to schema=v3 by 9cd2b267b (factory identity ownership);
+    # the source's own unit tests pin the v3 strings.
+    require_pattern 'dcentrald/dcentrald/src/am3_bb_mining.rs' 'AM3_BB_TOPOLOGY_CAPTURE_RECEIPT schema=v3' \
         'hw-acceptance: AM3-BB topology capture is explicitly non-admission evidence'
-    require_pattern 'dcentrald/dcentrald/src/am3_bb_mining.rs' 'AM3_BB_ROUTE_ADMISSION_RECEIPT schema=v2' \
+    require_pattern 'dcentrald/dcentrald/src/am3_bb_mining.rs' 'AM3_BB_ROUTE_ADMISSION_RECEIPT schema=v3' \
         'hw-acceptance: AM3-BB runtime emits a PID/topology-bound post-watchdog admission receipt'
     require_pattern "$base/lib/accept_parse.sh" 'ACCEPTANCE_SCOPE_PASS' \
         'hw-acceptance: matrix verdict is diagnostic completeness rather than release authority'
@@ -5363,7 +5423,7 @@ accept_harness_check
 # Operator evidence manifest gate. BENCH-1..8, production key ceremony, public
 # HTTPS publication, and product decisions are intentionally operator-run. This
 # offline validator keeps the release closeout evidence fail-closed: every gate
-# must be marked pass, operator-run, agent-no-live-action, and backed by retained
+# must be marked pass, operator-run, no-live-action, and backed by retained
 # files whose SHA-256/size match the manifest.
 operator_bench_evidence_check() {
     require_file 'scripts/verify_operator_bench_evidence.py'
@@ -5845,7 +5905,7 @@ source_closure_check() {
         'retained-packaging-input-snapshots-not-build-execution-attestation' \
         'retained prebuilt Rust evidence keeps its build-execution boundary explicit'
     require_pattern 'scripts/build_inputs.manifest' \
-        'knowledge-base/extractions/s9/s9_devicetree.dtb' \
+        'vendor-inputs/extractions/s9/s9_devicetree.dtb' \
         'S9 FIT device tree is pinned as a consumed out-of-band build input'
     require_pattern 'scripts/build-dcentrald.sh' \
         '--target cargo-workspace' \
@@ -5867,7 +5927,7 @@ source_closure_check() {
         'Buildroot warm target stamp binds the digest implementation itself'
     reject_pattern 'scripts/build_in_docker.sh' \
         ':/kb:ro' \
-        'supported packaging lanes cannot bypass snapshots through a live knowledge-base mount'
+        'supported packaging lanes cannot bypass snapshots through a live vendor-inputs mount'
     reject_pattern 'scripts/build_in_docker.sh' \
         '/kb/extractions/' \
         'packaging contains no dormant live-extraction fallback path'
@@ -5910,10 +5970,10 @@ source_closure_check() {
         '--token "$BUILD_INPUT_DESTROY_TOKEN"' \
         'firmware packaging cleanup requires the out-of-band snapshot destruction capability'
     reject_pattern 'scripts/build-dcentrald.sh' \
-        '$KNOWLEDGE_BASE_DIR":/knowledge-base:ro' \
-        'cross Cargo cannot inspect the full live knowledge-base tree'
+        '$KNOWLEDGE_BASE_DIR":/vendor-inputs:ro' \
+        'cross Cargo cannot inspect the full live vendor-inputs tree'
     require_pattern 'scripts/build-dcentrald.sh' \
-        ':/knowledge-base/firmware-archive/stock-bitmain-manifest.json:ro' \
+        ':/vendor-inputs/firmware-archive/stock-bitmain-manifest.json:ro' \
         'cross Cargo receives only the exact tracked stock manifest input'
     require_pattern 'scripts/build_in_docker.sh' \
         'git -C buildroot status --porcelain --untracked-files=normal' \
@@ -6050,6 +6110,14 @@ amlogic_firstboot_wal_durability_check() {
             pass "Amlogic firstboot WAL is durable before recovery authority mutation"
         else
             fail "Amlogic firstboot WAL durability/fail-closed harness regressed"
+        fi
+    fi
+    require_file 'scripts/test_amlogic_s99upgrade_wal_replay_status.py'
+    if [ -f 'scripts/test_amlogic_s99upgrade_wal_replay_status.py' ]; then
+        if python3 -I -B -S scripts/test_amlogic_s99upgrade_wal_replay_status.py >/dev/null 2>&1; then
+            pass "Amlogic pending environment replay reports failure and retains recovery intent"
+        else
+            fail "Amlogic environment replay status or recovery intent regressed"
         fi
     fi
     require_pattern \
@@ -6605,6 +6673,15 @@ sim_hal_evidence_contract_gates() {
         'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::am2_run_scope_drop_transfers_io_but_clean_retirement_is_awaited --locked -p dcentrald --bin dcentrald' \
         'CI: hybrid async Drop transfers I/O while clean retirement remains awaited'
     require_pattern "$sim_workflow" \
+        'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::am2_serial_attribution_e2e_twin_field_mode --locked -p dcentrald --bin dcentrald' \
+        'CI: AM2 serial attribution end-to-end twin field-mode witness stays exact-wired'
+    require_pattern "$sim_workflow" \
+        'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::am2_serial_attribution_e2e_twin_free_mode --locked -p dcentrald --bin dcentrald' \
+        'CI: AM2 serial attribution end-to-end twin free-mode witness stays exact-wired'
+    require_pattern "$sim_workflow" \
+        'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::ttyps_twin_flag_gates_am2_slot_derivation_only_for_tty_ps1 --locked -p dcentrald --bin dcentrald' \
+        'CI: ttyPS twin flag gates AM2 slot derivation to ttyPS1 only'
+    require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::early_cutoff_start_is_recorded_at_the_physical_value_write_boundary --locked -p dcentrald --bin dcentrald' \
         'CI: hybrid cutoff timing starts at the physical sysfs value write boundary'
     require_pattern "$sim_workflow" \
@@ -6686,7 +6763,7 @@ sim_hal_evidence_contract_gates() {
         'sh ../scripts/run_exact_cargo_test.sh asic_identity_publication::tests::identity_clear_after_deadline_is_not_attributed_to_early_execution_fence --locked -p dcentrald --bin dcentrald' \
         'CI: late identity clearance cannot borrow an earlier execution-fence timestamp'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh daemon::td003_destructive_write_guard_tests::shutdown_fences_internal_execution_before_identity_revocation_and_safe_off --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh daemon::runtime_hardware_guard_tests::shutdown_fences_internal_execution_before_identity_revocation_and_safe_off --locked -p dcentrald --bin dcentrald' \
         'CI: daemon revokes execution before awaits and fences after task reclamation before safe-off'
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh daemon::watchdog_interval_tests::standard_watchdog_disarm_is_owner_admitted_only_inside_teardown_deadline --locked -p dcentrald --bin dcentrald' \
@@ -6749,7 +6826,7 @@ sim_hal_evidence_contract_gates() {
         'sh ../scripts/run_exact_cargo_test.sh runtime::teardown_budget::tests::disarm_command_and_completion_reject_pre_budget_timestamps --locked -p dcentrald --bin dcentrald' \
         'CI: teardown stages reject timestamps forged before the shared budget start'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh daemon::td003_destructive_write_guard_tests::terminal_sync_transport_and_fan_io_runs_on_blocking_workers --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh daemon::runtime_hardware_guard_tests::terminal_sync_transport_and_fan_io_runs_on_blocking_workers --locked -p dcentrald --bin dcentrald' \
         'CI: synchronous daemon controller, GPIO, and fan shutdown I/O cannot park a Tokio worker'
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh tests::legacy_watchdog_cancellation_never_magic_closes_before_safeoff --locked -p dcentrald --bin dcentrald' \
@@ -6773,22 +6850,22 @@ sim_hal_evidence_contract_gates() {
         'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::watchdog_closeout_orders_barriers_quiescence_and_safeoff_before_disarm --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB uses nonblocking final-commit evidence before safe-off and Disarm'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::gpio59_cutoff_receipt_precedes_dspic_and_reset_defense_in_depth --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::psu65_cutoff_receipt_precedes_dspic_and_reset_defense_in_depth --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB checked GPIO59 cutoff precedes shared-controller and reset defense-in-depth work'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::retained_gpio59_cutoff_set_prepares_glitch_free_off_and_owns_the_only_on_transition --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::retained_gpio65_cutoff_set_prepares_glitch_free_off_and_owns_the_only_on_transition --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB preconfigures GPIO59 OFF before retaining the sole one-shot ON authority'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::every_retained_gpio59_lane_can_cut_with_an_independent_file_offset --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::every_retained_gpio65_lane_can_cut_with_an_independent_file_offset --locked -p dcentrald --bin dcentrald' \
         'CI: every AM3-BB GPIO59 cutoff lane owns an independent file offset'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::retained_gpio59_cutoff_uses_open_inode_after_ordinary_unlink_fixture --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::retained_gpio65_cutoff_uses_open_inode_after_ordinary_unlink_fixture --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB ordinary-file fixture proves retained GPIO59 cutoff does not reopen a pathname without claiming sysfs-unexport survival'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::emergency_gpio59_cut_before_energization_permanently_revokes_on_authority --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::emergency_gpio65_cut_before_energization_permanently_revokes_on_authority --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB terminal cutoff publication permanently revokes board-enable assertion authority'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::panic_gpio59_cut_serializes_with_published_on_writer_and_finishes_low --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::panic_gpio65_cut_serializes_with_published_on_writer_and_finishes_low --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB panic cutoff serializes with the sole published ON writer and finishes physically LOW'
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::panic_cutoff_iteration_budget_exhausts_when_a_foreign_on_writer_never_retires --locked -p dcentrald --bin dcentrald' \
@@ -6803,7 +6880,7 @@ sim_hal_evidence_contract_gates() {
         'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::landed_on_write_with_failed_readback_is_immediately_recut --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB landed HIGH is immediately re-cut when checked ON readback fails'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::heartbeat_terminal_error_cuts_gpio59_before_returning_failure --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::heartbeat_terminal_error_cuts_gpio65_before_returning_failure --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB heartbeat terminal failure cuts GPIO59 before returning to its caller'
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::post_energization_cancellation_never_reports_clean_shutdown --locked -p dcentrald --bin dcentrald' \
@@ -6839,10 +6916,10 @@ sim_hal_evidence_contract_gates() {
         'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::delayed_gpio_attributes_are_boundedly_observed_after_export --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB bounds delayed sysfs GPIO attribute materialization'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::non_active_high_gpio59_topology_is_refused_before_any_gpio_mutation --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::non_active_high_gpio65_topology_is_refused_before_any_gpio_mutation --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB refuses unsupported GPIO59 polarity before any GPIO mutation'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::retained_gpio59_authority_is_preopened_once_and_panic_cut_runs_first --locked -p dcentrald --bin dcentrald' \
+        'sh ../scripts/run_exact_cargo_test.sh am3_bb_mining::tests::retained_psu65_authority_is_preopened_once_and_panic_cut_runs_first --locked -p dcentrald --bin dcentrald' \
         'CI: AM3-BB preopens independent cutoff lanes and panic teardown cuts GPIO59 before reset sysfs work'
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh platform::beaglebone_cold_boot::tests::cold_boot_v2_refuses_mismatched_prepared_board_enable_before_io --locked -p dcentrald-hal --lib' \
@@ -7156,6 +7233,9 @@ sim_hal_evidence_contract_gates() {
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh serial_mining::tests::s19k_native_owner_timeline_rejects_stale_pre_and_post_evidence --locked -p dcentrald --bin dcentrald' \
         'CI: S19k native owner timeline rejects stale pre- and post-evidence'
+    require_pattern "$sim_workflow" \
+        'sh ../scripts/run_exact_cargo_test.sh serial_mining::tests::s19k_native_owner_timeline_admits_the_gpio_psu_cold_start_floor --locked -p dcentrald --bin dcentrald' \
+        'CI: S19k native owner timeline admits the GPIO PSU cold-start floor'
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh serial_mining::tests::s19k_native_route_requires_an_exact_ordered_population_subset --locked -p dcentrald --bin dcentrald' \
         'CI: S19k native route requires an exact ordered population subset'
@@ -7807,8 +7887,8 @@ sim_hal_evidence_contract_gates() {
         'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::explicit_operator_hashrate_target_is_preserved_not_silently_quieted --locked -p dcentrald --bin dcentrald' \
         'CI: hybrid explicit operator hashrate target is preserved not silently quieted'
     require_pattern "$sim_workflow" \
-        'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::hacker_mode_opts_back_into_hashrate_but_voltage_stays_off --locked -p dcentrald --bin dcentrald' \
-        'CI: hybrid hacker mode opts back into hashrate but voltage stays off'
+        'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::hacker_mode_preserves_inherited_and_explicit_targets_with_voltage_off --locked -p dcentrald --bin dcentrald' \
+        'CI: hybrid hacker mode preserves inherited and explicit targets with voltage off'
     require_pattern "$sim_workflow" \
         'sh ../scripts/run_exact_cargo_test.sh s19j_hybrid_mining::tests::chain_stats_snapshot_is_chip_count_aware_and_resets_window --locked -p dcentrald --bin dcentrald' \
         'CI: hybrid chain stats snapshot is chip count aware and resets window'
@@ -8019,6 +8099,16 @@ if sh scripts/test_verify_sysupgrade_signature.sh >/dev/null 2>&1; then
     pass 'sysupgrade signature verifier: executable signed-envelope contract is pinned'
 else
     fail 'sysupgrade signature verifier: signed-envelope contract regressed'
+fi
+if python3 -I -B -S scripts/test_sysupgrade_archive_status.py >/dev/null 2>&1; then
+    pass 'sysupgrade archive listings: producer failures and incomplete output are rejected'
+else
+    fail 'sysupgrade archive listings: producer status or admission behavior regressed'
+fi
+if python3 -I -B -S emu-twin/qemu-patched/tools/seven-series/test_inspect_7series.py >/dev/null 2>&1; then
+    pass '7-series bitstream inspector: packet fixtures preserve the structural inspection boundary'
+else
+    fail '7-series bitstream inspector: packet handling or qualification boundary regressed'
 fi
 
 # A release panic aborts without running Rust Drop cleanup. Until the durable
@@ -8285,6 +8375,15 @@ else
     fail 'Zynq state observers: mount or UBI identity admission regressed'
 fi
 
+# BEGIN release capsule registry admission gate
+require_file 'scripts/test_release_capsule_registry_admission.py'
+if run_python_script scripts/test_release_capsule_registry_admission.py -q; then
+    pass 'release capsule registry: source-owned current/rotation pins and typed package mode are verified'
+else
+    fail 'release capsule registry: key agreement, source authority, or typed package mode regressed'
+fi
+# END release capsule registry admission gate
+
 # Typed sysupgrade helper contract suites (2026-08 helper split). Each suite
 # adversarially pins one libexec helper consumed by the four Zynq sysupgrade
 # overlays; the anti-orphan reachability checker requires these active
@@ -8356,10 +8455,23 @@ fi
 require_file 'scripts/test_am2_xilinx_legacy_ramdisk.py'
 require_file 'scripts/test_am2_xilinx_preinit_safety.py'
 require_file 'scripts/test_am2_s19jpro_sd_builder_hardening.py'
+require_file 'scripts/test_native_s19j_sd.py'
+require_file 'scripts/test_native_s19j_idle_manifest.py'
+require_file 'scripts/test_native_s19j_idle_supervisor.py'
+require_file 'scripts/test_native_s19j_idle_process_stop.py'
+require_file 'scripts/test_native_s19j_idle_rust.sh'
+require_file 'scripts/test_am2_s19j_sd_boot.py'
+require_file 'scripts/prepare_am2_s19j_sd_boot.py'
 require_file 'scripts/test_am2_s17_post_image.sh'
 require_file 'scripts/test_am2_s17_ramdisk_swap.py'
 require_file 'scripts/test_amlogic_exact_build_inputs.sh'
 require_file 'scripts/test_amlogic_native_package_targets.py'
+require_file 'scripts/test_amlogic_native_install_publication.py'
+require_file 'scripts/test_am3_bb_capsule_member_snapshot.py'
+require_file 'scripts/first_install/test_build_am2_stock_recovery_writer_snapshot.py'
+require_file 'scripts/first_install/test_build_am2_stock_recovery_handler_snapshots.py'
+require_file 'scripts/first_install/test_am2_stock_bootstrap_tar_status.py'
+require_file 'scripts/first_install/test_am2_stock_stage2_restore_route.py'
 require_file 'scripts/test_pre_flash_validate_amlogic_profiles.sh'
 require_file 'scripts/test_bcb100_offline_boot_inputs.py'
 require_file 'scripts/test_sd_boot_media_manifest.py'
@@ -8375,10 +8487,34 @@ if run_python_script scripts/test_am2_xilinx_preinit_safety.py -q >/dev/null 2>&
 else
     fail 'AM2 external pre-init: donor handoff or resident-chain safety analysis regressed'
 fi
-if run_python_script scripts/test_am2_s19jpro_sd_builder_hardening.py -q >/dev/null 2>&1; then
-    pass 'AM2 S19j Pro media: target-bound staging, input admission, and fresh-output semantics are pinned'
+# BEGIN AM2 S19j legacy SD qualification
+# Deliberate held-input dependency: the exact 112,197,632-byte Braiins AM2
+# card (b0444ad2...) supplies both required split boot stages, and the held
+# .139 fabric capture is the exact 2 MiB f9317611... padded GZIP partition.
+# Image/FIT tools and these bytes are mandatory; an absent corpus/tool is a
+# failed prerequisite, never a green skip or a synthetic foreign positive.
+if run_python_script scripts/test_am2_s19j_sd_boot.py --check-prerequisites; then
+    if run_python_script scripts/test_am2_s19j_sd_boot.py -q &&
+       run_python_script scripts/test_am2_s19jpro_sd_builder_hardening.py -q; then
+        pass 'AM2 S19j Pro media: exact split boot, decoded verified fabric, fail-stop commands, FAT readback and builder admission are pinned'
+    else
+        fail 'AM2 S19j Pro media: required boot/fabric/image or builder qualification regressed'
+    fi
 else
-    fail 'AM2 S19j Pro media: builder input or output hardening regressed'
+    fail 'AM2 S19j Pro media: required exact held inputs or image/FIT tools are unavailable'
+fi
+# END AM2 S19j legacy SD qualification
+if run_python_script scripts/test_native_s19j_sd.py -q; then
+    pass 'Native S19j SD: explicit producer, exact X19 boot, signed current root and guarded data owner are pinned'
+else
+    fail 'Native S19j SD: required input, producer, independent image or data-owner qualification regressed'
+fi
+if run_python_script scripts/test_native_s19j_idle_manifest.py -q &&
+   run_python_script scripts/test_native_s19j_idle_supervisor.py -q &&
+   run_python_script scripts/test_native_s19j_idle_process_stop.py -q; then
+    pass 'Native S19j SD initial idle: signed media scope, child software closeout and serialized stop are pinned'
+else
+    fail 'Native S19j SD initial idle: signed scope, exact-child closeout or stop serialization regressed'
 fi
 if sh scripts/test_am2_s17_post_image.sh >/dev/null 2>&1; then
     pass 'AM2 S17 package-only media: exact held donor identity and model-bound FIT are pinned'
@@ -8404,6 +8540,36 @@ if run_python_script scripts/test_amlogic_native_package_targets.py -q >/dev/nul
     pass 'Amlogic native targets: package identities and exact extractor variants are pinned'
 else
     fail 'Amlogic native targets: package identity or extractor routing regressed'
+fi
+if run_python_script scripts/test_amlogic_native_install_publication.py -q >/dev/null 2>&1; then
+    pass 'Amlogic native images: validated package bytes, atomic publication, and cleanup are preserved'
+else
+    fail 'Amlogic native images: validated-byte handoff or publication cleanup regressed'
+fi
+if PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -I -B -m pytest -q -c /dev/null --rootdir scripts --noconftest -p no:cacheprovider --import-mode=importlib scripts/test_am3_bb_capsule_member_snapshot.py >/dev/null 2>&1; then
+    pass 'BB capsule snapshots: manifest checksums and packaged bytes remain joined across signer-time races'
+else
+    fail 'BB capsule snapshots: manifest and payload byte consistency regressed'
+fi
+if PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -I -B -m pytest -q -c /dev/null --rootdir scripts/first_install --noconftest -p no:cacheprovider --import-mode=importlib scripts/first_install/test_build_am2_stock_recovery_writer_snapshot.py >/dev/null 2>&1; then
+    pass 'AM2 recovery writer: validated bytes remain joined to packaged helper and receipt'
+else
+    fail 'AM2 recovery writer: validated helper snapshot custody regressed'
+fi
+if PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -I -B -m pytest -q -c /dev/null --rootdir scripts/first_install --noconftest -p no:cacheprovider --import-mode=importlib scripts/first_install/test_build_am2_stock_recovery_handler_snapshots.py >/dev/null 2>&1; then
+    pass 'AM2 recovery handlers: copied bootstrap/stage2 bytes remain joined to receipts across source races'
+else
+    fail 'AM2 recovery handlers: companion handler snapshot custody regressed'
+fi
+if PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -I -B -m pytest -q -c /dev/null --rootdir scripts/first_install --noconftest -p no:cacheprovider --import-mode=importlib scripts/first_install/test_am2_stock_bootstrap_tar_status.py >/dev/null 2>&1; then
+    pass 'AM2 stock bootstrap: verbose tar producer status is checked before extraction and SSH readiness'
+else
+    fail 'AM2 stock bootstrap: verbose archive listing producer status regressed'
+fi
+if PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -I -B -m pytest -q -c /dev/null --rootdir scripts/first_install --noconftest -p no:cacheprovider --import-mode=importlib scripts/first_install/test_am2_stock_stage2_restore_route.py >/dev/null 2>&1; then
+    pass 'AM2 stock restore: verified original-kernel recovery remains independent of unused native payloads'
+else
+    fail 'AM2 stock restore: route-specific payload checks regressed'
 fi
 if run_python_script scripts/test_bcb100_offline_boot_inputs.py -q >/dev/null 2>&1; then
     pass 'BCB100 offline boot inputs: held declarations, absent dependencies, and denied write authority are pinned'
@@ -8481,6 +8647,24 @@ if python3 scripts/check_direct_cargo_filters.py; then
     pass 'direct cargo filters: no zero-match false-green risk in scoped workflows'
 else
     fail 'direct cargo filters: bare cargo test FILTER still present in scoped workflows'
+fi
+
+# WP-03 / RG-05 (0.11.0): a text pin cannot see a renamed test, and `cargo test`
+# exits 0 when an --exact name or a filter matches nothing. Resolve every
+# cargo-test selector of this gate, the blocking roster, the release tier, the
+# never-regress trace, the registry pins and every workflow against the Rust
+# sources (static parse, no compile; --strict: unexpandable selectors fail).
+# Deliberately WITHOUT >/dev/null so FAIL file:line reasons reach CI logs.
+require_file 'scripts/check_gate_selectors.py'
+if python3 -I scripts/check_gate_selectors.py --self-test; then
+    pass 'gate selectors self-test (0-match, multi-match, ignored-only, panic_hook collision, expect, registry, package/target/feature controls)'
+else
+    fail 'gate selectors self-test failed'
+fi
+if python3 -I scripts/check_gate_selectors.py --strict; then
+    pass 'gate selectors: every cargo-test selector resolves to the tests it pins'
+else
+    fail 'gate selectors: a cargo-test selector matches zero or several tests, or names a missing package, target or feature (reasons printed above)'
 fi
 
 if [ "$failures" -ne 0 ]; then

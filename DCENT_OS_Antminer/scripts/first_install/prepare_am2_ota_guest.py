@@ -14,6 +14,8 @@ import tarfile
 
 from prepare_am2_arm_guest import HERE, WORKSPACE, base_guest, pack_guest
 from build_am2_stock_window import verify as verify_writer_bundle
+from am2_matched_payload import (MODES as MATCHED_MODES, verify_payload,
+    install_payload, verify_installed_payload)
 from dcent_toolbox.core.am2_first_install_executor import EXPECTED_PARTITIONS, _sha
 from lib import am2_ota_boot as ota
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -59,7 +61,28 @@ def preflight_package(guest):
     return result.stdout
 
 
-def refresh_sources(guest, tools):
+def preflight_guest(guest, report, matched=None):
+    prior = report.get("matched_payload", {}).get("guest_files")
+    if matched is not None:
+        report["matched_payload"] = verify_installed_payload(matched, guest, prior)
+        prior = report["matched_payload"]["guest_files"]
+    report["host_package_test"] = preflight_package(guest)
+    if matched is not None:
+        report["matched_payload"] = verify_installed_payload(matched, guest, prior)
+    return report
+
+
+def pack_checked_guest(guest, report, matched=None):
+    prior = report.get("matched_payload", {}).get("guest_files")
+    if matched is not None:
+        verify_installed_payload(matched, guest, prior)
+    packed = pack_guest(guest)
+    if matched is not None:
+        verify_installed_payload(matched, guest, prior)
+    return packed
+
+
+def refresh_sources(guest, tools=None, matched=None):
     if (
         not guest.is_absolute()
         or guest.is_symlink()
@@ -70,14 +93,15 @@ def refresh_sources(guest, tools):
         or guest.with_name(guest.name + ".cpio.gz").exists()
     ):
         raise ValueError("only an unpacked disposable OTA guest may be refreshed")
-    verify_writer_bundle(tools)
+    if matched is None:
+        verify_writer_bundle(tools)
     project = HERE.parent.parent
     overlay = project / "br2_external_dcentos/board/zynq/rootfs-overlay"
     copies = [
-        (
+        *([] if matched is not None else [(
             tools / "am2-nand-window-armv7",
             guest / "usr/libexec/dcentos/am2-nand-window",
-        ),
+        )]),
         (HERE / "am2_native_ota_arm_guest.sh", guest / "init"),
         (overlay / "etc/init.d/S40network", guest / "etc/init.d/S40network"),
         (overlay / "etc/init.d/S99upgrade", guest / "etc/init.d/S99upgrade"),
@@ -112,6 +136,9 @@ def refresh_sources(guest, tools):
             copies.append(
                 (path, guest / "usr/libexec/dcentos" / path.name.replace("_", "-"))
             )
+    if matched is not None:
+        copies = [(source, destination) for source, destination in copies
+                  if destination.relative_to(guest).as_posix() not in MATCHED_MODES]
     for source, destination in copies:
         shutil.copyfile(source, destination)
         destination.chmod(0o755)
@@ -122,21 +149,27 @@ def refresh_sources(guest, tools):
     # Match am2-s19jpro/post-build.sh's shebang normalization. Directly copying
     # a Windows checkout over a post-built donor must not resurrect CRLF.
     for path in (guest / "usr/libexec/dcentos").iterdir():
+        if matched is not None and path.relative_to(guest).as_posix() in MATCHED_MODES:
+            continue
         if path.is_file() and not path.is_symlink():
             raw = path.read_bytes()
             if raw.startswith(b"#!") and b"\r\n" in raw:
                 path.write_bytes(raw.replace(b"\r\n", b"\n"))
             if path.suffix == ".sh":
                 subprocess.run(["sh", "-n", str(path)], check=True, capture_output=True)
-    return {
+    report = {
         "refreshed": {
             str(destination.relative_to(guest)): _sha(destination.read_bytes())
             for _, destination in copies
         }
     }
+    if matched is not None:
+        # Last writer of these five roles; no mutable canonical recopy follows.
+        report["matched_payload"] = install_payload(matched, guest)
+    return report
 
 
-def build(guest, donor, kernel, tools, rootfs):
+def build(guest, donor, kernel, tools, rootfs, matched=None):
     proc = (
         "dev:    size   erasesize  name\n"
         + "".join(
@@ -150,7 +183,7 @@ def build(guest, donor, kernel, tools, rootfs):
     identity = inputs.parent
     archive = (
         WORKSPACE
-        / ""
+        / "vendor-inputs/firmware-archive/braiins-26.08.1/braiins-os_zynq-bm3-am2_ssh_2026-08-20-0-33fea20e-26.08.1-plus.tar.gz"
     )
     with tarfile.open(archive) as tar:
         raw = gzip.decompress(tar.extractfile("firmware/system.bit.gz").read())
@@ -165,6 +198,7 @@ def build(guest, donor, kernel, tools, rootfs):
     (identity / "rootfs").write_bytes(rootfs.read_bytes())
     env = {
         **ota.fabric.nand_boot_environment(1, "run nandboot_recovery"),
+        "bootcmd": "run $modeboot",
         "firmware": "1",
         "miner_hwid": "fixture123",
         "ethaddr": "02:00:00:00:00:01",
@@ -185,6 +219,8 @@ def build(guest, donor, kernel, tools, rootfs):
         for source in parent.iterdir():
             if source.is_file():
                 destination = guest / "usr/libexec/dcentos" / source.name
+                if matched is not None and destination.relative_to(guest).as_posix() in MATCHED_MODES:
+                    continue
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, destination)
                 destination.chmod(0o755)
@@ -194,7 +230,8 @@ def build(guest, donor, kernel, tools, rootfs):
             HERE.parent / "prepare_am2_fabric_boot.py",
             "usr/libexec/dcentos/prepare_am2_fabric_boot.py",
         ),
-        (tools / "am2-nand-window-armv7", "usr/libexec/dcentos/am2-nand-window"),
+        *([] if matched is not None else [
+            (tools / "am2-nand-window-armv7", "usr/libexec/dcentos/am2-nand-window")]),
         (
             overlay / "usr/sbin/dcent-am2-ota-rollback",
             "usr/sbin/dcent-am2-ota-rollback",
@@ -205,6 +242,8 @@ def build(guest, donor, kernel, tools, rootfs):
             "i01/sysupgrade",
         ),
     ]
+    if matched is not None:
+        copies = [(source, target) for source, target in copies if target not in MATCHED_MODES]
     for source, target in copies:
         destination = guest / target
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -299,29 +338,37 @@ def build(guest, donor, kernel, tools, rootfs):
         "usr/libexec/dcentos/am2_ota_boot.py",
         "usr/sbin/dcent-am2-ota-rollback",
     ]
-    report = {
-        "scope": "real ARM native OTA transaction fixture; boot transition simulated; not final candidate image",
-        "files": {name: _sha((guest / name).read_bytes()) for name in files},
-    }
-    report.update(refresh_sources(guest, tools))
-    report["host_package_test"] = preflight_package(guest)
-    return report
+    report = {"scope": "real ARM native OTA transaction fixture; boot transition simulated; not final candidate image"}
+    report.update(refresh_sources(guest, tools, matched))
+    report["files"] = {name: _sha((guest / name).read_bytes()) for name in files}
+    return preflight_guest(guest, report, matched)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("guest", "donor", "kernel", "tools", "rootfs"):
-        parser.add_argument("--" + name, type=Path, required=True)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--guest", type=Path, required=True)
+    for name in ("donor", "kernel", "rootfs"):
+        parser.add_argument("--" + name, type=Path)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--tools", type=Path)
+    selection.add_argument("--matched-payload", type=Path)
+    parser.add_argument("--matched-payload-sha256")
     parser.add_argument("--pack", action="store_true")
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
+    if (args.matched_payload is None) != (args.matched_payload_sha256 is None):
+        parser.error("--matched-payload and --matched-payload-sha256 must be supplied together")
+    if not args.refresh and any(value is None for value in (args.donor, args.kernel, args.rootfs)):
+        parser.error("build requires --donor, --kernel and --rootfs")
+    matched = (verify_payload(args.matched_payload, args.matched_payload_sha256)
+               if args.matched_payload is not None else None)
     report = (
-        refresh_sources(args.guest, args.tools)
+        refresh_sources(args.guest, args.tools, matched)
         if args.refresh
-        else build(args.guest, args.donor, args.kernel, args.tools, args.rootfs)
+        else build(args.guest, args.donor, args.kernel, args.tools, args.rootfs, matched)
     )
     if args.refresh:
-        report["host_package_test"] = preflight_package(args.guest)
+        preflight_guest(args.guest, report, matched)
     if args.pack:
-        report.update(pack_guest(args.guest))
+        report.update(pack_checked_guest(args.guest, report, matched))
     print(json.dumps(report, indent=2))

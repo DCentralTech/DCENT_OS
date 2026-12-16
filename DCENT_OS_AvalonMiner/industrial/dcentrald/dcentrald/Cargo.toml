@@ -18,12 +18,13 @@ required-features = ["nano3-shadow-sim"]
 default = []
 # Desk/bench-side Stratum V1 fixture server. The binary hard-refuses every
 # non-loopback bind and has no upstream client or hardware transport.
-nano3-shadow-sim = ["dep:serde_json"]
+nano3-shadow-sim = []
 
 [dependencies]
 dcentrald-avalon-hal = { path = "../dcentrald-avalon-hal" }
 dcentrald-avalon-asic = { path = "../dcentrald-avalon-asic" }
 dcent-avalon-proto.workspace = true
+dcent-avalon-a3197s.workspace = true
 
 # Stratum + dispatcher come from the DCENT_axe family — `dcentaxe-mining`'s
 # MiningDispatcher channel types are hardcoded to `dcentaxe-stratum`'s
@@ -47,7 +48,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 tokio-util.workspace = true
 sha2 = "0.10"
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 libc.workspace = true
 
 [dev-dependencies]

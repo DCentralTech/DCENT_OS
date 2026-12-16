@@ -1,5 +1,5 @@
 // DCENTos Feature Types — Sprint 5 Differentiation Features
-// Separate file to avoid conflicts with types.ts owned by other sprint agent
+// Separate file to avoid conflicts with types.ts owned by parallel feature branches
 
 // ─── TOU Rate Scheduling ────────────────────────────────────
 export type RateTier = 'off-peak' | 'mid-peak' | 'on-peak';
@@ -22,6 +22,23 @@ export interface TouScheduleConfig {
   enabled: boolean;
   schedule: TouScheduleBlock[];
   tiers: TouTierConfig[];
+}
+
+export interface TouPowerSlot {
+  day?: number;
+  start_hour: number;
+  end_hour: number;
+  target_watts: number;
+  label: string;
+  rate_per_kwh?: number;
+}
+
+export interface TouPowerSchedule {
+  enabled: boolean;
+  slots: TouPowerSlot[];
+  timezone_offset_hours?: number;
+  timezone_offset_minutes?: number;
+  ramp_duration_s: number;
 }
 
 // ─── Green Mining / Solar ───────────────────────────────────
@@ -168,6 +185,7 @@ export interface MqttConfig {
   password: string;
   publishIntervalS: number;
   restartRequired: boolean;
+  tlsSupported?: boolean;
   runtimeMessage: string;
 }
 
@@ -190,7 +208,11 @@ export interface MqttStatusResponse {
   // Whether the [mqtt] publisher is enabled in config.
   enabled: boolean;
   // Whether the publisher currently holds a live broker connection.
-  connected: boolean;
+  connected?: boolean | null;
+  phase?: 'configured' | 'connecting' | 'connected' | 'retrying' | 'disabled';
+  active_broker?: string | null;
+  active_topic_prefix?: string | null;
+  last_broker_ack_ms?: number | null;
   // Host-only / redacted broker authority the publisher targets.
   broker?: string;
   // Whether HA discovery is enabled (the discovery config retain-publish path).

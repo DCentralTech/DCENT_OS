@@ -6,7 +6,7 @@
 //! asserted here is cited in
 //! evidence/r06/SOURCE_NOTE.md` to either:
 //!   - the held signed S17e/T17e binaries and their pre-decompilations
-//!     (/`, e.g.
+//!     (e.g.
 //!     `get_nonce_and_register@2AA04.c`, `get_return_nonce@44D18.c`,
 //!     `get_pllparam_divider@225D8.c`), or
 //!   - the prior R06 HAL/common sources (HAL53 cold core, HAL58 ADC,

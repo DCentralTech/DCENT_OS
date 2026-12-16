@@ -84,8 +84,19 @@ pub mod fw8a;
 //   The wrapper here is safer-by-construction because the
 //   16-byte parser flush is emitted BEFORE the RESET opcode in the same call,
 //   so the `a lab unit` 2026-04-24 "bare RESET without flush" corruption pattern
-//   cannot recur here even if a future agent reuses this module incorrectly.
+//   cannot recur here even if a future maintainer reuses this module incorrectly.
 pub mod bosminer_warmup;
+
+// LOKI-L4 (2026-11-05) — the chip-rail bring-up ladder A/B: the two
+// candidate orderings for a kit-less (bare-apw3) cold boot, pure and
+// fail-closed. A bare-apw3 unit whose ladder A/B has not been adjudicated
+// by the cont.19d decisive test (DMM slot-3 BM1362 V+) REFUSES bring-up —
+// the refusal is the interlock that must precede any kit-less live run
+// ( §5
+// "Wave L4" + the sequencing-law paragraph). Pure module: no I/O, no logs;
+// the daemon consults it only on variant-declared bare-apw3 units so
+// loki-variant units keep a byte-identical wire/log shape.
+pub mod chip_rail_ladder;
 
 // UB-19 (2026-08-02): framed-transport robustness parameters imported from
 // ePIC's GPL, unstripped `pic_driver.ko` (DESK EVIDENCE — protocol/timing
@@ -163,7 +174,7 @@ pub const CMD_ENABLE_VOLTAGE: u8 = 0x15;
 /// keepalive effect is the watchdog-reset side effect, and the bytes that come
 /// back are DAC-readback data, not a heartbeat ACK. The S17 dsPIC33EP16GS202
 /// jig confirms the same opcode framing (`pic_heart_beat@3100C.c`, reads 6
-/// bytes). Source: knowledge-base goldmine `findings/s16b-nbp1901-pic-whatsminer.md`
+/// bytes). Source: vendor-inputs goldmine `findings/s16b-nbp1901-pic-whatsminer.md`
 /// A08/IC-A2. (Separately, the `a lab unit` cold strace proves bosminer never sends
 /// 0x16 at all — do not rely on it as the canonical app-mode keepalive.)
 pub const CMD_HEARTBEAT: u8 = 0x16;
@@ -538,7 +549,13 @@ impl std::fmt::Display for RxFrame {
 }
 
 fn is_known_dspic_fw(version: u8) -> bool {
-    matches!(version, 0x82 | 0x86 | 0x89 | 0x8A | 0xB9 | 0xFE)
+    // 0x88: bosminer-2025 census byte (accepted fw gate
+    // {0x88, 0x89, 0xB9, 0xFE},
+    //
+    // §3.1) — known for identity/classification only; its rail/telemetry
+    // semantics stay unproven, so every capability gate below still fails
+    // closed for `Fw88`.
+    matches!(version, 0x82 | 0x86 | 0x88 | 0x89 | 0x8A | 0xB9 | 0xFE)
 }
 
 fn is_bare_ack_fw_byte(byte: u8) -> bool {
@@ -578,6 +595,7 @@ fn dspic_expected_fw_byte(firmware: DspicFirmware) -> Option<u8> {
     match firmware {
         DspicFirmware::Fw82 => Some(0x82),
         DspicFirmware::Fw86 => Some(0x86),
+        DspicFirmware::Fw88 => Some(0x88),
         DspicFirmware::Fw89 => Some(0x89),
         DspicFirmware::Fw8A => Some(0x8A),
         DspicFirmware::FwB9 => Some(0xB9),
@@ -895,6 +913,16 @@ pub enum DspicFirmware {
     Fw82,
     /// Firmware version 0x86 — S19j bare protocol.
     Fw86,
+    /// Firmware version 0x88 — known census byte of the am2-hashboard
+    /// family (bosminer-2025 accepts fw bytes {0x88, 0x89, 0xB9, 0xFE}
+    /// through identical handlers and one shared CK16 framing —
+    ///
+    /// §3.1). Modeled as framed-family for identity/census ONLY: rail and
+    /// telemetry semantics are UNPROVEN (no live 0x88 unit has ever been
+    /// observed), so [`dspic_voltage_command_allowed`] and
+    /// [`dspic_runtime_protocol_is_proven`] both fail closed for this
+    /// variant until evidence exists.
+    Fw88,
     /// Firmware version 0x89 — VNish framed protocol (dynamic LEN).
     Fw89,
     /// Firmware version 0x8A — likely framed (similar to 0x89).
@@ -927,6 +955,7 @@ fn decode_dspic_firmware(fw_byte: Option<u8>) -> DspicFirmware {
     match fw_byte {
         Some(0x82) => DspicFirmware::Fw82,
         Some(0x86) => DspicFirmware::Fw86,
+        Some(0x88) => DspicFirmware::Fw88,
         Some(0x89) => DspicFirmware::Fw89,
         Some(0x8A) => DspicFirmware::Fw8A,
         Some(0xB9) => DspicFirmware::FwB9,
@@ -971,7 +1000,7 @@ impl DspicFirmware {
 
     /// Create from a raw firmware version byte.
     ///
-    /// ** MED-3 (2026-05-24, DCENT_EE swarm finding — comment
+    /// ** MED-3 (2026-05-24, hardware review finding — comment
     /// rewrite to prevent regression).** The earlier 5 /
     /// claim that "fw=0x82 BARE BE-mV SetVoltage → ~2 V chip rail on
     /// `a lab unit`" was MISDIAGNOSED. The 2 V observation was a `a lab unit`-specific
@@ -981,7 +1010,7 @@ impl DspicFirmware {
     /// shares 2026-05-15,  BARE path — see
     /// ).
     ///
-    /// Future agents: DO NOT rip out the BARE BE-mV path. DO NOT promote
+    /// Future maintainers: DO NOT rip out the BARE BE-mV path. DO NOT promote
     /// `DCENT_AM2_FORCE_FW89_ENCODING=1` to default-on. The escape hatch
     /// stays env-gated default-OFF specifically because flipping it
     /// default-on would regress the `a lab unit` BARE-proven first-shares path
@@ -1032,6 +1061,7 @@ impl std::fmt::Display for DspicFirmware {
         match self {
             DspicFirmware::Fw82 => write!(f, "dsPIC(fw=0x82,bare)"),
             DspicFirmware::Fw86 => write!(f, "dsPIC(fw=0x86,bare)"),
+            DspicFirmware::Fw88 => write!(f, "dsPIC(fw=0x88,framed,census-only)"),
             DspicFirmware::Fw89 => write!(f, "dsPIC(fw=0x89,framed)"),
             DspicFirmware::Fw8A => write!(f, "dsPIC(fw=0x8A,framed)"),
             DspicFirmware::FwB9 => write!(f, "dsPIC(fw=0xB9,framed)"),
@@ -1131,6 +1161,11 @@ pub const fn dspic_voltage_command_allowed(
         // Unlike fw=0x86, this cannot be bypassed by the degraded-firmware lab
         // override because there is no evidence about what firmware is present.
         DspicFirmware::Unknown | DspicFirmware::Other(_) => false,
+        // fw=0x88 is a KNOWN census byte but its rail semantics are unproven
+        // (bosminer-2025 static acceptance only; no live 0x88 unit ever
+        // observed). Voltage stays refused regardless of the lab override —
+        // the override is scoped to the auditable fw=0x86 path only.
+        DspicFirmware::Fw88 => false,
         DspicFirmware::Fw86 => trust_degraded_fw,
         _ => true,
     }
@@ -1140,6 +1175,9 @@ pub const fn dspic_voltage_command_allowed(
 /// protocol. Unknown and merely observed-but-unsupported revisions must not
 /// inherit a generic framed protocol for keepalive or energizing operations.
 pub const fn dspic_runtime_protocol_is_proven(firmware: DspicFirmware) -> bool {
+    // Fw88 is deliberately absent: its framing-family membership is inferred
+    // from the shared bosminer handler shape, not live-proven, so keepalive /
+    // telemetry traffic on a 0x88 unit must fail closed too.
     matches!(
         firmware,
         DspicFirmware::Fw82
@@ -1162,6 +1200,10 @@ fn ensure_dspic_runtime_protocol_is_proven(
 
     let evidence = match firmware {
         DspicFirmware::Unknown => "no firmware identity was observed".to_string(),
+        DspicFirmware::Fw88 => {
+            "observed firmware 0x88 is census-known but its runtime wire protocol is unproven"
+                .to_string()
+        }
         DspicFirmware::Other(version) => {
             format!("observed firmware 0x{version:02X} has no explicitly modeled runtime protocol")
         }
@@ -1200,6 +1242,10 @@ fn ensure_dspic_voltage_command_allowed(
     let detail = match firmware {
         DspicFirmware::Unknown => format!(
             "dsPIC {} refused without an observed firmware identity: protocol and energizing bytes cannot be selected safely",
+            operation
+        ),
+        DspicFirmware::Fw88 => format!(
+            "dsPIC {} refused for fw=0x88: census-known (bosminer-2025 accepted) but rail semantics unproven — no live 0x88 unit has been observed",
             operation
         ),
         DspicFirmware::Other(version) => format!(
@@ -4932,6 +4978,10 @@ pub enum PicVariant {
     Bare82,
     /// S19j bare (fw 0x86).
     S19jBare86,
+    /// Framed census byte (fw 0x88) — bosminer-2025 accepted, same handler
+    /// family as 0x89, but rail/telemetry semantics unproven: recognized for
+    /// identity only, voltage and runtime protocol fail closed. RESET banned.
+    Framed88,
     /// S19j Pro framed (fw 0x89). **RESET is banned.**
     S19jProAm2,
     /// Framed (fw 0x8A).
@@ -4951,6 +5001,7 @@ impl PicVariant {
             0x00 | 0xFF => PicVariant::Unknown,
             0x82 => PicVariant::Bare82,
             0x86 => PicVariant::S19jBare86,
+            0x88 => PicVariant::Framed88,
             0x89 => PicVariant::S19jProAm2,
             0x8A => PicVariant::Framed8A,
             0xB9 => PicVariant::FramedB9,
@@ -4975,7 +5026,8 @@ impl PicVariant {
     pub fn is_framed(self) -> bool {
         matches!(
             self,
-            PicVariant::S19jProAm2
+            PicVariant::Framed88
+                | PicVariant::S19jProAm2
                 | PicVariant::Framed8A
                 | PicVariant::FramedB9
                 | PicVariant::FramedFE
@@ -4988,7 +5040,7 @@ impl PicVariant {
 /// voltage controller (dsPIC 0x86/0x89/0x8A on S17/S19/S19j Pro).
 ///
 /// Implementors relay I2C transactions to the 4 on-board LM75A sensors at
-/// 0x48–0x4B (AM2 sensor map; Agent 5 probe confirmed on .139) or
+/// 0x48–0x4B (AM2 sensor map; Hardware probe confirmed on .139) or
 /// 0x72–0x75 (older S19/S19j probe) — the exact subaddress is set per board
 /// by the sensor bank arg.
 /// One sweep of the four per-board LM75A sensors, reported per sensor as
@@ -5339,6 +5391,7 @@ impl Pic0x89Service {
             DspicFirmware::Unknown => PicVariant::Unknown,
             DspicFirmware::Fw82 => PicVariant::Bare82,
             DspicFirmware::Fw86 => PicVariant::S19jBare86,
+            DspicFirmware::Fw88 => PicVariant::Framed88,
             DspicFirmware::Fw89 => PicVariant::S19jProAm2,
             DspicFirmware::Fw8A => PicVariant::Framed8A,
             DspicFirmware::FwB9 => PicVariant::FramedB9,
@@ -5593,7 +5646,7 @@ pub fn ensure_jump_allowed(variant: PicVariant) -> std::result::Result<(), &'sta
 // firmware update via `update_app_program`) a single place to land.
 //
 // PARTIALLY FIRMWARE-GROUNDED (S17 BHB07601 single-board-test RE, 2026-07-24;
-// corpus /
+// corpus
 // single-board-test.dec/`). What the jig RE now CONFIRMS (no longer "confirm
 // against live"):
 //   * FRAMED protocol CONFIRMED — the S17 dsPIC33EP16GS202 speaks the SAME
@@ -5695,7 +5748,13 @@ mod pic0x89_tests {
 
     #[test]
     fn observed_dspic_endpoint_session_rejects_unknown_and_unmodeled_firmware() {
-        for firmware in [DspicFirmware::Unknown, DspicFirmware::Other(0x88)] {
+        // Fw88 is census-known but its runtime wire protocol is unproven,
+        // so it must be refused here exactly like an unmodeled byte.
+        for firmware in [
+            DspicFirmware::Unknown,
+            DspicFirmware::Other(0x87),
+            DspicFirmware::Fw88,
+        ] {
             assert!(ensure_dspic_runtime_protocol_is_proven(
                 0x20,
                 firmware,
@@ -6325,13 +6384,14 @@ mod pic0x89_tests {
         assert_eq!(PicVariant::from_fw_byte(0xFF), PicVariant::Unknown);
         assert_eq!(PicVariant::from_fw_byte(0x82), PicVariant::Bare82);
         assert_eq!(PicVariant::from_fw_byte(0x86), PicVariant::S19jBare86);
+        assert_eq!(PicVariant::from_fw_byte(0x88), PicVariant::Framed88);
         assert_eq!(PicVariant::from_fw_byte(0x89), PicVariant::S19jProAm2);
         assert_eq!(PicVariant::from_fw_byte(0x8A), PicVariant::Framed8A);
         assert_eq!(PicVariant::from_fw_byte(0xB9), PicVariant::FramedB9);
         assert_eq!(PicVariant::from_fw_byte(0xFE), PicVariant::FramedFE);
         assert!(matches!(
-            PicVariant::from_fw_byte(0x88),
-            PicVariant::Other(0x88)
+            PicVariant::from_fw_byte(0x87),
+            PicVariant::Other(0x87)
         ));
     }
 
@@ -6353,9 +6413,11 @@ mod pic0x89_tests {
             pic0x89_firmware_from_observed_fw_byte(Some(0x00)),
             DspicFirmware::Unknown
         );
+        // 0x88 decodes to the census variant Fw88 (bosminer-2025 accepted
+        // set) but must stay voltage-refused in both lab modes.
         assert_eq!(
             pic0x89_firmware_from_observed_fw_byte(Some(0x88)),
-            DspicFirmware::Other(0x88)
+            DspicFirmware::Fw88
         );
         assert!(!dspic_voltage_command_allowed(
             pic0x89_firmware_from_observed_fw_byte(Some(0x86)),
@@ -6364,6 +6426,10 @@ mod pic0x89_tests {
         assert!(!dspic_voltage_command_allowed(
             pic0x89_firmware_from_observed_fw_byte(Some(0x88)),
             false
+        ));
+        assert!(!dspic_voltage_command_allowed(
+            pic0x89_firmware_from_observed_fw_byte(Some(0x88)),
+            true
         ));
     }
 
@@ -6375,6 +6441,7 @@ mod pic0x89_tests {
         assert!(!PicVariant::Framed8A.reset_allowed());
         assert!(!PicVariant::FramedB9.reset_allowed());
         assert!(!PicVariant::FramedFE.reset_allowed());
+        assert!(!PicVariant::Framed88.reset_allowed());
         assert!(!PicVariant::Other(0x88).reset_allowed());
         assert!(!PicVariant::Unknown.reset_allowed());
     }
@@ -6387,6 +6454,7 @@ mod pic0x89_tests {
         assert!(!PicVariant::Framed8A.jump_allowed());
         assert!(!PicVariant::FramedB9.jump_allowed());
         assert!(!PicVariant::FramedFE.jump_allowed());
+        assert!(!PicVariant::Framed88.jump_allowed());
         assert!(!PicVariant::Other(0x88).jump_allowed());
         assert!(!PicVariant::Unknown.jump_allowed());
     }
@@ -6663,6 +6731,67 @@ mod pic0x89_tests {
         );
     }
 
+    /// fw=0x88 census byte (bosminer-2025 accepted set —
+    ///
+    /// §3.1: the am2-2025 dispatch accepts {0x88, 0x89, 0xB9, 0xFE} through
+    /// identical handlers and one shared CK16 framing). All four decode to
+    /// known framed identities; 0x8A is NOT in the bosminer set (DCENT-only
+    /// per doc divergence D6) and must not be inferred bosminer-compatible.
+    #[test]
+    fn fw88_census_byte_decodes_to_known_framed_identity() {
+        assert_eq!(decode_dspic_firmware(Some(0x88)), DspicFirmware::Fw88);
+        assert_eq!(
+            decode_dspic_firmware(Some(0x88)).protocol(),
+            DspicProtocol::Framed
+        );
+        assert_eq!(dspic_expected_fw_byte(DspicFirmware::Fw88), Some(0x88));
+        assert_eq!(
+            DspicFirmware::Fw88.to_string(),
+            "dsPIC(fw=0x88,framed,census-only)"
+        );
+        // Bosminer-2025 accepted set: all four decode to first-class variants.
+        for fw in [0x88u8, 0x89, 0xB9, 0xFE] {
+            assert!(
+                !matches!(decode_dspic_firmware(Some(fw)), DspicFirmware::Other(_)),
+                "bosminer-accepted fw 0x{fw:02X} must decode to a known variant"
+            );
+        }
+        // Identity/census recognition: a repeated 0x88 echo classifies as a
+        // firmware echo (is_known_dspic_fw now includes the census byte).
+        assert!(is_repeated_fw_echo_ack(&[0x88, 0x88]));
+        assert!(is_repeated_fw_echo_ack(&[0x88, 0x88, 0x88]));
+        // Neighboring unmodeled bytes stay unrecognized (no false census).
+        assert!(!is_repeated_fw_echo_ack(&[0x87, 0x87]));
+        assert!(!is_repeated_fw_echo_ack(&[0x90, 0x90]));
+    }
+
+    /// Known-but-conservative posture for fw=0x88: recognized for identity
+    /// and census, refused for every capability whose semantics are unproven
+    /// (voltage, runtime protocol / keepalive, AT-3 measurement, RESET/JUMP).
+    #[test]
+    fn fw88_census_byte_fails_closed_on_every_capability_gate() {
+        // Voltage: refused in both lab modes; the fw=0x86 degraded-trust
+        // override must not leak into the census byte.
+        assert!(!dspic_voltage_command_allowed(DspicFirmware::Fw88, false));
+        assert!(!dspic_voltage_command_allowed(DspicFirmware::Fw88, true));
+        assert!(!dspic_requires_degraded_fw_voltage_refusal(DspicFirmware::Fw88));
+        // Runtime wire protocol (heartbeat / endpoint observation): unproven.
+        assert!(!dspic_runtime_protocol_is_proven(DspicFirmware::Fw88));
+        // AT-3 measurement: only Fw89/Fw8A are live-decoded for the 0x3A read.
+        assert!(!at3_measure_voltage_firmware_allowed(DspicFirmware::Fw88));
+        // Refusal message must name the census evidence posture.
+        let refusal = ensure_dspic_voltage_command_allowed(0x22, DspicFirmware::Fw88, "set_voltage")
+            .expect_err("fw=0x88 set_voltage must fail closed");
+        assert!(refusal.to_string().contains("fw=0x88"));
+        assert!(refusal.to_string().contains("unproven"));
+        // PicVariant: framed family, RESET/JUMP banned.
+        assert_eq!(PicVariant::from_fw_byte(0x88), PicVariant::Framed88);
+        assert!(PicVariant::Framed88.is_framed());
+        assert!(!PicVariant::Framed88.reset_allowed());
+        assert!(!PicVariant::Framed88.jump_allowed());
+        assert!(!DspicFirmware::Fw88.legacy_bootloader_commands_allowed());
+    }
+
     #[test]
     fn at3_measure_voltage_gate_allows_only_framed_fw89_and_fw8a() {
         // AT-3 may only issue the parser-safe byte-wise framed 0x3A read, which
@@ -6703,13 +6832,13 @@ mod pic0x89_tests {
             false
         ));
         assert!(!dspic_voltage_command_allowed(DspicFirmware::Unknown, true));
+        // fw=0x88 is census-known but rail-unproven: refused in BOTH lab
+        // modes (the fw=0x86 override must not leak into it).
+        assert!(!dspic_voltage_command_allowed(DspicFirmware::Fw88, false));
+        assert!(!dspic_voltage_command_allowed(DspicFirmware::Fw88, true));
         assert!(!dspic_voltage_command_allowed(
-            DspicFirmware::Other(0x88),
+            DspicFirmware::Other(0x87),
             false
-        ));
-        assert!(!dspic_voltage_command_allowed(
-            DspicFirmware::Other(0x88),
-            true
         ));
     }
 
@@ -6729,17 +6858,20 @@ mod pic0x89_tests {
             );
         }
         assert!(!dspic_runtime_protocol_is_proven(DspicFirmware::Unknown));
+        // Fw88 stays runtime-unproven (census byte; framing family inferred
+        // from the shared bosminer handler shape, never live-observed).
+        assert!(!dspic_runtime_protocol_is_proven(DspicFirmware::Fw88));
         assert!(!dspic_runtime_protocol_is_proven(DspicFirmware::Other(
-            0x88
+            0x87
         )));
         let missing =
             ensure_dspic_runtime_protocol_is_proven(0x21, DspicFirmware::Unknown, "heartbeat")
                 .expect_err("heartbeat must fail closed without firmware evidence");
         assert!(missing.to_string().contains("no firmware identity"));
         let unsupported =
-            ensure_dspic_runtime_protocol_is_proven(0x21, DspicFirmware::Other(0x88), "heartbeat")
+            ensure_dspic_runtime_protocol_is_proven(0x21, DspicFirmware::Other(0x87), "heartbeat")
                 .expect_err("heartbeat must fail closed for unsupported firmware");
-        assert!(unsupported.to_string().contains("0x88"));
+        assert!(unsupported.to_string().contains("0x87"));
     }
 
     #[test]
@@ -7114,6 +7246,13 @@ mod pic0x89_tests {
         );
         assert_eq!(
             dspic_enable_disable_encoding(DspicFirmware::Other(0x88)),
+            EnableFrameEncoding::Canonical
+        );
+        // Fw88 (census byte) — unreachable for energizing (voltage gate
+        // refuses it), but pin the conservative fallback should that ever
+        // change.
+        assert_eq!(
+            dspic_enable_disable_encoding(DspicFirmware::Fw88),
             EnableFrameEncoding::Canonical
         );
     }
@@ -7889,13 +8028,16 @@ mod cross_layer_pic_catalog_pin_tests {
     const WIRE_FORM_DIVERGENCE_FW: u8 = 0x86;
 
     /// The single dsPIC firmware byte whose catalog `voltage_trusted`
-    /// legitimately diverges from [`dspic_voltage_command_allowed`]. The catalog
-    /// labels 0x88 a trusted "dsPIC AM2 variant", but the driver has no
-    /// first-class `Fw88` — `decode_dspic_firmware(0x88)` yields `Other(0x88)`,
-    /// which fails closed for voltage commands (no proven protocol / energizing
-    /// bytes). The driver's fail-closed refusal is the safe direction and wins;
-    /// the catalog row is informational only until 0x88 is modeled with its own
-    /// evidence. A *new* voltage-trust divergence is not expected.
+    /// legitimately diverges from [`dspic_voltage_command_allowed`]. The
+    /// catalog labels 0x88 a trusted "dsPIC AM2 variant"; the driver decodes
+    /// it to the first-class census variant [`DspicFirmware::Fw88`]
+    /// (bosminer-2025 accepted fw byte,
+    /// )
+    /// but still fails closed for voltage commands — its rail semantics are
+    /// unproven (static acceptance only; no live 0x88 unit ever observed).
+    /// The driver's fail-closed refusal is the safe direction and wins; the
+    /// catalog row stays informational until live evidence exists. A *new*
+    /// voltage-trust divergence is not expected.
     const VOLTAGE_TRUST_DIVERGENCE_FW: u8 = 0x88;
 
     /// The dsPIC catalog rows, decoded the way production decodes a live byte
@@ -7983,8 +8125,8 @@ mod cross_layer_pic_catalog_pin_tests {
     }
 
     /// Voltage trust agrees for every dsPIC row EXCEPT the one catalog-overclaim
-    /// the driver fails closed on (fw=0x88 → `Other(0x88)`). Any other mismatch
-    /// is a real drift.
+    /// the driver fails closed on (fw=0x88 → census variant `Fw88`, rail
+    /// semantics unproven). Any other mismatch is a real drift.
     #[test]
     fn voltage_trust_agrees_except_the_documented_fw88_fail_closed() {
         for (fw, _wire, _reset, catalog_trusted, decoded) in dspic_catalog_rows() {

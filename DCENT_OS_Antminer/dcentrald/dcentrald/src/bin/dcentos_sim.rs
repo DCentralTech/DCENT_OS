@@ -9,6 +9,37 @@ mod config;
 #[path = "../model.rs"]
 mod model;
 
+/// `src/config.rs` (shared verbatim via `#[path]` above) references
+/// `crate::firstlight_census::pool_free_start_is_admitted()`. The real
+/// firstlight census module owns the whole daemon dispatch tree and cannot
+/// be included here; the function is process-local census state
+/// (`requested() && ADMITTED_TARGET.get().is_some()`), and this preflight
+/// binary never seals a census route, so the exact daemon value for this
+/// process is `false`. Keep in sync with src/firstlight_census.rs if the
+/// policy changes. (Bit-rot repair, wave6d F3: the L04 merge added the
+/// config.rs reference without updating this bin's module tree.)
+mod firstlight_census {
+    pub(crate) fn pool_free_start_is_admitted() -> bool {
+        false
+    }
+}
+
+/// `src/config.rs` (shared verbatim via `#[path]` above) has a
+/// `#[cfg(test)]` serial-admission test that serializes env-mutation through
+/// `crate::s19j_hybrid_mining::TWIN_TTYPS_ENV_TEST_LOCK`. The real hybrid
+/// mining module owns the whole daemon dispatch tree and cannot be included
+/// here; in this preflight binary only config.rs's own test target touches
+/// the `DCENT_TWIN_SERIAL_TTYPS` env, so a bin-local lock preserves the exact
+/// daemon serialization semantics for the tests that exist in this target.
+/// Keep in sync with src/s19j_hybrid_mining.rs (TWIN_TTYPS_ENV_TEST_LOCK) if
+/// another shared module starts mutating that env. (Bit-rot repair, wave 8
+/// J2R: bf921e008 added the config.rs reference without updating this bin's
+/// module tree — same class as the wave6d F3 firstlight_census repair.)
+mod s19j_hybrid_mining {
+    pub(crate) static TWIN_TTYPS_ENV_TEST_LOCK: std::sync::Mutex<()> =
+        std::sync::Mutex::new(());
+}
+
 use anyhow::{bail, ensure, Context, Result};
 use dcentrald_hal::fpga_chain::FpgaChain;
 use dcentrald_hal::platform::sim::SimNoncePolicy;

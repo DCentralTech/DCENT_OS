@@ -74,6 +74,12 @@ impl TaskReapSummary {
 }
 
 impl TaskStopSummary {
+    /// Diagnostic only; an empty group has no unfinished task. This does not
+    /// prove the sealed hardware roster or authorize a watchdog transition.
+    pub(crate) fn all_completed(&self) -> bool {
+        self.reports.iter().all(|report| report.outcome == TaskStopOutcome::Completed)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.reports.is_empty()
     }
@@ -885,11 +891,16 @@ mod tests {
 
         let watchdog_start = daemon
             .split("let thermal_liveness =")
-            .nth(1)
+            // LAST occurrence: the firstlight-census refactor wrapped the
+            // standard watchdog owner in an if/else, adding a nested
+            // `let thermal_liveness =` binding — the standard-path owner
+            // block (with the soc-watchdog-kicker spawn) now follows the
+            // final occurrence. Bounded to the watchdog owner's own wiring
+            // terminal so later, unrelated task spawns (which legitimately
+            // clone the generic shutdown token) cannot leak into this
+            // assertion.
+            .last()
             .and_then(|tail| {
-                // Bound the region to the watchdog owner's own wiring terminal
-                // so later, unrelated task spawns (which legitimately clone the
-                // generic shutdown token) cannot leak into this assertion.
                 tail.split("self.watchdog_receipt_rx = Some(watchdog_receipt_rx);")
                     .next()
             })

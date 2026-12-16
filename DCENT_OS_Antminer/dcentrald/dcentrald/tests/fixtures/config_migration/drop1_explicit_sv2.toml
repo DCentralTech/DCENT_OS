@@ -1,0 +1,6 @@
+# The legacy owner retained a working V1 endpoint alongside an experimental SV2 endpoint.
+[pool]
+protocol = "sv2"
+url = "stratum+tcp://owner.pool.lan:3333"
+sv2_url = "stratum2+tcp://owner.pool.lan:3336"
+worker = "migration-fixture"

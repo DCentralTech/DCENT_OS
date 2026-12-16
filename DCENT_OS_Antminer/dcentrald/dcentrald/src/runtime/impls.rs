@@ -3,7 +3,7 @@
 //! W2.2 (2026-05-07): each `*Miner::run()` keeps its existing async body; the
 //! trait impl simply forwards to it. The interesting bit is the
 //! `default_api_servers()` method on the trait: by implementing
-//! `MiningRuntime` for every mining mode, future agents adding a new mode
+//! `MiningRuntime` for every mining mode, future maintainers adding a new mode
 //! cannot accidentally bypass the dashboard bring-up — the trait method
 //! is in scope and the type doesn't compile without it.
 //!

@@ -49,6 +49,7 @@ POLICY_SOURCE = (
 )
 HAL_SOURCE = "DCENT_OS_Antminer/dcentrald/dcentrald-hal/src/platform/amlogic/mod.rs"
 SERIAL_SOURCE = "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining.rs"
+AIRFLOW_SOURCE = "DCENT_OS_Antminer/dcentrald/dcentrald-silicon-profiles/src/s19k_nopic_admission.rs"
 NATIVE_IDENTITY_SOURCE = "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining/s19k_native_identity.rs"
 RUST_TOOLCHAIN_SOURCE = "DCENT_OS_Antminer/dcentrald/rust-toolchain.toml"
 CARGO_CONFIG_SOURCE = "DCENT_OS_Antminer/dcentrald/.cargo/config.toml"
@@ -430,25 +431,50 @@ def _audit_hal(hal: str) -> dict[str, list[dict[str, Any]]]:
     }
 
 
-def _audit_serial(serial: str) -> dict[str, list[dict[str, Any]]]:
-    owner_facts = _audit_private_owner(serial)
+def _audit_four_fan_admission(serial: str, airflow: str) -> None:
+    caller = _section(serial, "async fn admit_s19k_native_cooling(", "\n}", "native cooling admission")
+    _require_order(
+        " ".join(caller.split()),
+        (
+            "snapshot.available && snapshot.expected_channels == 4 && snapshot.readings.len() == 4",
+            "anyhow::ensure!( s19k_native_four_fan_rpm_admitted(&readings),",
+            "Ok(S19kNativeCoolingAdmission {",
+        ),
+        "native cooling caller",
+    )
     fan_helper = _section(
         serial,
         "fn s19k_native_four_fan_rpm_admitted(",
-        "\n#[allow(clippy::too_many_arguments)]",
+        "\n}",
         "native four-fan admission helper",
     )
-    _require_all(
-        fan_helper,
+    delegate = "dcentrald_silicon_profiles::s19k_nopic_admission::admit_bm1366_airflow(None, readings).is_ok()"
+    if fan_helper.partition("{")[2].strip() != delegate:
+        fail("native cooling owner must use the checked four-channel admission result")
+    _require_all(airflow, ("pub const BM1366_MIN_FAN_RPM: u32 = 2_000;",), "airflow RPM floor")
+    fan_law = _section(airflow, "pub fn admit_bm1366_airflow(", "\n}", "BM1366 fan admission")
+    _require_order(
+        " ".join(fan_law.split()),
         (
+            'if bm1366_cooling_rule(medium) != Bm1366CoolingRule::FourFans { return Err("BM1366 liquid cooling requires an external-loop owner and cutoff latch"); }',
+            'if readings.len() != 4 { return Err("BM1366 air cooling requires all four tach channels"); }',
             "let mut seen = [false; 4]",
-            "seen.get_mut(usize::from(channel))",
-            "if *slot || rpm < S19K_NATIVE_MIN_FAN_RPM",
+            "for &(channel, rpm) in readings",
+            ".get_mut(usize::from(channel))",
+            '.ok_or("BM1366 air cooling has an unknown tach channel")?',
+            'if *slot || rpm < BM1366_MIN_FAN_RPM { return Err("BM1366 air cooling requires four unique tachs at or above 2000 RPM"); }',
             "*slot = true",
-            "seen.into_iter().all(|present| present)",
+            "Ok(())",
         ),
         "native exact four-channel cooling admission",
     )
+    if fan_law.count("Ok(") != 1 or not fan_law.rstrip().endswith("Ok(())"):
+        fail("native exact four-channel cooling admission must succeed only after the loop")
+
+
+def _audit_serial(serial: str, airflow: str) -> dict[str, list[dict[str, Any]]]:
+    owner_facts = _audit_private_owner(serial)
+    _audit_four_fan_admission(serial, airflow)
     _require_all(
         serial,
         (
@@ -456,6 +482,10 @@ def _audit_serial(serial: str) -> dict[str, list[dict[str, Any]]]:
             'matches!(raw, Some("1"))',
             "const S19K_NATIVE_MIN_FAN_RPM: u32 = 2_000;",
             "const S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE: Duration = Duration::from_secs(5);",
+            "const S19K_NATIVE_PRE_TO_POWER_COMPLETE_MAX: Duration = Duration::from_secs(15);",
+            "cooling.max(thermal) <= now",
+            "now.duration_since(cooling.min(thermal)) <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE",
+            "s19k_native_observations_fresh(post_cooling, post_thermal, now)",
             "fn s19k_native_receipt_timeline_admitted(",
             "snapshot.available && snapshot.expected_channels == 4 && snapshot.readings.len() == 4",
             "s19k_native_four_fan_rpm_admitted(&readings)",
@@ -512,9 +542,11 @@ def _audit_serial(serial: str) -> dict[str, list[dict[str, Any]]]:
             "assert_all_resets_checked()",
             "shutdown raced native S19k reset assertion",
             "let voltage = f64::from(self.config.mining.voltage_mv) / 1000.0;",
+            "s19k_native_observations_fresh(pre_observed.0, pre_observed.1, Instant::now())",
             "psu_enable_operation.enable_psu_at_voltage(voltage)",
             "S19kNativeCoolingStage::PostPower",
             "shutdown raced native S19k powered cooling",
+            "s19k_native_observations_fresh(powered_observed.0, powered_observed.1, Instant::now())",
             "release_mapped_resets_checked(asserted, enable_receipt)",
             "S19kNativeCoolingStage::PostResetRelease",
             "S19kNativeColdStartOwner::join(",
@@ -575,6 +607,7 @@ def _audit_serial(serial: str) -> dict[str, list[dict[str, Any]]]:
         "identity": owner_facts,
         "cooling": [
             _fact(SERIAL_SOURCE, serial, "const S19K_NATIVE_MIN_FAN_RPM: u32 = 2_000;", "four-channel 2000 RPM floor"),
+            _fact(AIRFLOW_SOURCE, airflow, "if *slot || rpm < BM1366_MIN_FAN_RPM", "each distinct fan channel meets the RPM floor"),
             _fact(SERIAL_SOURCE, serial, "S19kNativeCoolingStage::PostResetRelease", "post-reset cooling recapture"),
         ],
         "watchdog": [
@@ -692,7 +725,7 @@ def audit_source_corpus(corpus: Mapping[str, bytes]) -> dict[str, Any]:
         ("s19k_native_identity::capture(&mapped, &service)",),
         "native identity startup integration",
     )
-    for name, facts in {**_audit_hal(hal), **_audit_serial(serial)}.items():
+    for name, facts in {**_audit_hal(hal), **_audit_serial(serial, text[AIRFLOW_SOURCE])}.items():
         capabilities[name]["evidence"].extend(facts)
     capabilities["identity"]["evidence"].insert(
         0,

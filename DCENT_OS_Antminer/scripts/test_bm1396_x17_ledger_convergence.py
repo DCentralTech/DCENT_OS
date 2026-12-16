@@ -32,7 +32,7 @@ EXPECTED_MODULES = {
     "bm1396_work",
     "bm1396_work_binding",
 }
-CURRENT_NATIVE_EXTENSIONS = {"bm1396_s17e_factory"}
+CURRENT_NATIVE_EXTENSIONS = {"bm1396_config", "bm1396_s17e_factory"}
 
 EXPECTED_TESTS = {
     "Windows: py -3 -m pytest -q test_x17_amtc_evidence.py --rootdir=. from tools/ (12/12 held corpus)",
@@ -57,8 +57,8 @@ class Bm1396X17LedgerConvergenceTests(unittest.TestCase):
     def test_ledger_tracks_every_bm1396_contract_module_exactly(self) -> None:
         source_modules = {path.stem for path in COMMON_SRC.glob("bm1396_*.rs")}
         # The archived ten-module acceptance is not rewritten to claim tests
-        # of the later S17e owner. Current source permits exactly that explicit
-        # extension; current admission and native-owner tests qualify its use.
+        # of the later S17e owner or its configuration module. Each explicit
+        # extension must also appear in the compiled module inventory below.
         self.assertEqual(source_modules, EXPECTED_MODULES | CURRENT_NATIVE_EXTENSIONS)
         self.assertEqual(set(self.entry["offline_contract_modules"]), EXPECTED_MODULES)
 

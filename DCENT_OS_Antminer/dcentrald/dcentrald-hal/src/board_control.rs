@@ -5,8 +5,7 @@
 //!   - Per-hashboard reset pins (HB0_RESET .. HB3_RESET)
 //!   - Plug-detect inputs (read via sysfs GPIO 902..905 on this platform — see
 //!     [`read_plug_detect`] for the FPGA-register path plus a sysfs fallback)
-//!   - PSU hardware-enable pin (PWR_CONTROL — belt-and-suspenders alongside
-//!     the PSU I2C driver's software-disable path)
+//!   - Readback of the PSU hardware-enable pin (PWR_CONTROL)
 //!   - PSU I2C bit-bang pinout (PWR_I2C2_SDA / PWR_I2C2_SCL) — the am2 PSU
 //!     I2C is routed through this IP and can be bit-banged when the kernel
 //!     AXI-IIC is in a bad state. This crate only exposes the register field
@@ -36,8 +35,7 @@
 //! This module therefore uses a **hybrid** approach:
 //!   - Read board-ID / fan-mode values from uio17 registers for diagnostics.
 //!   - Switch fan mode to C52 before commanding 0x10/0x14 PWM.
-//!   - Drive reset / plug-detect / PSU enable via sysfs GPIO (which is the
-//!     path BraiinsOS and the Zynq platform probe already use).
+//!   - Drive resets and read plug-detect / PWR_CONTROL via sysfs GPIO.
 //!
 //! ## SAFETY
 //!
@@ -45,7 +43,7 @@
 //! and HB*_RESET within the register are NOT live-probed yet. Until they are
 //! RE'd from the boser-openwrt source or captured via strace on a live
 //! BraiinsOS unit, this module intentionally keeps the reset / PSU-enable
-//! paths on sysfs GPIO. See the [`pulse_reset`] / [`psu_enable`] implementations.
+//! paths on sysfs GPIO. The PSU gate owner is [`crate::psu_gpio_gate::PsuGpioGate`].
 
 use std::fs;
 use std::num::NonZeroUsize;
@@ -233,7 +231,7 @@ fn am2_hb_reset_set_tri_enabled() -> bool {
 /// CONFIG_GPIO_CDEV OFF / only CONFIG_GPIO_SYSFS=y
 ///, so sysfs is the only viable path.
 /// PWR_CONTROL is gpio907 on the SEPARATE Zynq PS bank (e000a000), driven via
-/// sysfs by `psu_enable()`, so a sysfs write to gpio897..900 CANNOT clobber it —
+/// sysfs by the PSU gate owner, so a sysfs write to gpio897..900 CANNOT clobber it —
 /// the old gpio-901-clobber rationale (which motivated the devmem RMW
 /// workaround) is moot for the sysfs LOW→hold→HIGH PULSE bosminer does. DCENT
 /// historically drove reset via the devmem DATA RMW and a sysfs FORCE-HIGH
@@ -917,25 +915,7 @@ impl BoardControl {
         Ok(())
     }
 
-    /// Enable/disable the PSU via the hardware PWR_CONTROL pin (belt-and-suspenders).
-    ///
-    /// This is NOT a replacement for the PSU I2C driver's software-disable
-    /// path — it is a parallel hardware interlock that physically cuts the
-    /// PWM enable line if software has already misbehaved. Safe to call
-    /// alongside `psu.disable()` / `psu.enable()`.
-    pub fn psu_enable(&self, on: bool) -> Result<()> {
-        ensure_sysfs_gpio_exported(AM2_PSU_ENABLE_GPIO)?;
-        write_sysfs_gpio_direction(AM2_PSU_ENABLE_GPIO, "out")?;
-        write_sysfs_gpio_value(AM2_PSU_ENABLE_GPIO, on)?;
-        tracing::info!(
-            gpio = AM2_PSU_ENABLE_GPIO,
-            state = if on { "enabled" } else { "disabled" },
-            "am2 PSU PWR_CONTROL pin"
-        );
-        Ok(())
-    }
-
-    /// Read back the current PSU enable state (non-panicking).
+    /// Diagnostic GPIO value. A rail-cut receipt requires the checked gate owner.
     pub fn is_psu_enabled(&self) -> bool {
         read_sysfs_gpio(AM2_PSU_ENABLE_GPIO).unwrap_or(false)
     }
@@ -948,10 +928,22 @@ impl BoardControl {
 
 fn ensure_sysfs_gpio_exported(gpio: u32) -> Result<()> {
     let gpio_dir = format!("/sys/class/gpio/gpio{}", gpio);
+    let value_path = format!("{}/value", gpio_dir);
+    if Path::new(&value_path).exists() {
+        return Ok(());
+    }
     if !Path::new(&gpio_dir).exists() {
-        fs::write("/sys/class/gpio/export", format!("{}", gpio))
-            .map_err(|e| HalError::Platform(format!("export GPIO {}: {}", gpio, e)))?;
-        sleep(Duration::from_millis(50));
+        if let Err(e) = fs::write("/sys/class/gpio/export", format!("{}", gpio)) {
+            if !Path::new(&gpio_dir).exists() {
+                return Err(HalError::Platform(format!("export GPIO {}: {}", gpio, e)));
+            }
+        }
+    }
+    for _ in 0..25 {
+        if Path::new(&value_path).exists() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(2));
     }
     Ok(())
 }
@@ -968,6 +960,7 @@ fn write_sysfs_gpio_value(gpio: u32, high: bool) -> Result<()> {
 }
 
 fn read_sysfs_gpio(gpio: u32) -> Result<bool> {
+    ensure_sysfs_gpio_exported(gpio)?;
     let path = format!("/sys/class/gpio/gpio{}/value", gpio);
     let raw = fs::read_to_string(&path)
         .map_err(|e| HalError::Platform(format!("GPIO {} read: {}", gpio, e)))?;
@@ -1327,7 +1320,7 @@ fn hold_am2_resets_devmem(reset_bits_union: u32, hold_ms: u64) -> Result<()> {
 /// where `gpio = AM2_RESET_GPIOS[slot]`.
 ///
 /// Unlike the devmem RMW path, this needs no PWR_CONTROL preservation: PWR_CONTROL
-/// is gpio907 on the SEPARATE Zynq PS bank (e000a000), driven by `psu_enable()`,
+/// is gpio907 on the SEPARATE Zynq PS bank (e000a000), driven by the PSU gate owner,
 /// so a sysfs write to gpio897..900 cannot clobber it. The am2 kernel has
 /// CONFIG_GPIO_CDEV OFF / only CONFIG_GPIO_SYSFS=y, so sysfs is the only viable
 /// path.

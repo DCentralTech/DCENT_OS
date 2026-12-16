@@ -24,7 +24,7 @@ CLI:
   verify <lane-id>     fresh machine verification + receipt write; exits
                        0 verified, 1 failed checks, 2 dependency/unknown lane,
                        3 operator lane (fresh operator authorization required)
-  emit-agent-tasks     owner/reviewer task cards for dispatchable lanes plus
+  emit-lane-tasks     owner/reviewer task cards for dispatchable lanes plus
                        operator-gate cards, deterministic manifest order
 
 Verifier-contract path resolution (conservative, fail-closed):
@@ -69,7 +69,7 @@ DEFAULT_MANIFEST = (
 DEFAULT_EVIDENCE_DIR = ".universal-onramp-evidence"
 SCHEMA = "dcentos.antminer-universal-onramp/v1"
 STATUS_SCHEMA = "dcentos.antminer-universal-onramp-status/v1"
-WAVE_SCHEMA = "dcentos.antminer-universal-onramp-agent-wave/v1"
+WAVE_SCHEMA = "dcentos.antminer-universal-onramp-lane-wave/v1"
 MAX_MANIFEST_BYTES = 1_048_576
 MAX_RECEIPT_BYTES = 4_194_304
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -690,7 +690,7 @@ def _evidence_dir_name(manifest: Mapping[str, Any]) -> str:
     return _safe_repo_relative(raw, "evidence_root")
 
 
-def emit_agent_tasks(
+def emit_lane_tasks(
     manifest: Mapping[str, Any], report: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Deterministic owner/operator cards; grants no authority."""
@@ -732,7 +732,7 @@ def emit_agent_tasks(
         "schema": WAVE_SCHEMA,
         "campaign_id": report["campaign_id"],
         "manifest_sha256": report["manifest_sha256"],
-        "max_parallel_agents": 3,
+        "max_parallel_lanes": 3,
         "tasks": tasks,
         "operator_gates": operator_gates,
     }
@@ -798,7 +798,7 @@ def render_wave(wave: Mapping[str, Any]) -> str:
     lines = [
         f"campaign={wave['campaign_id']}",
         f"manifest_sha256={wave['manifest_sha256']}",
-        f"max_parallel_agents={wave['max_parallel_agents']}",
+        f"max_parallel_lanes={wave['max_parallel_lanes']}",
     ]
     for card in wave["tasks"]:
         lines.append(
@@ -835,7 +835,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"{DEFAULT_EVIDENCE_DIR}/ by default)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for command in ("status", "verify", "emit-agent-tasks"):
+    for command in ("status", "verify", "emit-lane-tasks"):
         child = subparsers.add_parser(command)
         child.add_argument("--json", action="store_true")
         if command == "verify":
@@ -878,8 +878,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, WorkflowError) as error:
         print(f"UNIVERSAL_ONRAMP_REFUSED: {error}", file=sys.stderr)
         return 1
-    if args.command == "emit-agent-tasks":
-        output = emit_agent_tasks(manifest, report)
+    if args.command == "emit-lane-tasks":
+        output = emit_lane_tasks(manifest, report)
         if args.json:
             sys.stdout.buffer.write(canonical_json(output))
         else:

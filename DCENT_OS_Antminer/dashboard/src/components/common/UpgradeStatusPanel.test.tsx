@@ -109,6 +109,24 @@ describe('persistent update progress', () => {
     expect(query).toHaveBeenCalledTimes(calls);
   });
 
+  it('ends tracking when the exact update falls back to the previous slot', async () => {
+    rememberUpdateJob(receipt);
+    query.mockResolvedValueOnce(status([{ ...job, state: 'reboot_pending', exit_code: 0 }]))
+      .mockResolvedValueOnce(status([{ ...job, state: 'boot_rolled_back', boot_verified: true }]))
+      .mockResolvedValue(status([{ ...job, state: 'boot_rolled_back', exit_code: 0 }]));
+    await mount();
+    await poll();
+    expect(screen.queryByText('Update rolled back')).toBeNull();
+    await poll();
+    expect(screen.getByText('Update rolled back')).toBeTruthy();
+    expect(screen.getByText('The miner is running its previous firmware slot.')).toBeTruthy();
+    expect(screen.queryByText('Update complete')).toBeNull();
+    expect(screen.queryByText('Installer exit code: 0')).toBeNull();
+    const calls = query.mock.calls.length;
+    await poll();
+    expect(query).toHaveBeenCalledTimes(calls);
+  });
+
   it('does not overlap status requests when the miner responds slowly', async () => {
     rememberUpdateJob(receipt);
     let finish!: (value: SystemUpgradeStatusResponse) => void;

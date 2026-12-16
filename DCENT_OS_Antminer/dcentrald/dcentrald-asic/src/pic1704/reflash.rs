@@ -34,13 +34,14 @@
 /// Which PIC1704 reflash wire protocol to use against the bricked PIC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pic1704Protocol {
-    /// Ghidra-extracted stock bmminer protocol (W15.B PRIMARY).
+    /// Ghidra-extracted stock bmminer protocol (W15.B PRIMARY; envelope
+    /// corrected 2026-10-11 by lane E7).
     ///
     /// Wire characteristics:
-    /// - Magic byte `0x55` first
+    /// - Framed `55 AA | LEN | CMD | payload | CK16-BE` envelope
     /// - 8-byte SEEK + 6-byte ERASE + 22-byte WRITE phase 1 + 6-byte
     ///   WRITE phase 2
-    /// - Additive-sum checksum (NOT CRC)
+    /// - Additive-sum 16-bit BE checksum over LEN+CMD+payload (NOT CRC)
     /// - Two-phase write (data + commit)
     /// - 300 ms inter-phase wait
     /// - ACK signatures: `[0x01,0x01]` SEEK / `[0x04,0x01]` ERASE /

@@ -1,0 +1,8 @@
+board:am2-s19j
+env:firmware=1
+env:bootslot=2
+mtd:dev: size erasesize name
+mtd:mtd0: 00800000 00020000 "boot"
+mtd:mtd4: 00080000 00020000 "uboot_env"
+mtd:mtd7: 03900000 00020000 "firmware1"
+mtd:mtd8: 03900000 00020000 "firmware2"

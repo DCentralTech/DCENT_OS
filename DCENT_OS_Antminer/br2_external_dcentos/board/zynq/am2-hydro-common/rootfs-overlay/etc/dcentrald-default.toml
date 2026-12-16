@@ -1,0 +1,86 @@
+# DCENTos Mining Daemon Configuration — Zynq-7007S Hydro Family Default
+# D-Central Technologies — am2-hydro-common
+#
+# Installed to /etc/dcentrald.toml by board/zynq/am2-hydro-common/post-build.sh
+# with per-SKU voltage_mv and frequency_mhz stamped for each of the 14 Zynq
+# Hydro defconfigs.
+#
+# Override order: /data/dcentrald.toml > /etc/dcentrald.toml
+
+[general]
+hostname = "dcentos-hydro"
+log_level = "info"
+
+[pool]
+protocol = "sv1"
+url = ""
+worker = ""
+password = "d=1"
+
+[mining]
+enabled = true
+frequency_mhz = 500
+voltage_mv = 19600
+suggest_difficulty = 8192
+passthrough = false
+version_rolling = true
+
+[power]
+mode = "bypass"
+target_watts = 0
+
+[thermal]
+target_temp_c = 55
+hot_temp_c = 70
+dangerous_temp_c = 85
+fan_min_pwm = 10
+fan_max_pwm = 30
+fan_idle_pwm = 10
+
+[thermal.hydro]
+enabled = true
+acknowledge_air_cooled_override = false
+feed_stale_ticks = 3
+
+[thermal.hydro.bounds]
+min_water_c = 5
+max_water_c = 60
+max_inlet_outlet_delta_c = 20
+max_age_ticks = 10
+
+[api]
+cgminer_port = 4028
+http_port = 8080
+websocket = true
+cgminer_bind_lan = true
+cgminer_lan_writes = false
+metrics_require_auth = true
+
+[donation]
+enabled = false
+percent = 0.0
+pool_url = "stratum+tcp://pool.d-central.tech:3333"
+worker = "DungeonMaster"
+password = "x"
+fallback_enabled = true
+fallback_pool_url = "stratum+tcp://stratum.braiins.com:3333"
+fallback_worker = "DungeonMaster"
+fallback_password = "x"
+cycle_duration_s = 3600
+
+[job_declaration]
+enabled = false
+
+[watchdog]
+enabled = true
+kick_interval_s = 5
+
+[hash_on_disconnect]
+enabled = false
+
+[mode]
+active = "standard"
+
+[autotuner]
+enabled = false
+preset = "balanced_home"

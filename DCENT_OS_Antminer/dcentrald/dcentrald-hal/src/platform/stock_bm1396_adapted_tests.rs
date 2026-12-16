@@ -39,7 +39,12 @@ fn queue_temperature(hw: &PreparationHardware, raw: u8) {
     hw.queue_words(&words);
 }
 async fn wait_gate(gate: &ReadBlock) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // Measured on the 2.0 GHz production host (cargo -j2, 2026-11-01): the
+    // three-chain adapted startup reaches its completion gate in 2.38-2.78 s
+    // and was observed exceeding 3 s under load, so a 3 s cap left <0.5 s
+    // headroom and flaked. 10 s keeps ~3.5x margin over the measured worst
+    // case while still bounding a genuinely never-entered gate promptly.
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !gate.entered.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

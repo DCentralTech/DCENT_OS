@@ -14,11 +14,7 @@
 //!   - `GET /api/history/audit` reads the in-memory ring ONLY (256 entries,
 //!     LOST on reboot).
 //!
-//! The W8 parity gap (DCENT ❌ persistent audit log vs LuxOS ✅) was that the
-//! reboot-surviving file was *written but never readable through the API*. After
-//! a reboot the ring is empty, so operators and fleet tools could not see what
-//! happened before the reboot. LuxOS exposes `/luxor/audit.json`; we now expose
-//! the equivalent.
+//! Before this API, the log file survived reboot but only the in-memory ring could be queried.
 //!
 //! This module adds the missing read-back:
 //!   - `GET /api/audit-log?offset=N&limit=M` — paginated (newest-first),

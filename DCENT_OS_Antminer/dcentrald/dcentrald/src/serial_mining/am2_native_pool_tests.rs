@@ -111,6 +111,7 @@ async fn am2_s19j_distinct_native_init_work_nonce_independent_pool() {
             let entry = WorkEntry {
                 generation: 1,
                 work_generation: work.work_generation,
+                pool_target_difficulty: work.pool_target_difficulty,
                 job_id: work.job_id,
                 extranonce2: work.extranonce2,
                 ntime: work.ntime,
@@ -155,6 +156,7 @@ async fn am2_s19j_distinct_native_init_work_nonce_independent_pool() {
                     share_tx
                         .send(dcentrald_stratum::types::ValidShare {
                             work_generation: entry.work_generation,
+                            pool_target_difficulty: entry.pool_target_difficulty,
                             worker_name: worker.clone(),
                             job_id: entry.job_id,
                             extranonce2: entry.extranonce2,
@@ -209,4 +211,74 @@ async fn am2_s19j_missing_assigned_chip_refuses_native_work() {
     assert!(initialized.is_err());
     assert_eq!(ready.load(Ordering::Acquire), 0);
     assert!(peer.work_frames().is_empty());
+}
+
+#[test]
+fn am2_serial_job_mask_updates_chip_without_host_reroll() {
+    // WP-22: On AM2 serial BM1362 routes, negotiated mask updates program
+    // chip register 0xA4 (3x triple writes) ahead of work while keeping the
+    // transmitted base header unrolled (host WorkBuilder mask = 0) and
+    // reconstructing the returned rolled version on RX.
+    let queue: Mutex<VecDeque<SerialQueuedTx>> = Mutex::new(VecDeque::new());
+    let mut applied: Option<u32> = None;
+
+    for (mask, expected_reg) in [
+        (0x1FFF_E000u32, 0x9000_FFFFu32),
+        (0x0000_2000u32, 0x9000_0001u32),
+        (0x0000_0000u32, 0x9000_0000u32),
+    ] {
+        let reg = serial_enqueue_version_mask_transition(
+            &queue,
+            &mut applied,
+            0x1362,
+            false,
+            false,
+            mask,
+        );
+        assert_eq!(reg, Some(expected_reg));
+        let mut q = queue.lock().unwrap();
+        assert_eq!(q.len(), 3, "BM1362 serial uses triple 0xA4 broadcast");
+        while let Some(item) = q.pop_front() {
+            assert_eq!(
+                serial_decode_version_mask_queue_frame(&item.frame),
+                Some(expected_reg)
+            );
+        }
+    }
+
+    // Host builder keeps base version unrolled (mask 0); RX reconstructs the
+    // chip's returned version bits and pool admission checks wire expressibility.
+    let entry = WorkEntry {
+        generation: 1,
+        work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+        pool_target_difficulty: 1.0,
+        job_id: "am2-mask-test".into(),
+        extranonce2: "00000000".into(),
+        ntime: 0x495f_ab29,
+        nbits: 0x1d00_ffff,
+        version: 0x2000_0000,
+        version_mask: 0x0000_2000,
+        share_target: [0xff; 32],
+        prev_block_hash: [0u8; 32],
+        merkle_root: [0u8; 32],
+    };
+    let tx_frame = serial_full_header_work(
+        0,
+        entry.version,
+        entry.nbits,
+        entry.ntime,
+        &entry.merkle_root,
+        &entry.prev_block_hash,
+    );
+    assert_eq!(
+        u32::from_le_bytes(tx_frame[80..84].try_into().unwrap()),
+        0x2000_0000,
+        "AM2 serial TX must keep base version unrolled"
+    );
+    assert_eq!(
+        serial_rolled_version(&entry, 0x0001, false, 0, false),
+        Some(0x2000_2000)
+    );
+    assert!(serial_version_wire_expressible(&entry, 0x2000_2000));
+    assert!(!serial_version_wire_expressible(&entry, 0x2000_4000));
 }

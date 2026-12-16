@@ -17,7 +17,7 @@ export function TaskHandoffBanner({
   }
 
   const returnLabel = taskHandoff.returnLabel
-    ?? (taskHandoff.fromMode === 'heater' ? 'Back to Heat view' : 'Return');
+    ?? (taskHandoff.fromMode === 'heater' ? 'Back to Heating view' : 'Return');
 
   return (
     <div style={{

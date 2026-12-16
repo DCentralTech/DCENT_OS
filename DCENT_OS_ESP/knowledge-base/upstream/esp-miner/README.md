@@ -15,3 +15,5 @@ Update this fixture only by copying the upstream file from a named ESP-Miner
 commit and recording the new commit metadata here and in
 `fixture_manifest.json`. CI must validate this local fixture without live
 network fetches; operators do the upstream comparison before public ESP release.
+
+[Support DCENT_OS](https://d-central.tech/fund/)

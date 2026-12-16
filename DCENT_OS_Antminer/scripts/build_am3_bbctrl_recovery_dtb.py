@@ -91,12 +91,18 @@ def compare(donor: bytes, recovery: bytes) -> dict:
     for key, value in source[nand].items():
         if key in ("ti,elm-id", "phandle", "linux,phandle"):
             continue
-        expected = b"" if key in bools else value
+        if key == "reg":
+            if value != bytes(12):
+                raise ValueError("exact legacy donor NAND zero-length I/O reg required")
+            expected = struct.pack(">III", 0, 0, 4)
+        else:
+            expected = b"" if key in bools else value
         if result[nand].get(key) != expected:
             raise ValueError("recovery NAND source property differs: "+key)
         if value != expected:
             changes.append({"property": nand+":"+key, "before": value.hex(), "after": expected.hex(),
-                            "reason": "normalize presence-only boolean for current DT binding"})
+                            "reason": ("normalize legacy zero-length NAND I/O resource to four bytes for Linux5.4"
+                                       if key == "reg" else "normalize presence-only boolean for current DT binding")})
     old_parts = {props["label"]: props for path, props in source.items()
                  if path.startswith(nand+"/") and "label" in props}
     new_parts = {props["label"]: props for path, props in result.items()

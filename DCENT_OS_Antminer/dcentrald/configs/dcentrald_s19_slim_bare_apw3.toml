@@ -1,0 +1,174 @@
+# DCENT_OS dcentrald config — S19 Slim Edition fleet seed, BARE-APW3
+# (LOKI-L1, 2026-11-05 —
+# LOKI-SOFTWARE-MODE-AUDIT.md §5 Wave L1).
+#
+# The software-only fixed-voltage fleet posture in ONE seed: a modded APW3
+# (pot-set ~12.8 V output) with NO Loki Kit — `psu_override` baked ON with
+# the typed `psu_hardware_variant = "bare-apw3"` declaration plus the
+# `no_smbus_peer = true` probe hard-skip the LOKI-L1 validate() interlock
+# requires. A unit booted from this seed can never silently sit at the
+# refusal-to-mine smart-APW default, and the am2 hybrid Phase 0 emits ZERO
+# PSU SMBus bytes (PWR_CONTROL assert + jig-faithful settle only).
+#
+# Fleet facts this seed encodes (
+# BITCOIN_HACKER_DATASET.md:571, D-Central Space Heater editions):
+#   - "S19 Loki (2 boards) | ~1400W | 110V: Yes (underclocked) | reduced
+#     noise" — this seed is that class, minus the Loki Kit.
+#   - 110 V home circuits => max_watts = 1400 (the dataset row's ceiling).
+#   - Home posture: fan_max_pwm = 30 ( /
+#      — never raise without explicit user mode
+#     override), hash cut before noise, autotuner OFF until the LOKI-L3
+#     fixed-rail law is adjudicated on this class.
+#
+# Chip/control-board identity HONESTY (audit §4.2/§6.1): the proven
+# Loki-fleet members (.25/.109) are XIL S19j Pro on the am2 Zynq control
+# board, BM1362, and the Slim class is EXPECTED to be the same board class
+# (the Loki Mod is a PSU config, not a control-board variant —
+# ). The FIRST unit's
+# chip identity (BM1362 vs BM1398) is a Wave-L5 bench item: confirm before
+# fleet rollout. This seed carries the proven am2/BM1362 profile values.
+#
+# Bring-up sequencing (mirrors the proven .109 plan): chain 1 (/dev/ttyS1)
+# first; add board 3 (/dev/ttyS3, fpga_chain_base 0x43C30000) only after
+# the first fleet unit's accepted-share proof.
+#
+# Schema: only keys that exist in dcentrald/src/config.rs serde structs.
+
+[general]
+hostname = "dcentos-s19-slim"
+log_level = "info"
+
+[pool]
+# Set per unit at commissioning (wizard) — the seed ships the same fast
+# feedback pool the .25/.109 proofs used.
+url = "stratum+tcp://public-pool.io:21496"
+worker = "SET-ME.s19-slim"
+password = "x"
+protocol = "sv1"
+
+[mining]
+am2_reset_hold_ms = 4000
+enabled = true
+
+# Underclocked 110 V posture per the dataset row (the Loki variant's
+# "underclocked" qualifier). The autotuner stays OFF (see [autotuner]) so
+# this is the fixed commissioning frequency until the LOKI-L3 fixed-rail
+# law is adjudicated on this class.
+frequency_mhz = 525
+am2_pll_ramp = false
+
+# Home/lab safety guard: force PWR_CONTROL low if the FPGA never returns a
+# nonce after first work dispatch (prevents overnight PWR-high stalls).
+am2_no_nonce_timeout_s = 90
+
+# PER-CHAIN target (mV) the hashboard dsPIC regulates to — NOT the PSU
+# rail. On the ~12.8 V fixed rail the per-board buck saturates near
+# ~12.5 V (EE-LOKI-003 INFO: the 13.7 V target is electrically
+# unachievable there; chips run fine — bosminer mines 37 TH/s at that
+# rail on .25 [LIVE]). Keep the constant + document (EE recommendation).
+voltage_mv = 13700
+
+suggest_difficulty = 256
+
+# Cold-boot init path over the chain UART (NOT passthrough — proven on the
+# am2 class; passthrough post-bosminer produces zero RX).
+passthrough = false
+version_rolling = false
+
+# Chain 1 first (see bring-up note in the header).
+serial_device = "/dev/ttyS1"
+serial_chip_count = 126
+serial_chip_type = "BM1362"
+
+fpga_chain_base = "0x43C00000"
+fpga_chain_id = 1
+
+# Force the BM1362 MinerProfile, bypassing chip auto-detect.
+model = "s19jpro"
+
+skip_fifo_reset = false
+skip_board_temp = false
+
+[power]
+# The daemon-path PSU bypass stays off; the am2 hybrid path uses
+# [power.psu_override] (below).
+psu_bypass = false
+
+# "S19 Loki (2 boards) ~1400W, 110V: Yes (underclocked)" — the dataset
+# row's ceiling, enforced conservatively (estimate-only on a fixed rail).
+max_watts = 1400
+
+circuit_capacity_watts = 1440
+circuit_voltage_v = 120
+circuit_amperage_a = 12
+
+# --- PSU OVERRIDE (software-only, LOKI-L1 fleet default) --------------------
+# The modded APW3 with NO Loki Kit. enabled + the typed variant + the
+# no_smbus_peer probe hard-skip are the FULL software-only posture —
+# validate() refuses this block with any of the three missing or
+# contradictory (the LOKI-L1 interlock).
+[power.psu_override]
+enabled = true
+model = "APW3"
+voltage_v = 12.8
+no_smbus_peer = true
+psu_hardware_variant = "bare-apw3"
+
+[psu]
+# The smart-APW12 rail target is UNUSED on the override branch; aligned to
+# the declared rail so the EE-LOKI-002 conflict warning stays quiet and a
+# future fallback boots coherently. The whole block is bypassed (no
+# APW121215a is ever opened under psu_override + no_smbus_peer).
+voltage_mv = 12800
+heartbeat_hz = 1
+watchdog_enabled = true
+i2c_address = 0x10
+transport = "gpio_bitbang"
+# PWR_CONTROL (gpio907) — the APW3 output enable is wired through it on a
+# Loki-modded chassis exactly like the stock APW12 was (psu_bypass_gate.rs).
+pwr_control_gpio = "gpio:907"
+
+[thermal]
+target_temp_c = 60
+hot_temp_c = 70
+dangerous_temp_c = 80
+
+# Home-mining fan ceiling — NEVER raise above 30 without an explicit user
+# mode override ( / ).
+fan_min_pwm = 10
+fan_max_pwm = 30
+fan_idle_pwm = 10
+
+pid_interval_s = 2.0
+hysteresis_c = 3
+
+[api]
+cgminer_port = 4028
+http_port = 8080
+websocket = true
+cgminer_bind_lan = false
+metrics_require_auth = true
+
+[donation]
+# 0% default posture: donation is opt-in everywhere.
+enabled = false
+
+[watchdog]
+enabled = false
+
+[mode]
+active = "standard"
+
+[autotuner]
+# OFF until the LOKI-L3 fixed-rail law (frequency-only V/F) is adjudicated
+# on this class — bouncing SetVoltage on the fixed rail is harmful-useless
+# (the dsPIC setpoint saturates; EE-LOKI-003). The tuner is not wired on
+# the am2 hybrid path today (audit §2.4 bounded negative).
+enabled = false
+
+[led]
+enabled = false
+heartbeat_on_ms = 100
+heartbeat_off_ms = 900
+flash_on_accepted_share = true
+flash_on_rejected_share = true

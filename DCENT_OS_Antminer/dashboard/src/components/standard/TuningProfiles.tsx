@@ -1,90 +1,153 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../../api/client';
+import { autotunerApi, type AutoTunerModeRequest } from '../../api/autotuner';
 import { useMinerStore } from '../../store/miner';
 import { ActionButton } from '../common/ActionButton';
 import { formatFrequency, formatVoltage, voltageToPic } from '../../utils/format';
+import { getLiveWallWatts } from '../../utils/power';
 import type { MinerTypeResponse } from '../../api/types';
 
-interface ProfileDef {
-  id: string;
-  name: string;
+type UniversalProfileId =
+  | 'quiet_heater'
+  | 'eco'
+  | 'balanced'
+  | 'overclock'
+  | 'immersion'
+  | 'hydro'
+  | 'custom';
+
+interface ProfileBlade {
+  id: Exclude<UniversalProfileId, 'custom'>;
+  label: string;
+  tag: string;
   description: string;
-  freq: number;
-  voltage: number; // Board voltage in mV (e.g., 8000 = 8.0V)
-  powerEst: string;
-  efficiencyEst: string;
-  hashrateEst: string;
-  icon: string;
+  freqFrac: number;
+  voltFrac: number;
+  fanMode: 'quiet' | 'balanced' | 'performance' | 'immersion' | 'hydro';
+  targetTempC: number;
+  maxFanPwm: number;
 }
 
-// S9 BM1387 preset tuning profiles. Estimates below are preset expectations, not live telemetry.
-// PIC voltage formula: voltage_V = (1608.420446 - pic_val) / 170.423497
-const PRESET_PROFILES: ProfileDef[] = [
+const UNIVERSAL_BLADES: ProfileBlade[] = [
   {
-    id: 'whisper',
-    name: 'Low Power',
-    description: 'Space heater mode. Minimal power draw with a home fan-cap request; verify noise from RPM.',
-    freq: 400, voltage: 7500,
-    powerEst: '~200W', efficiencyEst: '~105 J/TH', hashrateEst: '~6 TH/s',
-    icon: '\u{1F56A}', // candle
+    id: 'quiet_heater',
+    label: 'QUIET / HEATER',
+    tag: 'HOME CAP',
+    description: 'Cut-hash-before-noise thermal ceiling (PWM <= 30%) tuned for living-space heat.',
+    freqFrac: 0.25,
+    voltFrac: 0.2,
+    fanMode: 'quiet',
+    targetTempC: 58,
+    maxFanPwm: 30,
   },
   {
     id: 'eco',
-    name: 'Eco',
-    description: 'Best efficiency. 475 MHz @ 7.8V — community sweet spot for W/TH.',
-    freq: 475, voltage: 7800,
-    powerEst: '~300W', efficiencyEst: '~80 J/TH', hashrateEst: '~9 TH/s',
-    icon: '\u{1F343}', // leaf
+    label: 'ECO',
+    tag: 'LOW J/TH',
+    description: 'Targets minimum joules per terahash inside the detected silicon PVT envelope.',
+    freqFrac: 0.45,
+    voltFrac: 0.35,
+    fanMode: 'quiet',
+    targetTempC: 60,
+    maxFanPwm: 45,
   },
   {
     id: 'balanced',
-    name: 'Balanced',
-    description: 'Good hashrate with reasonable power. 550 MHz @ 8.5V.',
-    freq: 550, voltage: 8500,
-    powerEst: '~800W', efficiencyEst: '~70 J/TH', hashrateEst: '~11.5 TH/s',
-    icon: '\u2696', // balance scale
+    label: 'BALANCED',
+    tag: 'STOCK CLASS',
+    description: 'Nominal steady-state frequency and rail voltage with balanced acoustic headroom.',
+    freqFrac: 0.65,
+    voltFrac: 0.55,
+    fanMode: 'balanced',
+    targetTempC: 62,
+    maxFanPwm: 65,
   },
   {
-    id: 'performance',
-    name: 'Performance',
-    description: 'Stock-like hashrate. 650 MHz @ 9.0V. Needs good cooling and 240V PSU.',
-    freq: 650, voltage: 9000,
-    powerEst: '~1,350W', efficiencyEst: '~100 J/TH', hashrateEst: '~13.5 TH/s',
-    icon: '\u26A1', // lightning
+    id: 'overclock',
+    label: 'OVERCLOCK',
+    tag: 'CIRCUIT CAP',
+    description: 'Upper PVT-clamped hashrate envelope. Requires adequate PSU and high airflow.',
+    freqFrac: 0.92,
+    voltFrac: 0.85,
+    fanMode: 'performance',
+    targetTempC: 66,
+    maxFanPwm: 95,
   },
   {
-    id: 'custom',
-    name: 'Custom',
-    description: 'Per-chain frequency and voltage control. For advanced users.',
-    freq: 500, voltage: 8000,
-    powerEst: 'Varies', efficiencyEst: 'Varies', hashrateEst: 'Varies',
-    icon: '\u2699', // gear
+    id: 'immersion',
+    label: 'IMMERSION',
+    tag: 'DIELECTRIC',
+    description: 'Single-phase dielectric bath posture: fan-tach fault bypass and elevated liquid ceiling.',
+    freqFrac: 0.82,
+    voltFrac: 0.72,
+    fanMode: 'immersion',
+    targetTempC: 72,
+    maxFanPwm: 0,
+  },
+  {
+    id: 'hydro',
+    label: 'HYDRO',
+    tag: 'LIQUID LOOP',
+    description: 'Closed-loop waterplate cooling with inlet/outlet delta-T guard and radiator fan target.',
+    freqFrac: 0.88,
+    voltFrac: 0.78,
+    fanMode: 'hydro',
+    targetTempC: 68,
+    maxFanPwm: 50,
   },
 ];
+
+function BladeIcon({ id }: { id: ProfileBlade['id'] }) {
+  const props = { width: 18, height: 18, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, 'aria-hidden': true as const };
+  switch (id) {
+    case 'quiet_heater':
+      return <svg {...props}><path d="M10 3c2 2.4 3 4.3 3 6.5a3 3 0 11-6 0c0-2.2 1-4.1 3-6.5z" /><path d="M4 16h12" /></svg>;
+    case 'eco':
+      return <svg {...props}><path d="M4 15c0-6 5-10 12-11-1 7-5 11-11 11H4z" /><path d="M4 15l6-6" /></svg>;
+    case 'balanced':
+      return <svg {...props}><path d="M10 3v14M4 7h12M6 7l-2 5h4l-2-5zM14 7l-2 5h4l-2-5z" /></svg>;
+    case 'overclock':
+      return <svg {...props}><path d="M11 2L4 11h5l-1 7 8-10h-5l0-6z" /></svg>;
+    case 'immersion':
+      return <svg {...props}><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M3 9c2.5-1.5 4.5 1.5 7 0s4.5 1.5 7 0" /></svg>;
+    case 'hydro':
+      return <svg {...props}><path d="M10 2.5C7 6.5 5 9 5 12a5 5 0 0010 0c0-3-2-5.5-5-9.5z" /><path d="M8 12.5a2 2 0 002 2" /></svg>;
+  }
+}
+
+function clampToStep(val: number, min: number, max: number, step: number): number {
+  const clamped = Math.max(min, Math.min(max, val));
+  return Math.round(clamped / step) * step;
+}
 
 export function TuningProfiles() {
   const status = useMinerStore(s => s.status);
   const addAlert = useMinerStore(s => s.addAlert);
   const chains = status?.chains ?? [];
 
-  const [activeProfile, setActiveProfile] = useState('balanced');
-  const [pendingProfile, setPendingProfile] = useState<string | null>(null);
-  // Capture the REAL chain id alongside the slider values so applyCustom can
-  // address the correct chain (STD-A-04) instead of the S9-only literal i+6.
+  const [activeProfile, setActiveProfile] = useState<UniversalProfileId>('balanced');
+  const [pendingProfile, setPendingProfile] = useState<ProfileBlade['id'] | null>(null);
+  const [applying, setApplying] = useState(false);
   const [customChains, setCustomChains] = useState<{ id: number; freq: number; voltage: number }[]>([]);
-
-  // W13.D2 — fetch the SKU PVT envelope so we can gate the voltage slider
-  // (single-voltage VRM SKUs) and the per-chain inputs (mix_levels SKUs).
   const [miner, setMiner] = useState<MinerTypeResponse | null>(null);
+  const [supportedCoolingModes, setSupportedCoolingModes] = useState<string[]>([]);
+  const [envelopeError, setEnvelopeError] = useState<string | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     api.getMinerType()
       .then(r => { if (!cancelled) setMiner(r); })
       .catch(() => { if (!cancelled) setMiner(null); });
+    api.getCoolingModes()
+      .then(r => {
+        if (!cancelled && Array.isArray(r?.cooling_modes)) {
+          setSupportedCoolingModes(r.cooling_modes.map(m => String(m.mode).toLowerCase()));
+        }
+      })
+      .catch(() => { /* optional taxonomy */ });
     return () => { cancelled = true; };
   }, []);
 
-  // Initialize custom chain values from current status
   useEffect(() => {
     if (chains.length > 0 && customChains.length === 0) {
       setCustomChains(chains.map(c => ({
@@ -93,28 +156,10 @@ export function TuningProfiles() {
         voltage: c.voltage_mv,
       })));
     }
-  }, [chains]);
+  }, [chains, customChains.length]);
 
-  // On a positively-detected non-BM1387 SKU, force the per-chain Custom view
-  // (the S9 presets do not apply). Runs once the SKU is known.
-  useEffect(() => {
-    const asic = miner?.asic ?? null;
-    if (asic != null && !/1387/.test(asic)) {
-      setActiveProfile('custom');
-      setPendingProfile(null);
-    }
-  }, [miner]);
-
-  // The PRESET_PROFILES are S9 / BM1387-specific (200–650 MHz, 7.5–9.0V).
-  // On a positively-detected non-BM1387 SKU those freq/voltage targets are
-  // wrong (and potentially unsafe), so suppress the presets and steer the
-  // operator to the per-chain Custom path (which respects the live PVT
-  // envelope). When the SKU is unknown (null miner / older daemon) we keep the
-  // historical S9 preset behaviour to avoid regressing the S9 case.
   const detectedAsic = miner?.asic ?? null;
   const isS9PresetSku = detectedAsic == null || /1387/.test(detectedAsic);
-
-  // PVT envelope flags. Default to false / null when the SKU is unknown.
   const voltageFixed = !!miner?.voltage_fixed;
   const mixLevelsSupported = !!miner?.mix_levels_supported;
   const pvtFreqMin = miner?.pvt_freq_min_mhz ?? 0;
@@ -122,64 +167,94 @@ export function TuningProfiles() {
   const pvtVoltMin = miner?.pvt_voltage_min_mv ?? 0;
   const pvtVoltMax = miner?.pvt_voltage_max_mv ?? 0;
   const haveEnvelope = pvtFreqMin > 0 && pvtFreqMax > 0;
-  const [envelopeError, setEnvelopeError] = useState<string | null>(null);
 
-  const requestProfile = (profileId: string) => {
-    if (profileId === 'custom') {
-      setActiveProfile('custom');
-      setPendingProfile(null);
-      return;
-    }
-    setPendingProfile(profileId);
-  };
+  const effFreqMin = haveEnvelope ? pvtFreqMin : 400;
+  const effFreqMax = haveEnvelope ? pvtFreqMax : 650;
+  const effVoltMin = haveEnvelope && pvtVoltMin > 0 ? pvtVoltMin : 7500;
+  const effVoltMax = haveEnvelope && pvtVoltMax > 0 ? pvtVoltMax : 9100;
+
+  const computedBlades = useMemo(() => UNIVERSAL_BLADES.map(b => {
+    const freq = clampToStep(effFreqMin + (effFreqMax - effFreqMin) * b.freqFrac, effFreqMin, effFreqMax, 5);
+    const voltage = voltageFixed
+      ? effVoltMin
+      : clampToStep(effVoltMin + (effVoltMax - effVoltMin) * b.voltFrac, effVoltMin, effVoltMax, 50);
+    return { ...b, freq, voltage };
+  }), [effFreqMin, effFreqMax, effVoltMin, effVoltMax, voltageFixed]);
 
   const confirmProfile = async () => {
     if (!pendingProfile) return;
-    const profileId = pendingProfile;
+    const blade = computedBlades.find(b => b.id === pendingProfile);
+    if (!blade) return;
+    setApplying(true);
     setPendingProfile(null);
-    setActiveProfile(profileId);
+    setActiveProfile(blade.id);
 
-    const profile = PRESET_PROFILES.find(p => p.id === profileId)!;
-    const fanMode = profileId === 'whisper' || profileId === 'eco' ? 'quiet'
-      : profileId === 'performance' ? 'performance' : 'balanced';
+    const actions: string[] = [];
+    const warnings: string[] = [];
 
+    // 1. Save to daemon profile library
     try {
       await api.saveProfile({
-        name: profileId,
-        frequency_mhz: profile.freq,
-        voltage_mv: profile.voltage,
-        fan_mode: fanMode,
+        name: blade.id,
+        frequency_mhz: blade.freq,
+        voltage_mv: blade.voltage,
+        fan_mode: blade.fanMode,
       });
-      // Honest copy: POST /api/profiles saves to the tuning profile library; it
-      // does not itself push freq/voltage to the chips (the daemon boots from
-      // dcentrald.toml, not the library). Custom apply uses /api/debug/chip/*.
-      addAlert('info', `Saved ${profile.name} profile (${profile.freq} MHz @ ${(profile.voltage / 1000).toFixed(1)}V) to the tuning library.`);
+      actions.push('profile saved');
     } catch {
-      addAlert('warning', 'Failed to apply tuning profile');
+      warnings.push('profile library save failed');
     }
-  };
 
-  const cancelProfile = () => {
-    setPendingProfile(null);
+    // 2. Dispatch live autotuner intent via PUT /api/autotuner/active
+    const tunerReq: AutoTunerModeRequest = blade.id === 'quiet_heater'
+      ? { mode: 'heater', btu_h: Math.round((status?.power?.btu_h ?? 2500)) }
+      : blade.id === 'eco'
+        ? { mode: 'efficiency' }
+        : blade.id === 'overclock'
+          ? { mode: 'performance' }
+          : { mode: 'manual', freq_mhz: blade.freq, voltage_mv: blade.voltage };
+    try {
+      await autotunerApi.setMode(tunerReq);
+      actions.push(`tuner=${tunerReq.mode}`);
+    } catch {
+      warnings.push('tuner mode stayed unchanged (check autotuner state)');
+    }
+
+    // 3. Persist thermal/cooling target when Immersion/Hydro/Quiet selected
+    if (blade.id === 'immersion' || blade.id === 'hydro' || blade.id === 'quiet_heater') {
+      try {
+        await api.updateConfig({
+          thermal: {
+            target_temp_c: blade.targetTempC,
+            fan_max_pwm: blade.maxFanPwm,
+          },
+        });
+        actions.push(`thermal target=${blade.targetTempC}C`);
+      } catch {
+        warnings.push('thermal config write requires daemon auth/restart');
+      }
+    }
+
+    setApplying(false);
+    if (warnings.length === 0) {
+      addAlert('info', `${blade.label} applied (${blade.freq} MHz · ${(blade.voltage / 1000).toFixed(2)} V): ${actions.join(', ')}.`);
+    } else {
+      addAlert('warning', `${blade.label} partial apply (${actions.join(', ') || 'none'}): ${warnings.join('; ')}.`);
+    }
   };
 
   const updateCustomChain = (index: number, field: 'freq' | 'voltage', value: number) => {
-    // W13.D2 — refuse out-of-envelope inputs (don't silently clamp).
-    if (field === 'freq' && haveEnvelope) {
-      if (value < pvtFreqMin || value > pvtFreqMax) {
-        setEnvelopeError(`Your SKU only supports ${pvtFreqMin}–${pvtFreqMax} MHz`);
-        return;
-      }
-    }
-    if (field === 'voltage' && voltageFixed) {
-      setEnvelopeError('This SKU has a fixed-voltage VRM (BHB42803). Voltage cannot be adjusted.');
+    if (field === 'freq' && haveEnvelope && (value < pvtFreqMin || value > pvtFreqMax)) {
+      setEnvelopeError(`Your SKU only supports ${pvtFreqMin}–${pvtFreqMax} MHz`);
       return;
     }
-    if (field === 'voltage' && haveEnvelope && pvtVoltMin > 0 && pvtVoltMax > 0) {
-      if (value < pvtVoltMin || value > pvtVoltMax) {
-        setEnvelopeError(`Your SKU only supports ${pvtVoltMin}–${pvtVoltMax} mV`);
-        return;
-      }
+    if (field === 'voltage' && voltageFixed) {
+      setEnvelopeError('This SKU has a fixed-voltage VRM. Voltage cannot be adjusted.');
+      return;
+    }
+    if (field === 'voltage' && haveEnvelope && pvtVoltMin > 0 && pvtVoltMax > 0 && (value < pvtVoltMin || value > pvtVoltMax)) {
+      setEnvelopeError(`Your SKU only supports ${pvtVoltMin}–${pvtVoltMax} mV`);
+      return;
     }
     setEnvelopeError(null);
     setCustomChains(prev => prev.map((c, i) => i === index ? { ...c, [field]: value } : c));
@@ -194,9 +269,6 @@ export function TuningProfiles() {
     for (let i = 0; i < customChains.length; i++) {
       const entry = customChains[i];
       const live = chains[i];
-
-      // STD-A-04 — address the REAL chain id (entry.id), not the S9 FPGA-numbering
-      // literal i+6 (which targets the wrong chain on Amlogic/BB chains 0/1/2).
       try {
         await api.setChipFrequency({ chain: entry.id, chip: -1, freq_mhz: entry.freq, confirm: true });
         freqWrites++;
@@ -204,11 +276,6 @@ export function TuningProfiles() {
         failures.push(`chain ${entry.id} frequency`);
       }
 
-      // STD-A-02 — also push the per-chain VOLTAGE the slider captured, but only
-      // when it actually changed, the SKU is not fixed-voltage, and the target can
-      // be expressed as a real PIC16F1704 DAC pic_value. /api/debug/chip/voltage
-      // speaks pic_value, which is an S9/BM1387-only transfer function — never
-      // fabricate a pic_value for a board the formula does not apply to.
       const voltageChanged = live ? entry.voltage !== live.voltage_mv : false;
       if (voltageChanged && !voltageFixed) {
         const picValue = isS9PresetSku ? voltageToPic(entry.voltage / 1000) : null;
@@ -225,10 +292,8 @@ export function TuningProfiles() {
       }
     }
 
-    // STD-A-02 — only claim success after the writes resolve, and surface per-chain
-    // failures honestly instead of always toasting "Custom tuning applied".
     if (failures.length > 0) {
-      addAlert('warning', `Custom tuning partially failed — not applied: ${failures.join(', ')}.`);
+      addAlert('warning', `Custom tuning partially failed: ${failures.join(', ')}.`);
     } else if (freqWrites + voltWrites === 0) {
       addAlert('info', 'No pending changes to apply.');
     } else {
@@ -237,360 +302,216 @@ export function TuningProfiles() {
       addAlert('info', `Custom tuning applied (${parts.join(' + ')} write${freqWrites + voltWrites === 1 ? '' : 's'}).`);
     }
     if (voltageUnsupportedSku) {
-      addAlert('warning', 'Per-chain voltage cannot be set from here on this SKU (no PIC DAC voltage path); frequency changes were still applied.');
+      addAlert('warning', 'Per-chain PIC voltage writes apply to S9/BM1387 rails only; frequency changes were applied.');
     }
   };
 
-  //  Agent W3 — pending-vs-current diff for the per-chain sliders.
-  // "Pending" means the operator dragged a slider but hasn't clicked Apply.
-  // We compare against live chain telemetry (chains[i]) at slider time.
   const hasPendingCustomChanges = customChains.some((c, i) => {
     const live = chains[i];
     if (!live) return false;
     return c.freq !== live.frequency_mhz || c.voltage !== live.voltage_mv;
   });
 
-  // Revert restores slider state to live current values; safe because
-  // it does not call the backend.
   const revertCustom = () => {
-    setCustomChains(chains.map(c => ({
-      id: c.id,
-      freq: c.frequency_mhz,
-      voltage: c.voltage_mv,
-    })));
+    setCustomChains(chains.map(c => ({ id: c.id, freq: c.frequency_mhz, voltage: c.voltage_mv })));
     setEnvelopeError(null);
   };
 
-  // Soft warning threshold for voltage: 80% of the way to the PVT cap.
-  // The HAL hard-cap stays the slider max; this is advisory only.
-  const voltSoftWarn = (haveEnvelope && pvtVoltMin > 0 && pvtVoltMax > 0)
-    ? pvtVoltMin + Math.round((pvtVoltMax - pvtVoltMin) * 0.8)
-    : null;
-
-  const activePreset = PRESET_PROFILES.find(p => p.id === activeProfile);
-  const heroPresetName = activePreset?.name ?? 'Custom';
-  const heroBadgeTone: 'good' | 'warn' = activeProfile === 'performance' ? 'warn' : 'good';
-  const heroBadgeLabel = activeProfile === 'performance'
-    ? 'stock-class draw'
-    : activeProfile === 'whisper' ? 'space heater'
-    : activeProfile === 'eco' ? 'efficient'
-    : activeProfile === 'balanced' ? 'balanced'
-    : 'per-chain';
-  const skuLabel = miner?.model ?? miner?.hashboard ?? null;
+  const activeBlade = computedBlades.find(b => b.id === activeProfile);
+  const skuLabel = miner?.model ?? miner?.hashboard ?? detectedAsic ?? 'Auto-detected SKU';
   const skuEnvelopeText = haveEnvelope
     ? `${pvtFreqMin}–${pvtFreqMax} MHz${pvtVoltMin > 0 && pvtVoltMax > 0 ? ` · ${pvtVoltMin}–${pvtVoltMax} mV` : ''}`
-    : 'envelope unknown';
+    : `${effFreqMin}–${effFreqMax} MHz (default bounds)`;
+
+  const liveWatts = getLiveWallWatts(status?.power);
+  const liveThs = (status?.hashrate_ghs ?? 0) / 1000;
+  const liveJth = liveWatts > 0 && liveThs > 0 ? (liveWatts / liveThs).toFixed(1) : '—';
 
   return (
     <div className="page-content">
       <div className="page-hero-strip">
         <div className="page-hero-summary">
-          <div className="page-hero-eyebrow">TUNING</div>
-          <div className="page-hero-title">Profile Targets</div>
-          <div className="page-hero-stat">{heroPresetName}</div>
+          <div className="page-hero-eyebrow">UNIVERSAL PVT TUNING</div>
+          <div className="page-hero-title">Profile Blade Bar</div>
+          <div className="page-hero-stat">{activeBlade?.label ?? 'CUSTOM PER-CHAIN'}</div>
           <div className="page-hero-substat">
-            {activePreset?.description ?? 'Per-chain frequency and voltage control.'}
+            {activeBlade?.description ?? 'Direct per-chain frequency and rail-voltage sliders clamped to your detected silicon envelope.'}
           </div>
         </div>
         <div className="hero-kpi-strip">
           <div className="hero-kpi">
-            <div className="kpi-label">Target Hashrate</div>
-            <div className="kpi-value">
-              <span className="kpi-num-anim">{activePreset?.hashrateEst ?? '—'}</span>
-            </div>
-          </div>
-          <div className="hero-kpi">
-            <div className="kpi-label">Target Watts</div>
-            <div className="kpi-value">
-              <span className="kpi-num-anim">{activePreset?.powerEst ?? '—'}</span>
-            </div>
-          </div>
-          <div className="hero-kpi">
-            <div className="kpi-label">J/TH</div>
-            <div className="kpi-value">
-              <span className="kpi-num-anim">{activePreset?.efficiencyEst ?? '—'}</span>
-            </div>
-          </div>
-          <div className="hero-kpi">
             <div className="kpi-label">SKU Envelope</div>
-            <div className="kpi-value">
-              <span className="kpi-num-anim" style={{ fontSize: '0.95rem' }}>
-                {skuLabel ?? 'unknown'}
-              </span>
-            </div>
+            <div className="kpi-value"><span className="kpi-num-anim" style={{ fontSize: '0.95rem' }}>{skuLabel}</span></div>
             <div className="kpi-sub">{skuEnvelopeText}</div>
+          </div>
+          <div className="hero-kpi">
+            <div className="kpi-label">Live Wall Power</div>
+            <div className="kpi-value"><span className="kpi-num-anim">{liveWatts > 0 ? `${Math.round(liveWatts)} W` : '—'}</span></div>
+          </div>
+          <div className="hero-kpi">
+            <div className="kpi-label">Live Efficiency</div>
+            <div className="kpi-value"><span className="kpi-num-anim">{liveJth}</span>{liveJth !== '—' && <span className="unit">J/TH</span>}</div>
+          </div>
+          <div className="hero-kpi">
+            <div className="kpi-label">Cooling Taxonomy</div>
+            <div className="kpi-value"><span className="kpi-num-anim" style={{ fontSize: '0.88rem' }}>{supportedCoolingModes.length > 0 ? supportedCoolingModes.join(' / ').toUpperCase() : 'AIR / LIQUID'}</span></div>
           </div>
         </div>
       </div>
 
       <section className="section">
-      <div className="section-title">
-        Tuning Profiles
-        <span className={`small-tag ${heroBadgeTone}`}>{heroBadgeLabel}</span>
-      </div>
-
-      {/* P2 (Wave-9): the PRESET_PROFILES are S9 / BM1387-specific. On a
-          positively-detected non-BM1387 SKU we suppress them and steer the
-          operator to the envelope-aware per-chain Custom controls below. */}
-      {!isS9PresetSku && (
-        <div
-          data-testid="tuning-non-s9-banner"
-          style={{
-            background: 'rgba(245,158,11,0.08)',
-            border: '1px solid rgba(245,158,11,0.30)',
-            borderRadius: 8,
-            padding: 12,
-            marginBottom: 16,
-            fontSize: '0.82rem',
-            color: 'var(--text)',
-            lineHeight: 1.5,
-          }}
-        >
-          <strong style={{ color: '#F59E0B' }}>Presets are S9 (BM1387) only.</strong>{' '}
-          This miner reports <span style={{ fontFamily: "'JetBrains Mono', monospace" }}>{detectedAsic}</span>,
-          so the canned Low Power / Eco / Balanced / Performance targets do not apply.
-          Use the per-chain controls below — they stay inside this SKU&apos;s
-          {haveEnvelope ? ` ${skuEnvelopeText}` : ' detected'} envelope.
+        <div className="section-title">
+          Universal Profiles
+          <span className="small-tag accent">{haveEnvelope ? 'PVT-CLAMPED' : 'SAFE BOUNDS'}</span>
         </div>
-      )}
 
-      {isS9PresetSku && (
-      <div style={{
-        display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 12,
-        marginBottom: 24,
-      }}>
-        {PRESET_PROFILES.map(profile => {
-          const isActive = activeProfile === profile.id;
+        <div className="profile-blade-grid" data-testid="universal-profile-blades">
+          {computedBlades.map(blade => {
+            const isActive = activeProfile === blade.id;
+            return (
+              <button
+                key={blade.id}
+                type="button"
+                disabled={applying}
+                onClick={() => setPendingProfile(blade.id)}
+                className={`profile-blade ${isActive ? 'is-active' : ''}`}
+                aria-pressed={isActive}
+              >
+                <div className="profile-blade-head">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: isActive ? 'var(--accent)' : 'var(--fg-primary)' }}>
+                    <BladeIcon id={blade.id} />
+                    <span className="profile-blade-name">{blade.label}</span>
+                  </span>
+                  <span className="hero-kpi-badge">{isActive ? 'ACTIVE' : blade.tag}</span>
+                </div>
+                <div style={{ fontSize: '.74rem', color: 'var(--fg-secondary)', lineHeight: 1.4 }}>
+                  {blade.description}
+                </div>
+                <div className="profile-blade-spec">
+                  {blade.freq} MHz · {voltageFixed ? `fixed ${blade.voltage} mV` : `${(blade.voltage / 1000).toFixed(2)} V`} · Tgt {blade.targetTempC}°C
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
+          <button
+            type="button"
+            className={`btn ${activeProfile === 'custom' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => { setActiveProfile('custom'); setPendingProfile(null); }}
+          >
+            Per-Chain Custom Sliders
+          </button>
+        </div>
+
+        {pendingProfile && (() => {
+          const pending = computedBlades.find(b => b.id === pendingProfile);
+          if (!pending) return null;
           return (
-            <button
-              key={profile.id}
-              type="button"
-              onClick={() => requestProfile(profile.id)}
-              className={`profile-card ${isActive ? 'active' : ''}`}
-              aria-pressed={isActive}
-            >
-              <div className="profile-card-header">
-                <span>{profile.icon}</span>
-                {profile.name}
-                {isActive && (
-                  <span className="profile-card-badge">
-                    ACTIVE
-                  </span>
-                )}
+            <div className="cp-arch-panel" style={{ padding: 16, marginTop: 14, borderLeftColor: 'var(--yellow)' }}>
+              <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--yellow)', marginBottom: 8 }}>
+                CONFIRM PROFILE — {pending.label}
               </div>
-              <div className="profile-card-copy">
-                {profile.description}
+              <div style={{ fontSize: '.82rem', color: 'var(--fg-primary)', lineHeight: 1.5, marginBottom: 12 }}>
+                Dispatch <strong>{pending.label}</strong> ({pending.freq} MHz @ {(pending.voltage / 1000).toFixed(2)} V, target {pending.targetTempC}°C)
+                to the daemon profile library and live autotuner mode? All targets remain clamped inside the hardware PVT envelope.
               </div>
-              <div className="profile-card-stats">
-                <div>
-                  <span className="profile-card-stat-label">Freq: </span>
-                  <span className="metric-value">
-                    {profile.freq} MHz
-                  </span>
-                </div>
-                <div>
-                  <span className="profile-card-stat-label">Voltage: </span>
-                  <span className="metric-value">
-                    {(profile.voltage / 1000).toFixed(1)}V
-                  </span>
-                </div>
-                <div>
-                  <span className="profile-card-stat-label">Hashrate est.: </span>
-                  <span style={{ color: 'var(--text)' }}>{profile.hashrateEst}</span>
-                </div>
-                <div>
-                  <span className="profile-card-stat-label">Power est.: </span>
-                  <span style={{ color: 'var(--text)' }}>{profile.powerEst}</span>
-                </div>
-                <div className="profile-card-stat full">
-                  <span className="profile-card-stat-label">Efficiency est.: </span>
-                  <span style={{ color: 'var(--text)' }}>{profile.efficiencyEst}</span>
-                </div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
-      )}
-
-      {/* Profile change confirmation dialog */}
-      {pendingProfile && (() => {
-        const pending = PRESET_PROFILES.find(p => p.id === pendingProfile)!;
-        return (
-          <div style={{
-            background: 'var(--card-bg)', border: '2px solid var(--yellow)',
-            borderRadius: 'var(--radius)', padding: 20, marginBottom: 20,
-          }}>
-            <div style={{
-              fontFamily: "var(--font-heading)",
-              fontWeight: 700, fontSize: '1.1rem',
-              color: 'var(--yellow)', marginBottom: 12,
-            }}>
-              Save Tuning Profile
-            </div>
-            <div style={{ fontSize: '0.85rem', color: 'var(--text)', marginBottom: 16, lineHeight: 1.6 }}>
-              Save the <strong>{pending.name}</strong> profile&nbsp;
-              ({pending.freq} MHz @ {(pending.voltage / 1000).toFixed(1)}V) to your tuning library?
-              <br />
-              This stores the target in the library for later use — it does <strong>not</strong> change
-              the frequency or voltage on the running miner. To change the live miner, use the per-chain
-              Custom controls below.
-            </div>
-            <div className="standard-inline-actions">
-              <button className="btn btn-primary" onClick={confirmProfile} style={{ padding: '8px 20px' }}>
-                Save to Library
-              </button>
-              <button className="btn btn-secondary" onClick={cancelProfile} style={{ padding: '8px 20px' }}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        );
-      })()}
-
-      {/* Custom per-chain tuning */}
-      {activeProfile === 'custom' && customChains.length > 0 && (
-        <div>
-          <div className="section-title">Per-Chain Tuning</div>
-          {/* Wave 4 — pending-changes bar. Visible only when the operator
-              has dragged a slider but hasn't applied. Provides clear
-              Apply / Revert affordances. */}
-          {hasPendingCustomChanges && (
-            <div className="tuning-pending-bar" role="status" aria-live="polite" data-testid="tuning-pending-bar">
-              <div className="tpb-msg">
-                <strong>Pending changes.</strong> Slider values differ from
-                what's currently running on the hash boards.
-              </div>
-              <div className="tpb-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={revertCustom}
-                  data-testid="tuning-revert"
-                  style={{ padding: '6px 14px' }}
-                >
-                  Revert to current
+              <div className="standard-inline-actions">
+                <button type="button" className="btn btn-primary" disabled={applying} onClick={() => { void confirmProfile(); }}>
+                  {applying ? 'Applying…' : 'Apply Profile'}
+                </button>
+                <button type="button" className="btn btn-secondary" onClick={() => setPendingProfile(null)}>
+                  Cancel
                 </button>
               </div>
             </div>
-          )}
-          {/* W13.D2 — PVT envelope advisory + gate */}
-          {(voltageFixed || mixLevelsSupported || envelopeError) && (
-            <div
-              data-testid="tuning-envelope-banner"
-              style={{
-                background: 'rgba(245,158,11,0.08)',
-                border: '1px solid rgba(245,158,11,0.30)',
-                borderRadius: 8,
-                padding: 10,
-                marginBottom: 12,
-                fontSize: '0.8rem',
-                color: 'var(--text)',
-              }}
-            >
-              {voltageFixed && (
-                <div>
-                  <strong style={{ color: '#F59E0B' }}>Voltage locked.</strong>{' '}
-                  This SKU has a fixed-voltage VRM (BHB42803). Voltage cannot be adjusted from
-                  the dashboard.
+          );
+        })()}
+
+        {customChains.length > 0 && (
+          <div style={{ marginTop: 22 }}>
+            <div className="section-title">Per-Chain Tuning</div>
+            {hasPendingCustomChanges && (
+              <div className="tuning-pending-bar" role="status" aria-live="polite" data-testid="tuning-pending-bar">
+                <div className="tpb-msg">
+                  <strong>Pending changes.</strong> Slider values differ from what is currently running on the hash boards.
                 </div>
-              )}
-              {mixLevelsSupported && (
-                <div style={{ marginTop: voltageFixed ? 6 : 0 }}>
-                  <strong style={{ color: '#F59E0B' }}>Mix levels supported.</strong>{' '}
-                  Per-chain frequency support coming in W14.
-                </div>
-              )}
-              {envelopeError && (
-                <div style={{ marginTop: 6, color: '#EF4444' }} data-testid="tuning-envelope-error">
-                  {envelopeError}
-                </div>
-              )}
-            </div>
-          )}
-          <div style={{ display: 'grid', gap: 12 }}>
-            {customChains.map((chain, i) => {
-              const freqMin = haveEnvelope ? pvtFreqMin : 200;
-              const freqMax = haveEnvelope ? pvtFreqMax : 800;
-              const voltMin = haveEnvelope && pvtVoltMin > 0 ? pvtVoltMin : 7000;
-              const voltMax = haveEnvelope && pvtVoltMax > 0 ? pvtVoltMax : 9500;
-              const freqStep = haveEnvelope ? 5 : 25;
-              const voltStep = haveEnvelope ? 5 : 100;
-              return (
-              <div key={i} style={{
-                background: 'var(--card-bg)', borderRadius: 'var(--radius)',
-                padding: 16, border: '1px solid var(--border)',
-              }}>
-                <div style={{
-                  fontFamily: "var(--font-heading)",
-                  fontWeight: 700, color: 'var(--accent)', marginBottom: 12,
-                }}>
-                  Chain {chain.id}
-                  {chains[i] && (
-                    <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginLeft: 12 }}>
-                      Current: {formatFrequency(chains[i].frequency_mhz)} / {formatVoltage(chains[i].voltage_mv)}
-                    </span>
-                  )}
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-                  <div title={mixLevelsSupported ? 'Per-chain frequency support coming in W14' : undefined}>
-                    <label className="field-label">
-                      Frequency: {chain.freq} MHz
-                    </label>
-                    <input
-                      data-testid={`tuning-freq-slider-${i}`}
-                      type="range" min={freqMin} max={freqMax} step={freqStep}
-                      value={chain.freq}
-                      disabled={mixLevelsSupported}
-                      onChange={e => updateCustomChain(i, 'freq', Number(e.target.value))}
-                      style={{ width: '100%' }}
-                    />
-                    <div style={{
-                      display: 'flex', justifyContent: 'space-between',
-                      fontSize: '0.65rem', color: 'var(--text-dim)',
-                    }}>
-                      <span>{freqMin}</span>
-                      <span>{Math.round((freqMin + freqMax) / 2)}</span>
-                      <span>{freqMax}</span>
-                    </div>
-                  </div>
-                  <div title={voltageFixed ? 'This SKU has a fixed-voltage VRM (BHB42803). Voltage cannot be adjusted.' : undefined}>
-                    <label className="field-label">
-                      Voltage: {voltageFixed
-                        ? `fixed ${pvtVoltMin || chain.voltage} mV`
-                        : `${(chain.voltage / 1000).toFixed(1)}V`}
-                    </label>
-                    <input
-                      data-testid={`tuning-volt-slider-${i}`}
-                      type="range" min={voltMin} max={voltMax} step={voltStep}
-                      value={voltageFixed ? (pvtVoltMin || chain.voltage) : chain.voltage}
-                      disabled={voltageFixed}
-                      onChange={e => updateCustomChain(i, 'voltage', Number(e.target.value))}
-                      style={{ width: '100%' }}
-                    />
-                    <div style={{
-                      display: 'flex', justifyContent: 'space-between',
-                      fontSize: '0.65rem', color: 'var(--text-dim)',
-                    }}>
-                      <span>{(voltMin / 1000).toFixed(1)}V</span>
-                      <span>{((voltMin + voltMax) / 2000).toFixed(1)}V</span>
-                      <span>{(voltMax / 1000).toFixed(1)}V</span>
-                    </div>
-                  </div>
+                <div className="tpb-actions">
+                  <button type="button" className="btn btn-secondary" onClick={revertCustom} data-testid="tuning-revert" style={{ padding: '6px 14px' }}>
+                    Revert to current
+                  </button>
                 </div>
               </div>
-              );
-            })}
+            )}
+            {(voltageFixed || mixLevelsSupported || envelopeError) && (
+              <div data-testid="tuning-envelope-banner" className="cp-arch-panel" style={{ padding: 10, marginBottom: 12, fontSize: '0.8rem' }}>
+                {voltageFixed && <div><strong style={{ color: 'var(--accent)' }}>Voltage locked.</strong> Fixed-voltage VRM detected on this SKU.</div>}
+                {mixLevelsSupported && <div><strong style={{ color: 'var(--accent)' }}>Mix-level SKU.</strong> Per-chain frequency steps follow the board envelope.</div>}
+                {envelopeError && <div style={{ marginTop: 4, color: 'var(--red)' }} data-testid="tuning-envelope-error">{envelopeError}</div>}
+              </div>
+            )}
+            <div style={{ display: 'grid', gap: 12 }}>
+              {customChains.map((chain, i) => {
+                const freqMin = haveEnvelope ? pvtFreqMin : 200;
+                const freqMax = haveEnvelope ? pvtFreqMax : 800;
+                const voltMin = haveEnvelope && pvtVoltMin > 0 ? pvtVoltMin : 7000;
+                const voltMax = haveEnvelope && pvtVoltMax > 0 ? pvtVoltMax : 9500;
+                return (
+                  <div key={chain.id} className="cp-arch-panel" style={{ padding: 14 }}>
+                    <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--accent)', marginBottom: 10 }}>
+                      CHAIN #{chain.id}
+                      {chains[i] && (
+                        <span style={{ fontSize: '0.74rem', color: 'var(--fg-dim)', marginLeft: 12 }}>
+                          Live: {formatFrequency(chains[i].frequency_mhz)} / {formatVoltage(chains[i].voltage_mv)}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                      <div>
+                        <label className="field-label">Frequency: {chain.freq} MHz</label>
+                        <input
+                          data-testid={`tuning-freq-slider-${i}`}
+                          type="range"
+                          min={freqMin}
+                          max={freqMax}
+                          step={haveEnvelope ? 5 : 25}
+                          value={chain.freq}
+                          disabled={mixLevelsSupported}
+                          onChange={e => updateCustomChain(i, 'freq', Number(e.target.value))}
+                          style={{ width: '100%' }}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label">
+                          Voltage: {voltageFixed ? `fixed ${pvtVoltMin || chain.voltage} mV` : `${(chain.voltage / 1000).toFixed(2)} V`}
+                        </label>
+                        <input
+                          data-testid={`tuning-volt-slider-${i}`}
+                          type="range"
+                          min={voltMin}
+                          max={voltMax}
+                          step={haveEnvelope ? 5 : 100}
+                          value={voltageFixed ? (pvtVoltMin || chain.voltage) : chain.voltage}
+                          disabled={voltageFixed}
+                          onChange={e => updateCustomChain(i, 'voltage', Number(e.target.value))}
+                          style={{ width: '100%' }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ marginTop: 12 }}>
+              <ActionButton
+                label="Apply Custom Tuning"
+                onClick={applyCustom}
+                confirm="This will change frequency and voltage on your hash boards. Continue?"
+              />
+            </div>
           </div>
-          <div style={{ marginTop: 12 }}>
-            <ActionButton
-              label="Apply Custom Tuning"
-              onClick={applyCustom}
-              confirm="This will change frequency and voltage on your hash boards. Continue?"
-            />
-          </div>
-        </div>
-      )}
+        )}
       </section>
     </div>
   );

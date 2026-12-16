@@ -1,0 +1,1 @@
+mem=240M console=ttyPS0,115200 root=/dev/ram0 rootfstype=ext2 ramdisk_size=32768 ro init=/bin/management-init

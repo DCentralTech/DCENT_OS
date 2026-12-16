@@ -14,6 +14,33 @@ mod independent_share;
 use independent_share::{difficulty_one_target, StratumOracle};
 
 static RUNTIME_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Completion {
+    Worker,
+    Consumer,
+}
+
+tokio::task_local! {
+    static COMPLETION_GATE: Option<(Completion, Arc<std::sync::atomic::AtomicBool>)>;
+}
+
+// Gate the delivery of the actual result, after the counted worker has had
+// every opportunity to fail and close its sender. No error is synthesized.
+pub(super) async fn ordered_completion<T>(
+    side: Completion,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    let result = future.await;
+    let gate = COMPLETION_GATE.try_with(Clone::clone).ok().flatten();
+    if let Some((first, delivered)) = gate {
+        if first != side {
+            std::future::pending::<()>().await;
+        }
+        delivered.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    result
+}
+
 // Production reserves through WorkerJoin at 34s; allow 2s outer scheduling.
 const CLOSEOUT_BOUND: Duration = Duration::from_secs(36);
 
@@ -238,6 +265,7 @@ fn configured(model: Model, url: String) -> (DcentraldConfig, Bm1396DispatchAdmi
         ),
     };
     let mut config: DcentraldConfig = toml::from_str(baked).unwrap();
+    config.mining.voltage_mv = 0;
     config.pool.url = url;
     config.pool.worker = "offline.complete-runtime".into();
     config.donation.enabled = false;
@@ -329,7 +357,7 @@ impl Session {
         let (state_tx, state) = watch::channel(dcentrald_api::MinerState::empty(
             dcentrald_api::OperatingMode::Standard,
         ));
-        let running = tokio::spawn(run_owned(
+        let runtime = run_owned(
             config,
             stop.clone(),
             Some(state_tx),
@@ -341,7 +369,9 @@ impl Session {
             liveness,
             Instant::now(),
             Err("simulated runtime has no supervised process session".into()),
-        ));
+        );
+        let gate = COMPLETION_GATE.try_with(Clone::clone).ok().flatten();
+        let running = tokio::spawn(COMPLETION_GATE.scope(gate, runtime));
         Self {
             rig,
             stop,
@@ -639,6 +669,7 @@ enum ActiveFault {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_active_faults_and_incomplete_teardown_preserve_watchdog_disposition() {
     let _serialized = RUNTIME_SERIAL.lock().await;
+    let mut cases = Vec::new();
     for fault in [
         ActiveFault::Wire(Fault::Fan),
         ActiveFault::Wire(Fault::Hot),
@@ -651,8 +682,18 @@ async fn actual_active_faults_and_incomplete_teardown_preserve_watchdog_disposit
         ActiveFault::Wire(Fault::PicOff),
         ActiveFault::WatchdogClose,
     ] {
-        eprintln!("actual runtime fault scenario starting: {fault:?}");
-        let mut session = Session::start(vec![0], None).await;
+        if matches!(fault, ActiveFault::Wire(Fault::Source | Fault::Hot | Fault::AsicRead)) {
+            cases.push((fault, Some(Completion::Consumer)));
+            cases.push((fault, Some(Completion::Worker)));
+        } else {
+            cases.push((fault, None));
+        }
+    }
+    for (fault, first) in cases {
+        eprintln!("actual runtime fault scenario starting: {fault:?}, first={first:?}");
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = first.map(|side| (side, delivered.clone()));
+        let mut session = COMPLETION_GATE.scope(gate, Session::start(vec![0], None)).await;
         let reset_pending = matches!(
             fault,
             ActiveFault::Wire(Fault::SourceCut | Fault::PicOff) | ActiveFault::WatchdogClose
@@ -683,6 +724,10 @@ async fn actual_active_faults_and_incomplete_teardown_preserve_watchdog_disposit
             "{fault:?}: fixture={outcome:#?}; actual terminal={returned:#?}"
         );
         session.assert_closed(&returned, reset_pending);
+        if let Some(first) = first {
+            assert!(delivered.load(std::sync::atomic::Ordering::SeqCst),
+                "{fault:?}: the {first:?} result must actually reach the coordinator");
+        }
         if !matches!(fault, ActiveFault::Wire(Fault::SourceCut)) {
             assert!(session.rig.hardware.source_high());
         }

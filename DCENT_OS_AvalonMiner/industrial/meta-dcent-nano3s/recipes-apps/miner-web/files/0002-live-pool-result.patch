@@ -1,0 +1,14 @@
+--- a/web/router.c
++++ b/web/router.c
+@@ -347,7 +347,11 @@
+         snprintf(cnt, sizeof cnt, "%d", n);
+         jw_kv_str(&w, "result", "ok");
+         jw_kv_str(&w, "pools", cnt);
++#ifdef DCENT_NANO3S_RELEASE
++        jw_kv_str(&w, "note", "saved; waiting for usable pool work");
++#else
+         jw_kv_str(&w, "note", "saved; takes effect after the device restarts");
++#endif
+     } else {
+         jw_kv_str(&w, "result", "error");
+         jw_kv_str(&w, "reason", reason);

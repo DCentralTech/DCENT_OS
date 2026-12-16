@@ -186,7 +186,20 @@ async fn run_owned<H: Hardware>(
                     control_board_label:admission.board_target().into(),chip_type_label:"BM1396".into(),
                     external_state_rx:Some(state.subscribe()),
                 },route.api_gate());
-            adopt_api(&mut actors,dcentrald_api::start_api_servers(api_state).await?).await?;
+            let api = crate::runtime::api::start_runtime_api_stack(
+                crate::runtime::api::RuntimeApiStartup {
+                    config: config.clone(),
+                    app_state: api_state,
+                    shutdown: actor_stop.clone(),
+                    reload_path: None,
+                    has_live_state: true,
+                    has_external_stats_producer: false,
+                    command_sink: None,
+                    board_target_hint: Some(admission.board_target().to_string()),
+                },
+            )
+            .await?;
+            adopt_api(&mut actors, api).await?;
             health::spawn_heartbeats(&mut actors,owner.clone(),pic.clone(),heartbeat_rx.clone(),
                 actor_stop.clone(),fault_signal.clone())?;
             health::spawn_health(&mut actors,owner.clone(),pic.clone(),phase_rx,heartbeat_rx,
@@ -250,6 +263,10 @@ async fn run_owned<H: Hardware>(
             let serving=pic.serve_fixed_work(line.clone(),inbox,deadline(5));
             let consuming=dispatch::dispatch(&owner,registry,&control,&mut events,&mut jobs,
                 &mut statuses,&share_tx,&thermal_tx,&progress_tx,&shutdown,launch_deadline);
+            #[cfg(all(test, feature = "sim-hal"))]
+            let serving = integration_tests::ordered_completion(integration_tests::Completion::Worker, serving);
+            #[cfg(all(test, feature = "sim-hal"))]
+            let consuming = integration_tests::ordered_completion(integration_tests::Completion::Consumer, consuming);
             tokio::pin!(serving);tokio::pin!(consuming);
             let mut actor_check=tokio::time::interval(Duration::from_millis(100));
             loop {
@@ -333,19 +350,32 @@ async fn run_owned<H: Hardware>(
         ))
     }
     .await;
-    // A safety actor closes the terminal fence before it publishes its
-    // observation. A concurrent worker/consumer can therefore win select with
-    // a terminal-gate error. Read the retained observation after owned actor
-    // closeout and preserve both errors. Cutoff and disarm ordering stay intact.
-    let result = match faults.borrow().clone() {
-        Some(cause) => {
-            let context = format!("BM1396 independent safety observation: {cause}");
-            match result {
-                Ok(()) => Err(anyhow!(context)),
-                Err(error) => Err(error.context(context)),
-            }
-        }
-        None => result,
+    // Either owner can trip before its waiter wins select. Read both retained
+    // causes after closeout, including when dispatch saw only channel closure.
+    let worker_cause = current_work
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|health| health.terminal_cause().map(str::to_owned));
+    let mut result = result;
+    for context in [
+        worker_cause.map(|cause| format!("BM1396 continuous worker: {cause}")),
+        faults
+            .borrow()
+            .clone()
+            .map(|cause| format!("BM1396 independent safety observation: {cause}")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        result = Err(match result {
+            Ok(()) => anyhow!(context),
+            Err(error) => error.context(context),
+        });
+    }
+    let closeout_details = |error: &anyhow::Error| match &result {
+        Ok(()) => format!("{error:#}"),
+        Err(active) => format!("{error:#}; active session: {active:#}"),
     };
     match permit {
         Ok(permit) => match watchdog
@@ -364,7 +394,7 @@ async fn run_owned<H: Hardware>(
             }
             Err(error) => Err(watchdog_reset_pending_error(
                 "bm1396-native",
-                format!("{error:#}"),
+                closeout_details(&error),
             )),
         },
         Err(error) => {
@@ -375,7 +405,7 @@ async fn run_owned<H: Hardware>(
                 .await;
             Err(watchdog_reset_pending_error(
                 "bm1396-native",
-                format!("{error:#}"),
+                closeout_details(&error),
             ))
         }
     }

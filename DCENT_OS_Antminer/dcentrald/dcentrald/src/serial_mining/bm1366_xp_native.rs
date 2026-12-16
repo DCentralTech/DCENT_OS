@@ -92,8 +92,26 @@ impl SerialMiner {
         }
         serial.send_write_reg_broadcast_bm1397plus(0x08, target_pll)?;
         std::thread::sleep(Duration::from_millis(100));
-        serial.send_write_reg_broadcast_bm1397plus(0x10, 0x0000_151c)?;
+        let hash_counting =
+            dcentrald_asic::drivers::bm1366::Bm1366Driver::dynamic_hash_counting_number(
+                chip_count,
+                actual,
+            );
+        serial.send_write_reg_broadcast_bm1397plus(0x10, hash_counting)?;
         serial.send_write_reg_broadcast_bm1397plus(0xa4, 0x9000_ffff)?;
+        // Upgrade from 115,200 to 1 Mbaud via BM1366 FastUART 0x28 before final
+        // GetAddress verification so 110-chip chains do not saturate at 115,200.
+        let target_fast_baud: u32 = if configured_baud >= 1_000_000 {
+            configured_baud
+        } else {
+            1_000_000
+        };
+        if target_fast_baud != configured_baud {
+            serial.send_write_reg_broadcast_bm1397plus(0x28, BM1366_FAST_UART_1MBPS)?;
+            std::thread::sleep(Duration::from_millis(10));
+            serial.set_baud(target_fast_baud)?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let assigned = serial.query_chip_address_window(
             AsicProtocolIdentity::Bm1366,
             "BM1366 XP complete assigned population",
@@ -110,6 +128,8 @@ impl SerialMiner {
             chip_count,
             actual,
             configured_baud,
+            fast_baud = target_fast_baud,
+            hash_counting = format_args!("0x{:08X}", hash_counting),
             "BM1366 XP native init completed with full assigned response coverage"
         );
         Ok((serial, geometry))

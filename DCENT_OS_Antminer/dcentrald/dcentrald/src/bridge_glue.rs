@@ -4,9 +4,7 @@
 //! stays a light, cross-friendly leaf crate). The daemon supplies the two
 //! ports the bridge task needs:
 //!
-//! - [`RoomTempSinkAdapter`] — writes the bridge's external temperature into
-//!   the EXISTING `AppState.room_temp_c10` atomic (the same slot the thermal
-//!   PID and `POST /api/home/room-temp` use). No new sensor abstraction.
+//! - [`RoomTempSinkAdapter`] — updates the shared ambient observation.
 //! - [`MinerStatusAdapter`] — snapshots live miner state (uptime / mode /
 //!   heating / chip temp / wall watts) for the heartbeat body + telemetry
 //!   cadence, from the daemon's existing `watch` channels.
@@ -14,12 +12,14 @@
 //! Identity (`device_id` / `miner_mac` / `hostname` / `model`) and the unit
 //! secret are assembled in [`build_runtime`].
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dcentrald_api::{AppState, MinerState, OperatingMode};
 use dcentrald_autotuner::{LivePowerEstimate, PowerAuthorityKind};
-use dcentrald_bridge::{BridgeRuntime, MinerStatusProvider, RoomTempSink, UnitSecret};
+use dcentrald_bridge::{
+    BridgeRoomTemperature, BridgeRuntime, MinerStatusProvider, RoomTempSink, UnitSecret,
+};
 use tokio::sync::watch;
 
 /// Env var carrying the bridge unit secret as base32 (RFC 4648, no pad) for
@@ -28,7 +28,7 @@ use tokio::sync::watch;
 /// the heater falls back to internal sensors.
 const UNIT_SECRET_ENV: &str = "DCENT_BRIDGE_UNIT_SECRET";
 
-/// Writes into the existing `room_temp_c10` atomic on `AppState`.
+/// Writes bridge-owned observations into `AppState`.
 pub struct RoomTempSinkAdapter {
     state: Arc<AppState>,
 }
@@ -40,9 +40,15 @@ impl RoomTempSinkAdapter {
 }
 
 impl RoomTempSink for RoomTempSinkAdapter {
-    fn set_room_temp_c10(&self, value: u32) {
-        // Same encoding + ordering the REST handler and thermal PID use.
-        self.state.room_temp_c10.store(value, Ordering::Relaxed);
+    fn update_bridge_room_temp(&self, sample: Option<(f32, Duration)>) {
+        self.state.room_temperature.update(dcentrald_api::RoomTemperatureSource::Bridge, sample);
+    }
+
+    fn update_bridge_room_observation(&self, sample: Option<BridgeRoomTemperature>) {
+        self.state.room_temperature.update_observation(
+            dcentrald_api::RoomTemperatureSource::Bridge,
+            sample.map(|reading| (reading.temp_c, reading.observed_at, reading.valid_for)),
+        );
     }
 }
 

@@ -140,6 +140,37 @@ pub(super) fn initialize(
             Ok::<(), anyhow::Error>(())
         },
     )?;
+    // §9.6 (wave-11): every route was validated `backend.chain_id() ==
+    // slot`, so each selected UART serves exactly one PROVEN physical chain
+    // slot — bind the chain law (per-chain tagged work split + RX nibble
+    // cross-check; see `MultiChainTagLaw`). Fail-closed on a rogue slot.
+    // : the selected identity keys the per-family retag counters
+    // (the per-chain init above already refused every non-§9.6 family).
+    let generation = match identity {
+        AsicProtocolIdentity::Bm1362 => {
+            dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1362
+        }
+        AsicProtocolIdentity::Bm1366 => {
+            dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1366
+        }
+        AsicProtocolIdentity::Bm1368 => {
+            dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1368
+        }
+        AsicProtocolIdentity::Bm1370 => {
+            dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1370
+        }
+        other => anyhow::bail!(
+            "native AML multi-UART chain-law bind cannot key an unsupported family: {other:?}"
+        ),
+    };
+    let chain_tag_law = Some(
+        MultiChainTagLaw::bind(
+            &backends.iter().map(|b| b.chain_id()).collect::<Vec<_>>(),
+            generation,
+        )
+        .map_err(anyhow::Error::msg)
+        .context("native AML multi-UART chain-law bind refused")?,
+    );
     let multi = MultiTtyTransport {
         paths: routes.iter().map(|(_, path)| *path).collect(),
         tx_required: vec![true; backends.len()],
@@ -149,7 +180,9 @@ pub(super) fn initialize(
         next: AtomicUsize::new(0),
         last_rx: AtomicUsize::new(0),
         pending_rx: Mutex::new(VecDeque::new()),
+        quiet_probe_not_before: Mutex::new(Vec::new()),
         s21_full_unit,
+        chain_tag_law,
     };
     multi.admit_rx_tables().map_err(anyhow::Error::msg)?;
     Ok(SerialWorkTransport::Multi(multi))

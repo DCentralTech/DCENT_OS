@@ -31,6 +31,9 @@ MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_CPIO_BYTES = 256 * 1024 * 1024
 MAX_CPIO_ENTRIES = 65_536
 COPY_CHUNK_BYTES = 1024 * 1024
+BUILDROOT_INIT_SHIM_PIN = (
+    462, "b2b964a5b67f90fece2c83dad0986ae44189fc1b7128c5ed9a38c0ca38e89c90"
+)
 EXTERNAL_MEDIA_RUNLEVEL_SHA256 = {
     "etc/init.d/rcS": "91895a0c0faa460de1ce9ee27cf9773ce88203670886f4b7473b54551ccfbefb",
     "etc/init.d/rcK": "56520de8349b02e2c36d71ba62ac9d62f92286126c54c470fce80e4d9a1dd5cc",
@@ -38,12 +41,25 @@ EXTERNAL_MEDIA_RUNLEVEL_SHA256 = {
 EXTERNAL_MEDIA_ALLOWED_INIT_SHA256 = {
     "etc/init.d/S01syslogd": "04e70e4d94d046c59f4863e33b3f78ec43faceb3e31e1115c78b682b78a052de",
     "etc/init.d/S02klogd": "e2f967bf785912d605e5dd8055e1c2c668e8523a88df1c39109df00eb9564285",
-    "etc/init.d/S40network": "6dc692692f4fa8fc6b8e69a88f2bc5a55665e021279b7591fe806e4154770807",
+    # 2026-11-04: keep the verified link-up check and remove only the cosmetic
+    # two-second wait before reporting the current address. Old reviewed source
+    # generations are normalized to these exact bytes for NEW artifacts.
+    "etc/init.d/S40network": "f07df14b949cf23b3a4334becbf21b127771e30599b1a9ca4e44dd4625d0326a",
     "etc/init.d/S41ntp": "17ceed6f66997f9d22e628f134855ff25fc77f8b02d968fd1431320044c594f2",
     "etc/init.d/S43logrotate": "6f7f8c44b22ced4c43a00465136e314b7b10da67b673144bb64bf677f0fa4a6a",
     "etc/init.d/S45persistent": "efc67721a90f8f48a9673822bfcdae9c98bc3223ab35651be9ff813ce96c90ff",
     "etc/init.d/S50dropbear": "a216df4737ca71405ad87ff61de9082a9f89b1b8a7d9d43126ca0f8462fb5d49",
 }
+NETWORK_SERVICE = "etc/init.d/S40network"
+LEGACY_NETWORK_SERVICE_SHA256 = frozenset({
+    "6dc692692f4fa8fc6b8e69a88f2bc5a55665e021279b7591fe806e4154770807",  # 05124af24
+    "d5f9d6656d6a7e80185058eb2283c5cb00c014fd7907a01ebc0ab420fc74b950",  # 45c432fd5
+    "1fd5d8d628cb73eb5a3a117c35a515c600d434f2523f78fb2b02898c082df172",  # pre-comment-scrub
+})
+CURRENT_NETWORK_SERVICE = (
+    Path(__file__).resolve().parents[1]
+    / "br2_external_dcentos/board/zynq/rootfs-overlay/etc/init.d/S40network"
+)
 EXTERNAL_MEDIA_DROPBEAR_DEFAULT_SHA256 = (
     "83e6818af133ab36d6269a2290a454b0b5b3f3d771d5d17657c67c81f716540d"
 )
@@ -125,6 +141,120 @@ SOURCE_POLICY_MEMBERS = frozenset(
     }
 )
 SELECTED_MEMBERS = CORE_REQUIRED_MEMBERS | SOURCE_POLICY_MEMBERS
+
+# External-media inert-member prune table (XIL-UNBLOCK lane, 2026-11-04).
+#
+# The exact vendor update window (update_window_bytes) is ~12.9 MiB while the
+# pinned dcentos_am2_s19jpro_defconfig rootfs.cpio.gz is ~27 MiB compressed.
+# The window fit is only achievable by dropping members that are PROVABLY
+# inert in the external-media posture established by this very producer: the
+# init allowlist strips every service that could ever execute them.  A name
+# matches when it equals the entry, or starts with the entry followed by
+# "/", "-", or "." (so versioned files and subtrees fall with the stem).
+# Every required/policy member is unrelated to these prefixes by inspection;
+# _validate_rootfs_contract re-proves the retained surface after the prune.
+EXTERNAL_MEDIA_INERT_PRUNE_PREFIXES: tuple[tuple[str, str], ...] = (
+    # python runtime: its only boot-time drivers (S80dashboard, S81mcp,
+    # S99upgrade, S46reset-settings, sysupgrade offline harness) are all
+    # outside the external-media start allowlist.
+    ("usr/lib/python3", "python-runtime-drivers-outside-allowlist"),
+    ("usr/lib/libpython3", "python-runtime-drivers-outside-allowlist"),
+    ("usr/bin/python", "python-runtime-drivers-outside-allowlist"),
+    # dashboard SPA + web/tools owners: S80dashboard/S81mcp stripped.
+    ("usr/share/dcentos-dashboard", "dashboard-owner-stripped"),
+    ("root/web", "web-owner-stripped"),
+    ("root/tools", "research-tools-pruned-at-build"),
+    # research executor (same policy as prune-runtime-research-tools.sh).
+    ("usr/bin/strace", "research-executor"),
+    # openssl stack: dropbear is tomcrypt-self-contained (verified NEEDED:
+    # libutil/libcrypt/libc/ld only); the CLI/python/udevd were the consumers.
+    ("usr/bin/openssl", "openssl-stack-consumers-pruned"),
+    ("usr/lib/libcrypto.so", "openssl-stack-consumers-pruned"),
+    ("usr/lib/libssl.so", "openssl-stack-consumers-pruned"),
+    ("usr/lib/ossl-modules", "openssl-stack-consumers-pruned"),
+    ("etc/ssl", "openssl-stack-consumers-pruned"),
+    # eudev: S10udevd stripped; external media uses devtmpfs + mdev via
+    # etc/dcentos-early-init.sh.  udevd alone linked libkmod/libblkid/libcrypto.
+    ("lib/udev", "udev-service-stripped"),
+    ("usr/lib/udev", "udev-service-stripped"),
+    ("lib/libudev.so", "udev-service-stripped"),
+    ("usr/lib/libudev.so", "udev-service-stripped"),
+    ("lib/libkmod.so", "udev-service-stripped"),
+    ("usr/lib/libkmod.so", "udev-service-stripped"),
+    ("sbin/udevd", "udev-service-stripped"),
+    ("usr/sbin/udevd", "udev-service-stripped"),
+    ("usr/sbin/udevadm", "udev-service-stripped"),
+    # blkid/mount library family: `mount`/`ip` are busybox applets in this
+    # rootfs (bin/mount -> busybox, sbin/ip -> busybox); only udevd and the
+    # pruned tools linked these.
+    ("lib/libblkid.so", "blkid-family-consumers-pruned"),
+    ("usr/lib/libblkid.so", "blkid-family-consumers-pruned"),
+    ("lib/libmount.so", "blkid-family-consumers-pruned"),
+    ("usr/lib/libmount.so", "blkid-family-consumers-pruned"),
+    ("lib/libuuid.so", "blkid-family-consumers-pruned"),
+    ("usr/lib/libuuid.so", "blkid-family-consumers-pruned"),
+    ("lib/libfdisk.so", "blkid-family-consumers-pruned"),
+    ("usr/lib/libfdisk.so", "blkid-family-consumers-pruned"),
+    ("lib/libsmartcols.so", "blkid-family-consumers-pruned"),
+    ("usr/lib/libsmartcols.so", "blkid-family-consumers-pruned"),
+    # toolchain runtimes no retained ARM ELF links (dcentrald and
+    # sbin/init are static musl; busybox/dropbear need only the glibc core).
+    ("lib/libstdc++.so", "unlinked-toolchain-runtime"),
+    ("usr/lib/libstdc++.so", "unlinked-toolchain-runtime"),
+    ("lib/libgcc_s.so", "unlinked-toolchain-runtime"),
+    ("usr/lib/libgcc_s.so", "unlinked-toolchain-runtime"),
+    ("lib/libgfortran.so", "unlinked-toolchain-runtime"),
+    ("usr/lib/libgfortran.so", "unlinked-toolchain-runtime"),
+    ("lib/libgomp.so", "unlinked-toolchain-runtime"),
+    ("usr/lib/libgomp.so", "unlinked-toolchain-runtime"),
+    ("lib/libquadmath.so", "unlinked-toolchain-runtime"),
+    ("usr/lib/libquadmath.so", "unlinked-toolchain-runtime"),
+    # readline/ncurses family: only the pruned python/openssl CLIs linked it.
+    ("usr/lib/libreadline.so", "readline-ncurses-consumers-pruned"),
+    ("lib/libreadline.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libhistory.so", "readline-ncurses-consumers-pruned"),
+    ("lib/libhistory.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libncurses.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libncursesw.so", "readline-ncurses-consumers-pruned"),
+    ("lib/libncurses.so", "readline-ncurses-consumers-pruned"),
+    ("lib/libncursesw.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libform.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libformw.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libpanel.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libpanelw.so", "readline-ncurses-consumers-pruned"),
+    ("usr/lib/libmenu.so", "readline-ncurses-consumers-pruned"),
+    ("usr/share/terminfo", "readline-ncurses-consumers-pruned"),
+    ("usr/share/tabset", "readline-ncurses-consumers-pruned"),
+    # documentation mass.
+    ("usr/share/man", "documentation"),
+    ("usr/share/doc", "documentation"),
+    ("usr/share/info", "documentation"),
+    # diagnostic not referenced by any allowed service (S40network uses the
+    # busybox ip applet).
+    ("usr/sbin/ethtool", "diagnostic-outside-boot-surface"),
+    ("usr/bin/ethtool", "diagnostic-outside-boot-surface"),
+    # host-side bytecode caches (never consumed on target).
+    ("__pycache__", "host-bytecode-cache"),
+)
+
+
+def _inert_prune_match(name: str) -> str | None:
+    scoped = "/" + name
+    for prefix, rationale in EXTERNAL_MEDIA_INERT_PRUNE_PREFIXES:
+        if (
+            name == prefix
+            or name.startswith(prefix + "/")
+            or name.startswith(prefix + "-")
+            or name.startswith(prefix + ".")
+            or (
+                prefix[-1:].isalpha()
+                and name.startswith(prefix)
+                and name[len(prefix) : len(prefix) + 1].isdigit()
+            )
+            or ("/" + prefix + "/") in scoped
+        ):
+            return rationale
+    return None
 
 
 @dataclass(frozen=True)
@@ -352,9 +482,48 @@ def _regular_text(analysis: CpioAnalysis, path: str) -> str:
     if mode & 0o170000 != 0o100000:
         raise LegacyRamdiskError(f"identity member is not a regular file: {path}")
     try:
-        return payload.decode("ascii")
+        # UTF-8, not ASCII: the real overlay-provided etc/dcentrald-target.conf
+        # carries UTF-8 em-dashes inside its comment header while every
+        # KEY=VALUE line stays pure ASCII.  Values are still compared for
+        # exact equality below, so non-ASCII can never pass as a value.
+        return payload.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise LegacyRamdiskError(f"identity member is not ASCII: {path}") from exc
+        raise LegacyRamdiskError(f"identity member is not UTF-8 text: {path}") from exc
+
+
+def _is_canonical_buildroot_init_shim(payload: bytes) -> bool:
+    """Accept only the exact held Buildroot ``fs/cpio/init`` bytes.
+
+    Independently observed in both held Buildroot roots and their external
+    ramdisk. The shim mounts devtmpfs and finally execs the hash-bound PID 1.
+    Comments, whitespace and line endings are part of the reviewed program;
+    changes require a separate reviewed pin, not token-based normalization.
+    """
+    return (
+        type(payload) is bytes
+        and len(payload) == BUILDROOT_INIT_SHIM_PIN[0]
+        and hashlib.sha256(payload).hexdigest() == BUILDROOT_INIT_SHIM_PIN[1]
+    )
+
+
+def _validate_init_resolution(analysis: CpioAnalysis) -> None:
+    init_mode, init_payload = analysis.selected["init"]
+    if init_mode & 0o170000 == 0o120000:
+        if init_payload not in {b"sbin/init", b"/sbin/init"}:
+            raise LegacyRamdiskError(
+                "initramfs /init symlink must resolve exactly to /sbin/init"
+            )
+        return
+    if init_mode & 0o170000 == 0o100000 and init_mode & 0o111:
+        if _is_canonical_buildroot_init_shim(init_payload):
+            return
+        raise LegacyRamdiskError(
+            "initramfs /init is neither the /sbin/init symlink nor the "
+            "canonical Buildroot devtmpfs pre-init shim"
+        )
+    raise LegacyRamdiskError(
+        "initramfs /init must resolve exactly to /sbin/init"
+    )
 
 
 def _validate_rootfs_contract(
@@ -444,9 +613,7 @@ def _validate_rootfs_contract(
         raise LegacyRamdiskError(
             "dcentos-init self-hash does not bind the exact /sbin/init bytes"
         )
-    init_mode, init_target = analysis.selected["init"]
-    if init_mode & 0o170000 != 0o120000 or init_target not in {b"sbin/init", b"/sbin/init"}:
-        raise LegacyRamdiskError("initramfs /init must resolve exactly to /sbin/init")
+    _validate_init_resolution(analysis)
     for config_path in profile.idle_config_paths:
         member = analysis.selected.get(config_path)
         if member is None:
@@ -623,7 +790,8 @@ def _validate_source_policy_scripts(analysis: CpioAnalysis) -> dict[str, str]:
                 f"external-media allowed init service is not executable: {path}"
             )
         actual_hash = hashlib.sha256(payload).hexdigest()
-        if actual_hash != expected_hash:
+        legacy_network = path == NETWORK_SERVICE and actual_hash in LEGACY_NETWORK_SERVICE_SHA256
+        if actual_hash != expected_hash and not legacy_network:
             raise LegacyRamdiskError(
                 f"external-media allowed init service hash mismatch: {path}"
             )
@@ -640,9 +808,29 @@ def _newc_empty_regular(name: str, inode: int) -> bytes:
     return result
 
 
+def _replace_newc_payload(record: bytes, payload: bytes) -> bytes:
+    """Change one already-analyzed record's body/size; retain all metadata."""
+    name_size = int(record[94:102], 16)
+    data_start = (110 + name_size + 3) & ~3
+    header = bytearray(record[:data_start])
+    header[54:62] = f"{len(payload):08X}".encode("ascii")
+    result = bytes(header) + payload
+    return result + b"\0" * (-len(result) % 4)
+
+
+def _current_network_payload() -> bytes:
+    try:
+        payload = CURRENT_NETWORK_SERVICE.read_bytes()
+    except OSError as exc:
+        raise LegacyRamdiskError("reviewed current S40network source is unavailable") from exc
+    if hashlib.sha256(payload).hexdigest() != EXTERNAL_MEDIA_ALLOWED_INIT_SHA256[NETWORK_SERVICE]:
+        raise LegacyRamdiskError("reviewed current S40network source hash mismatch")
+    return payload
+
+
 def _build_external_cpio(
     data: bytes, analysis: CpioAnalysis
-) -> tuple[bytes, tuple[str, ...]]:
+) -> tuple[bytes, tuple[str, ...], tuple[str, ...]]:
     if analysis.marker_present:
         raise LegacyRamdiskError(
             "ordinary rootfs CPIO already contains the external-media-only marker"
@@ -652,18 +840,45 @@ def _build_external_cpio(
         raise LegacyRamdiskError("cannot allocate a bounded inode for the external-media marker")
     allowed = frozenset(EXTERNAL_MEDIA_ALLOWED_INIT_SHA256)
     removed = tuple(sorted(set(analysis.auto_start_names) - allowed))
+    pruned_inert: set[str] = set()
+    old_network = analysis.selected[NETWORK_SERVICE][1]
+    network_hash = hashlib.sha256(old_network).hexdigest()
+    current_network = None
+    if network_hash in LEGACY_NETWORK_SERVICE_SHA256:
+        current_network = _current_network_payload()
+    elif network_hash != EXTERNAL_MEDIA_ALLOWED_INIT_SHA256[NETWORK_SERVICE]:
+        raise LegacyRamdiskError("unreviewed S40network cannot be normalized")
+    # Members that must survive the transformation byte-exact: the core
+    # required surface plus the idle-first configs.  SOURCE_POLICY_MEMBERS
+    # (S82dcentrald, S99upgrade) and the lab-only S81 seeder are deliberately
+    # absent: their external-media tokens are validated on the SOURCE
+    # archive, and like every other non-allowed etc/init.d/S service they are
+    # stripped from the external artifact.
+    required_surface = CORE_REQUIRED_MEMBERS | {
+        EPHEMERAL_MARKER,
+        "etc/dcentrald.toml",
+        "etc/dcentrald/xil_override.toml",
+    }
     kept = bytearray()
     cursor = 0
     for name, (start, end) in sorted(analysis.member_spans.items(), key=lambda item: item[1][0]):
         if start < cursor or end > analysis.trailer_offset:
             raise LegacyRamdiskError("newc member spans overlap or escape the archive")
         kept.extend(data[cursor:start])
-        if name in allowed or not name.startswith("etc/init.d/S"):
+        if name == NETWORK_SERVICE and current_network is not None:
+            kept.extend(_replace_newc_payload(data[start:end], current_network))
+        elif name in required_surface:
+            kept.extend(data[start:end])
+        elif _inert_prune_match(name) is not None:
+            pruned_inert.add(name)
+        elif name in allowed or not name.startswith("etc/init.d/S"):
             kept.extend(data[start:end])
         cursor = end
     kept.extend(data[cursor:analysis.trailer_offset])
     result = bytes(kept) + _newc_empty_regular(EPHEMERAL_MARKER, inode) + data[analysis.trailer_offset:]
     transformed = _analyze_newc(result)
+    if hashlib.sha256(transformed.selected[NETWORK_SERVICE][1]).hexdigest() != EXTERNAL_MEDIA_ALLOWED_INIT_SHA256[NETWORK_SERVICE]:
+        raise LegacyRamdiskError("current S40network normalization readback failed")
     if not transformed.marker_present:
         raise LegacyRamdiskError("external-media marker insertion readback failed")
     mode, payload = transformed.selected[EPHEMERAL_MARKER]
@@ -676,7 +891,13 @@ def _build_external_cpio(
             "external-media init allowlist transformation failed; "
             f"unexpected={unexpected}, missing={missing}"
         )
-    return result, removed
+    overlap = sorted(pruned_inert & required_surface)
+    if overlap:
+        raise LegacyRamdiskError(
+            "inert-member prune collided with the required surface: "
+            + ", ".join(overlap)
+        )
+    return result, removed, tuple(sorted(pruned_inert))
 
 
 def _legacy_image(compressed: bytes, profile: TargetProfile, epoch: int) -> bytes:
@@ -850,6 +1071,7 @@ def _manifest_document(
     external_gzip: bytes,
     policy_script_hashes: Mapping[str, str],
     removed_auto_start_members: tuple[str, ...],
+    pruned_inert_members: tuple[str, ...],
     output: Path,
     image: bytes,
     epoch: int,
@@ -890,10 +1112,22 @@ def _manifest_document(
             "idle_first_config_verified": True,
             "policy_scripts_verified": True,
             "policy_script_sha256": dict(sorted(policy_script_hashes.items())),
+            "network_service_normalization": {
+                "member": NETWORK_SERVICE,
+                "source_sha256": policy_script_hashes[NETWORK_SERVICE],
+                "output_sha256": EXTERNAL_MEDIA_ALLOWED_INIT_SHA256[NETWORK_SERVICE],
+                "applied": policy_script_hashes[NETWORK_SERVICE] != EXTERNAL_MEDIA_ALLOWED_INIT_SHA256[NETWORK_SERVICE],
+            },
             "auto_start_allowlist_sha256": dict(
                 sorted(EXTERNAL_MEDIA_ALLOWED_INIT_SHA256.items())
             ),
             "auto_start_members_removed": list(removed_auto_start_members),
+            "inert_member_prune_applied": True,
+            "inert_member_prune_prefixes": [
+                {"prefix": prefix, "rationale": rationale}
+                for prefix, rationale in EXTERNAL_MEDIA_INERT_PRUNE_PREFIXES
+            ],
+            "inert_members_pruned": list(pruned_inert_members),
             "unexpected_auto_start_members_present": False,
             "custom_pid1_broad_enumeration_contained_by_artifact_filter": True,
             "pid1_binary_self_hash_binding_verified": True,
@@ -971,7 +1205,7 @@ def prepare_legacy_ramdisk(
     source_analysis = _analyze_newc(source_cpio)
     _validate_rootfs_contract(source_analysis, profile)
     policy_script_hashes = _validate_source_policy_scripts(source_analysis)
-    external_cpio, removed_auto_start_members = _build_external_cpio(
+    external_cpio, removed_auto_start_members, pruned_inert_members = _build_external_cpio(
         source_cpio, source_analysis
     )
     external_analysis = _analyze_newc(external_cpio)
@@ -987,6 +1221,7 @@ def prepare_legacy_ramdisk(
         external_gzip,
         policy_script_hashes,
         removed_auto_start_members,
+        pruned_inert_members,
         output,
         image,
         source_date_epoch,

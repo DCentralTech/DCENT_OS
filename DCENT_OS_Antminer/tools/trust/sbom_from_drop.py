@@ -2,7 +2,7 @@
 """Generate CycloneDX 1.6 + SPDX 2.3 SBOMs from an EXISTING DCENT_OS drop-1
 release set's dependency evidence — no rebuild, no live hardware.
 
-Campaign:  wave1, agent A6
+Campaign:  wave1
 (trust & security productization). Prototype for the SBOM program.
 
 Inputs (already produced by the release train, READ-ONLY for this tool):
@@ -61,6 +61,7 @@ DCENT_UUID_NAMESPACE = uuid.UUID("6f1d2c34-9a5e-4f7b-8d21-0c4e5b7a9d10")
 
 RUST_SCHEMA = "org.dcentral.dcentos.rust-dependency-inventory.v1"
 BR_SCHEMA = "org.dcentral.dcentos.buildroot-legal-inventory.v1"
+LINEAGE_SCHEMA = "org.dcentral.dcentos.source-lineage.v1"
 
 
 class EvidenceError(Exception):
@@ -80,26 +81,45 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def load_evidence(set_dir: str, artifact_hint: str | None):
-    """Locate and load the dependency evidence pair for one release set."""
-    rust = br = None
+def _match_evidence_name(name: str, suffix: str, artifact_hint: str | None) -> bool:
+    if not name.endswith(suffix):
+        return False
+    if not artifact_hint:
+        return True
+    # Exact basename match prevents prefix-colliding artifacts (e.g. foo.tar vs foo.tar.extra).
+    exact = artifact_hint + suffix
+    if name == exact:
+        return True
+    # Preserve legacy prefix hints that omit the extension (e.g. "DCENTOS_XIL1_S9").
+    if "." not in artifact_hint and name.startswith(artifact_hint):
+        return True
+    return False
+
+
+def load_evidence(set_dir: str, artifact_hint: str | None, lineage_path: str | None = None):
+    """Locate and load the dependency evidence pair (and optional source lineage) for one release set."""
+    rust = br = lineage_file = None
     for name in sorted(os.listdir(set_dir)):
-        if name.endswith(".rust-dependencies.json"):
-            if artifact_hint and not name.startswith(artifact_hint):
-                continue
+        if _match_evidence_name(name, ".rust-dependencies.json", artifact_hint):
             if rust is not None:
                 raise EvidenceError(
                     f"multiple *rust-dependencies.json in {set_dir}; pass --artifact"
                 )
             rust = os.path.join(set_dir, name)
-        if name.endswith(".buildroot-legal.json"):
-            if artifact_hint and not name.startswith(artifact_hint):
-                continue
+        if _match_evidence_name(name, ".buildroot-legal.json", artifact_hint):
             if br is not None:
                 raise EvidenceError(
                     f"multiple *buildroot-legal.json in {set_dir}; pass --artifact"
                 )
             br = os.path.join(set_dir, name)
+        if lineage_path is None and _match_evidence_name(name, ".source-lineage.json", artifact_hint):
+            if lineage_file is not None:
+                raise EvidenceError(
+                    f"multiple *source-lineage.json in {set_dir}; pass --artifact"
+                )
+            lineage_file = os.path.join(set_dir, name)
+    if lineage_path is not None:
+        lineage_file = os.path.abspath(lineage_path)
     if not rust or not br:
         raise EvidenceError(
             f"release set {set_dir} lacks rust-dependencies/buildroot-legal evidence"
@@ -116,6 +136,17 @@ def load_evidence(set_dir: str, artifact_hint: str | None):
     if br_doc.get("artifact", {}).get("sha256", "") != art_sha or not art_sha:
         raise EvidenceError("evidence artifacts disagree on the bound artifact sha256")
 
+    lineage_doc = None
+    lineage_sha = None
+    if lineage_file is not None and os.path.isfile(lineage_file):
+        with open(lineage_file, "r", encoding="utf-8") as fh:
+            lineage_doc = json.load(fh)
+        if lineage_doc.get("schema") != LINEAGE_SCHEMA:
+            raise EvidenceError(f"unexpected source-lineage schema {lineage_doc.get('schema')!r}")
+        if lineage_doc.get("artifact", {}).get("sha256", "") != art_sha:
+            raise EvidenceError("source-lineage artifact sha256 disagrees with dependency evidence")
+        lineage_sha = _sha256_file(lineage_file)
+
     runtime = None
     rt_path = os.path.join(set_dir, art_name(rust_doc) + ".runtime-image.json")
     if os.path.isfile(rt_path):
@@ -125,14 +156,17 @@ def load_evidence(set_dir: str, artifact_hint: str | None):
     return {
         "rust_path": rust,
         "br_path": br,
+        "lineage_path": lineage_file,
         "rust": rust_doc,
         "br": br_doc,
+        "lineage": lineage_doc,
         "runtime": runtime,
         "artifact_name": art_name(rust_doc),
         "artifact_sha256": art_sha,
         "artifact_size": rust_doc.get("artifact", {}).get("size"),
         "rust_sha256": _sha256_file(rust),
         "br_sha256": _sha256_file(br),
+        "lineage_sha256": lineage_sha,
     }
 
 
@@ -272,6 +306,45 @@ def build_cyclonedx(ev: dict) -> dict:
         })
         components.append(comp)
 
+    # --- Optional 0.11.0 reviewed boot/kernel source lineage components ----
+    lineage = ev.get("lineage")
+    if isinstance(lineage, dict):
+        for bcomp in sorted(lineage.get("components", []), key=lambda c: (c.get("kind", ""), c.get("name", ""))):
+            cname = bcomp.get("name", "")
+            cver = bcomp.get("version", "") or "UNKNOWN"
+            ckind = bcomp.get("kind", "boot")
+            ref = f"urn:dcent:lineage:{ckind}:{cname}@{cver}"
+            if ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            bprops = [
+                {"name": "dcent:component-kind", "value": ckind},
+                {"name": "dcent:delivery-mode", "value": str(lineage.get("delivery_mode", ""))},
+            ]
+            if bcomp.get("source_revision"):
+                bprops.append({"name": "dcent:source-revision", "value": str(bcomp["source_revision"])})
+            if bcomp.get("banner"):
+                bprops.append({"name": "dcent:kernel-banner", "value": str(bcomp["banner"])})
+            src_arc = bcomp.get("source_archive")
+            if isinstance(src_arc, dict) and src_arc.get("path"):
+                bprops.append({"name": "dcent:source-archive", "value": str(src_arc["path"])})
+                if src_arc.get("sha256"):
+                    bprops.append({"name": "dcent:source-archive-sha256", "value": str(src_arc["sha256"])})
+            cdx_comp = {
+                "bom-ref": ref,
+                "type": "firmware",
+                "name": cname,
+                "version": cver,
+                "scope": "required",
+                "properties": bprops,
+            }
+            if bcomp.get("component_sha256"):
+                cdx_comp["hashes"] = [{"alg": "SHA-256", "content": bcomp["component_sha256"]}]
+            lic_expr = bcomp.get("license_declared")
+            if lic_expr and lic_expr not in ("UNKNOWN", "NOASSERTION"):
+                cdx_comp["licenses"] = [{"expression": lic_expr}]
+            components.append(cdx_comp)
+
     scope = rust.get("scope", {})
     bom = {
         "bomFormat": "CycloneDX",
@@ -339,11 +412,12 @@ def build_spdx(ev: dict) -> dict:
         "versionInfo": version,
         "downloadLocation": "NOASSERTION",
         "filesAnalyzed": False,
+        "checksums": [{"algorithm": "SHA256", "checksumValue": ev["artifact_sha256"]}],
         "licenseConcluded": "NOASSERTION",
         "licenseDeclared": "NOASSERTION",
         "copyrightText": "NOASSERTION",
-        "comment": "DCENT_OS firmware image; see CycloneDX companion for hashes "
-                   f"and evidence bindings. Fund: {FUND_URL}",
+        "comment": "DCENT_OS firmware image with primary SHA-256 checksum and evidence bindings. "
+                   f"Fund: {FUND_URL}",
     })
     relationships.append({
         "spdxElementId": "SPDXRef-DOCUMENT",
@@ -388,6 +462,55 @@ def build_spdx(ev: dict) -> dict:
             "comment": f"Buildroot {comp['properties'][0]['value']}; license "
                        "evidence = legal-info file digests (not parsed)",
         })
+
+    # Optional 0.11.0 reviewed boot/kernel source lineage components.
+    # Unsupported/unverified licenses remain explicitly NOASSERTION.
+    lineage = ev.get("lineage")
+    if isinstance(lineage, dict):
+        for bcomp in sorted(lineage.get("components", []), key=lambda c: (c.get("kind", ""), c.get("name", ""))):
+            n += 1
+            comp_id = sid("Package", n)
+            lic_decl = bcomp.get("license_declared")
+            if not lic_decl or lic_decl == "UNKNOWN":
+                lic_decl = "NOASSERTION"
+            src_arc = bcomp.get("source_archive")
+            if isinstance(src_arc, dict) and src_arc.get("path"):
+                dl_loc = src_arc["path"]
+                src_info = (
+                    f"kind={bcomp.get('kind', '')}; source_archive={src_arc['path']}; "
+                    f"source_archive_sha256={src_arc.get('sha256', '')}"
+                )
+            elif lineage.get("delivery_mode") == "written_offer":
+                offer = (lineage.get("written_offer") or {}).get("offer_file") or {}
+                dl_loc = offer.get("path") or "WRITTEN-OFFER.txt"
+                src_info = f"kind={bcomp.get('kind', '')}; delivery_mode=written_offer; offer={dl_loc}"
+            else:
+                dl_loc = "NOASSERTION"
+                src_info = f"kind={bcomp.get('kind', '')}"
+            if bcomp.get("source_revision"):
+                src_info += f"; source_revision={bcomp['source_revision']}"
+            if bcomp.get("banner"):
+                src_info += f"; banner={bcomp['banner']}"
+            bpkg = {
+                "name": bcomp.get("name", ""),
+                "SPDXID": comp_id,
+                "versionInfo": bcomp.get("version", "UNKNOWN"),
+                "downloadLocation": dl_loc,
+                "filesAnalyzed": False,
+                "licenseConcluded": "NOASSERTION",
+                "licenseDeclared": lic_decl,
+                "copyrightText": "NOASSERTION",
+                "sourceInfo": src_info,
+                "comment": f"Reviewed {bcomp.get('kind', 'boot')} component lineage (WP-35)",
+            }
+            if bcomp.get("component_sha256"):
+                bpkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": bcomp["component_sha256"]}]
+            packages.append(bpkg)
+            relationships.append({
+                "spdxElementId": image_pkg,
+                "relationshipType": "CONTAINS",
+                "relatedSpdxElement": comp_id,
+            })
 
     return {
         "spdxVersion": SPDX_SPEC,
@@ -454,13 +577,31 @@ def validate_spdx(doc: dict) -> list[str]:
     if not doc.get("creationInfo", {}).get("created"):
         errs.append("creationInfo.created missing")
     ids = [doc["SPDXID"]]
+    pkg_by_id = {}
     for pkg in doc.get("packages", []):
         pid = pkg.get("SPDXID", "")
         if not pid.startswith("SPDXRef-") or pid in ids:
             errs.append(f"missing/duplicate SPDXID: {pid!r}")
         ids.append(pid)
-    if not any(r.get("relationshipType") == "DESCRIBES" for r in doc.get("relationships", [])):
+        pkg_by_id[pid] = pkg
+    describes = [
+        r.get("relatedSpdxElement")
+        for r in doc.get("relationships", [])
+        if r.get("relationshipType") == "DESCRIBES"
+    ]
+    if not describes:
         errs.append("document must DESCRIBES at least one package")
+    else:
+        primary = pkg_by_id.get(describes[0])
+        if not primary:
+            errs.append(f"DESCRIBES target {describes[0]!r} not found in packages")
+        else:
+            checksums = primary.get("checksums") or []
+            if not any(
+                c.get("algorithm") == "SHA256" and _SHA_RE.match(str(c.get("checksumValue", "")))
+                for c in checksums
+            ):
+                errs.append("primary SPDX package missing valid SHA256 checksum")
     return errs
 
 
@@ -477,6 +618,8 @@ def main(argv=None) -> int:
                     ".rust-dependencies.json and <artifact>.buildroot-legal.json")
     ap.add_argument("--artifact", help="artifact filename prefix when the dir "
                     "holds more than one set")
+    ap.add_argument("--lineage", help="optional 0.11.0 <artifact>.source-lineage.json "
+                    "document describing reviewed boot/kernel components and sources")
     ap.add_argument("--format", choices=["cyclonedx", "spdx", "both"], default="both")
     ap.add_argument("--out", help="output path for a single --format; "
                     "never written inside the evidence dir by default")
@@ -491,7 +634,7 @@ def main(argv=None) -> int:
     if not os.path.isdir(set_dir):
         _fail(f"not a directory: {set_dir}")
     try:
-        ev = load_evidence(set_dir, args.artifact)
+        ev = load_evidence(set_dir, args.artifact, lineage_path=args.lineage)
     except (EvidenceError, json.JSONDecodeError) as exc:
         _fail(str(exc))
 

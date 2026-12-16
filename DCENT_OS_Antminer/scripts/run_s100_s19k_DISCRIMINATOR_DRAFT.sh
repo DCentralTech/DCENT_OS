@@ -26,7 +26,7 @@
 #     (8250-family interface); the script probes once and falls back to
 #     /proc/interrupts serial-IRQ deltas. If both are unusable, D2
 #     (env-gated TIOCGICOUNT telemetry in serial_mining.rs, owned by the
-#     sibling agent) is required instead.
+#     companion step) is required instead.
 #   - IRQ lines may be shared/coarse; DELTAS between samples are the signal.
 #
 # FLASH false. GPIO437 never written. S99 restore remains the operator's path.

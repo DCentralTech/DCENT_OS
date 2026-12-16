@@ -13,7 +13,7 @@ default = []
 asic-bm1373-research = []
 # Research-only KF1950 (WhatsMiner K-series) driver.
 # UNTESTED — produces zero nonces in upstream fork. Do not enable in
-# production builds.
+# production builds. See
 asic-kf1950 = []
 # MSBT0501 / LT0051 — the Scrypt ASIC in the Hammer DC0x line (DC02/DC04/DC06).
 # Compiles the `lt0051` module: real, host-tested frame builders/parsers behind
@@ -27,7 +27,7 @@ asic-lt0051 = []
 # `DCENT_OS_AvalonMiner/` to plug the K230 mm_pkg shim into the same
 # AsicDriver trait + dispatcher used by Bitmain BM-family chips. Phase 1 talks
 # to Canaan's encrypted asic_miner_e RT-Smart blob via SysV msgq + 266-byte
-# mm_pkg — and
+# mm_pkg — see  and
 #  memory entry.
 asic-avalon = []
 

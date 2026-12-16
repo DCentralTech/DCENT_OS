@@ -37,6 +37,8 @@ pub enum ChannelArtifactKind {
     NativeSdImage,
     #[serde(rename = "sd-payload-tar")]
     SdPayloadTar,
+    #[serde(rename = "cv1835-overlay-cpio")]
+    Cv1835OverlayCpio,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +57,22 @@ pub struct ChannelFeedPayload {
     pub product: String,
     pub release_channel: UpdateChannel,
     pub source_commit: String,
+    /// OTA-8 (2026-11-05): OPTIONAL publish timestamp for fleet forensics.
+    /// Schema-tolerant on purpose — feeds emitted before this field existed
+    /// must keep parsing, and future producers may include it without
+    /// breaking deployed parsers. Devices LOG it and NEVER trust it: no
+    /// selection, replay, or downgrade decision may read it (the monotone
+    /// version floor stays the freshness oracle; Zynq has no trusted RTC).
+    #[serde(default)]
+    pub published_at: Option<String>,
+    /// WP-10 / v0.11.0 CRL: optional bounded list of revoked release signing
+    /// key IDs (64-char lowercase hex) published by `release_channel_feed.py`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_key_ids: Vec<String>,
+    /// WP-10 / v0.11.0 CRL: optional bounded list of revoked release IDs
+    /// published by `release_channel_feed.py`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_releases: Vec<String>,
     pub targets: Vec<ChannelFeedTarget>,
 }
 
@@ -74,6 +92,10 @@ pub struct ChannelFeedTarget {
     pub sha256: String,
     pub url: String,
     pub size: u64,
+    /// WP-10 / v0.11.0: optional per-target yank flag published by
+    /// `release_channel_feed.py` (defaults to false for legacy feeds).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yanked: bool,
 }
 
 /// Host Toolbox discovery uses the same signed-byte ChannelFeed envelope.
@@ -125,6 +147,10 @@ pub struct ToolboxChannelFeedTarget {
     pub sha256: String,
     pub url: String,
     pub size: u64,
+    /// WP-10 / v0.11.0: optional per-target yank flag published by
+    /// `release_channel_feed.py` (defaults to false for legacy feeds).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yanked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -314,6 +340,29 @@ mod tests {
         assert_eq!(UPDATE_SCHEMA_VERSION, 1);
     }
 
+    #[test]
+    fn channel_payload_published_at_is_optional_and_tolerant() {
+        // OTA-8: absent (every feed emitted before the field existed) must
+        // parse to None; a well-formed present value must round-trip; a
+        // non-string value is a wire-type error and refuses.
+        let feed: ChannelFeed = serde_json::from_str(CHANNEL_FIXTURE).unwrap();
+        let payload: ChannelFeedPayload = serde_json::from_str(&feed.payload).unwrap();
+        assert_eq!(payload.published_at, None);
+
+        let original: serde_json::Value = serde_json::from_str(&feed.payload).unwrap();
+        let mut with_stamp = original.clone();
+        with_stamp["published_at"] = serde_json::json!("2026-11-05T12:00:00Z");
+        let stamped: ChannelFeedPayload = serde_json::from_value(with_stamp).unwrap();
+        assert_eq!(
+            stamped.published_at.as_deref(),
+            Some("2026-11-05T12:00:00Z")
+        );
+
+        let mut typed = original.clone();
+        typed["published_at"] = serde_json::json!(1762300000);
+        assert!(serde_json::from_value::<ChannelFeedPayload>(typed).is_err());
+    }
+
     fn sample_payload() -> PackagePayload {
         PackagePayload {
             name: "rootfs.ext2".to_string(),
@@ -367,7 +416,7 @@ mod tests {
 
     #[test]
     fn install_intent_serializes_in_camelcase_wire_form() {
-        let json = serde_json::to_value(&sample_install_intent()).unwrap();
+        let json = serde_json::to_value(sample_install_intent()).unwrap();
         // Pin every camelCase field so a refactor can't silently flip
         // any of them — every consumer relies on these names.
         for field in [

@@ -51,6 +51,41 @@ DIFFICULTY_1_TARGET = 0x00000000FFFF00000000000000000000000000000000000000000000
 
 
 # ---------------------------------------------------------------------------
+# Lane-true emission (E6 T1, 2026-10-11)
+# ---------------------------------------------------------------------------
+# BM1362 nonce-space division law (S19-generation family law; E6 spec
+#
+# §4.4): every (chip, core) lane searches ONLY nonces whose identity fields
+# equal its own address/core id:
+#     N = (big_core << 25) | (chip_addr << 17) | k,   k in [0, 2^17)
+# The identity bits ARE part of the pool-valid nonce, so a daemon that decodes
+# `chip = ((N >> 17) & 0xFF) // stride`, `core = N >> 25` attributes every
+# emitted nonce exactly. `N` here is the BIG-ENDIAN view of the 4 wire nonce
+# bytes (the daemon's `nonce.swap_bytes()`); the int this engine hashes is the
+# little-endian view of the SAME bytes (`_swap32(N)`), matching the daemon's
+# share-path `nonce` word byte-for-byte.
+
+LANE_FREE_BITS = 17            # per-(chip,core) lane freedom = nonce bits [16:0]
+LANE_ADDR_SHIFT = 17           # chip-address field base bit [24:17] of N
+LANE_CORE_SHIFT = 25           # big-core field base bit [31:25] of N
+LANE_FREE_MASK = (1 << LANE_FREE_BITS) - 1
+
+
+def lane(base_fields: int, k: int) -> int:
+    """Lane word N: identity bits | free bits (BM1362 division law, E6 §4.4).
+
+    `base_fields` carries the fixed identity `(big_core << 25) | (addr << 17)`;
+    `k` is the free-bit search index (only bits [16:0] are honored).
+    """
+    return (base_fields | (k & LANE_FREE_MASK)) & 0xFFFFFFFF
+
+
+def _swap32(word: int) -> int:
+    """Byte-reverse a 32-bit word: the LE int of the same 4 wire bytes."""
+    return struct.unpack("<I", struct.pack(">I", word & 0xFFFFFFFF))[0]
+
+
+# ---------------------------------------------------------------------------
 # Hash helpers
 # ---------------------------------------------------------------------------
 
@@ -61,19 +96,24 @@ def sha256d(header: bytes) -> bytes:
 
 
 def hash_to_uint_le(hash32: bytes) -> int:
-    """Interpret a 32-byte hash as a little-endian unsigned integer
-    (Bitcoin-Core-internal uint256 storage convention). NOT the daemon's
-    share-gate convention — see hash_to_uint_be."""
+    """Interpret a 32-byte SHA256d digest as a little-endian unsigned integer.
+
+    THIS IS the share-gate convention (r10a, 2026-10-08, wave 7): the daemon's
+    `validate_full_header` compares the BYTE-REVERSED digest against the
+    big-endian target — interpreting the raw digest little-endian is the same
+    comparison, and it is how Bitcoin itself compares a block hash to its
+    target (the double-SHA256 output is the hash in inner/little-endian
+    order).  Share scanning MUST use this; the raw big-endian view is the
+    block-hash DISPLAY form only.
+    """
     return int.from_bytes(hash32, "little")
 
 
 def hash_to_uint_be(hash32: bytes) -> int:
-    """Interpret a 32-byte hash as a big-endian unsigned integer.
+    """Interpret a 32-byte SHA256d digest as a big-endian unsigned integer.
 
-    This is the DAEMON's share-target convention: dcentrald-stratum
-    difficulty.rs::meets_target compares hash bytes MSB-to-LSB, and the
-    targets from target_from_difficulty/target_from_nbits are big-endian
-    bignums. Share scanning MUST use this, not the Core-internal LE view.
+    This is the block-hash DISPLAY form (byte-reversed inner hash) — NOT the
+    share-gate comparator.  Kept for display/diagnostics only.
     """
     return int.from_bytes(hash32, "big")
 
@@ -285,7 +325,8 @@ class FoundShare:
     """A REAL share: nonce + the double-SHA256 digest that met the target."""
 
     nonce: int
-    digest_uint: int     # int.from_bytes(sha256d, "big") — daemon share-gate convention
+    digest_uint: int     # int.from_bytes(sha256d, "little") — the share-gate
+                         # convention (see hash_to_uint_le; r10a-proven)
     digest: bytes         # raw 32-byte sha256d output
     job_id: int
     version_bits: int
@@ -298,16 +339,36 @@ def _scan(
     max_nonces: int,
     nonce_stride: int,
     want: int,
+    lane_base: Optional[int] = None,
 ) -> List[FoundShare]:
-    """Scan up to `max_nonces` candidates; collect up to `want` real shares."""
+    """Scan up to `max_nonces` candidates; collect up to `want` real shares.
+
+    Two search geometries over the SAME real sha256d work:
+
+    * `lane_base is None` (legacy block window): walk `nonce = start_nonce +
+      i * nonce_stride` — a contiguous (strided) window.
+    * `lane_base is not None` (E6 T1 lane-true): walk the free bits of one
+      (chip, core) lane — the hashed int is `_swap32(lane(lane_base, k))`
+      with `k = start_nonce + i * nonce_stride` (start_nonce seeds the
+      free-bit walk for per-job diversity). The lane identity bits are held
+      fixed, exactly like silicon nonce-space division. `k` wraps at the
+      2^17 lane freedom, so a window larger than the lane re-searches the
+      same nonces — callers bound `max_nonces` accordingly.
+    """
     found: List[FoundShare] = []
     target = job.target
     prefix = job.header_prefix
-    nonce = start_nonce
+    walk = start_nonce  # k-walk (lane mode) or the nonce itself (legacy mode)
     for i in range(max_nonces):
+        if lane_base is not None:
+            nonce = _swap32(lane(lane_base, walk))
+        else:
+            nonce = walk
         if prefix is not None:
             base = _PREFIX_BASE_CACHE.get(prefix)
             if base is None:
+                if len(_PREFIX_BASE_CACHE) >= _PREFIX_BASE_CACHE_CAP:
+                    _PREFIX_BASE_CACHE.clear()
                 base = hashlib.sha256(prefix[:64])
                 _PREFIX_BASE_CACHE[prefix] = base
             inner = base.copy()
@@ -318,11 +379,16 @@ def _scan(
                 job.midstate, job.tail + struct.pack("<I", nonce & 0xFFFFFFFF)
             )
         digest = hashlib.sha256(inner_digest).digest()
-        if int.from_bytes(digest, "big") <= target:
+        # Share gate (r10a-proven): the daemon compares the BYTE-REVERSED
+        # digest to the big-endian target == interpreting this raw digest
+        # LITTLE-endian.  The old raw big-endian comparator produced nonces
+        # that could never validate daemon-side (block a genuinely fresh,
+        # promptly-read nonce in run r10a: FULL_HEADER_DIAG meets=false).
+        if int.from_bytes(digest, "little") <= target:
             found.append(
                 FoundShare(
                     nonce=nonce & 0xFFFFFFFF,
-                    digest_uint=int.from_bytes(digest, "big"),
+                    digest_uint=int.from_bytes(digest, "little"),
                     digest=digest,
                     job_id=job.job_id,
                     version_bits=job.version_bits,
@@ -331,7 +397,7 @@ def _scan(
             )
             if len(found) >= want:
                 break
-        nonce += nonce_stride
+        walk += nonce_stride
     return found
 
 
@@ -339,8 +405,12 @@ def _scan(
 # prefix bytes — never by object identity, which can be reused after GC).
 # Cleared explicitly by clear_job_cache(); bounded by the caller's distinct
 # job count.  hashlib objects support neither weakrefs nor use as dict keys,
-# so a plain dict keyed on the bytes is the safe shape.
+# so a plain dict keyed on the bytes is the safe shape.  F9 (wave 6d): the
+# twin bridge sees ~38 DISTINCT header prefixes/s (unique merkle per work),
+# so _scan opportunistically resets the cache past a hard cap to bound
+# memory on long mining runs (recompute on miss is one C sha256 call).
 _PREFIX_BASE_CACHE: "dict[bytes, 'hashlib._Hash']" = {}
+_PREFIX_BASE_CACHE_CAP = 8192
 
 
 def clear_job_cache() -> None:
@@ -353,16 +423,19 @@ def search(
     start_nonce: int = 0,
     max_nonces: int = 1 << 20,
     nonce_stride: int = 1,
+    lane_base: Optional[int] = None,
 ) -> Optional[FoundShare]:
     """Search a nonce window for one real share.
 
     `nonce_stride` models per-chip nonce-range distribution
     (HASH_COUNTING_NUMBER / core interleaving): each simulated searching
     core walks its own stride through the 32-bit nonce space.
+    `lane_base` (E6 T1) switches the geometry to lane-true: the walk covers
+    the free bits of one (chip, core) lane (see `_scan`).
     """
     if max_nonces <= 0:
         raise ValueError("max_nonces must be positive")
-    hits = _scan(job, start_nonce, max_nonces, nonce_stride, want=1)
+    hits = _scan(job, start_nonce, max_nonces, nonce_stride, want=1, lane_base=lane_base)
     return hits[0] if hits else None
 
 
@@ -372,11 +445,12 @@ def search_many(
     max_nonces: int,
     want: int,
     nonce_stride: int = 1,
+    lane_base: Optional[int] = None,
 ) -> List[FoundShare]:
     """Collect up to `want` real shares from one window (bounded work)."""
     if max_nonces <= 0:
         raise ValueError("max_nonces must be positive")
-    return _scan(job, start_nonce, max_nonces, nonce_stride, want)
+    return _scan(job, start_nonce, max_nonces, nonce_stride, want, lane_base=lane_base)
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +506,11 @@ def search_parallel(
 
 __all__ = [
     "DIFFICULTY_1_TARGET",
+    "LANE_FREE_BITS",
+    "LANE_ADDR_SHIFT",
+    "LANE_CORE_SHIFT",
+    "LANE_FREE_MASK",
+    "lane",
     "sha256d",
     "hash_to_uint_le",
     "hash_to_uint_be",

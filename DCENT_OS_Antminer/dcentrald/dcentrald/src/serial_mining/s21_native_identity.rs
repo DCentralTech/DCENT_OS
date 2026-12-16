@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 pub(super) fn capture(
     admission: &AmlogicNoPicAdmission,
     service: &AmlogicPowerThermalService,
-) -> Result<()> {
+) -> Result<[Option<String>; 3]> {
     let pages = admission.read_identity_pages(service, Instant::now() + Duration::from_secs(5))?;
     match admission.profile() {
         AmlogicNoPicProfile::S21 => validate_pages(admission.populated_slots(), &pages),
+        AmlogicNoPicProfile::T21 => validate_t21_pages(admission.populated_slots(), &pages),
         AmlogicNoPicProfile::S21Pro | AmlogicNoPicProfile::S21Xp => {
             validate_bm1370_pages(admission.profile(), admission.populated_slots(), &pages)
         }
@@ -34,7 +35,7 @@ pub(super) fn capture(
         }
     }
     admission.bind_population_polarity(service, names.each_ref().map(|name| name.as_deref()))?;
-    Ok(())
+    Ok(names)
 }
 
 pub(super) fn validate_pages(population: [bool; 3], pages: &[Option<Vec<u8>>; 3]) -> Result<()> {
@@ -70,6 +71,47 @@ pub(super) fn validate_pages(population: [bool; 3], pages: &[Option<Vec<u8>>; 3]
             "S21 slot{slot} missing factory serial"
         );
         tracing::info!(slot, board = %identity.board_name, serial = %identity.board_serial, "S21 fresh factory identity admitted; factory page remains protected");
+    }
+    Ok(())
+}
+
+/// Exact T21 (`am3-t21`) factory identity validation: admits only two-vendor
+/// GPIO437-traced `BHB68701` and `BHB68703` (108-chip BM1368); `BHB68705` stays
+/// refused because its GPIO437 polarity is untraced.
+pub(super) fn validate_t21_pages(
+    population: [bool; 3],
+    pages: &[Option<Vec<u8>>; 3],
+) -> Result<()> {
+    anyhow::ensure!(
+        population.iter().any(|present| *present),
+        "empty T21 population"
+    );
+    for (slot, page) in pages.iter().enumerate() {
+        anyhow::ensure!(
+            page.is_some() == population[slot],
+            "T21 plug/EEPROM disagreement at slot{slot}"
+        );
+        let Some(page) = page else {
+            continue;
+        };
+        let identity = decode_deployed_eeprom(page)
+            .with_context(|| format!("T21 slot{slot} deployed identity"))?;
+        anyhow::ensure!(
+            matches!(identity.board_class, 4 | 5) && identity.region_1_crc5 == Crc5Check::Match,
+            "T21 slot{slot} class/identity checksum rejected"
+        );
+        anyhow::ensure!(
+            matches!(identity.board_name.as_str(), "BHB68701" | "BHB68703")
+                && observed_protocol_from_deployed_page(page) == Some(AsicProtocolIdentity::Bm1368),
+            "T21 slot{slot} unsupported or untraced deployed board {} / {}",
+            identity.board_name,
+            identity.chip_marking
+        );
+        anyhow::ensure!(
+            !identity.board_serial.trim().is_empty(),
+            "T21 slot{slot} missing factory serial"
+        );
+        tracing::info!(slot, board = %identity.board_name, serial = %identity.board_serial, "T21 fresh factory identity admitted; factory page remains protected");
     }
     Ok(())
 }

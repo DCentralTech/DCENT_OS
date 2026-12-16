@@ -30,6 +30,7 @@ pub mod bb_factory_profile;
 /// `zhiju_eeprom`, byte-exact from the AMTC S19k Pro jig. Same CRC5 + identity layout,
 /// 6-byte-longer block. Unblocks native-BM1366 identity-gated admission.
 pub mod bm1366_eeprom;
+pub mod bm1398_zhiju_factory;
 /// S21/BM1368 per-chip temperature readback DTO shape (HAL-free, not live-proven by default).
 pub mod bm1368_temperature;
 pub mod bm1398_get_address;
@@ -65,6 +66,10 @@ pub mod braiinsos_proto_wire_types;
 pub mod cgminer_catalog;
 ///  cgmsg-A: full CGMiner status code map (HAL-free).
 pub mod cgminer_status_codes;
+///  H5 (R3 §2.2): per-hashboard telemetry history ring — 2 h @ 10 s +
+/// 48 h @ 5 m RAM tiers, nulls-never-zeros temp law, provenance carried
+/// through time (HAL-free; frozen `dcentos.chain-history/v1` shape).
+pub mod chain_history;
 ///  cis-A: per-chip-family cold-boot init constants (HAL-free).
 pub mod chip_init;
 ///  thm-C: cold-environment auto-target adjuster (HAL-free).
@@ -223,6 +228,15 @@ pub enum OperatingMode {
 }
 
 impl OperatingMode {
+    /// Operator-facing dashboard title. Display and serde retain the device ID.
+    pub fn display_title(self) -> &'static str {
+        match self {
+            Self::Home => "Heating",
+            Self::Standard => "Standard",
+            Self::Hacker => "Advanced",
+        }
+    }
+
     /// Classify the persisted `[mode].active` string into the public API mode.
     ///
     /// `heater` is a config alias for Home mode. Keep this centralized so

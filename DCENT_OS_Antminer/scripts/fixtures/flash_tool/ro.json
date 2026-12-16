@@ -1,0 +1,8 @@
+{
+   "blockdevices": [
+      {
+         "name": "sdb", "type": "disk", "size": "7.5G", "model": "Locked Card",
+         "rm": "1", "ro": "1", "mountpoints": null
+      }
+   ]
+}

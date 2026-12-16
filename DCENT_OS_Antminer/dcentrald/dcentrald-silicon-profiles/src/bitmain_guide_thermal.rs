@@ -576,7 +576,7 @@ mod tests {
                     assert_eq!(
                         m.expected_sensors_per_board(),
                         guide_count,
-                        "{guide_model} guide count vs VNish {} ({})",
+                        "{guide_model} guide count and VNish reading {} ({})",
                         m.btm_model,
                         m.model_code
                     );

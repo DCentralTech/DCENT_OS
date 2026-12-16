@@ -93,6 +93,12 @@ else
     fi
 fi
 
+if PYTHONDONTWRITEBYTECODE=1 python3 -I -B "$SCRIPT_DIR/test_session_latch_supervisor_term.py" --admission-only; then
+    pass 'interrupted admission retains one owner across prepare, fork and publication'
+else
+    fail 'interrupted admission fixture failed'
+fi
+
 run_main_start=$(grep -nF 'async fn run_main(' \
     "$DAEMON_MAIN_SOURCE" | head -n 1 | cut -d: -f1)
 sigint_registration=$(awk -v start="$run_main_start" \
@@ -394,8 +400,8 @@ IFS=$OLD_IFS
 # sysupgrade wrappers (am2-s17plus / am2-t17 / am2-t17plus); every one binds
 # the hardware-session latch and the canonical update transaction, verified
 # by the per-script contract checks in this loop.
-[ "$SYSUPGRADES_CHECKED" -eq 7 ] \
-    || fail "expected 7 Zynq sysupgrade hardware-session callers, found $SYSUPGRADES_CHECKED"
+[ "$SYSUPGRADES_CHECKED" -eq 15 ] \
+    || fail "expected 15 Zynq sysupgrade hardware-session callers, found $SYSUPGRADES_CHECKED"
 
 for platform in zynq amlogic; do
     web_root="$BOARD_DIR/$platform/rootfs-overlay/root/web"

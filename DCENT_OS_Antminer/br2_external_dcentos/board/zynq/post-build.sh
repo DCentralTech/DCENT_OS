@@ -42,6 +42,12 @@ MANIFEST_JSON_DST="${TARGET_DIR}/usr/libexec/dcentos/sysupgrade-manifest-json.py
 cp "$MANIFEST_JSON_SRC" "$MANIFEST_JSON_DST"
 chmod 0755 "$MANIFEST_JSON_DST"
 
+# S9 stock95 health custody/provisioning has one host/target implementation.
+S9_STOCK95_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/sysupgrade_s9_stock95.py"
+[ -r "$S9_STOCK95_SRC" ] || { echo "DCENTos post-build: stock95 helper missing" >&2; exit 1; }
+cp "$S9_STOCK95_SRC" "${TARGET_DIR}/usr/libexec/dcentos/sysupgrade-s9-stock95.py"
+chmod 0755 "${TARGET_DIR}/usr/libexec/dcentos/sysupgrade-s9-stock95.py"
+
 # Install the evidence-backed payload geometry used by producers, host gates,
 # and target consumers. The host source is canonical; the target filename is
 # an installed ABI, not a second implementation.
@@ -53,6 +59,24 @@ ZYNQ_GEOMETRY_DST="${TARGET_DIR}/usr/libexec/dcentos/sysupgrade-zynq-geometry.sh
 }
 cp "$ZYNQ_GEOMETRY_SRC" "$ZYNQ_GEOMETRY_DST"
 chmod 0644 "$ZYNQ_GEOMETRY_DST"
+
+# REVERT-RAIL (wave 17): the never-destructive rollback verification
+# core consumed by /usr/sbin/dcent-rollback-slot-flip (uImage CRC +
+# rootfs magic + env classification). Host source is canonical; the
+# installed path is the executor ABI.
+ROLLBACK_VERIFY_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/dcent_rollback_verify.py"
+ROLLBACK_VERIFY_DST="${TARGET_DIR}/usr/libexec/dcentos/dcent_rollback_verify.py"
+[ -r "$ROLLBACK_VERIFY_SRC" ] || {
+    echo "DCENTos post-build (zynq): ERROR: rollback verifier not found at $ROLLBACK_VERIFY_SRC" >&2
+    exit 1
+}
+cp "$ROLLBACK_VERIFY_SRC" "$ROLLBACK_VERIFY_DST"
+chmod 0755 "$ROLLBACK_VERIFY_DST"
+install -m 0644 "$(dirname "$ROLLBACK_VERIFY_SRC")/drop1_config_schema.json" \
+    "$(dirname "$ROLLBACK_VERIFY_DST")/drop1_config_schema.json" || exit 1
+
+install -m 0755 "${BR2_EXTERNAL_DCENTOS_PATH}/../tools/prepare-drop1-config-handoff" \
+    "${TARGET_DIR}/usr/libexec/dcentos/prepare-drop1-config-handoff" || exit 1
 
 # 2026-09-15 rootfs-window triage: strip python stdlib fat a miner target
 # never uses. ensurepip is the pip bootstrap (bundled wheels); zoneinfo is
@@ -153,8 +177,8 @@ fi
 # `restore_to_stock::lookup_in_stock_manifest()` probes
 # /etc/dcentos/stock-bitmain-manifest.json first, then falls back to
 # the in-tree path. Mirroring W10-A's pattern keeps the source-of-truth
-# in knowledge-base/ and the runtime copy in the overlay.
-MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../knowledge-base/firmware-archive/stock-bitmain-manifest.json"
+# in vendor-inputs/ and the runtime copy in the overlay.
+MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
 if [ -f "$MANIFEST_SRC" ]; then
     cp "$MANIFEST_SRC" "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json"
     chmod 644 "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json" 2>/dev/null || true
@@ -273,7 +297,13 @@ if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
         echo "DCENTos post-build: ERROR: release public key not found at ${DCENT_RELEASE_PUBKEY_FILE}" >&2
         exit 1
     fi
+    # A2 (round-5 v2 revision): the anchor prefers the registry-derived
+# multi-block PEM (all listed keys, current first) when composed.
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "${DCENT_RELEASE_ANCHOR_FILE}" ]; then
+    cp "${DCENT_RELEASE_ANCHOR_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+else
     cp "${DCENT_RELEASE_PUBKEY_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+fi
     chmod 644 "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
     echo "DCENTos post-build: embedded release public key"
 elif [ "${DCENT_REQUIRE_RELEASE_KEY:-0}" = "1" ]; then
@@ -293,37 +323,29 @@ fi
 python3 "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/provision_runtime_policy.py" "$TARGET_DIR"
 dcent_provision_release_image "$TARGET_DIR" "zynq"
 
+# Only the S9 stock95 cohort installs this exact source-owned runtime. AM2
+# keeps its independent participant and post-build path. Use the SAME assembler
+# and controlled static compiler invocation as its future updater capsule.
+if [ -n "${BR2_CONFIG:-}" ] && grep -q '^BR2_PACKAGE_S9_NAND_WINDOW=y$' "$BR2_CONFIG"; then
+    STOCK95_CC="${DCENT_STOCK95_CAPSULE_CC:-}"
+    if [ -z "$STOCK95_CC" ]; then
+        for candidate in "${HOST_DIR:-}/bin"/arm*-gcc; do
+            [ -x "$candidate" ] || continue
+            STOCK95_CC=$candidate
+            break
+        done
+    fi
+    [ -n "$STOCK95_CC" ] || { echo "DCENTos post-build: stock95 ARM compiler unavailable" >&2; exit 1; }
+    python3 "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/build_stock95_capsule.py" \
+        --install-runtime "$TARGET_DIR" --compiler "$STOCK95_CC" \
+        >/dev/null || { echo "DCENTos post-build: stock95 runtime assembly failed" >&2; exit 1; }
+fi
+
 strip_sysupgrade_offline_harness() {
     _sysupgrade="${TARGET_DIR}/usr/sbin/sysupgrade"
     [ -f "$_sysupgrade" ] || return 0
-    _tmp="${_sysupgrade}.strip.$$"
-    awk '
-        !skip && $0 ~ /^if[[:space:]]/ && index($0, "DCENT_SYSUPGRADE_OFFLINE_HARNESS") {
-            skip = 1
-            depth = 1
-            next
-        }
-        skip {
-            if ($0 ~ /^[[:space:]]*if[[:space:]].*;[[:space:]]*then$/) {
-                depth++
-            }
-            if ($0 ~ /^[[:space:]]*fi[[:space:]]*$/) {
-                depth--
-                if (depth == 0) {
-                    skip = 0
-                }
-            }
-            next
-        }
-        { print }
-    ' "$_sysupgrade" > "$_tmp"
-    mv "$_tmp" "$_sysupgrade"
-    chmod 0755 "$_sysupgrade"
-    if grep -Eq 'DCENT_SYSUPGRADE_OFFLINE_HARNESS|DCENT_SYSUPGRADE_OFFLINE_MARKER|dcent-sysupgrade-offline-nandsim-harness-v1|offline harness overrides are disabled' "$_sysupgrade"; then
-        echo "DCENTos post-build: ERROR: deployed sysupgrade still contains offline harness hooks" >&2
-        exit 1
-    fi
-    echo "DCENTos post-build: stripped offline harness hooks from deployed sysupgrade"
+    python3 "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/sysupgrade_release_render.py" "$_sysupgrade"
+    echo "DCENTos post-build (zynq): rendered production sysupgrade with deploy guards preserved"
 }
 
 strip_sysupgrade_offline_harness

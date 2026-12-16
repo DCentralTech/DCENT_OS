@@ -3,24 +3,28 @@ From: DCENT <dev@d-central.tech>
 Date: 2026-08-15
 Subject: [PATCH] dcent: add k230-nano3s board (Canaan Avalon Nano 3S)
 
-Adds a device tree for the Canaan Avalon Nano 3S K230 home miner:
-SPI-NAND on spi0 with the stock fixed-partition map taken from the
-vendor USB_UP.AUP update records (build 2026-04-02) and the factory
-master image:
+Adds a complete device tree for the Canaan Avalon Nano 3S K230D home miner:
+- 112 MiB K230D Linux DRAM window (`memory@0`, 0x200000..0x7000000)
+- Console on uart0 (`serial0` -> ttyS0) and A3197S chain bus on uart3
+  (`serial3` -> ttyS3)
+- USB0 peripheral gadget (`dr_mode = "peripheral"`)
+- Fan PWM (`&pwm`), IIO SAR-ADC (`&adc`), I2C buses (`&i2c2`/`&i2c3`),
+  fan tachometer timer (`&timer5`), and hardware watchdogs (`&wdt0`/`&wdt1`)
+- SPI-NAND on spi0 with the stock fixed-partition map (uboot_env sized to
+  128 KiB = 0x20000 to match the SPI-NAND eraseblock, plus 56 MiB data@c800000):
 
-    uboot_env  0x0500000  1 MiB   (redundant copies 0x500000/0x580000)
-    rtt        0x0600000  4 MiB
-    linux      0x0A00000  8 MiB
-    rootfs     0x1200000 48 MiB   (UBI)
-    app        0x4200000 12 MiB   (UBI)
-
-Console on uart0 (stock bootargs use console=ttyS0).
+    uboot_env  0x0500000 128 KiB  (SPI-NAND 128 KiB eraseblock aligned)
+    rtt        0x0600000   4 MiB
+    linux      0x0A00000   8 MiB
+    rootfs     0x1200000  48 MiB  (UBI)
+    app        0x4200000  12 MiB  (UBI)
+    data       0xC800000  56 MiB  (UBI persistent state)
 
 Signed-off-by: DCENT <dev@d-central.tech>
 ---
- arch/riscv/boot/dts/canaan/Makefile        |  1 +
- arch/riscv/boot/dts/canaan/k230-nano3s.dts | 68 ++++++++++++++++++++++++++
- 2 files changed, 69 insertions(+)
+ arch/riscv/boot/dts/canaan/Makefile        |   1 +
+ arch/riscv/boot/dts/canaan/k230-nano3s.dts | 124 ++++++++++++++++++++++++++
+ 2 files changed, 125 insertions(+)
  create mode 100644 arch/riscv/boot/dts/canaan/k230-nano3s.dts
 
 diff --git a/arch/riscv/boot/dts/canaan/Makefile b/arch/riscv/boot/dts/canaan/Makefile
@@ -40,13 +44,14 @@ new file mode 100644
 index 0000000..3333333
 --- /dev/null
 +++ b/arch/riscv/boot/dts/canaan/k230-nano3s.dts
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,120 @@
 +// SPDX-License-Identifier: GPL-2.0 OR MIT
 +/*
-+ * DCENT board file for the Canaan Avalon Nano 3S (K230).
++ * DCENT board file for the Canaan Avalon Nano 3S (K230D).
 + *
-+ * Hardware: K230 dual-core (RV64 1.6GHz + RT-Smart small core),
-+ * 256 MiB SPI-NAND, 12x A3197S hashing dies.
++ * Hardware: K230D dual-core (RV64 1.6GHz + RT-Smart core), 128 MiB SIP DRAM
++ * (112 MiB Linux window at 0x200000..0x7000000), 256 MiB SPI-NAND (128 KiB
++ * PEB), 12x A3197S hashing dies on UART3 (serial@91403000 -> ttyS3).
 + *
 + * Partition map: stock USB_UP.AUP item records (nand_a/nand_b slots),
 + * build 2026-04-02 - see DCENT_OS_AvalonMiner in the DCENT monorepo.
@@ -60,12 +65,59 @@ index 0000000..3333333
 +	model = "Canaan Avalon Nano 3S (DCENT)";
 +	compatible = "canaan,k230-nano3s", "canaan,kendryte-k230";
 +
++	aliases {
++		serial0 = &uart0;
++		serial3 = &uart3;
++	};
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x00 0x00200000 0x00 0x06e00000>;
++	};
++
 +	chosen {
 +		stdout-path = "serial0:115200n8";
 +	};
 +};
 +
 +&uart0 {
++	status = "okay";
++};
++
++&uart3 {
++	status = "okay";
++};
++
++&usb0 {
++	status = "okay";
++	dr_mode = "peripheral";
++};
++
++&pwm {
++	status = "okay";
++};
++
++&adc {
++	status = "okay";
++};
++
++&i2c2 {
++	status = "okay";
++};
++
++&i2c3 {
++	status = "okay";
++};
++
++&timer5 {
++	status = "okay";
++};
++
++&wdt0 {
++	status = "okay";
++};
++
++&wdt1 {
 +	status = "okay";
 +};
 +
@@ -88,7 +140,7 @@ index 0000000..3333333
 +
 +			uboot-env@500000 {
 +				label = "uboot_env";
-+				reg = <0x0500000 0x0010000>;
++				reg = <0x0500000 0x0020000>;
 +			};
 +			rtt@600000 {
 +				label = "rtt";
@@ -105,6 +157,10 @@ index 0000000..3333333
 +			app@4200000 {
 +				label = "app";
 +				reg = <0x4200000 0x0c00000>;
++			};
++			data@c800000 {
++				label = "data";
++				reg = <0x0c800000 0x03800000>;
 +			};
 +		};
 +	};

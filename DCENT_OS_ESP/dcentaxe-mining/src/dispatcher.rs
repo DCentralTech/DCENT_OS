@@ -163,6 +163,18 @@ fn validate_work_header(
     (header, achieved_diff, meets_pool_target)
 }
 
+/// Wire convention for the 6th `mining.submit` parameter (`version_bits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionSubmitEncoding {
+    /// Legacy Stratum V1 XOR-delta convention (`actual_version ^ work.version`),
+    /// omitting the 6th parameter when zero even when `work.version_mask != 0`.
+    LegacyXorDelta,
+    /// BIP310 masked replacement (`actual_version & work.version_mask`,
+    /// preserving explicit `"00000000"` when `work.version_mask != 0`, and
+    /// falling back to XOR delta with zero omission when `work.version_mask == 0`).
+    Bip310Replacement,
+}
+
 /// Work item tracking -- maps ASIC job IDs back to Stratum jobs for share submission.
 #[derive(Debug, Clone)]
 pub struct WorkItem {
@@ -190,6 +202,9 @@ pub struct WorkItem {
     /// a pool has not sent `mining.set_version_mask`; keep the hardware domain
     /// with the work so rolled nonce reconstruction remains deterministic.
     pub hardware_version_mask: u32,
+
+    /// Pool/job-scoped submit encoding for the 6th `mining.submit` parameter.
+    pub version_submit_encoding: VersionSubmitEncoding,
 
     /// The MiningWork containing midstates and share_target for validation.
     pub work: MiningWork,
@@ -231,8 +246,13 @@ pub struct DispatcherConfig {
     /// BM1397: 128, BM1366/68/70: 128 (MAX_ACTIVE_JOBS)
     pub job_id_max: u8,
     /// True for BM1397 which uses midstate indices (0-3) in rolled_version field.
-    /// False for BM1366/68/70 which return actual rolled version bits.
+    /// False for full-header work.
     pub midstate_mode: bool,
+    /// Avalon returns the whole reconstructed header version in its nonce reply.
+    pub reports_full_header_version: bool,
+    /// Wire convention used when encoding the 6th `mining.submit` version_bits
+    /// parameter for shares mined under this dispatcher.
+    pub version_submit_encoding: VersionSubmitEncoding,
     /// Proof-of-work algorithm this dispatcher mines (P1 Scrypt seam).
     /// Threaded into every WorkBuilder it constructs, and from there onto
     /// every `MiningWork` (see `pool_work_builder`). All chip constructors
@@ -251,6 +271,8 @@ impl Default for DispatcherConfig {
             job_id_step: 8,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Sha256d,
         }
     }
@@ -322,6 +344,8 @@ impl DispatcherConfig {
             job_id_step: 8,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Sha256d,
         }
     }
@@ -358,6 +382,8 @@ impl DispatcherConfig {
             job_id_step: 16,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Sha256d,
         }
     }
@@ -379,6 +405,8 @@ impl DispatcherConfig {
             job_id_step: 8,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Sha256d,
         }
     }
@@ -404,6 +432,8 @@ impl DispatcherConfig {
             job_id_step: 4,
             job_id_max: 128,
             midstate_mode: true,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Sha256d,
         }
     }
@@ -422,7 +452,7 @@ impl DispatcherConfig {
     /// - `midstate_mode`: false — upstream fork only fills 1 of the 6
     ///   midstate slots; we mirror that. H3 hypothesis would flip this.
     ///
-    /// §4.
+    /// See  §4.
     #[cfg(feature = "asic-kf1950")]
     pub fn for_kf1950(frequency_mhz: f32, asic_count: u8) -> Self {
         let count = (asic_count as u64).max(1);
@@ -437,6 +467,8 @@ impl DispatcherConfig {
             job_id_step: 1,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Sha256d,
         }
     }
@@ -486,6 +518,8 @@ impl DispatcherConfig {
             job_id_step: 1,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Scrypt1024,
         }
     }
@@ -532,6 +566,8 @@ impl DispatcherConfig {
             job_id_step: 16,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: true,
+            version_submit_encoding: VersionSubmitEncoding::Bip310Replacement,
             algorithm: PowAlgorithm::Sha256d,
         }
     }
@@ -553,6 +589,7 @@ pub struct PoolSlot {
 
     /// WorkBuilder for this pool's extranonce/difficulty.
     work_builder: Option<WorkBuilder>,
+    awaiting_subscription: bool,
 
     /// Current job from this pool (latest mining.notify).
     current_job: Option<StratumJob>,
@@ -596,6 +633,7 @@ impl PoolSlot {
             target_ratio,
             dispatched_count: 0,
             work_builder: None,
+            awaiting_subscription: false,
             current_job: None,
             difficulty: 1.0,
             version_mask: 0,
@@ -611,7 +649,13 @@ impl PoolSlot {
 
     /// Whether this pool has a valid job and work builder ready.
     pub fn is_ready(&self) -> bool {
-        self.prebuilt_work.is_some() || (self.current_job.is_some() && self.work_builder.is_some())
+        self.prebuilt_work.is_some()
+            || (!self.awaiting_subscription
+                && self.current_job.is_some()
+                && self
+                    .work_builder
+                    .as_ref()
+                    .is_some_and(WorkBuilder::can_generate_work))
     }
 
     /// Generate a work unit from this pool's current job.
@@ -622,7 +666,7 @@ impl PoolSlot {
         }
         let job = self.current_job.as_ref()?;
         let wb = self.work_builder.as_mut()?;
-        Some(wb.next_work(job))
+        wb.next_work(job)
     }
 }
 
@@ -1022,6 +1066,7 @@ impl MiningDispatcher {
                                 version: work.version,
                                 version_mask: work.version_mask,
                                 hardware_version_mask,
+                                version_submit_encoding: self.config.version_submit_encoding,
                                 work,
                                 dispatched_at: Instant::now(),
                                 pool_index,
@@ -1113,7 +1158,17 @@ impl MiningDispatcher {
                 match event {
                     StratumEvent::NewJob(job) => {
                         let clean = job.clean_jobs;
-                        let should_prime_dispatch = clean || !self.has_live_jobs();
+                        let prev_hash_changed = self.pools[pool_idx]
+                            .current_job
+                            .as_ref()
+                            .is_some_and(|prev| !prev.prev_hash.eq_ignore_ascii_case(&job.prev_hash));
+                        // Activate template-aware cursor retirement / bounded LRU
+                        // admission BEFORE readiness or dispatch priming checks.
+                        if let Some(ref mut wb) = self.pools[pool_idx].work_builder {
+                            wb.observe_job(&job);
+                        }
+                        let should_prime_dispatch =
+                            clean || prev_hash_changed || !self.has_live_jobs();
                         info!(
                             "Dispatcher: pool[{}] new job #{} clean={}",
                             pool_idx, job.job_id, clean
@@ -1169,8 +1224,10 @@ impl MiningDispatcher {
                             merkle_branch_count: job.merkle_branches.len() as u32,
                         });
 
-                        if clean {
-                            self.stats.clean_jobs_count += 1;
+                        if clean || prev_hash_changed {
+                            if clean {
+                                self.stats.clean_jobs_count += 1;
+                            }
                             // Invalidate only this pool's pending work (not other pool's)
                             for (i, item) in self.active_jobs.iter().enumerate() {
                                 if let Some(ref w) = item {
@@ -1179,14 +1236,12 @@ impl MiningDispatcher {
                                     }
                                 }
                             }
-                            // Reset extranonce2 counter for this pool
-                            if let Some(ref mut wb) = self.pools[pool_idx].work_builder {
-                                wb.reset_extranonce2();
+                            if clean {
+                                // XPPROTO-1: a clean_jobs epoch supersedes all prior
+                                // job ids, so drop the recent-share dedup memory to
+                                // bound it and avoid stale keys outliving their jobs.
+                                self.share_dedup.clear();
                             }
-                            // XPPROTO-1: a clean_jobs epoch supersedes all prior
-                            // job ids, so drop the recent-share dedup memory to
-                            // bound it and avoid stale keys outliving their jobs.
-                            self.share_dedup.clear();
                         }
 
                         // Mirror the decoded coinbase into the legacy shared
@@ -1275,7 +1330,19 @@ impl MiningDispatcher {
                         let config = &self.config;
                         let pool = &mut self.pools[pool_idx];
                         if let Some(ref mut wb) = pool.work_builder {
-                            wb.set_extranonce(&extranonce1, extranonce2_size);
+                            if pool.awaiting_subscription {
+                                wb.begin_subscription(&extranonce1, extranonce2_size);
+                            } else if wb.set_extranonce(&extranonce1, extranonce2_size) {
+                                pool.current_job = None;
+                                for (i, item) in self.active_jobs.iter().enumerate() {
+                                    if item
+                                        .as_ref()
+                                        .is_some_and(|work| work.pool_index == pool_idx as u8)
+                                    {
+                                        self.valid_jobs[i] = false;
+                                    }
+                                }
+                            }
                         } else {
                             let mut wb =
                                 Self::new_pool_work_builder(config, &extranonce1, extranonce2_size);
@@ -1283,6 +1350,7 @@ impl MiningDispatcher {
                             wb.set_difficulty(pool.difficulty);
                             pool.work_builder = Some(wb);
                         }
+                        pool.awaiting_subscription = false;
                         self.refresh_asic_ticket_difficulty();
                     }
                     StratumEvent::Disconnected => {
@@ -1292,9 +1360,15 @@ impl MiningDispatcher {
                         );
                         let pool = &mut self.pools[pool_idx];
                         pool.connected = false;
+                        pool.awaiting_subscription = true;
                         pool.prebuilt_work = None;
                         pool.current_job = None;
-                        pool.work_builder = None;
+                        pool.difficulty = self.config.algorithm.min_pool_difficulty();
+                        if let Some(ref mut wb) = pool.work_builder {
+                            wb.set_difficulty(pool.difficulty);
+                        }
+                        // Retain namespace cursors across connections. Work still
+                        // requires a fresh job from the active connection.
                         for (i, item) in self.active_jobs.iter().enumerate() {
                             if let Some(ref work) = item {
                                 if work.pool_index == pool_idx as u8 {
@@ -1469,6 +1543,9 @@ impl MiningDispatcher {
         if !item.work.algorithm.supports_version_rolling() {
             return item.work.version;
         }
+        if self.config.reports_full_header_version {
+            return rolled_version;
+        }
         if self.config.midstate_mode {
             if item.work.version_mask == 0 {
                 return item.work.version;
@@ -1525,28 +1602,47 @@ impl MiningDispatcher {
     /// ([`Self::handle_recovered_nonce`]) so they drop the SAME shares — the
     /// recovery lane is the NORMAL share path on BM1368/BM1370 (no job_id echo).
     fn rolled_bits_outside_mask(
-        midstate_mode: bool,
-        version_mask: u32,
+        config: &DispatcherConfig,
+        item: &WorkItem,
         rolled_version: u32,
     ) -> bool {
-        !midstate_mode && version_mask != 0 && (rolled_version & !version_mask) != 0
+        if config.reports_full_header_version {
+            // FU-160: when pool mask is zero, do NOT turn hardware_version_mask
+            // into a pool rejection predicate — validate the full reported
+            // version and header target instead. Explicit negotiated submasks
+            // still reject out-of-submask bit changes in both primary and
+            // recovery paths.
+            let mask = item.work.version_mask;
+            return mask != 0 && ((rolled_version ^ item.work.version) & !mask) != 0;
+        }
+        let mask = item.work.version_mask;
+        !config.midstate_mode && mask != 0 && (rolled_version & !mask) != 0
     }
 
     fn rolled_outside_negotiated_mask(&self, item: &WorkItem, rolled_version: u32) -> bool {
-        Self::rolled_bits_outside_mask(
-            self.config.midstate_mode,
-            item.work.version_mask,
-            rolled_version,
-        )
+        Self::rolled_bits_outside_mask(&self.config, item, rolled_version)
     }
 
-    fn share_version_bits(item: &WorkItem, actual_version: u32) -> Option<String> {
+    fn share_version_bits_with_encoding(
+        item: &WorkItem,
+        actual_version: u32,
+        encoding: VersionSubmitEncoding,
+    ) -> Option<String> {
+        if encoding == VersionSubmitEncoding::Bip310Replacement && item.work.version_mask != 0 {
+            // BIP310: the pool replaces its job's masked bits with this
+            // field. A zero field can therefore clear bits set in the job.
+            return Some(format!("{:08x}", actual_version & item.work.version_mask));
+        }
         let bits = actual_version ^ item.work.version;
         if bits == 0 {
             None
         } else {
             Some(format!("{:08x}", bits))
         }
+    }
+
+    fn share_version_bits(item: &WorkItem, actual_version: u32) -> Option<String> {
+        Self::share_version_bits_with_encoding(item, actual_version, item.version_submit_encoding)
     }
 
     fn find_recovery_candidate(
@@ -1625,7 +1721,7 @@ impl MiningDispatcher {
         nonce: u32,
         rolled_version: u32,
         rolled_ntime: u32,
-        midstate_mode: bool,
+        config: &DispatcherConfig,
     ) {
         let pool_index = item.pool_index;
         stats.slot_recoveries += 1;
@@ -1654,8 +1750,7 @@ impl MiningDispatcher {
             // the sent job_id), so it must apply the SAME out-of-negotiated-mask
             // drop — otherwise a sub-mask pool rejects these as invalid-version
             // shares, exactly the reject the primary path was hardened against.
-            if Self::rolled_bits_outside_mask(midstate_mode, item.work.version_mask, rolled_version)
-            {
+            if Self::rolled_bits_outside_mask(config, &item, rolled_version) {
                 stats.out_of_mask_dropped += 1;
                 return;
             }
@@ -1680,6 +1775,7 @@ impl MiningDispatcher {
                 item.ntime_hex.clone()
             };
             let share = ShareSubmission {
+                v1_work_epoch: item.work.v1_work_epoch,
                 job_id: item.stratum_job_id,
                 extranonce2: item.extranonce2,
                 ntime: share_ntime,
@@ -1731,7 +1827,6 @@ impl MiningDispatcher {
         // adjacent extracted ID. Allow up to 2 full wraps as grace period.
         let n_slots = self.config.job_id_cycle_len().max(1);
         let max_age_seq = n_slots * 2; // 2 full wraps
-        let midstate_mode = self.config.midstate_mode;
 
         if let Some(ref item) = self.active_jobs[idx] {
             if item.dispatched_at.elapsed().as_secs() > MAX_WORK_AGE_SECS {
@@ -1758,7 +1853,7 @@ impl MiningDispatcher {
                         nonce,
                         rolled_version,
                         rolled_ntime,
-                        midstate_mode,
+                        &self.config,
                     );
                     return;
                 }
@@ -1789,7 +1884,7 @@ impl MiningDispatcher {
                     nonce,
                     rolled_version,
                     rolled_ntime,
-                    midstate_mode,
+                    &self.config,
                 );
                 return;
             }
@@ -1823,7 +1918,7 @@ impl MiningDispatcher {
                         nonce,
                         rolled_version,
                         rolled_ntime,
-                        midstate_mode,
+                        &self.config,
                     );
                     return;
                 }
@@ -1850,7 +1945,7 @@ impl MiningDispatcher {
                     nonce,
                     rolled_version,
                     rolled_ntime,
-                    midstate_mode,
+                    &self.config,
                 );
                 return;
             }
@@ -1964,6 +2059,7 @@ impl MiningDispatcher {
                 item.ntime_hex.clone()
             };
             let share = ShareSubmission {
+                v1_work_epoch: item.work.v1_work_epoch,
                 job_id: item.stratum_job_id.clone(),
                 extranonce2: item.extranonce2.clone(),
                 ntime: share_ntime,
@@ -2027,7 +2123,7 @@ impl MiningDispatcher {
                             nonce,
                             rolled_version,
                             rolled_ntime,
-                            midstate_mode,
+                            &self.config,
                         );
                     },
                 )
@@ -2119,6 +2215,7 @@ mod tests {
 
     fn make_test_work(job_id: &str) -> MiningWork {
         MiningWork {
+            v1_work_epoch: None,
             job_id: job_id.into(),
             midstates: vec![[0u8; 32]],
             merkle4: [0u8; 4],
@@ -2140,6 +2237,7 @@ mod tests {
 
     fn make_stratum_job(job_id: &str, clean_jobs: bool) -> StratumJob {
         StratumJob {
+            v1_work_epoch: None,
             job_id: job_id.into(),
             prev_hash: "0".repeat(64),
             coinbase1: String::new(),
@@ -2168,6 +2266,7 @@ mod tests {
             version: work.version,
             version_mask: work.version_mask,
             hardware_version_mask: BIP320_DEFAULT_VERSION_MASK,
+            version_submit_encoding: VersionSubmitEncoding::Bip310Replacement,
             work,
             dispatched_at: Instant::now(),
             pool_index,
@@ -2206,12 +2305,8 @@ mod tests {
             dispatcher.stats.accepted, 1,
             "rolled-ntime share must accept"
         );
-        match share_rx.try_recv().unwrap() {
-            MiningEvent::SubmitShare(share) => {
-                assert_eq!(share.ntime, format!("{rolled:08x}"));
-            }
-            other => panic!("expected a share, got {other:?}"),
-        }
+        let MiningEvent::SubmitShare(share) = share_rx.try_recv().unwrap();
+        assert_eq!(share.ntime, format!("{rolled:08x}"));
     }
 
     #[test]
@@ -2229,10 +2324,8 @@ mod tests {
         dispatcher.handle_nonce(0x00, 0x1234_5678, 0, 0, 0);
 
         assert_eq!(dispatcher.stats.accepted, 1);
-        match share_rx.try_recv().unwrap() {
-            MiningEvent::SubmitShare(share) => assert_eq!(share.ntime, "66511234"),
-            other => panic!("expected a share, got {other:?}"),
-        }
+        let MiningEvent::SubmitShare(share) = share_rx.try_recv().unwrap();
+        assert_eq!(share.ntime, "66511234");
     }
 
     #[test]
@@ -2247,6 +2340,8 @@ mod tests {
                 job_id_step: 16,
                 job_id_max: 128,
                 midstate_mode: false,
+                reports_full_header_version: false,
+                version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
                 algorithm: PowAlgorithm::Sha256d,
             },
         );
@@ -2260,6 +2355,7 @@ mod tests {
             version: 0x20000000,
             version_mask: 0,
             hardware_version_mask: BIP320_DEFAULT_VERSION_MASK,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             work,
             dispatched_at: Instant::now(),
             pool_index: 0,
@@ -2415,6 +2511,7 @@ mod tests {
 
         // Simulate both pools being ready
         dispatcher.pools[0].current_job = Some(StratumJob {
+            v1_work_epoch: None,
             job_id: "a".into(),
             prev_hash: "0".repeat(64),
             coinbase1: String::new(),
@@ -2429,6 +2526,7 @@ mod tests {
         dispatcher.pools[0].work_builder = Some(WorkBuilder::new("00000000", 4));
 
         dispatcher.pools[1].current_job = Some(StratumJob {
+            v1_work_epoch: None,
             job_id: "b".into(),
             prev_hash: "0".repeat(64),
             coinbase1: String::new(),
@@ -2474,6 +2572,7 @@ mod tests {
 
         // Only pool 0 is ready
         dispatcher.pools[0].current_job = Some(StratumJob {
+            v1_work_epoch: None,
             job_id: "a".into(),
             prev_hash: "0".repeat(64),
             coinbase1: String::new(),
@@ -2506,6 +2605,7 @@ mod tests {
         event_tx.send(StratumEvent::Reconnected).unwrap();
         event_tx
             .send(StratumEvent::NewJob(StratumJob {
+                v1_work_epoch: None,
                 job_id: "first".into(),
                 prev_hash: "0".repeat(64),
                 coinbase1: String::new(),
@@ -2540,6 +2640,7 @@ mod tests {
         dispatcher.pools[0].connected = true;
         dispatcher.pools[0].work_builder = Some(WorkBuilder::new("00000000", 4));
         dispatcher.pools[0].current_job = Some(StratumJob {
+            v1_work_epoch: None,
             job_id: "old".into(),
             prev_hash: "0".repeat(64),
             coinbase1: String::new(),
@@ -2555,6 +2656,7 @@ mod tests {
 
         event_tx
             .send(StratumEvent::NewJob(StratumJob {
+                v1_work_epoch: None,
                 job_id: "new".into(),
                 prev_hash: "0".repeat(64),
                 coinbase1: String::new(),
@@ -2611,7 +2713,9 @@ mod tests {
             version: 0x20000000,
             version_mask: 0,
             hardware_version_mask: BIP320_DEFAULT_VERSION_MASK,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             work: MiningWork {
+                v1_work_epoch: None,
                 job_id: "a1".into(),
                 midstates: vec![[0u8; 32]],
                 merkle4: [0u8; 4],
@@ -2644,7 +2748,9 @@ mod tests {
             version: 0x20000000,
             version_mask: 0,
             hardware_version_mask: BIP320_DEFAULT_VERSION_MASK,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             work: MiningWork {
+                v1_work_epoch: None,
                 job_id: "b1".into(),
                 midstates: vec![[0u8; 32]],
                 merkle4: [0u8; 4],
@@ -2672,6 +2778,7 @@ mod tests {
         // Send clean_jobs from pool A only
         event_tx_a
             .send(StratumEvent::NewJob(StratumJob {
+                v1_work_epoch: None,
                 job_id: "a2".into(),
                 prev_hash: "0".repeat(64),
                 coinbase1: String::new(),
@@ -2711,6 +2818,29 @@ mod tests {
             MiningDispatcher::share_version_bits(&item, actual_version).as_deref(),
             Some("00004000")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "asic-avalon")]
+    fn avalon_preserves_base_bits_outside_the_negotiated_submask() {
+        let (mut dispatcher, _event_tx, _share_rx) = make_single_pool_dispatcher();
+        dispatcher.config = DispatcherConfig::for_avalon(300.0, 12);
+        let mut item = make_test_item("avalon-version", 0, 0, 0);
+        item.work.version = 0x2000_6000;
+        item.work.version_mask = 0x0000_2000;
+        let reported_version = 0x2000_4000;
+
+        assert!(!dispatcher.rolled_outside_negotiated_mask(&item, reported_version));
+        assert_eq!(
+            dispatcher.actual_version_for(&item, reported_version),
+            reported_version
+        );
+        assert_eq!(
+            MiningDispatcher::share_version_bits(&item, reported_version).as_deref(),
+            Some("00000000")
+        );
+        assert!(dispatcher.rolled_outside_negotiated_mask(&item, 0x2000_0000));
+        assert!(dispatcher.rolled_outside_negotiated_mask(&item, 0x0000_4000));
     }
 
     /// MD-10 cross-repo regression pin — BIP320 version-rolling contract.
@@ -3023,6 +3153,8 @@ mod tests {
                 job_id_step: 4,
                 job_id_max: 128,
                 midstate_mode: true,
+                reports_full_header_version: false,
+                version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
                 algorithm: PowAlgorithm::Sha256d,
             },
         );
@@ -3074,6 +3206,8 @@ mod tests {
                 job_id_step: 4,
                 job_id_max: 128,
                 midstate_mode: true,
+                reports_full_header_version: false,
+                version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
                 algorithm: PowAlgorithm::Sha256d,
             },
         );
@@ -3568,6 +3702,90 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_uses_default_share_target_until_new_pool_announces_difficulty() {
+        let (mut dispatcher, event_tx, _) = make_single_pool_dispatcher();
+        let connect = |prefix: &str, difficulty: Option<f64>| {
+            event_tx.send(StratumEvent::ExtranonceChanged {
+                extranonce1: prefix.into(), extranonce2_size: 4,
+            }).unwrap();
+            if let Some(difficulty) = difficulty {
+                event_tx.send(StratumEvent::DifficultyChanged(difficulty)).unwrap();
+            }
+            event_tx.send(StratumEvent::Reconnected).unwrap();
+            event_tx.send(StratumEvent::NewJob(make_stratum_job("fresh", true))).unwrap();
+        };
+        let algorithm = dispatcher.config.algorithm;
+        for (prefix, advertised, expected) in [
+            ("aa00", Some(8192.0), 8192.0),
+            ("bb00", None, algorithm.min_pool_difficulty()),
+            ("cc00", Some(2.0), 2.0),
+        ] {
+            connect(prefix, advertised);
+            dispatcher.drain_events();
+            let (work, _) = dispatcher.generate_next_work().expect("fresh work");
+            assert_eq!(work.share_target, dcentaxe_stratum::work::difficulty_to_target_for(algorithm, expected));
+            event_tx.send(StratumEvent::Disconnected).unwrap();
+            dispatcher.drain_events();
+            assert!(dispatcher.generate_next_work().is_none());
+        }
+    }
+
+    #[test]
+    fn exhausted_pool_waits_for_a_fresh_namespace_across_notifies_and_reconnect() {
+        let (mut dispatcher, event_tx, share_rx) = make_single_pool_dispatcher();
+        let send_extranonce = |prefix: &str| {
+            event_tx
+                .send(StratumEvent::ExtranonceChanged {
+                    extranonce1: prefix.into(),
+                    extranonce2_size: 1,
+                })
+                .unwrap();
+        };
+        let send_job = |id| {
+            event_tx
+                .send(StratumEvent::NewJob(make_stratum_job(id, true)))
+                .unwrap();
+        };
+        let connect = || event_tx.send(StratumEvent::Reconnected).unwrap();
+
+        send_extranonce("aabbccdd");
+        connect();
+        send_job("A");
+        dispatcher.drain_events();
+        for value in u8::MIN..=u8::MAX {
+            if value == 128 {
+                send_job("B");
+                send_job("A");
+                dispatcher.drain_events();
+            }
+            let (work, _) = dispatcher.generate_next_work().unwrap();
+            assert_eq!(work.extranonce2, format!("{value:02x}"));
+        }
+
+        send_job("B");
+        send_job("A");
+        dispatcher.drain_events();
+        assert!(!dispatcher.pools[0].is_ready());
+        assert!(dispatcher.generate_next_work().is_none());
+
+        event_tx.send(StratumEvent::Disconnected).unwrap();
+        send_extranonce("aabbccdd");
+        connect();
+        send_job("A");
+        dispatcher.drain_events();
+        assert!(dispatcher.generate_next_work().is_none());
+
+        send_extranonce("aabbccee");
+        dispatcher.drain_events();
+        assert!(dispatcher.generate_next_work().is_none());
+        send_job("C");
+        dispatcher.drain_events();
+        let (work, _) = dispatcher.generate_next_work().unwrap();
+        assert_eq!(work.extranonce2, "00");
+        assert!(share_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn test_dedup_bound_evicts_oldest_fifo() {
         let mut dedup = ShareDedup::default();
         // Fill to capacity with distinct keys.
@@ -3668,6 +3886,8 @@ mod tests {
                 job_id_step: 16,
                 job_id_max: 128,
                 midstate_mode: false,
+                reports_full_header_version: false,
+                version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
                 algorithm: PowAlgorithm::Sha256d,
             },
         );
@@ -3718,6 +3938,8 @@ mod tests {
                 job_id_step: 16,
                 job_id_max: 128,
                 midstate_mode: false,
+                reports_full_header_version: false,
+                version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
                 algorithm: PowAlgorithm::Sha256d,
             },
         );
@@ -3758,6 +3980,8 @@ mod tests {
                 job_id_step: 4,
                 job_id_max: 128,
                 midstate_mode: true,
+                reports_full_header_version: false,
+                version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
                 algorithm: PowAlgorithm::Sha256d,
             },
         );
@@ -3788,6 +4012,8 @@ mod tests {
             job_id_step: 8,
             job_id_max: 128,
             midstate_mode: false,
+            reports_full_header_version: false,
+            version_submit_encoding: VersionSubmitEncoding::LegacyXorDelta,
             algorithm: PowAlgorithm::Scrypt1024,
         }
     }
@@ -4199,5 +4425,461 @@ mod tests {
         // Degenerate/zero measurement must not divide by zero or panic.
         let unmeasured = DispatcherConfig::for_lt0051(0.0, 2);
         assert_eq!(unmeasured.job_interval_ms, 500);
+    }
+
+    // -----------------------------------------------------------------------
+    // WP-27: Bounded cursor retirement, template-aware 1-byte resume, and
+    // dual version-submit reconstruction vectors.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn namespace_survives_64_disconnect_cycles() {
+        let (mut dispatcher, event_tx_0, event_tx_1, _share_rx_0, _share_rx_1) =
+            make_split_dispatcher(50, 50);
+
+        // Pool 1 stays connected and keeps issuing work while Pool 0 cycles.
+        event_tx_1
+            .send(StratumEvent::ExtranonceChanged {
+                extranonce1: "ff000001".into(),
+                extranonce2_size: 4,
+            })
+            .unwrap();
+        event_tx_1.send(StratumEvent::Reconnected).unwrap();
+        event_tx_1
+            .send(StratumEvent::NewJob(make_stratum_job("pool1-steady", true)))
+            .unwrap();
+        dispatcher.drain_events();
+
+        let mut seen_pool0_headers: HashSet<([u8; 32], [u8; 32], u32, u32, u32)> = HashSet::new();
+        let mut pool0_work_count = 0usize;
+        let mut pool1_work_during_disconnect = 0usize;
+
+        // 66 cycles covering > 32 distinct decoded prefixes, revisiting prefix 0
+        // once while inside the 32-entry table and once after passing the
+        // retention boundary, all with identical header template material.
+        for cycle in 0..66usize {
+            let prefix = if cycle == 10 || cycle == 55 {
+                "00000000".to_string()
+            } else {
+                format!("{cycle:08x}")
+            };
+
+            event_tx_0
+                .send(StratumEvent::ExtranonceChanged {
+                    extranonce1: prefix,
+                    extranonce2_size: 4,
+                })
+                .unwrap();
+            event_tx_0.send(StratumEvent::Reconnected).unwrap();
+            event_tx_0
+                .send(StratumEvent::NewJob(make_stratum_job(
+                    &format!("cycle-{cycle}"),
+                    true,
+                )))
+                .unwrap();
+            dispatcher.drain_events();
+
+            assert!(
+                dispatcher.pools[0].is_ready(),
+                "pool 0 must be ready on cycle {cycle}"
+            );
+            let wb = dispatcher.pools[0].work_builder.as_ref().unwrap();
+            assert!(
+                wb.namespace_count() <= WorkBuilder::max_namespaces(),
+                "retained namespaces must stay bounded at {}",
+                WorkBuilder::max_namespaces()
+            );
+
+            // Pull work until Pool 0 emits one unit on this cycle.
+            let mut got_pool0 = false;
+            for _ in 0..4 {
+                if let Some((work, pool_idx)) = dispatcher.generate_next_work() {
+                    if pool_idx == 0 {
+                        let key = (
+                            work.prev_block_hash,
+                            work.merkle_root,
+                            work.version,
+                            work.ntime,
+                            work.nbits,
+                        );
+                        assert!(
+                            seen_pool0_headers.insert(key),
+                            "duplicate actual header emitted on cycle {cycle} (en2={})",
+                            work.extranonce2
+                        );
+                        pool0_work_count += 1;
+                        got_pool0 = true;
+                        break;
+                    }
+                }
+            }
+            assert!(got_pool0, "pool 0 must emit work on cycle {cycle}");
+
+            // Disconnect Pool 0: Pool 0 emits no work while Pool 1 continues.
+            event_tx_0.send(StratumEvent::Disconnected).unwrap();
+            dispatcher.drain_events();
+            assert!(!dispatcher.pools[0].connected);
+            assert!(!dispatcher.pools[0].is_ready());
+            let (work, pool_idx) = dispatcher
+                .generate_next_work()
+                .expect("pool 1 must continue issuing work while pool 0 is disconnected");
+            assert_eq!(pool_idx, 1);
+            assert_eq!(work.job_id, "pool1-steady");
+            pool1_work_during_disconnect += 1;
+        }
+
+        assert_eq!(pool0_work_count, 66);
+        assert_eq!(pool1_work_during_disconnect, 66);
+        let wb = dispatcher.pools[0].work_builder.as_ref().unwrap();
+        assert!(wb.namespace_count() <= WorkBuilder::max_namespaces());
+    }
+
+    #[test]
+    fn one_byte_extranonce_resumes_after_clean_jobs() {
+        let (mut dispatcher, event_tx_0, event_tx_1, _share_rx_0, _share_rx_1) =
+            make_split_dispatcher(100, 0);
+
+        // Keep a valid work item for Pool 1 to verify zero cross-pool invalidation.
+        insert_test_item(&mut dispatcher, 16, "pool1-live", 1, 0);
+
+        let make_template_job = |job_id: &str, prev_char: char, cb1: &str, clean: bool| {
+            let mut job = make_stratum_job(job_id, clean);
+            job.prev_hash = prev_char.to_string().repeat(64);
+            job.coinbase1 = cb1.into();
+            job.coinbase2 = "02".into();
+            job
+        };
+
+        event_tx_0
+            .send(StratumEvent::ExtranonceChanged {
+                extranonce1: "aabbccdd".into(),
+                extranonce2_size: 1,
+            })
+            .unwrap();
+        event_tx_0.send(StratumEvent::Reconnected).unwrap();
+        event_tx_0
+            .send(StratumEvent::NewJob(make_template_job(
+                "t1-a", '1', "0101", true,
+            )))
+            .unwrap();
+        dispatcher.drain_events();
+
+        // Issue 00..=ff exactly once for template T1.
+        let mut t1_merkle_roots: HashSet<[u8; 32]> = HashSet::new();
+        for value in u8::MIN..=u8::MAX {
+            let (work, pool_idx) = dispatcher
+                .generate_next_work()
+                .expect("expected work within 1-byte domain");
+            assert_eq!(pool_idx, 0);
+            assert_eq!(work.extranonce2, format!("{value:02x}"));
+            assert!(t1_merkle_roots.insert(work.merkle_root));
+        }
+
+        // Request 257 yields no work.
+        assert!(!dispatcher.pools[0].is_ready());
+        assert!(dispatcher.generate_next_work().is_none());
+
+        // Duplicate clean notifies with renamed job IDs and identical header
+        // material cannot restart the exhausted 1-byte domain.
+        event_tx_0
+            .send(StratumEvent::NewJob(make_template_job(
+                "t1-renamed-b", '1', "0101", true,
+            )))
+            .unwrap();
+        event_tx_0
+            .send(StratumEvent::NewJob(make_template_job(
+                "t1-renamed-c", '1', "0101", true,
+            )))
+            .unwrap();
+        dispatcher.drain_events();
+        assert!(!dispatcher.pools[0].is_ready());
+        assert!(dispatcher.generate_next_work().is_none());
+
+        // Clean notify with genuinely different coinbase material (T2) resumes work.
+        event_tx_0
+            .send(StratumEvent::NewJob(make_template_job(
+                "t2-clean", '1', "0102", true,
+            )))
+            .unwrap();
+        dispatcher.drain_events();
+        assert!(dispatcher.pools[0].is_ready());
+        assert!(
+            dispatcher.valid_jobs[16],
+            "pool 0 clean job must not invalidate pool 1 work"
+        );
+        for value in u8::MIN..=u8::MAX {
+            let (work, _) = dispatcher
+                .generate_next_work()
+                .expect("expected resumed work on genuinely fresh clean template");
+            assert_eq!(work.extranonce2, format!("{value:02x}"));
+            assert!(
+                !t1_merkle_roots.contains(&work.merkle_root),
+                "fresh template T2 must not repeat T1 headers"
+            );
+        }
+        assert!(dispatcher.generate_next_work().is_none());
+
+        // Changed prev_hash with clean_jobs=false (T3) also resumes work and
+        // still preserves Pool 1's valid work.
+        event_tx_0
+            .send(StratumEvent::NewJob(make_template_job(
+                "t3-prevhash", '2', "0102", false,
+            )))
+            .unwrap();
+        dispatcher.drain_events();
+        assert!(dispatcher.pools[0].is_ready());
+        assert!(
+            dispatcher.valid_jobs[16],
+            "pool 0 prev_hash change must not invalidate pool 1 work"
+        );
+        let (work_t3, _) = dispatcher
+            .generate_next_work()
+            .expect("changed prev_hash with clean=false must resume work");
+        assert_eq!(work_t3.extranonce2, "00");
+
+        // Replaying the exhausted old template T1 must NOT restart headers at 00.
+        event_tx_0
+            .send(StratumEvent::NewJob(make_template_job(
+                "t1-replay", '1', "0101", true,
+            )))
+            .unwrap();
+        dispatcher.drain_events();
+        assert!(
+            dispatcher.generate_next_work().is_none(),
+            "replaying an exhausted retired template must not reissue old headers"
+        );
+        drop(event_tx_1);
+    }
+
+    #[test]
+    #[cfg(feature = "asic-avalon")]
+    fn version_submit_fields_reconstruct_the_hashed_header() {
+        let decode_legacy_xor = |base: u32, bits: Option<&str>| -> u32 {
+            match bits {
+                Some(hex_str) => base ^ u32::from_str_radix(hex_str, 16).unwrap(),
+                None => base,
+            }
+        };
+        let decode_bip310_replacement = |base: u32, mask: u32, bits: Option<&str>| -> u32 {
+            match bits {
+                Some(hex_str) if mask != 0 => {
+                    let v = u32::from_str_radix(hex_str, 16).unwrap();
+                    (base & !mask) | (v & mask)
+                }
+                Some(hex_str) => base ^ u32::from_str_radix(hex_str, 16).unwrap(),
+                None => base,
+            }
+        };
+        let rebuild_header_hash = |work: &MiningWork, version: u32, nonce: u32| -> [u8; 32] {
+            let mut header = [0u8; 80];
+            header[0..4].copy_from_slice(&version.to_le_bytes());
+            header[4..36].copy_from_slice(&work.prev_block_hash);
+            header[36..68].copy_from_slice(&work.merkle_root);
+            header[68..72].copy_from_slice(&work.ntime.to_le_bytes());
+            header[72..76].copy_from_slice(&work.nbits.to_le_bytes());
+            header[76..80].copy_from_slice(&nonce.to_le_bytes());
+            dcentaxe_stratum::double_sha256(&header)
+        };
+
+        // 1. Canonical FU-159 vector: base 0x20006000, mask 0x00006000, actual 0x20002000.
+        //    Legacy XOR -> "00004000"; BIP310 replacement -> "00002000".
+        let base = 0x2000_6000u32;
+        let mask = 0x0000_6000u32;
+        let actual = 0x2000_2000u32;
+        let nonce = 0x1234_5678u32;
+
+        // Primary & recovery paths under LegacyXorDelta (BM1366/68/70 default).
+        for recovered in [false, true] {
+            let (mut dispatcher, _etx, share_rx) = make_single_pool_dispatcher();
+            dispatcher.stats.ticket_difficulty = 0.0;
+            let mut item = make_test_item("legacy-xor", 0, 0, 0);
+            item.work.version = base;
+            item.work.version_mask = mask;
+            item.version = base;
+            item.version_mask = mask;
+            item.version_submit_encoding = VersionSubmitEncoding::LegacyXorDelta;
+            let expected_hash = rebuild_header_hash(&item.work, actual, nonce);
+            dispatcher.active_jobs[0] = Some(item.clone());
+            dispatcher.valid_jobs[0] = true;
+            dispatcher.dispatch_seq = 1;
+
+            let lookup_job_id = if recovered { 0x04 } else { 0x00 };
+            dispatcher.handle_nonce(lookup_job_id, nonce, actual & mask, 0, 0);
+            let MiningEvent::SubmitShare(share) = share_rx.try_recv().expect("legacy share") else {
+                panic!("expected SubmitShare");
+            };
+            assert_eq!(share.version, actual);
+            assert_eq!(share.version_bits.as_deref(), Some("00004000"));
+            let decoded_ver = decode_legacy_xor(base, share.version_bits.as_deref());
+            assert_eq!(decoded_ver, actual);
+            assert_eq!(
+                rebuild_header_hash(&item.work, decoded_ver, nonce),
+                expected_hash
+            );
+        }
+
+        // Primary & recovery paths under Bip310Replacement (Avalon default).
+        for recovered in [false, true] {
+            let (event_tx, event_rx) = mpsc::channel();
+            let (share_tx, share_rx) = mpsc::channel();
+            let mut dispatcher = MiningDispatcher::new(
+                event_rx,
+                share_tx,
+                DispatcherConfig::for_avalon(300.0, 12),
+            );
+            dispatcher.stats.ticket_difficulty = 0.0;
+            let mut item = make_test_item("bip310-repl", 0, 0, 0);
+            item.work.version = base;
+            item.work.version_mask = mask;
+            item.version = base;
+            item.version_mask = mask;
+            item.version_submit_encoding = VersionSubmitEncoding::Bip310Replacement;
+            let expected_hash = rebuild_header_hash(&item.work, actual, nonce);
+            dispatcher.active_jobs[0] = Some(item.clone());
+            dispatcher.valid_jobs[0] = true;
+            dispatcher.dispatch_seq = 1;
+
+            let lookup_job_id = if recovered { 0x08 } else { 0x00 };
+            dispatcher.handle_nonce(lookup_job_id, nonce, actual, 0, 0);
+            let MiningEvent::SubmitShare(share) = share_rx.try_recv().expect("bip310 share") else {
+                panic!("expected SubmitShare");
+            };
+            assert_eq!(share.version, actual);
+            assert_eq!(share.version_bits.as_deref(), Some("00002000"));
+            let decoded_ver = decode_bip310_replacement(base, mask, share.version_bits.as_deref());
+            assert_eq!(decoded_ver, actual);
+            assert_eq!(
+                rebuild_header_hash(&item.work, decoded_ver, nonce),
+                expected_hash
+            );
+            drop(event_tx);
+        }
+
+        // Clearing the final masked bit & unchanged version cases.
+        let mut clear_item = make_test_item("clear-bit", 0, 0, 0);
+        clear_item.work.version = base;
+        clear_item.work.version_mask = 0x0000_2000;
+        let cleared_ver = 0x2000_4000u32;
+        assert_eq!(
+            MiningDispatcher::share_version_bits_with_encoding(
+                &clear_item,
+                cleared_ver,
+                VersionSubmitEncoding::Bip310Replacement
+            )
+            .as_deref(),
+            Some("00000000")
+        );
+        assert_eq!(
+            decode_bip310_replacement(base, 0x0000_2000, Some("00000000")),
+            cleared_ver
+        );
+        assert_eq!(
+            MiningDispatcher::share_version_bits_with_encoding(
+                &clear_item,
+                base,
+                VersionSubmitEncoding::LegacyXorDelta
+            ),
+            None
+        );
+
+        // 2. FU-160: Avalon full version outside a hardware-only mask with pool mask == 0
+        //    must NOT be dropped by hardware_version_mask in primary or recovery paths.
+        for recovered in [false, true] {
+            let (event_tx, event_rx) = mpsc::channel();
+            let (share_tx, share_rx) = mpsc::channel();
+            let mut dispatcher = MiningDispatcher::new(
+                event_rx,
+                share_tx,
+                DispatcherConfig::for_avalon(300.0, 12),
+            );
+            dispatcher.stats.ticket_difficulty = 0.0;
+            let mut item = make_test_item("avalon-zero-pool-mask", 0, 0, 0);
+            item.work.version = 0x2000_0000;
+            item.work.version_mask = 0; // Pool negotiated NO mask
+            item.hardware_version_mask = BIP320_DEFAULT_VERSION_MASK;
+            let outside_hw_mask_version = 0x2000_0001u32; // bit 0 is outside 0x1fffe000
+            assert!(
+                !dispatcher.rolled_outside_negotiated_mask(&item, outside_hw_mask_version),
+                "zero pool mask must not use hardware_version_mask as a pool rejection predicate"
+            );
+            let expected_hash =
+                rebuild_header_hash(&item.work, outside_hw_mask_version, nonce);
+            dispatcher.active_jobs[0] = Some(item.clone());
+            dispatcher.valid_jobs[0] = true;
+            dispatcher.dispatch_seq = 1;
+
+            let lookup_job_id = if recovered { 0x08 } else { 0x00 };
+            dispatcher.handle_nonce(lookup_job_id, nonce, outside_hw_mask_version, 0, 0);
+            let MiningEvent::SubmitShare(share) =
+                share_rx.try_recv().expect("avalon zero-mask share must be admitted")
+            else {
+                panic!("expected SubmitShare");
+            };
+            assert_eq!(share.version, outside_hw_mask_version);
+            assert_eq!(share.version_bits.as_deref(), Some("00000001"));
+            assert_eq!(
+                rebuild_header_hash(
+                    &item.work,
+                    decode_bip310_replacement(0x2000_0000, 0, share.version_bits.as_deref()),
+                    nonce
+                ),
+                expected_hash
+            );
+            drop(event_tx);
+        }
+
+        // 3. Explicit narrow-mask rejection still drops out-of-submask rolls on Avalon.
+        {
+            let (_etx, event_rx) = mpsc::channel();
+            let (share_tx, share_rx) = mpsc::channel();
+            let mut dispatcher = MiningDispatcher::new(
+                event_rx,
+                share_tx,
+                DispatcherConfig::for_avalon(300.0, 12),
+            );
+            dispatcher.stats.ticket_difficulty = 0.0;
+            let mut item = make_test_item("avalon-narrow-reject", 0, 0, 0);
+            item.work.version = 0x2000_6000;
+            item.work.version_mask = 0x0000_2000;
+            dispatcher.active_jobs[0] = Some(item);
+            dispatcher.valid_jobs[0] = true;
+            dispatcher.dispatch_seq = 1;
+
+            dispatcher.handle_nonce(0, nonce, 0x2000_0000, 0, 0);
+            assert!(
+                share_rx.try_recv().is_err(),
+                "explicit narrow-mask violation must be rejected"
+            );
+        }
+
+        // 4. BM1397 midstate-index and Scrypt no-roll controls remain intact.
+        {
+            let (_etx, event_rx) = mpsc::channel();
+            let (share_tx, _share_rx) = mpsc::channel();
+            let bm1397 = MiningDispatcher::new(
+                event_rx,
+                share_tx,
+                DispatcherConfig::for_bm1397(425.0, 1),
+            );
+            let mut item = make_test_item("bm1397-ctrl", 0, 0, 0);
+            item.work.version = 0x2000_0000;
+            item.work.version_mask = 0x0000_6000;
+            assert!(!bm1397.rolled_outside_negotiated_mask(&item, 1));
+            assert_eq!(bm1397.actual_version_for(&item, 1), 0x2000_2000);
+        }
+        {
+            let (_etx, event_rx) = mpsc::channel();
+            let (share_tx, _share_rx) = mpsc::channel();
+            let scrypt = MiningDispatcher::new(
+                event_rx,
+                share_tx,
+                DispatcherConfig::for_lt0051(150.0, 2),
+            );
+            let mut item = make_test_item("scrypt-ctrl", 0, 0, 0);
+            item.work.algorithm = PowAlgorithm::Scrypt1024;
+            item.work.version = 0x2000_0000;
+            item.work.version_mask = 0x1FFF_E000;
+            assert_eq!(scrypt.actual_version_for(&item, 0x0000_4000), 0x2000_0000);
+        }
     }
 }

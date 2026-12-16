@@ -68,13 +68,28 @@ caller_has_uboot_env_contract()
             grep -Fq 'ubiattach -m "$1" -d "$2" -O 2048 --max-beb-per1024=20' "$_dcent_test_caller" || return 1
             ;;
         *)
+            # RESCUE-PHASE-1 (2026-11-05): the env-access count grew by the
+            # rescue-env migration's one store + one readback snapshot
+            # (reads: _PREWRITE_ENV_SNAPSHOT, _PRECHK, _MIGFAIL, _MIGCHK,
+            # _POSTFAIL, _FWP; stores: migration, flip). The early full
+            # snapshot must precede inactive mutation; the migration read
+            # must sit between the migration store and the flip store.
             # shellcheck disable=SC2016
-            [ "$(grep -Fc '=$(fw_printenv -c "$FW_ENV_CONFIG"' "$_dcent_test_caller")" -eq 3 ] || return 1
+            [ "$(grep -Fc '=$(fw_printenv -c "$FW_ENV_CONFIG"' "$_dcent_test_caller")" -eq 6 ] || return 1
             # shellcheck disable=SC2016
-            [ "$(grep -Fc 'if ! fw_setenv -c "$FW_ENV_CONFIG" --script' "$_dcent_test_caller")" -eq 1 ] || return 1
+            [ "$(grep -Fc 'if ! fw_setenv -c "$FW_ENV_CONFIG" --script' "$_dcent_test_caller")" -eq 2 ] || return 1
             ;;
     esac
-    awk '
+    # RESCUE-PHASE-1 (2026-11-05): the BASE zynq sysupgrade grew the
+    # rescue-env migration (one extra store + one readback snapshot between
+    # the preflight read and the flip store); the AM2 variant callers keep
+    # their own complete-environment commit path and the original ordering.
+    # Passing "base" selects the extended ordering law.
+    _dcent_caller_vintage=am2
+    case "$_dcent_test_caller" in
+        */zynq/rootfs-overlay/usr/sbin/sysupgrade) _dcent_caller_vintage=base ;;
+    esac
+    awk -v vintage="$_dcent_caller_vintage" '
         /^dcent_ubi_attach_mtd\(\) \{/ {
             in_attach_wrapper = 1
             attach_wrapper_definitions++
@@ -103,15 +118,44 @@ caller_has_uboot_env_contract()
             first_mutation = NR
         }
         /_PRECHK=\$\(fw_printenv -c "\$FW_ENV_CONFIG"/ { first_env_read = NR }
+        /_PREWRITE_ENV_SNAPSHOT=\$\(fw_printenv -c "\$FW_ENV_CONFIG"/ { prewrite_read = NR }
+        /# END prewrite boot-trial admission/ { prewrite_admission_end = NR }
+        /if ! fw_setenv -c "\$FW_ENV_CONFIG" --script "\$ENV_MIGRATION_SCRIPT"/ { migration_store = NR }
+        /_MIGCHK=\$\(fw_printenv -c "\$FW_ENV_CONFIG"/ { migration_readback = NR }
+        /if ! fw_setenv -c "\$FW_ENV_CONFIG" --script "\$FW_SETENV_SCRIPT"/ { flip_store = NR }
         END {
-            exit !(attach_wrapper_definitions == 1 &&
+            # STOCK95 epoch (2026-11-08): the base zynq caller moved the
+            # session latch behind the positive health attestation and the
+            # complete prewrite admission (FIRST-OTA-DESIGN: attest-before-
+            # stop custody) but still strictly before the first inactive
+            # mutation. AM2 variants keep the original pre-admission latch.
+            if (vintage == "base") {
+                session_ok = (session && first_admission && first_mutation && first_admission < session && session < first_mutation)
+            } else {
+                session_ok = (session && first_admission && session < first_admission)
+            }
+            base_ok = (attach_wrapper_definitions == 1 &&
                    control_node_admissions == 1 && raw_attaches == 1 &&
                    raw_attaches_outside_wrapper == 0 &&
                    control_node_admission_line < wrapper_attach_line &&
-                   session && first_admission && first_mutation &&
+                   first_admission && first_mutation &&
                    second_admission && first_env_read && admissions == 2 &&
-                   session < first_admission && first_admission < first_mutation &&
+                   session_ok && first_admission < first_mutation &&
                    second_admission < first_env_read)
+            # RESCUE-PHASE-1 ordering (base caller only): the migration store
+            # follows the preflight read, precedes its own readback, and the
+            # flip store comes last.
+            migration_ok = (vintage != "base" ||
+                   (migration_store && migration_readback && flip_store &&
+                    second_admission < migration_store &&
+                    first_env_read < migration_store &&
+                    migration_store < migration_readback &&
+                    migration_readback < flip_store))
+            prewrite_ok = (vintage != "base" ||
+                   (first_admission < prewrite_read &&
+                    prewrite_read < prewrite_admission_end &&
+                    prewrite_admission_end < first_mutation))
+            exit !(base_ok && migration_ok && prewrite_ok)
         }
     ' "$_dcent_test_caller"
 }

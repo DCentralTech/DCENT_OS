@@ -191,6 +191,218 @@ fn grade_chip(max_stable_mhz: u16, nominal_mhz: u16) -> ChipGrade {
     }
 }
 
+/// Default N-σ confidence width for sequential stability gating (4.5σ,
+/// strictly tighter than LuxOS 4σ statistical health gating).
+pub const DEFAULT_SEQUENTIAL_SIGMA: f64 = 4.5;
+
+/// Configuration for Stage-3 fine-grained (`<= 1 MHz`) PLL interval bisection
+/// with sequential Wilson/Poisson N-σ confidence gating (WS-W3-2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FinePllRefinementConfig {
+    /// Target bisection resolution in MHz (clamped to `>= 1`; default 1 MHz).
+    pub resolution_mhz: u16,
+    /// Confidence interval width in standard deviations (default 4.5σ > LuxOS 4σ).
+    pub n_sigma: f64,
+    /// Maximum acceptable silicon hardware-error fraction (e.g. `0.02` = 2%).
+    pub max_error_fraction: f64,
+    /// Maximum allowed fraction of communication/UART issues before holding
+    /// the window instead of blaming silicon.
+    pub max_comm_issue_fraction: f64,
+}
+
+impl Default for FinePllRefinementConfig {
+    fn default() -> Self {
+        Self {
+            resolution_mhz: 1,
+            n_sigma: DEFAULT_SEQUENTIAL_SIGMA,
+            max_error_fraction: 0.02,
+            max_comm_issue_fraction: 0.25,
+        }
+    }
+}
+
+/// Outcome of sequential Wilson/Poisson N-σ confidence gating for one chip window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfidenceVerdict {
+    /// Wilson upper error bound <= threshold AND valid nonces meet Poisson lower tail.
+    Stable,
+    /// Wilson lower error bound > threshold OR valid nonces fall below Poisson N-σ lower tail.
+    Unstable,
+    /// Sample size is not yet decisive at the requested N-σ confidence level; accumulate more.
+    InsufficientSamples,
+    /// Window is dominated by UART/communication faults; never misclassify as silicon instability.
+    CommFaultDominated,
+}
+
+/// Compute the two-sided Wilson score binomial confidence interval `(lower, upper)`
+/// for `errors` failures out of `total` trials at confidence width `z` (N-σ).
+pub fn wilson_error_bounds(errors: u64, total: u64, z: f64) -> (f64, f64) {
+    if total == 0 || !z.is_finite() || z <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let n = total as f64;
+    let p = (errors.min(total) as f64) / n;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let margin = (z / denom) * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt();
+    ((center - margin).clamp(0.0, 1.0), (center + margin).clamp(0.0, 1.0))
+}
+
+/// Sequential Wilson + Poisson N-σ stability evaluator separating UART/comm
+/// faults from genuine silicon instability (WS-W3-2).
+pub fn evaluate_sequential_confidence(
+    valid_nonces: u64,
+    silicon_errors: u64,
+    comm_issues: u64,
+    expected_nonces: f64,
+    cfg: &FinePllRefinementConfig,
+) -> ConfidenceVerdict {
+    let total = valid_nonces.saturating_add(silicon_errors);
+    let all_events = total.saturating_add(comm_issues);
+    if all_events == 0 {
+        return ConfidenceVerdict::InsufficientSamples;
+    }
+    let comm_fraction = (comm_issues as f64) / (all_events as f64);
+    if comm_issues > total || comm_fraction > cfg.max_comm_issue_fraction {
+        return ConfidenceVerdict::CommFaultDominated;
+    }
+    if total == 0 {
+        return ConfidenceVerdict::InsufficientSamples;
+    }
+
+    let z = if cfg.n_sigma.is_finite() && cfg.n_sigma > 0.0 {
+        cfg.n_sigma
+    } else {
+        DEFAULT_SEQUENTIAL_SIGMA
+    };
+    let (wilson_lo, wilson_hi) = wilson_error_bounds(silicon_errors, total, z);
+
+    // Poisson lower-tail rate check for stuck-core / silent-drop detection.
+    let poisson_deficit = if expected_nonces.is_finite() && expected_nonces >= 16.0 {
+        let lower_tail = (expected_nonces - z * expected_nonces.sqrt()).max(0.0);
+        (valid_nonces as f64) < lower_tail
+    } else {
+        false
+    };
+
+    if wilson_lo > cfg.max_error_fraction || poisson_deficit {
+        return ConfidenceVerdict::Unstable;
+    }
+    if wilson_hi <= cfg.max_error_fraction {
+        return ConfidenceVerdict::Stable;
+    }
+    ConfidenceVerdict::InsufficientSamples
+}
+
+/// Continuous / fine-grained (`<= 1 MHz`) interval bisection state for one chip
+/// refining the coarse discrete PLL bracket `[lo_mhz, hi_mhz)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinePllBisectionState {
+    pub chip_index: u8,
+    pub lo_mhz: u16,
+    pub hi_mhz: u16,
+    pub current_mhz: u16,
+    pub best_stable_mhz: u16,
+    pub resolution_mhz: u16,
+    pub done: bool,
+    accumulated_nonces: u64,
+    accumulated_errors: u64,
+    accumulated_comm_issues: u64,
+    accumulated_expected_nonces: f64,
+}
+
+impl FinePllBisectionState {
+    pub fn new(chip_index: u8, lo_mhz: u16, hi_mhz: u16, resolution_mhz: u16) -> Self {
+        let res = resolution_mhz.max(1);
+        let done = hi_mhz.saturating_sub(lo_mhz) <= res;
+        let current_mhz = if done {
+            lo_mhz
+        } else {
+            lo_mhz + (hi_mhz - lo_mhz) / 2
+        };
+        Self {
+            chip_index,
+            lo_mhz,
+            hi_mhz,
+            current_mhz,
+            best_stable_mhz: lo_mhz,
+            resolution_mhz: res,
+            done,
+            accumulated_nonces: 0,
+            accumulated_errors: 0,
+            accumulated_comm_issues: 0,
+            accumulated_expected_nonces: 0.0,
+        }
+    }
+
+    /// Accumulate one measurement window and advance the fine bisection ONLY
+    /// when sequential Wilson/Poisson N-σ gating reaches a decisive verdict.
+    pub fn observe_window(
+        &mut self,
+        valid_nonces: u64,
+        silicon_errors: u64,
+        comm_issues: u64,
+        expected_nonces: f64,
+        cfg: &FinePllRefinementConfig,
+    ) -> ConfidenceVerdict {
+        if self.done {
+            return ConfidenceVerdict::Stable;
+        }
+        // Check comm-fault dominance on the incoming window before pooling it.
+        let window_total = valid_nonces.saturating_add(silicon_errors);
+        let window_all = window_total.saturating_add(comm_issues);
+        if window_all > 0
+            && (comm_issues > window_total
+                || (comm_issues as f64) / (window_all as f64) > cfg.max_comm_issue_fraction)
+        {
+            return ConfidenceVerdict::CommFaultDominated;
+        }
+
+        self.accumulated_nonces = self.accumulated_nonces.saturating_add(valid_nonces);
+        self.accumulated_errors = self.accumulated_errors.saturating_add(silicon_errors);
+        self.accumulated_comm_issues = self.accumulated_comm_issues.saturating_add(comm_issues);
+        if expected_nonces.is_finite() && expected_nonces > 0.0 {
+            self.accumulated_expected_nonces += expected_nonces;
+        }
+
+        let verdict = evaluate_sequential_confidence(
+            self.accumulated_nonces,
+            self.accumulated_errors,
+            self.accumulated_comm_issues,
+            self.accumulated_expected_nonces,
+            cfg,
+        );
+        match verdict {
+            ConfidenceVerdict::Stable => {
+                self.best_stable_mhz = self.current_mhz;
+                self.lo_mhz = self.current_mhz;
+                self.advance_midpoint();
+            }
+            ConfidenceVerdict::Unstable => {
+                self.hi_mhz = self.current_mhz;
+                self.advance_midpoint();
+            }
+            ConfidenceVerdict::InsufficientSamples | ConfidenceVerdict::CommFaultDominated => {}
+        }
+        verdict
+    }
+
+    fn advance_midpoint(&mut self) {
+        self.accumulated_nonces = 0;
+        self.accumulated_errors = 0;
+        self.accumulated_comm_issues = 0;
+        self.accumulated_expected_nonces = 0.0;
+
+        if self.hi_mhz.saturating_sub(self.lo_mhz) <= self.resolution_mhz {
+            self.done = true;
+            self.current_mhz = self.best_stable_mhz;
+        } else {
+            self.current_mhz = self.lo_mhz + (self.hi_mhz - self.lo_mhz) / 2;
+        }
+    }
+}
+
 /// Parallel binary search tuner for all chips on a chain.
 pub struct BinarySearchTuner {
     config: AutoTunerConfig,
@@ -298,6 +510,35 @@ impl BinarySearchTuner {
             .collect()
     }
 
+    /// Derive a Stage-3 fine-grained (`<= 1 MHz`) continuous PLL bisection
+    /// bracket from a completed coarse discrete-table search state (WS-W3-2).
+    ///
+    /// Recovers ~2% frequency headroom lost to 25 MHz coarse PLL quantization by bracketing
+    /// `[best_stable_mhz, next_coarse_unstable_mhz)` for fine interval bisection.
+    pub fn init_fine_refinement(
+        &self,
+        coarse: &ChipSearchState,
+        cfg: FinePllRefinementConfig,
+    ) -> Option<FinePllBisectionState> {
+        let best_idx = coarse.best_stable_idx?;
+        let lo_mhz = *self.pll_table.get(best_idx)?;
+        let hi_mhz = self
+            .pll_table
+            .get(best_idx + 1)
+            .copied()
+            .unwrap_or(lo_mhz)
+            .min(self.config.max_freq_mhz);
+        if hi_mhz <= lo_mhz {
+            return None;
+        }
+        Some(FinePllBisectionState::new(
+            coarse.chip_index,
+            lo_mhz,
+            hi_mhz,
+            cfg.resolution_mhz,
+        ))
+    }
+
     fn safe_search_floor_mhz(&self) -> u16 {
         let (lo, _) = safe_pll_search_bounds(
             self.config.min_freq_mhz,
@@ -376,6 +617,27 @@ impl BinarySearchTuner {
     /// rather than "chip is dead" — prevents false grade-D from sparse windows.
     const MIN_NONCE_GUARD: u64 = 10;
 
+    /// Additional samples can still settle a live candidate in its current epoch.
+    pub fn has_sparse_live_candidates(
+        &self,
+        states: &[ChipSearchState],
+        snapshot: &ChipStatsSnapshot,
+    ) -> bool {
+        states.iter().filter(|state| !state.done).any(|state| {
+            let index = usize::from(state.chip_index);
+            let nonces = snapshot.chip_nonces.get(index).copied().unwrap_or_default();
+            let total = nonces.saturating_add(snapshot.stability_error_count(index));
+            let minimum = self
+                .adaptive_min_samples(
+                    state.test_freq(),
+                    snapshot.current_difficulty,
+                    snapshot.window_duration_s.max(1.0),
+                )
+                .max(Self::MIN_NONCE_GUARD);
+            total > 0 && total < minimum
+        })
+    }
+
     /// Process a stats snapshot with explicit difficulty parameter.
     fn process_snapshot_with_difficulty(
         &self,
@@ -402,7 +664,16 @@ impl BinarySearchTuner {
             state.total_nonces += nonces;
 
             // Calculate error rate
-            let total = nonces + errors;
+            let total = nonces.saturating_add(errors);
+            if comm_issues > total {
+                tracing::warn!(
+                    chip = state.chip_index,
+                    comm_issues,
+                    total,
+                    "Frequency candidate held because communication faults dominate the window"
+                );
+                continue;
+            }
             let error_rate = if total > 0 {
                 errors as f64 / total as f64 * 100.0
             } else {
@@ -1129,6 +1400,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
 
         tuner.process_snapshot(&mut states, &snapshot);
@@ -1165,12 +1437,45 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
 
         tuner.process_snapshot(&mut states, &snapshot);
 
         assert_eq!(states[0].last_error_rate, 0.0);
         assert!(states[0].best_stable_idx == Some(original_mid));
+    }
+
+    #[test]
+    fn sparse_and_transport_fault_windows_hold_the_candidate() {
+        let tuner = BinarySearchTuner::new(AutoTunerConfig::default(), 650);
+        let mut states = tuner.init_search(1);
+        let candidate = states[0].test_freq();
+        let mut snapshot = ChipStatsSnapshot {
+            chain_id: 6,
+            measurement_epoch: 2,
+            chip_nonces: vec![5],
+            chip_errors: vec![0],
+            window_duration_s: 3.0,
+            timestamp: std::time::Instant::now(),
+            board_temp_c: None,
+            chip_hw_errors: None,
+            chip_timeouts: None,
+            chip_duplicates: None,
+            current_difficulty: 256,
+            chip_temps_c: None,
+            psu_power_w: None,
+            attribution: None,
+        };
+        assert!(tuner.has_sparse_live_candidates(&states, &snapshot));
+        assert!(!tuner.process_snapshot(&mut states, &snapshot));
+        assert_eq!(states[0].test_freq(), candidate);
+
+        snapshot.chip_nonces[0] = 100;
+        snapshot.chip_timeouts = Some(vec![300]);
+        assert!(!tuner.process_snapshot(&mut states, &snapshot));
+        assert_eq!(states[0].test_freq(), candidate);
+        assert!(states[0].observations.is_empty());
     }
 
     #[test]
@@ -1205,6 +1510,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
 
         assert!(!verify.process_snapshot(&snap));
@@ -1244,6 +1550,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
 
         assert!(verify.process_snapshot(&snap));
@@ -1291,6 +1598,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
         assert!(verify.process_snapshot(&snap));
         assert_eq!(verify.step_down_count(), 1);
@@ -1376,6 +1684,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
         assert!(empty.process_snapshot(&mut states, &snap));
         assert!(BinarySearchTuner::all_done(&states));
@@ -1466,6 +1775,54 @@ mod tests {
         assert!(
             !rechar_block.contains("BinarySearchTuner::new_for_chip("),
             "recharacterize_chips must not use new_for_chip"
+        );
+    }
+
+    #[test]
+    fn fine_pll_interval_bisection_converges_to_1mhz_with_n_sigma_gating() {
+        let cfg = FinePllRefinementConfig::default();
+        assert_eq!(cfg.resolution_mhz, 1);
+        assert!(cfg.n_sigma > 4.0, "must enforce >4-sigma statistical gating");
+
+        // Suppose coarse 25 MHz table bracketed [525, 550) and true silicon
+        // ceiling is 541 MHz (recovering +16 MHz lost to 25 MHz quantization).
+        let mut fine = FinePllBisectionState::new(0, 525, 550, 1);
+        let true_ceiling = 541u16;
+
+        // First: comm-fault-dominated window must NEVER downclock or advance.
+        let before_mhz = fine.current_mhz;
+        let comm_verdict = fine.observe_window(5, 2, 40, 200.0, &cfg);
+        assert_eq!(comm_verdict, ConfidenceVerdict::CommFaultDominated);
+        assert_eq!(fine.current_mhz, before_mhz);
+        assert!(!fine.done);
+
+        // Second: small sample window (10 nonces) must hold as InsufficientSamples
+        // under 4.5-sigma Wilson upper bound (beats 10-event heuristic).
+        let small = fine.observe_window(10, 0, 0, 10.0, &cfg);
+        assert_eq!(small, ConfidenceVerdict::InsufficientSamples);
+        assert_eq!(fine.current_mhz, before_mhz);
+
+        // Drive fine bisection to completion with decisive 4.5-sigma windows.
+        let mut steps = 0;
+        while !fine.done && steps < 32 {
+            steps += 1;
+            let test_mhz = fine.current_mhz;
+            let (valid, errs) = if test_mhz <= true_ceiling {
+                (2000, 0) // Wilson 4.5-sigma upper bound ~0.01 < 0.02
+            } else {
+                (1800, 200) // 10% silicon error -> Wilson 4.5-sigma lower bound > 0.02
+            };
+            let v = fine.observe_window(valid, errs, 0, 2000.0, &cfg);
+            assert!(
+                matches!(v, ConfidenceVerdict::Stable | ConfidenceVerdict::Unstable),
+                "decisive window must resolve, got {v:?}"
+            );
+        }
+        assert!(fine.done, "fine bisection must converge within <= 5 steps");
+        assert!(
+            (540..=541).contains(&fine.best_stable_mhz),
+            "must recover true ceiling within 1 MHz (got {})",
+            fine.best_stable_mhz
         );
     }
 }

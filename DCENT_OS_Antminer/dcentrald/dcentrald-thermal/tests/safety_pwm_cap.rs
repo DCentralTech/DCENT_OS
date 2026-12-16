@@ -13,16 +13,16 @@
 //! ============
 //! Five platforms × five safety overrides = 25 parameterized cases for
 //! Home mode (cap 30). Plus an opt-in matrix that flips `fan_max_pwm = 100`
-//! (Advanced) and proves the safety override now correctly clamps at 100,
-//! NOT the legacy 127.
+//! (Advanced). The profile helper and hot-throttle path honor the higher cap.
+//! A hard stop still cuts hash first and issues at most PWM 30.
 //!
 //! Why we test at the `safe_fan_pwm` + `ThermalController` boundary
 //! ----------------------------------------------------------------
 //! `safe_fan_pwm` is the canonical chokepoint helper from
 //! `dcentrald-api-types::thermal_model`. It is HAL-free and runs anywhere
-//! (Linux/Windows/CI). The `ThermalController` (HAL-free as well) routes
-//! every fan write through `safety_capped_pwm`, which delegates to
-//! `safe_fan_pwm`. By exercising both layers we get:
+//! (Linux/Windows/CI). The HAL-free controller uses `safety_capped_pwm`
+//! for its profile-limited outputs. Hard stops use the common cut-and-fan
+//! action. By exercising these paths we get:
 //!
 //!   * a contract-level proof that the mode-cap math is correct;
 //!   * a real-controller proof that no override path bypasses the cap.
@@ -444,4 +444,96 @@ fn total_coverage_home_mode_cap_30_for_every_platform_and_trigger() {
         failures.len(),
         failures.join("\n  "),
     );
+}
+
+fn assert_fan_cut(action: ThermalAction, cap: u8) {
+    use dcentrald_common::{apply_safety_action, PowerCutReason};
+
+    assert!(matches!(action, ThermalAction::FanFailure));
+    let cut = std::cell::Cell::new(false);
+    let report = apply_safety_action(
+        action.as_safety_action(cap).unwrap(),
+        |power| {
+            assert_eq!(power.reason, PowerCutReason::FanFailure);
+            assert!(power.cut_hash_before_noise);
+            assert!(!cut.replace(true));
+            Ok::<_, ()>(())
+        },
+        |pwm| {
+            assert!(cut.get());
+            assert_eq!(pwm, cap.min(30));
+            Ok(())
+        },
+    ).unwrap();
+    assert_eq!(report.steps_attempted, 2);
+    assert!(report.cut_power_applied);
+    assert_eq!(report.fan_pwm_applied, Some(cap.min(30)));
+}
+
+#[test]
+fn fan_failure_pid_not_due_cuts() {
+    // Keep this fixture runnable against the original public tick API. The
+    // daemon cadence selector and the controller's between-PID behavioral
+    // replay exercise the scheduler and its non-due input independently.
+    for cap in [19, 30, 100] {
+        let mut controller = ThermalController::new(profile_with_cap(cap));
+        controller.tick(&[55.0], 1800);
+        for _ in 0..2 {
+            assert!(!controller.tick(&[57.0], 0).requires_power_cut());
+        }
+        assert_fan_cut(controller.tick(&[57.0], 0), cap);
+        assert_eq!(controller.current_pwm(), cap.min(30));
+    }
+    // Every sensing tick must reach the stall decision before ordinary PID
+    // can skip the update. Anchor at the actual function to exclude tests.
+    let source = include_str!("../src/controller.rs");
+    let control = source.split_once("fn tick_inner(").unwrap().1;
+    let stall = control.find(".observe_minimum(").unwrap();
+    let fan_cut = control.find("return ThermalAction::FanFailure;").unwrap();
+    let skip = control.find("if !pid_due").expect("between-PID sensing");
+    let pid = control.find("self.pid.update(").unwrap();
+    assert!(stall < fan_cut && fan_cut < skip && skip < pid);
+}
+
+#[test]
+fn tach_loss_while_hot_cuts_hash_first() {
+    let mut controller = ThermalController::new(profile_with_cap(100));
+    controller.tick(&[55.0], 1800);
+    controller.set_tach_available(false);
+    for _ in 0..4 {
+        assert!(!controller.tick(&[60.0], 0).requires_power_cut());
+    }
+    for _ in 0..2 {
+        assert!(!controller.tick(&[70.0], 0).requires_power_cut());
+    }
+    controller.set_tach_available(true);
+    assert!(!controller.tick(&[70.0], 1800).requires_power_cut());
+    controller.set_tach_available(false);
+    for _ in 0..2 {
+        assert!(!controller.tick(&[70.0], 0).requires_power_cut());
+    }
+    assert_fan_cut(controller.tick(&[70.0], 0), 100);
+    assert_eq!(controller.current_pwm(), 30);
+
+    // A chassis without a qualified tach source has no loss of prior
+    // evidence. Its absolute temperature cutoff remains in force.
+    let mut unwired = ThermalController::new(profile_with_cap(30));
+    unwired.set_tach_available(false);
+    for _ in 0..4 {
+        assert!(!unwired.tick(&[70.0], 0).requires_power_cut());
+    }
+    assert!(matches!(unwired.tick(&[75.0], 0), ThermalAction::EmergencyShutdown));
+
+    let mut liquid = ThermalController::new(profile_with_cap(30));
+    liquid.tick(&[55.0], 1800);
+    liquid.enable_immersion(&dcentrald_thermal::immersion::ImmersionConfig {
+        enabled: true,
+        ..Default::default()
+    }, false);
+    assert!(liquid.immersion_active());
+    liquid.set_tach_available(false);
+    for _ in 0..4 {
+        assert!(!liquid.tick(&[70.0], 0).requires_power_cut());
+        assert_eq!(liquid.current_pwm(), 0);
+    }
 }

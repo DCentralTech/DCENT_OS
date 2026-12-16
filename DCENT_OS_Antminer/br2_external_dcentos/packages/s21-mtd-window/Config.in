@@ -1,0 +1,6 @@
+config BR2_PACKAGE_S21_MTD_WINDOW
+	bool "S21 fixed-window NAND preflight"
+	depends on BR2_aarch64
+	help
+	  Native read-only MTD window inspection for the exact base S21.
+	  Approved root filesystem builds bind the installed helper by digest.

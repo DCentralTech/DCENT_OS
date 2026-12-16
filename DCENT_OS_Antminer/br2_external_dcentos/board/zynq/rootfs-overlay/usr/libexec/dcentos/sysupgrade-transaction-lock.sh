@@ -6,6 +6,7 @@
 #   dcent_sysupgrade_lock_arm_env_commit
 #   dcent_sysupgrade_lock_abort_env_commit
 #   dcent_sysupgrade_lock_require_cleanup
+#   dcent_sysupgrade_lock_confirm_cleanup
 #   dcent_sysupgrade_lock_preserve
 #   dcent_sysupgrade_lock_release
 #   dcent_sysupgrade_lock_ledger_path
@@ -640,6 +641,21 @@ dcent_sysupgrade_lock_require_cleanup()
     dcent_sysupgrade_lock_write_phase cleanup-required || return 1
     DCENT_SYSUPGRADE_LOCK_PRESERVE=1
     return 0
+}
+
+# Only the current owner may return to active after the resource-specific
+# cleanup has proven absence. A retained shared ledger still needs reconciliation.
+dcent_sysupgrade_lock_confirm_cleanup()
+{
+    [ "$DCENT_SYSUPGRADE_LOCK_HELD" = 1 ] &&
+        [ "$DCENT_SYSUPGRADE_LOCK_PHASE" = cleanup-required ] &&
+        dcent_sysupgrade_lock_read_receipt "$DCENT_SYSUPGRADE_LOCK_DIR/owner" &&
+        dcent_sysupgrade_lock_receipt_matches "$DCENT_SYSUPGRADE_LOCK_BOOT_ID" \
+            "$DCENT_SYSUPGRADE_LOCK_PID" "$DCENT_SYSUPGRADE_LOCK_STARTTIME" cleanup-required &&
+        dcent_sysupgrade_lock_inspect_entries "$DCENT_SYSUPGRADE_LOCK_DIR" &&
+        [ "$DCENT_SYSUPGRADE_LOCK_LEDGER_PRESENT" = 0 ] || return 1
+    dcent_sysupgrade_lock_write_phase active || return 1
+    DCENT_SYSUPGRADE_LOCK_PRESERVE=0
 }
 
 dcent_sysupgrade_lock_preserve()

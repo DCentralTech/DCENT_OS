@@ -1,0 +1,41 @@
+#!/bin/sh
+# No T21 storage route has qualified the durable crash latch across boots.
+# Keep this exact target out of hardware ownership until WP-16/B4 qualify it.
+DCENT_RUNTIME_OWNER_POLICY=not-implemented-refusal
+
+# Refuse to report a clean stop for a live or unobservable owner. The old
+# volatile pidfile cannot authorize a signal. This entry never starts one.
+no_live_owner() {
+    [ -r /proc/1/comm ] || { echo "T21 process table unavailable" >&2; return 1; }
+    for comm in /proc/[0-9]*/comm; do
+        process=${comm%/comm}
+        if ! IFS= read -r name 2>/dev/null < "$comm"; then
+            [ ! -d "$process" ] && continue
+            echo "T21 process identity unavailable" >&2
+            return 1
+        fi
+        if [ "$name" = dcentrald ] || [ "$process/exe" -ef /usr/local/bin/dcentrald ]; then
+            echo "T21 dcentrald present without qualified custody; stop unresolved" >&2
+            return 1
+        fi
+    done
+}
+
+case "${1:-}" in
+    start|restart)
+        echo "T21 runtime hardware ownership NOT IMPLEMENTED; daemon start refused" >&2
+        echo "T21 crash latch has no qualified durable backing" >&2
+        exit 1
+        ;;
+    stop) no_live_owner ;;
+    status)
+        no_live_owner || exit 1
+        echo "T21 dcentrald stopped"
+        exit 3
+        ;;
+    safety|boot-safety)
+        echo "T21 hardware safe-off unavailable; no command or readback" >&2
+        exit 1
+        ;;
+    *) echo "Usage: $0 {start|stop|restart|status|safety|boot-safety}" >&2; exit 64 ;;
+esac

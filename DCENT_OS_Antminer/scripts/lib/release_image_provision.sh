@@ -375,12 +375,23 @@ dcent_provision_release_image() {
     # Bind the final staged daemon (post-build copies are complete) before any
     # rootfs archive is created. No strings/receipt inference can mint metadata.
     _dcent_recovery_helper="${BR2_EXTERNAL_DCENTOS_PATH:-}/../scripts/provision_recovery_defaults.py"
-    if ! dcent_release_distro_python3 "$_dcent_recovery_helper" --rootfs "$_dcent_target_dir"; then
+    set -- --rootfs "$_dcent_target_dir"
+    if [ "$_dcent_label" = "am2-s19jpro" ]; then
+        set -- "$@" --persistent-xil
+    fi
+    if ! dcent_release_distro_python3 "$_dcent_recovery_helper" "$@"; then
         dcent_release_abort_marker "$_dcent_marker" "recovery default/build metadata preparation failed"
         return 1
     fi
     _dcent_runtime_helper="${BR2_EXTERNAL_DCENTOS_PATH:-}/../scripts/runtime_image_manifest.py"
-    if [ ! -f "$_dcent_runtime_helper" ] ||
+    if [ "${DCENT_DROP2_PREPARE:-0}" = 1 ]; then
+        _dcent_runtime_board="$(cat "${_dcent_config_dir}/board_target")" &&
+            dcent_release_distro_python3 "${_dcent_runtime_helper%/*}/drop2_build_inputs.py" subject \
+                "$_dcent_runtime_board" "$_dcent_target_dir" || {
+            dcent_release_abort_marker "$_dcent_marker" "unsigned runtime subject capture failed"
+            return 1
+        }
+    elif [ ! -f "$_dcent_runtime_helper" ] ||
         ! _dcent_runtime_board="$(cat "${_dcent_config_dir}/board_target")" ||
         ! _dcent_runtime_version="$(cat "${_dcent_etc_dir}/dcentos-version")" ||
         ! dcent_release_distro_python3 "$_dcent_runtime_helper" prepare --rootfs "$_dcent_target_dir" \

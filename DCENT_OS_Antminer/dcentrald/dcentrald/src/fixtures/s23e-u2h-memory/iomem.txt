@@ -1,0 +1,12 @@
+00000000-0effffff : System RAM
+  00008000-0090e40f : Kernel code
+  00b00000-00b77023 : Kernel data
+e0000000-e0000fff : xuartps
+e0005000-e0005fff : /amba@0/ps7_i2c@e0005000
+e000a000-e000afff : /amba@0/ps7-gpio@e000a000
+e000e000-e000efff : /amba@0/ps7-smcc@e000e000
+e0100000-e0100fff : mmc0
+f8003000-f8003fff : /amba@0/ps7-dma@f8003000
+  f8003000-f8003fff : /amba@0/ps7-dma@f8003000
+f8007000-f80070ff : /amba@0/ps7-dev-cfg@f8007000
+f8007100-f800711f : /amba@0/ps7-xadc@f8007100

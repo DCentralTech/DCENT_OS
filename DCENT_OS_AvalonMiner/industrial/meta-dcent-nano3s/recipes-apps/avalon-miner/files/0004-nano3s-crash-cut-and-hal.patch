@@ -1,0 +1,1165 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -224,7 +224,7 @@
+     return()
+ endif()
+ 
+-add_executable(mm_miner app/mm_miner_main.c app/mm_telem.c
++add_executable(mm_miner app/mm_miner_main.c app/mm_telem.c app/mm_cutoff.c
+     app/mm_ctrl.c
+     app/mm_periph.c
+     app/mm_softoff.c
+--- /dev/null
++++ b/app/mm_cutoff.c
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: MIT
++#ifdef DCENT_NANO3S_RELEASE
++#define _GNU_SOURCE
++#include "mm_cutoff.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdint.h>
++#include <sys/file.h>
++#include <sys/prctl.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++enum command { HEARTBEAT, ENABLE, DISABLE };
++struct request { enum command cmd; uint16_t counts; };
++static int request_fd = -1, reply_fd = -1;
++static pthread_mutex_t exchange_lock = PTHREAD_MUTEX_INITIALIZER;
++
++/* Messages fit in PIPE_BUF. Only the pre-thread guardian and the supervisor
++ * own these endpoints; all three miner exec paths close inherited copies. */
++static ssize_t receive(int fd, void *buf, size_t size)
++{
++    ssize_t rc;
++    do { rc = read(fd, buf, size); } while (rc < 0 && errno == EINTR);
++    return rc;
++}
++
++static int send_message(int fd, const void *buf, size_t size)
++{
++    ssize_t rc;
++    do { rc = write(fd, buf, size); } while (rc < 0 && errno == EINTR);
++    return rc == (ssize_t)size ? 0 : -1;
++}
++
++static int wait_message(int fd, int timeout_ms)
++{
++    struct pollfd p = { .fd = fd, .events = POLLIN };
++    int rc;
++    do { rc = poll(&p, 1, timeout_ms); } while (rc < 0 && errno == EINTR);
++    return rc < 0 || p.revents & (POLLHUP | POLLERR | POLLNVAL) ? -1 : rc;
++}
++
++static int cut_confirmed(const struct cutoff_io *io)
++{
++    int issued = io->disable();
++    int sensed = io->off_observed && io->off_observed() == 1;
++    return issued == 0 && sensed;
++}
++
++static void supervise(const struct cutoff_io *io, const char *path, int rx, int tx)
++{
++    prctl(PR_SET_NAME, "dcent-cutoff", 0L, 0L, 0L);
++    /* SysV init stops the supervisor and its mining children. Keep the
++     * independent actuator alive across their exit and ordinary termination. */
++    signal(SIGTERM, SIG_IGN);
++    signal(SIGINT, SIG_IGN);
++    int lockfd = open(path, O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_RDWR, 0600);
++    int armed = lockfd >= 0 && flock(lockfd, LOCK_EX | LOCK_NB) == 0;
++    if (!armed) {
++        (void)send_message(tx, &armed, sizeof armed);
++        _exit(1);
++    }
++
++    int live = 0, confirmed = cut_confirmed(io);
++    if (send_message(tx, &armed, sizeof armed) == 0) {
++        for (;;) {
++            struct request request;
++            int ready = wait_message(rx, live ? 3000 : 1000);
++            if (ready < 0) break;
++            if (!ready) {
++                if (live || !confirmed) {
++                    confirmed = cut_confirmed(io);
++                    io->emergency_cooling();
++                    if (live) break; /* Stalled owner may resume. Retire this session. */
++                }
++                continue;
++            }
++            if (receive(rx, &request, sizeof request) != sizeof request) break;
++            int rc = -1;
++            switch (request.cmd) {
++            case HEARTBEAT:
++                if (live && io->off_observed() != 0) {
++                    live = 0;
++                    confirmed = cut_confirmed(io);
++                    io->emergency_cooling();
++                    break;
++                }
++                if (!live && !confirmed)
++                    confirmed = cut_confirmed(io);
++                rc = live || confirmed ? 0 : -1;
++                break;
++            case ENABLE:
++                if (!live && confirmed && io->off_observed && io->off_observed() == 1) {
++                    confirmed = 0;
++                    rc = io->enable(request.counts);
++                    /* A stuck-off sensor must not pass both admission and the
++                     * later cutoff. Require independently observed energized. */
++                    live = rc == 0 && io->off_observed() == 0;
++                    if (!live) {
++                        rc = -1;
++                        confirmed = cut_confirmed(io);
++                        io->emergency_cooling();
++                    }
++                }
++                break;
++            case DISABLE:
++                confirmed = cut_confirmed(io);
++                live = 0;
++                rc = confirmed ? 0 : -1;
++                if (!confirmed) io->emergency_cooling();
++                break;
++            }
++            if (send_message(tx, &rc, sizeof rc) < 0) break;
++        }
++    }
++
++    /* After EOF the guardian retains its lock while independent feedback is
++     * unavailable, excluding another service instance from energizing. */
++    close(rx);
++    close(tx);
++    for (;;) {
++        confirmed = cut_confirmed(io);
++        io->emergency_cooling();
++        if (confirmed) _exit(0);
++        sleep(1);
++    }
++}
++
++int mm_cutoff_arm(const struct cutoff_io *io, const char *path)
++{
++    int commands[2], replies[2], armed = 0;
++    if (!io || !io->enable || !io->disable || !io->emergency_cooling ||
++            request_fd >= 0 || pipe2(commands, O_CLOEXEC) < 0)
++        return -1;
++    if (pipe2(replies, O_CLOEXEC) < 0) {
++        close(commands[0]); close(commands[1]);
++        return -1;
++    }
++    signal(SIGPIPE, SIG_IGN);
++    pid_t guardian = fork();
++    if (guardian == 0) {
++        close(commands[1]); close(replies[0]);
++        supervise(io, path, commands[0], replies[1]);
++        _exit(1);
++    }
++    close(commands[0]); close(replies[1]);
++    if (guardian < 0 || wait_message(replies[0], 5000) <= 0 ||
++            receive(replies[0], &armed, sizeof armed) != sizeof armed || !armed) {
++        close(commands[1]); close(replies[0]);
++        return -1;
++    }
++    request_fd = commands[1];
++    reply_fd = replies[0];
++    return 0;
++}
++
++static int exchange(enum command cmd, uint16_t counts)
++{
++    struct request request = { .cmd = cmd, .counts = counts };
++    int rc = -1;
++    pthread_mutex_lock(&exchange_lock);
++    if (request_fd >= 0 && (send_message(request_fd, &request, sizeof request) != 0 ||
++            wait_message(reply_fd, 5000) <= 0 || receive(reply_fd, &rc, sizeof rc) != sizeof rc)) {
++        /* Expired requests cannot supply a reply to a later request. EOF also
++         * fences the guardian if a caller loses contact during enable. */
++        close(request_fd);
++        close(reply_fd);
++        request_fd = reply_fd = -1;
++        rc = -1;
++    }
++    pthread_mutex_unlock(&exchange_lock);
++    return rc;
++}
++
++int mm_cutoff_enable(uint16_t counts) { return exchange(ENABLE, counts); }
++int mm_cutoff_disable(void) { return exchange(DISABLE, 0); }
++int mm_cutoff_heartbeat(void) { return exchange(HEARTBEAT, 0); }
++#endif
+--- /dev/null
++++ b/app/mm_cutoff.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef MM_CUTOFF_H
++#define MM_CUTOFF_H
++
++#include <stdint.h>
++
++/* The feedback function must read the load side or a separately confirmed
++ * chip stop. A command return, DAC setpoint or PD-input voltage is insufficient. */
++struct cutoff_io {
++    int (*enable)(uint16_t counts);
++    int (*disable)(void);
++    int (*off_observed)(void);
++    void (*emergency_cooling)(void);
++};
++int mm_cutoff_arm(const struct cutoff_io *io, const char *lock_path);
++int mm_cutoff_enable(uint16_t counts);
++int mm_cutoff_disable(void);
++int mm_cutoff_heartbeat(void);
++int mm_release_work_valid(void);
++int mm_release_enable(uint16_t counts);
++void mm_release_revoke(void);
++int mm_release_idle_confirmed(void);
++int mm_release_asic_unenergized(void);
++#endif
+--- a/app/mm_miner_main.c
++++ b/app/mm_miner_main.c
+@@ -27,6 +27,16 @@
+ #include "mc_errcode.h"
+ #include "mm_ctrl.h"
+ #include "mm_internal.h"
++#ifdef DCENT_NANO3S_RELEASE
++#include "board_sensors.h"
++#include "fan_dev.h"
++#include "ubootenv.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include "mm_cutoff.h"
++#include <string.h>
++#include <strings.h>
++#endif
+ #include "hashmcu.h"
+ #include "mm_logrot.h"
+ #include "mm_model.h"
+@@ -100,6 +110,228 @@
+  */
+ static fan_health_params_t g_fan_health = { .err_count = FAN_BELOW_STALL_CNT };
+ 
++#ifdef DCENT_NANO3S_RELEASE
++/* One-second core refreshes bind ASIC startup and resume to a usable job.
++ * Repeating the last job after an interlock cannot rearm a cut rail. */
++static pthread_mutex_t lease_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t lease_id, rejected_lease;
++static uint64_t lease_time;
++static _Atomic int release_powered;
++static _Atomic int release_cooling_fault;
++static _Atomic int release_pool_lost;
++static _Atomic int release_idle_confirmed;
++static _Atomic int release_asic_unenergized = 1;
++
++int mm_release_idle_confirmed(void)
++{
++    return atomic_load(&release_idle_confirmed);
++}
++
++int mm_release_asic_unenergized(void)
++{
++    return atomic_load(&release_asic_unenergized);
++}
++
++static void trim_ascii(char **start, char **end)
++{
++    char *s = *start;
++    char *e = *end;
++    while (s < e && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n'))
++        s++;
++    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
++        e--;
++    *start = s;
++    *end = e;
++}
++
++static int match_fan_profile_token(const char *tok)
++{
++    if (!strcasecmp(tok, "0") || !strcasecmp(tok, "home") ||
++            !strcasecmp(tok, "quiet") || !strcasecmp(tok, "low"))
++        return FAN_PWM_PROFILE_HOME;
++    if (!strcasecmp(tok, "1") || !strcasecmp(tok, "2") ||
++            !strcasecmp(tok, "standard") || !strcasecmp(tok, "work") ||
++            !strcasecmp(tok, "high") || !strcasecmp(tok, "performance"))
++        return FAN_PWM_PROFILE_STANDARD;
++    return -1;
++}
++
++static int parse_fan_profile_file(const char *path, int ini_only)
++{
++    FILE *f = fopen(path, "re");
++    if (!f)
++        return -1;
++    char line[128];
++    int profile = -1;
++    while (fgets(line, sizeof line, f)) {
++        char *s = line;
++        char *e = line + strlen(line);
++        trim_ascii(&s, &e);
++        if (s == e || *s == '#' || *s == ';' || *s == '[')
++            continue;
++        *e = '\0';
++        char *eq = strchr(s, '=');
++        char *val = NULL;
++        if (eq) {
++            char *ks = s, *ke = eq;
++            trim_ascii(&ks, &ke);
++            *ke = '\0';
++            if (strcasecmp(ks, "workmode") != 0 &&
++                    strcasecmp(ks, "workingmode") != 0 &&
++                    strcasecmp(ks, "fan_profile") != 0)
++                continue;
++            char *vs = eq + 1, *ve = e;
++            for (char *c = vs; c < ve; c++) {
++                if (*c == '#' || *c == ';') {
++                    ve = c;
++                    break;
++                }
++            }
++            trim_ascii(&vs, &ve);
++            if (ve - vs >= 2 && ((vs[0] == '"' && ve[-1] == '"') ||
++                    (vs[0] == '\'' && ve[-1] == '\''))) {
++                vs++;
++                ve--;
++            }
++            *ve = '\0';
++            val = vs;
++        } else if (!ini_only) {
++            val = s;
++        } else {
++            continue;
++        }
++        int found = match_fan_profile_token(val);
++        if (found >= 0) {
++            profile = found;
++            break;
++        }
++    }
++    fclose(f);
++    return profile;
++}
++
++/* Bind the 30% Home PWM cap dynamically to Home/Quiet mode only; Standard/High
++ * modes permit up to 100% PWM without false rail-cut. Fail safe to Home when
++ * no explicit Standard/High profile or workmode is present. */
++static void sync_release_fan_profile(uint64_t now_ms)
++{
++    static uint64_t last_sync_ms;
++    if (last_sync_ms && now_ms - last_sync_ms < 1000u)
++        return;
++    last_sync_ms = now_ms ? now_ms : 1u;
++    static const struct {
++        const char *path;
++        int ini_only;
++    } sources[] = {
++        { "/run/dcent-fan-profile", 0 },
++        { "/data/dcent-fan-profile", 0 },
++        { "/data/config/mm_cfg.ini", 1 },
++        { "/data/mm_cfg.ini", 1 },
++        { "/etc/mm_cfg.ini", 1 },
++    };
++    int profile = FAN_PWM_PROFILE_HOME;
++    for (size_t i = 0; i < sizeof sources / sizeof sources[0]; i++) {
++        int found = parse_fan_profile_file(sources[i].path, sources[i].ini_only);
++        if (found >= 0) {
++            profile = found;
++            break;
++        }
++    }
++    fan_dev_set_profile(profile);
++}
++
++static int update_lease(uint32_t next)
++{
++    pthread_mutex_lock(&lease_lock);
++    uint64_t now = osif_now_ms();
++    int timed_out = lease_id && now - lease_time >= CORE_WORK_LEASE_MS;
++    if (!next || timed_out) {
++        if (lease_id)
++            rejected_lease = lease_id;
++        lease_id = 0;
++    }
++    if (next && next != rejected_lease && !(timed_out && release_powered)) {
++        lease_id = next;
++        lease_time = now;
++    }
++    pthread_mutex_unlock(&lease_lock);
++    return timed_out;
++}
++
++static void release_grant(int allowed)
++{
++    pthread_mutex_lock(&lease_lock);
++    uint32_t grant = 0;
++    if (allowed && release_powered && !release_cooling_fault && !release_pool_lost &&
++            !g_fault_off && !g_rebooting && lease_id && osif_now_ms() - lease_time < CORE_WORK_LEASE_MS)
++        grant = lease_id;
++    /* A missed send cannot extend a grant. ASIC also enforces a local expiry. */
++    (void)osif_ipc_send(g_ipc_asic_mm, MSG_MM_WORK_GRANT, &grant, sizeof grant);
++    pthread_mutex_unlock(&lease_lock);
++}
++
++void mm_release_revoke(void)
++{
++    update_lease(0);
++    atomic_store(&release_powered, 0);
++    release_grant(0);
++}
++
++int mm_release_work_valid(void)
++{
++    pthread_mutex_lock(&lease_lock);
++    int valid = lease_id && osif_now_ms() - lease_time < CORE_WORK_LEASE_MS;
++    pthread_mutex_unlock(&lease_lock);
++    return valid;
++}
++
++int mm_release_enable(uint16_t counts)
++{
++    pthread_mutex_lock(&lease_lock);
++    int rc = HAL_PSU_RAIL_E_REFUSED;
++    if (lease_id && osif_now_ms() - lease_time < CORE_WORK_LEASE_MS &&
++            !release_cooling_fault && !release_pool_lost && !g_fault_off && !g_rebooting) {
++        atomic_store(&release_idle_confirmed, 0);
++        atomic_store(&release_asic_unenergized, 0);
++        rc = mm_cutoff_enable(counts);
++        if (rc == 0)
++            atomic_store(&release_powered, 1);
++        else
++            atomic_store(&release_asic_unenergized, 1);
++    }
++    pthread_mutex_unlock(&lease_lock);
++    return rc;
++}
++
++static void release_cooling_cut(void)
++{
++    /* Above-cap demand or uncertain applied PWM must revoke first. The
++     * guardian doesn't use this callback and never raises duty past Home. */
++    if (!atomic_load(&release_powered))
++        return;
++    atomic_store(&release_cooling_fault, 1);
++    mm_release_revoke();
++    (void)rail_power_off();
++}
++
++static void guardian_cooling(void)
++{
++    static int initialized;
++    if (!initialized)
++        initialized = fan_dev_init() == 0;
++    if (initialized) {
++        fan_dev_set_profile(FAN_PWM_PROFILE_HOME);
++        fan_dev_set_duty_x10(HOME_DUTY_X10);
++    }
++}
++
++static const struct cutoff_io guardian_io = {
++    .enable = board_power_rail_on, .disable = board_power_rail_off,
++    .off_observed = board_hash_rail_off_observed,
++    .emergency_cooling = guardian_cooling
++};
++#endif
++
+ static void mm_asic_cb(uint32_t type, const void *data, int len)
+ {
+     if (type == MSG_ASIC_TELEM)
+@@ -123,6 +355,19 @@
+ 
+ static void mm_ctrl_cb(uint32_t type, const void *data, int len)
+ {
++#ifdef DCENT_NANO3S_RELEASE
++    if (type == MSG_CORE_WORK_LEASE) {
++        uint32_t seq = 0;
++        if (data && len == sizeof seq)
++            memcpy(&seq, data, sizeof seq);
++        int expired = update_lease(seq);
++        if ((!seq || expired) && atomic_load(&release_powered)) {
++            atomic_store(&release_pool_lost, 1);
++            (void)rail_power_off();
++        }
++        return;
++    }
++#endif
+     if (type == MSG_CORE_STATS) {
+         mm_telem_ingest_core(data, len);
+         return;
+@@ -237,6 +482,16 @@
+         *core = -1;
+     if (is_asic)
+         *asic = -1;
++#ifdef DCENT_NANO3S_RELEASE
++    if (is_core || (is_asic && !mm_asic_termed(d))) {
++        /* Even a previously live child leaves outstanding work in silicon. */
++        mm_release_revoke();
++        mm_fault_stop(MC_SOFTOFF_HASH_FAULT, FAN_DUTY_SOFTOFF_PCT, *asic);
++        if (is_core)
++            mm_spawn_later(1, osif_now_ms() + RESTART_MS);
++        return;
++    }
++#endif
+     if (softonoff_intentional_exit(&g_softonoff, is_asic) || (is_asic && g_fault_off))
+         return;
+     const char *who         = is_core ? CORE_BIN : ASIC_BIN;
+@@ -313,6 +568,23 @@
+ {
+     uint64_t start_ms = osif_now_ms();
+ 
++#ifdef DCENT_NANO3S_RELEASE
++    /* The guardian immediately commands off. Check the stored board identity
++     * before its first write. Packaged fallback defaults are not an identity. */
++    char *stored_hw = ubootenv_get_stored("HW");
++    char *stored_sw = ubootenv_get_stored("SW");
++    int matched = stored_hw && stored_sw &&
++            !strcmp(stored_hw, HW_TYPE) && !strcmp(stored_sw, SW_TYPE);
++    free(stored_hw);
++    free(stored_sw);
++    if (!matched)
++        return 1;
++    /* Fork before log/watchdog/configuration threads acquire any HAL mutex. */
++    if (mm_cutoff_arm(&guardian_io, "/run/dcent-nano3s-cutoff.lock") != 0)
++        return 1;
++    fan_dev_install_cut(release_cooling_cut);
++    sync_release_fan_profile(start_ms);
++#endif
+     osif_log_op_sink_open();
+     mm_wdt_sig_install();
+     osif_log(OSIF_LOG_OP, "mm_miner " MM_MINER_VERSION " starting");
+@@ -333,6 +605,7 @@
+ 
+     mm_board_desc_seed();
+ 
++#ifndef DCENT_NANO3S_RELEASE
+     int prc = rail_power_on();
+     if (prc != 0) {
+         g_startup_errors |= ERR_MM_POWER;
+@@ -346,6 +619,7 @@
+     }
+ 
+     mm_hashboard_bringup();
++#endif
+ 
+     mm_hash_sn_load();
+ 
+@@ -375,7 +649,9 @@
+ 
+     pid_t core = spawn_core();
+     pid_t asic = -1;
++#ifndef DCENT_NANO3S_RELEASE
+     mm_start_gate_arm(start_ms, &asic);
++#endif
+ 
+     char dev_name[16];
+     mm_dev_name(dev_name, sizeof dev_name);
+@@ -421,6 +697,25 @@
+ 
+         mm_asic_term_tick(now, asic);
+ 
++#ifdef DCENT_NANO3S_RELEASE
++        sync_release_fan_profile(now);
++        int guard_ok = mm_cutoff_heartbeat() == 0;
++        int supervised = wdt_thread_ok && wdt_dev_deadline_s() > 0;
++        int unenergized = asic <= 0 && !atomic_load(&release_powered);
++        atomic_store(&release_asic_unenergized, unenergized);
++        atomic_store(&release_idle_confirmed, guard_ok && unenergized);
++        int current_job = mm_release_work_valid() && tel.core_live;
++        if (atomic_exchange(&release_pool_lost, 0))
++            mm_asic_term(asic);
++        if (atomic_exchange(&release_cooling_fault, 0))
++            mm_fault_stop(MC_SOFTOFF_FAN_ERR, FAN_DUTY_SOFTOFF_PCT, asic);
++        if (atomic_load(&release_powered) && (!guard_ok || !current_job || !supervised)) {
++            mm_asic_term(asic);
++            mm_release_revoke();
++            mm_rail_off_fan(FAN_DUTY_SOFTOFF_PCT);
++        }
++        if (atomic_load(&release_powered))
++#endif
+         mm_power_watch(&tel, asic);
+ 
+         softonoff_action pa = mm_overheat_step(now);
+@@ -445,7 +740,25 @@
+             mm_api_act(ap, want_on, &asic);
+         }
+ 
++#ifdef DCENT_NANO3S_RELEASE
++        if (asic <= 0 && !atomic_load(&release_powered) && guard_ok && supervised &&
++                !g_model_mismatch && atomic_load(&g_fan_dev_ok) &&
++                fan_dev_last_duty_x10() >= 0 && !mm_asic_stopped() && !mm_rail_off_unconfirmed() &&
++                mm_release_work_valid() && tel.core_live &&
++                now - start_ms >= ASIC_START_DELAY_S * 1000u) {
++            mm_fan_pid_fixed(-1);
++            if (rail_power_on() == 0) {
++                mm_hashboard_bringup();
++                asic = spawn_asic();
++                if (asic <= 0)
++                    mm_fault_stop(MC_SOFTOFF_HASH_FAULT, FAN_DUTY_SOFTOFF_PCT, asic);
++            }
++        }
++        release_grant(asic > 0 && guard_ok && supervised && tel.core_live &&
++                !mm_asic_stopped() && !mm_rail_off_unconfirmed());
++#else
+         mm_start_gate_release(now, &asic);
++#endif
+ 
+         mm_spawn_retry(now, &core, &asic);
+ 
+--- a/app/mm_power.c
++++ b/app/mm_power.c
+@@ -15,6 +15,9 @@
+ #include <string.h>
+ 
+ #include "mm_internal.h"
++#ifdef DCENT_NANO3S_RELEASE
++#include "mm_cutoff.h"
++#endif
+ #include "board_desc.h"
+ #include "board_sensors.h"
+ #include "cali.h"
+@@ -296,7 +299,20 @@
+ 
+ int rail_power_off(void)
+ {
++#ifdef DCENT_NANO3S_RELEASE
++    mm_release_revoke();
++    int rc = mm_cutoff_disable() == 0 ? HAL_PSU_RAIL_OK : HAL_PSU_RAIL_E_UNCONFIRMED;
++    if (rc != HAL_PSU_RAIL_OK) {
++        /* The guardian is itself an actuator owner. If it dies while the
++         * rail is live, the surviving manager has its own emergency cut.
++         * Keep admission inhibited even if this fallback observes off. */
++        (void)board_power_rail_off();
++        if (board_hash_rail_off_observed() != 1)
++            osif_log(OSIF_LOG_ERR, "hash rail remains unconfirmed after backup cutoff");
++    }
++#else
+     int rc = board_power_rail_off();
++#endif
+     mm_vf_rail_unknown();
+     mm_rail_off_record(rc);
+     rail_shadow_reconcile();
+@@ -324,7 +340,11 @@
+     }
+     uint16_t counts = rail_enable_counts();
+     osif_log(OSIF_LOG_INFO, "hashboard power on (volt %u)", counts);
++#ifdef DCENT_NANO3S_RELEASE
++    int rc = mm_release_enable(counts);
++#else
+     int rc = board_power_rail_on(counts);
++#endif
+     mm_vf_rail_unknown();
+     mm_rail_on_settle(rc);
+     rail_shadow_reconcile();
+--- a/app/mm_softoff.c
++++ b/app/mm_softoff.c
+@@ -207,6 +207,13 @@
+     g_fault_off   = 1;
+     mm_asic_term(asic);
+     mm_rail_off_fan(duty);
++#ifdef DCENT_NANO3S_RELEASE
++    if (mm_rail_off_unconfirmed()) {
++        osif_log(OSIF_LOG_ERR, "cutoff unconfirmed (%s), retrying with restart inhibited",
++                g_softoff_why[rsn]);
++        return;
++    }
++#endif
+     osif_log(OSIF_LOG_OP, "mining stopped (soft-off, reason: %s)", g_softoff_why[rsn]);
+ }
+ 
+@@ -219,6 +226,13 @@
+ {
+     mm_asic_term(*asic);
+     mm_rail_off_fan(duty);
++#ifdef DCENT_NANO3S_RELEASE
++    if (mm_rail_off_unconfirmed()) {
++        osif_log(OSIF_LOG_ERR, "cutoff unconfirmed (%s), retrying with restart inhibited",
++                g_softoff_why[rsn]);
++        return;
++    }
++#endif
+     osif_log(OSIF_LOG_OP, "mining stopped (soft-off, reason: %s)", g_softoff_why[rsn]);
+ }
+ 
+@@ -226,6 +240,11 @@
+ {
+     if (atomic_load(&g_rebooting))
+         return;
++#ifdef DCENT_NANO3S_RELEASE
++    (void)asic;
++    (void)pa;
++    return;
++#endif
+     g_asic_exec_fails = 0;
+     mm_fan_pid_fixed(-1);
+     int rc = rail_power_on();
+@@ -369,8 +388,15 @@
+     int n = (int)g_board.fan_count;
+     if (n > FAN_COUNT)
+         n = FAN_COUNT;
+-    for (int f = 0; f < n; f++)
++    for (int f = 0; f < n; f++) {
+         rpm[f] = fan_dev_get_rpm(f);
++#ifdef DCENT_NANO3S_RELEASE
++        /* A failed tach read cannot establish cooling on a live board.
++         * Count it through the same consecutive-sample fault interlock. */
++        if (rpm[f] < 0)
++            rpm[f] = 0;
++#endif
++    }
+ 
+     int duty = (fan_dev_last_duty_x10() + 9) / 10;
+ 
+--- a/app/mm_spawn.c
++++ b/app/mm_spawn.c
+@@ -12,6 +12,9 @@
+  */
+ 
+ #include "mm_internal.h"
++#ifdef DCENT_NANO3S_RELEASE
++#include "mm_cutoff.h"
++#endif
+ #include "mc_api_bootby.h"
+ #include "mm_efuse.h"
+ #include "mm_led.h"
+@@ -126,6 +129,10 @@
+ 
+ pid_t spawn_asic(void)
+ {
++#ifdef DCENT_NANO3S_RELEASE
++    if (!mm_release_work_valid() || mm_rail_off_unconfirmed())
++        return -1;
++#endif
+     if (atomic_load(&g_rebooting)) {
+         g_asic_retry_at = 0;
+         osif_log(OSIF_LOG_INFO, "%s not started — reboot in progress", ASIC_BIN);
+@@ -188,12 +195,16 @@
+         else
+             *core = spawn_core();
+     }
++#ifndef DCENT_NANO3S_RELEASE
+     if (g_asic_retry_at && (int64_t)(now - g_asic_retry_at) >= 0) {
+         if (*asic > 0 || mm_asic_stopped())
+             g_asic_retry_at = 0;
+         else
+             *asic = spawn_asic();
+     }
++#else
++    (void)asic;
++#endif
+ }
+ 
+ static void shutdown_save(void)
+--- a/app/mm_wdt.c
++++ b/app/mm_wdt.c
+@@ -15,6 +15,9 @@
+ #include "mm_fan.h"
+ #include "mm_internal.h"
+ #include "mm_telem.h"
++#ifdef DCENT_NANO3S_RELEASE
++#include "mm_cutoff.h"
++#endif
+ #include "mm_vf.h"
+ #include "osif.h"
+ #include "wdt_dev.h"
+@@ -86,6 +89,14 @@
+     mm_telem_get(&t);
+     unsigned stopped = softonoff_children_stopped(&g_softonoff, g_fault_off);
+ 
++#ifdef DCENT_NANO3S_RELEASE
++    /* Exempt WDT_TID_ASIC whenever no ASIC child is running and the hash rail
++     * is unenergized (independent of guard_ok while off-sense is unqualified),
++     * preventing a WDT reboot loop on unenergized idle. Leave core, manager,
++     * and voltage/watchdog legs armed. */
++    if (mm_release_idle_confirmed() || mm_release_asic_unenergized())
++        stopped |= SOFTONOFF_CHILD_ASIC;
++#endif
+     int core_starting = wdt_grace_open(&grace[WDT_TID_CORE], WDT_TID_CORE,
+             atomic_load(&g_core_spawn_at), now, WDT_CORE_GRACE_MS, 0);
+     int asic_starting = wdt_grace_open(&grace[WDT_TID_ASIC], WDT_TID_ASIC,
+--- a/app/mm_wdt_sig.c
++++ b/app/mm_wdt_sig.c
+@@ -14,6 +14,9 @@
+ #define _GNU_SOURCE
+ #include "mm_wdt_sig.h"
+ #include "board_sensors.h"
++#ifdef DCENT_NANO3S_RELEASE
++#include "mm_cutoff.h"
++#endif
+ #include "mc_api_bootby.h"
+ #include "mm_cfgstore.h"
+ #include "mm_internal.h"
+@@ -219,6 +222,10 @@
+ 
+     mm_wdt_sig_missing(gate, missing, sizeof missing);
+     mm_wdt_sig_report(pre, sizeof pre - 1, -1, missing);
++#ifdef DCENT_NANO3S_RELEASE
++    mm_release_revoke();
++    (void)mm_cutoff_disable();
++#endif
+     (void)board_power_rail_off();
+     wdt_flags_unpack(&f, gate);
+     osif_log(OSIF_LOG_OP, "WDT timeout from %s; rebooting (0x%08x of 0x%08x)",
+--- a/avalon-miner.init
++++ b/avalon-miner.init
+@@ -44,7 +44,7 @@
+ # launch <dir> <binary> <pidfile>: run ./<binary> with <dir> as its working
+ # directory, append its output to $LOG and record its PID.
+ launch() {
+-    if [ -f "$3" ] && kill -0 "$(cat "$3" 2>/dev/null)" 2>/dev/null; then
++    if [ -f "$3" ] && miner_pid_is "$(cat "$3" 2>/dev/null)" "$2"; then
+         echo "  $2 is already running (pid $(cat "$3")); not starting a second copy"
+         mlog WARN "$2 is already running (pid $(cat "$3")); not started again"
+         return 0
+@@ -98,33 +98,70 @@
+     launch "$APP_DIR" mm_miner "$MM_PID"
+ }
+ 
++# A forked dcent-cutoff has the manager's executable and argv. Some pidof
++# implementations therefore return it for mm_miner. Only signal the three
++# named service processes; an unconfirmed cutoff after rail energization
++# must outlive this script.
++miner_pid_is() {
++    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
++    IFS= read -r comm < "/proc/$1/comm" 2>/dev/null || return 1
++    shift
++    for name do
++        [ "$comm" = "$name" ] && return 0
++    done
++    return 1
++}
++
++miner_pids() {
++    for candidate in $(pidof "$@" 2>/dev/null); do
++        if miner_pid_is "$candidate" "$@"; then
++            echo "$candidate"
++        fi
++    done
++}
++
++wait_cutoff_release() {
++    for _ in 1 2 3; do
++        [ -n "$(miner_pids dcent-cutoff)" ] || return 0
++        sleep 1
++    done
++    echo "  WARN: dcent-cutoff still holds /run/dcent-nano3s-cutoff.lock" >&2
++    mlog WARN "dcent-cutoff retained cutoff lock after stop"
++}
++
+ stop() {
+     echo "Stopping the miner:"
+     op "stopping the miner"
+-    [ -f "$MM_PID" ] && kill "$(cat "$MM_PID" 2>/dev/null)" 2>/dev/null
++    pid=$(cat "$MM_PID" 2>/dev/null)
++    if miner_pid_is "$pid" mm_miner; then
++        kill "$pid" 2>/dev/null
++    fi
+     rm -f "$MM_PID"
+     sleep 1
+     # Include mm_miner: with a stale pidfile it may still be running and would
+     # respawn the children. The wait must cover mm_miner's own shutdown, which
+     # joins its children and powers the hashboard rail off; a SIGKILL during
+     # that leaves the rail on.
+-    for pid in $(pidof mm_miner core_miner asic_miner); do
++    for pid in $(miner_pids mm_miner core_miner asic_miner); do
+         kill "$pid" 2>/dev/null
+     done
+     for _ in 1 2 3 4 5 6 7 8; do
+-        pidof mm_miner core_miner asic_miner >/dev/null 2>&1 || return 0
++        if [ -z "$(miner_pids mm_miner core_miner asic_miner)" ]; then
++            wait_cutoff_release
++            return 0
++        fi
+         sleep 1
+     done
+-    if pidof mm_miner >/dev/null 2>&1; then
++    if [ -n "$(miner_pids mm_miner)" ]; then
+         echo "  WARN: mm_miner did not exit within 8 s; force-killing it" \
+             "(hashboard power may still be on)" >&2
+         mlog ERR "mm_miner did not exit within 8 s; force-killed (hashboard power may still be on)"
+     else
+         echo "  WARN: miner programs did not exit within 8 s; force-killing them" \
+-            "(hashboard power was already turned off)" >&2
++            "(cutoff confirmation is monitored separately)" >&2
+         mlog WARN "miner programs did not exit within 8 s; force-killed"
+     fi
+-    for pid in $(pidof mm_miner core_miner asic_miner); do
++    for pid in $(miner_pids mm_miner core_miner asic_miner); do
+         kill -9 "$pid" 2>/dev/null
+     done
+     return 0
+@@ -136,7 +173,7 @@
+     restart) stop; sleep 1; start || exit 1 ;;
+     status)
+         for n in mm_miner core_miner asic_miner; do
+-            if pidof "$n" >/dev/null 2>&1; then echo "  $n: running"; else echo "  $n: stopped"; fi
++            if [ -n "$(miner_pids "$n")" ]; then echo "  $n: running"; else echo "  $n: stopped"; fi
+         done
+         ;;
+     *)
+--- a/hal/platform/linux/board_sensors.c
++++ b/hal/platform/linux/board_sensors.c
+@@ -55,6 +55,18 @@
+     return (psu && psu->rail_off) ? psu->rail_off() : HAL_PSU_RAIL_E_UNSUPPORTED;
+ }
+ 
++#ifdef DCENT_NANO3S_RELEASE
++int board_hash_rail_off_observed(void)
++{
++    /* GPIO34 commands enable. The INA226 measures the upstream supply;
++     * the DC/DC register at 0xf8 contains a setpoint. The pinned U-Boot and
++     * Linux Nano3s DTS patches name IO29 PGOOD, but neither binds its
++     * domain, polarity or threshold to the ASIC load. Unknown inhibits
++     * the release guardian until those board facts are established. */
++    return -1;
++}
++#endif
++
+ const char *hal_psu_rail_strerror(int rc)
+ {
+     switch (rc) {
+--- a/hal/platform/linux/board_sensors.h
++++ b/hal/platform/linux/board_sensors.h
+@@ -33,5 +33,9 @@
+ int     board_power_set_volt(uint16_t counts);
+ int     board_power_rail_on(uint16_t counts);
+ int     board_power_rail_off(void);
++#ifdef DCENT_NANO3S_RELEASE
++/* 1 independently observed off, 0 still powered, -1 unknown. */
++int     board_hash_rail_off_observed(void);
++#endif
+ 
+ #endif /* BOARD_SENSORS_H */
+--- a/hal/platform/linux/fan_dev.c
++++ b/hal/platform/linux/fan_dev.c
+@@ -31,6 +31,38 @@
+ static int s_tach_open;
+ static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER; /* guards the fan state above */
+ 
++#ifdef DCENT_NANO3S_RELEASE
++/* PWM duty in tenths of a percent.
++ * Home/Quiet mode enforces a strict 30% ceiling (HOME_DUTY_X10 = 300) and cuts
++ * the hash rail on above-cap demand; Standard/High modes allow up to 100%. */
++#ifndef HOME_DUTY_X10
++#define HOME_DUTY_X10 300
++#endif
++_Static_assert(FAN_DUTY_DEFAULT_PCT * 10 <= HOME_DUTY_X10, "unsafe startup duty");
++static void (*s_cut)(void);
++static int s_pwm_profile = FAN_PWM_PROFILE_HOME;
++void fan_dev_install_cut(void (*cut)(void)) { s_cut = cut; }
++void fan_dev_set_profile(int profile)
++{
++    pthread_mutex_lock(&s_lock);
++    s_pwm_profile = (profile == FAN_PWM_PROFILE_STANDARD)
++            ? FAN_PWM_PROFILE_STANDARD : FAN_PWM_PROFILE_HOME;
++    pthread_mutex_unlock(&s_lock);
++}
++int fan_dev_get_profile(void)
++{
++    pthread_mutex_lock(&s_lock);
++    int p = s_pwm_profile;
++    pthread_mutex_unlock(&s_lock);
++    return p;
++}
++int fan_dev_duty_cap_x10(void)
++{
++    return fan_dev_get_profile() == FAN_PWM_PROFILE_STANDARD
++            ? (FAN_DUTY_MAX_PCT * 10) : HOME_DUTY_X10;
++}
++#endif
++
+ static int duty_to_ns(int duty_x10)
+ {
+     if (FAN_PWM_ACTIVE_LOW)
+@@ -54,12 +86,28 @@
+         }
+         s_chip[i] = chip;
+         s_ch[i]   = ch;
++#ifdef DCENT_NANO3S_RELEASE
++        int wanted = duty_to_ns(FAN_DUTY_DEFAULT_PCT * 10), observed;
++        if (pwm_set_period(chip, ch, FAN_PERIOD) != 0 ||
++                pwm_set_duty(chip, ch, wanted) != 0 ||
++                pwm_get_duty(chip, ch, &observed) != 0 || observed != wanted ||
++                pwm_set_status(chip, ch, ENABLE) != 0) {
++            s_chip[i] = -1;
++            continue;
++        }
++#else
+         pwm_set_period(chip, ch, FAN_PERIOD);
+         pwm_set_duty(chip, ch, duty_to_ns(FAN_DUTY_DEFAULT_PCT * 10));
+         pwm_set_status(chip, ch, ENABLE);
++#endif
+         ok++;
+     }
++#ifdef DCENT_NANO3S_RELEASE
++    s_ready = ok > 0 && ok == (int)board_fan_count;
++    s_last_duty_x10 = -1;
++#else
+     s_ready = ok > 0;
++#endif
+     if (s_ready)
+         s_last_duty_x10 = FAN_DUTY_DEFAULT_PCT * 10;
+     pthread_mutex_unlock(&s_lock);
+@@ -122,6 +170,27 @@
+         d = FAN_DUTY_MIN_PCT * 10;
+     if (d > FAN_DUTY_MAX_PCT * 10)
+         d = FAN_DUTY_MAX_PCT * 10;
++#ifdef DCENT_NANO3S_RELEASE
++    int cap_x10 = fan_dev_duty_cap_x10();
++    if (d > cap_x10) {
++        if (s_cut)
++            s_cut();
++        d = cap_x10;
++    }
++    int ns = duty_to_ns(d);
++    pthread_mutex_lock(&s_lock);
++    int ok = s_ready;
++    for (size_t i = 0; s_ready && i < board_fan_count; i++) {
++        int observed = -1;
++        if (pwm_set_duty(s_chip[i], s_ch[i], ns) != 0 ||
++                pwm_get_duty(s_chip[i], s_ch[i], &observed) != 0 || observed != ns)
++            ok = 0;
++    }
++    s_last_duty_x10 = ok ? d : -1;
++    pthread_mutex_unlock(&s_lock);
++    if (!ok && s_cut)
++        s_cut();
++#else
+     int ns = duty_to_ns(d);
+     pthread_mutex_lock(&s_lock);
+     for (size_t i = 0; s_ready && i < board_fan_count; i++)
+@@ -129,6 +198,7 @@
+             pwm_set_duty(s_chip[i], s_ch[i], ns);
+     s_last_duty_x10 = duty_x10;
+     pthread_mutex_unlock(&s_lock);
++#endif
+ }
+ 
+ void fan_dev_stop(void)
+@@ -140,7 +210,11 @@
+     for (size_t i = 0; s_ready && i < board_fan_count; i++)
+         if (s_chip[i] >= 0 && pwm_set_duty(s_chip[i], s_ch[i], ns) == 0)
+             n++;
++#ifdef DCENT_NANO3S_RELEASE
++    s_last_duty_x10 = s_ready && n == (int)board_fan_count ? 0 : -1;
++#else
+     s_last_duty_x10 = 0;
++#endif
+     pthread_mutex_unlock(&s_lock);
+     osif_log(OSIF_LOG_INFO, "Fans: %d/%d pwm channel(s) stop", n, (int)board_fan_count);
+ }
+--- a/hal/platform/linux/fan_dev.h
++++ b/hal/platform/linux/fan_dev.h
+@@ -16,6 +16,18 @@
+ 
+ #include "boardconf.h"
+ 
++#ifdef DCENT_NANO3S_RELEASE
++/* Active cooling profile: Home/Quiet enforces a strict 30% PWM ceiling
++ * (HOME_DUTY_X10 = 300); Standard/High permits up to FAN_DUTY_MAX_PCT * 10. */
++#define HOME_DUTY_X10            300
++#define FAN_PWM_PROFILE_HOME     0
++#define FAN_PWM_PROFILE_STANDARD 1
++/* Registered by the manager before PWM initialization; called outside s_lock. */
++void fan_dev_install_cut(void (*cut)(void));
++void fan_dev_set_profile(int profile);
++int  fan_dev_get_profile(void);
++int  fan_dev_duty_cap_x10(void);
++#endif
+ int  fan_dev_init(void);
+ void fan_dev_set_duty_x10(int duty_x10);
+ void fan_dev_stop(void);
+--- a/hal/platform/linux/i2c_dev.c
++++ b/hal/platform/linux/i2c_dev.c
+@@ -121,9 +121,16 @@
+ {
+     if (id >= I2C_MAX || (len && !val))
+         return -1;
++#ifdef DCENT_NANO3S_RELEASE
++    /* This HAL emits seven-bit transfers only. Register-only writes also
++     * program the bus. EEPROM address-pointer reads use i2c_read instead. */
++    if (slave_addr > 0x7f || (slave_addr >= 0x50 && slave_addr <= 0x57))
++        return -1;
++#endif
+     uint8_t buf[1 + 255];
+     buf[0] = reg;
+-    memcpy(buf + 1, val, len);
++    if (len)
++        memcpy(buf + 1, val, len);
+     struct i2c_msg msg = { .addr = slave_addr, .flags = 0, .len = (uint16_t)(len + 1), .buf = buf };
+     struct i2c_rdwr_ioctl_data work_queue = { .msgs = &msg, .nmsgs = 1 };
+ 
+@@ -142,6 +149,10 @@
+     if (id >= I2C_MAX || !val || !len)
+         return -1;
+ 
++#ifdef DCENT_NANO3S_RELEASE
++    if (slave_addr > 0x7f)
++        return -1;
++#endif
+     uint8_t        w_buf   = reg;
+     struct i2c_msg msgs[2] = {
+         { .addr = slave_addr, .flags = 0, .len = 1, .buf = &w_buf },
+--- a/hal/platform/linux/psu_dcdc_pd.c
++++ b/hal/platform/linux/psu_dcdc_pd.c
+@@ -167,11 +167,17 @@
+ static int pd_pout_limit(uint16_t *watts)
+ {
+     *watts = 0;
++    uint8_t v = PD_CFG_VAL;
++#ifdef DCENT_NANO3S_RELEASE
++    if (gpio_set_direction_checked(POWER_ENABLE_GPIO, GPIO_OUT_LOW) != 0 ||
++            i2c_init(I2C_PD) != 0 || i2c_write(I2C_PD, PD_ADDR, PD_CFG_REG, &v, 1) != 0)
++        return -1;
++#else
+     gpio_set_direction(POWER_ENABLE_GPIO, GPIO_OUT_LOW);
+     (void)i2c_init(I2C_PD);
+-    uint8_t v = PD_CFG_VAL;
+     if (i2c_write(I2C_PD, PD_ADDR, PD_CFG_REG, &v, 1) != 0)
+         osif_log(OSIF_LOG_WARN, "Power: PD config failed; continuing");
++#endif
+     uint16_t ma;
+     int      best = pd_source(&ma);
+     if (best < 0)
+@@ -185,7 +191,12 @@
+         return -1;
+     }
+     v = PDO[best].sel;
++#ifdef DCENT_NANO3S_RELEASE
++    if (i2c_write(I2C_PD, PD_ADDR, PD_PDO_SELECT, &v, 1) != 0)
++        return -1;
++#else
+     (void)i2c_write(I2C_PD, PD_ADDR, PD_PDO_SELECT, &v, 1);
++#endif
+     v = PD_GO_SELECT;
+     if (i2c_write(I2C_PD, PD_ADDR, PD_GO_COMMAND, &v, 1) != 0) {
+         osif_log(OSIF_LOG_ERR, "Power: PD voltage request failed");
+@@ -243,6 +254,19 @@
+     int off_rc = dcdc_rail_off();
+     if (off_rc != HAL_PSU_RAIL_OK)
+         return off_rc;
++#ifdef DCENT_NANO3S_RELEASE
++    if (i2c_init(I2C_PD) != 0)
++        return HAL_PSU_RAIL_E_NODEV;
++    hal_psu_reading before = { 0 };
++    uint8_t programmed = 0;
++    if (ina226_setup() != 0 || dcdc_read(&before) != 0 ||
++            before.vout_units < POWER_VALID_VOLT_MIN || dcdc_set_volt(units) != 0 ||
++            i2c_read(I2C_POWER_E2P, DCDC_ADDR, DCDC_VOUT_REG, &programmed, 1) != 0 ||
++            programmed != dcdc_mv_to_reg(units))
++        return HAL_PSU_RAIL_E_REFUSED;
++    /* This is programmed-setpoint readback. Only the independent load
++     * feedback in the guardian may qualify a change of rail state. */
++#else
+     (void)i2c_init(I2C_PD);
+ 
+     dcdc_announce();
+@@ -255,6 +279,7 @@
+     if (dcdc_set_volt(units) != 0)
+         osif_log(OSIF_LOG_WARN, "Power: could not set hashboard voltage %u; powering on anyway",
+                 units);
++#endif
+     osif_log(OSIF_LOG_DBG, "Power: turning hashboard on at voltage %u (GPIO %d)", units,
+             POWER_ENABLE_GPIO);
+     if (gpio_set_value_checked(POWER_ENABLE_GPIO, GPIO_HIGH) != 0) {

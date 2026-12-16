@@ -279,9 +279,20 @@ mod tests {
         fn bm1393_command_crc_is_crc5_not_crc8_tbd() {
             assert_eq!(crate::bm1393::CRC5_POLY, 0x05);
             assert_eq!(crate::bm1393::CRC5_INIT, 0x1F);
+            // CRC known-answer vector; both Issue #2 readings satisfy it (FU-49).
             assert_eq!(
-                crate::bm1393::crc5_bits(&[0x42, 0x05, 0x78], crate::bm1393::CRC5_SHORT_BITS),
-                0x1C
+                crate::bm1393::crc5_bits(
+                    &[0x42, 0x05, 0x78],
+                    crate::bm1393::CRC5_SHORT_BITS
+                ),
+                0x1c
+            );
+            assert_eq!(
+                crate::bm1393::crc5_bits(
+                    &[0x42, 0x05, 0x78, 0x1c],
+                    crate::bm1393::CRC5_VIL_SHORT_BITS
+                ),
+                0
             );
         }
 

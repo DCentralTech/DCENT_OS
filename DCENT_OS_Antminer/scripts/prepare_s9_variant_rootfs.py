@@ -26,6 +26,11 @@ def checked_path(root: Path, relative: str) -> Path:
     return current
 
 
+def _require_armv7_elf(data: bytes, name: str) -> None:
+    if len(data) < 64 or data[:6] != b"\x7fELF\x01\x01" or struct.unpack_from("<H", data, 18)[0] != 40:
+        raise ValueError(f"current ARMv7 ELF required: {name}")
+
+
 def prepare(root: Path, target: str, binaries: Path | None = None) -> None:
     if target not in TARGETS:
         raise ValueError(f"unsupported exact target: {target}")
@@ -38,8 +43,18 @@ def prepare(root: Path, target: str, binaries: Path | None = None) -> None:
     for name in ("data/dcentrald.toml", "data/dcentrald", "data/dcentrald-experimental.toml"):
         if checked_path(root, name).exists():
             raise ValueError(f"rootfs contains a persistent runtime override: {name}")
-    daemon = checked_path(root, "usr/bin/dcentrald")
-    if not daemon.is_file() or (os.name != "nt" and not daemon.stat().st_mode & stat.S_IXUSR):
+    # The Buildroot service selects local-bin; legacy roots also use usr/bin.
+    # Native SD roots deliberately hardlink these names. Keep those links.
+    daemons = []
+    for relative in ("usr/local/bin/dcentrald", "usr/bin/dcentrald"):
+        daemon = checked_path(root, relative)
+        if daemon.exists():
+            if not daemon.is_file() or (os.name != "nt" and not daemon.stat().st_mode & stat.S_IXUSR):
+                raise ValueError("rootfs must contain the executable current daemon")
+            if binaries is None:
+                _require_armv7_elf(daemon.read_bytes(), "dcentrald")
+            daemons.append(daemon)
+    if not daemons:
         raise ValueError("rootfs must contain the executable current daemon")
     outputs = [
         (CONFIGS / f"{target}-baked-default.toml", checked_path(root, "etc/dcentrald.toml")),
@@ -58,10 +73,12 @@ def prepare(root: Path, target: str, binaries: Path | None = None) -> None:
             if source.is_symlink() or not source.is_file():
                 raise ValueError(f"current regular ARM binary required: {name}")
             data = source.read_bytes()
-            if len(data) < 64 or data[:6] != b"\x7fELF\x01\x01" or struct.unpack_from("<H", data, 18)[0] != 40:
-                raise ValueError(f"current ARMv7 ELF required: {name}")
-            destination = checked_path(root, "sbin/init" if name == "dcentos-init" else "usr/bin/" + name)
-            binary_outputs.append((source, destination))
+            _require_armv7_elf(data, name)
+            destinations = daemons if name == "dcentrald" else [
+                checked_path(root, "sbin/init" if name == "dcentos-init" else "usr/bin/" + name)
+            ]
+            for destination in destinations:
+                binary_outputs.append((source, destination))
             runtime_inputs[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     for source, destination in outputs:
         shutil.copyfile(source, destination)
@@ -91,7 +108,7 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(f"S9 variant staging refused: {error}", file=sys.stderr)
         return 2
-    print(f"Prepared {args.board_target}: native BM1387 beta, mining initially disabled")
+    print(f"Prepared {args.board_target}: native BM1387 beta, waiting for an owner pool")
     return 0
 
 

@@ -126,21 +126,60 @@ assert_matches 'updater records p2 selector geometry without implementing it' \
     'LBA 40960 \(0xa000\), 2048 sectors' "$UPDATER"
 
 assert_absent 'guessed fw_env.config is absent' "$OVERLAY/etc/fw_env.config"
-assert_absent 'unadmitted CV1835 Buildroot defconfig is absent' "$DEFCONFIG"
 assert_absent 'retired CV board directory is absent' "$BOARD_DIR"
 assert_absent 'retired CV runtime is absent' "$HAL_CVITEK"
 assert_file 'held stock ABI remains available' "$PROJECT_DIR/br2_external_dcentos/board/cvitek/r16-stock-evidence/ABI_INVENTORY.md"
 assert_file 'CV retirement decision is documented' "$PROJECT_DIR/docs/CV1835_STATUS.md"
 
+# Clean kernel-ABI CV1835 overlay and 6 userspace-only defconfigs must remain
+# strictly free of every retired brick vector (no 0x0500D000 devmem UART,
+# no 0x43C0xxxx fake FPGA, no 0x03005D00/04 reboot reg, no kernel/FIP/p1/GPT write).
+CV_COMMON="$PROJECT_DIR/br2_external_dcentos/board/cvitek/cv1835-common"
+assert_file 'clean CV1835 common post-build exists' "$CV_COMMON/post-build.sh"
+assert_file 'clean CV1835 common post-image exists' "$CV_COMMON/post-image.sh"
+assert_file 'clean CV1835 common S82dcentrald exists' "$CV_COMMON/rootfs-overlay/etc/init.d/S82dcentrald"
+assert_file 'clean CV1835 common default config exists' "$CV_COMMON/rootfs-overlay/etc/dcentrald-default.toml"
+assert_absent 'clean CV1835 overlay ships no fw_env.config' "$CV_COMMON/rootfs-overlay/etc/fw_env.config"
+assert_matches 'clean CV1835 default config enforces Home PWM-30 cap' \
+    '^fan_max_pwm[[:space:]]*=[[:space:]]*30$' "$CV_COMMON/rootfs-overlay/etc/dcentrald-default.toml"
+assert_matches 'clean CV1835 default config enforces thermal floor' \
+    '^fan_min_pwm[[:space:]]*=[[:space:]]*10$' "$CV_COMMON/rootfs-overlay/etc/dcentrald-default.toml"
+for script_check in \
+    "$CV_COMMON/post-build.sh" \
+    "$CV_COMMON/post-image.sh" \
+    "$CV_COMMON/rootfs-overlay/etc/init.d/S82dcentrald"; do
+    if sh -n "$script_check"; then
+        ok "clean CV1835 script parses: $(basename "$script_check")"
+    else
+        not_ok "clean CV1835 script parses: $(basename "$script_check")"
+    fi
+    assert_not_matches "clean CV1835 script free of brick-vector MMIO/raw-eMMC writes: $(basename "$script_check")" \
+        '0x0500[dD]000|0x43[cC]0|0x03005[dD]0[04]|devmem|dd[[:space:]]+.*mmcblk0p1|blkdiscard[[:space:]]+/dev/mmcblk0p1|/dev/mmcblk0boot[01]|fw_setenv' \
+        "$script_check"
+done
+for cv_defconfig in \
+    dcentos_cv1835_s19jpro_defconfig \
+    dcentos_cv1835_s19kpro_defconfig \
+    dcentos_cv1835_s19xp_defconfig \
+    dcentos_cv1835_s19jxp_defconfig \
+    dcentos_cv1835_t21_defconfig \
+    dcentos_cv1835_s21plus_hydro_defconfig; do
+    cfg="$PROJECT_DIR/br2_external_dcentos/configs/$cv_defconfig"
+    assert_file "clean CV1835 defconfig exists: $cv_defconfig" "$cfg"
+    assert_not_matches "clean CV1835 defconfig builds no kernel/bootloader/fw_env: $cv_defconfig" \
+        'BR2_LINUX_KERNEL=y|BR2_TARGET_UBOOT=y|fw_env\.config|board/cvitek/cv1835-s19jpro|safe_sysupgrade_cv_emmc' \
+        "$cfg"
+done
+
 set +e
-bash "$BUILD_DRIVER" --target cv1835-s19jpro >"$WORK/build-driver.out" 2>&1
+bash "$BUILD_DRIVER" --target cv1835-u3s19xph >"$WORK/build-driver.out" 2>&1
 build_rc=$?
 set -e
-assert_eq 'generic build driver refuses CV before Docker/build work' 78 "$build_rc"
-assert_matches 'generic build refusal denies every artifact lane' \
+assert_eq 'generic build driver refuses unadmitted CV targets before Docker/build work' 78 "$build_rc"
+assert_matches 'generic build refusal denies unadmitted CV artifact lane' \
     'has no firmware, sysupgrade, or supported artifact build lane' "$WORK/build-driver.out"
-assert_not_matches 'generic build driver contains no CV firmware package authority' \
-    'BR_DEFCONFIG="dcentos_cv1835|TARBALL_NAME="dcentos-sysupgrade-cv1835' "$BUILD_DRIVER"
+assert_not_matches 'generic build driver contains no raw-eMMC CV sysupgrade tarball authority' \
+    'TARBALL_NAME="dcentos-sysupgrade-cv1835' "$BUILD_DRIVER"
 assert_not_matches 'generic build driver does not redirect around its own refusal' \
     'use scripts/build_cv1835_s19jpro\.sh' "$BUILD_DRIVER"
 assert_not_matches 'source-closure target set grants no CV build membership' \
@@ -148,8 +187,11 @@ assert_not_matches 'source-closure target set grants no CV build membership' \
 assert_not_matches 'standalone Cargo builder advertises no CV target' \
     '^[[:space:]]*cvitek\)|Valid targets:.*cvitek|^[#[:space:]]*cvitek[[:space:]]+-' \
     "$CARGO_BUILDER"
-assert_matches 'shared matrix encodes no CV artifact' \
-    '"board_target":"cv1835-s19jpro".*"artifact_kind":"none".*"artifact_maturity":"not_implemented"' \
+assert_matches 'shared matrix binds promoted CV1835 strictly to reversible nvdata overlay (never raw eMMC)' \
+    '"board_target":"cv1835-s19jpro".*"update_mechanism":"cv1835_nvdata_overlay"' \
+    "$MATRIX_JSON"
+assert_matches 'shared matrix keeps unadmitted CV1835 target with no artifact' \
+    '"board_target":"cv1835-u3s19xph".*"artifact_kind":"none".*"artifact_maturity":"not_implemented"' \
     "$MATRIX_JSON"
 assert_matches 'hardware enablement matrix uses current schema 4' \
     '^[[:space:]]*"schema":[[:space:]]*4,' "$MATRIX_JSON"

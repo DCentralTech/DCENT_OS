@@ -497,6 +497,94 @@ class CliTests(unittest.TestCase):
         self.assertEqual(report["geometry"]["mtd5_base"], "0x6700000")
         self.assertEqual(report["geometry"]["window"]["erase_blocks"], 320)
 
+    def test_failed_sweep_suppresses_transaction_ok(self) -> None:
+        from unittest import mock
+
+        # Build fast representative sweep matrices so we don't re-clone 40 x 220 MiB banks.
+        program = sim.install_program(26_000_000)
+        erase_pos = next(i for i, op in enumerate(program) if op.leg == "window" and op.op == "erase")
+        write_pos = next(i for i, op in enumerate(program) if op.leg == "window" and op.op == "write")
+        clean_install = [
+            {"cut": i, "bucket": "before_commit_boots_stock", "stock_chain_pristine_mtd0_3": True}
+            for i in range(-1, len(program))
+        ] + [
+            {"cut": f"{erase_pos}:erase+{n}EB", "bucket": "before_commit_boots_stock", "stock_chain_pristine_mtd0_3": True}
+            for n in (80, 160, 240, 319)
+        ] + [
+            {"cut": f"{write_pos}:write+{pct}%", "bucket": "before_commit_boots_stock", "stock_chain_pristine_mtd0_3": True}
+            for pct in (25, 50, 75)
+        ]
+        clean_rollback = [
+            {"cut": i, "bucket": "rollback_complete_stock_boots", "stock_chain_pristine_mtd0_3": True}
+            for i in range(-1, len(sim.rollback_program()))
+        ]
+        clean_restore = [
+            {"cut": i, "bucket": "restore_verified_bank_pristine" if i >= 2 else "restore_partial_rerunnable",
+             "mtd5_byte_exact": i >= 2, "stock_chain_pristine_mtd0_3": True, "error": None}
+            for i in range(-1, len(sim.restore_program()))
+        ]
+        clean_ambig = {"verified": True, "cases": [{"cut_label": "flag_eb_erased", "verified": True}]}
+
+        # 1. Injected rehearsal_failed row with successful nominal legs MUST fail and suppress OK!
+        bad_install = list(clean_install)
+        bad_install[5] = {
+            "cut": 4, "bucket": "rehearsal_failed", "error": "injected write fault",
+            "stock_chain_pristine_mtd0_3": True,
+        }
+        buf = io.StringIO()
+        with mock.patch.object(sim, "install_fault_sweep", return_value=bad_install), \
+                mock.patch.object(sim, "rollback_fault_sweep", return_value=clean_rollback), \
+                mock.patch.object(sim, "restore_fault_sweep", return_value=clean_restore), \
+                mock.patch.object(sim, "verify_ambiguous_cut_restore", return_value=clean_ambig), \
+                redirect_stdout(buf):
+            rc = sim.main(["--sweeps"])
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("S19K_AML_FLASH_TRANSACTION_SIM_OK", buf.getvalue())
+        self.assertIn("S19K_AML_FLASH_TRANSACTION_SIM_FAILED", buf.getvalue())
+
+        # 2. Missing required cut MUST fail and suppress OK!
+        missing_cut = [e for e in clean_install if e["cut"] != f"{write_pos}:write+50%"]
+        buf = io.StringIO()
+        with mock.patch.object(sim, "install_fault_sweep", return_value=missing_cut), \
+                mock.patch.object(sim, "rollback_fault_sweep", return_value=clean_rollback), \
+                mock.patch.object(sim, "restore_fault_sweep", return_value=clean_restore), \
+                mock.patch.object(sim, "verify_ambiguous_cut_restore", return_value=clean_ambig), \
+                redirect_stdout(buf):
+            rc = sim.main(["--sweeps"])
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("S19K_AML_FLASH_TRANSACTION_SIM_OK", buf.getvalue())
+
+        # 3. Failed restore readback on ambiguous cut bank MUST fail and suppress OK!
+        bad_ambig = {"verified": False, "cases": [{"cut_label": "flag_eb_erased", "verified": False}]}
+        buf = io.StringIO()
+        with mock.patch.object(sim, "install_fault_sweep", return_value=clean_install), \
+                mock.patch.object(sim, "rollback_fault_sweep", return_value=clean_rollback), \
+                mock.patch.object(sim, "restore_fault_sweep", return_value=clean_restore), \
+                mock.patch.object(sim, "verify_ambiguous_cut_restore", return_value=bad_ambig), \
+                redirect_stdout(buf):
+            rc = sim.main(["--sweeps"])
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("S19K_AML_FLASH_TRANSACTION_SIM_OK", buf.getvalue())
+
+        # 4. Clean control with real verify_ambiguous_cut_restore proves byte-exact restore from cut bank!
+        real_ambig = sim.verify_ambiguous_cut_restore(sim.synthetic_root_payload(2 * sim.ERASE_BLOCK))
+        self.assertTrue(real_ambig["verified"])
+        self.assertEqual(len(real_ambig["cases"]), 2)
+        for c in real_ambig["cases"]:
+            self.assertEqual(c["pre_restore_bucket"], "inside_commit_window_flag_erased")
+            self.assertTrue(c["mtd5_byte_exact"])
+            self.assertTrue(c["stock_chain_pristine_mtd0_3"])
+            self.assertEqual(c["post_restore_flag_byte"], "0x02_stock_revert")
+        buf = io.StringIO()
+        with mock.patch.object(sim, "install_fault_sweep", return_value=clean_install), \
+                mock.patch.object(sim, "rollback_fault_sweep", return_value=clean_rollback), \
+                mock.patch.object(sim, "restore_fault_sweep", return_value=clean_restore), \
+                mock.patch.object(sim, "verify_ambiguous_cut_restore", return_value=clean_ambig), \
+                redirect_stdout(buf):
+            rc = sim.main(["--sweeps"])
+        self.assertEqual(rc, 0)
+        self.assertIn("S19K_AML_FLASH_TRANSACTION_SIM_OK", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

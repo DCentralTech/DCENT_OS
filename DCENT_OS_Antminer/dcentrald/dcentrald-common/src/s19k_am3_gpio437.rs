@@ -4,7 +4,7 @@
 //! - `a lab unit` RE `S19K_PRO_BOSMINER_INIT_RE.md`: active LOW, 0=ON, 1=OFF
 //! - Live 2026-08-12 Braiins S19k Pro NoPic: bosminer mining / tty held → 0;
 //!   `S99bosminer stop` / cooldown `PSU: Disable` → 1; after `PSU: Enable` → 0
-//! - ePIC UMC OS writes 1 to DISABLE (GPIO comparison only; six 2026-08-01 caveats)
+//! - ePIC UMC OS writes 1 to DISABLE (GPIO observation only; six 2026-08-01 caveats)
 //!
 //! Exact S21 was independently corrected to active-low in R13 production RE;
 //! this S19k evidence still does not establish any other product polarity.
@@ -20,7 +20,9 @@
 //! different image, not the Braiins open model.
 //!
 //! `s19k_bm1366_nopic_beta::S19K_GPIO_PWR_EN_SAFE_OFF_VALUE` is this
-//! board's SafeOff (`1`). S21-class SafeOff=0 is a different board_target.
+//! board's SafeOff (`1`). Since the two-vendor reconciliation (commit
+//! `da26d87a0`) the exact S21 boards join the same 0=ON / 1=OFF software
+//! mapping — the pre-R13 "S21-class SafeOff=0" reading is retired.
 
 use crate::s19k_bm1366_nopic_beta::S19K_AM3_BOARD_TARGET;
 
@@ -271,8 +273,12 @@ pub fn intended_gpio437_value(phase: S19kAm3Gpio437Phase) -> Option<u8> {
     }
 }
 
-/// HashSource / RE-4C / S21-family admit still uses SafeOff=0.
-/// Using that constant as an am3-s19k rail cut **ENGAGES** the PSU.
+/// Refuses a pre-R13 "SafeOff=0" artifact (HashSource / RE-4C-era S21
+/// wording). Since the two-vendor reconciliation (commit `da26d87a0`) the
+/// S21 boards join the same 0=ON / 1=OFF mapping, so a SafeOff of 0 is
+/// wrong for BOTH board_targets — and using it as an am3-s19k rail cut
+/// **ENGAGES** the PSU. The refusal stands; only the wording was corrected
+/// (doc-only).
 pub fn refuse_re4c_safe_off_as_am3_s19k_cut(safe_off_value: u8) -> Result<(), &'static str> {
     if safe_off_value == S19K_AM3_GPIO437_VALUE_ON {
         return Err(
@@ -302,22 +308,24 @@ fn gpio437_source_section<'a>(
     Ok(&source[start..start + length])
 }
 
-/// The shared recipe writer must export, normalize inversion while input,
-/// establish OFF direction, write the selected raw level and check readback.
+/// The shared recipe writer must export, hold OFF direction while normalizing
+/// inversion (never tri-stating to input), verify initial OFF readback, write
+/// the selected raw level and check readback (WP-15).
 pub fn admit_s19k_disable_psu_checked_exports_before_write(hal: &str) -> Result<(), &'static str> {
     let body = gpio437_source_section(
         hal,
         "fn drive_psu_checked_at(",
         "fn read_psu_active_low_disabled_checked_at(",
     )?;
+    if body.contains("write(&base.join(\"direction\"), \"in\")") {
+        return Err("WP-15 GPIO437 writer must keep OFF driven rather than floating direction=in");
+    }
     let mut after = 0;
     for needle in [
         "write(&gpio_root.join(\"export\"), &n.to_string())",
-        "write(&base.join(\"direction\"), \"in\")",
-        "fs::read_to_string(base.join(\"direction\"))?.trim() != \"in\"",
-        "write(&base.join(\"active_low\"), \"0\")",
-        "read_psu_active_low_disabled_checked_at(gpio_root, n)?",
         "write(&base.join(\"direction\"), recipe.off_direction())",
+        "write(&base.join(\"active_low\"), \"0\")",
+        "if read_psu_enabled_on_with_recipe_at(gpio_root, n, recipe)?",
         "let raw = if on",
         "recipe.on_raw()",
         "recipe.off_raw()",
@@ -326,7 +334,7 @@ pub fn admit_s19k_disable_psu_checked_exports_before_write(hal: &str) -> Result<
     ] {
         after += body[after..]
             .find(needle)
-            .ok_or("GPIO437 writer lost ordered export/normalization/OFF/raw/readback")?
+            .ok_or("GPIO437 writer lost ordered export/OFF-hold/normalization/raw/readback")?
             + needle.len();
     }
     let generic = gpio437_source_section(
@@ -685,7 +693,9 @@ pub fn admit_s19k_hal_resolves_led_and_pinmux_by_name(hal: &str) -> Result<(), &
     Ok(())
 }
 
-/// Crash/shutdown intended sysfs bit is 1. RE-4C/S21 SafeOff=0 is refused.
+/// Crash/shutdown intended sysfs bit is 1. A pre-R13 "SafeOff=0" artifact
+/// (RE-4C-era S21 wording) is refused — the S21 boards join the same
+/// 0=ON / 1=OFF two-vendor mapping (commit `da26d87a0`).
 pub fn admit_s19k_crash_teardown_safeoff_value() -> Result<(), &'static str> {
     refuse_re4c_safe_off_as_am3_s19k_cut(S19K_AM3_GPIO437_VALUE_OFF)?;
     if intended_gpio437_value(S19kAm3Gpio437Phase::CrashOrWatchdog)
@@ -1453,9 +1463,9 @@ mod tests {
         let hal = include_str!("../../dcentrald-hal/src/platform/amlogic/mod.rs");
         for needle in [
             "write(&gpio_root.join(\"export\"), &n.to_string())",
-            "write(&base.join(\"direction\"), \"in\")",
-            "read_psu_active_low_disabled_checked_at(gpio_root, n)?",
             "write(&base.join(\"direction\"), recipe.off_direction())",
+            "write(&base.join(\"active_low\"), \"0\")",
+            "if read_psu_enabled_on_with_recipe_at(gpio_root, n, recipe)?",
             "read_psu_enabled_on_with_recipe_at(gpio_root, n, recipe)? != on",
         ] {
             assert!(hal.contains(needle), "missing mutation anchor {needle:?}");
@@ -1549,10 +1559,10 @@ mod tests {
         assert!(refuse_s19k_78_per_chain_reset_as_bosminer_observed().is_err());
         assert!(refuse_s19k_78_gpio_timeline_as_dmm_rail().is_err());
         const S21_S37: &str = include_str!(
-            "../../../../../"
+            "../../../../../vendor-inputs/extractions/s21/etc/init.d/init.d/S37board_setup"
         );
         const S78_S37: &str = include_str!(
-            "../../../../../"
+            "../../../../../vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/etc/init.d/S37board_setup"
         );
         assert!(refuse_s21_s37_437_high_export_as_78_s37(S21_S37, S78_S37).is_err());
         assert!(S21_S37.contains("echo 437"));

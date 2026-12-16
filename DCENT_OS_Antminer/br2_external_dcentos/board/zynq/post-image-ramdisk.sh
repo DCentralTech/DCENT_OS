@@ -26,14 +26,14 @@ if [ -f "${BINARIES_DIR}/rootfs.squashfs" ]; then
     echo "  Size:   ${SQFS_SIZE} bytes ($((SQFS_SIZE / 1024)) KB)"
     echo "  SHA256: ${SQFS_SHA256}"
 
-    # 2026-06-05 live S9 .135 evidence: BraiinsOS ubi0_1/rootfs is
-    # 134 LEBs * 124 KiB = 17,014,784 bytes. Keep this as a warning
-    # threshold only; live flash gates still validate the target geometry
-    # before writing.
+    # 2026-06-05 live S9 .135 evidence (WP-33): BraiinsOS ubi0_1/rootfs is
+    # 134 LEBs * 124 KiB = 17,014,784 bytes. Fail the build when exceeded so an
+    # unflashable S9 rootfs cannot silently ship out of post-image.
     MAX_UBI_SIZE=$((134 * 124 * 1024))
     if [ "${SQFS_SIZE}" -gt "${MAX_UBI_SIZE}" ]; then
-        echo "  WARNING: rootfs.squashfs exceeds live S9 UBI rootfs volume!"
-        echo "  Direct BraiinsOS UBI replacement will be blocked; reduce packages or increase squashfs compression."
+        echo "  ERROR: rootfs.squashfs exceeds live S9 UBI rootfs volume! (${SQFS_SIZE} > ${MAX_UBI_SIZE} bytes / 134 LEBs)" >&2
+        echo "  Direct BraiinsOS UBI replacement is blocked; reduce packages or increase squashfs compression." >&2
+        exit 1
     else
         HEADROOM=$(( (MAX_UBI_SIZE - SQFS_SIZE) * 100 / MAX_UBI_SIZE ))
         echo "  UBI fit: OK (${HEADROOM}% headroom within live S9 rootfs volume)"

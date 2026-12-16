@@ -1,0 +1,3 @@
+#!/bin/sh
+# Run by the trial supervisor inside the verified service mount namespace.
+exec /usr/sbin/dcentrald

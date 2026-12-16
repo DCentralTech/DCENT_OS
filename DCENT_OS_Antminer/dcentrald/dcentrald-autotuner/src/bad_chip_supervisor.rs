@@ -883,6 +883,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         }
     }
 

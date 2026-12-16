@@ -10,7 +10,7 @@ interface SkeletonProps {
 
 /**
  * Single shimmer block. Powered by the canonical `.ds-skel` class shipped
- * by Agent 1 in design-system.css (1.4s `ds-shimmer` keyframe). Footprint
+ * in design-system.css (1.4s `ds-shimmer` keyframe). Footprint
  * is one element + an inline width/height/radius override.
  */
 export function Skeleton({ width = '100%', height = 16, borderRadius = 6, style, className }: SkeletonProps) {

@@ -30,6 +30,10 @@
 
 use std::collections::VecDeque;
 mod home_target;
+pub mod mining_capability;
+mod model_label;
+#[cfg(test)]
+mod model_label_tests;
 pub(crate) use home_target::apply_home_power_target_to_table;
 #[cfg(test)]
 use std::io;
@@ -57,8 +61,9 @@ use dcent_schema::capability::{
 };
 use dcent_schema::config::{
     SharedAuthConfig, SharedConfigPatch, SharedConfigSnapshot, SharedMiningConfig,
-    SharedNetworkConfig, SharedPoolConfig, SharedThermalConfig, CONFIG_SCHEMA_VERSION,
+    SharedNetworkConfig, SharedPoolConfig, SharedThermalConfig,
 };
+use crate::PERSISTED_CONFIG_SCHEMA as CONFIG_SCHEMA_VERSION;
 use dcent_schema::mcp::{minimal_profile, MCP_PROTOCOL_VERSION, MINIMAL_PROFILE_ID};
 use dcent_schema::swarm::{
     DcentSwarmInfo, HomeControlMode, SwarmCoordinationStatus, SwarmDiscoveryInfo, SwarmNode,
@@ -68,7 +73,8 @@ use dcent_schema::update::{
     InstallIntent, ToolboxPackageInfo, UpdateMetadata, UPDATE_SCHEMA_VERSION,
 };
 use dcentrald_asic::drivers::{MinerProfile, PicType};
-use dcentrald_common::BoardDesc;
+use dcentrald_common::bm1396_config::{validate_legacy_factory_voltage, LEGACY_FACTORY_VOLTAGE_MV};
+use dcentrald_common::{AsicProtocolIdentity, BoardDesc};
 use dcentrald_diagnostics::builders::{
     build_board_health_snapshot, build_chip_health_snapshot, build_hashreport_snapshot,
 };
@@ -84,6 +90,7 @@ use dcentrald_diagnostics::troubleshoot::{
 use dcentrald_diagnostics::{
     DiagnosticJobConfig, HashReportJobConfig, TestResult, TestStatus, TestType,
 };
+use dcentrald_stratum::types::Sv2MiningDialect;
 use reqwest::header::{HeaderValue, COOKIE};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -454,14 +461,6 @@ struct ConfiguredPowerTarget {
     target_watts: Option<u32>,
 }
 
-fn dcentrald_config_path() -> &'static str {
-    if Path::new("/data/dcentrald.toml").exists() {
-        "/data/dcentrald.toml"
-    } else {
-        "/etc/dcentrald.toml"
-    }
-}
-
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -469,29 +468,21 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn current_hour_with_offset(offset_hours: i8) -> u8 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let total_hours = (secs / 3600) as i64;
-    (((total_hours + offset_hours as i64) % 24 + 24) % 24) as u8
-}
-
-fn hour_in_schedule_slot(hour: u8, start_hour: u8, end_hour: u8) -> bool {
-    if start_hour == end_hour {
-        return true;
-    }
-    if start_hour < end_hour {
-        hour >= start_hour && hour < end_hour
-    } else {
-        hour >= start_hour || hour < end_hour
-    }
-}
-
 fn read_configured_power_target(mode: crate::OperatingMode) -> Option<ConfiguredPowerTarget> {
-    let contents = std::fs::read_to_string(dcentrald_config_path()).ok()?;
-    let table: toml::Table = toml::from_str(&contents).ok()?;
+    let table = load_config_table_for_write().ok()?;
+    let schedule = late::saved_tou_schedule(&table).ok()?;
+    let apply_schedule = |mut target: ConfiguredPowerTarget| {
+        if target.mode.as_deref() == Some("power") {
+            if let (Some(base), Some(slot)) = (target.target_watts, schedule.as_ref().and_then(|schedule| schedule.current_slot())) {
+                if slot.target_watts > 0 && slot.target_watts < base {
+                    target.target_watts = Some(slot.target_watts);
+                    target.schedule_label = Some(slot.label.clone());
+                    target.source = "schedule".to_string();
+                }
+            }
+        }
+        target
+    };
 
     if mode == crate::OperatingMode::Home {
         if let Some(home) = table.get("mode").and_then(|v| v.get("home"))
@@ -506,68 +497,18 @@ fn read_configured_power_target(mode: crate::OperatingMode) -> Option<Configured
                 .and_then(|value| value.as_str())
                 .map(|value| value.to_string());
             if target_watts.is_some() || preset.is_some() {
-                return Some(ConfiguredPowerTarget {
+                return Some(apply_schedule(ConfiguredPowerTarget {
                     source: "home".to_string(),
                     mode: Some("power".to_string()),
                     preset,
                     schedule_label: None,
                     target_watts,
-                });
+                }));
             }
         }
     }
 
     if let Some(autotuner) = table.get("autotuner").and_then(|value| value.as_table()) {
-        if let Some(schedule) = autotuner.get("schedule").and_then(|value| value.as_table()) {
-            let enabled = schedule
-                .get("enabled")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
-            if enabled {
-                let now_hour = current_hour_with_offset(
-                    schedule
-                        .get("timezone_offset_hours")
-                        .and_then(|value| value.as_integer())
-                        .unwrap_or(0) as i8,
-                );
-                if let Some(slots) = schedule.get("slots").and_then(|value| value.as_array()) {
-                    for slot in slots {
-                        let Some(slot_table) = slot.as_table() else {
-                            continue;
-                        };
-                        let start_hour = slot_table
-                            .get("start_hour")
-                            .and_then(|value| value.as_integer())
-                            .unwrap_or(0) as u8;
-                        let end_hour = slot_table
-                            .get("end_hour")
-                            .and_then(|value| value.as_integer())
-                            .unwrap_or(0) as u8;
-                        if !hour_in_schedule_slot(now_hour, start_hour, end_hour) {
-                            continue;
-                        }
-                        let target_watts = slot_table
-                            .get("target_watts")
-                            .and_then(|value| value.as_integer())
-                            .filter(|value| *value > 0)
-                            .map(|value| value as u32);
-                        if target_watts.is_some() {
-                            return Some(ConfiguredPowerTarget {
-                                source: "schedule".to_string(),
-                                mode: Some("power".to_string()),
-                                preset: None,
-                                schedule_label: slot_table
-                                    .get("label")
-                                    .and_then(|value| value.as_str())
-                                    .map(|value| value.to_string()),
-                                target_watts,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
         let preset = autotuner
             .get("preset")
             .and_then(|value| value.as_str())
@@ -584,13 +525,13 @@ fn read_configured_power_target(mode: crate::OperatingMode) -> Option<Configured
             .map(|value| value as u32);
 
         if mode.is_some() || target_watts.is_some() || preset.is_some() {
-            return Some(ConfiguredPowerTarget {
+            return Some(apply_schedule(ConfiguredPowerTarget {
                 source: "autotuner".to_string(),
                 mode,
                 preset,
                 schedule_label: None,
                 target_watts,
-            });
+            }));
         }
     }
 
@@ -1108,7 +1049,9 @@ fn build_antminer_capability_descriptor(
             confidence,
             sources,
             note: capability_identity_note(hw, confidence),
-            device_model: profile.map(|profile| profile.name.to_string()),
+            device_model: model_label::declared_model_label(hw)
+                .map(str::to_string)
+                .or_else(|| profile.map(|profile| profile.name.to_string())),
             board_target: exact_board_target.clone(),
             board_version: Some(board_version.clone()),
             platform: Some("dcentos-antminer".to_string()),
@@ -1567,7 +1510,7 @@ fn build_status_power_section(
 ///    measured per-chain figure, and never sees a false zero. A genuine measured
 ///    zero on a dead chain (while siblings publish real per-chain numbers) is
 ///    preserved as-is — we only split when NO chain has per-chain data.
-struct ChainTelemetryProjection {
+pub(crate) struct ChainTelemetryProjection {
     frequency_mhz: u16,
     /// `"chain_state"` (runtime per-chain value), `"unreported_active_chain"`
     /// (responding chips but no frequency published), or `"unavailable"` (no
@@ -1584,6 +1527,25 @@ struct ChainTelemetryProjection {
     /// `"unknown"` (no commanded value and no profile default available). S9 has
     /// no per-chain ADC, so this is NEVER `"measured"`.
     voltage_source: &'static str,
+}
+
+impl ChainTelemetryProjection {
+    ///  H5: crate-visible accessors for the sibling consumers of the
+    /// shared projection (`routes/chain_history` history sampler and the
+    /// Prometheus snapshot builder read the same D-1 values /api/status
+    /// serves, so the surfaces cannot drift). Field access stays module-
+    /// private; these are the only exposed reads.
+    pub(crate) fn projected_hashrate_ghs(&self) -> f64 {
+        self.hashrate_ghs
+    }
+
+    pub(crate) fn projected_hashrate_source(&self) -> &'static str {
+        self.hashrate_source
+    }
+
+    pub(crate) fn projected_voltage_mv(&self) -> u16 {
+        self.voltage_mv
+    }
 }
 
 fn chain_frequency_source(chain: &crate::ChainState) -> &'static str {
@@ -1631,7 +1593,11 @@ fn project_chain_telemetry(
 /// default) or no fresh reading exists, the snapshot is empty and the result is
 /// byte-identical to the commanded-only []. A fresh,
 /// plausible reading flips that chain's `voltage_source` to `measured`.
-fn project_chain_telemetry_live(
+///
+///  H5: also the sampling source for the per-hashboard history ring
+/// (`routes/chain_history.rs`) and the Prometheus per-chain hashrate
+/// provenance, so every surface agrees on the same D-1 vocabulary.
+pub(crate) fn project_chain_telemetry_live(
     chains: &[crate::ChainState],
     topline_ghs: f64,
     default_voltage_mv: u16,
@@ -2130,18 +2096,8 @@ fn saved_profile_efficiency_snapshot(
 }
 
 fn eth0_ipv4() -> String {
-    std::process::Command::new("ip")
-        .args(["-4", "addr", "show", "eth0"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|output| {
-            output
-                .lines()
-                .find(|line| line.contains("inet "))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .map(|ip| ip.split('/').next().unwrap_or(ip).to_string())
-        })
+    crate::routes::stock_parity::read_ipv4_cidr("eth0")
+        .and_then(|cidr| cidr.split_once('/').map(|(address, _)| address.to_string()))
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -2157,10 +2113,14 @@ pub(crate) fn local_hostname() -> String {
 
 /// Hardware MODEL label for fleet/pyasic surfaces.
 ///
-/// Prefers canonical [`MinerProfile::name`] (e.g. `Antminer S19j Pro`) over a
+/// Prefers a consistent exact image declaration without promoting its evidence.
+/// Otherwise prefers canonical [`MinerProfile::name`] (e.g. `Antminer S19j Pro`) over a
 /// chip-typed fallback like `Antminer (BM1362)`. Hashboard type is used only
 /// when no profile exists; unknown chips stay honest as `Antminer (<chip>)`.
 pub(crate) fn fleet_model_label(hw: &crate::HardwareInfo) -> String {
+    if let Some(label) = model_label::declared_model_label(hw) {
+        return label.to_string();
+    }
     if let Some(profile) = chip_type_to_chip_id(&hw.chip_type).and_then(MinerProfile::for_chip) {
         return profile.name.to_string();
     }
@@ -2420,34 +2380,8 @@ pub(crate) fn push_rest_audit_free(state: &AppState, category: &str, message: im
     );
 }
 
-fn room_temp_json(state: &AppState) -> serde_json::Value {
-    let raw = state
-        .room_temp_c10
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if raw == 0 {
-        serde_json::Value::Null
-    } else {
-        serde_json::json!(raw as f32 / 10.0)
-    }
-}
-
 fn room_temp_c(state: &AppState) -> Option<f32> {
-    let raw = state
-        .room_temp_c10
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if raw == 0 {
-        None
-    } else {
-        Some(raw as f32 / 10.0)
-    }
-}
-
-fn swarm_control_mode(state: &AppState) -> HomeControlMode {
-    if room_temp_c(state).is_some() {
-        HomeControlMode::Thermal
-    } else {
-        HomeControlMode::Manual
-    }
+    state.room_temperature.current().map(|reading| reading.temp_c)
 }
 
 fn unix_time_ms() -> u64 {
@@ -2468,31 +2402,7 @@ fn antminer_board_version(hw: &crate::HardwareInfo) -> String {
 }
 
 fn antminer_declared_board_target(hw: &crate::HardwareInfo) -> Option<&str> {
-    let mut exact_target: Option<&str> = None;
-    for evidence in &hw.identification.evidence {
-        if evidence.claim != crate::HardwareIdentityClaim::AsicFamily
-            || evidence.source
-                != crate::HardwareIdentityEvidenceSource::Declared(
-                    crate::DeclaredIdentitySource::BoardTarget,
-                )
-        {
-            continue;
-        }
-
-        let candidate = evidence.source_value.trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        if exact_target
-            .map(|current| current != candidate)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        exact_target = Some(candidate);
-    }
-
-    exact_target
+    mining_capability::DeclaredTarget::from_hardware(hw).exact()
 }
 
 fn antminer_board_desc(hw: &crate::HardwareInfo) -> Option<&'static BoardDesc> {
@@ -2828,13 +2738,13 @@ fn local_swarm_node(
     mac: &str,
     ipv4: &str,
 ) -> SwarmNode {
-    let profile = chip_type_to_chip_id(&hw.chip_type).and_then(MinerProfile::for_chip);
+    let model = fleet_model_label(hw);
     SwarmNode {
         id: format!("dcentos-{}", mac.replace(':', "").to_ascii_lowercase()),
         hostname: hostname.to_string(),
-        display_name: profile.map(|p| p.name).unwrap_or("Antminer").to_string(),
+        display_name: model.clone(),
         ip: ipv4.to_string(),
-        board_model: profile.map(|p| p.name).unwrap_or("Antminer").to_string(),
+        board_model: model,
         board_version: antminer_board_version(hw),
         board_target: antminer_board_target(hw),
         asic_model: hw.chip_type.clone(),
@@ -2862,22 +2772,8 @@ fn swarm_discovery(ipv4: &str) -> SwarmDiscoveryInfo {
     }
 }
 
-/// P2-5 truth-contract: the swarm capabilities this node honestly advertises.
-///
-/// `target_temp_control` is **false**. `HeaterController` now produces a
-/// power-domain watt command (`next_watt_command` / night-adjusted setpoint),
-/// but it is still **not instantiated as a room-temp closed loop** in the
-/// daemon — there is no REST endpoint to set a room-temperature setpoint
-/// (only observed-temp inputs via `POST /api/home/room-temp` and
-/// `/api/swarm/room-temp`). Heater/Power watt targeting uses
-/// `TuneTarget::Power` + the watt PID, not room-temp chase. Advertising
-/// `target_temp_control` would be a truth-contract violation.
-/// `room_temp_input` and `target_watts_control` stay true.
-///
-/// Do NOT flip `target_temp_control` back to true without first wiring a live
-/// closed-loop room-temp controller AND a setpoint endpoint — and that controller
-/// MUST keep the existing fan PWM ≤ 30 home cap and voltage caps on every actuated
-/// command (cut hash before raising fan noise).
+/// The local Home thermostat has its own authority and uses the paired sensor.
+/// The Swarm observation API exposes no thermostat control to coordinators.
 fn swarm_node_capabilities(identify: bool) -> dcent_schema::swarm::SwarmCapabilities {
     dcent_schema::swarm::SwarmCapabilities {
         can_coordinate: true,
@@ -2906,10 +2802,9 @@ fn dcent_swarm_info(
         queen_id: None,
         capabilities: swarm_node_capabilities(state.led_tx.is_some()),
         home: dcent_schema::swarm::SwarmHomeStatus {
-            control_mode: swarm_control_mode(state),
+            control_mode: HomeControlMode::Manual,
             observed_room_temp_c: room_temp_c(state),
-            // P2-5: no room-temp setpoint exists (target_temp_control = false),
-            // so this is honestly None — never fabricate a setpoint.
+            // Swarm does not expose the local Home thermostat as a command target.
             target_room_temp_c: None,
             target_watts: None,
             heat_watts: wall_watts,
@@ -2938,10 +2833,9 @@ fn swarm_status_payload(
         power_watts: wall_watts,
         heat_watts: wall_watts,
         heat_btu_h: wall_watts * 3.412_142,
-        control_mode: swarm_control_mode(state),
+        control_mode: HomeControlMode::Manual,
         observed_room_temp_c: room_temp_c(state),
-        // P2-5: no room-temp setpoint exists (target_temp_control = false),
-        // so this is honestly None — never fabricate a setpoint.
+        // Swarm does not expose the local Home thermostat as a command target.
         target_room_temp_c: None,
         target_watts: None,
         heating_active: miner.hashrate_ghs > 0.0,
@@ -2959,6 +2853,16 @@ fn swarm_status_payload(
 static CONFIG_TEST_PATHS: std::sync::OnceLock<(&'static str, &'static str)> =
     std::sync::OnceLock::new();
 
+// Only the launcher-selected immutable XIL template may replace the shared
+// first-write seed. Mutable DATA always has precedence.
+static IMMUTABLE_SETUP_CONFIG: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub fn select_initial_setup_template(path: &str) {
+    if path == "/etc/dcentrald/xil_override.toml" {
+        let _ = IMMUTABLE_SETUP_CONFIG.set("/etc/dcentrald/xil_override.toml");
+    }
+}
+
 pub(crate) fn get_config_path() -> &'static str {
     #[cfg(test)]
     if let Some((persistent, baked)) = CONFIG_TEST_PATHS.get() {
@@ -2971,7 +2875,7 @@ pub(crate) fn get_config_path() -> &'static str {
     if std::path::Path::new("/data/dcentrald.toml").exists() {
         "/data/dcentrald.toml"
     } else {
-        "/etc/dcentrald.toml"
+        IMMUTABLE_SETUP_CONFIG.get().copied().unwrap_or("/etc/dcentrald.toml")
     }
 }
 
@@ -2984,21 +2888,79 @@ pub(crate) fn get_writable_config_path() -> &'static str {
     "/data/dcentrald.toml"
 }
 
+/// Only allowlisted upgrade notices and typed owner actions reach an API response.
+fn upgrade_notices() -> Vec<String> {
+    let file = Path::new(get_writable_config_path()).with_extension("toml.upgrade-notices");
+    let mut result: Vec<String> = crate::diagnostics::read_bounded(&file, 1024).ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    result.retain(|s| matches!(s.as_str(), "mqtt_per_device" | "inactive_equal_hours" |
+        "confirm_pool" | "confirm_psu" | "verified_bare_apw3" | "sv1_fallback" | "review_psu" | "crash_cut_ack_required"));
+    result
+}
+
+fn psu_upgrade_confirmation() -> Option<serde_json::Value> {
+    let path = Path::new(get_writable_config_path());
+    let bytes = crate::diagnostics::read_bounded(path, 1024 * 1024).ok()?;
+    let table: toml::Table = toml::from_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let psu = table.get("power")?.get("psu_override")?.as_table()?;
+    if config_backup::validate_psu_override(psu).is_ok() {
+        return None;
+    }
+    let voltage = psu.get("voltage_v").and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
+    let model = psu.get("model").and_then(toml::Value::as_str);
+    if psu.get("enabled").and_then(toml::Value::as_bool) == Some(true)
+        && psu.get("psu_hardware_variant").and_then(toml::Value::as_str) == Some("bare-apw3")
+        && !psu.contains_key("no_smbus_peer")
+        && voltage.is_some_and(|v| (10.0..=20.0).contains(&v))
+        && model == Some("APW3")
+    {
+        return Some(serde_json::json!({"action": "confirm_bare_apw3_no_peer", "voltage_v": voltage,
+            "model": model, "endpoint": "/api/config/psu-override"}));
+    }
+    Some(serde_json::json!({"action": "review_psu_settings", "endpoint": "/api/config/psu-override"}))
+}
+
+/// Older strict loaders reject the consent key even when it is false.
+pub(crate) fn omit_false_sv2_ack(table: &mut toml::Table) -> std::result::Result<(), String> {
+    if let Some(sv2) = table.get_mut("sv2").and_then(toml::Value::as_table_mut) {
+        match sv2.get("experimental_ack").map(toml::Value::as_bool) {
+            Some(Some(false)) => { sv2.remove("experimental_ack"); }
+            Some(None) => return Err("sv2.experimental_ack must be a boolean".into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn load_config_table_for_write() -> std::result::Result<toml::Table, String> {
-    let writable_path = get_writable_config_path();
-    let contents = if std::path::Path::new(writable_path).exists() {
-        std::fs::read_to_string(writable_path)
-            .map_err(|e| format!("Failed to read config: {}", e))?
-    } else {
-        std::fs::read_to_string(get_config_path()).unwrap_or_default()
+    // Match the daemon's one-MiB limit and regular-file, no-follow contract.
+    let read = |path: &str| crate::diagnostics::read_bounded(Path::new(path), 1024 * 1024);
+    let read_error = |e: std::io::Error| format!("Failed to read config: {e}");
+    let bytes = match read(get_writable_config_path()) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match read(get_config_path()) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && IMMUTABLE_SETUP_CONFIG.get().is_none() => Vec::new(),
+                Err(e) => return Err(read_error(e)),
+            }
+        }
+        Err(e) => return Err(read_error(e)),
     };
+    let contents = std::str::from_utf8(&bytes).map_err(|_| "Config must be UTF-8")?;
 
     let mut table: toml::Table = if contents.trim().is_empty() {
         toml::Table::new()
     } else {
-        toml::from_str(&contents).map_err(|e| format!("Failed to parse config: {}", e))?
+        // TOML's error display quotes the original line, which can contain
+        // operator credentials. Return a location suitable for the API.
+        toml::from_str(contents).map_err(|error: toml::de::Error| match error.span() {
+            Some(span) => format!("Failed to parse saved config at byte {}", span.start),
+            None => "Failed to parse saved config".to_string(),
+        })?
     };
 
+    normalize_legacy_bm1396_config(&mut table, config_board_identity_path());
     // SW-13 (config-loss hardening): every read-modify-write path in this file
     // funnels through this loader. Run the schema-version preservation step here
     // so that on the next save (a) the on-disk file becomes self-describing
@@ -3010,7 +2972,42 @@ pub(crate) fn load_config_table_for_write() -> std::result::Result<toml::Table, 
     // delete, rename, or coerce any key (it only ADDS the version stamp), so it
     // can never itself cause the field loss it guards against.
     migrate_config_schema(&mut table);
+    omit_false_sv2_ack(&mut table)?;
     Ok(table)
+}
+
+fn config_board_identity_path() -> &'static Path {
+    #[cfg(test)]
+    if let Some(identity) = CONFIG_TEST_BOARD_IDENTITY.get() {
+        return identity;
+    }
+    Path::new("/etc/dcentos")
+}
+
+#[cfg(test)]
+static CONFIG_TEST_BOARD_IDENTITY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn normalize_legacy_bm1396_config(table: &mut toml::Table, identity: &Path) {
+    let Some(mining) = table.get_mut("mining").and_then(toml::Value::as_table_mut) else {
+        return;
+    };
+    if mining.get("voltage_mv").and_then(toml::Value::as_integer)
+        != Some(i64::from(LEGACY_FACTORY_VOLTAGE_MV))
+    {
+        return;
+    }
+    let model = mining.get("model").and_then(toml::Value::as_str);
+    let protocol = mining
+        .get("serial_chip_type")
+        .and_then(toml::Value::as_str)
+        .and_then(AsicProtocolIdentity::from_chip_label);
+    let chip_count = mining
+        .get("serial_chip_count")
+        .and_then(toml::Value::as_integer)
+        .and_then(|value| u16::try_from(value).ok());
+    if validate_legacy_factory_voltage(identity, model, protocol, chip_count).is_ok() {
+        mining.insert("voltage_mv".into(), toml::Value::Integer(0));
+    }
 }
 
 fn ensure_toml_value_table_section<'a>(
@@ -3357,7 +3354,7 @@ fn competitive_decentralization_gate() -> serde_json::Value {
             {
                 "surface": "REST debug endpoints",
                 "default": "mode_gated",
-                "write_gate": "Hacker mode plus explicit confirmation where implemented",
+                "write_gate": "Advanced mode plus explicit confirmation where implemented",
                 "audit_status": "present"
             },
             {
@@ -3432,13 +3429,12 @@ fn competitive_readiness_feature(
     })
 }
 
-///  W2 — render the canonical cross-firmware capability matrix
-/// (from `dcentrald_api_types::firmware_stratum_matrix`) as JSON for
-/// the competitive readiness dashboard widget.
+/// Expose the local firmware contract from the internal capability catalog.
 fn firmware_matrix_response() -> serde_json::Value {
-    use dcentrald_api_types::firmware_stratum_matrix::FIRMWARE_CAPABILITIES;
+    use dcentrald_api_types::firmware_stratum_matrix::{FirmwareFlavor, FIRMWARE_CAPABILITIES};
     let rows: Vec<serde_json::Value> = FIRMWARE_CAPABILITIES
         .iter()
+        .filter(|c| c.flavor == FirmwareFlavor::DcentOs)
         .map(|c| {
             serde_json::json!({
                 "flavor": c.flavor,
@@ -3452,9 +3448,6 @@ fn firmware_matrix_response() -> serde_json::Value {
                 "dev_fee_runtime": c.dev_fee_runtime,
                 "dev_fee_runtime_pct_low": c.dev_fee_runtime_pct_low,
                 "dev_fee_runtime_pct_high": c.dev_fee_runtime_pct_high,
-                "default_pool_url": c.default_pool_url,
-                "default_worker": c.default_worker,
-                "default_password": c.default_password,
             })
         })
         .collect();
@@ -3519,11 +3512,11 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "Decentralization Gate",
             "partial",
             "P0 invariant",
-            "BraiinsOS/VNish/LuxOS commercial or proprietary surfaces",
+            "DCENT_OS local operation and optional donation policy.",
             "Keeps DCENT_OS local-first, fee-transparent, repairable, and clean-room.",
             "Policy is documented and donation is visible; this read-only contract now makes the gate machine-readable.",
-            "Parity pressure can introduce hidden dependencies, copied behavior, or misleading live claims.",
-            "Require gate fields before promoting any competitive feature.",
+            "Unverified dependencies can disrupt local operation.",
+            "Require evidence for each readiness field.",
             "Every promoted feature reports license, fee route, offline behavior, source basis, repair default, home safety, and docs link.",
             "clean_room_policy_and_firmware_manifest",
             "static_firmware_contract",
@@ -3532,13 +3525,13 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "https://github.com/DCentralTech/DCENT_OS",
         ),
         competitive_readiness_feature(
-            "s19jpro_139_native_mining",
-            "S19j Pro .139 Native Mining",
+            "s19jpro_native_uart_evidence",
+            "S19j Pro native UART evidence",
             "blocked",
             "P0",
-            "Stock Bitmain and BraiinsOS reliably bring up PIC/APW/UART before mining.",
+            "Native bring-up requires board-specific UART and share evidence.",
             "Prevents home miners from being pushed onto an unreliable native path.",
-            "13.7V rail is proven; chain UART RX remains 0 across ttyS1-4.",
+            "The recorded board trace shows rail power and no chain UART receive data.",
             "Blind FPGA, PIC, APW, or UART writes can strand hardware or hide a stock-regression.",
             "Read-only FPGA/UIO state capture, then one gated relay experiment only with rollback proof.",
             "Cold boot records voltage, fans, relay regs, UART counters, accepted shares or rollback result.",
@@ -3553,7 +3546,7 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "Transparent Donation Route",
             "partial",
             "P0 invariant",
-            "Competitors commonly use license fees, mandatory fees, or commercial activation.",
+            "Donation is off (0%) by default.",
             "Makes revenue routing visible and disableable for sovereign home miners.",
             "Donation config and active pool.donating surfaces exist; default-policy wording and donation-off route tests still need closure.",
             "Any hidden or ambiguous route breaks trust and decentralization.",
@@ -3570,7 +3563,7 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "Watt Target Mining",
             "partial",
             "P1",
-            "BraiinsOS and LuxOS expose watt-target operation.",
+            "The dashboard accepts a requested watt budget.",
             "Lets home miners stay inside circuit and heat budgets.",
             "Power estimate, circuit cap, and watt-cap state exist; measured closed-loop watt PID is not proven across targets.",
             "Estimated power must not authorize upward tuning or residential circuit overrun.",
@@ -3587,8 +3580,8 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "Autotuning",
             "blocked",
             "P0/P1",
-            "BraiinsOS, VNish, and LuxOS ship production tuning loops.",
-            "Improves efficiency without making home users hand-tune voltage/frequency.",
+            "Autotuning ships off. S9 per-chip frequency tuning is an Experimental opt-in.",
+            "Lets operators request frequency tuning within board limits.",
             "Autotuner architecture, visibility, saved profiles, and family capability gates exist; broad live activation is not proven.",
             "Bad frequency or voltage can lower hashrate, raise HW errors, or damage hardware.",
             "Promote one guarded S9/BM1387 canary before any wider family enablement.",
@@ -3604,7 +3597,7 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "Pool Failover",
             "partial",
             "P1",
-            "Stock, BraiinsOS, VNish, and LuxOS support failover behavior.",
+            "Stratum V1 configuration supports fallback pools.",
             "Improves uptime without touching mining hardware.",
             "Pool failover code/config surfaces exist, but dashboard/runtime proof needs exact switch reason and pending-share accounting.",
             "Wrong failover can lose shares, flap pools, or hide rejected/unresolved work.",
@@ -3621,9 +3614,9 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "Home Safe Profiles",
             "saved_only",
             "P1",
-            "VNish/LuxOS expose profile-style UX; stock is simple and familiar.",
+            "Home profile settings are persisted.",
             "Gives beginners quiet, circuit-safe choices with expert override.",
-            "Home mode, presets, night concepts, and safety caps exist; some profile/night writes are saved-only or not runtime-proven.",
+            "Heating mode, presets, night concepts, and safety caps exist; some profile/night writes are saved-only or not runtime-proven.",
             "UI must not claim live fan, watt, voltage, or frequency changes unless the daemon applies them.",
             "Return saved/applied/requires_restart/effective_source for home target, night, and profiles.",
             "Dashboard never claims active profile application unless API reports runtime adoption.",
@@ -3635,16 +3628,16 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
         ),
         competitive_readiness_feature(
             "stock_liveness_supervisor",
-            "Stock-Style Liveness Supervisor",
+            "Miner Liveness Supervisor",
             "not_implemented",
             "P0/P1",
-            "Stock Bitmain monitor loops restart miner processes when liveness fails.",
+            "Health APIs expose process and mining state.",
             "Prevents process-alive but non-mining states from persisting unattended.",
             "Crash wrapper and health APIs exist, but a dry-run miner-liveness supervisor and persistent event ring are not implemented.",
             "Active restarts must prove voltage-off, bounded restart loops, and fan-safe behavior before promotion.",
             "Start with dry-run read-only liveness events for :8080, :4028, share/nonce age, and upgrade state.",
             "Dry-run detects killed daemon, hung API, and stale mining without hardware writes or restart actions.",
-            "stock_baseline_re_memory_and_local_scripts",
+            "local_health_api_and_supervisor_scripts",
             "future local API/CGMiner poller",
             "known_gap",
             &["dry-run supervisor absent", "persistent event ring absent", "active restart proof absent"],
@@ -3655,7 +3648,7 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "Fleet Management",
             "not_implemented",
             "P2",
-            "LuxOS Commander-style fleet inventory and batch operations are mature.",
+            "Fleet profile export is available. Discovery has separate evidence requirements.",
             "Supports home miners with several units without forcing cloud control.",
             "/api/fleet/discover is currently not implemented; autotuner fleet-profile export exists.",
             "Batch mutation can misconfigure or brick many miners if promoted early.",
@@ -3665,7 +3658,7 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
             "future LAN inventory only",
             "known_gap",
             &["read-only discovery missing", "no batch rollback matrix"],
-            "docs/COMPETITIVE_FEATURE_MATRIX.md",
+            "https://github.com/DCentralTech/DCENT_OS",
         ),
     ];
 
@@ -3680,7 +3673,7 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
         "probe_performed": false,
         "handlers_executed": false,
         "telemetry_source": "static_firmware_contract",
-        "source": "competitive_firmware_supremacy_ralph_wave2",
+        "source": "dcentos_release_readiness",
         "generated_at_s": now_ms / 1000,
         "fetched_at_ms": now_ms,
         "decentralization_gate": gate,
@@ -3691,15 +3684,7 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
         // "enabled-by-keys". The dashboard renders this so the operator
         // can tell whether SSH is reachable without trying it.
         "setup_ssh_state": current_setup_ssh_state(),
-        //  W2 — cross-firmware capability matrix from
-        // dcentrald-api-types::firmware_stratum_matrix. Lets the
-        // dashboard render an 8-firmware comparison (Bitmain stock S9 /
-        // VNish 3.9 S9 / VNish 2.0.4 S17 / VNish 1.2.7 / Bitmain stock
-        // S19j / LuxOS 1.38 / BraiinsOS / DCENT_OS) for SV1/SV2/BIP310/
-        // devfee/factory-pool fields. The corpus includes BraiinsOS (which
-        // ships native SV2 + default version-rolling), so DCENT_OS is not
-        // claimed as the only SV2 firmware. Pinned by api-types tests; no
-        // live probe.
+        // Only the DCENT_OS row is part of the public release projection.
         "firmware_matrix": firmware_matrix_response(),
         "promotion_allowed_only_when": [
             "feature has Decentralization Gate fields",
@@ -3709,9 +3694,9 @@ fn build_competitive_readiness_response(now_ms: u64) -> serde_json::Value {
         ],
         "limitations": [
             "This endpoint is a read-only readiness contract, not live telemetry.",
-            "It does not probe pools, CGMiner, hardware, filesystem state, logs, cloud services, or network dependencies.",
+            "Setup state reflects local SSH configuration. Mining, network and pool evidence is static.",
             "Blocked and partial rows must not be rendered as enabled controls.",
-            ".139 native mining remains blocked until live UART/share proof exists."
+            "The S19j Pro UART evidence row requires a receive trace and accepted-share proof for the tested board."
         ]
     })
 }
@@ -4020,7 +4005,7 @@ const API_COMPATIBILITY_DCENT_ROUTES: &[ApiCompatibilityRouteEntry] = &[
         provenance: "mounted in rest::build_router and backed by dcentrald-api-types::bm1368_temperature",
         unsupported_fields: &["live_bm1368_per_chip_temperature_readback"],
         limitations: &[
-            "Returns unsupported for non-BM1368 chip families and not_proven for BM1368 until live target readback is wired.",
+            "Returns unsupported for non-BM1368 chip families and desk_implemented for BM1368 (readback machinery implemented and desk-tested; a live target reading is not yet captured, so no live-proven claim is made).",
             "REST does not poll serial ASICs or infer per-chip temperatures from board sensors.",
         ],
     },
@@ -4220,6 +4205,76 @@ const API_COMPATIBILITY_DCENT_ROUTES: &[ApiCompatibilityRouteEntry] = &[
     },
     ApiCompatibilityRouteEntry {
         method: "GET",
+        path: "/api/diagnostics/errors",
+        support: "implemented_ring_snapshot",
+        mutates: false,
+        compatibility: &["DCENT diagnostics", "structured error ring"],
+        provenance: "mounted in rest::build_router and backed by parity_plus active_errors + 10-entry recent_errors ring",
+        unsupported_fields: &[],
+        limitations: &["Reflects structured runtime fault records without probing hardware."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
+        path: "/api/chains/:id/eeprom.csv",
+        support: "implemented_local_snapshot",
+        mutates: false,
+        compatibility: &["chain EEPROM CSV snapshot", "operator export"],
+        provenance: "mounted in rest::build_router and exports live chain metadata as RFC-4180 CSV without touching EEPROM 0x50-0x57",
+        unsupported_fields: &["raw_eeprom_write"],
+        limitations: &["Read-only export from live runtime snapshot; never probes I2C EEPROM directly."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
+        path: "/api/command",
+        support: "implemented_cgminer_http_shim",
+        mutates: false,
+        compatibility: &["HTTP CGMiner", "pyasic", "hass-miner"],
+        provenance: "mounted in rest::build_router and delegates read-only CGMiner commands to cgminer::handle_command_from_peer",
+        unsupported_fields: &["mutating_get_commands"],
+        limitations: &["Read-only CGMiner commands only over HTTP GET; mutating commands return 405 Method Not Allowed."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
+        path: "/api/logs/stream",
+        support: "implemented_sse_stream",
+        mutates: false,
+        compatibility: &["W3C EventSource SSE", "operator console"],
+        provenance: "mounted in rest::build_router and streams wallet-masked log lines from parity_plus::recent_log_lines",
+        unsupported_fields: &[],
+        limitations: &["Wallet addresses are masked before emission; reads are bounded."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
+        path: "/api/openapi.json",
+        support: "implemented_openapi_3_1",
+        mutates: false,
+        compatibility: &["OpenAPI 3.1.0", "pyasic", "fleet codegen"],
+        provenance: "mounted in rest::build_router and generated from build_api_compatibility_manifest_response",
+        unsupported_fields: &[],
+        limitations: &["Read-only OpenAPI 3.1.0 specification."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
+        path: "/api/mining/owner-risk",
+        support: "implemented_owner_consent",
+        mutates: true,
+        compatibility: &["DCENT A5/A7 owner risk acknowledgement"],
+        provenance: "mounted in rest::build_router and backed by mining_owner",
+        unsupported_fields: &[],
+        limitations: &["POST requires authenticated owner session."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "POST",
+        path: "/api/home/room-target",
+        support: "implemented_runtime_control",
+        mutates: true,
+        compatibility: &["DCENT Heating mode room thermostat"],
+        provenance: "mounted in rest::build_router and backed by post_home_room_target",
+        unsupported_fields: &[],
+        limitations: &["Active only in Heating mode; respects PWM-30 cap and cut-before-noise interlock."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
         path: "/api/firmware/luxos_architecture",
         support: "implemented_catalog",
         mutates: false,
@@ -4247,6 +4302,16 @@ const API_COMPATIBILITY_DCENT_ROUTES: &[ApiCompatibilityRouteEntry] = &[
         provenance: "mounted in rest::build_router; reads the live ThermalSupervisor snapshot the daemon thermal loop publishes (Wave-G G1 / E3b) backed by dcentrald-thermal::supervisor::SupervisorSnapshot",
         unsupported_fields: &[],
         limitations: &["Preserves legacy enabled/board fields while adding configured_enabled, runtime_present, snapshot_available, and commissioning_state so disabled, pending_tick, running, and unsupported states are not conflated."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "POST",
+        path: "/api/thermal/hydro/reset",
+        support: "implemented_safe_write",
+        mutates: true,
+        compatibility: &["DCENT operator surface", "hydro cooling-custody reset"],
+        provenance: "mounted in rest::build_router; forwards an acknowledged-physical-verification reset through the AppState hydro_reset_tx channel into the daemon thermal task, which mints the OperatorResetToken through the common operator surface and clears BOTH hydro cutoff gates (round-5 lane L-O §4.2)",
+        unsupported_fields: &[],
+        limitations: &["Refuses without physical_verification_acknowledged = true; re-arms CLOSED (a fresh passing water evaluation is required before work resumes); refuses honestly when no hydro owner exists on the unit."],
     },
     ApiCompatibilityRouteEntry {
         method: "GET",
@@ -4497,6 +4562,183 @@ const API_COMPATIBILITY_DCENT_ROUTES: &[ApiCompatibilityRouteEntry] = &[
         provenance: "channel_update::router merged into the authenticated REST router",
         unsupported_fields: &[],
         limitations: &["Explicitly discards the named candidate under the shared operation lock; no firmware or mining change."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
+        path: "/api/system/rollback/targets",
+        support: "implemented",
+        mutates: false,
+        compatibility: &["DCENT dashboard"],
+        provenance: "routes/rollback.rs router merged into the authenticated REST router (REVERT-RAIL wave 17)",
+        unsupported_fields: &[],
+        limitations: &["Read-only rollback-target enumeration from device state; eligibility is preliminary until the executor re-verifies at confirm time."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "POST",
+        path: "/api/system/rollback",
+        support: "implemented",
+        mutates: true,
+        compatibility: &["DCENT dashboard"],
+        provenance: "routes/rollback.rs router merged into the authenticated REST router (REVERT-RAIL wave 17)",
+        unsupported_fields: &[],
+        limitations: &["Plan/confirm two-step; confirmed execution delegates to the device-side executors and refuses when the previous image cannot be verified intact. Success schedules a reboot, not a boot or mining proof."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET",
+        path: "/api/system/rollback/status",
+        support: "implemented",
+        mutates: false,
+        compatibility: &["DCENT dashboard"],
+        provenance: "routes/rollback.rs router merged into the authenticated REST router (REVERT-RAIL wave 17)",
+        unsupported_fields: &[],
+        limitations: &["Read-only last plan/execution, durable receipts, and the post-reboot verification verdict; not a mining or accepted-share proof."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/audit-log", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "operator tooling"],
+        provenance: "routes/audit_log.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Paginated, redacted read-back of the persistent audit log."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "POST", path: "/api/autotuner/quota", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "power quota planner"],
+        provenance: "routes/autotuner_quota.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only quota planner; returns equivalent power target and TOML without mutating the running tuner."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/boot/phase", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard"],
+        provenance: "routes/boot_phase.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Returns 200 while a cold-boot orchestrator is publishing and 404 when no tracker was started."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/boot/timeline", support: "implemented", mutates: false,
+        compatibility: &["DCENT diagnostics"],
+        provenance: "routes/boot_phase.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Dev-mode gated on ApiConfig::expose_boot_timeline."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/chains/info", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "operator diagnostics"],
+        provenance: "routes/chains.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only chain-tag observability counters; never gates share submission."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/chips/health", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "per-chip diagnostics"],
+        provenance: "routes/chip_health.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only per-chip hashrate-ratio and error-rate array from live autotuner state."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/donation/info", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "operator transparency"],
+        provenance: "routes/donation.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only disclosure of opt-in donation pool metadata; default donation remains 0%."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/metrics/chain-history", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard"],
+        provenance: "routes/chain_history.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only in-RAM per-hashboard history rings (2h @ 10s, 48h @ 5m)."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/metrics/chain-history.csv", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "CSV export"],
+        provenance: "routes/chain_history.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only CSV export of in-RAM per-hashboard history rings."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/metrics/rolling", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "rolling telemetry metrics"],
+        provenance: "routes/rolling_metrics.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only 3-tier (5s/1m/5m) rolling-average ring."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/metrics/rolling.csv", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "CSV export"],
+        provenance: "routes/rolling_metrics.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only CSV export of 3-tier rolling metrics."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/miner/pvt-table", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "operator diagnostics"],
+        provenance: "routes/pvt_table.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only per-SKU PVT frequency/voltage table for the detected hashboard."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "POST", path: "/api/perf/calibrate", support: "implemented", mutates: true,
+        compatibility: &["DCENT dashboard"],
+        provenance: "routes/perf.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Persists operator-supplied external wattmeter reading into PowerCalibration."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/perf/efficiency", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard"],
+        provenance: "routes/perf.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only source-tagged J/TH efficiency telemetry."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/profile/download", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "V/F profile export"],
+        provenance: "routes/vf_profile.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only export of the current V/F profile."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "POST", path: "/api/profile/upload", support: "implemented", mutates: true,
+        compatibility: &["DCENT dashboard", "V/F profile import"],
+        provenance: "routes/vf_profile.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Validates and restores an uploaded V/F profile."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/system/ssh/keys", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "operator tooling"],
+        provenance: "routes/ssh_keys.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only listing of installed operator SSH authorized keys."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "POST", path: "/api/system/ssh/keys", support: "implemented", mutates: true,
+        compatibility: &["DCENT dashboard", "operator tooling"],
+        provenance: "routes/ssh_keys.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Authenticated operator mutation of SSH authorized keys."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/telemetry/consent", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "T3 qualification"],
+        provenance: "routes/telemetry_receipts.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only consent state and device receipt public key; both consent steps default OFF."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/telemetry/receipts", support: "implemented", mutates: false,
+        compatibility: &["DCENT controller pull", "T3 qualification"],
+        provenance: "routes/telemetry_receipts.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Inbound-only pull; 404 when collect-consent is OFF and 403 when transmit-consent is OFF."],
+    },
+    ApiCompatibilityRouteEntry {
+        method: "GET", path: "/api/telemetry/export-pack", support: "implemented", mutates: false,
+        compatibility: &["DCENT dashboard", "T3 qualification"],
+        provenance: "routes/telemetry_receipts.rs router merged in rest::build_router",
+        unsupported_fields: &[],
+        limitations: &["Read-only operator-pulled signed evidence pack; zero unsolicited outbound sockets."],
     },
 ];
 
@@ -4924,6 +5166,9 @@ const CONFIG_IMPORT_ALLOWED_SECTIONS: &[&str] = &[
     "hashboard",
     "stratum_proxy",
     "bridge",
+    // W9-D3: settings backups must round-trip the telemetry consent section
+    // (validated fail-closed by `validate_telemetry_table` before merge).
+    "telemetry",
 ];
 
 /// Read a TOML value as i64, accepting integers or whole-number floats.
@@ -4993,6 +5238,9 @@ fn redact_wallets_and_credential_urls(table: &mut toml::Table) {
             Some(toml::Value::String(s)) if !s.is_empty() => {
                 if WALLET_ADDRESS_KEYS.contains(&key.as_str()) {
                     *s = SECRET_REDACTION_PLACEHOLDER.to_string();
+                } else if key == "broker" {
+                    let sanitized = dcentrald_stratum::pool_api::sanitize_pool_url(s);
+                    *s = mqtt_broker_display(&sanitized);
                 } else if key_is_credential_url(&key) {
                     // Strip ONLY inline `user:pass@` credentials; a clean URL is
                     // left byte-for-byte so the export round-trips verbatim.
@@ -5042,6 +5290,7 @@ fn build_config_export() -> std::result::Result<serde_json::Value, String> {
         "notes": [
             "Full effective daemon config. All secrets (passwords/tokens/keys) and operator wallet/payout addresses (worker/fallback_worker/coinbase_output_address) are replaced with the redaction placeholder; credential URLs keep only their host (any inline user:pass@ is stripped).",
             "NOT a complete copy: these redacted values are NOT in the export. Re-importing onto the SAME unit restores them keep-existing (the placeholder is replaced from the running config). Restoring onto a DIFFERENT or wiped unit DROPS them — secrets, worker/payout addresses, and any credential URLs must be re-entered there.",
+            "MQTT broker passwords can be reused only for the same endpoint, TLS mode and username. On a wiped unit, re-enter the credentials and enable publishing after import.",
             "Re-import via POST /api/config/import. Import MERGES the uploaded sections onto the current config: sections you omit are preserved, and placeholder values are kept-existing so a round-trip never overwrites a stored secret with the mask.",
         ],
     }))
@@ -5067,536 +5316,11 @@ async fn get_config_export(State(state): State<Arc<AppState>>) -> impl IntoRespo
     }
 }
 
-/// Body for `POST /api/config/import`: a full daemon config as a TOML document
-/// (exactly the `config_toml` field produced by `GET /api/config/export`).
-#[derive(Debug, Deserialize)]
-struct ConfigImportPayload {
-    config_toml: String,
-}
+mod config_backup;
+use config_backup::*;
 
-/// Top-level sections present in the imported table that are NOT in the import
-/// allowlist (would crash-loop the deny-unknown-fields daemon at restart).
-fn disallowed_import_sections(table: &toml::Table) -> Vec<String> {
-    table
-        .keys()
-        .filter(|k| !CONFIG_IMPORT_ALLOWED_SECTIONS.contains(&k.as_str()))
-        .cloned()
-        .collect()
-}
-
-fn validate_mining_write(table: &toml::Table) -> std::result::Result<(), String> {
-    let Some(mining) = table.get("mining").and_then(|v| v.as_table()) else {
-        return Ok(());
-    };
-    const MINING_VOLTAGE_MV_MIN: i64 = 5000;
-    const MINING_VOLTAGE_MV_MAX: i64 = 20000;
-    const MINING_FREQ_MHZ_MIN: i64 = 50;
-    const MINING_FREQ_MHZ_MAX: i64 = 1200;
-    if let Some(mv) = mining.get("voltage_mv").and_then(toml_value_as_i64) {
-        if mv > 0 && !(MINING_VOLTAGE_MV_MIN..=MINING_VOLTAGE_MV_MAX).contains(&mv) {
-            return Err(format!(
-                "mining.voltage_mv {} out of range. Valid: {}-{} mV.",
-                mv, MINING_VOLTAGE_MV_MIN, MINING_VOLTAGE_MV_MAX
-            ));
-        }
-        const MINING_VOLTAGE_MV_AM2_CEILING: i64 = 14_500;
-        if mv > MINING_VOLTAGE_MV_AM2_CEILING {
-            return Err(format!(
-                "mining.voltage_mv ({}) exceeds the {} mV am2 chip-rail ceiling. An \
-                 imported config cannot safely know the target platform; the am2 \
-                 beta-gate hardware refuses any chip-rail above {} mV (risk of dsPIC \
-                 corruption / EEPROM damage - see .74 hb2 incident 2026-04-29). \
-                 Reduce mining.voltage_mv to <= {}.",
-                mv,
-                MINING_VOLTAGE_MV_AM2_CEILING,
-                MINING_VOLTAGE_MV_AM2_CEILING,
-                MINING_VOLTAGE_MV_AM2_CEILING
-            ));
-        }
-    }
-    if let Some(freq) = mining.get("frequency_mhz").and_then(toml_value_as_i64) {
-        if freq > 0 && !(MINING_FREQ_MHZ_MIN..=MINING_FREQ_MHZ_MAX).contains(&freq) {
-            return Err(format!(
-                "mining.frequency_mhz {} out of range. Valid: {}-{} MHz.",
-                freq, MINING_FREQ_MHZ_MIN, MINING_FREQ_MHZ_MAX
-            ));
-        }
-    }
-    if let Some(0) = mining.get("serial_chip_count").and_then(toml_value_as_i64) {
-        return Err(
-            "mining.serial_chip_count must be >= 1 (0 chips is not a valid chain geometry; \
-             it divide-by-zero panics chain address assignment at init)"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// Sanity-bounds validation mirroring the platform-independent subset of
-/// `dcentrald::config::DcentraldConfig::validate()`.
-///
-/// We CANNOT call `DcentraldConfig::validate()` here: the daemon crate
-/// (`dcentrald`) depends on `dcentrald-api`, not the reverse, so importing the
-/// validator would be a dependency cycle. This replicates the validator's
-/// platform-independent, security-relevant checks so an obviously-bad value is
-/// rejected BEFORE it is persisted to `/data` (the full validator still runs on
-/// the next daemon start, but it REJECTS rather than clamps — persisting a bad
-/// value would risk a start-time crash-loop). Each check is defensive: it only
-/// fires when the key is present and parseable.
-fn validate_imported_config_table(table: &toml::Table) -> std::result::Result<(), String> {
-    cgminer_settings::validate(table)?;
-    if let Some(thermal) = table.get("thermal").and_then(|v| v.as_table()) {
-        let target = thermal.get("target_temp_c").and_then(toml_value_as_i64);
-        let hot = thermal.get("hot_temp_c").and_then(toml_value_as_i64);
-        let dangerous = thermal.get("dangerous_temp_c").and_then(toml_value_as_i64);
-        if let (Some(t), Some(h)) = (target, hot) {
-            if t >= h {
-                return Err(format!(
-                    "thermal.target_temp_c ({}) must be less than thermal.hot_temp_c ({})",
-                    t, h
-                ));
-            }
-        }
-        if let (Some(h), Some(d)) = (hot, dangerous) {
-            if h >= d {
-                return Err(format!(
-                    "thermal.hot_temp_c ({}) must be less than thermal.dangerous_temp_c ({})",
-                    h, d
-                ));
-            }
-        }
-        if let Some(d) = dangerous {
-            if d > 90 {
-                return Err(format!(
-                    "thermal.dangerous_temp_c ({}) must be <= 90 (residential safety limit)",
-                    d
-                ));
-            }
-        }
-        // FIX 3: thermal.pid_interval_s feeds Duration::from_secs_f32 on the PID
-        // loop (config.rs validate() ~:1075). A non-finite/overflowing value
-        // PANICS (panic=abort → daemon aborts with boards powered); <=0 or >60 s
-        // defeats thermal cadence. Reject before persist so the daemon can't
-        // crash-loop at the next start. Default is 5.0.
-        if let Some(pid) = thermal.get("pid_interval_s").and_then(toml_value_as_f64) {
-            if !pid.is_finite() || pid <= 0.0 || pid > 60.0 {
-                return Err(format!(
-                    "thermal.pid_interval_s ({}) must be finite and in (0, 60] s — a \
-                     non-finite/<=0/too-large value panics or defeats the thermal PID \
-                     loop (config.rs validate()). Default is 5.0.",
-                    pid
-                ));
-            }
-        }
-    }
-    if let Some(o) = table
-        .get("mode")
-        .and_then(|v| v.as_table())
-        .and_then(|m| m.get("hacker"))
-        .and_then(|v| v.as_table())
-        .and_then(|h| h.get("dangerous_temp_override"))
-        .and_then(toml_value_as_i64)
-    {
-        if o > 90 {
-            return Err(format!(
-                "mode.hacker.dangerous_temp_override ({}) must be <= 90 (residential safety limit)",
-                o
-            ));
-        }
-    }
-    // FIX 3: mode.active gates the quiet/home thermal posture but is coerced to
-    // Standard by every consumer's `_ =>` arm (config.rs validate() ~:1098), so a
-    // typo silently discards operator intent. Reject anything outside the known
-    // set before persist. ("mining" is the autotuner alias for standard.)
-    if let Some(active) = table
-        .get("mode")
-        .and_then(|v| v.as_table())
-        .and_then(|m| m.get("active"))
-        .and_then(|v| v.as_str())
-    {
-        let normalized = active.trim().to_ascii_lowercase();
-        if !matches!(
-            normalized.as_str(),
-            "home" | "standard" | "hacker" | "mining"
-        ) {
-            return Err(format!(
-                "mode.active ('{}') is not a known mode — expected one of \
-                 home | standard | hacker (alias: mining). An unknown value is \
-                 silently coerced to Standard, discarding operator intent on the \
-                 field that gates the quiet/home thermal posture.",
-                active
-            ));
-        }
-    }
-    if let Some(http_bind) = table
-        .get("api")
-        .and_then(|v| v.as_table())
-        .and_then(|api| api.get("http_bind"))
-        .and_then(|v| v.as_str())
-    {
-        if http_bind.parse::<std::net::IpAddr>().is_err() {
-            return Err(format!(
-                "api.http_bind ('{}') must be an IP address such as 0.0.0.0, 127.0.0.1, or ::",
-                http_bind
-            ));
-        }
-    }
-    if let Some(donation) = table.get("donation").and_then(|v| v.as_table()) {
-        if let Some(p) = donation.get("percent").and_then(toml_value_as_f64) {
-            if !(0.0..=5.0).contains(&p) {
-                return Err(format!(
-                    "donation.percent ({}) must be between 0.0 and 5.0",
-                    p
-                ));
-            }
-        }
-        if let Some(c) = donation.get("cycle_duration_s").and_then(toml_value_as_i64) {
-            if !(60..=86400).contains(&c) {
-                return Err(format!(
-                    "donation.cycle_duration_s ({}) must be between 60 and 86400",
-                    c
-                ));
-            }
-        }
-    }
-    if let Some(power) = table.get("power").and_then(|v| v.as_table()) {
-        let target = power.get("target_watts").and_then(toml_value_as_i64);
-        let max = power.get("max_watts").and_then(toml_value_as_i64);
-        if let (Some(t), Some(m)) = (target, max) {
-            if t > m {
-                return Err(format!(
-                    "power.target_watts ({}) cannot exceed power.max_watts ({})",
-                    t, m
-                ));
-            }
-        }
-        if let Some(v) = power
-            .get("psu_override")
-            .and_then(|v| v.as_table())
-            .and_then(|o| o.get("voltage_v"))
-            .and_then(toml_value_as_f64)
-        {
-            if v <= 5.0 || v > 20.0 {
-                return Err(format!(
-                    "power.psu_override.voltage_v ({:.2}) is outside the sane PSU rail range (5.0-20.0 V)",
-                    v
-                ));
-            }
-        }
-    }
-    if let Some(mining) = table.get("mining").and_then(|v| v.as_table()) {
-        const MINING_VOLTAGE_MV_MIN: i64 = 5000;
-        const MINING_VOLTAGE_MV_MAX: i64 = 20000;
-        const MINING_FREQ_MHZ_MIN: i64 = 50;
-        const MINING_FREQ_MHZ_MAX: i64 = 1200;
-        if let Some(mv) = mining.get("voltage_mv").and_then(toml_value_as_i64) {
-            if mv > 0 && !(MINING_VOLTAGE_MV_MIN..=MINING_VOLTAGE_MV_MAX).contains(&mv) {
-                return Err(format!(
-                    "mining.voltage_mv {} out of range. Valid: {}-{} mV.",
-                    mv, MINING_VOLTAGE_MV_MIN, MINING_VOLTAGE_MV_MAX
-                ));
-            }
-            // FIX 3: the am2 beta-gate hardware refuses any chip-rail target above
-            // 14_500 mV (config.rs validate() ~:990 — the .74 hb2 EEPROM corruption
-            // envelope). An imported config CANNOT safely know the target platform,
-            // so reject >14_500 UNCONDITIONALLY before persist; otherwise the
-            // daemon's platform-aware validate() would crash-loop an am2 unit at the
-            // next start. This is stricter than the generic 5000-20000 envelope
-            // above and applies regardless of detected platform.
-            const MINING_VOLTAGE_MV_AM2_CEILING: i64 = 14_500;
-            if mv > MINING_VOLTAGE_MV_AM2_CEILING {
-                return Err(format!(
-                    "mining.voltage_mv ({}) exceeds the {} mV am2 chip-rail ceiling. An \
-                     imported config cannot safely know the target platform; the am2 \
-                     beta-gate hardware refuses any chip-rail above {} mV (risk of dsPIC \
-                     corruption / EEPROM damage — see .74 hb2 incident 2026-04-29). \
-                     Reduce mining.voltage_mv to <= {}.",
-                    mv,
-                    MINING_VOLTAGE_MV_AM2_CEILING,
-                    MINING_VOLTAGE_MV_AM2_CEILING,
-                    MINING_VOLTAGE_MV_AM2_CEILING
-                ));
-            }
-        }
-        if let Some(freq) = mining.get("frequency_mhz").and_then(toml_value_as_i64) {
-            if freq > 0 && !(MINING_FREQ_MHZ_MIN..=MINING_FREQ_MHZ_MAX).contains(&freq) {
-                return Err(format!(
-                    "mining.frequency_mhz {} out of range. Valid: {}-{} MHz.",
-                    freq, MINING_FREQ_MHZ_MIN, MINING_FREQ_MHZ_MAX
-                ));
-            }
-        }
-        if let Some(0) = mining.get("serial_chip_count").and_then(toml_value_as_i64) {
-            return Err(
-                "mining.serial_chip_count must be >= 1 (0 chips is not a valid chain geometry; \
-                 it divide-by-zero panics chain address assignment at init)"
-                    .to_string(),
-            );
-        }
-    }
-    // FIX 3: watchdog cadence sanity (config.rs validate() ~:1118-1142). The
-    // kicker period is fed verbatim into tokio::time::interval, which PANICS on a
-    // zero period (panic=abort → daemon aborts right after the hardware watchdog
-    // is armed → the SoC auto-reboots once timeout_s elapses). A kick interval at
-    // or above the timeout means even a healthy daemon can't kick in time, so the
-    // SoC reboots a working unit. Only enforced when the watchdog is (or defaults
-    // to) enabled — WatchdogConfig::enabled defaults to true (config.rs:5203), so
-    // a present [watchdog] section that omits `enabled` is treated as enabled.
-    if let Some(watchdog) = table.get("watchdog").and_then(|v| v.as_table()) {
-        let enabled = watchdog
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if enabled {
-            let kick = watchdog.get("kick_interval_s").and_then(toml_value_as_i64);
-            let timeout = watchdog.get("timeout_s").and_then(toml_value_as_i64);
-            if let Some(k) = kick {
-                if k <= 0 {
-                    return Err(format!(
-                        "watchdog.kick_interval_s ({}) must be > 0 when watchdog.enabled is \
-                         true — a zero/negative kick interval panics the watchdog kicker \
-                         (tokio::time::interval rejects a zero period), which on a \
-                         panic=abort build aborts the daemon right after the hardware \
-                         watchdog is armed. Default is 5.",
-                        k
-                    ));
-                }
-                if let Some(t) = timeout {
-                    if k >= t {
-                        return Err(format!(
-                            "watchdog.kick_interval_s ({}) must be less than watchdog.timeout_s \
-                             ({}) — a kick interval at or above the hardware timeout means even a \
-                             healthy daemon cannot kick before the watchdog fires, so the SoC \
-                             reboots a working unit. Default is kick=5 / timeout=30.",
-                            k, t
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// COMP-1 keep-existing: a re-imported export carries the redaction placeholder
-/// for every secret AND for the wallet/payout addresses that FIX 1 masks
-/// (`worker`, `fallback_worker`, `coinbase_output_address`). Restore each from
-/// the current stored config so we NEVER persist the literal mask and never
-/// clobber a real secret. A placeholder with no current counterpart is dropped.
-///
-/// FIX 2 (2026-06-20): this resolver is intentionally key-AGNOSTIC — it restores
-/// ANY string value that equals the placeholder, matched to the current config by
-/// its exact structural position (same nested table / same array index / same key
-/// name). That inherently mirrors FIX 1's generalized key set (the masked
-/// wallet/secret keys are all placeholders, restored by position) PLUS every
-/// `key_is_secret` key, with no per-key list to drift out of sync. Credential
-/// URLs are NOT placeholders after export (FIX 1 sanitizes them — only the inline
-/// `user:pass@` is stripped and the clean host round-trips verbatim), so they are
-/// left untouched here; their stripped credentials are not restorable and must be
-/// re-entered (a placeholder a caller DOES put on a `url`/`*_url`/`broker` key is
-/// still honoured by the generic restore below).
-fn resolve_import_redaction_placeholders(imported: &mut toml::Table, current: &toml::Table) {
-    let keys: Vec<String> = imported.keys().cloned().collect();
-    let mut remove_keys: Vec<String> = Vec::new();
-    for key in keys {
-        let current_val = current.get(&key);
-        match imported.get_mut(&key) {
-            Some(toml::Value::String(s)) if s.as_str() == SECRET_REDACTION_PLACEHOLDER => {
-                match current_val.and_then(|v| v.as_str()) {
-                    Some(existing) => *s = existing.to_string(),
-                    None => remove_keys.push(key.clone()),
-                }
-            }
-            Some(toml::Value::Table(inner)) => {
-                if let Some(cur_inner) = current_val.and_then(|v| v.as_table()) {
-                    resolve_import_redaction_placeholders(inner, cur_inner);
-                } else {
-                    drop_placeholder_strings(inner);
-                }
-            }
-            Some(toml::Value::Array(items)) => {
-                let cur_items = current_val.and_then(|v| v.as_array());
-                for (idx, item) in items.iter_mut().enumerate() {
-                    if let toml::Value::Table(inner) = item {
-                        match cur_items
-                            .and_then(|arr| arr.get(idx))
-                            .and_then(|v| v.as_table())
-                        {
-                            Some(cur_inner) => {
-                                resolve_import_redaction_placeholders(inner, cur_inner)
-                            }
-                            None => drop_placeholder_strings(inner),
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for key in &remove_keys {
-        imported.remove(key);
-    }
-}
-
-/// Remove any string value equal to the redaction placeholder (used when an
-/// imported section has no counterpart in the current config — there is nothing
-/// to keep-existing from, so the mask must never be persisted as a real value).
-fn drop_placeholder_strings(table: &mut toml::Table) {
-    let keys: Vec<String> = table.keys().cloned().collect();
-    let mut remove_keys: Vec<String> = Vec::new();
-    for key in keys {
-        match table.get_mut(&key) {
-            Some(toml::Value::String(s)) if s.as_str() == SECRET_REDACTION_PLACEHOLDER => {
-                remove_keys.push(key.clone())
-            }
-            Some(toml::Value::Table(inner)) => drop_placeholder_strings(inner),
-            Some(toml::Value::Array(items)) => {
-                for item in items.iter_mut() {
-                    if let toml::Value::Table(inner) = item {
-                        drop_placeholder_strings(inner);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for key in &remove_keys {
-        table.remove(key);
-    }
-}
-
-/// Outcome of a successful [`apply_config_import`]: which top-level sections were
-/// overlaid from the upload (`applied`) and which existing sections the merge
-/// preserved because the upload omitted them (`preserved`). Both sorted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConfigImportOutcome {
-    applied: Vec<String>,
-    preserved: Vec<String>,
-}
-
-/// FIX 4 / SW-13 section-preservation merge: overlay each top-level section
-/// present in `imported` onto a clone of `current`, preserving every current
-/// section the upload omitted. A wholesale persist of `imported` alone would
-/// silently DROP every unmentioned section (data loss) — this is the same
-/// read-modify-write section-preservation invariant the rest of this file's
-/// config writers use. Overlay is at top-level-section granularity (an imported
-/// section REPLACES the corresponding current section; that mirrors the
-/// full-section export and matches operator expectations). Pure → host-testable.
-/// Returns `(merged_table, applied_sorted, preserved_sorted)`.
-fn merge_imported_config_sections(
-    current: &toml::Table,
-    imported: &toml::Table,
-) -> (toml::Table, Vec<String>, Vec<String>) {
-    let mut merged = current.clone();
-    let mut applied: Vec<String> = Vec::with_capacity(imported.len());
-    for (key, value) in imported.iter() {
-        merged.insert(key.clone(), value.clone());
-        applied.push(key.clone());
-    }
-    let mut preserved: Vec<String> = current
-        .keys()
-        .filter(|k| !imported.contains_key(k.as_str()))
-        .cloned()
-        .collect();
-    applied.sort();
-    preserved.sort();
-    (merged, applied, preserved)
-}
-
-/// Parse + validate (fail-closed) + keep-existing-resolve + MERGE onto the current
-/// effective config + atomically persist an imported config. Returns which
-/// top-level sections were applied and which existing ones were preserved.
-fn apply_config_import(
-    config_toml: &str,
-) -> std::result::Result<ConfigImportOutcome, ConfigPersistenceError> {
-    // 1. Parse — fail closed on malformed TOML.
-    let mut imported: toml::Table = toml::from_str(config_toml)
-        .map_err(|e| ConfigPersistenceError::bad_request(format!("Invalid config TOML: {}", e)))?;
-
-    // 2. Reject unknown top-level sections (daemon deny_unknown_fields → restart
-    //    crash-loop). Fail closed.
-    let unknown = disallowed_import_sections(&imported);
-    if !unknown.is_empty() {
-        return Err(ConfigPersistenceError::bad_request(format!(
-            "Disallowed config sections: {}. Allowed: {}",
-            unknown.join(", "),
-            CONFIG_IMPORT_ALLOWED_SECTIONS.join(", "),
-        )));
-    }
-
-    // 3. Sanity-bounds validation (mirror of DcentraldConfig::validate()). Fail
-    //    closed before any write.
-    validate_imported_config_table(&imported).map_err(ConfigPersistenceError::bad_request)?;
-
-    // 4. Keep-existing: resolve redaction placeholders against the current config
-    //    so a re-imported export never overwrites a real secret with the mask.
-    // RELIAB-2b: hold the config-write lock across load→merge→write so a
-    // concurrent config writer can't interleave and cause a lost update. This is
-    // a synchronous fn — the guard drops on return, never across an `.await`.
-    let _cfg_write_guard = crate::atomic_io::config_write_lock();
-    let current = load_config_table_for_write().unwrap_or_default();
-    resolve_import_redaction_placeholders(&mut imported, &current);
-
-    // 5. FIX 4: MERGE the uploaded sections onto the current effective config so
-    //    sections the upload omitted are PRESERVED (a wholesale persist of the
-    //    upload would drop them — SW-13 section-preservation invariant).
-    let (mut merged, applied, preserved) = merge_imported_config_sections(&current, &imported);
-
-    // 6. Stamp schema + persist atomically via the canonical write path.
-    migrate_config_schema(&mut merged);
-    let config_path = get_writable_config_path();
-    if let Some(parent) = std::path::Path::new(config_path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ConfigPersistenceError::from_io("Failed to create config directory", e))?;
-    }
-    let output = toml::to_string_pretty(&merged).map_err(|e| {
-        ConfigPersistenceError::bad_request(format!("Failed to serialize config: {}", e))
-    })?;
-    atomic_write(config_path, output)
-        .map_err(|e| ConfigPersistenceError::from_io("Failed to write config", e))?;
-
-    Ok(ConfigImportOutcome { applied, preserved })
-}
-
-/// POST /api/config/import — validate (fail-closed) then atomically persist an
-/// exported config. Restart required to apply (COMP-1, LuxOS/Braiins parity).
-async fn post_config_import(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<ConfigImportPayload>,
-) -> Response {
-    if let Err(response) = require_antminer_runtime_capability(
-        &state,
-        RuntimeCapability::ConfigRw,
-        "/api/config/import",
-    ) {
-        return response;
-    }
-
-    match apply_config_import(&body.config_toml) {
-        Ok(outcome) => {
-            push_rest_audit_free(
-                &state,
-                "config_import",
-                format!(
-                    "Config imported and validated ({} sections applied, {} preserved, restart required)",
-                    outcome.applied.len(),
-                    outcome.preserved.len()
-                ),
-            );
-            Json(serde_json::json!({
-                "status": "ok",
-                "restart_required": true,
-                "message": "Configuration imported, value-validated, and merged onto the current config (omitted sections preserved). Restart dcentrald to apply. NOTE: unknown/typo'd NESTED keys are only fully checked at the next daemon start — if one is present the daemon parks in management-only mode (mining disabled, config NOT lost) until corrected.",
-                "applied_sections": outcome.applied,
-                "preserved_sections": outcome.preserved,
-                // Back-compat alias: `sections` mirrors the applied list.
-                "sections": outcome.applied,
-            }))
-            .into_response()
-        }
-        Err(error) => error.into_response(),
-    }
-}
+const ALLOWED_PSU_MODELS: &[&str] = &["APW3", "APW7", "APW9", "APW12", "custom"];
+const ALLOWED_PSU_HARDWARE_VARIANTS: &[&str] = &["loki", "bare-apw3", "stock-apw12"];
 
 fn build_api_compatibility_manifest_response() -> ApiCompatibilityManifestResponse {
     ApiCompatibilityManifestResponse {
@@ -5751,6 +5475,19 @@ pub(crate) fn write_toml_section(
     // RELIAB-2b: serialize the whole load→modify→write so a concurrent config
     // writer can't interleave and drop this section's change (lost update).
     let _cfg_write_guard = crate::atomic_io::config_write_lock();
+    write_toml_section_locked(section, entries)
+}
+
+/// The load→modify→publish body of [`write_toml_section`] for a caller that
+/// ALREADY holds `atomic_io::config_write_lock()` (ADV-S18-04: routes that
+/// read a guard value and then persist must run both under ONE lock
+/// acquisition — the mutex is non-reentrant, so such callers must not go
+/// through the locking wrapper). Every other caller: use
+/// [`write_toml_section`].
+pub(crate) fn write_toml_section_locked(
+    section: &str,
+    entries: &[(&str, toml::Value)],
+) -> std::result::Result<(), String> {
     let config_path = get_writable_config_path();
     let mut table = load_config_table_for_write()?;
 
@@ -5762,10 +5499,9 @@ pub(crate) fn write_toml_section(
     let sec = table
         .entry(section.to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if let toml::Value::Table(ref mut sec_table) = sec {
-        for (key, value) in entries {
-            sec_table.insert(key.to_string(), value.clone());
-        }
+    let sec_table = sec.as_table_mut().ok_or_else(|| format!("[{section}] is not a TOML table"))?;
+    for (key, value) in entries {
+        sec_table.insert(key.to_string(), value.clone());
     }
 
     let output =
@@ -5859,6 +5595,7 @@ struct MqttConfigResponse {
     password: String,
     publish_interval_s: u16,
     restart_required: bool,
+    tls_supported: bool,
     runtime_message: String,
 }
 
@@ -5867,7 +5604,7 @@ impl Default for MqttConfigPayload {
         Self {
             enabled: false,
             broker: "mqtt://localhost:1883".to_string(),
-            topic_prefix: "dcentrald".to_string(),
+            topic_prefix: String::new(),
             discovery: true,
             username: String::new(),
             password: String::new(),
@@ -6019,7 +5756,7 @@ fn webhook_config_response(config: WebhookConfigPayload) -> WebhookConfigRespons
 }
 
 fn mqtt_runtime_message() -> String {
-    "MQTT settings are saved to dcentrald.toml immediately. The running daemon polls for [mqtt] changes and restarts the lightweight publisher task within a few seconds.".to_string()
+    "MQTT settings are saved in dcentrald.toml. Some daemon modes require a restart to apply them.".to_string()
 }
 
 fn read_mqtt_config(table: &toml::Table) -> MqttConfigPayload {
@@ -6070,7 +5807,7 @@ fn read_mqtt_config(table: &toml::Table) -> MqttConfigPayload {
 fn mqtt_config_response(config: MqttConfigPayload) -> MqttConfigResponse {
     MqttConfigResponse {
         enabled: config.enabled,
-        broker: config.broker,
+        broker: mqtt_broker_display(&config.broker),
         topic_prefix: config.topic_prefix,
         discovery: config.discovery,
         username: config.username,
@@ -6083,33 +5820,32 @@ fn mqtt_config_response(config: MqttConfigPayload) -> MqttConfigResponse {
         password: redact_password(&config.password),
         publish_interval_s: config.publish_interval_s,
         restart_required: false,
+        tls_supported: cfg!(feature = "mqtt-tls"),
         runtime_message: mqtt_runtime_message(),
     }
 }
 
 fn validate_mqtt_config(config: &MqttConfigPayload) -> std::result::Result<(), String> {
-    if config.enabled {
-        if config.broker.trim().is_empty() {
-            return Err("MQTT broker is required when MQTT publishing is enabled".to_string());
-        }
-        if config.topic_prefix.trim().is_empty() {
-            return Err(
-                "MQTT topic prefix is required when MQTT publishing is enabled".to_string(),
-            );
-        }
+    if config.enabled && config.broker.trim().is_empty() {
+        return Err("MQTT broker is required when MQTT publishing is enabled".to_string());
     }
 
     if !config.broker.trim().is_empty() {
         crate::mqtt::parse_broker_url(&config.broker)
             .map_err(|error| format!("Invalid MQTT broker: {}", error))?;
+        if config.enabled
+            && crate::mqtt::broker_url_requires_tls(&config.broker)
+            && !cfg!(feature = "mqtt-tls")
+        {
+            return Err("This firmware build does not support MQTT TLS".to_string());
+        }
+    }
+    if config.topic_prefix.contains(['+', '#', '\0']) {
+        return Err("MQTT topic prefix must be a literal topic without wildcards".to_string());
     }
 
-    if config.publish_interval_s == 0 {
-        return Err("MQTT publish interval must be at least 1 second".to_string());
-    }
-    if config.publish_interval_s > 3600 {
-        return Err("MQTT publish interval must be 3600 seconds or less".to_string());
-    }
+    crate::mqtt::validate_publish_interval(config.publish_interval_s)
+        .map_err(|error| error.to_string())?;
 
     let username_set = !config.username.trim().is_empty();
     let password_set = !config.password.is_empty();
@@ -6122,34 +5858,75 @@ fn validate_mqtt_config(config: &MqttConfigPayload) -> std::result::Result<(), S
     Ok(())
 }
 
-/// MQTT-1: resolve a kept (masked) MQTT password against the stored config.
-///
-/// The GET response ([`mqtt_config_response`]) masks `mqtt.password` to
-/// [`SECRET_REDACTION_PLACEHOLDER`]. A dashboard "Test connection" round-trip
-/// that didn't change the password re-POSTs that placeholder. Running the broker
-/// test with the literal mask would test the wrong credential (the string
-/// `"<redacted>"`) instead of the real saved secret. Resolve the placeholder
-/// back to the stored value so the test exercises the actual credentials; any
-/// other value (including empty) is used verbatim. Mirrors
-/// [`persist_mqtt_config`]'s keep-existing-on-redaction handling.
-fn resolve_mqtt_test_password(submitted: &str, stored_table: &toml::Table) -> String {
-    if submitted == SECRET_REDACTION_PLACEHOLDER {
-        read_mqtt_config(stored_table).password
-    } else {
-        submitted.to_string()
-    }
+fn mqtt_broker_display(broker: &str) -> String {
+    crate::mqtt::broker_address_for_display(broker)
+        .unwrap_or_default()
+        .to_owned()
 }
 
-fn persist_mqtt_config(config: &MqttConfigPayload) -> std::result::Result<(), String> {
+fn resolve_mqtt_password(
+    submitted: &MqttConfigPayload,
+    stored_table: &toml::Table,
+) -> std::result::Result<String, String> {
+    if submitted.password != SECRET_REDACTION_PLACEHOLDER {
+        return Ok(submitted.password.clone());
+    }
+    let stored = read_mqtt_config(stored_table);
+    let submitted_endpoint = crate::mqtt::parse_broker_url(&submitted.broker).ok();
+    let stored_endpoint = crate::mqtt::parse_broker_url(&stored.broker).ok();
+    if submitted_endpoint.is_some()
+        && submitted_endpoint == stored_endpoint
+        && crate::mqtt::broker_url_requires_tls(&submitted.broker)
+            == crate::mqtt::broker_url_requires_tls(&stored.broker)
+        && submitted.username == stored.username
+        && !stored.password.is_empty()
+        && stored.password != SECRET_REDACTION_PLACEHOLDER
+    {
+        return Ok(stored.password);
+    }
+    Err("Enter the broker password for this address and username".to_string())
+}
+
+fn resolve_imported_mqtt_config(
+    imported: &mut toml::Table,
+    current: &toml::Table,
+) -> Result<(), String> {
+    if let Some(section) = imported.get("mqtt") {
+        if !section.is_table() {
+            return Err("[mqtt] is not a TOML table".to_owned());
+        }
+        if let Some(interval) = section.get("publish_interval_s") {
+            let interval = interval.as_integer().and_then(|value| u16::try_from(value).ok())
+                .ok_or_else(|| "MQTT publish interval must be an integer between 1 and 3600".to_owned())?;
+            crate::mqtt::validate_publish_interval(interval).map_err(|error| error.to_string())?;
+        }
+        let mut mqtt = read_mqtt_config(imported);
+        mqtt.password = resolve_mqtt_password(&mqtt, current)?;
+        validate_mqtt_config(&mqtt)?;
+        if let Some(section) = imported.get_mut("mqtt").and_then(toml::Value::as_table_mut) {
+            if !mqtt.password.is_empty() {
+                section.insert("password".into(), toml::Value::String(mqtt.password));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn persist_mqtt_config(
+    config: &MqttConfigPayload,
+) -> std::result::Result<(), (StatusCode, String)> {
     // RELIAB-2b: serialize the whole load→modify→write so a concurrent config
     // writer can't interleave and drop this section's change (lost update).
     let _cfg_write_guard = crate::atomic_io::config_write_lock();
     let config_path = get_writable_config_path();
-    let mut table = load_config_table_for_write()?;
+    let storage_error = |message| (StatusCode::INTERNAL_SERVER_ERROR, message);
+    let mut table = load_config_table_for_write().map_err(storage_error)?;
+    let password = resolve_mqtt_password(config, &table)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
 
     if let Some(parent) = std::path::Path::new(config_path).parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create config directory: {}", e))?;
+            .map_err(|e| storage_error(format!("Failed to create config directory: {}", e)))?;
     }
 
     let mqtt = table
@@ -6157,7 +5934,7 @@ fn persist_mqtt_config(config: &MqttConfigPayload) -> std::result::Result<(), St
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
     let mqtt_table = mqtt
         .as_table_mut()
-        .ok_or_else(|| "[mqtt] is not a TOML table".to_string())?;
+        .ok_or_else(|| storage_error("[mqtt] is not a TOML table".to_string()))?;
 
     mqtt_table.insert("enabled".to_string(), toml::Value::Boolean(config.enabled));
     mqtt_table.insert(
@@ -6186,26 +5963,16 @@ fn persist_mqtt_config(config: &MqttConfigPayload) -> std::result::Result<(), St
         );
     }
 
-    // Keep-existing-on-redaction (W20 SEC): the GET response masks the stored
-    // password to SECRET_REDACTION_PLACEHOLDER, so a dashboard round-trip that
-    // didn't change it re-POSTs the placeholder. Treat the placeholder as
-    // "leave the stored password untouched" (the loaded table already holds
-    // the real value) rather than overwriting the secret with its mask. An
-    // empty value still clears; any other value still sets.
-    if config.password == SECRET_REDACTION_PLACEHOLDER {
-        // keep whatever the loaded config table already holds for [mqtt].password
-    } else if config.password.is_empty() {
+    if password.is_empty() {
         mqtt_table.remove("password");
     } else {
-        mqtt_table.insert(
-            "password".to_string(),
-            toml::Value::String(config.password.clone()),
-        );
+        mqtt_table.insert("password".to_string(), toml::Value::String(password));
     }
 
-    let output =
-        toml::to_string_pretty(&table).map_err(|e| format!("Failed to serialize config: {}", e))?;
-    atomic_write(config_path, output).map_err(|e| format!("Failed to write config: {}", e))?;
+    let output = toml::to_string_pretty(&table)
+        .map_err(|e| storage_error(format!("Failed to serialize config: {}", e)))?;
+    atomic_write(config_path, output)
+        .map_err(|e| storage_error(format!("Failed to write config: {}", e)))?;
     Ok(())
 }
 
@@ -6372,11 +6139,20 @@ pub fn build_router() -> Router<Arc<AppState>> {
         )
         .route("/api/thermal/posture", get(get_thermal_posture))
         .route("/api/thermal/supervisor", get(get_thermal_supervisor))
+        // Round-5 lane L-O §4.2: the hydro owner's operator-reset surface
+        // (acknowledged-physical-verification body; token minted only in
+        // the thermal task's operator path).
+        .route("/api/thermal/hydro/reset", post(post_thermal_hydro_reset))
         .route("/api/fleet/miners", get(get_fleet_miners))
         .route("/api/fleet/discover", post(post_fleet_discover))
         .route("/api/fleet/pool-stats", get(get_fleet_pool_stats))
-        .route("/api/pools", get(get_pools).post(post_pools))
+        .route("/api/pools", get(get_pools).post(post_pools).put(put_pools))
         .route("/api/pools/test", post(post_pools_test))
+        .route("/api/diagnostics/errors", get(get_diagnostics_errors))
+        .route("/api/chains/:id/eeprom.csv", get(get_chain_eeprom_csv))
+        .route("/api/command", get(get_cgminer_http_command))
+        .route("/api/logs/stream", get(get_logs_stream))
+        .route("/api/openapi.json", get(get_openapi_spec))
         .route("/api/config", get(get_config).post(post_config))
         .route(
             "/api/config/donation",
@@ -6522,6 +6298,7 @@ pub fn build_router() -> Router<Arc<AppState>> {
         .route("/api/home/target", post(post_home_target))
         .route("/api/home/presets", get(get_home_presets))
         .route("/api/home/room-temp", post(post_home_room_temp))
+        .route("/api/home/room-target", post(post_home_room_target))
         .route("/api/home/history", get(get_home_history))
         .route(
             "/api/home/night-mode",
@@ -6589,6 +6366,14 @@ pub fn build_router() -> Router<Arc<AppState>> {
             "/api/autotuner/set_default_hashrate_target",
             post(post_autotuner_set_default_hashrate_target),
         )
+        // E5 fleet-control unlock: the scaling reset the fleet-control
+        // planner refused to invent until this route existed. Resets the
+        // active tuner target to the default (set-default semantics);
+        // see post_autotuner_scaling_reset for the exact reset scope.
+        .route(
+            "/api/autotuner/scaling-reset",
+            post(post_autotuner_scaling_reset),
+        )
         // New autotuner endpoints (best-in-class features)
         .route("/api/autotuner/efficiency", get(get_autotuner_efficiency))
         .route("/api/autotuner/telemetry", get(get_autotuner_telemetry))
@@ -6633,6 +6418,7 @@ pub fn build_router() -> Router<Arc<AppState>> {
         .route("/api/setup/step2-circuit", post(post_setup_circuit))
         .route("/api/setup/step3-password", post(post_setup_password))
         .route("/api/setup/step4-mode", post(post_setup_mode))
+        .route("/api/mining/owner-risk", get(crate::mining_owner::get).post(crate::mining_owner::post))
         .route("/api/setup/step5-pool", post(post_setup_pool))
         // P2-4 (§4.E): capture the electricity rate/currency + quiet-hours at
         // setup. Economics persists to `[home]` (single source of truth);
@@ -6871,6 +6657,14 @@ pub fn build_router() -> Router<Arc<AppState>> {
         // hotelfee.json, daemons:22322 listener, or DTU phone-home.
         // See routes/restore_to_stock.rs.
         .merge(crate::routes::restore_to_stock::router())
+        // Previous-firmware rollback at
+        // /api/system/rollback{,/targets,/status}. Plan/confirm
+        // two-step mirroring the dangerous-action grammar; execution is
+        // delegated to the device-side executors
+        // (dcent-rollback-slot-flip / dcent-am2-ota-rollback) with the
+        // never-destructive law: an unverifiable previous image refuses.
+        // See routes/rollback.rs.
+        .merge(crate::routes::rollback::router())
         // Read-only reverse-engineering catalog endpoints backed by
         // HAL-free dcentrald-api-types constants.
         .merge(crate::routes::re_catalog::router())
@@ -6884,8 +6678,14 @@ pub fn build_router() -> Router<Arc<AppState>> {
         // Read-only, intentionally public disclosure of the donation
         // pool URL + payout address + block-explorer link so operators
         // can independently verify on-chain payout history. See
-        // routes/donation.rs. Per swarm review: trust-but-verify.
+        // routes/donation.rs. Per engineering review: trust-but-verify.
         .merge(crate::routes::donation::router())
+        // Chain-observability lane (wave 12) — GET /api/chains/info: §9.6
+        // chain-tag law descriptor + live ChainTagLedger readout (per-path
+        // derivation counters, per-family retag counts, cross-check
+        // verdicts). Read-only public counters; mismatch is accounting,
+        // never a share gate. See routes/chains.rs.
+        .merge(crate::routes::chains::router())
         // W9.4 — J/TH calibration loop (operator wattmeter source-of-truth).
         // POST /api/perf/calibrate accepts a wall-meter reading and bakes it
         // into the persisted PowerCalibration as `operator_confirmed=true`.
@@ -6935,6 +6735,11 @@ pub fn build_router() -> Router<Arc<AppState>> {
         // 3-tier (5s/1m/5m) rolling-average ring, LuxOS `/metrics` parity.
         // See routes/rolling_metrics.rs.
         .merge(crate::routes::rolling_metrics::router())
+        //  H5 (R3 §2.2) — `GET /api/metrics/chain-history` (+ `.csv`).
+        // Read-only per-hashboard history (2 h @ 10 s + 48 h @ 5 m RAM rings);
+        // the sampler timer is spawned in start_api_servers. Mode-gated
+        // Standard-or-higher (mode_middleware). See routes/chain_history.rs.
+        .merge(crate::routes::chain_history::router())
         // A06 (2026-06-10 knowledge-goldmine, finding s5-luxminer CAND-04) —
         // `GET /api/chips/health`. Flat, read-only per-chip hashrate-ratio /
         // error-rate diagnostics array. See routes/chip_health.rs.
@@ -6945,6 +6750,12 @@ pub fn build_router() -> Router<Arc<AppState>> {
         // routes/vf_profile.rs.
         .merge(crate::routes::vf_profile::router())
         .merge(crate::routes::ssh_keys::router())
+        //  / P4 (R6 T3 telemetry): read-only qualification-receipt
+        // routes. Collect-consent OFF -> 404 (unexposed); transmit-consent
+        // OFF -> 403 (gated). The module owns no outbound socket - zero
+        // unsolicited egress with telemetry fully ON. See
+        // routes/telemetry_receipts.rs.
+        .merge(crate::routes::telemetry_receipts::router())
         .layer(axum::middleware::map_response(normalize_api_error_response))
 }
 
@@ -7014,6 +6825,10 @@ pub struct PoolRequest {
     pub priority: Option<u8>,
     pub protocol: Option<String>,
     pub sv2_url: Option<String>,
+    #[serde(default)]
+    pub sv2_mining_dialect: Sv2MiningDialect,
+    #[serde(default)]
+    pub inherit_sv2_mining_dialect: bool,
     pub split_bps: Option<u16>,
 }
 
@@ -7054,11 +6869,43 @@ struct ConfiguredPoolInfo {
     priority: u8,
     protocol: Option<String>,
     sv2_url: Option<String>,
+    sv2_mining_dialect: String,
+    inherit_sv2_mining_dialect: bool,
     split_bps: Option<u16>,
 }
 
 fn read_configured_pool() -> Option<ConfiguredPoolInfo> {
     read_configured_pools().into_iter().next()
+}
+
+/// Only an absent field inherits the historical layout. Keep an invalid
+/// persisted value visible so a read does not report a different choice.
+fn configured_pool_mining_dialect(pool: &toml::Table) -> String {
+    match pool.get("sv2_mining_dialect") {
+        None => Sv2MiningDialect::default().as_str().into(),
+        Some(toml::Value::String(value)) => value.clone(),
+        Some(value) => value.to_string(),
+    }
+}
+
+/// The generic config/import path does not use PoolRequest. Apply the same
+/// enum admission before those paths write any primary or failover setting.
+fn validate_pool_mining_dialects(table: &toml::Table) -> std::result::Result<(), String> {
+    let Some(primary) = table.get("pool").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (name, pool) in std::iter::once(("pool", primary)).chain(
+        ["failover1", "failover2"].into_iter().filter_map(|name| {
+            primary.get(name).and_then(toml::Value::as_table).map(|pool| (name, pool))
+        }),
+    ) {
+        if let Some(value) = pool.get("sv2_mining_dialect") {
+            value.clone().try_into::<Sv2MiningDialect>().map_err(|error| {
+                format!("{name}.sv2_mining_dialect must be legacy_braiins or sri_min_ntime: {error}")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn configured_pool_from_table(pool: &toml::Table, priority: u8) -> Option<ConfiguredPoolInfo> {
@@ -7083,6 +6930,8 @@ fn configured_pool_from_table(pool: &toml::Table, priority: u8) -> Option<Config
             .get("sv2_url")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        sv2_mining_dialect: configured_pool_mining_dialect(pool),
+        inherit_sv2_mining_dialect: !pool.contains_key("sv2_mining_dialect"),
         split_bps: pool
             .get("split_bps")
             .and_then(|v| v.as_integer())
@@ -7091,12 +6940,10 @@ fn configured_pool_from_table(pool: &toml::Table, priority: u8) -> Option<Config
 }
 
 fn read_configured_pools() -> Vec<ConfiguredPoolInfo> {
-    let Ok(contents) = std::fs::read_to_string(get_config_path()) else {
-        return Vec::new();
-    };
-    let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
-        return Vec::new();
-    };
+    configured_pools_from_table(&read_config_table_or_default())
+}
+
+fn configured_pools_from_table(table: &toml::Table) -> Vec<ConfiguredPoolInfo> {
     let Some(pool) = table.get("pool").and_then(|value| value.as_table()) else {
         return Vec::new();
     };
@@ -7175,6 +7022,14 @@ fn write_pool_to_table(pool_table: &mut toml::Table, pool: &PoolRequest) {
     pool_table.remove("priority");
     set_optional_pool_string(pool_table, "protocol", pool.protocol.as_deref());
     set_optional_pool_string(pool_table, "sv2_url", pool.sv2_url.as_deref());
+    if pool.inherit_sv2_mining_dialect {
+        pool_table.remove("sv2_mining_dialect");
+    } else {
+        pool_table.insert(
+            "sv2_mining_dialect".into(),
+            toml::Value::String(pool.sv2_mining_dialect.as_str().into()),
+        );
+    }
     set_optional_pool_integer(pool_table, "split_bps", pool.split_bps);
 }
 
@@ -7185,6 +7040,8 @@ struct PoolAuditSlot {
     password: String,
     protocol: Option<String>,
     sv2_url: Option<String>,
+    sv2_mining_dialect: String,
+    inherit_sv2_mining_dialect: bool,
     split_bps: Option<u16>,
 }
 
@@ -7219,6 +7076,8 @@ fn pool_audit_slot_from_table(pool: &toml::Table) -> Option<PoolAuditSlot> {
             .to_string(),
         protocol: optional_trimmed_string(pool.get("protocol")),
         sv2_url: optional_trimmed_string(pool.get("sv2_url")),
+        sv2_mining_dialect: configured_pool_mining_dialect(pool),
+        inherit_sv2_mining_dialect: !pool.contains_key("sv2_mining_dialect"),
         split_bps: pool
             .get("split_bps")
             .and_then(|value| value.as_integer())
@@ -7285,6 +7144,8 @@ fn pool_audit_snapshot_from_request(
                     .filter(|value| !value.is_empty())
                     .map(str::to_string),
                 split_bps: pool.split_bps,
+                sv2_mining_dialect: pool.sv2_mining_dialect.as_str().into(),
+                inherit_sv2_mining_dialect: pool.inherit_sv2_mining_dialect,
             })
             .collect(),
         routing_mode: hashrate_split.map(|_| "weighted_split".to_string()),
@@ -7332,6 +7193,11 @@ fn pool_config_changed_fields(
                 }
                 if old.sv2_url != new.sv2_url {
                     push_pool_field_change(&mut changed_fields, prefix, "sv2_url");
+                }
+                if old.sv2_mining_dialect != new.sv2_mining_dialect
+                    || old.inherit_sv2_mining_dialect != new.inherit_sv2_mining_dialect
+                {
+                    push_pool_field_change(&mut changed_fields, prefix, "sv2_mining_dialect");
                 }
                 if old.split_bps != new.split_bps {
                     push_pool_field_change(&mut changed_fields, prefix, "split_bps");
@@ -8082,7 +7948,8 @@ pub struct DiagCancelRequest {
 
 const DEFAULT_THERMAL_TARGET_TEMP_C: u8 = 55;
 const DEFAULT_THERMAL_HOT_TEMP_C: u8 = 65;
-const DEFAULT_THERMAL_DANGEROUS_TEMP_C: u8 = 75;
+const DEFAULT_THERMAL_DANGEROUS_TEMP_C: u8 =
+    dcentrald_thermal::supervisor::BOARD_PANIC_CUT_AUTHORITY_C as u8;
 const DEFAULT_THERMAL_FAN_MIN_PWM: u8 = 0;
 const DEFAULT_THERMAL_FAN_MAX_PWM: u8 = 30;
 const DEFAULT_THERMAL_HYSTERESIS_C: u8 = 3;
@@ -8277,8 +8144,8 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // aggregate on a freshly-warmed S9 — the `.100` audit) and a `voltage_mv`
     // that is a COMMANDED DAC value, never a measured rail (S9 has no per-chain
     // voltage ADC). See [].
-    let chip_id = chip_type_to_chip_id(&hardware.chip_type).unwrap_or(0x1387);
-    let default_voltage_mv = dcentrald_asic::drivers::MinerProfile::for_chip(chip_id)
+    let identified_chip = chip_type_to_chip_id(&hardware.chip_type);
+    let default_voltage_mv = dcentrald_asic::drivers::MinerProfile::for_chip(identified_chip.unwrap_or(0x1387))
         .map(|profile| profile.default_voltage_mv)
         .unwrap_or(0);
     // AT-3: fed by the live measured-rail slot (empty/no-op until the operator
@@ -8331,11 +8198,11 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // they track `miner.hashrate_ghs` / the chain population automatically.
     let measured_ths = miner.hashrate_ghs / 1000.0;
     let live_chips: u64 = miner.chains.iter().map(|c| c.chips as u64).sum();
-    let nominal_ths = dcentrald_asic::drivers::MinerProfile::for_chip(chip_id)
-        .map(|profile| rated_nominal_ths(profile, live_chips))
-        // Unknown chip: no rated capacity to report — fall back to the measured
-        // value so the field stays a real number rather than a fabricated 0.
-        .unwrap_or(measured_ths);
+    let (nominal_ths, nominal_source) = match identified_chip.and_then(MinerProfile::for_chip) {
+        Some(profile) => (rated_nominal_ths(profile, live_chips), "chip_profile"),
+        None if measured_ths.is_finite() && measured_ths > 0.0 => (measured_ths, "measured_fallback"),
+        None => (0.0, "unavailable"),
+    };
     let effective_hashrate_ths = measured_ths * (miner.pool.rolling_acceptance_pct_30min / 100.0);
 
     // RE-013: surface the donation config (including the visible Braiins-worker
@@ -8357,6 +8224,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "hashrate_5s_ghs": miner.hashrate_5s_ghs,
         // W6.3 dashboard surface — nominal vs effective TH/s.
         "nominal_hashrate_ths": nominal_ths,
+        "nominal_hashrate_source": nominal_source,
         "effective_hashrate_ths": effective_hashrate_ths,
         "acceptance_pct_30min": miner.pool.rolling_acceptance_pct_30min,
         "acceptance_count_30min": miner.pool.rolling_acceptance_count_30min,
@@ -8430,10 +8298,16 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         },
         "share_efficiency": miner.pool.share_efficiency,
         "power": build_status_power_section(&power_projection, &power, targeting),
+        // ePIC / LuxOS / Mujina parity-plus: typed PSU telemetry + structured
+        // active/recent fault ring (honest null / empty until populated).
+        "psu_stats": crate::parity_plus::current_psu_stats(),
+        "active_errors": crate::parity_plus::miner_errors_snapshot().active_errors,
+        "recent_errors": crate::parity_plus::miner_errors_snapshot().recent_errors,
         // RE-013: transparent donation surface (primary + visible Braiins
         // fallback worker). Open-source devfee transparency.
         "donation": donation_block,
     });
+    mining_capability::extend_status(&mut response, &hardware, &miner, &state).await;
     extend_serial_observability(&mut response, &miner);
     Json(response)
 }
@@ -8544,10 +8418,23 @@ async fn get_thermal_posture(State(state): State<Arc<AppState>>) -> impl IntoRes
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    let curtailment_state = {
+    let (curtailment_state, curtailment_holds) = {
         let guard = state.curtailment.lock().await;
-        guard.state()
+        (guard.state(), guard.holds().clone())
     };
+    let control_board = state.control_board_temperature_rx.as_ref().map(|rx| {
+        let current = if rx.has_changed().is_ok() {
+            (*rx.borrow()).and_then(|sample| sample.current_at(std::time::Instant::now()))
+        } else {
+            None
+        };
+        serde_json::json!({
+            "available": current.is_some(),
+            "temp_c": current.map(|(temp_c, _)| temp_c),
+            "age_ms": current.map(|(_, age_ms)| age_ms),
+            "source": "zynq_xadc",
+        })
+    });
     let now_ms = unix_time_ms();
     let (thresholds, threshold_source, threshold_reason) = read_thermal_posture_thresholds();
     let safety_envelope = crate::mode_middleware::SafetyEnvelope::for_mode(mode);
@@ -8643,6 +8530,7 @@ async fn get_thermal_posture(State(state): State<Arc<AppState>>) -> impl IntoRes
             "valid_chain_count": valid_temps.len(),
             "missing_chain_count": miner.chains.len().saturating_sub(valid_temps.len()),
             "chains": chain_readings,
+            "control_board": control_board,
             "thresholds": {
                 "target_c": thresholds.target_temp_c,
                 "hot_c": thresholds.hot_temp_c,
@@ -8672,6 +8560,7 @@ async fn get_thermal_posture(State(state): State<Arc<AppState>>) -> impl IntoRes
         "curtailment": {
             "available": true,
             "state": curtailment_state,
+            "held_by": curtailment_holds,
             "source": "curtailment_state_read",
             "read_only": true,
             "reason": "Observed curtailment state only; no sleep or wake action was invoked.",
@@ -9032,11 +8921,17 @@ async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 /// GET /api/pools -- Pool configuration and status.
 async fn get_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let miner = state.state_rx.borrow().clone();
-    let configured_pools = read_configured_pools();
+    let config = read_config_table_or_default();
+    let experimental_ack = config.get("sv2")
+        .and_then(|sv2| sv2.get("experimental_ack"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let configured_pools = configured_pools_from_table(&config);
     let failover_contract = build_pool_failover_contract(&miner, &configured_pools);
 
     let pools = if configured_pools.is_empty() {
         vec![serde_json::json!({
+            "inherit_sv2_mining_dialect": true,
             "id": 0,
             "url": dcentrald_stratum::pool_api::sanitize_pool_url(&miner.pool.url),
             "worker": "",
@@ -9167,6 +9062,8 @@ async fn get_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "stratum_mining_capable": is_active && is_pool_mining_capable(&miner.pool.status),
                     "protocol": pool.protocol.clone().unwrap_or_else(|| if is_active { miner.pool.protocol.clone() } else { "sv1".to_string() }),
                     "sv2_url": pool.sv2_url.clone(),
+                    "sv2_mining_dialect": pool.sv2_mining_dialect,
+                    "inherit_sv2_mining_dialect": pool.inherit_sv2_mining_dialect,
                     "encrypted": if is_active { serde_json::json!(miner.pool.encrypted) } else { serde_json::Value::Null },
                     "encrypted_source": if is_active { miner.pool.encrypted_source.clone() } else { None },
                     "sv2_session_source": if is_active { miner.pool.sv2_session_source.clone() } else { None },
@@ -9215,7 +9112,7 @@ async fn get_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     };
 
     // W5.5: surface the active donation route so the dashboard chip can
-    // render "Donating to D-Central primary" vs "Donating via Braiins
+    // render "Donating to D-Central primary" or "Donating via Braiins
     // Pool fallback" instead of a bare "DONATING" badge.
     // Pool URLs never include passwords, so this is safe to expose
     // unauthenticated. `route` is the human label the UI uses; the index
@@ -9249,16 +9146,29 @@ async fn get_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
     Json(serde_json::json!({
         "pools": pools,
+        "experimental_sv2_ack": experimental_ack,
         "failover": failover_contract,
         "hashrate_split": build_hashrate_split_contract(&miner, &configured_pools),
         "donation": donation_obj,
+        "pool_work_warning": miner.pool_work_warning,
     }))
+}
+
+/// PUT /api/pools -- Idempotent live pool replacement using the exact same
+/// validated persistence and diff-based live Stratum reload path as POST.
+pub(crate) async fn put_pools(
+    state: State<Arc<AppState>>,
+    body: Json<PoolConfigRequest>,
+) -> Response {
+    post_pools(state, body).await
 }
 
 /// POST /api/pools -- Add or modify pool configuration.
 ///
-/// Writes the pool config to the [pool] section of /data/dcentrald.toml.
-/// The stratum client will pick up the new config on next reconnect or restart.
+/// Writes the pool config to the [pool] section of /data/dcentrald.toml and
+/// broadcasts a live `(url, worker, password)` diff reload (`Keep/Stop/Start`)
+/// to the Stratum director without dropping unchanged sessions or restarting
+/// `dcentrald`.
 pub(crate) async fn post_pools(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PoolConfigRequest>,
@@ -9333,17 +9243,39 @@ pub(crate) async fn post_pools(
         );
     }
 
+    // Trigger live diff-based multi-pool reload (`Keep/Stop/Start` by
+    // `(url, worker, password)`) so unchanged Stratum sessions stay hot and
+    // `dcentrald` does not need a restart.
+    let next_pool_keys: Vec<crate::parity_plus::PoolEndpointKey> = pools
+        .iter()
+        .enumerate()
+        .map(|(idx, pool)| crate::parity_plus::PoolEndpointKey {
+            url: pool.url.clone(),
+            worker: pool.worker.clone(),
+            password: if pool.password.is_empty() {
+                "x".to_string()
+            } else {
+                pool.password.clone()
+            },
+            priority: pool.priority.unwrap_or(idx as u8),
+        })
+        .collect();
+    let live_reload_plan = crate::parity_plus::apply_live_pool_diff(next_pool_keys);
+
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "status": "ok",
-            "message": "Pool configuration saved to disk with primary and failover pools. Existing mining enable state was preserved.",
+            "message": "Pool configuration saved and applied via live diff reload without restarting dcentrald.",
+            "live_reload": live_reload_plan.to_redacted_json(),
             "pool": {
                 "url": pools[0].url.clone(),
                 "worker": pools[0].worker.clone(),
                 "priority": pools[0].priority.unwrap_or(0),
                 "protocol": pools[0].protocol.clone(),
                 "sv2_url": pools[0].sv2_url.clone(),
+                "sv2_mining_dialect": pools[0].sv2_mining_dialect,
+                "inherit_sv2_mining_dialect": pools[0].inherit_sv2_mining_dialect,
                 "split_bps": pools[0].split_bps,
             },
             "pools": pools.iter().map(|pool| serde_json::json!({
@@ -9352,6 +9284,8 @@ pub(crate) async fn post_pools(
                 "priority": pool.priority.unwrap_or(0),
                 "protocol": pool.protocol.clone(),
                 "sv2_url": pool.sv2_url.clone(),
+                "sv2_mining_dialect": pool.sv2_mining_dialect,
+                "inherit_sv2_mining_dialect": pool.inherit_sv2_mining_dialect,
                 "split_bps": pool.split_bps,
             })).collect::<Vec<_>>(),
             "hashrate_split": hashrate_split.as_ref().map(|split| serde_json::json!({
@@ -9429,37 +9363,39 @@ fn validate_and_write_pool_config(
                 .map_err(|e| format!("Failed to create config directory: {}", e))?;
         }
 
-        let pool = table
-            .entry("pool".to_string())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let toml::Value::Table(ref mut pool_table) = pool {
-            pool_table.remove("failover1");
-            pool_table.remove("failover2");
-            pool_table.remove("routing_mode");
-            pool_table.remove("split_cycle_duration_s");
-            write_pool_to_table(pool_table, &pools[0]);
+        // A complete pool save can replace a scalar or list placeholder.
+        // Retain other keys from a valid pool table across the replacement.
+        let mut pool_table = match table.remove("pool") {
+            Some(toml::Value::Table(pool_table)) => pool_table,
+            _ => toml::Table::new(),
+        };
+        pool_table.remove("failover1");
+        pool_table.remove("failover2");
+        pool_table.remove("routing_mode");
+        pool_table.remove("split_cycle_duration_s");
+        write_pool_to_table(&mut pool_table, &pools[0]);
 
-            if let Some(pool2) = pools.get(1) {
-                let mut failover1 = toml::Table::new();
-                write_pool_to_table(&mut failover1, pool2);
-                pool_table.insert("failover1".into(), toml::Value::Table(failover1));
-            }
-            if let Some(pool3) = pools.get(2) {
-                let mut failover2 = toml::Table::new();
-                write_pool_to_table(&mut failover2, pool3);
-                pool_table.insert("failover2".into(), toml::Value::Table(failover2));
-            }
-            if let Some(split) = &hashrate_split {
-                pool_table.insert(
-                    "routing_mode".into(),
-                    toml::Value::String("weighted_split".to_string()),
-                );
-                pool_table.insert(
-                    "split_cycle_duration_s".into(),
-                    toml::Value::Integer(split.cycle_duration_s as i64),
-                );
-            }
+        if let Some(pool2) = pools.get(1) {
+            let mut failover1 = toml::Table::new();
+            write_pool_to_table(&mut failover1, pool2);
+            pool_table.insert("failover1".into(), toml::Value::Table(failover1));
         }
+        if let Some(pool3) = pools.get(2) {
+            let mut failover2 = toml::Table::new();
+            write_pool_to_table(&mut failover2, pool3);
+            pool_table.insert("failover2".into(), toml::Value::Table(failover2));
+        }
+        if let Some(split) = &hashrate_split {
+            pool_table.insert(
+                "routing_mode".into(),
+                toml::Value::String("weighted_split".to_string()),
+            );
+            pool_table.insert(
+                "split_cycle_duration_s".into(),
+                toml::Value::Integer(split.cycle_duration_s as i64),
+            );
+        }
+        table.insert("pool".into(), toml::Value::Table(pool_table));
 
         let output = toml::to_string_pretty(&table)
             .map_err(|e| format!("Failed to serialize config: {}", e))?;
@@ -9474,6 +9410,7 @@ fn validate_and_write_pool_config(
         )
     })?;
 
+    crate::cold_activation::request_initial_idle_activation();
     Ok((pools, hashrate_split))
 }
 
@@ -9524,6 +9461,8 @@ fn grpc_pools_to_requests(pools: Vec<(String, String, String, u32)>) -> Vec<Pool
             priority: Some(priority.min(u8::MAX as u32) as u8),
             protocol: None,
             sv2_url: None,
+            sv2_mining_dialect: Sv2MiningDialect::default(),
+            inherit_sv2_mining_dialect: false,
             split_bps: None,
         })
         .collect()
@@ -9727,6 +9666,9 @@ async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "mode": {
             "active": mode,
         },
+        "startup_config": crate::STARTUP_CONFIG.get(),
+        "upgrade_notices": upgrade_notices(),
+        "psu_confirmation": psu_upgrade_confirmation(),
         "firmware_version": miner.firmware_version,
         "api": {
             "cgminer_port": state.config.cgminer_port,
@@ -9741,6 +9683,7 @@ async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "auth_enabled": crate::auth::is_password_set(),
         },
         "initial_idle_activation_available": crate::cold_activation::initial_idle_activation_available(),
+        "saved_mining_enabled": read_config_table_or_default().get("mining").and_then(|m| m.get("enabled")).and_then(toml::Value::as_bool),
     }))
 }
 
@@ -9939,9 +9882,18 @@ const CONFIG_ALLOWED_KEYS: &[&str] = &[
     "autotuner",
     "api",
     "webhook",
+    // W9-D3: the [telemetry.qualification] consent section (defaults OFF,
+    // strict admission via `validate_telemetry_table` — the consent engine's
+    // own parser). Admitting the KEY here only opens the door; the strict
+    // shape law refuses anything the engine would refuse.
+    "telemetry",
 ];
 
 mod capabilities;
+#[cfg(test)]
+#[path = "rest/sv2_mining_dialect_tests.rs"]
+mod sv2_mining_dialect_tests;
+
 #[cfg(test)]
 #[path = "rest/initial_idle_api_tests.rs"]
 mod initial_idle_api_tests;
@@ -9952,10 +9904,10 @@ use capabilities::*;
 // `dcent_schema` capability dependency.
 pub use capabilities::{bridge_guard_asic_options, bridge_guard_identify};
 use late::*;
-pub(crate) use late::{require_channel_update_policy, finish_channel_package};
+pub(crate) use late::{require_channel_update_policy, finish_channel_package, read_running_board_target_for_update};
 pub(crate) use late::{
     compute_commanded_fan_pwm, dispatch_autotuner_mode_command, onboarding_device_ready,
     onboarding_password_opt_out_active, persist_autotuner_mode, post_action_sleep,
     post_action_wake, post_config, post_fan, post_led_locate, post_profiles,
 };
-pub use late::{LedConfigUpdateRequest, LocateRequest};
+pub use late::{onboarding_commissioning_pending, LedConfigUpdateRequest, LocateRequest};

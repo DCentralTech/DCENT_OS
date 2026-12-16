@@ -12,6 +12,7 @@ Fund: https://d-central.tech/fund/
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 import struct
 
@@ -19,6 +20,18 @@ import pytest
 
 import nonce_engine as ne
 import protocol as wire
+
+# J5 (wave 8, B5 fast-test profile): DCENT_TWIN_FAST=1 eases the seeded-form
+# midstate search difficulty below (2e-5 -> 2e-7; SMALLER difficulty = bigger
+# target = easier). The seeded (pure-Python compression) scan is ~50x slower
+# per nonce than the prefix-cached path — the 2e-5 window made this test the
+# suite's #2 slowest, and the hit position inside the deterministic window
+# varies (geometric trials), so the fast profile eases 100x to bound it under
+# ~1 s. The found share is still a REAL nonce that recomputes below the
+# (easier) target with plain hashlib; default (unset) keeps the full-fidelity
+# 2e-5 evidence.
+TWIN_FAST = os.environ.get("DCENT_TWIN_FAST") == "1"
+MIDSTATE_FORM_DIFFICULTY = 2e-7 if TWIN_FAST else 2e-5
 
 
 def _make_header(job_id: int = 0) -> bytes:
@@ -40,7 +53,7 @@ def _plain_sha256d(header80: bytes) -> int:
     # big-endian per the daemon share gate (difficulty.rs::meets_target, MSB-first)
     """Verification hash computed with plain hashlib in the test."""
     digest = hashlib.sha256(hashlib.sha256(header80).digest()).digest()
-    return int.from_bytes(digest, "big")
+    return int.from_bytes(digest, "little")
 
 
 class TestRealSearch:
@@ -124,7 +137,7 @@ class TestMidstateForm:
 
     def test_midstate_digest_form_finds_same_class_shares(self):
         prefix = _make_header(5)
-        target = ne.target_from_difficulty(2e-5)
+        target = ne.target_from_difficulty(MIDSTATE_FORM_DIFFICULTY)
         fast = ne.MidstateJob.from_header_prefix(prefix, target)
         seeded = ne.MidstateJob.from_midstate(
             fast.midstate, fast.tail, target
@@ -224,3 +237,63 @@ class TestJobFieldsIntegration:
             (0x0F << 13) & wire.VERSION_ROLLING_FIELD_MASK
         )
         assert base[4:] == rolled[4:]
+
+
+class TestShareGateConvention:
+    """Wave-7 H1 (r10a, 2026-10-08): the share gate is the DAEMON'S —
+    dcentrald-stratum work.rs validate_full_header compares the BYTE-REVERSED
+    sha256d digest (block-hash form) big-endian against the target, i.e. the
+    raw digest interpreted LITTLE-endian.  The twin's old raw big-endian
+    comparator produced nonces that could never validate daemon-side — the
+    first-ever freshly-read nonce (r10a nonce 0x0001E2CE, chip-60 window of
+    the wire work below) was rejected with FULL_HEADER_DIAG meets=false even
+    though the work was 0.3 s fresh at return and read ~0.3 s later.  The
+    exact captured header prefix is embedded so the convention can never
+    silently flip back."""
+
+    # header_prefix() of r10a wire work #636 (wire id 200), captured from
+    # qemu/scratch/phase-a-r10a-chain-wire.log (2026-10-08 run).
+    R10A_PREFIX_HEX = (
+        "000000201d54d6068617a569e3615b088d14001773e1f964ae87fde289c07e17"
+        "ba6b48eae9b4db18458f7f1a326cd8fe002ee4ec0c3c9235ec64e7c4e0942eea"
+        "7156c47c6429c76affff001d"
+    )
+
+    def test_r10a_phantom_nonce_rejected_under_daemon_gate(self):
+        import hashlib as _hl
+        import struct as _st
+        prefix = bytes.fromhex(self.R10A_PREFIX_HEX)
+        nonce = 0x0001E2CE
+        digest = _hl.sha256(
+            _hl.sha256(prefix + _st.pack("<I", nonce)).digest()
+        ).digest()
+        target = ne.target_from_difficulty(1.0)
+        # raw big-endian (the OLD, wrong gate): 0x000000006730bd10... <=
+        # target — the phantom "hit" the old engine returned from this
+        # header's chip-60 window
+        assert int.from_bytes(digest, "big") <= target
+        # daemon/Bitcoin gate (the FIXED one): reversed digest BE — far above
+        # target — the daemon correctly rejected it (r10a meets=false)
+        assert digest[::-1] > target.to_bytes(32, "big")
+        assert int.from_bytes(digest, "little") > target
+        # a REAL search under the fixed gate must never return this nonce
+        # for this header: re-scan the whole chip-60 window
+        job = ne.MidstateJob.from_header_prefix(prefix, target, job_id=200)
+        share = ne.search(job, start_nonce=122880, max_nonces=1024)
+        assert share is None or share.nonce != nonce
+
+    def test_engine_hits_meet_daemon_gate(self):
+        # every engine hit must satisfy BOTH views of the daemon gate
+        # (reversed-BE bytes and LE int) — not merely the engine's own check.
+        import hashlib as _hl
+        import struct as _st
+        target = ne.target_from_difficulty(1e-3)  # easy: quick hit
+        prefix = _st.pack("<I", 0x20000000) + bytes(range(72))
+        job = ne.MidstateJob.from_header_prefix(prefix, target, job_id=7)
+        share = ne.search(job, start_nonce=0, max_nonces=1 << 22)
+        assert share is not None
+        digest = _hl.sha256(
+            _hl.sha256(prefix + _st.pack("<I", share.nonce)).digest()
+        ).digest()
+        assert digest[::-1] <= target.to_bytes(32, "big")
+        assert int.from_bytes(digest, "little") <= target

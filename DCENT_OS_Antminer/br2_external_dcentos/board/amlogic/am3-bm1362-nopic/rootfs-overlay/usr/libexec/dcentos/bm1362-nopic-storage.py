@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 
 MTD = (
@@ -174,7 +175,7 @@ class Storage:
             before, after = line.split(" - ", 1)
             left, right = before.split(), after.split()
             require(len(left) >= 6 and len(right) == 3, "invalid mountinfo")
-            result.append({"id": left[0], "device": left[2], "root": left[3],
+            result.append({"id": left[0], "parent": left[1], "device": left[2], "root": left[3],
                            "target": left[4], "options": set(left[5].split(",")),
                            "fs": right[0], "source": right[1],
                            "super_options": set(right[2].split(","))})
@@ -205,13 +206,34 @@ class Storage:
         return {"volume_mount_id": base["id"], "data_mount_id": data[0]["id"],
                 "keys_mount_id": keys[0]["id"], "device": base["device"]}
 
-    def check(self):
+    def readiness(self):
         self.identity()
         self.volume()
         actual = self.mounted()
+        return {"schema": 1, "board_target": self.controller[0],
+                "boot_id": self.read("/proc/sys/kernel/random/boot_id"), **actual}
+
+    def check(self):
+        expected = self.readiness()
         proof = json.loads(self.protected_read(READY))
-        require(proof == {"schema": 1, "board_target": self.controller[0], "boot_id": self.read("/proc/sys/kernel/random/boot_id"),
-                          **actual}, "persistent readiness is stale or not this mount namespace")
+        require(proof == expected, "persistent readiness is stale or not this mount namespace")
+
+    def publish_readiness(self, proof):
+        ready = self.path(READY)
+        descriptor, staged = tempfile.mkstemp(prefix=".nopic-bm1362-storage-", dir=ready.parent)
+        try:
+            with os.fdopen(descriptor, "w+", encoding="utf-8") as output:
+                json.dump(proof, output, sort_keys=True)
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+                output.seek(0)
+                require(json.load(output) == proof, "persistent readiness readback differs")
+            require(self.readiness() == proof, "mount namespace changed during readiness publication")
+            # Link only the completed receipt and preserve any existing owner.
+            os.link(staged, ready, follow_symlinks=False)
+        finally:
+            os.unlink(staged)
 
     def character(self, name, sysfs):
         major, minor = (int(value) for value in self.read(sysfs).split(":"))
@@ -242,11 +264,30 @@ class Storage:
                 and metadata.st_gid == 0 and os.readlink(link) == target,
                 "root authorized_keys must link exactly to the persistent operator keys")
 
-    def bind(self, source, target):
+    def bind(self, source, target, root, volume):
         self.secure_directory(target, create=True)
         require(not self.at(target), "refusing an existing mount at " + target)
         self.runner(["/bin/mount", "--bind", source, target])
-        self.runner(["/bin/mount", "-o", "remount,bind,rw,nosuid,nodev,noexec", target])
+        bound = self.at(target)
+        require(len(bound) == 1 and bound[0]["root"] == root
+                and all(bound[0][field] == volume[field] for field in ("device", "fs", "source")),
+                "bind mount readback differs: " + target)
+        remount = ["/bin/mount", "-o", "remount,bind,rw,nosuid,nodev,noexec", target]
+        try:
+            self.runner(remount)
+        except subprocess.CalledProcessError:
+            # Retry only the remount of the bind created and observed by this
+            # startup. An uncertain bind or a changed mount must stay refused.
+            self.identity()
+            self.volume()
+            require(self.at(VOLUME) == [volume] and self.at(target) == bound,
+                    "bind mount ownership changed before remount retry: " + target)
+            self.runner(remount)
+            completed = self.at(target)
+            require(len(completed) == 1 and self.at(VOLUME) == [volume]
+                    and all(completed[0][field] == bound[0][field]
+                            for field in ("id", "parent", "device", "root", "fs", "source")),
+                    "bind mount ownership changed during remount retry: " + target)
 
     def start_storage(self):
         self.identity()
@@ -278,18 +319,12 @@ class Storage:
                 and "rw" in mounted[0]["super_options"], "UBIFS mount readback failed")
         for suffix in ("", "/dcent", "/keys/dropbear", "/config", "/logs"):
             self.secure_directory(VOLUME + DATA_ROOT + suffix, create=True, mode=0o700)
-        self.bind(VOLUME + DATA_ROOT, "/data")
-        self.bind("/data/keys/dropbear", "/etc/dropbear")
+        self.bind(VOLUME + DATA_ROOT, "/data", DATA_ROOT, mounted[0])
+        self.bind("/data/keys/dropbear", "/etc/dropbear", DATA_ROOT + "/keys/dropbear", mounted[0])
         self.operator_keys(create=True)
         actual = self.mounted()
         proof = {"schema": 1, "board_target": self.controller[0], "boot_id": self.read("/proc/sys/kernel/random/boot_id"), **actual}
-        descriptor = os.open(self.path(READY), os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(proof, output, sort_keys=True)
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        self.check()
+        self.publish_readiness(proof)
 
     def early(self):
         # A refused nvdata volume must not strand inherited hash power: PID1

@@ -60,19 +60,19 @@ dcent_zynq_geometry_select()
     }
 
     case "$1" in
-        am1-s9)
+        am1-s9|am1-s9se|am1-s9k|am1-s9i|am1-s9j|am1-t9plus|am1-s15|am1-t15)
             DCENT_ZYNQ_GEOMETRY_PROFILE=am1-s9
             DCENT_ZYNQ_GEOMETRY_MATURITY=production
             ZYNQ_KERNEL_MAX_BYTES=$AM1_S9_KERNEL_MAX_BYTES
             ZYNQ_ROOTFS_MAX_BYTES=$AM1_S9_ROOTFS_MAX_BYTES
             ;;
-        am2-s19j|am2-s19jpro)
+        am2-s19j|am2-s19jpro|am2-s19j-classic)
             DCENT_ZYNQ_GEOMETRY_PROFILE=am2-s19j
             DCENT_ZYNQ_GEOMETRY_MATURITY=production
             ZYNQ_KERNEL_MAX_BYTES=$AM2_ZYNQ_KERNEL_MAX_BYTES
             ZYNQ_ROOTFS_MAX_BYTES=$AM2_ZYNQ_ROOTFS_MAX_BYTES
             ;;
-        am2-s19pro)
+        am2-s19pro|am2-s19|am2-s19a|am2-s19apro|am2-s19plus|am2-t19)
             DCENT_ZYNQ_GEOMETRY_PROFILE=am2-s19pro
             DCENT_ZYNQ_GEOMETRY_MATURITY=experimental
             ZYNQ_KERNEL_MAX_BYTES=$AM2_ZYNQ_KERNEL_MAX_BYTES
@@ -84,14 +84,23 @@ dcent_zynq_geometry_select()
             ZYNQ_KERNEL_MAX_BYTES=$AM2_ZYNQ_KERNEL_MAX_BYTES
             ZYNQ_ROOTFS_MAX_BYTES=$AM2_ZYNQ_ROOTFS_MAX_BYTES
             ;;
-        # 2026-08-27 unlock armada (B2): the remaining BM1397 17-series targets
-        # (S17+ / T17 / T17+) share the exact am2-s17p control board and NAND
-        # plan -- A2 section 3: the ONE held Braiins am2-s17 image + bitstream
-        # serves S17/S17 Pro/S17+/T17/T17+ with no per-SKU DTB/bitstream
-        # variant, so the byte windows are the same physical 7007S geometry.
-        # Experimental maturity is inherited, not independently proven per SKU.
         am2-s17plus|am2-t17|am2-t17plus)
             DCENT_ZYNQ_GEOMETRY_PROFILE=am2-s17p
+            DCENT_ZYNQ_GEOMETRY_MATURITY=experimental
+            ZYNQ_KERNEL_MAX_BYTES=$AM2_ZYNQ_KERNEL_MAX_BYTES
+            ZYNQ_ROOTFS_MAX_BYTES=$AM2_ZYNQ_ROOTFS_MAX_BYTES
+            ;;
+        am2-s17e|am2-t17e)
+            DCENT_ZYNQ_GEOMETRY_PROFILE=am2-s17p
+            DCENT_ZYNQ_GEOMETRY_MATURITY=experimental
+            ZYNQ_KERNEL_MAX_BYTES=$AM2_ZYNQ_KERNEL_MAX_BYTES
+            ZYNQ_ROOTFS_MAX_BYTES=$AM2_ZYNQ_ROOTFS_MAX_BYTES
+            ;;
+        am2-s19-hydro|am2-t19-hydro|am2-s19pro-hydro|am2-s19pro-plus-hydro|\
+        am2-s19xp-hydro|am2-s19exp-hydro|am2-t19pro-hydro|am2-s21-hydro|\
+        am2-s21xp-hydro|am2-s21xp-hydro-hv|am2-s21plus-hydro|\
+        am2-s21plus-hydro-hv|am2-s21e-hydro|am2-s21e-xp-hydro)
+            DCENT_ZYNQ_GEOMETRY_PROFILE=am2-hydro
             DCENT_ZYNQ_GEOMETRY_MATURITY=experimental
             ZYNQ_KERNEL_MAX_BYTES=$AM2_ZYNQ_KERNEL_MAX_BYTES
             ZYNQ_ROOTFS_MAX_BYTES=$AM2_ZYNQ_ROOTFS_MAX_BYTES
@@ -177,4 +186,46 @@ dcent_zynq_geometry_receipt()
     dcent_zynq_geometry_select "$1" || return 1
     printf '%s\n' \
         "$DCENT_ZYNQ_GEOMETRY_SCHEMA|profile=$DCENT_ZYNQ_GEOMETRY_PROFILE|maturity=$DCENT_ZYNQ_GEOMETRY_MATURITY|leb-size=$ZYNQ_UBI_LEB_SIZE_BYTES|kernel-max=$ZYNQ_KERNEL_MAX_BYTES|rootfs-max=$ZYNQ_ROOTFS_MAX_BYTES"
+}
+
+# Additive source-cohort profile. Never reinterpret the legacy selectors above.
+# The caller separately proves signed profile authority and exact runtime cohort.
+dcent_zynq_geometry_select_storage()
+{
+    [ "$#" = 2 ] || return 1
+    case "$1:$2" in
+        am1-s9:am1-s9-stock95-v1)
+            ZYNQ_KERNEL_MAX_BYTES=$((8 * 1024 * 1024))
+            ZYNQ_ROOTFS_MAX_BYTES=$((20 * 1024 * 1024))
+            ;;
+        *:legacy) dcent_zynq_geometry_select "$1" || return 1 ;;
+        *) dcent_zynq_geometry_fail "unknown/foreign storage profile: $1:$2"; return 1 ;;
+    esac
+}
+
+dcent_zynq_geometry_require_storage_payload_fit()
+{
+    [ "$#" = 4 ] || return 1
+    dcent_zynq_geometry_select_storage "$1" "$2" || return 1
+    dcent_zynq_geometry_canonical_uint "$4" && [ "$4" -gt 0 ] || return 1
+    case "$3" in
+        kernel) _dcent_storage_ceiling=$ZYNQ_KERNEL_MAX_BYTES ;;
+        rootfs) _dcent_storage_ceiling=$ZYNQ_ROOTFS_MAX_BYTES ;;
+        *) return 1 ;;
+    esac
+    [ "$4" -le "$_dcent_storage_ceiling" ] || {
+        dcent_zynq_geometry_fail "$2 $3 payload exceeds bounded storage capacity ($4 > $_dcent_storage_ceiling)"
+        return 1
+    }
+}
+
+# Resource containment only, before signature/profile admission. This admits
+# scratch space for the largest supported signed S9 capsule, not payload writes.
+dcent_zynq_geometry_tar_storage_ceiling()
+{
+    [ "$#" = 1 ] || return 1
+    case "$1" in
+        am1-s9) printf '%s\n' "$(((8 + 20 + 16 + 8) * 1024 * 1024))" ;;
+        *) dcent_zynq_geometry_tar_preextract_ceiling "$1" ;;
+    esac
 }

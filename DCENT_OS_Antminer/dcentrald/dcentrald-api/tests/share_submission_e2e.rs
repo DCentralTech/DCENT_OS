@@ -429,6 +429,7 @@ fn build_happy_share(family: &str, midstate: &[u8; 32]) -> ValidShare {
 
     ValidShare {
         work_generation: dcentrald_stratum::WorkGeneration { session: 1, job: 1 },
+        pool_target_difficulty: 1.0,
         worker_name: format!("worker.{family}"),
         job_id,
         extranonce2: hex::encode(extranonce2_bytes),
@@ -546,12 +547,17 @@ fn build_stratum_config(pool_url: String, worker: &str) -> StratumConfig {
             password: "x".to_string(),
             sv2_url: None,
             protocol: None,
+            sv2_mining_dialect: Default::default(),
             split_bps: None,
+            quota: None,
         },
         pool2: None,
         pool3: None,
         routing_mode: "failover".to_string(),
         split_cycle_duration_s: 1800,
+        quota_rotation_min_interval_secs: 60,
+        quota_dead_retry_secs: 120,
+        quota_accounting: "accepted".to_string(),
         // Failover-tuning + inbound-cap fields added to StratumConfig AFTER this
         // test was written. StratumConfig does not derive Default, so the struct
         // literal must be kept complete. Values mirror the production serde
@@ -565,6 +571,7 @@ fn build_stratum_config(pool_url: String, worker: &str) -> StratumConfig {
         reject_rate_failover_min_samples: 100,
         smart_failover_enabled: false,
         smart_failover_drive: false,
+        honor_fractional_difficulty: false,
         sv2_max_inbound_frame_bytes: 1_048_576,
         v1_max_inbound_line_bytes: 65_536,
         donation: DonationConfig::default(),
@@ -572,6 +579,7 @@ fn build_stratum_config(pool_url: String, worker: &str) -> StratumConfig {
         version_rolling_mask: default_version_rolling_mask(),
         suggest_difficulty: None,
         hash_on_disconnect: false,
+        experimental_sv2_ack: false,
         nominal_hashrate_ghs: 13_500.0,
         sv2_extended_channel: false,
         protocol: None,
@@ -636,7 +644,7 @@ async fn share_submission_e2e_per_chip_family() {
                 .expect("seed accept verdict");
 
             let config = build_stratum_config(pool.url.clone(), &format!("user.{family}"));
-            let (job_tx, _job_rx) = mpsc::channel(16);
+            let (job_tx, mut job_rx) = mpsc::channel(16);
             let (share_tx, share_rx) = mpsc::channel(8);
             let (status_tx, mut status_rx) = mpsc::channel(64);
 
@@ -646,8 +654,13 @@ async fn share_submission_e2e_per_chip_family() {
             });
 
             wait_for_authorized(&mut status_rx).await;
+            let delivered_job = timeout(Duration::from_secs(5), job_rx.recv())
+                .await
+                .expect("timed out waiting for mock-pool mining.notify")
+                .expect("job channel closed before mock-pool mining.notify");
 
-            let share = build_happy_share(family, &golden);
+            let mut share = build_happy_share(family, &golden);
+            share.work_generation = delivered_job.work_generation;
             share_tx
                 .send(share)
                 .await
@@ -711,7 +724,7 @@ async fn share_submission_e2e_per_chip_family() {
                 .expect("seed reject verdict");
 
             let config = build_stratum_config(pool.url.clone(), &format!("user.{family}"));
-            let (job_tx, _job_rx) = mpsc::channel(16);
+            let (job_tx, mut job_rx) = mpsc::channel(16);
             let (share_tx, share_rx) = mpsc::channel(8);
             let (status_tx, mut status_rx) = mpsc::channel(64);
 
@@ -721,8 +734,13 @@ async fn share_submission_e2e_per_chip_family() {
             });
 
             wait_for_authorized(&mut status_rx).await;
+            let delivered_job = timeout(Duration::from_secs(5), job_rx.recv())
+                .await
+                .expect("timed out waiting for mock-pool mining.notify")
+                .expect("job channel closed before mock-pool mining.notify");
 
-            let happy = build_happy_share(family, &golden);
+            let mut happy = build_happy_share(family, &golden);
+            happy.work_generation = delivered_job.work_generation;
             let mutated = apply_mutation(happy.clone(), mutation);
             // Sanity: the mutation must materially change the share.
             // Catches future Mutation variants that accidentally become

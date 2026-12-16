@@ -1,4 +1,4 @@
-//! HTML/PDF report generation using askama templates.
+//! HTML/PDF report generation (self-contained HTML built with `format!`).
 //!
 //! Renders diagnostic test results into self-contained HTML reports
 //! with embedded CSS and SVG charts. PDF export is handled by the
@@ -6,7 +6,7 @@
 //!
 //! Report Generation Flow:
 //!   1. Test completes, TestResult struct is populated
-//!   2. askama template renders HTML with embedded CSS and SVG charts
+//!   2. The report builder renders HTML with embedded CSS and SVG charts
 //!   3. HTML is stored in /data/reports/{test_id}.html
 //!   4. Dashboard offers "Print to PDF" button (browser native)
 //!   5. API serves HTML at /api/diagnostics/{type}/report?test_id=uuid
@@ -296,7 +296,7 @@ pub struct ReportMetadata {
 
 /// Report generator for diagnostic test results.
 ///
-/// Uses askama compile-time templates to render self-contained HTML
+/// Builds self-contained HTML with `format!` (no template engine) to render
 /// reports. Each report includes:
 /// - D-Central branding and header
 /// - System identification summary

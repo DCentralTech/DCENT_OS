@@ -11,7 +11,7 @@ import sys
 
 from binary_build_receipt import assert_no_symlink_components
 from release_producer import get_producer
-from source_closure import AM1_S9_NATIVE_INPUTS, AM2_S17_DONOR_RELATIVE_PATH, BM1391_NATIVE_INPUTS, BM1396_NATIVE_INPUTS, BM1396_S17E_NATIVE_INPUTS, C43_NATIVE_INPUTS
+from source_closure import AM2_S19J_NATIVE_INPUTS, AM1_S9_NATIVE_INPUTS, AM2_S17_DONOR_RELATIVE_PATH, BM1391_NATIVE_INPUTS, BM1396_NATIVE_INPUTS, BM1396_S17E_NATIVE_INPUTS, C43_NATIVE_INPUTS
 
 
 def stage(producer: str, snapshot_files: Path, output: Path) -> None:
@@ -21,6 +21,12 @@ def stage(producer: str, snapshot_files: Path, output: Path) -> None:
     if output.exists() or output.is_symlink():
         raise ValueError("native boot input destination must be absent")
     assert_no_symlink_components(snapshot_files, "verified snapshot files")
+    if row.board_target == "am2-s19j":
+        from prepare_release_am2_s19j_boot import prepare
+        sources = [assert_no_symlink_components(snapshot_files / name, "native S19j snapshot input")
+                   for name in AM2_S19J_NATIVE_INPUTS]
+        prepare(*sources, output)
+        return
     if row.runtime_root == "partition2-squashfs":
         donor = snapshot_files / AM2_S17_DONOR_RELATIVE_PATH
         assert_no_symlink_components(donor, "native AM2 donor snapshot")
@@ -40,7 +46,7 @@ def stage(producer: str, snapshot_files: Path, output: Path) -> None:
                         "--donor", str(donor), "--output", str(output),
                         "--mkimage", mkimage], check=True)
         return
-    if row.board_target in ("am1-s9i", "am1-s9j"):
+    if row.board_target in ("am1-s9", "am1-s9i", "am1-s9j"):
         inputs = zip(AM1_S9_NATIVE_INPUTS, ("BOOT.BIN", "devicetree.dtb", "kernel.bin", "mtd2_fpga1.bin"))
     elif row.board_target in ("am1-s9se", "am1-s9k"):
         inputs = ((name, Path(name).name) for name in C43_NATIVE_INPUTS)

@@ -36,8 +36,13 @@ pass() {
 
 mkdir -p "$TEST_ROOT/bin"
 DAEMON="$TEST_ROOT/dcentrald"
-POLARITY_JOURNAL="$TEST_ROOT/polarity.journal"
+POWER_CUT_HELPER="$PROJECT_DIR/br2_external_dcentos/board/common/rootfs-overlay/usr/libexec/dcentos/dcentrald-am2-power-cut.sh"
+mkdir -p "$TEST_ROOT/gpio907"
+printf '0\n' > "$TEST_ROOT/gpio907/active_low"
+printf 'out\n' > "$TEST_ROOT/gpio907/direction"
+printf '1\n' > "$TEST_ROOT/gpio907/value"
 printf '%s\n' '#!/bin/sh' \
+    'if [ "${1:-}" = --am2-pwr-control-off-level ]; then echo 1; exit 0; fi' \
     'if [ "${1:-}" = --safe-off ]; then' \
     '    printf "%s:%s\n" "${DCENT_AM2_PWR_CONTROL_ACTIVE_LOW:-0}" "${DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH:-0}" >> "$DCENT_TEST_POLARITY_JOURNAL"' \
     '    exit "${DCENT_TEST_DAEMON_RC:-0}"' \
@@ -77,6 +82,7 @@ chmod +x "$TEST_ROOT/bin/pidof"
 run_safety() {
     SUPERVISOR=$1
     TARGET=$2
+    POLARITY_JOURNAL="$TEST_ROOT/$TARGET.journal"
     DAEMON_RC=$3
     FAN_RC=$4
     # The final concurrency case intentionally invokes this function twice.
@@ -120,7 +126,11 @@ for SPEC in \
     REMAINDER=${SPEC#*:}
     TARGET=${REMAINDER%%:*}
     LABEL=${REMAINDER#*:}
-    SUPERVISOR="$PROJECT_DIR/br2_external_dcentos/board/zynq/$RELATIVE"
+    SUPERVISOR="$TEST_ROOT/$TARGET-S82"
+    sed -e "s|/usr/libexec/dcentos/dcentrald-am2-power-cut.sh|$POWER_CUT_HELPER|g" \
+        -e "s|/sys/class/gpio/gpio907|$TEST_ROOT/gpio907|g" \
+        -e "s|/data/|$TEST_ROOT/data/|g" -e "s|/etc/|$TEST_ROOT/etc/|g" \
+        "$PROJECT_DIR/br2_external_dcentos/board/zynq/$RELATIVE" > "$SUPERVISOR" || exit 1
 
     CHECKED=$((CHECKED + 1))
     if run_safety "$SUPERVISOR" "$TARGET" 1 0; then
@@ -303,7 +313,7 @@ fi
 # Two simultaneous terminal requests share one transition lock. The second may
 # rotate the first verified holder, but exactly one typed custodian may survive.
 CHECKED=$((CHECKED + 1))
-CONCURRENT_SUPERVISOR="$PROJECT_DIR/br2_external_dcentos/board/zynq/am2-s17pro/rootfs-overlay/etc/init.d/S82dcentrald"
+CONCURRENT_SUPERVISOR="$TEST_ROOT/am2-s17p-S82"
 (run_safety "$CONCURRENT_SUPERVISOR" am2-s17p 0 0) &
 FIRST_SAFETY_PID=$!
 (run_safety "$CONCURRENT_SUPERVISOR" am2-s17p 0 0) &
@@ -326,24 +336,15 @@ else
     fail "concurrent terminal requests left ambiguous custody (rc=$FIRST_SAFETY_RC/$SECOND_SAFETY_RC holders=$EXACT_HOLDER_COUNT)"
 fi
 
-# Every exact AM2 launcher must hand `dcentrald --safe-off` exactly one declared
-# gpio907 polarity, and today that declaration is ACTIVE_HIGH (journal `0:1`).
-#
-# Read this literal as "what we currently ship", NOT as "what the hardware is".
-# The factory jigs say the opposite: gpio907 is active-LOW (`0` = rail ON),
-# model-exact on both the S17 Pro and S19 Pro jig binaries, where `power_on`
-# writes "0" and `power_off` writes "1" under Bitmain's own symbols. The
-# ACTIVE_HIGH export is retained deliberately, not by oversight — `fdb9de37`
-# records that removing it made `--safe-off` refuse outright (an *inoperative*
-# safe-off rather than a fail-closed one), which is strictly worse.
-#
-# So this assertion's job is to make the eventual operator-gated flip visible:
-# it is a tripwire on the declaration, and whoever flips the polarity must
-# change this literal to `1:0` in the same commit. Do not relax it to accept
-# either value — that would let the flip land silently, or let a launcher ship
-# with both markers set, which the daemon treats as unproven polarity.
-if grep -Ev '^0:1$' "$POLARITY_JOURNAL" >/dev/null 2>&1; then
-    fail 'exact AM2 launchers did not all declare the single currently-shipped active-HIGH gpio907 polarity'
+# Both the S17 and S19 Pro AM2 Zynq-7007S recipes return raw OFF=1 (active-LOW).
+# Pin each nonempty journal independently; a mixture never proves agreement.
+if [ ! -s "$TEST_ROOT/am2-s17p.journal" ] ||
+    grep -Ev '^1:0$' "$TEST_ROOT/am2-s17p.journal" >/dev/null; then
+    fail 'exact S17 launcher did not declare the recipe-selected active-LOW polarity'
+fi
+if [ ! -s "$TEST_ROOT/am2-s19pro.journal" ] ||
+    grep -Ev '^1:0$' "$TEST_ROOT/am2-s19pro.journal" >/dev/null; then
+    fail 'exact S19 Pro launcher did not declare the recipe-selected active-LOW polarity'
 fi
 
 if [ "$FAILURES" -ne 0 ]; then

@@ -262,11 +262,16 @@ mod tests {
                 sv2_session: None,
                 sv2_session_source: dcentrald_api::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: dcentrald_api::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                // Donation-observability lane (wave 11): honest None before
+                // the first DonationMetricsUpdated event.
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: dcentrald_api::pool_quality_honest_default_source(),
@@ -288,6 +293,9 @@ mod tests {
             uptime_s: 60,
             firmware_version: "test".to_string(),
             mode: dcentrald_api::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         }
     }
 

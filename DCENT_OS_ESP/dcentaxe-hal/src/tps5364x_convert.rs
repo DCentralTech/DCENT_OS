@@ -79,8 +79,10 @@ pub mod reg {
 
     /// Per-phase over-current limit threshold selector (TPS53667 init).
     pub const MFR_SPECIFIC_00: u8 = 0xD0;
-    /// Live VOUT readback, encoded as `raw * 2^-9` volts.
+    /// Live VOUT readback, encoded as `raw * 2^-9` volts (Q7.9 ULINEAR16).
     pub const MFR_SPECIFIC_04: u8 = 0xD4;
+    /// Alias matching TI TPS53647 datasheet name `MFR_VOUT_MEASURED` (`0xD4`).
+    pub const MFR_VOUT_MEASURED: u8 = MFR_SPECIFIC_04;
     /// Maximum output current, in amperes, as a single byte.
     pub const MFR_SPECIFIC_10: u8 = 0xDA;
     /// Switching frequency selector (`0x20` = 500 kHz).
@@ -323,12 +325,27 @@ pub fn vout_command(variant: Variant, volts: f32) -> Result<u8, Tps5364xConfigEr
     Ok(vid)
 }
 
-/// Decode the live VOUT readback from `MFR_SPECIFIC_04`.
+/// Decode the live VOUT readback from `MFR_SPECIFIC_04` / `MFR_VOUT_MEASURED` (`0xD4`).
 ///
-/// The part reports this as a ULINEAR16 with a fixed `2^-9` exponent, which is a
-/// different encoding from the VID ladder used to *command* voltage.
+/// The part reports this as a Q7.9 ULINEAR16 with a fixed `2^-9` exponent, which is a
+/// different encoding from the VR12 VID ladder used to *command* voltage.
 pub fn decode_vout_readback(raw: u16) -> f32 {
     raw as f32 / 512.0
+}
+
+/// Decode TPS53647/TPS53667 output voltage from `MFR_VOUT_MEASURED` (`0xD4`,
+/// Q7.9) with automatic fallback to `VOUT_COMMAND` (`0x21`) VR12 VID decode
+/// when `0xD4` is unavailable or reads zero.
+///
+/// Returns `None` when neither source provides a positive voltage.
+pub fn decode_vout_with_vid_fallback(
+    mfr_vout_raw: Option<u16>,
+    vout_cmd_vid: Option<u8>,
+) -> Option<f32> {
+    if let Some(raw) = mfr_vout_raw.filter(|&r| r > 0) {
+        return Some(decode_vout_readback(raw));
+    }
+    vout_cmd_vid.filter(|&vid| vid > 0).map(vid_to_volts)
 }
 
 /// Encode the active phase count for `MFR_SPECIFIC_20` (written as `n - 1`).
@@ -742,5 +759,32 @@ mod tests {
     fn vout_command_register_is_not_the_readback_register() {
         assert_eq!(reg::VOUT_COMMAND, 0x21);
         assert_ne!(reg::VOUT_COMMAND, reg::MFR_SPECIFIC_04);
+        assert_eq!(reg::MFR_VOUT_MEASURED, 0xD4);
+    }
+
+    #[test]
+    fn vr12_vid_0x97_sentinel_is_nudged_to_0x96_and_mfr_vout_falls_back_to_vid() {
+        // 1.000 V maps to VR12 VID 0x97 (factory reset sentinel) and must nudge down to 0x96.
+        assert_eq!(volts_to_vid(1.000), Ok(VID_ONE_VOLT));
+        assert_eq!(
+            vout_command(Variant::Tps53647, 1.000),
+            Ok(VID_ONE_VOLT_SUBSTITUTE)
+        );
+        assert_eq!(VID_ONE_VOLT, 0x97);
+        assert_eq!(VID_ONE_VOLT_SUBSTITUTE, 0x96);
+
+        // Q7.9 MFR_VOUT_MEASURED (0xD4) takes precedence when positive.
+        let measured = decode_vout_with_vid_fallback(Some(614), Some(0x96)).unwrap();
+        assert!((measured - (614.0 / 512.0)).abs() < 1e-6);
+
+        // Zero or failed MFR_VOUT_MEASURED falls back to VOUT_COMMAND VID decode.
+        let fallback_zero = decode_vout_with_vid_fallback(Some(0), Some(0xBF)).unwrap();
+        assert!((fallback_zero - vid_to_volts(0xBF)).abs() < 1e-6);
+        let fallback_err = decode_vout_with_vid_fallback(None, Some(0x96)).unwrap();
+        assert!((fallback_err - 0.995).abs() < 1e-4);
+
+        // Neither available -> None.
+        assert_eq!(decode_vout_with_vid_fallback(Some(0), Some(0)), None);
+        assert_eq!(decode_vout_with_vid_fallback(None, None), None);
     }
 }

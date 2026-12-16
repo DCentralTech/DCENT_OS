@@ -54,8 +54,9 @@
 //!   limits of the rule (no held BM1398/BM1370 page; it does NOT close the
 //!   `hashboard_eeprom.rs` BM1362-vs-BM1398 residual): .
 //!
-//! Cipher/key material is public: `skot/amlogic-cb-tools` (MIT) — the same source
-//! the shipped GPL toolbox already ships.
+//! The protocol reference is `skot/amlogic-cb-tools` (reference revision
+//! `2439d6061c20d0294da66875f2fa6390c25b0ffb`). The shipped GPL Toolbox records
+//! GPL-3.0; WP-35 tracks the exact source revision and license for this material.
 //!
 //! ## G3 live datum (2026-09-02)
 //!
@@ -77,7 +78,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::eeprom_record::chip_family_for_sku;
+use crate::eeprom_record::{catalog_entry_for_sku, chip_family_for_sku};
 use crate::zhiju_eeprom::{bitmain_crc5, Crc5Check};
 
 /// XXTEA delta constant (`2^32 / golden-ratio`).
@@ -85,11 +86,12 @@ const XXTEA_DELTA: u32 = 0x9E37_79B9;
 
 /// The four 16-byte XXTEA key candidates, indexed by the header's low nibble.
 ///
-/// From `skot/amlogic-cb-tools` `eeprom_antminer.rs` (MIT) — byte-identical to the
-/// shipped `dcent-toolbox` `KEY_LARGE`. `key_version = 1` is the one every held
-/// deployed board uses; the others are retained so the header nibble stays the
-/// single source of key selection (and so a future board that picks a different
-/// index decodes without a code change).
+/// From `skot/amlogic-cb-tools` `eeprom_antminer.rs` (see
+/// `THIRD_PARTY_NOTICES.md` for pinned revision and license attribution) —
+/// byte-identical to the shipped `dcent-toolbox` `KEY_LARGE`. `key_version = 1`
+/// is the one every held deployed board uses; the others are retained so the
+/// header nibble stays the single source of key selection (and so a future board
+/// that picks a different index decodes without a code change).
 ///
 /// EVIDENCE BAR: only index 1 is validated against real dumps — all 11 held
 /// deployed pages declare it. Indexes 0/2/3 are unvalidated upstream table entries
@@ -120,7 +122,7 @@ pub const KEY_LARGE: [[u8; 16]; 4] = [
 // |---|---|---|---|---|
 // | `0x04` | `0x11` | deployed 3-region (BHB42xxx, BM1362) | `KEY_LARGE[1]` (`7451ed7c…`) | DESK-DERIVED: 22 held deployed pages; CRC5 known-answer 5/5 real pages |
 // | `0x05` | `0x11` | deployed 3-region (BHB56xxx/BHB68xxx, BM1366/BM1368) | `KEY_LARGE[1]` | DESK-DERIVED: same corpus; refutes the old "BHB56 = AES" reading |
-// | `0x11` | `0x42` | zhiju single block, XXTEA window `[2..0x42)` (BM1398-generation NBP1901) | [`LIVE_PROVEN_BM1398_GENERATION_SLOT1_KEY`] = `uileynimggnagnau` (AMTC jig table slot 1) | **LIVE-PROVEN** bench-20260902-nbp1901 (`.77`, BraiinsOS): 3 EEPROMs / 2 distinct pages, serials byte-exact vs the independent Braiins boot-table oracle, both decoded blocks' CRC5 recompute Match |
+// | `0x11` | `0x42` | zhiju single block, XXTEA window `[2..0x42)` (BM1398-generation NBP1901) | [`LIVE_PROVEN_BM1398_GENERATION_SLOT1_KEY`] (AMTC jig table slot 1) | **LIVE-PROVEN** NBP1901 bench (BraiinsOS): 3 EEPROMs / 2 distinct pages, decoded serials match the independent Braiins boot-table oracle byte for byte, both decoded blocks' CRC5 recompute Match |
 //
 // Caveats on the live `0x11` row: n=1 unit; boards 1/2 carried byte-identical
 // pages (one factory serial on two physical boards), so the sample is 2
@@ -558,9 +560,7 @@ fn read_le_u16(region: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([region[at], region[at + 1]])
 }
 
-/// True for a plausible deployed hashboard SKU: a known catalog prefix (`BHB`/`BHL`
-/// / `A3HB`) followed by printable-ASCII, or an exact catalog hit. The prefix guard
-/// is what makes a wrong-key decrypt fail closed.
+/// The legacy alphanumeric SKU guard, shared with the format-1 parser.
 fn is_plausible_board_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 9 {
         return false;
@@ -572,6 +572,15 @@ fn is_plausible_board_name(name: &str) -> bool {
         || name.starts_with("BHL")
         || name.starts_with("A3HB")
         || chip_family_for_sku(name).is_some()
+}
+
+/// A dashed SKU occupies the entire deployed name field and must resolve to
+/// its own catalog row. Catalog family prefixes cannot validate a dash.
+fn is_exact_dashed_board_name(name: &str) -> bool {
+    name.len() == r1::BOARD_NAME.1
+        && name.starts_with("BHB")
+        && name.ends_with('-')
+        && catalog_entry_for_sku(name).is_some_and(|entry| entry.pattern == name)
 }
 
 /// True when `raw` carries the observed `0x5A` end sentinel at [`SENTINEL_OFFSET`].
@@ -624,7 +633,7 @@ pub fn decode_deployed_eeprom(
 
     // board_name is the discriminator and the plausibility gate.
     let board_name = read_ascii(&region1, r1::BOARD_NAME).unwrap_or_default();
-    if !is_plausible_board_name(&board_name) {
+    if !is_plausible_board_name(&board_name) && !is_exact_dashed_board_name(&board_name) {
         return Err(DeployedEepromError::ImplausibleIdentity {
             board_name_lossy: region1
                 .get(r1::BOARD_NAME.0..r1::BOARD_NAME.0 + r1::BOARD_NAME.1)
@@ -1310,6 +1319,64 @@ f825543962db6d5a5bcf22b0438c6e3bad67545b71fc57a10dc0d22dae63d298";
         assert_eq!(id.frequency_mhz, 670);
         // BHB569xx maps to BM1366 in the shared catalog.
         assert_eq!(id.chip_family(), Some("BM1366"));
+    }
+
+    #[test]
+    fn exact_dashed_skus_decode_for_diagnostics() {
+        for (name, family, marking) in [
+            ("BHB56804-", "BM1366", "S1GX23CM2E"),
+            ("BHB56902-", "BM1366", "S1GX23CM2E"),
+            ("BHB56903-", "BM1366", "S1GX23CM2E"),
+            ("BHB68603-", "BM1368", "L2VXXX"),
+            ("BHB68701-", "BM1368", "L2VXXX"),
+        ] {
+            let mut page = synth_page(0x05, name, marking, 0, 0);
+            let identity = decode_deployed_eeprom(&page).expect(name);
+            assert_eq!(identity.board_name, name);
+            assert_eq!(identity.chip_family(), Some(family));
+            assert_eq!(
+                crate::hashboard_eeprom::observed_protocol_from_deployed_page(&page),
+                None,
+                "{name} awaits deployed-page evidence"
+            );
+            for wrong_key in [0, 2, 3] {
+                page[1] = 0x10 | wrong_key;
+                assert!(
+                    matches!(
+                        decode_deployed_eeprom(&page),
+                        Err(DeployedEepromError::ImplausibleIdentity { .. })
+                    ),
+                    "{name} claimed the wrong key {wrong_key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dashed_sku_requires_an_exact_catalog_row_and_deployed_format() {
+        for name in [
+            "BHB56904-",
+            "BHB68703-",
+            "BHB5690-2",
+            "BHB56902_",
+            "BHB5690-",
+        ] {
+            let page = synth_page(0x05, name, "S1GX23CM2E", 0, 0);
+            assert!(
+                matches!(
+                    decode_deployed_eeprom(&page),
+                    Err(DeployedEepromError::ImplausibleIdentity { .. })
+                ),
+                "{name} is not an exact dashed catalog row"
+            );
+        }
+        let mut format1 = [0; RAW_PAGE_LEN];
+        format1[0] = FORMAT_1_CLASS;
+        format1[1..10].copy_from_slice(b"BHB68701-");
+        assert!(matches!(
+            decode_deployed_eeprom(&format1),
+            Err(DeployedEepromError::ImplausibleIdentity { .. })
+        ));
     }
 
     #[test]

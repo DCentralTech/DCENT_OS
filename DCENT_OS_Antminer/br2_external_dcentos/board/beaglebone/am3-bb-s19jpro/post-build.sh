@@ -11,7 +11,7 @@
 #   serial-mining path with the correct chips_per_chain default and
 #   APW121215f PSU profile.
 #
-# Wave reference: AGENT B3 wave W10.x (2026-05-09).
+# Board reference: am3-bb-s19jpro (2026-05-09).
 #
 # UART decision (B3 / per task brief): DCENT_OS does NOT port the
 # reconstructed `uart_trans.ko` from PORTING_PLAN.md section 3.2. That
@@ -152,12 +152,8 @@ if [ ! -f "${TARGET_DIR}/etc/dcentos/rescue_ssh_enabled" ]; then
     exit 1
 fi
 
-# Production-readiness matrix §7 #4: the AM3-BB cold-boot management-only gate
-# in S82dcentrald falls back to this config when the cold-boot proof marker is
-# absent. It MUST ship so the daemon comes up management-only (no PSU/chain
-# energize) on cold boot. If it is missing the init script fails closed (does
-# not start the mining daemon), but ship-time verification keeps the install
-# image in its intended management-only-by-default posture.
+# The launcher needs this inert config when prestart has degraded or
+# the lab owner has no proof. It must also be present on a healthy release.
 if [ ! -f "${TARGET_DIR}/etc/dcentrald.management-only.toml" ]; then
     echo "DCENTos post-build (am3-bb-s19jpro): ERROR: /etc/dcentrald.management-only.toml missing from rootfs (AM3-BB cold-boot management-only gate)." >&2
     exit 1
@@ -181,7 +177,7 @@ fi
 
 #  W12-B: also ship the stock-Bitmain manifest (parity with
 # zynq + amlogic boards). The daemon probes /etc/dcentos/ first.
-MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../knowledge-base/firmware-archive/stock-bitmain-manifest.json"
+MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
 if [ -f "$MANIFEST_SRC" ]; then
     mkdir -p "${TARGET_DIR}/etc/dcentos"
     cp "$MANIFEST_SRC" "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json"
@@ -231,7 +227,13 @@ if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
         echo "DCENTos post-build (am3-bb-s19jpro): ERROR: release public key not found at ${DCENT_RELEASE_PUBKEY_FILE}" >&2
         exit 1
     fi
+    # A2 (round-5 v2 revision): the anchor prefers the registry-derived
+# multi-block PEM (all listed keys, current first) when composed.
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "${DCENT_RELEASE_ANCHOR_FILE}" ]; then
+    cp "${DCENT_RELEASE_ANCHOR_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+else
     cp "${DCENT_RELEASE_PUBKEY_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+fi
     chmod 644 "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
     echo "DCENTos post-build (am3-bb-s19jpro): embedded release public key"
 elif [ "${DCENT_REQUIRE_RELEASE_KEY:-0}" = "1" ]; then

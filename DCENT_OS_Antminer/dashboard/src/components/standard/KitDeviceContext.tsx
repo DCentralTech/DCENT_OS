@@ -20,11 +20,17 @@ interface HeroKpiProps {
   label: string;
   value: string;
   unit?: string;
+  statusValue?: boolean;
   /** Glossary key → honest hover explanation via the kit `data-tip`. */
   tipKey?: string;
   /** Renders the kit's pulsing live dot (only when telemetry is truthful). */
   live?: boolean;
   sub?: string;
+  /** Second sub line (e.g. the live session difficulty on the Pool cell).
+   *  Distinct from `sub` so the two lines can carry separate tooltips. */
+  detail?: string;
+  /** Glossary key for the `detail` line's own hover explanation. */
+  detailTipKey?: string;
   /** Tween-on-change animation marker class from useValueFlash. */
   flashClass?: string;
   /** Inline sparkline (kit hero-kpi has none, but production keeps the
@@ -35,7 +41,7 @@ interface HeroKpiProps {
 // Mirrors the kit's HeroKpi: a `.hero-kpi` cell with optional live dot,
 // `.kpi-label`, and a `.kpi-value` whose number animates on change
 // (kit `.kpi-num-anim`).
-function HeroKpi({ label, value, unit, tipKey, live, sub, flashClass, sparkData }: HeroKpiProps) {
+function HeroKpi({ label, value, unit, statusValue, tipKey, live, sub, detail, detailTipKey, flashClass, sparkData }: HeroKpiProps) {
   return (
     <div
       className={`hero-kpi ${flashClass ?? ''}`}
@@ -44,11 +50,20 @@ function HeroKpi({ label, value, unit, tipKey, live, sub, flashClass, sparkData 
     >
       {live && <span className="hero-kpi-live" aria-hidden="true" />}
       <div className="kpi-label">{label}</div>
-      <div className="kpi-value">
+      <div className={`kpi-value${statusValue ? ' kpi-value--status' : ''}`}>
         <span className="kpi-num-anim">{value}</span>
         {unit && <span className="unit">{unit}</span>}
       </div>
       {sub && <div className="kpi-sub">{sub}</div>}
+      {detail && (
+        <div
+          className="kpi-sub"
+          data-testid="hero-kpi-pool-difficulty"
+          data-tooltip={detailTipKey ? glossaryText(detailTipKey) : undefined}
+        >
+          {detail}
+        </div>
+      )}
       {sparkData && sparkData.length > 5 && (
         <Sparkline
           data={sparkData.slice(-30)}
@@ -77,6 +92,11 @@ export interface KitDeviceContextProps {
   poolDisplay: string;
   poolHost: string;
   poolLive: boolean;
+  /** The live session (pool target) difficulty, ALREADY formatted honestly
+   *  by the caller from the websocket stats pool state — a number when the
+   *  daemon reports one, an explicit "not reported" line when it does not.
+   *  Omitted only when the caller has no pool state concept at all. */
+  poolDifficulty?: string;
   sharesValue: string;
   sharesSub: string;
 }
@@ -117,6 +137,7 @@ export function KitDeviceContext(props: KitDeviceContextProps) {
           label={props.hashrateLabel}
           value={props.showHashrate ? props.hashrateValue : props.topKpiStatus}
           unit={props.showHashrate ? ` ${props.hashrateUnit}` : undefined}
+          statusValue={!props.showHashrate}
           tipKey={props.isProxyTelemetry ? 'hashrate_proxied' : 'hashrate_local_vs_pool'}
           live={props.showHashrate}
           flashClass={props.showHashrate ? props.hashrateFlashClass : ''}
@@ -131,9 +152,12 @@ export function KitDeviceContext(props: KitDeviceContextProps) {
         <HeroKpi
           label="Pool"
           value={props.poolDisplay}
+          statusValue
           tipKey="pool_state"
           live={props.poolLive}
           sub={props.poolHost}
+          detail={props.poolDifficulty}
+          detailTipKey="pool_target_difficulty"
         />
         <HeroKpi
           label="Shares (acc / rej)"

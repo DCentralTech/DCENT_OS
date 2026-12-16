@@ -1,0 +1,16 @@
+{
+  "schema": "dcent-hashboard-identity-only-v1",
+  "source_bms_sha256": "bb50f548041e8615561d5ee54b2b4e9b7b8c2147d8b540afb66a01a07e796a7e",
+  "source_table_offset": 18899248,
+  "source_table_end": 19053399,
+  "source_table_sha256": "0c8f8e22eb1c5975aa7e700bbc05cc535ea6048aecd17d729461ed73159c6ae0",
+  "published_release": "https://github.com/epicblockchain/umcos-antminer/releases/tag/v1.28.4",
+  "boards": [
+    {
+      "model_id": "A3HB70506",
+      "chip_name": "BM1370",
+      "chips_per_chain": 91,
+      "used_in": "Antminer S21 XP"
+    }
+  ]
+}

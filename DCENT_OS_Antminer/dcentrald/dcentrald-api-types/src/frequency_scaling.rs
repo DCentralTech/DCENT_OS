@@ -11,8 +11,10 @@
 //!   `freq_step` MHz increments (default 5 MHz/step) at 200-500 ms per step.
 //!
 //! Per-family cores_per_chip is the canonical hashrate-divisor for autotune
-//! decisions. **HAZARD**: BM1362 has 4 cores per chip (NOT 894); using 894
-//! overestimates by ~220×.
+//! decisions. **HAZARD**: BM1362 has 65 big cores per chip (stock topol
+//! `asic_core_num`, E15 2026-10-12 — the probe-era "4" was a ChipAddress
+//! readback mis-parse); the small-core slot count is 514 (NOT this table —
+//! see `MinerProfile::nonce_attribution_cores`).
 //!
 //! HAL-free: pure planner. The runtime adapter inside
 //! `dcentrald-autotuner` consumes the ramp sequence and threads the
@@ -39,18 +41,26 @@ pub const QUIET_SETTLE_SECONDS: u64 = 120;
 
 /// Cores-per-chip lookup per chip family (RE doc §1 line 47).
 ///
-/// **HAZARD** (RE doc): BM1362 = 4, NOT 894. BM1368 has 80 big × 16
-/// small = 1280 small cores. Using the wrong number wrecks the
-/// autotuner's hashrate model.
+/// **HAZARD**: BM1362 = 65 big cores (stock topol `asic_core_num: 65`,
+/// sha256 `61a6404b…`, E15 stock evidence 2026-10-12 — retired: the
+/// probe-era "4"). BM1370 = 128 big cores (stock topol `asic_core_num:
+/// 128`, S21-XP-Hydro Zynq topol sha256 `d765e8ef…`, SG-1 graduation
+/// 2026-10-12 — retired: the BM1368-copied 1280). BM1368 has 80 big × 16
+/// small = 1280 small cores.
+/// Using the wrong number wrecks the autotuner's hashrate model.
 pub fn cores_per_chip(family: ChipFamily) -> u32 {
     match family {
         ChipFamily::Bm1387 => 114,
         ChipFamily::Bm1397 => 672,
         ChipFamily::Bm1398 => 672,
-        ChipFamily::Bm1362 => 4,
+        // Stock topol `asic_core_num: 65` (E15, 2026-10-12; was 4 — the
+        // ChipAddress-readback mis-parse).
+        ChipFamily::Bm1362 => 65,
         ChipFamily::Bm1366 => 894,
         ChipFamily::Bm1368 => 1280,
-        ChipFamily::Bm1370 => 1280,
+        // Stock topol `asic_core_num: 128` (SG-1 graduation, 2026-10-12;
+        // was 1280 — copied from BM1368, never measured on BM1370).
+        ChipFamily::Bm1370 => 128,
         //  W5-A: scrypt families. BM1485 = 12 cores per
         // `BM1485_CORE_NUM` from cgminer-ltc (`bm1485.rs:83`).
         // BM1489 placeholder pending  live capture.
@@ -150,23 +160,33 @@ mod tests {
 
     #[test]
     fn cores_per_chip_table_matches_re_doc_verbatim() {
-        // RE doc §1 line 47 verbatim:
+        // RE doc §1 line 47 verbatim (BM1362 row superseded 2026-10-12 by
+        // the stock census 65 — E15; the RE doc's "4" was the same
+        // ChipAddress mis-parse retired tree-wide; BM1370 row superseded
+        // 2026-10-12 by the stock census 128 — SG-1 graduation, the
+        // BM1368-copied 1280 was never measured on BM1370):
         //   BM1387=114, BM1397=672, BM1398=672,
-        //   BM1362=4, BM1366=894, BM1368=894 (80×16=1280 small),
-        //   BM1370=1280
+        //   BM1362=65 (stock asic_core_num), BM1366=894, BM1368=1280
+        //   (80×16 small), BM1370=128 (stock asic_core_num)
         assert_eq!(cores_per_chip(ChipFamily::Bm1387), 114);
         assert_eq!(cores_per_chip(ChipFamily::Bm1397), 672);
         assert_eq!(cores_per_chip(ChipFamily::Bm1398), 672);
-        assert_eq!(cores_per_chip(ChipFamily::Bm1362), 4);
+        assert_eq!(cores_per_chip(ChipFamily::Bm1362), 65);
         assert_eq!(cores_per_chip(ChipFamily::Bm1366), 894);
         assert_eq!(cores_per_chip(ChipFamily::Bm1368), 1280);
-        assert_eq!(cores_per_chip(ChipFamily::Bm1370), 1280);
+        assert_eq!(cores_per_chip(ChipFamily::Bm1370), 128);
     }
 
     #[test]
-    fn bm1362_cores_must_be_4_not_894() {
-        // RE doc HAZARD callout. Using 894 overestimates hashrate by ~220×.
-        assert_eq!(cores_per_chip(ChipFamily::Bm1362), 4);
+    fn bm1362_cores_are_the_stock_census_65() {
+        // Stock topol.conf asic_core_num: 65 (E15 stock evidence,
+        // 2026-10-12, sha256 61a6404b…). The retired values — the probe-era
+        // readback mis-parse "4" and the borrowed-from-BM1366 slot count
+        // "894" — are pinned out: 894 is a SMALL-CORE SLOT count (514 per
+        // stock), never this table's big-core figure.
+        assert_eq!(cores_per_chip(ChipFamily::Bm1362), 65);
+        assert_ne!(cores_per_chip(ChipFamily::Bm1362), 4);
+        assert_ne!(cores_per_chip(ChipFamily::Bm1362), 894);
     }
 
     #[test]

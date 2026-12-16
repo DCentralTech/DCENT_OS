@@ -14,7 +14,7 @@
 #
 # Output files produced in $BINARIES_DIR:
 #   - rootfs.squashfs   (from Buildroot)
-#   - kernel            (staged from knowledge-base extractions)
+#   - kernel            (staged from vendor-inputs extractions)
 #   - dcentos-sysupgrade-am2-s19pro.tar   (our product)
 #   - BUILD_INFO.txt
 #
@@ -28,7 +28,7 @@
 #     /tmp overlay — a baked BM1398 image still needs a verified kernel.
 #   - FPGA bitstream: am2 uses Braiins-authored s9-io-am2 (2022-12-08) in
 #     mtd2/mtd3 — shared with am2-s19jpro. This script stages it from
-#      when present. Missing = build
+#     vendor-inputs/extractions/s19j/ when present. Missing = build
 #     continues with a WARN (the rootfs is still valid for deploy-only
 #     workflows).
 #
@@ -69,8 +69,8 @@ echo "  SHA256: ${ROOTFS_SHA256}"
 # Locate a kernel for the am2-s19pro sysupgrade package.
 # Probe order (most-specific to least):
 #   1. $DCENT_AM2_S19PRO_KERNEL (env override — Phase 3 will set this)
-#   2. <repo>/   (am2 shared)
-#   3. <repo>/
+#   2. <repo>/vendor-inputs/extractions/s19j/kernel.bin   (am2 shared)
+#   3. <repo>/vendor-inputs/research/s19j/live-probe-139/kernel.bin
 #   S9 fallback is deliberately banned for am2 production packages.
 # -----------------------------------------------------------------------------
 # BR2_EXTERNAL_DCENTOS_PATH = DCENT_OS_Antminer/br2_external_dcentos
@@ -138,13 +138,13 @@ if [ -n "${DCENT_AM2_S19PRO_KERNEL:-}" ] && [ -f "${DCENT_AM2_S19PRO_KERNEL}" ];
 elif [ -f "${VENDOR_BOOT}/kernel.bin" ]; then
     KERNEL="${VENDOR_BOOT}/kernel.bin"
     KERNEL_SRC="vendor/soc-boot/s19j"
-elif [ -f "${REPO_ROOT}/knowledge-base/extractions/s19j/kernel.bin" ]; then
-    echo "WARN: using private lab knowledge-base/extractions/s19j/kernel.bin (not a public build input)." >&2
-    KERNEL="${REPO_ROOT}/knowledge-base/extractions/s19j/kernel.bin"
+elif [ -f "${REPO_ROOT}/vendor-inputs/extractions/s19j/kernel.bin" ]; then
+    echo "WARN: using private lab vendor-inputs/extractions/s19j/kernel.bin (not a public build input)." >&2
+    KERNEL="${REPO_ROOT}/vendor-inputs/extractions/s19j/kernel.bin"
     KERNEL_SRC="private-lab:s19j"
-elif [ -f "${REPO_ROOT}/knowledge-base/research/s19j/live-probe-139/kernel.bin" ]; then
-    KERNEL="${REPO_ROOT}/knowledge-base/research/s19j/live-probe-139/kernel.bin"
-    KERNEL_SRC="knowledge-base/research/s19j/live-probe-139"
+elif [ -f "${REPO_ROOT}/vendor-inputs/research/s19j/live-probe-139/kernel.bin" ]; then
+    KERNEL="${REPO_ROOT}/vendor-inputs/research/s19j/live-probe-139/kernel.bin"
+    KERNEL_SRC="vendor-inputs/research/s19j/live-probe-139"
 fi
 
 if [ -z "$KERNEL" ]; then
@@ -152,7 +152,7 @@ if [ -z "$KERNEL" ]; then
     echo "  Expected one of:" >&2
     echo "    \$DCENT_AM2_S19PRO_KERNEL" >&2
     echo "    ${VENDOR_BOOT}/kernel.bin  (or set $DCENT_AM2_S19PRO_KERNEL)" >&2
-    echo "    ${REPO_ROOT}/knowledge-base/research/s19j/live-probe-139/kernel.bin" >&2
+    echo "    ${REPO_ROOT}/vendor-inputs/research/s19j/live-probe-139/kernel.bin" >&2
     echo "  Refusing to package am2-s19pro with an S9 kernel placeholder." >&2
     exit 1
 fi
@@ -175,9 +175,9 @@ if [ -n "${DCENT_AM2_S19PRO_BITSTREAM:-}" ] && [ -f "${DCENT_AM2_S19PRO_BITSTREA
     BITSTREAM="${DCENT_AM2_S19PRO_BITSTREAM}"
 elif [ -f "${VENDOR_BOOT}/fpga_bitstream.bit" ]; then
     BITSTREAM="${VENDOR_BOOT}/fpga_bitstream.bit"
-elif [ -f "${REPO_ROOT}/knowledge-base/extractions/s19j/fpga_bitstream.bit" ]; then
-    echo "WARN: using private lab knowledge-base/extractions/s19j/fpga_bitstream.bit (not a public build input)." >&2
-    BITSTREAM="${REPO_ROOT}/knowledge-base/extractions/s19j/fpga_bitstream.bit"
+elif [ -f "${REPO_ROOT}/vendor-inputs/extractions/s19j/fpga_bitstream.bit" ]; then
+    echo "WARN: using private lab vendor-inputs/extractions/s19j/fpga_bitstream.bit (not a public build input)." >&2
+    BITSTREAM="${REPO_ROOT}/vendor-inputs/extractions/s19j/fpga_bitstream.bit"
 fi
 
 # -----------------------------------------------------------------------------

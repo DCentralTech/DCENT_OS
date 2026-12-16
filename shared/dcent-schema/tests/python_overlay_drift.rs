@@ -246,7 +246,7 @@ fn write_tools_parser_recovers_the_canonical_write_kernel() {
 ///
 /// WHY THIS EXISTS (MCP-1, P1 security, missing-test):
 /// `dcent-schema::mcp` only carries the cross-firmware vocabulary (the kernel-6
-/// + tuning superset). The 7 **OS-private raw-hardware write tools** below
+/// and tuning superset). The 7 **OS-private raw-hardware write tools** below
 /// (`write_devmem` / `write_fpga_register` / `write_i2c_register` / `gpio_write`
 /// / `board_control` / `service_control` / `set_config`) are NOT in the Rust
 /// registry — they live ONLY as live handlers in the Python overlay's `TOOLS`
@@ -572,6 +572,7 @@ fn os_private_raw_hardware_write_tools_are_live_handlers_in_both_overlays() {
 ///     — live in the `TOOLS` registry, and `tools/list` emits their name from
 ///     the dict key via `{"name": name, ...}`, so the literal `"name":
 ///     "set_fan_speed"` never appears in source).
+///
 /// Asserting on these two descriptor FORMS (never a bare substring) keeps a name
 /// that only appears in a comment/description from producing a false PASS — the
 /// same discipline as the kernel drift guard above.

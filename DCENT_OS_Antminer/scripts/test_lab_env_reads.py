@@ -103,12 +103,32 @@ class ProductionEnvironmentReaders(unittest.TestCase):
             source.mkdir(parents=True)
             (source / "lib.rs").write_text('''
                 #[cfg(test)] #[path = "fixture.rs"] mod tests;
+                #[cfg(test)] mod inline_tests { include!("included_test.rs"); }
                 mod suspicious_tests;
             ''')
-            (source / "fixture.rs").write_text('fn f() { std::env::var("DCENT_TEST_CHILD"); }')
+            (source / "fixture.rs").write_text('''
+                #[path = "nested_helper.rs"] mod helper;
+                fn f() { std::env::var("DCENT_TEST_CHILD"); }
+            ''')
+            (source / "nested_helper.rs").write_text('fn h() { std::env::var("DCENT_NESTED_HELPER"); }')
+            (source / "included_test.rs").write_text('fn g() { std::env::var("DCENT_INCLUDED_TEST"); }')
             (source / "suspicious_tests.rs").write_text('fn f() { std::env::var("DCENT_REAL"); }')
             rows = scan_tree(workspace)
             self.assertEqual([r.path for r in rows], ["dcentrald/src/suspicious_tests.rs"])
+
+    def test_production_reference_prevents_transitive_test_exclusion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            source = workspace / "dcentrald/src"
+            source.mkdir(parents=True)
+            (source / "lib.rs").write_text('''
+                #[cfg(test)] #[path = "fixture.rs"] mod tests;
+                #[path = "shared_helper.rs"] mod live_helper;
+            ''')
+            (source / "fixture.rs").write_text('#[path = "shared_helper.rs"] mod helper;')
+            (source / "shared_helper.rs").write_text('fn h() { std::env::var("DCENT_PROD_LEAK"); }')
+            rows = scan_tree(workspace)
+            self.assertEqual([r.path for r in rows], ["dcentrald/src/shared_helper.rs"])
 
     def test_inner_test_cfg_excludes_entire_file(self):
         self.assertFalse(self.readers('#![cfg(test)] fn f() { std::env::var("DCENT_TEST"); }'))

@@ -55,6 +55,15 @@ EXPECTED_CONSTRAINT_FUNCTIONS = {
     "build_constraints",
     "build_constraints_for_chip",
 }
+EXPECTED_TLS_TYPES = {
+    "GrpcTlsConfig",
+    "GrpcTlsError",
+}
+EXPECTED_TLS_FUNCTIONS = {
+    "serve_with_tls",
+}
+EXPECTED_TLS_METHODS = {"from_files"}
+EXPECTED_TLS_CONSTANTS = set()
 EXPECTED_CONSTRAINT_CONSTANTS = {
     "DEFAULT_BM1362_FREQ_MAX_MHZ",
     "DEFAULT_BM1362_FREQ_MIN_MHZ",
@@ -168,6 +177,7 @@ class DcentraldApiGrpcSurfaceRegistryTests(unittest.TestCase):
         cls.constraints = (CRATE_ROOT / "src" / "constraints.rs").read_text(
             encoding="utf-8"
         )
+        cls.tls = (CRATE_ROOT / "src" / "tls.rs").read_text(encoding="utf-8")
         cls.proto = (CRATE_ROOT / "proto" / "dcent_v1.proto").read_text(
             encoding="utf-8"
         )
@@ -177,7 +187,7 @@ class DcentraldApiGrpcSurfaceRegistryTests(unittest.TestCase):
 
     def test_registry_identity_paths_and_ledger_scope_are_exact(self) -> None:
         self.assertEqual(self.registry["schema_version"], 1)
-        self.assertEqual(self.registry["generated"], "2026-08-19")
+        self.assertEqual(self.registry["generated"], "2026-10-08")
         self.assertEqual(self.registry["crate"], "dcentrald-api-grpc")
         self.assertEqual(
             self.registry["crate_root"],
@@ -187,7 +197,7 @@ class DcentraldApiGrpcSurfaceRegistryTests(unittest.TestCase):
             self.registry["proto_source"],
             "DCENT_OS_Antminer/dcentrald/dcentrald-api-grpc/proto/dcent_v1.proto",
         )
-        self.assertEqual(set(self.modules), {"crate_root", "constraints"})
+        self.assertEqual(set(self.modules), {"crate_root", "constraints", "tls"})
         self.assertEqual(self.registry["ledger_rows"], [])
         self.assertGreaterEqual(len(self.registry["ledger_scope_reason"]), 180)
         for row in self.registry["modules"]:
@@ -234,7 +244,21 @@ class DcentraldApiGrpcSurfaceRegistryTests(unittest.TestCase):
             set(constraint_row["public_constants"]), EXPECTED_CONSTRAINT_CONSTANTS
         )
         self.assertEqual(constraint_row["public_types"], [])
+        tls_row = self.modules["tls"]
+        self.assertEqual(
+            set(tls_row["public_types"]), EXPECTED_TLS_TYPES
+        )
+        self.assertEqual(
+            set(tls_row["public_functions"]), EXPECTED_TLS_FUNCTIONS
+        )
+        self.assertEqual(set(tls_row["public_methods"]), EXPECTED_TLS_METHODS)
+        self.assertEqual(set(tls_row["public_constants"]), EXPECTED_TLS_CONSTANTS)
+        self.assertEqual(
+            rust_public_fields(self.tls, "GrpcTlsConfig"),
+            set(tls_row["public_fields"]["GrpcTlsConfig"]),
+        )
         self.assertIn("pub mod constraints;", self.lib)
+        self.assertIn("pub mod tls;", self.lib)
         self.assertIn("pub mod dcent {", self.lib)
 
         shapes = self.registry["root_public_shapes"]
@@ -416,14 +440,30 @@ class DcentraldApiGrpcSurfaceRegistryTests(unittest.TestCase):
         main = (DCENTOS_ROOT / "dcentrald" / "dcentrald" / "src" / "main.rs").read_text(
             encoding="utf-8"
         )
-        self.assertIn("dcentrald_api_grpc::install_runtime_snapshot_rx", daemon)
-        self.assertIn("dcentrald_api_grpc::install_write_delegate", daemon)
-        self.assertIn("let grpc_reflection_enabled = config.api.grpc.reflection;", main)
-        call = re.search(
-            r"dcentrald_api_grpc::serve\(\s*addr,\s*home_mode,\s*grpc_chip_family,\s*grpc_reflection_enabled,\s*\)",
-            main,
+        runtime_api = (
+            DCENTOS_ROOT / "dcentrald" / "dcentrald" / "src" / "runtime" / "api.rs"
+        ).read_text(encoding="utf-8")
+        runtime_api_prod = runtime_api.split("\n#[cfg(test)]\nmod tests", 1)[0]
+        main_prod = main.split("\n#[cfg(test)]\nmod tests", 1)[0]
+
+        # WP-37: unified startup in runtime/api.rs owns the single gRPC
+        # listener and the one-shot runtime snapshot receiver install.
+        self.assertIn("dcentrald_api_grpc::install_runtime_snapshot_rx", runtime_api_prod)
+        self.assertEqual(
+            runtime_api_prod.count("dcentrald_api_grpc::install_runtime_snapshot_rx("), 1
         )
-        self.assertIsNotNone(call)
+        self.assertIn("let grpc_enabled = config.api.grpc.enabled;", runtime_api_prod)
+        self.assertIn("let grpc_reflection_enabled = config.api.grpc.reflection;", runtime_api_prod)
+        calls = list(
+            re.finditer(
+                r"dcentrald_api_grpc::serve\(\s*addr,\s*grpc_home_mode,\s*grpc_chip_family,\s*grpc_reflection_enabled,\s*\)",
+                runtime_api_prod,
+            )
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("dcentrald_api_grpc::serve(", main_prod)
+        # Lab-gated write delegate remains installed exclusively on the standard daemon path.
+        self.assertIn("dcentrald_api_grpc::install_write_delegate", daemon)
 
     def test_config_defaults_and_no_stale_scaffold_claims(self) -> None:
         config = (DCENTOS_ROOT / "dcentrald" / "dcentrald" / "src" / "config.rs").read_text(
@@ -459,24 +499,30 @@ class DcentraldApiGrpcSurfaceRegistryTests(unittest.TestCase):
         expected = self.registry["unit_tests"]
         self.assertEqual(actual_root, set(expected["crate_root"]))
         self.assertEqual(actual_constraints, set(expected["constraints"]))
-        self.assertEqual((len(actual_root), len(actual_constraints)), (17, 14))
+        actual_tls = rust_tests(self.tls)
+        self.assertEqual(actual_tls, set(expected["tls"]))
+        self.assertEqual(
+            (len(actual_root), len(actual_constraints), len(actual_tls)),
+            (17, 14, 9),
+        )
         self.assertEqual(self.modules["crate_root"]["tests"], 17)
         self.assertEqual(self.modules["constraints"]["tests"], 14)
-        self.assertEqual(self.registry["total_tests"], 31)
+        self.assertEqual(self.modules["tls"]["tests"], 9)
+        self.assertEqual(self.registry["total_tests"], 40)
         self.assertEqual(
             self.registry["compile_profiles"],
             [
                 {
                     "profile": "default",
                     "features": [],
-                    "public_modules": 2,
+                    "public_modules": 3,
                     "root_public_types": 20,
                     "root_public_functions": 4,
                     "proto_messages": 20,
                     "proto_fields": 57,
                     "proto_services": 5,
                     "proto_rpcs": 10,
-                    "tests": 31,
+                    "tests": 40,
                 }
             ],
         )
@@ -487,13 +533,14 @@ class DcentraldApiGrpcSurfaceRegistryTests(unittest.TestCase):
             {
                 "delegate_mutations",
                 "fixed_token_file_reads",
+                "mtls_transport",
                 "reflection",
                 "snapshot_reads",
                 "tcp_listener",
             },
         )
         self.assertEqual(len(self.registry["rpc_effects"]), 10)
-        self.assertEqual(len(self.registry["safety_invariants"]), 12)
+        self.assertEqual(len(self.registry["safety_invariants"]), 13)
         self.assertEqual(len(self.registry["known_external_blockers"]), 2)
         for needle in (
             "authenticated operator",

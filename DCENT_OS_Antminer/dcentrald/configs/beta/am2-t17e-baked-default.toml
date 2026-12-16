@@ -1,5 +1,5 @@
 # Exact T17e / 78-chip BM1396 cold-300 source profile.
-# Mining stays disabled until pool setup and native runtime admission.
+# Mining intent is armed (A7) and waits for owner pool setup and native runtime admission.
 # Support development: https://d-central.tech/fund/
 [general]
 hostname = "dcentos-t17e"
@@ -12,10 +12,11 @@ password = "x"
 protocol = "sv1"
 
 [mining]
-enabled = false
+enabled = true
 model = "t17e"
 frequency_mhz = 300
-voltage_mv = 20000
+# The native runtime uses factory voltage calibration.
+voltage_mv = 0
 version_rolling = false
 passthrough = false
 suggest_difficulty = 256

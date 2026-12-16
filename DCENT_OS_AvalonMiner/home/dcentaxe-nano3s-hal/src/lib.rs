@@ -11,10 +11,13 @@
 // Phase 1 scaffold — modules are stubs. Real implementations land in next plan.
 
 pub mod gpio;
+pub mod husb238a;
 pub mod i2c;
 pub mod ina226;
 pub mod pwm;
 pub mod temp;
+pub mod timer;
+pub mod wdt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvalonHomeBoard {
@@ -65,6 +68,12 @@ pub fn detect_platform_from_model(model: &str) -> AvalonHomeBoard {
 pub enum HalError {
     #[error("sysfs path not found: {0}")]
     SysfsMissing(String),
+
+    #[error("invalid HAL argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("sensor fault: {0}")]
+    SensorFault(String),
 
     #[error("io: {0}")]
     Io(#[from] std::io::Error),

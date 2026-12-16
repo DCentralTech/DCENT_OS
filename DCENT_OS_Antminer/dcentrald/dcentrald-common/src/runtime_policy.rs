@@ -4,6 +4,10 @@
 //! authorities. None implies another, and publication eligibility is not an
 //! installer or storage contract. Physical identity/polarity checks still apply.
 
+#[path = "sd_trial_policy.rs"]
+mod sd_trial_policy;
+pub use sd_trial_policy::{permits_sd_trial_work, TrialWorkBinding};
+
 use crate::{BoardDesc, ReleaseChannel, WorkEngineKind};
 use dcent_schema::hardware::UpdateMechanism;
 
@@ -26,20 +30,44 @@ impl BoardRuntimePolicy {
         if registered != board {
             return None;
         }
-        let daemon_hardware = board.release_channel.is_publishable()
+        let (trial_boot_cut, trial_daemon) = if board.release_channel.is_trial()
+            && !board.enablement.allows_persistent_update()
+        {
+            sd_trial_policy::facets(board)
+        } else {
+            (false, false)
+        };
+        let daemon_hardware = (board.release_channel.is_publishable() || trial_daemon)
             && board.work_engine != WorkEngineKind::ManagementOnly;
         // The distinct deployed NoPic row admits its existing boot cut only.
         // Exact full-row equality prevents borrowing this exception for another
         // board or for a caller-modified descriptor. It never enables mining.
-        let boot_safeoff = daemon_hardware || *board == BoardDesc::am3_s19kpro_nopic();
+        let boot_safeoff = if board.release_channel.is_trial() {
+            trial_boot_cut
+        } else {
+            daemon_hardware || *board == BoardDesc::am3_s19kpro_nopic()
+        };
         Some(Self {
             board_target: board.board_target,
             release_channel: board.release_channel,
             boot_safeoff,
             daemon_hardware,
-            // A host rootfs-window writer cannot authorize on-target OTA-08.
+            // On-target OTA storage is admitted for every target with a
+            // verified persistent update writer: Zynq UBI env A/B writers
+            // (including era-A stock-UI bootstrap), 6-MTD Amlogic
+            // HostRootfsWindow, 7-MTD Amlogic HostNvdataUbifs (mtd6 UBIFS A/B
+            // slots; never touches mtd5 config), and CV1835 Cv1835NvdataOverlay
+            // (Layer A /nvdata service + Layer B reversible p3 overlay; never
+            // touches fip.bin/gpt.img/p1).
             ota_storage: board.enablement.allows_persistent_update()
-                && board.enablement.update_mechanism == UpdateMechanism::ZynqUbiFwSetenv,
+                && matches!(
+                    board.enablement.update_mechanism,
+                    UpdateMechanism::ZynqUbiFwSetenv
+                        | UpdateMechanism::ZynqUbiFwSetenvStockWebUiEraA
+                        | UpdateMechanism::HostRootfsWindow
+                        | UpdateMechanism::HostNvdataUbifs
+                        | UpdateMechanism::Cv1835NvdataOverlay
+                ),
             persistent_update_allowed: board.enablement.allows_persistent_update(),
             update_mechanism: board.enablement.update_mechanism,
         })
@@ -78,7 +106,14 @@ mod tests {
             assert_eq!(
                 policy.ota_storage,
                 policy.persistent_update_allowed
-                    && policy.update_mechanism == UpdateMechanism::ZynqUbiFwSetenv
+                    && matches!(
+                        policy.update_mechanism,
+                        UpdateMechanism::ZynqUbiFwSetenv
+                            | UpdateMechanism::ZynqUbiFwSetenvStockWebUiEraA
+                            | UpdateMechanism::HostRootfsWindow
+                            | UpdateMechanism::HostNvdataUbifs
+                            | UpdateMechanism::Cv1835NvdataOverlay
+                    )
             );
             if board.release_channel == ReleaseChannel::Unsupported {
                 assert!(!policy.daemon_hardware, "{}", board.board_target);
@@ -90,14 +125,18 @@ mod tests {
     fn runtime_policy_s19k_boot_daemon_and_storage_stay_independent() {
         let guarded = BoardRuntimePolicy::for_board(&BoardDesc::am3_s19kpro()).unwrap();
         assert!(guarded.boot_safeoff && guarded.daemon_hardware);
-        assert!(!guarded.ota_storage);
+        assert!(guarded.ota_storage);
         assert!(guarded.persistent_update_allowed);
         assert_eq!(guarded.update_mechanism, UpdateMechanism::HostRootfsWindow);
+        // 7-MTD S19k Pro NoPic & S19j Pro+ use HostNvdataUbifs (never 6-MTD HostRootfsWindow).
         let nopic = BoardRuntimePolicy::for_board(&BoardDesc::am3_s19kpro_nopic()).unwrap();
-        assert!(nopic.boot_safeoff);
-        assert!(!nopic.daemon_hardware && !nopic.ota_storage);
+        assert!(nopic.boot_safeoff && nopic.daemon_hardware && nopic.ota_storage);
+        assert_eq!(nopic.update_mechanism, UpdateMechanism::HostNvdataUbifs);
+        let plus = BoardRuntimePolicy::for_board(&BoardDesc::am3_s19jproplus()).unwrap();
+        assert!(plus.boot_safeoff && plus.daemon_hardware && plus.ota_storage);
+        assert_eq!(plus.update_mechanism, UpdateMechanism::HostNvdataUbifs);
         let mut forged = BoardDesc::am3_s19kpro_nopic();
-        forged.release_channel = ReleaseChannel::Beta;
+        forged.release_channel = ReleaseChannel::Unsupported;
         assert!(BoardRuntimePolicy::for_board(&forged).is_none());
     }
 

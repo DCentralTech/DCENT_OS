@@ -2,7 +2,7 @@
 //!
 //! Campaign `2026-09-07-antminer-beta-execution` R03. Every "captured" byte
 //! array below was transcribed from the held S9k `cgminer.dec` decompilation
-//! — the
+//! () — the
 //! frame body is the exact stock builder output and the trailing CRC5 byte is
 //! the value stock's `CRC5@1AE70.c` produces for it (independently recomputed
 //! and cross-checked with a Python bit-serial implementation before being

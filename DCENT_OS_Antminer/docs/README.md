@@ -14,7 +14,6 @@ Welcome to the DCENT_OS docs. Start with the [project README](../README.md) for 
 - [Architecture deep dive](DCENTRALD_ARCHITECTURE.md) — historical runtime design (large; handbook supersedes for navigation)
 - [Technical debt register](TECHNICAL_DEBT_REGISTER.md) — production-readiness debt with closure evidence
 - [Custom firmware background](CUSTOM_FIRMWARE.md) — why DCENT_OS exists and where it's going
-- [How it compares](COMPARISON.md) — DCENT_OS vs. Braiins OS+ / LuxOS / VNish
 - [FAQ](FAQ.md) — the questions everyone asks
 
 ## Project
@@ -29,4 +28,4 @@ Welcome to the DCENT_OS docs. Start with the [project README](../README.md) for 
 
 ---
 
-*Built by the Mining Hackers at [D-Central Technologies](https://d-central.tech/).*
+*Built by the Mining Hackers at [D-Central Technologies](https://d-central.tech/) · [Fund the work](https://d-central.tech/fund/).*

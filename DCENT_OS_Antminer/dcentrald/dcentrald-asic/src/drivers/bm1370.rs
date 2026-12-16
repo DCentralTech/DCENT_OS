@@ -5,7 +5,9 @@
 //!
 //! Key characteristics:
 //!   - 3nm process (most advanced Bitmain chip)
-//!   - 1280 cores per chip (80 domains x 16 small cores)
+//!   - 128 big (hashing) engines per chip, 2040 small-core nonce slots
+//!     (stock `asic_core_num`/`asic_small_core_num`, 16 small per core —
+//!     SG-1 graduation 2026-10-12; see CORES_PER_CHIP below)
 //!   - 65 chips per chain on S21 Pro (13 domains x 5)
 //!   - ~1.2V core voltage (NoPic/LDO voltage control, same as BM1368/S21)
 //!   - 11-byte nonce response with version field
@@ -66,8 +68,18 @@ pub const DEFAULT_CHIPS_PER_CHAIN: u8 = 65;
 /// BM1370 response size: 11 bytes (nonce + midstate_num + job_id + version + flags).
 pub const RESPONSE_BYTES: usize = 11;
 
-/// Number of SHA-256 cores per BM1370 chip (80 domains x 16 small cores).
-const CORES_PER_CHIP: u32 = 1280;
+/// Number of big SHA-256 engines per BM1370 chip — 128, stock
+/// `asic_core_num` (SG-1 graduation, 2026-10-12, lane
+/// `prod-ready/bm1370-ladder-20261012`). Source: S21-XP-Hydro Zynq
+/// `topol.conf` (sha256 `d765e8ef…`, E15 nonce doc P8; machines
+/// H6HB70601/02, H6HB70501, H1HB70601) + the U3S21EXPH `.bmu` decode
+/// (frontier doc §9.2, H1HB70601..04) + the ePIC DB — three independent
+/// sources at 128 big x 16 small (2040 small-core nonce slots; the
+/// nonce-attribution slot count lives on the MinerProfile row, not here).
+/// The legacy 1280 ("80 domains x 16 small cores") was copied from the
+/// BM1368 row — BM1368's own geometry, asserted but never measured on
+/// BM1370 silicon.
+const CORES_PER_CHIP: u32 = 128;
 
 /// Job ID increment step (same as BM1368).
 const JOB_ID_STEP: u8 = 24;
@@ -441,6 +453,55 @@ impl Bm1370Driver {
                 Self::write_reg_broadcast(chain, reg, value);
             }
         }
+    }
+
+    /// Encode register `0xA4` for a pool's live BIP-320 version mask.
+    #[inline]
+    pub const fn version_mask_reg_for_job(job_version_mask: u32) -> u32 {
+        dcentrald_common::version_rolling_reg_value(
+            job_version_mask & crate::drivers::bm139x::BIP320_VERSION_MASK,
+        )
+    }
+
+    /// Broadcast a dynamic `0xA4` rewrite when the pool's BIP-320 version mask
+    /// changes or disables mid-session.
+    pub fn rewrite_version_mask_if_changed(
+        tracker: &mut crate::drivers::bm139x::VersionMaskTracker,
+        chain: &mut FpgaChain,
+        job_version_mask: u32,
+    ) -> Option<u32> {
+        tracker.apply_to_chain(chain, job_version_mask)
+    }
+
+    /// Mask BM1370's reported 16-bit version field against the negotiated
+    /// BIP-320 mask while preserving all unmasked base-version bits.
+    #[inline]
+    pub const fn reconstruct_rolled_version(
+        base_version: u32,
+        reported_16bit: u16,
+        negotiated_mask: u32,
+    ) -> u32 {
+        crate::drivers::bm139x::apply_reported_version_bits(
+            base_version,
+            reported_16bit,
+            negotiated_mask,
+        )
+    }
+
+    /// Dynamic `HashCountingNumber` (`0x10`) for BM1370 (preserving S21 Pro
+    /// stock `0x1EB5` at nominal 65 chips / 525 MHz, dynamically scaling for
+    /// shorter/degraded chains or custom PLLs).
+    #[inline]
+    pub const fn dynamic_hash_counting_number(chip_count: u8, target_pll_mhz: u16) -> u32 {
+        crate::drivers::bm139x::resolve_dynamic_hash_counting(
+            chip_count,
+            2040,
+            25,
+            target_pll_mhz,
+            DEFAULT_CHIPS_PER_CHAIN,
+            525,
+            HASH_COUNTING_VALUE,
+        )
     }
 
     /// G20: ESP-Miner-faithful MiscCtrl **single** per-chip (pure SSOT).
@@ -1233,7 +1294,7 @@ mod tests {
     #[test]
     fn test_cores_per_chip() {
         let driver = Bm1370Driver::new();
-        assert_eq!(driver.cores_per_chip(), 1280);
+        assert_eq!(driver.cores_per_chip(), 128);
     }
 
     #[test]
@@ -1375,5 +1436,27 @@ mod tests {
             u8::MAX,
             "BM1370 counter bits do not prove a chip address"
         );
+    }
+
+    #[test]
+    fn dynamic_version_mask_reconstruction_and_hash_counting_work() {
+        assert_eq!(Bm1370Driver::version_mask_reg_for_job(0x1FFF_E000), 0x9000_FFFF);
+        assert_eq!(Bm1370Driver::version_mask_reg_for_job(0x001F_E000), 0x9000_00FF);
+        assert_eq!(Bm1370Driver::version_mask_reg_for_job(0), 0x9000_0000);
+        // Preserves unmasked base-version bits even when silicon reports 0xFFFF.
+        assert_eq!(
+            Bm1370Driver::reconstruct_rolled_version(0x2000_0000, 0xFFFF, 0x001F_E000),
+            0x201F_E000
+        );
+        assert_eq!(
+            Bm1370Driver::reconstruct_rolled_version(0x2000_0004, 0xFFFF, 0),
+            0x2000_0004
+        );
+        assert_eq!(
+            Bm1370Driver::dynamic_hash_counting_number(DEFAULT_CHIPS_PER_CHAIN, 525),
+            HASH_COUNTING_VALUE
+        );
+        let degraded = Bm1370Driver::dynamic_hash_counting_number(32, 525);
+        assert!(degraded >= 1 && degraded < HASH_COUNTING_VALUE);
     }
 }

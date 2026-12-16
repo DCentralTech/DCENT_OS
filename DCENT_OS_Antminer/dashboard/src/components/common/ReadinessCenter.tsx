@@ -1,3 +1,4 @@
+import { MiningOwnerRisk } from './MiningOwnerRisk';
 import React, { useRef } from 'react';
 import { OverlayDialog } from './OverlayDialog';
 import { useDashboardHealth } from '../../hooks/useDashboardHealth';
@@ -19,7 +20,7 @@ export function ReadinessCenter({
   const { taskHandoff, returnFromTaskHandoff } = useModeNavigation();
   const activeHandoff = taskHandoff?.toMode === mode ? taskHandoff : null;
   const returnLabel = taskHandoff?.returnLabel
-    ?? (taskHandoff?.fromMode === 'heater' ? 'Back to Heat view' : 'Return');
+    ?? (taskHandoff?.fromMode === 'heater' ? 'Back to Heating view' : 'Return');
 
   return (
     <OverlayDialog
@@ -30,6 +31,7 @@ export function ReadinessCenter({
       maxWidth={720}
       width="94%"
     >
+      {open && <MiningOwnerRisk />}
       <div style={{ padding: 24, display: 'grid', gap: 18 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start' }}>
           <div>
@@ -99,7 +101,7 @@ export function ReadinessCenter({
                 Active task handoff
               </div>
               <div style={{ marginTop: 4, fontSize: '0.8rem', lineHeight: 1.5, color: 'var(--text-secondary)' }}>
-                You opened a readiness task from {activeHandoff.fromMode === 'heater' ? 'Heat view' : 'another dashboard view'}. Return when you are done.
+                You opened a readiness task from {activeHandoff.fromMode === 'heater' ? 'Heating view' : 'another dashboard view'}. Return when you are done.
               </div>
             </div>
             <button

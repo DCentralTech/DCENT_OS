@@ -551,4 +551,41 @@ mod tests {
         // 0.5.0 < 0.6.0-rc1 (release segment wins over prerelease tag).
         assert_eq!(compare_versions("0.5.0", "0.6.0-rc1"), Some(Ordering::Less));
     }
+
+    #[test]
+    fn rg_v_release_chain_orders_strictly_monotonically() {
+        let ordered = [
+            "0.9.0-beta.1",
+            "0.9.0-beta.2",
+            "0.9.0-beta.10",
+            "0.9.0",
+            "0.10.0",
+            "0.11.0-rc.1",
+            "0.11.0",
+        ];
+        for (idx, lower) in ordered.iter().enumerate() {
+            assert_eq!(compare_versions(lower, lower), Some(Ordering::Equal));
+            for higher in &ordered[idx + 1..] {
+                assert_eq!(
+                    compare_versions(lower, higher),
+                    Some(Ordering::Less),
+                    "RG-V expected {lower} < {higher}"
+                );
+                assert_eq!(
+                    compare_versions(higher, lower),
+                    Some(Ordering::Greater),
+                    "RG-V expected {higher} > {lower}"
+                );
+                assert_eq!(
+                    assess_rollback(higher, lower, false),
+                    RollbackVerdict::AllowForward
+                );
+                assert!(!assess_rollback(lower, higher, false).is_allowed());
+            }
+        }
+        assert_eq!(
+            compare_versions("0.11.0+build.1", "0.11.0+build.2"),
+            Some(Ordering::Equal)
+        );
+    }
 }

@@ -106,10 +106,10 @@ pub use wire_uart_trans::{
 pub mod uart_transport;
 
 pub use uart_transport::{
-    bip320_reconstruct_rolled_version, parse_bm1362_serial_nonce, Am335xUartTransport,
-    Bm1362SerialNonce, ChainUart, UartTransportError, BIP320_VERSION_ROLLING_MASK,
-    BM1362_SERIAL_NONCE_FRAME_LEN, MIN_DISPATCH_INTERVAL_US, SEND_WORK_RING_SLOTS,
-    SERIAL_RESP_PREAMBLE, UART_SEND_INTERVAL_US,
+    bip320_reconstruct_rolled_version, bm1362_chip_index_for_interval, parse_bm1362_serial_nonce,
+    Am335xUartTransport, Bm1362SerialNonce, ChainUart, UartTransportError,
+    BIP320_VERSION_ROLLING_MASK, BM1362_SERIAL_ADDR_INTERVAL, BM1362_SERIAL_NONCE_FRAME_LEN,
+    MIN_DISPATCH_INTERVAL_US, SEND_WORK_RING_SLOTS, SERIAL_RESP_PREAMBLE, UART_SEND_INTERVAL_US,
 };
 
 /// Byte-exact wire constants. These are pinned by the test suite below;

@@ -1,0 +1,8 @@
+# Exact source-relative path, literal, occurrence count and reason (tab-separated).
+utils/format.ts	>10,000 J/TH	1	Threshold for the degraded-reading alarm.
+utils/format.efficiency.test.ts	>10,000 J/TH	4	Documents and tests the degraded-reading alarm.
+utils/format.efficiency.test.ts	27.6 J/TH	1	Formatter expected output.
+utils/format.efficiency.test.ts	100.0 J/TH	1	Formatter expected output.
+utils/format.efficiency.test.ts	10000.0 J/TH	1	Formatter boundary expected output.
+components/standard/EarningsPage.power-honesty.test.tsx	33.5 J/TH	1	Synthetic live-power fixture expected output.
+components/common/CompanionCard.power-honesty.test.ts	85 J/TH	1	Rejects the retired achievement target.

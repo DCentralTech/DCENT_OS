@@ -23,6 +23,14 @@
 # build_in_docker.sh CANNOT retro-pin a binary that was already built here —
 # this script fails fast (below) if a release context is indicated without
 # the pin, instead of silently producing an unpinned (fail-open) binary.
+#
+# ADV-S20-07: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX follows the same
+# convention for the `a lab unit` unit-identity stamp operator key(s) (option_env!
+# in dcentrald/src/wave55a_recipe_guard.rs). Default/dev builds stay
+# keyless (the grandfather then refuses all units — fail-closed); release
+# capsules building the am2-s19j (.25-fleet) image REQUIRE the pin
+# (enforced in build_release_capsule.sh), and Phase 5 verifies the staged
+# binary embeds every pinned key.
 
 set -euo pipefail
 
@@ -437,6 +445,19 @@ if [ "$CAPSULE_MODE" -eq 1 ]; then
         exit 1
     }
     OTA_KEY_ARGS=(--pubkey "$(normalize_shell_path "$DCENT_RELEASE_PUBKEY_FILE")")
+    # S22-1 (ADV-OTA-1 producer close, wave-23): when the bounded key
+    # registry is named (the release capsule exports
+    # DCENT_RELEASE_KEY_REGISTRY), the pin is the registry's ordered
+    # try-list "current[,previous]" — the supplied pubkey must be the
+    # registry's CURRENT key and a pre-exported DCENT_OTA_PUBLIC_KEY_HEX
+    # must already equal that try-list, so a rotation release keeps its
+    # one-release overlap instead of being collapsed down to one key here.
+    # Without a registry the historical single-key derivation holds and any
+    # comma-list refuses: a consumer that only knows one key must never
+    # admit a rotation pin.
+    if [ -n "${DCENT_RELEASE_KEY_REGISTRY:-}" ]; then
+        OTA_KEY_ARGS+=(--registry "$(normalize_shell_path "$DCENT_RELEASE_KEY_REGISTRY")")
+    fi
     if [ -n "${DCENT_OTA_PUBLIC_KEY_HEX+set}" ]; then
         OTA_KEY_ARGS+=(--expected "$DCENT_OTA_PUBLIC_KEY_HEX")
     fi
@@ -475,13 +496,65 @@ if [ -n "$RELEASE_CONTEXT" ] && [ -z "${DCENT_MANIFEST_PUBLIC_KEY_HEX:-}" ] \
 fi
 if [ -n "${DCENT_MANIFEST_PUBLIC_KEY_HEX:-}" ]; then
     # Same shape gate as build_in_docker.sh: 64 hex chars = raw 32-byte
-    # ed25519 verifying key. A typo here would otherwise surface only at the
-    # build_in_docker.sh Phase-5 strings check, after the full cargo build.
-    if ! printf '%s' "$DCENT_MANIFEST_PUBLIC_KEY_HEX" | grep -qE '^[0-9a-f]{64}$'; then
-        echo "ERROR: DCENT_MANIFEST_PUBLIC_KEY_HEX must be exactly 64 lowercase hex chars" >&2
-        echo "       (raw 32-byte ed25519 verifying key). Got length ${#DCENT_MANIFEST_PUBLIC_KEY_HEX}." >&2
+    # ed25519 verifying key, OR (S22-1, ADV-OTA-1 producer close) the
+    # bounded ordered rotation try-list "current,previous" — at most two
+    # 64-lowercase-hex keys, comma-separated, current first, exactly the
+    # shape the device-side manifest pin consumer parses
+    # (dcentrald-api split_bounded_key_hex_list). No whitespace or other
+    # spelling is admitted. A typo here would otherwise surface only at
+    # the build_in_docker.sh Phase-5 strings check, after the full cargo
+    # build.
+    if ! printf '%s' "$DCENT_MANIFEST_PUBLIC_KEY_HEX" | grep -qE '^[0-9a-f]{64}(,[0-9a-f]{64})?$'; then
+        echo "ERROR: DCENT_MANIFEST_PUBLIC_KEY_HEX must be 64 lowercase hex chars (raw 32-byte" >&2
+        echo "       ed25519 verifying key) or the bounded rotation try-list current,previous" >&2
+        echo "       (at most two 64-hex keys, current first). Got length ${#DCENT_MANIFEST_PUBLIC_KEY_HEX}." >&2
         exit 1
     fi
+fi
+
+# -------- xil unit-identity stamp pin (ADV-S20-07, 2026-11-07) --------
+# DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX pins the fleet OPERATOR public
+# key(s) for the `a lab unit` unit-identity stamp into dcentrald HERE at
+# cargo-build time (option_env! in dcentrald/src/wave55a_recipe_guard.rs —
+# the same registry convention as DCENT_MANIFEST_PUBLIC_KEY_HEX). Without
+# it the image is KEYLESS: the daemon's stamp verifier refuses everything
+# and the `a lab unit` grandfather fails closed for every unit after the next
+# upgrade — silently at build time, which is the ADV-S20-07 defect. Default
+# and dev builds stay keyless by design; release capsules refuse a keyless
+# `a lab unit`-fleet image at entry (build_release_capsule.sh, board am2-s19j).
+# A pin exported but malformed is a typo, not a choice: fail HERE, loudly,
+# instead of silently compiling the keyless shape. The build log always
+# states which posture compiled in (pinned count + hexes, or keyless).
+# "Exported but EMPTY" gets the same treatment the manifest pin gives it
+# (see RELEASE_CONTEXT above): that is release intent with a broken value,
+# never the keyless-by-design posture.
+if [ -n "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX+set}" ] \
+    && [ -z "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}" ]; then
+    echo "ERROR: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX is exported but EMPTY —" >&2
+    echo "       a typo or broken derivation, not the keyless-by-design choice." >&2
+    echo "       Unset it (keyless dev build) or export the printed PUBLIC hex:" >&2
+    echo "       DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX=<hex64[,hex64]>" >&2
+    exit 1
+fi
+if [ -n "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" ]; then
+    if ! printf '%s' "$DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX" \
+        | grep -qE '^[0-9a-f]{64}(,[0-9a-f]{64})?$'; then
+        echo "ERROR: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX must be one or two" >&2
+        echo "       comma-separated 64-lowercase-hex Ed25519 public keys" >&2
+        echo "       (current[,previous] rotation list — the exact shape the daemon's" >&2
+        echo "       compiled_xil25_unit_identity_public_key_hexes admits)." >&2
+        echo "       Got: ${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}" >&2
+        echo "  Mint the fleet operator key with the offline ceremony:" >&2
+        echo "      dcent xil25-stamp keygen --output-private-key <operator-held path>" >&2
+        echo "  and export the printed PUBLIC hex — never the private half." >&2
+        exit 1
+    fi
+    XIL25_PIN_COUNT=$(( $(printf '%s' "$DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX" | tr -cd ',' | wc -c) + 1 ))
+    echo "xil25 unit-identity stamp pin: ${XIL25_PIN_COUNT} operator public key(s) compiled into dcentrald:"
+    echo "  DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX=${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}"
+else
+    echo "xil25 unit-identity stamp pin: KEYLESS (no DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX)"
+    echo "  -> the .25 grandfather arm refuses ALL units in this image (fail-closed by design)."
 fi
 
 # The default is the same immutable linux/amd64 Rust manifest used by the
@@ -787,7 +860,7 @@ RUN host_triple="\$(rustc -vV | sed -n 's/^host: //p')"; \
     test -x "\$rust_lld"; \
     ln -s "\$rust_lld" /usr/local/bin/rust-lld; \
     rust-lld -flavor gnu --version
-RUN mkdir -p /knowledge-base/firmware-archive
+RUN mkdir -p /vendor-inputs/firmware-archive
 WORKDIR /src
 DOCKERFILE
 fi
@@ -817,9 +890,9 @@ echo "Cross-compiling dcentrald..."
 DCENT_SCHEMA_DIR="$(cd "$DCENTRALD_DIR/../dcent-schema" && pwd)"
 
 # dcentrald-api/src/routes/restore_to_stock.rs uses include_str!/include_bytes!
-# with `"../../../../../../"`,
-# which from /src/dcentrald-api/src/routes/ resolves to /
-# Mount the repo-root knowledge-base/ tree at that container-side absolute path.
+# with `"../../../../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"`,
+# which from /src/dcentrald-api/src/routes/ resolves to /vendor-inputs/...
+# Mount the repo-root vendor-inputs/ tree at that container-side absolute path.
 STOCK_MANIFEST="$KNOWLEDGE_BASE_DIR/firmware-archive/stock-bitmain-manifest.json"
 STOCK_MANIFEST_SIGNATURE="$KNOWLEDGE_BASE_DIR/firmware-archive/stock-bitmain-manifest.json.sig"
 for required_manifest_input in "$STOCK_MANIFEST" "$STOCK_MANIFEST_SIGNATURE"; do
@@ -931,8 +1004,8 @@ else
     )
 fi
 DOCKER_MOUNT_ARGS+=(
-    -v "${DOCKER_STOCK_MANIFEST}:/knowledge-base/firmware-archive/stock-bitmain-manifest.json:ro"
-    -v "${DOCKER_STOCK_MANIFEST_SIGNATURE}:/knowledge-base/firmware-archive/stock-bitmain-manifest.json.sig:ro"
+    -v "${DOCKER_STOCK_MANIFEST}:/vendor-inputs/firmware-archive/stock-bitmain-manifest.json:ro"
+    -v "${DOCKER_STOCK_MANIFEST_SIGNATURE}:/vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig:ro"
 )
 if [ "$CAPSULE_MODE" -eq 1 ]; then
     DOCKER_MOUNT_ARGS+=(
@@ -980,6 +1053,7 @@ MSYS_NO_PATHCONV=1 "$DOCKER_BIN" run --rm \
     -e "DCENT_MANIFEST_PUBLIC_KEY_HEX=${DCENT_MANIFEST_PUBLIC_KEY_HEX:-}" \
     -e "DCENT_MANIFEST_KEY_ID=${DCENT_MANIFEST_KEY_ID:-}" \
     -e "DCENT_OTA_PUBLIC_KEY_HEX=${DCENT_OTA_PUBLIC_KEY_HEX:-}" \
+    -e "DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX=${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" \
     -e "DCENT_BUILDER_KIND=docker-cross" \
     -e "DCENT_BUILDER_BASE_REFERENCE=${RUST_BUILDER_BASE}" \
     -e "DCENT_BUILDER_IMAGE_ID=${DOCKER_IMAGE_ID}" \
@@ -1037,7 +1111,7 @@ MSYS_NO_PATHCONV=1 "$DOCKER_BIN" run --rm \
         {
             printf "%s\n" "CARGO_BUILD_PROFILE=release"
             env | LC_ALL=C sort | grep -E \
-                "^(AR|CC|CFLAGS|CXXFLAGS|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_INCREMENTAL|RUSTC|RUSTC_WRAPPER|AR_[^=]*|CC_[^=]*|CARGO_BUILD_[^=]*|CARGO_PROFILE_RELEASE_[^=]*|CARGO_TARGET_[^=]*|DCENT_BUILDER_[^=]*|DCENT_MANIFEST_[^=]*|DCENT_OTA_PUBLIC_KEY_HEX|DCENT_UPDATE_FEED_BASE_URL)=" \
+                "^(AR|CC|CFLAGS|CXXFLAGS|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_INCREMENTAL|RUSTC|RUSTC_WRAPPER|AR_[^=]*|CC_[^=]*|CARGO_BUILD_[^=]*|CARGO_PROFILE_RELEASE_[^=]*|CARGO_TARGET_[^=]*|DCENT_BUILDER_[^=]*|DCENT_MANIFEST_[^=]*|DCENT_OTA_PUBLIC_KEY_HEX|DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX|DCENT_UPDATE_FEED_BASE_URL)=" \
                 || true
         } | LC_ALL=C sort -u \
             > "${inventory_dir}/${DCENT_METADATA_TARGET}.compile-env.txt"
@@ -1071,10 +1145,16 @@ if [ -f "$BINARY" ]; then
     COMPILE_ENVIRONMENT="$BUILD_RESULT_ROOT/$TARGET_OUTPUT_PREFIX/release-inventory/${TRIPLE}.compile-env.txt"
     if [ "$CAPSULE_MODE" -eq 1 ]; then
         RELEASE_VERSION="$(cat "$SCRIPT_DIR/../br2_external_dcentos/board/zynq/rootfs-overlay/etc/dcentos-version")"
-        python3 "$SCRIPT_DIR/release_build_identity.py" verify \
-            --binary "$BINARY" --compile-environment "$COMPILE_ENVIRONMENT" \
-            --pubkey "$(normalize_shell_path "$DCENT_RELEASE_PUBKEY_FILE")" \
-            --version "$RELEASE_VERSION"
+        # S22-1: registry-driven builds verify against the registry's
+        # try-list (the observation must carry the full list and the ELF
+        # must raise the rotation-list identity flag exactly when the
+        # registry lists two keys).
+        OTA_VERIFY_ARGS=(--binary "$BINARY" --compile-environment "$COMPILE_ENVIRONMENT"
+            --pubkey "$(normalize_shell_path "$DCENT_RELEASE_PUBKEY_FILE")" --version "$RELEASE_VERSION")
+        if [ -n "${DCENT_RELEASE_KEY_REGISTRY:-}" ]; then
+            OTA_VERIFY_ARGS+=(--registry "$(normalize_shell_path "$DCENT_RELEASE_KEY_REGISTRY")")
+        fi
+        python3 "$SCRIPT_DIR/release_build_identity.py" verify "${OTA_VERIFY_ARGS[@]}"
     fi
     if [ "$TARGET" = "s19k-tmp" ]; then
         python3 "$S19K_TMP_BUILD_VERIFIER" verify \

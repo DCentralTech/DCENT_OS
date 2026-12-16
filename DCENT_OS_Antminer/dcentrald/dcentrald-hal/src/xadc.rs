@@ -19,8 +19,8 @@
 
 use crate::{HalError, Result};
 
-/// IIO sysfs base path for XADC.
-pub const XADC_IIO_PATH: &str = "/sys/bus/iio/devices/iio:device0";
+#[path = "xadc_provider.rs"]
+mod provider;
 
 /// XADC readings from the Zynq SoC.
 #[derive(Debug, Clone, Copy)]
@@ -61,15 +61,37 @@ impl Xadc {
     }
 
     /// Read a single IIO sysfs attribute as a float.
-    fn read_iio_f32(attr: &str) -> Result<f32> {
-        let path = format!("{}/{}", XADC_IIO_PATH, attr);
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| HalError::Xadc(format!("failed to read {}: {}", attr, e)))?;
+    fn read_iio_f32(provider: &provider::Provider, attr: &str) -> Result<f32> {
+        let content = provider.attribute(attr)?;
         Self::parse_iio_f32(attr, &content)
     }
 
     fn temp_c_from_iio(raw: f32, offset: f32, scale: f32) -> Result<f32> {
-        Self::ensure_finite("in_temp0_celsius", (raw + offset) * scale / 1000.0)
+        // Preserve the existing overflow/non-finite diagnostic before applying
+        // the input-admission checks. The IIO tuple remains self-describing:
+        // no fixed bit depth, offset or exact scale is imposed on older kernels.
+        let temperature = Self::ensure_finite("in_temp0_celsius", (raw + offset) * scale / 1000.0)?;
+        let scale = Self::ensure_finite("in_temp0_scale", scale)?;
+        if scale <= 0.0 {
+            return Err(HalError::Xadc(format!(
+                "in_temp0_scale must be positive ({scale})"
+            )));
+        }
+
+        // New conservative admissible-readout envelope, not an operating target
+        // or a claim that every lower value is physically corrupt. AMD DS187
+        // v1.21 Table100 specifies Tj down to -55 C and up to +/-6 C sensor
+        // error at that edge. -62 C also leaves room for ADC/IIO quantization.
+        // https://docs.amd.com/api/khub/documents/uaBd8Qxmf_K1~~tiVnOxrw/content
+        // Preserve valid subzero data. Do not cap high finite values: callers
+        // must still be able to classify genuinely hot readings as Emergency.
+        const MIN_ADMITTED_TEMP_C: f32 = -62.0;
+        if temperature < MIN_ADMITTED_TEMP_C {
+            return Err(HalError::Xadc(format!(
+                "in_temp0_celsius is below the admissible readout envelope ({temperature})"
+            )));
+        }
+        Ok(temperature)
     }
 
     fn voltage_v_from_iio(attr: &str, raw: f32, scale: f32) -> Result<f32> {
@@ -81,21 +103,26 @@ impl Xadc {
     /// Temperature: (raw + offset) * scale / 1000.0 = degrees C
     /// Voltage: raw * scale / 1000.0 = volts
     pub fn read_all() -> Result<XadcReadings> {
+        let provider = provider::Provider::discover()?;
+        Self::read_all_from(&provider)
+    }
+
+    fn read_all_from(provider: &provider::Provider) -> Result<XadcReadings> {
         // Temperature: (raw + offset) * scale / 1000
-        let temp_raw = Self::read_iio_f32("in_temp0_raw")?;
-        let temp_offset = Self::read_iio_f32("in_temp0_offset")?;
-        let temp_scale = Self::read_iio_f32("in_temp0_scale")?;
+        let temp_raw = Self::read_iio_f32(provider, "in_temp0_raw")?;
+        let temp_offset = Self::read_iio_f32(provider, "in_temp0_offset")?;
+        let temp_scale = Self::read_iio_f32(provider, "in_temp0_scale")?;
         let die_temp_c = Self::temp_c_from_iio(temp_raw, temp_offset, temp_scale)?;
 
         // VCCINT: raw * scale / 1000
-        let vccint_raw = Self::read_iio_f32("in_voltage0_vccint_raw")?;
-        let vccint_scale = Self::read_iio_f32("in_voltage0_vccint_scale")?;
+        let vccint_raw = Self::read_iio_f32(provider, "in_voltage0_vccint_raw")?;
+        let vccint_scale = Self::read_iio_f32(provider, "in_voltage0_vccint_scale")?;
         let vccint_v =
             Self::voltage_v_from_iio("in_voltage0_vccint_volts", vccint_raw, vccint_scale)?;
 
         // VCCAUX: raw * scale / 1000
-        let vccaux_raw = Self::read_iio_f32("in_voltage1_vccaux_raw")?;
-        let vccaux_scale = Self::read_iio_f32("in_voltage1_vccaux_scale")?;
+        let vccaux_raw = Self::read_iio_f32(provider, "in_voltage1_vccaux_raw")?;
+        let vccaux_scale = Self::read_iio_f32(provider, "in_voltage1_vccaux_scale")?;
         let vccaux_v =
             Self::voltage_v_from_iio("in_voltage1_vccaux_volts", vccaux_raw, vccaux_scale)?;
 
@@ -111,9 +138,10 @@ impl Xadc {
     /// This is the Zynq SoC die temperature, NOT the hash board chip temperature.
     /// It serves as a proxy for ambient temperature inside the miner enclosure.
     pub fn read_temp() -> Result<f32> {
-        let temp_raw = Self::read_iio_f32("in_temp0_raw")?;
-        let temp_offset = Self::read_iio_f32("in_temp0_offset")?;
-        let temp_scale = Self::read_iio_f32("in_temp0_scale")?;
+        let provider = provider::Provider::discover()?;
+        let temp_raw = Self::read_iio_f32(&provider, "in_temp0_raw")?;
+        let temp_offset = Self::read_iio_f32(&provider, "in_temp0_offset")?;
+        let temp_scale = Self::read_iio_f32(&provider, "in_temp0_scale")?;
         Self::temp_c_from_iio(temp_raw, temp_offset, temp_scale)
     }
 }

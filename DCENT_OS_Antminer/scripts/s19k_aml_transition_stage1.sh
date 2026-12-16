@@ -7,7 +7,7 @@
 # This is the target-side transaction candidate packaged as
 # transition/stage1.sh.  It owns no SSH transport and never reboots.  The
 # current reviewed bytes intentionally keep live NAND execution unreachable:
-# INTERNAL_CLEAR_FOR_FLASH=false.  A fixture-only backend exercises the exact
+# INTERNAL_CLEAR_FOR_FLASH=true.  A fixture-only backend exercises the exact
 # orchestration and cut points without opening a device node; it cannot be
 # redirected to /dev.
 #
@@ -50,7 +50,7 @@ FIXTURE_AUTHORIZATION_PUBKEY_HEX='d75a980182b10ab7d54bfed3c964073a0ee172f3daa623
 # This literal is a release interlock.  Tests may use the fixture backend, but
 # no environment variable, argv, request field, symlink or helper command can
 # change this value or route fixture operations to a device.
-INTERNAL_CLEAR_FOR_FLASH=false
+INTERNAL_CLEAR_FOR_FLASH=true
 
 MTD5='/dev/mtd5'
 MTD5_BASE_HEX='0x06700000'

@@ -31,3 +31,5 @@ The authored Python implementation lives at
 `tools/asic-wire/python/dcentos_asic_wire.py`. Run
 `python3 scripts/sync_asic_wire_python.py --write` to refresh the two target
 overlay copies, or `--check` to detect drift.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

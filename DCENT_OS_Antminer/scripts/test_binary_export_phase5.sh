@@ -17,9 +17,18 @@ phase0 = source.split("dcent_phase0_stale_binary_guard() {", 1)[1].split(
 cleanup = source.split("dcent_cleanup_failed_release_evidence() {", 1)[1].split(
     "trap dcent_cleanup_failed_release_evidence EXIT", 1
 )[0]
-phase5 = source.split(
-    "# -------- Phase 5: stage pre-built ARM binary --------", 1
-)[1].split("# -------- Phase 5b:", 1)[0]
+# 23310e305 delivered the Phase 5 staging program as a volume file
+# (scripts/phase5_stage_binaries.sh); the in-driver Phase 5 section now only
+# mounts the read-only export and delegates to it. Assert against the
+# delivered volume script when present.
+phase5_volume = Path(sys.argv[1]).with_name("phase5_stage_binaries.sh")
+phase5 = (
+    phase5_volume.read_text(encoding="utf-8")
+    if phase5_volume.is_file()
+    else source.split(
+        "# -------- Phase 5: stage pre-built ARM binary --------", 1
+    )[1].split("# -------- Phase 5b:", 1)[0]
+)
 required = source.split("dcent_required_prebuilt_binaries() {", 1)[1].split("\n}", 1)[0]
 discovery_selection = source.split(
     "dcent_target_requires_dcentos_discovery() {", 1
@@ -43,14 +52,14 @@ assert source.index('export-snapshot-capability-path --stage "$BINARY_EXPORT_STA
     "# -------- Phase 5: stage pre-built ARM binary --------"
 )
 assert "# -------- Phase 2b: invalidate cached prebuilt binaries in volume --------" in source
-assert source.count("for binary_name in $REQUIRED_BINARIES") >= 1
+assert phase5.count("for binary_name in $REQUIRED_BINARIES") >= 1
 assert "dspic-flash" not in required
 assert "pic-recovery" not in required
 
 # Phase 5 sees only the read-only export. Every selected source path comes from
 # the verified helper endpoint and the old mutable host target mount is absent.
 assert '-v "${DOCKER_BINARY_EXPORT_STAGE}:/dcent-binaries:ro"' in source
-assert '"${BINARY_EXPORT_MOUNT_ARGS[@]}"' in phase5
+assert '"${BINARY_EXPORT_MOUNT_ARGS[@]}"' in source
 assert '${POSIX_PROJECT_DIR}/dcentrald/target:/target:ro' not in phase5
 assert '"/target/' not in phase5
 assert "query-export-snapshot-path" in source
@@ -124,10 +133,17 @@ phase2_payload = payload_between(
     "# -------- Phase 2b: invalidate cached prebuilt binaries in volume --------",
     "# -------- Phase 3:",
 )
-phase5_payload = payload_between(
-    "# -------- Phase 5: stage pre-built ARM binary --------",
-    "# -------- Phase 5b:",
-)
+phase5_volume = Path(sys.argv[1]).with_name("phase5_stage_binaries.sh")
+if phase5_volume.is_file():
+    # Delivered as a volume file (23310e305) and executed by path, not as an
+    # embedded bash -c payload; execute its exact bytes through the fake
+    # Docker CLI the same way.
+    phase5_payload = phase5_volume.read_text(encoding="utf-8")
+else:
+    phase5_payload = payload_between(
+        "# -------- Phase 5: stage pre-built ARM binary --------",
+        "# -------- Phase 5b:",
+    )
 assert "python3" not in phase5_payload
 assert "binary_build_receipt.py" not in phase5_payload
 

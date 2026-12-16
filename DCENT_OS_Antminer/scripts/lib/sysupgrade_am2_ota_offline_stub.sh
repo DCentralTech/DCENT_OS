@@ -18,6 +18,8 @@
 # proof.
 #
 # What this stub keeps REAL:
+#   - am2_ota_verify_payload_bytes runs the shared bounded verifier for staged
+#     files and their exact readback extents.
 #   - am2_ota_prepare snapshots the complete pre-transaction U-Boot
 #     environment (fw_printenv) into the transaction workspace, and
 #     am2_ota_commit_script refuses to build the flip script unless that
@@ -52,6 +54,17 @@ am2_ota_validate_package()
         return 1
     }
     return 0
+}
+
+am2_ota_verify_payload_bytes()
+{
+    [ "${DCENT_SYSUPGRADE_OFFLINE_HARNESS:-0}" = 1 ] || return 1
+    _am2_path=$1
+    _am2_size=$2
+    _am2_sha=$3
+    shift 3
+    python3 "$DCENT_SYSUPGRADE_AM2_OTA_TOOL" verify-payload-bytes "$_am2_path" \
+        --size "$_am2_size" --sha256 "$_am2_sha" "$@"
 }
 
 am2_ota_prepare()

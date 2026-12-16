@@ -28,6 +28,17 @@ struct WireObservation {
     registers: Vec<(u8, u8, u8, u32)>,
     queries: usize,
     works: Vec<Vec<u8>>,
+    /// (chip, register) of every correlated register READ (0x42) observed.
+    die_temp_reads: Vec<(u8, u8)>,
+}
+
+/// Optional die-temp responder for the peer: replies to correlated reads
+/// (0x42) of `data_reg` with a valid-flagged BM13xx register body carrying
+/// the raw code `raw` for the addressed chip (T1/W4 follow-up 1, S21 class).
+#[derive(Clone, Copy)]
+pub(crate) struct DieTempPeerReply {
+    pub(crate) data_reg: u8,
+    pub(crate) raw: u16,
 }
 
 pub(crate) struct NativePeer {
@@ -35,6 +46,7 @@ pub(crate) struct NativePeer {
     path: String,
     wire: Arc<Mutex<WireObservation>>,
     stop: CancellationToken,
+    nonce_writer: Option<File>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -94,6 +106,79 @@ impl NativePeer {
         ready: Arc<AtomicU32>,
         shutdown: CancellationToken,
     ) -> Self {
+        Self::for_chip_with_nonce(slot, count, chip_id, fault, ready, shutdown, 2_083_236_893)
+    }
+
+    // Test-only module: preserve every existing peer's exact winning response.
+    pub(crate) fn for_chip_with_nonce(
+        slot: u8,
+        count: u8,
+        chip_id: u16,
+        fault: PeerFault,
+        ready: Arc<AtomicU32>,
+        shutdown: CancellationToken,
+        nonce: u32,
+    ) -> Self {
+        Self::for_chip_nonce_mode(slot, count, chip_id, fault, ready, shutdown, Some(nonce))
+    }
+
+    // Only the composed CRC/recovery test controls replies explicitly. Existing
+    // constructors retain their exact automatic winning/selected-nonce behavior.
+    pub(crate) fn for_chip_with_manual_nonce(
+        slot: u8,
+        count: u8,
+        chip_id: u16,
+        ready: Arc<AtomicU32>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self::for_chip_nonce_mode(slot, count, chip_id, PeerFault::None, ready, shutdown, None)
+    }
+
+    // T1/W4 follow-up 1 (S21 class): a peer that additionally answers every
+    // correlated read (0x42) of `reply.data_reg` with a valid-flagged
+    // die-temp body carrying `reply.raw` for the addressed chip.
+    pub(crate) fn for_chip_with_die_temp_reply(
+        slot: u8,
+        count: u8,
+        chip_id: u16,
+        ready: Arc<AtomicU32>,
+        shutdown: CancellationToken,
+        reply: DieTempPeerReply,
+    ) -> Self {
+        Self::for_chip_full(
+            slot,
+            count,
+            chip_id,
+            PeerFault::None,
+            ready,
+            shutdown,
+            None,
+            Some(reply),
+        )
+    }
+
+    fn for_chip_nonce_mode(
+        slot: u8,
+        count: u8,
+        chip_id: u16,
+        fault: PeerFault,
+        ready: Arc<AtomicU32>,
+        shutdown: CancellationToken,
+        nonce: Option<u32>,
+    ) -> Self {
+        Self::for_chip_full(slot, count, chip_id, fault, ready, shutdown, nonce, None)
+    }
+
+    fn for_chip_full(
+        slot: u8,
+        count: u8,
+        chip_id: u16,
+        fault: PeerFault,
+        ready: Arc<AtomicU32>,
+        shutdown: CancellationToken,
+        nonce: Option<u32>,
+        die_temp: Option<DieTempPeerReply>,
+    ) -> Self {
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: openpty initializes both local descriptors, with no optional outputs.
         assert_eq!(
@@ -110,6 +195,7 @@ impl NativePeer {
         );
         // SAFETY: each newly returned fd is consumed exactly once by its own File.
         let mut master = unsafe { File::from_raw_fd(master) };
+        let nonce_writer = nonce.is_none().then(|| master.try_clone().unwrap());
         // SAFETY: this is the distinct newly returned slave descriptor.
         let slave = unsafe { File::from_raw_fd(slave) };
         let path = format!("/proc/self/fd/{}", slave.as_raw_fd());
@@ -150,11 +236,29 @@ impl NativePeer {
                         &dcentrald_hal::serial_chain::crc16_public(&work[..84]).to_be_bytes()
                     );
                     observation.lock().unwrap().works.push(work);
-                    // Independent Bitcoin genesis nonce2083236893 and captured
-                    // BM1362 reply layout, also used by the single-port oracle.
-                    master
-                        .write_all(&[0xaa, 0x55, 0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90])
-                        .unwrap();
+                    if let Some(nonce) = nonce {
+                        // Independent Bitcoin genesis nonce2083236893 and captured
+                        // BM1362 reply layout, also used by the single-port oracle.
+                        if nonce == 2_083_236_893 {
+                            master
+                                .write_all(&[0xaa, 0x55, 0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90])
+                                .unwrap();
+                        } else {
+                            let mut body = [0u8; 9];
+                            body[..4].copy_from_slice(&nonce.to_le_bytes());
+                            // Same job0/midstate0/version0; repair CRC5 after changing
+                            // the nonce so this fault must cross the real hash gate.
+                            body[8] = (0u8..32)
+                                .map(|crc| 0x80 | crc)
+                                .find(|&flags| {
+                                    body[8] = flags;
+                                    dcentrald_asic::protocol::crc5(&body) == 0
+                                })
+                                .expect("finite valid nonce CRC5");
+                            master.write_all(&[0xaa, 0x55]).unwrap();
+                            master.write_all(&body).unwrap();
+                        }
+                    }
                     continue;
                 }
                 let mut command = vec![0; prefix[3] as usize];
@@ -170,6 +274,45 @@ impl NativePeer {
                 let mut observed = observation.lock().unwrap();
                 match command[0] {
                     0x40 => observed.addresses.push(command[2]),
+                    0x42 => {
+                        // Correlated register read (T1/W4 follow-up 1 die-temp
+                        // poll shape): [42, 05, chip, register, crc].
+                        assert_eq!(command.len(), 5);
+                        let (chip, register) = (command[2], command[3]);
+                        observed.die_temp_reads.push((chip, register));
+                        if let Some(reply) = die_temp {
+                            if register == reply.data_reg {
+                                // Ahead of the FIRST die-temp reply only,
+                                // interleave one captured job/nonce response
+                                // (genesis nonce 2083236893, the same captured
+                                // reply layout the work path uses): the poll
+                                // conversation under test must RETAIN it, not
+                                // eat it.
+                                if observed.die_temp_reads.len() == 1 {
+                                    master
+                                        .write_all(&[
+                                            0xaa, 0x55, 0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90,
+                                        ])
+                                        .unwrap();
+                                }
+                                // Valid-flagged BM13xx register body: value
+                                // BE32 (bit 31 = data ready), chip, register,
+                                // two zero bytes, CRC5 in the trailer's low
+                                // bits (bits 0x60/0x80 clear = command reply).
+                                let value: u32 = 0x8000_0000 | u32::from(reply.raw);
+                                let mut body = Vec::with_capacity(9);
+                                body.extend_from_slice(&value.to_be_bytes());
+                                body.extend_from_slice(&[chip, register, 0, 0]);
+                                body.push(
+                                    dcentrald_asic::protocol::bm13xx_command_response_crc5(
+                                        &body,
+                                    ) & 0x1f,
+                                );
+                                master.write_all(&[0xaa, 0x55]).unwrap();
+                                master.write_all(&body).unwrap();
+                            }
+                        }
+                    }
                     0x51 | 0x41 => {
                         assert_eq!(command.len(), 9);
                         observed.registers.push((
@@ -221,8 +364,31 @@ impl NativePeer {
             path,
             wire,
             stop,
+            nonce_writer,
             thread: Some(thread),
         }
+    }
+
+    pub(crate) fn write_nonce_fragment(&self, bytes: &[u8]) -> std::io::Result<()> {
+        assert!((1..=11).contains(&bytes.len()), "bounded local nonce fragment");
+        let mut output = self.nonce_writer.as_ref().expect("manual reply peer only");
+        output.write_all(bytes)
+    }
+
+    pub(crate) fn wait_nonce_input(&self) -> std::io::Result<()> {
+        let mut item = libc::pollfd { fd: self.slave.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one initialized retained software PTY, finite 500ms wait.
+        let result = unsafe { libc::poll(&mut item, 1, 500) };
+        if result < 0 { return Err(std::io::Error::last_os_error()); }
+        if result != 1 || item.revents & libc::POLLIN == 0 {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> std::thread::Result<()> {
+        self.stop.cancel();
+        self.thread.take().expect("retained peer handle").join()
     }
 
     pub(crate) fn path(&self) -> &str {
@@ -235,6 +401,16 @@ impl NativePeer {
 
     pub(crate) fn work_frames(&self) -> Vec<Vec<u8>> {
         self.wire.lock().unwrap().works.clone()
+    }
+
+    /// (opcode, chip, register, value) of every observed register write.
+    pub(crate) fn register_writes(&self) -> Vec<(u8, u8, u8, u32)> {
+        self.wire.lock().unwrap().registers.clone()
+    }
+
+    /// (chip, register) of every observed correlated register read (0x42).
+    pub(crate) fn register_reads(&self) -> Vec<(u8, u8)> {
+        self.wire.lock().unwrap().die_temp_reads.clone()
     }
 
     pub(crate) fn assert_polling_mode(&self) {
@@ -448,13 +624,35 @@ fn bm1362_aml_complete_three_uart_cold_init_work_rx_and_terminal_fence() {
             );
         }
         assert_eq!(paths, ROUTES.iter().map(|(_, path)| *path).collect());
+        // §9.6 (wave-11): initialize bound the chain law, so each route's
+        // returned job-response nonce was cross-checked. The fixed genesis
+        // nonce word 0x1DAC2B7C carries nibble 0xC (stock error bin) on all
+        // three routes — booked, never gating (the headers above validated).
+        let ledger_handle = transport
+            .chain_tag_ledger()
+            .expect("modern_native_population::initialize binds the chain law");
+        let snapshot = *ledger_handle.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(snapshot.checks(), 3);
+        assert_eq!(snapshot.out_of_range(), 3);
+        assert_eq!(snapshot.matched(), 0);
+        assert_eq!(snapshot.mismatched(), 0);
+        drop(ledger_handle);
         let _fenced = terminal.revoke();
         assert!(transport.send_work_with_receipt(&work).error.is_some());
         assert!(transport.read_nonce_response().is_err());
-        for peer in &peers {
+        for (slot, peer) in peers.iter().enumerate() {
             let wire = peer.wire.lock().unwrap();
             assert_eq!(wire.works.len(), 1);
-            assert_eq!(&wire.works[0][..84], work.as_slice());
+            // §9.6 (wave-11): the wire carried THIS route's tagged body
+            // (slot 0 byte-identical to the broadcast form); the CRC over
+            // the tagged bytes was already checked above at capture time.
+            let mut expected = work.clone();
+            dcentrald_common::chain_nonce_space::retag_serial_work_body(
+                &mut expected,
+                slot as u8,
+            )
+            .unwrap();
+            assert_eq!(&wire.works[0][..84], expected.as_slice());
         }
     }
 }

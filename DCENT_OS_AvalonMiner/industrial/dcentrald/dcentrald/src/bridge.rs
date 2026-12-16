@@ -19,14 +19,14 @@
 //
 // Support D-Central's open-source mining work: https://d-central.tech/fund/
 
-include!("../../../../dcent-avalon-proto/shared/avalon_bridge.rs");
+include!("../../../../../shared/dcent-avalon-proto/shared/avalon_bridge.rs");
 
 #[cfg(test)]
 mod shared_source_provenance {
     /// The exact bytes this crate compiled its bridge body from. Read through
     /// the SAME relative path as the `include!` above, so the two cannot point
     /// at different files.
-    const SHARED_SRC: &str = include_str!("../../../../dcent-avalon-proto/shared/avalon_bridge.rs");
+    const SHARED_SRC: &str = include_str!("../../../../../shared/dcent-avalon-proto/shared/avalon_bridge.rs");
 
     /// ANTI-REFORK GATE. If a future session copies the bridge back into this
     /// crate's `src/`, the `include!` above stops being the source of the body

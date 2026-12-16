@@ -668,7 +668,7 @@ class RealCatalogTests(unittest.TestCase):
 
         raw_path = (
             WORKSPACE
-            / "knowledge-base"
+            / "vendor-inputs"
             / "extractions"
             / "s19k"
             / "live-probe-78-2026-04-29"

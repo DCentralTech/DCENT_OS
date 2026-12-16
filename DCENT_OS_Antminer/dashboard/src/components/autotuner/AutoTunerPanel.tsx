@@ -1,7 +1,7 @@
 // AutoTunerPanel — operator control surface for the live autotuner.
 // W15-B (wave 15) — closes the dashboard gap left by W13-A's
 // backend-only mode-change runtime wiring.
-//  Finish (Agent W3): DS migration (.ds-glass-card / .ds-btn),
+//  Finish: DS migration (.ds-glass-card / .ds-btn),
 // per-chip drill-in via /api/autotuner/chip-health, safe-envelope
 // display from dispatcher_limits.
 //

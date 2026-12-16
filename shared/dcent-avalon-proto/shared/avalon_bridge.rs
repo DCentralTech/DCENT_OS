@@ -47,7 +47,7 @@
 // computes midstates internally. We hand the host's full-header form via
 // `AvalonShimDriver::send_work` → `MmPkg::SetJob`.
 
-use dcentaxe_asic::common::MiningJob;
+use dcentaxe_asic::common::{AsicResult, MiningJob};
 use dcentaxe_stratum::MiningWork;
 
 /// Repo-relative path of THIS file. Both stubs assert against it so an
@@ -85,6 +85,27 @@ pub fn avalon_work_to_job(work: &MiningWork, job_id: u8) -> MiningJob {
     )
 }
 
+/// Carry the complete Avalon header version and rolled ntime into the dispatcher.
+///
+/// When the pool negotiated an explicit `version_mask != 0`, the dispatcher
+/// enforces that submask on the reported full version (primary and recovery).
+/// When the pool's `version_mask == 0`, the dispatcher validates the reported
+/// full header version and target directly without turning `hardware_version_mask`
+/// into a pool rejection predicate (WP-27 / FU-160).
+pub fn avalon_nonce_for_dispatcher(result: AsicResult) -> Option<(u8, u32, u32, u32, u8)> {
+    match result {
+        AsicResult::Nonce {
+            job_id,
+            nonce,
+            rolled_version,
+            rolled_ntime,
+            asic_nr,
+            ..
+        } => Some((job_id, nonce, rolled_version, rolled_ntime, asic_nr)),
+        AsicResult::Register { .. } => None,
+    }
+}
+
 /// The assigned extranonce2 as a u32 (the hex is little-endian zero-padded;
 /// take the low 4 bytes — the stock mm_work field is a u32 and stock
 /// software supports 4-byte en2). Hand-parsed so the shared body keeps
@@ -100,7 +121,13 @@ fn extranonce2_low_u32(extranonce2_hex: &str) -> u32 {
         }
     }
     let mut value = 0u32;
-    for (index, byte) in bytes.iter().rev().take(4).enumerate() {
+    // LITTLE-ENDIAN: byte 0 of the hex string is the counter's LEAST
+    // significant byte (dcentaxe-stratum's WorkBuilder formats the counter
+    // little-endian). Fixed 2026-11-03: the previous `.rev()` iterated
+    // big-endian, byte-swapping the mm_work nonce2 field. This module's test
+    // had never compiled since dcentaxe-stratum widened `MiningWork`, so the
+    // golden vector below is what caught it.
+    for (index, byte) in bytes.iter().take(4).enumerate() {
         value |= u32::from(*byte) << (8 * index);
     }
     value
@@ -270,6 +297,7 @@ mod tests {
         merkle[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
 
         let work = MiningWork {
+            v1_work_epoch: None,
             midstates: Vec::new(),
             merkle4: [0xAA, 0xBB, 0xCC, 0xDD],
             ntime: 0x6651_1234,
@@ -281,6 +309,14 @@ mod tests {
             job_id: "bf".to_string(),
             extranonce2: "00000000".to_string(),
             share_target: [0u8; 32],
+            // Chain-side splicing fields — unused by the full-header Avalon
+            // job builder under test; neutral fixture values. (Restored to
+            // compile after dcentaxe-stratum widened MiningWork — the
+            // pre-existing test-build drift called out in root .)
+            coinbase: Vec::new(),
+            merkle_branches: Vec::new(),
+            nonce2_offset: 0,
+            nonce2_size: 0,
             algorithm: dcentaxe_stratum::PowAlgorithm::Sha256d,
         };
 
@@ -316,6 +352,7 @@ mod tests {
     fn forwards_coinbase_parts_into_the_mining_job() {
         use dcentaxe_stratum::PowAlgorithm;
         let work = MiningWork {
+            v1_work_epoch: None,
             midstates: Vec::new(),
             merkle4: [0u8; 4],
             ntime: 0x6651_0000,
@@ -344,5 +381,4 @@ mod tests {
         // Little-endian hex extranonce2 "0102aabb" -> u32 0xBBAA0201.
         assert_eq!(job.nonce2, 0xBBAA_0201);
     }
-
 }

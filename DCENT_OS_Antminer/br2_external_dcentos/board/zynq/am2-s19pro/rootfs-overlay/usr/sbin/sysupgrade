@@ -1014,16 +1014,20 @@ if tar tf "$ROOTFS" >/dev/null 2>&1; then
             echo "Error: release public key not found at $RELEASE_PUBKEY"
             exit 1
         fi
-        PACKAGE_KEY_SHA=$(sha256sum "$PACKAGE_RELEASE_KEY" | awk '{print $1}')
-        RELEASE_KEY_SHA=$(sha256sum "$RELEASE_PUBKEY" | awk '{print $1}')
-        if [ "$PACKAGE_KEY_SHA" != "$RELEASE_KEY_SHA" ]; then
+        SELECTED_RELEASE_KEY=$(dcent_sysupgrade_workspace_path selected-release-key.pem) || exit 1
+        rm -f "$SELECTED_RELEASE_KEY"
+        dcent_sysupgrade_workspace_require_absent "$SELECTED_RELEASE_KEY" || exit 1
+        if ! python3 "$MANIFEST_JSON_HELPER" select-anchor-key "$RELEASE_PUBKEY" "$PACKAGE_RELEASE_KEY" "$SELECTED_RELEASE_KEY" >/dev/null 2>&1; then
+            rm -f "$SELECTED_RELEASE_KEY"
             echo "Error: Package release_ed25519.pub does not match embedded release key"
             exit 1
         fi
-        if ! openssl pkeyutl -verify -rawin -pubin -inkey "$RELEASE_PUBKEY" -sigfile "$PACKAGE_SIG" -in "$PACKAGE_MANIFEST" >/dev/null 2>&1; then
+        if ! openssl pkeyutl -verify -rawin -pubin -inkey "$SELECTED_RELEASE_KEY" -sigfile "$PACKAGE_SIG" -in "$PACKAGE_MANIFEST" >/dev/null 2>&1; then
+            rm -f "$SELECTED_RELEASE_KEY"
             echo "Error: Package signature verification failed"
             exit 1
         fi
+        rm -f "$SELECTED_RELEASE_KEY"
         echo "  Verified MANIFEST.sig against embedded release key"
     else
         echo "  WARNING: Unsigned package allowed by DCENT_ALLOW_UNSIGNED_SYSUPGRADE=1"
@@ -1105,7 +1109,9 @@ if tar tf "$ROOTFS" >/dev/null 2>&1; then
     }
 
     validate_manifest_payload_binding kernel kernel "$PACKAGE_KERNEL" || exit 1
+    AM2_OTA_KERNEL_SIZE=$_payload_size
     validate_manifest_payload_binding rootfs root "$ROOTFS" || exit 1
+    AM2_OTA_ROOTFS_SIZE=$_payload_size
     validate_manifest_payload_binding metadata METADATA "$PACKAGE_SUBDIR/METADATA" || exit 1
     if [ "$PACKAGE_MANIFEST_PROFILE" = "dcentos.sysupgrade-authority/v1" ]; then
         validate_manifest_payload_binding verification_key release_ed25519.pub "$PACKAGE_RELEASE_KEY" || exit 1
@@ -1306,7 +1312,7 @@ done
 
 # Verify the expected volumes exist — OR create them on a factory-blank slot.
 #
-# Phase 3 Agent P0b (2026-04-20) probed a lab unit and found the inactive slot is a
+# Phase engineering review P0b (2026-04-20) probed a lab unit and found the inactive slot is a
 # pristine UBI image with volumes_count=0 (factory state for an A/B slot that
 # has never been flipped). Capacity is correct (412 LEBs = 23+179+210). In
 # that state we must call `ubimkvol` to create kernel/rootfs/rootfs_data
@@ -1485,6 +1491,16 @@ if [ "$DRY_RUN" = "1" ]; then
     exit 0
 fi
 
+# Recheck both staged payloads after runtime and inactive-volume admission.
+# The authenticated manifest supplies the expected size and digest for
+# every subsequent readback, even when a staging file changes.
+if ! am2_ota_verify_payload_bytes "$PACKAGE_KERNEL" "$AM2_OTA_KERNEL_SIZE" "$KERNEL_SHA" ||
+   ! am2_ota_verify_payload_bytes "$ROOTFS" "$AM2_OTA_ROOTFS_SIZE" "$ROOTFS_SHA"; then
+    echo 'Error: staged AM2 update payload could not be reverified before writing.' >&2
+    dcent_ubi_detach_device 1 2>/dev/null || true
+    exit 1
+fi
+
 # --- Step 2: Write kernel ---
 if [ -n "$PACKAGE_KERNEL" ]; then
     echo "[2/5] Writing verified package kernel to inactive slot..."
@@ -1572,40 +1588,20 @@ persist_mount_has_mode() {
     ' "$PROC_MOUNTS_PATH"
 }
 
-preflip_readback_hash() {
-    _dev="$1"
-    _size="$2"
-    _blocks=$(( (_size + 1048575) / 1048576 ))
-    [ "$_blocks" -gt 0 ] || _blocks=1
-    _hash=$(dd if="$_dev" bs=1048576 count="$_blocks" 2>/dev/null \
-        | head -c "$_size" | sha256sum | awk '{print $1}')
-    _rc=$?
-    [ "$_rc" -eq 0 ] && [ -n "$_hash" ] || return 1
-    printf '%s\n' "$_hash"
-}
-
 preflip_verify_volume() {
-    _label="$1"
-    _dev="$2"
-    _source="$3"
-    _size=$(wc -c < "$_source" | tr -d '[:space:]')
-    [ -n "$_size" ] && [ "$_size" -gt 0 ] || preflip_fail "pre-flip readback cannot determine $_label payload size; env NOT flipped."
-    _expected=$(sha256sum "$_source" | awk '{print $1}')
-    [ -n "$_expected" ] || preflip_fail "pre-flip readback cannot hash $_label source; env NOT flipped."
-    _actual=$(preflip_readback_hash "$_dev" "$_size") || preflip_fail "pre-flip readback failed for $_label from $_dev; env NOT flipped."
-    if [ "$_actual" != "$_expected" ]; then
-        preflip_fail "pre-flip readback mismatch for $_label on $_dev; env NOT flipped."
+    if ! am2_ota_verify_payload_bytes "$2" "$3" "$4" --volume-prefix; then
+        preflip_fail "pre-flip $1 readback did not verify against the authenticated payload."
     fi
-    echo "  ${_label}: pre-flip readback SHA256 verified"
+    echo "  $1: pre-flip readback SHA256 verified"
 }
 
 echo "[3.25/5] Verifying inactive slot readback before U-Boot env flip..."
 dcent_ubi_semantic_identity_admit 1 "$INACTIVE_MTD" || preflip_fail "inactive UBI identity changed before kernel readback."
 dcent_ubi_volume_admit 1 0 || preflip_fail "kernel volume node changed before readback."
-preflip_verify_volume kernel /dev/ubi1_0 "$KERNEL_SOURCE"
+preflip_verify_volume kernel /dev/ubi1_0 "$AM2_OTA_KERNEL_SIZE" "$KERNEL_SHA"
 dcent_ubi_semantic_identity_admit 1 "$INACTIVE_MTD" || preflip_fail "inactive UBI identity changed before rootfs readback."
 dcent_ubi_volume_admit 1 1 || preflip_fail "rootfs volume node changed before readback."
-preflip_verify_volume rootfs /dev/ubi1_1 "$ROOTFS"
+preflip_verify_volume rootfs /dev/ubi1_1 "$AM2_OTA_ROOTFS_SIZE" "$ROOTFS_SHA"
 verify_and_close_sysupgrade_input || preflip_fail "sysupgrade input stability checkpoint failed after inactive-slot readback."
 rm -f "$KERNEL_TEMP"
 echo "  Pre-flip readback verified; U-Boot env still points at firmware=$CURRENT_FW"
@@ -1817,7 +1813,7 @@ echo "  U-Boot env updated: firmware=$INACTIVE_FW"
 echo "[5/5] Update complete! Rebooting..."
 echo ""
 echo "  The miner will boot into firmware $INACTIVE_FW (mtd$INACTIVE_MTD)."
-echo "  The verified native boot dispatcher tries firmware $CURRENT_FW if the new boot fails."
+echo "  The configured native boot dispatcher (CRC-valid env readback; physical fallback unverified) tries firmware $CURRENT_FW if the new boot fails."
 echo "  Retain the recovery backup and the protected SSH credential for this unit."
 echo ""
 sleep 2

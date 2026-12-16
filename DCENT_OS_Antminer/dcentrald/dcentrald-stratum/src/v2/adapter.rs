@@ -17,6 +17,15 @@ use super::types::SetNewPrevHash;
 use super::types::SubmitSharesExtended;
 use crate::types::JobTemplate;
 
+/// SV2 U256 hashes already have raw block-header byte order. The shared
+/// JobTemplate and downstream V1 notify interfaces use V1's per-word order;
+/// WorkBuilder/process_job undo that representation when assembling headers.
+/// https://stratumprotocol.org/specification/03-protocol-overview/
+fn prev_hash_to_v1_order(mut prev_hash: [u8; 32]) -> [u8; 32] {
+    crate::work::reverse_endianness_per_word_pub(&mut prev_hash);
+    prev_hash
+}
+
 /// Inputs needed to materialize an SV2 NewExtendedMiningJob into a `JobTemplate`.
 ///
 /// Mirrors the `Sv2Event::NewExtendedJob` payload after `SetNewPrevHash` has
@@ -71,7 +80,7 @@ pub fn extended_job_to_job_template(input: ExtendedJobAssembly<'_>) -> JobTempla
         work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
         v1_work_domain: None,
         job_id: input.job_id.to_string(),
-        prev_block_hash: input.prev_hash,
+        prev_block_hash: prev_hash_to_v1_order(input.prev_hash),
         coinbase1: Vec::new(),
         coinbase2: Vec::new(),
         merkle_branches: Vec::new(),
@@ -142,7 +151,7 @@ pub fn sv2_to_job_template(
         work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
         v1_work_domain: None,
         job_id: job.job_id.to_string(),
-        prev_block_hash: prev_hash.prev_hash,
+        prev_block_hash: prev_hash_to_v1_order(prev_hash.prev_hash),
         // SV2 Standard Channels: pool provides the merkle root directly.
         // No coinbase construction needed on the miner side.
         coinbase1: Vec::new(),
@@ -219,7 +228,7 @@ pub fn custom_job_to_job_template(
         work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
         v1_work_domain: None,
         job_id: job_id.to_string(),
-        prev_block_hash: candidate.prev_hash,
+        prev_block_hash: prev_hash_to_v1_order(candidate.prev_hash),
         coinbase1: Vec::new(),
         coinbase2: Vec::new(),
         merkle_branches: Vec::new(),
@@ -235,6 +244,42 @@ pub fn custom_job_to_job_template(
         pool_difficulty: super::difficulty_autotune::target_to_approximate_difficulty(
             &share_target,
         ),
+    }
+}
+
+/// Build the block-found proof context for an accepted custom job
+/// (jd-blockfound lane, 2026-10-13).
+///
+/// Called once at `SetCustomMiningJob.Success` with the SAME inputs
+/// [`custom_job_to_job_template`] used to build the dispatched work, so the
+/// retained `merkle_root` / `coinbase_txid` / `prev_hash` / `nbits` are
+/// byte-identical to what the engines hashed and the retained
+/// `extranonce_prefix || extranonce` is exactly the coinbase span the JDS
+/// reconstructs around. The SV2 client stores this in its
+/// `ActiveCustomJob` and feeds it to
+/// [`crate::v2::jd_block_found::JdBlockFoundProducer`] on every submitted
+/// share for that job.
+#[cfg(feature = "jd")]
+pub fn custom_job_solution_context(
+    candidate: &CustomJobCandidate,
+    job_id: u32,
+    channel_id: u32,
+    extranonce_prefix: &[u8],
+    extranonce: &[u8],
+) -> crate::v2::jd_block_found::JdJobSolutionContext {
+    let coinbase = build_custom_coinbase(candidate, extranonce_prefix, extranonce);
+    let coinbase_txid = crate::work::double_sha256(&coinbase);
+    let merkle_root = compute_merkle_root(&coinbase_txid, &candidate.merkle_path);
+    crate::v2::jd_block_found::JdJobSolutionContext {
+        template_id: candidate.template_id,
+        job_id,
+        channel_id,
+        prev_hash: candidate.prev_hash,
+        nbits: candidate.nbits,
+        merkle_root,
+        coinbase_txid,
+        extranonce_prefix: extranonce_prefix.to_vec(),
+        extranonce: extranonce.to_vec(),
     }
 }
 
@@ -442,8 +487,8 @@ impl Sv2ProxyExtranonce {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V1NotifyParams {
     pub job_id: String,
-    /// Previous block hash, V1 wire order (the SV2 `prev_hash` is already
-    /// in the byte order V1 expects on the wire — passed through verbatim).
+    /// Previous block hash in V1 wire order: reverse bytes within every
+    /// four-byte word of the raw SV2 header-order `prev_hash`.
     pub prev_hash_hex: String,
     pub coinbase1_hex: String,
     pub coinbase2_hex: String,
@@ -484,7 +529,7 @@ pub fn extended_job_to_v1_notify(
     let merkle_branches_hex = job.merkle_path.iter().map(|h| to_hex(h)).collect();
     V1NotifyParams {
         job_id: v1_job_id.to_string(),
-        prev_hash_hex: to_hex(&prev_hash.prev_hash),
+        prev_hash_hex: to_hex(&prev_hash_to_v1_order(prev_hash.prev_hash)),
         // Coinbase split passes through byte-for-byte. The downstream V1
         // miner inserts extranonce1||extranonce2 between these two halves
         // exactly as it would against a V1 pool.
@@ -666,6 +711,7 @@ mod tests {
     fn test_valid_share_to_sv2_submit() {
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "test.worker".to_string(),
             job_id: "42".to_string(),
             extranonce2: "00000000".to_string(),
@@ -690,6 +736,7 @@ mod tests {
     fn test_valid_share_no_version_bits() {
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "test".to_string(),
             job_id: "1".to_string(),
             extranonce2: "00".to_string(),
@@ -941,6 +988,7 @@ mod tests {
     fn valid_share_to_sv2_submit_malformed_nonce_hex_falls_back_to_zero() {
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "test".to_string(),
             job_id: "1".to_string(),
             extranonce2: "00".to_string(),
@@ -961,6 +1009,7 @@ mod tests {
     fn valid_share_to_sv2_submit_malformed_ntime_hex_falls_back_to_zero() {
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "test".to_string(),
             job_id: "1".to_string(),
             extranonce2: "00".to_string(),
@@ -978,6 +1027,7 @@ mod tests {
     fn valid_share_to_sv2_submit_non_numeric_job_id_falls_back_to_zero() {
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "test".to_string(),
             job_id: "not-a-number".to_string(),
             extranonce2: "00".to_string(),
@@ -995,6 +1045,7 @@ mod tests {
     fn valid_share_to_sv2_submit_passes_through_channel_id_and_sequence() {
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "test".to_string(),
             job_id: "42".to_string(),
             extranonce2: "00".to_string(),
@@ -1016,6 +1067,7 @@ mod tests {
         // preserve this.
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "t".to_string(),
             job_id: "1".to_string(),
             extranonce2: "00".to_string(),
@@ -1038,6 +1090,7 @@ mod tests {
         // bug doesn't return.
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "t".to_string(),
             job_id: "1".to_string(),
             extranonce2: "00".to_string(),
@@ -1060,6 +1113,7 @@ mod tests {
     fn valid_share_to_sv2_submit_max_u32_job_id_round_trips() {
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "t".to_string(),
             job_id: u32::MAX.to_string(),
             extranonce2: "00".to_string(),
@@ -1224,6 +1278,7 @@ mod tests {
 
         let share = crate::types::ValidShare {
             work_generation: crate::work_domain::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             worker_name: "rig.1".to_string(),
             job_id: job.job_id.to_string(),
             extranonce2: String::new(),

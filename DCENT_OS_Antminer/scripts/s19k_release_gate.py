@@ -74,11 +74,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE_ROOT = SCRIPT_DIR.parents[2]
 TOOLBOX_SOURCE = WORKSPACE_ROOT / "projects" / "dcent-toolbox" / "src"
 
-#: The release trust anchor in force (beta public-release Ed25519 key; the
-#: same key that signed the XIL public-beta artifacts and is baked into the
+#: The release trust anchor in force (WP-12 / D1: RK-BETA-1 131d0f08, derived
+#: from DCENT_OS_Antminer/scripts/release_key_registry.json and matched against
 #: toolbox pin ``install_package.DEFAULT_RELEASE_PUBKEY_HEX``).
 DEFAULT_EXPECTED_PUBKEY_HEX = (
-    "26985575eae77d56c490ceeb9054af012eab5ae59119cd20eaa70dd7e722df83"
+    "131d0f0830b9a4118fe2bfb0670babef628a9611aa186d05db081ce0d1599bec"
 )
 
 #: SEC-PIN-1 placeholder (public RFC/test-vector key) — must never occupy

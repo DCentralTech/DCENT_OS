@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc e2455488596d3b475f44e29751b1e5716699d19c209f31f3f42b0fb5fe67c9d9 # shrinks to current_json = Object {}, update_json = Object {"api": Bool(false)}
+cc 1fad0a26a15d9e826c2ad4f6576804521c9902f8d3b99c8e7187c116154627c2 # shrinks to current_json = Object {}, update_json = Object {"autotuner": Bool(false)}

@@ -54,9 +54,31 @@ def load_policy(path: Path = POLICY) -> dict:
             raise ValueError("invalid runtime channel/capability")
         if row["release_channel"] == "unsupported" and row["daemon_hardware"]:
             raise ValueError("Unsupported board cannot gain daemon hardware")
-        if type(row["persistent_update_allowed"]) is not bool or row["update_mechanism"] not in ("zynq_ubi_fw_setenv", "host_rootfs_window", "emmc_content_selector_evidence_only", "sd_image", "none"):
+        # "zynq_ubi_fw_setenv+stock_web_ui_era_a" is the SAME U-Boot env A/B
+        # writer entered via the conditional (stock date < 2019-07-31) era-A
+        # stock-web-UI bootstrap container (am1-s9 only; wave 17 eraa-journey).
+        if type(row["persistent_update_allowed"]) is not bool or row["update_mechanism"] not in (
+            "zynq_ubi_fw_setenv",
+            "zynq_ubi_fw_setenv+stock_web_ui_era_a",
+            "host_rootfs_window",
+            "host_nvdata_ubifs",
+            "cv1835_nvdata_overlay",
+            "emmc_content_selector_evidence_only",
+            "sd_image",
+            "none",
+        ):
             raise ValueError("invalid persistent update mechanism/policy")
-        if row["ota_storage"] != (row["persistent_update_allowed"] and row["update_mechanism"] == "zynq_ubi_fw_setenv"):
+        if row["ota_storage"] != (
+            row["persistent_update_allowed"]
+            and row["update_mechanism"]
+            in (
+                "zynq_ubi_fw_setenv",
+                "zynq_ubi_fw_setenv+stock_web_ui_era_a",
+                "host_rootfs_window",
+                "host_nvdata_ubifs",
+                "cv1835_nvdata_overlay",
+            )
+        ):
             raise ValueError("host storage policy cannot grant an on-target OTA writer")
         rows[target] = row
     return rows

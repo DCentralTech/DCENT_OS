@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Execute the real S37/S99 polarity branches against isolated sysfs fixtures."""
 
+import contextlib
+import json
+import os
 import pathlib
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
+# Isolated Python omits the script's own directory from the module search path.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import generate_amlogic_gpio437 as gpio_policy
 
 
@@ -30,12 +37,22 @@ PLATFORM_BY_TARGET = {
 }
 
 INCOMPLETE_FIXTURE_TARGETS = ("am3-s19jpro-aml",)
+# Outlive the blocking suite's 900-second hang guard. Receipt and latch
+# setup can take over 30 seconds on a loaded host; expiry is not a daemon
+# launch failure. ExitStack still terminates/reaps every fixture immediately.
+FIXTURE_CHILD_LIFETIME_SECONDS = 1200
+
+
+def _stop_fixture_child(child):
+    if child.poll() is None:
+        child.terminate()
+    child.wait(timeout=3)
 
 
 class S21BootPolarityTests(unittest.TestCase):
     def execute(self, target, value, *, corrupt_receipt=False, reject_direction=False,
-                receipt_state="boot-safe", restart_case=None):
-        with tempfile.TemporaryDirectory(prefix="dcent-s21-boot-") as temporary:
+                receipt_state="boot-safe", restart_case=None, before_receipt=None):
+        with tempfile.TemporaryDirectory(prefix="dcent-s21-boot-") as temporary, contextlib.ExitStack() as cleanup:
             root = pathlib.Path(temporary)
             for gpio in (437, 454, 455, 456):
                 directory = root / "gpio" / f"gpio{gpio}"
@@ -55,6 +72,10 @@ class S21BootPolarityTests(unittest.TestCase):
             # Linux sysfs changes 'high'/'low' into direction 'out'; emulate
             # only this kernel ABI boundary. Everything else is real shell,
             # ordinary file readback, receipt production and revalidation.
+            before_receipt_check = ""
+            if before_receipt:
+                attr, changed = before_receipt
+                before_receipt_check = f'printf "%s\\n" {changed} > "$GPIO_ROOT/gpio437/{attr}"'
             script = SOURCE + f"""
 GPIO437_POLICY_HELPER={shlex.quote(str(POLICY))}
 GPIO_ROOT={shlex.quote(str(root / 'gpio'))}
@@ -70,7 +91,8 @@ set_gpio_direction_checked() {{
 read_identity || exit 20
 force_psu_safe_low || exit 21
 [ "$(cat "$GPIO_ROOT/gpio437/value")" = {value} ] || exit 22
-write_receipt {receipt_state} || exit 23
+{before_receipt_check}
+write_receipt {receipt_state} || {{ [ ! -e "$RECEIPT" ] || exit 28; exit 23; }}
 receipt_field_is commanded_value {value} || exit 24
 receipt_field_is readback_value {value} || exit 25
 """
@@ -119,8 +141,15 @@ set_gpio_direction_checked() {
                 helper_source = helper_source.replace("MOUNTS_FILE=/proc/mounts", f"MOUNTS_FILE={shlex.quote(str(mounts))}")
                 latch.write_text(helper_source)
                 daemon = root / "daemon"
-                daemon.write_text("#!/bin/sh\nexit 99\n")
+                # The S82 liveness contract checks the actual /proc executable,
+                # PID, start ticks, session token and boot ID. A harmless real
+                # process supplies that identity; no mining daemon is launched.
+                shutil.copyfile(shutil.which("sleep"), daemon)
                 daemon.chmod(0o700)
+                child = subprocess.Popen([str(daemon), str(FIXTURE_CHILD_LIFETIME_SECONDS)])
+                cleanup.callback(_stop_fixture_child, child)
+                start_ticks = pathlib.Path(f"/proc/{child.pid}/stat").read_text().split()[21]
+                boot_id = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
                 config = root / "config"
                 config.write_text("[api]\nport = 8080\n")
                 launched = root / "launched"
@@ -130,6 +159,11 @@ set_gpio_direction_checked() {
                 spawn.write_text(f'''#!/bin/sh
 [ -f {shlex.quote(str(unresolved))} ] || exit 91
 grep -qx state=runtime-handoff {shlex.quote(str(root / 'run/receipt'))} || exit 92
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+[ "${{1:-}}" = -- ] || exit 93
+shift
+[ "${{2:-}}" = supervise ] && [ "$#" -ge 7 ] || exit 94
+printf '%s %s %s %s\\n' {child.pid} {shlex.quote(start_ticks)} "$3" {shlex.quote(boot_id)} > "$6"
 touch {shlex.quote(str(launched))}
 echo READMISSION_STARTED
 ''')
@@ -146,9 +180,29 @@ PIDFILE={shlex.quote(str(root / 'pid'))}
 CHILD_PIDFILE={shlex.quote(str(root / 'child-pid'))}
 EXPECTFILE={shlex.quote(str(root / 'expected'))}
 sleep() {{ :; }}
-pidof() {{ [ -e {shlex.quote(str(launched))} ] && printf '424242\\n'; }}
+pidof() {{ [ -e {shlex.quote(str(launched))} ] && printf '{child.pid}\\n'; }}
 '''
-                s82 = s82.replace("/data", str(root / "data")).replace("/etc/dcentos", str(identity)).replace("/run/dcentos", str(root / "run")).replace("/sys/class/pwm/pwmchip0", str(root / "pwm"))
+                common_libexec = PROJECT / "br2_external_dcentos/board/common/rootfs-overlay/usr/libexec/dcentos"
+                proc_identity = root / "dcentrald-process-identity.sh"
+                proc_identity.write_text(
+                    (common_libexec / "dcentrald-process-identity.sh")
+                    .read_text()
+                    .replace("/run/dcentos", str(root / "run"))
+                )
+                proc_identity.chmod(0o700)
+                start_interruption = root / "dcentrald-start-interruption.sh"
+                start_interruption.write_text(
+                    (common_libexec / "dcentrald-start-interruption.sh").read_text()
+                )
+                start_interruption.chmod(0o700)
+                s82 = (
+                    s82.replace("/data", str(root / "data"))
+                    .replace("/etc/dcentos", str(identity))
+                    .replace("/run/dcentos", str(root / "run"))
+                    .replace("/sys/class/pwm/pwmchip0", str(root / "pwm"))
+                    .replace("/usr/libexec/dcentos/dcentrald-process-identity.sh", str(proc_identity))
+                    .replace("/usr/libexec/dcentos/dcentrald-start-interruption.sh", str(start_interruption))
+                )
                 s82 = s82.replace('\ncase "$1" in', overrides + '\ncase "$1" in', 1)
                 supervisor.write_text(s82)
                 supervisor.chmod(0o700)
@@ -160,6 +214,10 @@ pidof() {{ [ -e {shlex.quote(str(launched))} ] && printf '424242\\n'; }}
                 # stop path may legitimately establish a fresh safe baseline.
                 action = "restart" if restart_case in ("restart", "dirty", "unresolved") else "start"
                 script += f"\n{shlex.quote(str(supervisor))} {action}\n"
+                if restart_case == "exited-child":
+                    # A stale published PID must still fail real S82 liveness;
+                    # extending the fixture lifetime grants no weaker proof.
+                    _stop_fixture_child(child)
             return subprocess.run(["sh"], input=script, text=True, capture_output=True)
 
     def test_terminal_receipt_allows_checked_s82_restart(self):
@@ -172,6 +230,12 @@ pidof() {{ [ -e {shlex.quote(str(launched))} ] && printf '424242\\n'; }}
     def test_boot_receipt_remains_a_valid_start_baseline(self):
         result = self.execute("am3-s21", 1, restart_case="clean")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_exited_fixture_child_cannot_satisfy_s82_liveness(self):
+        result = self.execute("am3-s21", 1, restart_case="exited-child")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("READMISSION_STARTED", result.stdout)
+        self.assertIn("[FAIL] dcentrald not started", result.stdout)
 
     def test_terminal_receipt_cannot_override_dirty_session_or_live_pin_change(self):
         for case in ("dirty", "unresolved", "changed-pin"):
@@ -209,6 +273,69 @@ pidof() {{ [ -e {shlex.quote(str(launched))} ] && printf '424242\\n'; }}
 
     def test_failed_s21_direction_write_cannot_produce_receipt(self):
         self.assertEqual(self.execute("am3-s21", 1, reject_direction=True).returncode, 21)
+
+    def test_cut_receipt_rechecks_gpio_after_other_board_setup(self):
+        for changed in (("direction", "in"), ("active_low", "1"), ("value", "0")):
+            with self.subTest(changed=changed):
+                result = self.execute("am3-s21", 1, before_receipt=changed)
+                self.assertEqual(result.returncode, 23)
+
+    def test_qualified_inverted_gpio_stays_driven_off(self):
+        with tempfile.TemporaryDirectory(prefix="dcent-s21-inverted-") as temporary:
+            gpio = pathlib.Path(temporary) / "gpio437"
+            gpio.mkdir()
+            for attr, value in {"direction": "out", "active_low": "1", "value": "0", "raw": "1"}.items():
+                (gpio / attr).write_text(value)
+            # Run the real direction, inversion and value writers/readbacks.
+            # Interpose only on writes to this fixture's three kernel attributes.
+            script = SOURCE + f'''
+GPIO437_POLICY_HELPER={shlex.quote(str(POLICY))}
+GPIO_ROOT={shlex.quote(temporary)}
+BOARD_TARGET=am3-s21
+''' + r'''
+printf() {
+    dst=$(readlink /proc/$$/fd/1)
+    case "$dst" in
+        "$GPIO_ROOT/gpio437/direction"|"$GPIO_ROOT/gpio437/active_low"|"$GPIO_ROOT/gpio437/value") ;;
+        *) command printf "$@"; return ;;
+    esac
+    attr=${dst##*/}
+    g=$GPIO_ROOT/gpio437
+    raw=$(cat "$g/raw")
+    case "$attr:$2" in
+        direction:in) raw=null; command printf in ;;
+        direction:high) raw=1; command printf out ;;
+        direction:low|direction:out) raw=0; command printf out ;;
+        active_low:0|active_low:1) command printf '%s' "$2" ;;
+        value:0|value:1) raw=$(( $2 ^ $(cat "$g/active_low") )) ;;
+        *) return 1 ;;
+    esac
+    command printf '%s' "$raw" > "$g/raw"
+    if [ "$raw" != null ]; then
+        command printf '%s' "$(( raw ^ $(cat "$g/active_low") ))" > "$g/value"
+    fi
+    command printf '%s:%s %s\n' "$attr" "$2" "$raw" >> "$g/trace"
+}
+force_psu_safe_low
+'''
+            result = subprocess.run(["sh"], input=script, text=True, capture_output=True)
+            samples = []
+            for row in (gpio / "trace").read_text().splitlines():
+                op, raw = row.split()
+                samples.append({"op": op, "ok": True, "raw": json.loads(raw)})
+            record = json.dumps({
+                "target": "am3-s21", "gpio": 437, "polarity": "active_low",
+                "inherited": {"direction": "out", "raw": 1, "active_low": 1}, "phase": "boot-off",
+                "fault": "none", "samples": samples, "success": result.returncode == 0,
+            })
+            if trace_dir := os.getenv("WP15_GPIO_TRACE_DIR"):
+                trace_path = pathlib.Path(trace_dir) / "am3-s21-boot-off.json"
+                trace_path.parent.mkdir(parents=True, exist_ok=True)
+                trace_path.write_text(record + "\n")
+            print("WP15_GPIO_TRACE", record)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([row["op"] for row in samples], ["direction:high", "active_low:0", "value:1"])
+            self.assertEqual([row["raw"] for row in samples], [1, 1, 1])
 
     def execute_undriven(self, target):
         """Remove vendor2 in a fixture, then run the real S37 writer and receipt."""
@@ -269,10 +396,14 @@ verify_boot_safe_receipt || exit 26
 
     def test_table_membership_is_exact_and_unknown_targets_emit_nothing(self):
         script = SOURCE + f"\nGPIO437_POLICY_HELPER={shlex.quote(str(POLICY))}\n" + """
-for t in am3-s19k am3-s19kpro am3-aml-s19kpro am3-s21 am3-s21pro am3-s21xp am3-s19xp am3-s19jxp am3-s19jproa am3-s19jproplus am3-s19jpro-aml; do
+for t in am3-s19k am3-s19kpro am3-aml-s19kpro am3-s21 am3-s21pro am3-s21xp am3-s19xp am3-s19jxp am3-s19jproa am3-s19jproplus am3-s19jpro-aml am3-t21; do
     [ "$(psu_polarity_class "$t")" = qualified-software ] || exit 40
 done
-for t in '' am3-bb am3-t21 amlogic-s21plus am3-s21-unknown; do
+# ghidra-quad 2026-10-12: am3-t21 joined the qualified set — the VNish T21
+# 1.2.7 cgminer semantic dispatch trace (second complete vendor, raw0=ON/
+# raw1=OFF agreeing with Braiins) landed in the contract.
+[ "$(psu_polarity_class am3-t21)" = qualified-software ] || exit 43
+for t in '' am3-bb amlogic-s21plus am3-s21-unknown; do
     psu_polarity_class "$t" && exit 42
 done
 exit 0

@@ -952,7 +952,7 @@ mod tests {
     ///   1. This file does NOT add an `impl UartTransTransport for ...`
     ///      anywhere except for `StockUartTrans`.
     ///   2. The `// CODEC ONLY — no live writer` documentation is
-    ///      preserved (load-bearing intent marker for future agents).
+    ///      preserved (load-bearing intent marker for future maintainers).
     #[test]
     fn existing_direct_uart_path_does_not_implement_marker() {
         let src = include_str!("wire_uart_trans.rs");
@@ -988,7 +988,7 @@ mod tests {
         assert!(
             src.contains("CODEC ONLY"),
             "wire_uart_trans.rs MUST keep the `CODEC ONLY — no live \
-             writer` doc marker. Future agents who add a live writer \
+             writer` doc marker. Future maintainers who add a live writer \
              must re-evaluate the sustained-mining safety story \
              documented in ."
         );

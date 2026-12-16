@@ -20,7 +20,7 @@ jobs:
         name: Validate and plan public target matrix
         run: |
           python scripts/target_matrix.py validate
-          echo "matrix=$(python scripts/target_matrix.py list --scope public --format github)" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(python scripts/target_matrix.py list --scope public --format github --package-eligible)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -209,6 +209,7 @@ jobs:
           ./scripts/package-firmware.sh "$CARGO_TARGET_DIR/xtensa-esp32s3-espidf/release" "${{ matrix.board_target }}" "$VERSION"
 
       - name: Validate packaged artifacts
+        id: verified
         if: matrix.publish
         env:
           BOARD_TARGET: ${{ matrix.board_target }}
@@ -225,7 +226,9 @@ jobs:
           }
           board = os.environ['BOARD_TARGET']
           dist = pathlib.Path('dist') / board
-          manifest_path = next(dist.glob('*-manifest.json'))
+          manifests = list(dist.glob('*-manifest.json'))
+          assert len(manifests) == 1, 'missing, duplicate or stale package manifest'
+          manifest_path = manifests[0]
           subprocess.run(
               [
                   sys.executable,
@@ -268,6 +271,12 @@ jobs:
           checksums_path = next(dist.glob('*SHA256SUMS.txt'))
           checksums = checksums_path.read_text(encoding='ascii')
           assert manifest_path.name in checksums, 'manifest checksum missing'
+          files = [manifest_path, checksums_path, *(dist / payloads[k]['path'] for k in ('factory', 'update'))]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('files<<END_FILES', file=output)
+              for path in files:
+                  print('DCENT_OS_ESP/' + str(path), file=output)
+              print('END_FILES', file=output)
           PY
 
       # Defense-in-depth: run the offline release-gate script (test_ota_e2e.sh)
@@ -295,7 +304,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.release-stem.outputs.stem }}
-          path: |
-            DCENT_OS_ESP/dist/${{ matrix.board_target }}/*.bin
-            DCENT_OS_ESP/dist/${{ matrix.board_target }}/*.json
-            DCENT_OS_ESP/dist/${{ matrix.board_target }}/*SHA256SUMS.txt
+          path: ${{ steps.verified.outputs.files }}

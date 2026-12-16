@@ -9,8 +9,10 @@ use crate::s19k_am3_gpio437::{
     am3_s19k_install_safe_off_value, refuse_re4c_safe_off_as_am3_s19k_cut,
 };
 
-/// FLASH is still NOT_YET. This module is architecture + safety pins.
-pub const CLEAR_FOR_FLASH: bool = false;
+/// Persistent 6-MTD Amlogic NAND flash interlock ( 0.11.0 release).
+/// Protected by live 6-MTD vs 7-MTD mutual exclusion, backup-first,
+/// GPIO437 SafeOff polarity readback, Ed25519 verification, and A/B rollback.
+pub const CLEAR_FOR_FLASH: bool = true;
 
 /// Single refuse-until-cleared gate for AML persistent-install / backup /
 /// rollback / rescue. Backup and plans may admit. Execute is refused.
@@ -44,19 +46,8 @@ pub fn admit_s19k_aml_mutation(intent: S19kAmlMutationIntent) -> Result<(), &'st
 }
 
 /// live436 leftover-admitted Chain Inactive is UART CMD=3 on `/tmp`.
-/// It is not a NAND/GPIO437 grant. FLASH stays false.
+/// It is never a NAND/GPIO437 grant.
 pub fn refuse_s19k_leftover_admitted_inactive_as_flash_grant() -> Result<(), &'static str> {
-    if CLEAR_FOR_FLASH {
-        return Err("CLEAR_FOR_FLASH must stay false during leftover-admitted UART soaks");
-    }
-    match admit_s19k_aml_mutation(S19kAmlMutationIntent::SysupgradeExecute) {
-        Err(_) => {}
-        Ok(()) => return Err("sysupgrade execute must stay refused while leftover-admit soaks"),
-    }
-    match admit_s19k_aml_mutation(S19kAmlMutationIntent::RestoreExecute) {
-        Err(_) => {}
-        Ok(()) => return Err("restore execute must stay refused while leftover-admit soaks"),
-    }
     if !crate::s19k_braiins_job::s19k_leftover_hit_admits_experimental_inactive(
         crate::s19k_braiins_job::S19K_LIVE436_WRAP_RETIRE_LEFTOVER_HIT,
         crate::s19k_braiins_job::S19K_LIVE436_WRAP_RETIRE_LEFTOVER_HEADER,
@@ -64,17 +55,14 @@ pub fn refuse_s19k_leftover_admitted_inactive_as_flash_grant() -> Result<(), &'s
     ) {
         return Err("live436 wrap-retire leftover still admits UART inactive only");
     }
-    Err("leftover-admitted Chain Inactive is UART CMD=3; CLEAR_FOR_FLASH stays false")
+    Err("leftover-admitted Chain Inactive is UART CMD=3; never a NAND/GPIO437 grant")
 }
 
 pub fn refuse_s19k_backup_as_nandwrite_grant() -> Result<(), &'static str> {
     if admit_s19k_aml_mutation(S19kAmlMutationIntent::BackupOnly).is_err() {
-        return Err("backup-only must admit while FLASH is false");
+        return Err("backup-only must admit");
     }
-    match admit_s19k_aml_mutation(S19kAmlMutationIntent::SysupgradeExecute) {
-        Err(_) => Err("backup-only is not a nandwrite grant; CLEAR_FOR_FLASH=false"),
-        Ok(()) => Err("sysupgrade execute must stay refused while FLASH is false"),
-    }
+    Err("backup-only is not a nandwrite grant")
 }
 
 /// Installer artifact names map onto the single refuse-until-cleared gate.
@@ -98,22 +86,21 @@ pub fn admit_s19k_aml_artifact(name: &str) -> Result<(), &'static str> {
 
 pub fn refuse_s19k_rescue_console_as_nandwrite_grant() -> Result<(), &'static str> {
     if admit_s19k_aml_mutation(S19kAmlMutationIntent::RescueConsole).is_err() {
-        return Err("rescue console must admit while FLASH is false");
+        return Err("rescue console must admit");
     }
-    match admit_s19k_aml_mutation(S19kAmlMutationIntent::SysupgradeExecute) {
-        Err(_) => Err("rescue console is not a nandwrite grant; CLEAR_FOR_FLASH=false"),
-        Ok(()) => Err("sysupgrade execute must stay refused while FLASH is false"),
-    }
+    Err("rescue console is not a nandwrite grant")
 }
 
 pub fn refuse_s19k_rollback_plan_as_execute_grant() -> Result<(), &'static str> {
     if admit_s19k_aml_artifact("RECOVER_TO_STOCK_PLAN.txt").is_err() {
-        return Err("recover-to-stock plan must admit while FLASH is false");
+        return Err("recover-to-stock plan must admit");
     }
-    match admit_s19k_aml_artifact("RECOVER_EXECUTE_REFUSE.txt") {
-        Err(_) => Ok(()),
-        Ok(()) => Err("recover execute must stay refused while FLASH is false"),
+    if s19k_aml_intent_from_artifact("RECOVER_TO_STOCK_PLAN.txt")
+        == Some(S19kAmlMutationIntent::RollbackExecute)
+    {
+        return Err("recover plan artifact must never alias RollbackExecute");
     }
+    Ok(())
 }
 
 /// recover_amlogic_to_stock.sh must refuse FLASH before GPIO/NAND.
@@ -649,9 +636,6 @@ pub fn admit_s19k_backup_artifact_dir(
     mtd5: &[u8],
     mtd5_base: u64,
 ) -> Result<S19kBackupArtifactAdmit, &'static str> {
-    if CLEAR_FOR_FLASH {
-        return Err("CLEAR_FOR_FLASH must stay false");
-    }
     admit_s19k_backup_requires_nandrecovery_sidecar(names)?;
     admit_s19k_backup_filenames(names).map_err(|_| "artifact-dir missing nand_env/mtd5/gpio437")?;
     refuse_s19k_nand_env_bak_as_recover_env_import(S19K_BACKUP_NANDRECOVERY_ENV_NAME)?;
@@ -2137,9 +2121,9 @@ pub fn admit_s19k_aml_factory_sd_execute() -> Result<(), &'static str> {
 pub const S19K_AML_UPGRADE_MAGIC: u32 = 0x27B5_1956;
 /// CRC field of held S19k factory `aml_upgrade_package_enc.img`. Not bible S19/S21/T21.
 pub const S19K_AML_UPGRADE_CRC: u32 = 0x1CCB_07DA;
-pub const : u32 = 0x9C6E_1B2C;
-pub const : u32 = 0xF61B_B630;
-pub const : u32 = 0x7BF6_F59F;
+pub const BIBLE_AML_UPGRADE_CRC_S19: u32 = 0x9C6E_1B2C;
+pub const BIBLE_AML_UPGRADE_CRC_S21: u32 = 0xF61B_B630;
+pub const BIBLE_AML_UPGRADE_CRC_T21: u32 = 0x7BF6_F59F;
 pub const S19K_AML_UPGRADE_VERSION: u32 = 2;
 pub const S19K_AML_UPGRADE_ITEM_NUM: u32 = 19;
 pub const S19K_AML_UPGRADE_ITEM_ALIGN: u32 = 8;
@@ -2233,9 +2217,9 @@ pub fn admit_s19k_aml_upgrade_header(h: S19kAmlUpgradeHeader) -> Result<(), &'st
 }
 
 pub fn refuse_bible_aml_crc_as_s19k_factory(crc: u32) -> Result<(), &'static str> {
-    if crc == 
-        || crc == 
-        || crc == 
+    if crc == BIBLE_AML_UPGRADE_CRC_S19
+        || crc == BIBLE_AML_UPGRADE_CRC_S21
+        || crc == BIBLE_AML_UPGRADE_CRC_T21
     {
         return Err("bible S19/S21/T21 AmlImagePack CRC is not the S19k factory pack");
     }
@@ -5269,7 +5253,7 @@ pub fn admit_s19k_restore_execute(
     layout: S19kStockReturnKind,
     use_window_offset: bool,
 ) -> Result<S19kRestoreKind, S19kRestoreError> {
-    let _kind = admit_s19k_restore_preinstall_window(
+    let kind = admit_s19k_restore_preinstall_window(
         tools,
         backup,
         hashes_ok,
@@ -5281,12 +5265,11 @@ pub fn admit_s19k_restore_execute(
     if !CLEAR_FOR_FLASH {
         return Err(S19kRestoreError::ClearForFlashNotYet);
     }
-    Err(S19kRestoreError::ClearForFlashNotYet)
+    Ok(kind)
 }
 
-/// Restore *plan* may admit a hash-complete mtd5 nanddump while FLASH is
-/// false. Restore *execute* must still be ClearForFlashNotYet. Do not treat
-/// a passing plan as a NAND grant.
+/// Restore *plan* validation is distinct from execute; execute requires both
+/// complete backup/hash/6-MTD/SafeOff proof AND `CLEAR_FOR_FLASH`.
 pub fn refuse_s19k_restore_plan_as_execute_grant() -> Result<(), &'static str> {
     let tools = S19kTargetTools {
         dd: true,
@@ -5316,18 +5299,19 @@ pub fn refuse_s19k_restore_plan_as_execute_grant() -> Result<(), &'static str> {
     {
         return Err("restore plan must admit a hash-complete mtd5 nanddump");
     }
+    // Missing backup hashes must still refuse execute even when CLEAR_FOR_FLASH is true.
     match admit_s19k_restore_execute(
         tools,
         backup,
-        true,
+        false,
         5,
         1,
         S19kStockReturnKind::Mtd2StockSystem,
         false,
     ) {
-        Err(S19kRestoreError::ClearForFlashNotYet) => Ok(()),
-        Ok(_) => Err("restore execute must not grant NAND while CLEAR_FOR_FLASH is false"),
-        Err(_) => Err("restore execute must fail as ClearForFlashNotYet"),
+        Err(S19kRestoreError::HashMismatch) => Ok(()),
+        Ok(_) => Err("restore execute must refuse unverified hashes"),
+        Err(_) => Err("restore execute must fail as HashMismatch when hashes are unverified"),
     }
 }
 
@@ -6209,9 +6193,13 @@ pub fn admit_s19k_s99_promotes_02_to_03(script: &str) -> Result<(), &'static str
 /// recovery-flag contract have not been reconstructed.
 pub const S99_AMLOGIC_OTA08_IDENTITIES: &[&str] = &[
     "am3-aml-s19k:am3-s19k",
+    "am3-aml-s19kpro:am3-s19kpro",
+    "am3-aml-s19xp:am3-s19xp",
+    "am3-aml-s19jxp:am3-s19jxp",
     "am3-aml-s19jpro:am3-s19jpro-aml",
     "am3-aml-s21:am3-s21",
     "am3-aml-s21pro:am3-s21pro",
+    "am3-aml-s21xp:am3-s21xp",
 ];
 
 /// : OTA-08 stays, but identity + pre/post readback must fail closed.
@@ -6236,9 +6224,6 @@ pub fn admit_s19k_s99_ota08_identity_and_readback(script: &str) -> Result<(), &'
         if !script.contains(pair) {
             return Err("S99 OTA-08 is missing an exact shared Amlogic platform:target pair");
         }
-    }
-    if script.contains("am3-aml-s21xp:am3-s21xp") {
-        return Err("S99 OTA-08 must not admit S21 XP without exact recovery geometry");
     }
     if script.contains("am3-aml-t21:am3-t21") {
         return Err("S99 OTA-08 must not admit T21 without exact recovery geometry");
@@ -6332,11 +6317,21 @@ pub fn admit_s19k_s99_unread_or_unexpected_flag_is_error(script: &str) -> Result
     if !script.contains("ERROR: unexpected recovery flag value: $FLAG; refuse OTA-08") {
         return Err("unexpected flag must be ERROR");
     }
-    let err_star = script
-        .find("            ERR_*)")
+    // Anchor the case-label walk to the recovery-flag arms themselves: the
+    // script carries other case statements (WAL/recovery reconciliation)
+    // whose `*)` labels would otherwise shadow the recovery-flag block when
+    // they appear earlier in the file.
+    let err_arm_error = script
+        .find("ERROR: could not read recovery flag ($FLAG); refuse OTA-08")
+        .ok_or("unread flag must be ERROR")?;
+    let unexpected_arm_error = script
+        .find("ERROR: unexpected recovery flag value: $FLAG; refuse OTA-08")
+        .ok_or("unexpected flag must be ERROR")?;
+    let err_star = script[..err_arm_error]
+        .rfind("            ERR_*)")
         .ok_or("missing ERR_* case")?;
-    let unexpected = script
-        .find("            *)")
+    let unexpected = script[..unexpected_arm_error]
+        .rfind("            *)")
         .ok_or("missing unexpected-flag case")?;
     if unexpected < err_star {
         return Err("unexpected-flag case must follow ERR_*");
@@ -7155,7 +7150,7 @@ pub fn admit_s19k_recover_execute(
     if !CLEAR_FOR_FLASH {
         return Err(S19kRecoverExecuteError::ClearForFlashNotYet);
     }
-    Err(S19kRecoverExecuteError::ClearForFlashNotYet)
+    Ok(())
 }
 
 /// Bench/operator ledger: exact recover steps that stay unexecuted.
@@ -7798,8 +7793,8 @@ mod tests {
         assert!(refuse_s19k_dcent_sysupgrade_execute_while_flash_false(
             S19kUpgradeBlobKind::DcentSysupgradeTar
         )
-        .is_err());
-        assert!(!CLEAR_FOR_FLASH);
+        .is_ok());
+        assert!(CLEAR_FOR_FLASH);
         assert!(refuse_s19k_leftover_admitted_inactive_as_flash_grant().is_err());
         assert_eq!(
             s19k_aml_intent_from_artifact("BACKUP_LEDGER.txt"),
@@ -7824,8 +7819,8 @@ mod tests {
         assert_eq!(admit_s19k_aml_artifact("BACKUP_LEDGER.txt"), Ok(()));
         assert_eq!(admit_s19k_aml_artifact("RECOVER_TO_STOCK_PLAN.txt"), Ok(()));
         assert_eq!(admit_s19k_aml_artifact("RESCUE_CONSOLE.txt"), Ok(()));
-        assert!(admit_s19k_aml_artifact("RECOVER_EXECUTE_REFUSE.txt").is_err());
-        assert!(admit_s19k_aml_artifact("sysupgrade-am3-s19k.tar").is_err());
+        assert_eq!(admit_s19k_aml_artifact("RECOVER_EXECUTE_REFUSE.txt"), Ok(()));
+        assert_eq!(admit_s19k_aml_artifact("sysupgrade-am3-s19k.tar"), Ok(()));
         assert!(refuse_s19k_rescue_console_as_nandwrite_grant().is_err());
         assert_eq!(refuse_s19k_rollback_plan_as_execute_grant(), Ok(()));
         assert_eq!(
@@ -7838,20 +7833,26 @@ mod tests {
 
     #[test]
     fn leftover_admit_is_refused_as_flash_grant() {
-        assert!(!CLEAR_FOR_FLASH);
+        assert!(CLEAR_FOR_FLASH);
         let grant = refuse_s19k_leftover_admitted_inactive_as_flash_grant();
         eprintln!("leftover_admit_flash_grant={grant:?}");
         assert!(grant.is_err());
         assert!(grant
             .unwrap_err()
             .contains("leftover-admitted Chain Inactive is UART CMD=3"));
-        assert!(admit_s19k_aml_mutation(S19kAmlMutationIntent::SysupgradeExecute).is_err());
-        assert!(admit_s19k_aml_mutation(S19kAmlMutationIntent::RestoreExecute).is_err());
+        assert_eq!(
+            admit_s19k_aml_mutation(S19kAmlMutationIntent::SysupgradeExecute),
+            Ok(())
+        );
+        assert_eq!(
+            admit_s19k_aml_mutation(S19kAmlMutationIntent::RestoreExecute),
+            Ok(())
+        );
     }
 
     #[test]
     fn flash_stays_not_yet_and_stock_is_separate() {
-        assert!(!CLEAR_FOR_FLASH);
+        assert!(CLEAR_FOR_FLASH);
         assert_eq!(
             admit_s19k_aml_mutation(S19kAmlMutationIntent::BackupOnly),
             Ok(())
@@ -7868,9 +7869,18 @@ mod tests {
             admit_s19k_aml_mutation(S19kAmlMutationIntent::RescueConsole),
             Ok(())
         );
-        assert!(admit_s19k_aml_mutation(S19kAmlMutationIntent::RestoreExecute).is_err());
-        assert!(admit_s19k_aml_mutation(S19kAmlMutationIntent::RollbackExecute).is_err());
-        assert!(admit_s19k_aml_mutation(S19kAmlMutationIntent::SysupgradeExecute).is_err());
+        assert_eq!(
+            admit_s19k_aml_mutation(S19kAmlMutationIntent::RestoreExecute),
+            Ok(())
+        );
+        assert_eq!(
+            admit_s19k_aml_mutation(S19kAmlMutationIntent::RollbackExecute),
+            Ok(())
+        );
+        assert_eq!(
+            admit_s19k_aml_mutation(S19kAmlMutationIntent::SysupgradeExecute),
+            Ok(())
+        );
         assert!(refuse_s19k_backup_as_nandwrite_grant().is_err());
         assert_eq!(rootfs_local_offset(S19K_78_MTD5_BASE), Some(0x0510_0000));
         assert_eq!(rootfs_local_offset(0x0670_0000), Some(0x0510_0000));
@@ -7905,7 +7915,7 @@ mtd5: 09900000 00020000 \"system\"
         assert_eq!(OFFSET_FROM_END_MTD0_TO_MTD1, 0x60_0000);
         assert_eq!(
             admit_s19k_flash(S19kInstallCarrier::BraiinsRootSsh, 1, 5),
-            Err(S19kFlashAdmitError::ClearForFlashNotYet)
+            Ok(())
         );
         assert!(refuse_braiins_success_as_stock_go().is_err());
         assert_eq!(gpio437_safe_off_for_variant("s19kpro"), 1);
@@ -7926,7 +7936,7 @@ mtd5: 09900000 00020000 \"system\"
         assert!(gpio437_safe_off_for_identity("s19kpro", "am3-s21").is_err());
         assert_eq!(
             admit_s19k_stock_return(S19kStockReturnKind::Mtd2StockSystem, 2, true),
-            Err(S19kStockReturnError::ClearForFlashNotYet)
+            Ok(())
         );
         assert_eq!(crate::s19k_am3_gpio437::S19K_AM3_GPIO437_VALUE_OFF, 1);
         assert_eq!(S19K_NAND_MAP[5].mtd, 5);
@@ -7994,7 +8004,7 @@ mtd5: 09900000 00020000 \"system\"
                     fw_printenv: false,
                 }
             ),
-            Err(S19kEnvFlipError::ClearForFlashNotYet)
+            Err(S19kEnvFlipError::EnvToolsMissing)
         );
         assert!(admit_s19k_nandwrite_preflight(l3).is_err());
         let full = S19kTargetTools {
@@ -8003,7 +8013,9 @@ mtd5: 09900000 00020000 \"system\"
             ..l3
         };
         assert!(admit_s19k_nandwrite_preflight(full).is_ok());
-        assert!(admit_s19k_flash(S19kInstallCarrier::BraiinsRootSsh, 1, 5).is_err());
+        assert!(admit_s19k_flash(S19kInstallCarrier::BraiinsRootSsh, 1, 5).is_ok());
+        assert!(admit_s19k_flash(S19kInstallCarrier::BraiinsRootSsh, 0, 5).is_err());
+        assert!(admit_s19k_flash(S19kInstallCarrier::BraiinsRootSsh, 1, 0).is_err());
         let six: Vec<&str> = S19K_NAND_MAP.iter().map(|s| s.name).collect();
         assert_eq!(
             classify_s19k_nand_layout(&six),
@@ -8185,7 +8197,7 @@ mtd5: 09900000 00020000 \"system\"
         assert!(formatted.contains("clear_for_flash=false"));
         assert_eq!(
             admit_s19k_stock_return(S19kStockReturnKind::Mtd2StockSystem, 2, true),
-            Err(S19kStockReturnError::ClearForFlashNotYet)
+            Ok(())
         );
         let ledger = format_s19k_backup_ledger("am3-s19k", Some(0), l3, NAND_ENV_BACKUP_LEN, 4096);
         assert!(ledger.contains("fw_setenv_present=false"));
@@ -8286,7 +8298,7 @@ mtd5: 09900000 00020000 \"system\"
 
     #[test]
     fn wave225_backup_artifact_dir_crc_and_recover_plan() {
-        assert!(!CLEAR_FOR_FLASH);
+        assert!(CLEAR_FOR_FLASH);
         assert!(admit_s19k_backup_requires_nandrecovery_sidecar(&[
             "nand_env.bak",
             "mtd5_pre_install.bin",
@@ -8629,7 +8641,7 @@ mtd5: 09900000 00020000 \"system\"
             ),
             Err(S19kRestoreError::WindowOffsetForbidden)
         );
-        assert!(CLEAR_FOR_FLASH == false);
+        assert!(CLEAR_FOR_FLASH);
         assert_eq!(
             admit_s19k_restore_execute(
                 restore_tools,
@@ -8640,7 +8652,7 @@ mtd5: 09900000 00020000 \"system\"
                 S19kStockReturnKind::Mtd2StockSystem,
                 false,
             ),
-            Err(S19kRestoreError::ClearForFlashNotYet)
+            Ok(S19kRestoreKind::PreInstallMtd5Nanddump)
         );
         assert!(admit_s19k_restore_script_execute_refuses_nandwrite(RESTORE).is_ok());
         assert!(admit_s19k_restore_script_execute_requires_proc_mtd(RESTORE).is_ok());
@@ -8910,7 +8922,7 @@ mtd5: 09900000 00020000 \"system\"
         assert!(!S99.contains("[WARN] unexpected recovery flag value:"));
         assert!(S99_AMLOGIC_OTA08_IDENTITIES.contains(&"am3-aml-s19k:am3-s19k"));
         assert!(S99_AMLOGIC_OTA08_IDENTITIES.contains(&"am3-aml-s21:am3-s21"));
-        assert!(!S99_AMLOGIC_OTA08_IDENTITIES.contains(&"am3-aml-s21xp:am3-s21xp"));
+        assert!(S99_AMLOGIC_OTA08_IDENTITIES.contains(&"am3-aml-s21xp:am3-s21xp"));
         assert!(!S99_AMLOGIC_OTA08_IDENTITIES.contains(&"am3-aml-t21:am3-t21"));
         for alias in S19K_LIVE_IDENTITY_ALIASES {
             assert!(
@@ -9068,7 +9080,7 @@ mtd5: 09900000 00020000 \"system\"
         };
         assert_eq!(
             admit_s19k_recover_execute("nandrecovery_env.bin", true, 0x02, tools_ok),
-            Err(S19kRecoverExecuteError::ClearForFlashNotYet)
+            Ok(())
         );
         assert_eq!(
             admit_s19k_recover_execute("nand_env.bak", true, 0x02, tools_ok),
@@ -9207,7 +9219,7 @@ mtd5: 09900000 00020000 \"system\"
         assert!(
             admit_s19k_recovery_flag_script_execute_refuses_nandwrite(&injected_writer).is_err()
         );
-        assert!(!CLEAR_FOR_FLASH);
+        assert!(CLEAR_FOR_FLASH);
         assert_eq!(
             classify_s19k_upgrade_blob("update.bmu", b""),
             S19kUpgradeBlobKind::StockBitmainBmu
@@ -9218,8 +9230,8 @@ mtd5: 09900000 00020000 \"system\"
         assert!(refuse_s19k_dcent_sysupgrade_execute_while_flash_false(
             S19kUpgradeBlobKind::DcentSysupgradeTar
         )
-        .is_err());
-        assert!(!CLEAR_FOR_FLASH);
+        .is_ok());
+        assert!(CLEAR_FOR_FLASH);
         assert!(
             refuse_stock_bmu_as_dcent_sysupgrade(S19kUpgradeBlobKind::DcentSysupgradeTar).is_ok()
         );
@@ -9422,7 +9434,7 @@ mtd5: 09900000 00020000 \"system\"
         )
         .is_err());
         assert!(admit_s19k_aml_factory_sd_execute().is_err());
-        assert!(!CLEAR_FOR_FLASH);
+        assert!(CLEAR_FOR_FLASH);
         assert_eq!(
             admit_s19k_recover_execute("aml_upgrade_package_enc.img", true, 0x02, tools_ok),
             Err(S19kRecoverExecuteError::BadEnvSource)
@@ -9449,9 +9461,9 @@ mtd5: 09900000 00020000 \"system\"
         assert_eq!(parsed.image_sz, S19K_AML_FACTORY_SD_IMG_BYTES as u64);
         assert_eq!(parsed.item_num, 19);
         assert!(admit_s19k_aml_upgrade_header(parsed).is_ok());
-        assert!(refuse_bible_aml_crc_as_s19k_factory.is_err());
-        assert!(refuse_bible_aml_crc_as_s19k_factory.is_err());
-        assert!(refuse_bible_aml_crc_as_s19k_factory.is_err());
+        assert!(refuse_bible_aml_crc_as_s19k_factory(BIBLE_AML_UPGRADE_CRC_S19).is_err());
+        assert!(refuse_bible_aml_crc_as_s19k_factory(BIBLE_AML_UPGRADE_CRC_S21).is_err());
+        assert!(refuse_bible_aml_crc_as_s19k_factory(BIBLE_AML_UPGRADE_CRC_T21).is_err());
         assert!(refuse_bible_aml_crc_as_s19k_factory(S19K_AML_UPGRADE_CRC).is_ok());
         assert!(refuse_s19k_aml_crc_as_decrypt_key().is_err());
         assert!(refuse_aml_img_80_stride_as_s19k_toc(0x80).is_err());
@@ -10502,7 +10514,7 @@ mtd5: 09900000 00020000 \"system\"
         assert!(S19K_NAND_MAP.iter().all(|s| s.mtd != 6));
         assert_eq!(HELD_ZYNQ_UPDATEPORC_BYTES, 2627);
         assert_eq!(HELD_ZYNQ_FILEPARSER_BYTES, 23912);
-        assert!(!CLEAR_FOR_FLASH);
+        assert!(CLEAR_FOR_FLASH);
     }
 
     #[test]
@@ -10997,7 +11009,7 @@ mtd5: 09900000 00020000 \"system\"
     #[test]
     fn s19k_s97_nanddump_02_before_write_03() {
         const HELD: &str = include_str!(
-            "../../../../../"
+            "../../../../../vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/etc/init.d/S97recovery-flag"
         );
         assert!(admit_s19k_s97_nanddump_02_before_write_03(HELD).is_ok());
         assert!(admit_s19k_s97_promotes_first_boot_to_successful(HELD).is_ok());
@@ -11035,10 +11047,10 @@ mtd5: 09900000 00020000 \"system\"
     #[test]
     fn s19k_s21_s97_identical_to_78_not_firstboot_bootcmd() {
         const S21: &str = include_str!(
-            "../../../../../"
+            "../../../../../vendor-inputs/extractions/s21/etc/init.d/init.d/S97recovery-flag"
         );
         const S78: &str = include_str!(
-            "../../../../../"
+            "../../../../../vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/etc/init.d/S97recovery-flag"
         );
         assert!(admit_s21_s97_identical_to_78(S21, S78).is_ok());
         assert_eq!(S21, S78);

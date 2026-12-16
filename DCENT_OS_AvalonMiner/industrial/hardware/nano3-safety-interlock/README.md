@@ -302,3 +302,5 @@ The fixture is not production-ready until all of these are true:
 
 Until then, the only accurate description is **prototype external whole-unit
 cutoff fixture, qualification pending**.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

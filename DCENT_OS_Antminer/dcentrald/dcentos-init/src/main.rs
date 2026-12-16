@@ -28,17 +28,22 @@
 #![allow(clippy::expect_used)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod child_wait;
+
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 // Signal flags — set by signal handlers, checked by main loop
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static SHUTDOWN_DEADLINE: OnceLock<(libc::c_int, Instant)> = OnceLock::new();
+static WATCHDOG_RELEASE: OnceLock<Instant> = OnceLock::new();
 
 const CONSOLE_DEV: &str = "/dev/console";
 const EARLY_INIT: &str = "/etc/dcentos-early-init.sh";
@@ -57,6 +62,13 @@ const EXTERNAL_MEDIA_SERVICES: &[&str] = &[
 ];
 const GETTY_TTY: &str = "ttyPS0";
 const GETTY_BAUD: &str = "115200";
+// Amlogic A113D (AXG) debug console. The always-on UART that the meson-uart
+// driver enumerates as ttyAML0 (donor DTB serial0 alias -> aobus serial@3000);
+// the Bitmain AML boot chain passes console=ttyAML0 (mining-bible Family D),
+// and DCENT's own classic/nopic direct-entry routes pin
+// console=ttyAML0,115200n8. ttyPS0 is the Zynq cadence-uart name and does not
+// exist on Amlogic SoCs.
+const AML_GETTY_TTY: &str = "ttyAML0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ConsoleProfile {
@@ -77,6 +89,27 @@ fn console_profile(board_target: &str) -> ConsoleProfile {
             tty: "console",
             baud: "0",
         }
+    } else if matches!(
+        board_target.trim(),
+        "am3-s19jxp"
+            | "am3-s19k"
+            | "am3-s19kpro"
+            | "am3-s19xp"
+            | "am3-s21"
+            | "am3-s21pro"
+            | "am3-s21xp"
+            | "am3-t21"
+    ) {
+        // Remaining Amlogic A113D overlays, listed by the runtime board_target
+        // value each overlay writes (note: the am3-s19kpro overlay writes
+        // "am3-s19k" while am3-s19kpro-nopic writes "am3-s19kpro"). Unlike the
+        // held donors above there is no exact inittab pin, so PID 1 names the
+        // A113D debug UART itself: the AXG always-on UART, ttyAML0 — never the
+        // Zynq-only ttyPS0, which selects no device on Amlogic silicon.
+        ConsoleProfile {
+            tty: AML_GETTY_TTY,
+            baud: GETTY_BAUD,
+        }
     } else {
         ConsoleProfile {
             tty: GETTY_TTY,
@@ -85,10 +118,10 @@ fn console_profile(board_target: &str) -> ConsoleProfile {
     }
 }
 /// Upper bound for an orderly shutdown before PID 1 invokes the kernel's
-/// emergency reboot path.  S82dcentrald alone permits a 30-second typed
-/// teardown, so the former 30-second global deadline could kill the machine
-/// while the hardware owner was still producing its SafeOff evidence.
+/// emergency reboot path. Production S82 stops allow 35 seconds after TERM.
+/// Dispatch and synchronous safety work share the time before the reserve.
 const SHUTDOWN_WATCHDOG_MS: u64 = 60_000;
+const SHUTDOWN_RESERVE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExternalMediaMarkerState {
@@ -107,6 +140,8 @@ enum ServicePosture {
 #[derive(Debug, Default, Eq, PartialEq)]
 struct ServicePassResult {
     succeeded: Vec<String>,
+    attempted: Vec<String>,
+    deferred: Vec<String>,
     external_gate_admitted: bool,
 }
 
@@ -151,39 +186,59 @@ fn main() {
     // /proc and /sys are needed by dcentos-early-init.sh and everything else
     println!("[init] Phase 1: Mounting virtual filesystems...");
     mount_virtual_fs();
+    shutdown_if_requested(ServicePosture::ConsoleOnly, &[], Some(&[]));
 
     // Phase 2: Run early init script
     // This creates /dev nodes, mounts /tmp, /run, persistent storage, GPIO setup
     println!("[init] Phase 2: Running early init...");
     let early_init_succeeded =
         run_early_init(external_media_marker != ExternalMediaMarkerState::Absent);
+    shutdown_if_requested(ServicePosture::ConsoleOnly, &[], Some(&[]));
     let service_posture = service_posture(external_media_marker, early_init_succeeded);
-    let mut external_started_services = Vec::new();
 
     // Phase 3: Run S## init scripts in order
-    match service_posture {
+    let service_pass = match service_posture {
         ServicePosture::ConsoleOnly => {
             eprintln!(
                 "[init] Phase 3: External-media safety gate refused all service startup; console only"
             );
+            ServicePassResult::default()
         }
         ServicePosture::Normal => {
             println!("[init] Phase 3: Running init scripts...");
-            let _ = run_init_scripts("start", service_posture);
+            run_init_scripts("start", service_posture)
         }
         ServicePosture::ExternalRestricted => {
             println!("[init] Phase 3: Running restricted init scripts...");
             let result = run_init_scripts("start", service_posture);
-            external_started_services = result.succeeded;
-            if !result.external_gate_admitted {
+            if !result.external_gate_admitted && !shutdown_requested() {
                 eprintln!("[init] Phase 3: /etc/init.d/S45persistent refused readiness; ExternalRestricted retains zero service authority. Repair external media offline.");
             }
+            result
         }
-    }
+    };
+    // A start script can have launched services before its completion. Keep
+    // those typed stop paths available, but preserve the external-media gate.
+    let startup_services = &service_pass.attempted;
+    let external_started_services = if service_posture == ServicePosture::ExternalRestricted {
+        external_cleanup_services(&service_pass)
+    } else {
+        &[]
+    };
+    shutdown_if_requested(
+        service_posture,
+        external_started_services,
+        Some(startup_services),
+    );
 
     // Phase 4: Spawn getty for serial console
     let console =
         console_profile(&fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default());
+    shutdown_if_requested(
+        service_posture,
+        external_started_services,
+        Some(startup_services),
+    );
     println!("[init] Phase 4: Spawning getty on {}...", console.tty);
     let mut getty_pid = spawn_getty(console);
 
@@ -214,7 +269,7 @@ fn main() {
 
         if waited > 0 {
             // Check if it was getty that died — respawn it
-            if waited == getty_pid && !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            if waited == getty_pid && !shutdown_requested() {
                 // Respawn getty (like inittab ::respawn::)
                 getty_pid = spawn_getty(console);
             }
@@ -224,43 +279,60 @@ fn main() {
         // Check for shutdown signal. With the non-restarting handlers installed
         // above, a `reboot`/`halt`/`poweroff` SIGTERM/SIGUSR1/SIGUSR2 interrupts
         // the blocked waitpid (EINTR -> waited == -1), so we fall straight here.
-        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-            let sig = SHUTDOWN_SIGNAL.load(Ordering::Relaxed);
-            // Map and arm the one terminal deadline before console output or any
-            // stop path can block. From this point forward PID 1 owns escalation.
-            let rb_action = shutdown_action_for_signal(sig);
-            arm_emergency_watchdog(rb_action, SHUTDOWN_WATCHDOG_MS);
-            println!(
-                "[init] Shutdown requested (signal {} -> {})",
-                sig,
-                if rb_action == libc::RB_POWER_OFF {
-                    "poweroff"
-                } else {
-                    "reboot"
-                }
-            );
-            do_shutdown(service_posture, &external_started_services);
-            // After shutdown scripts complete, perform the real kernel action.
-            unsafe {
-                libc::sync();
-            }
+        shutdown_if_requested(service_posture, external_started_services, None);
+    }
+}
+
+// Startup can first observe a request deep inside a child wait. Arm once there,
+// before signalling or settling that child, and reuse the same terminal action
+// and deadline when the stack returns to the orderly shutdown entry.
+fn shutdown_requested() -> bool {
+    let requested = SHUTDOWN_REQUESTED.load(Ordering::Acquire);
+    if requested && std::process::id() == 1 {
+        shutdown_deadline();
+    }
+    requested
+}
+
+fn shutdown_deadline() -> &'static (libc::c_int, Instant) {
+    SHUTDOWN_DEADLINE.get_or_init(|| {
+        let rb_action = shutdown_action_for_signal(SHUTDOWN_SIGNAL.load(Ordering::Relaxed));
+        let deadline = arm_emergency_watchdog(rb_action, SHUTDOWN_WATCHDOG_MS);
+        (rb_action, deadline)
+    })
+}
+
+fn shutdown_if_requested(
+    service_posture: ServicePosture,
+    external_started_services: &[String],
+    startup_services: Option<&[String]>,
+) {
+    if shutdown_requested() {
+        let sig = SHUTDOWN_SIGNAL.load(Ordering::Relaxed);
+        let &(rb_action, _) = shutdown_deadline();
+        println!(
+            "[init] Shutdown requested (signal {} -> {})",
+            sig,
             if rb_action == libc::RB_POWER_OFF {
-                println!("[init] Powering off...");
+                "poweroff"
             } else {
-                println!("[init] Rebooting...");
+                "reboot"
             }
-            unsafe {
-                libc::reboot(rb_action);
-            }
-            // reboot(2) must not return; if it somehow does, force the kernel's
-            // emergency path so we never strand a unit "up but asked to reboot".
-            emergency_kernel_action(rb_action);
-            // Last-ditch: loop forever (kernel will handle it).
-            loop {
-                unsafe {
-                    libc::pause();
-                }
-            }
+        );
+        do_shutdown(service_posture, external_started_services, startup_services);
+        // SAFETY: PID 1 owns the configured terminal kernel action.
+        unsafe { libc::sync() };
+        if rb_action == libc::RB_POWER_OFF {
+            println!("[init] Powering off...");
+        } else {
+            println!("[init] Rebooting...");
+        }
+        // SAFETY: rb_action is mapped to a supported kernel reboot action.
+        unsafe { libc::reboot(rb_action) };
+        emergency_kernel_action(rb_action);
+        loop {
+            // SAFETY: waiting here keeps PID 1 alive if reboot returned.
+            unsafe { libc::pause() };
         }
     }
 }
@@ -381,8 +453,9 @@ fn install_one_handler(sig: libc::c_int, handler: extern "C" fn(libc::c_int)) {
 }
 
 extern "C" fn signal_handler(sig: libc::c_int) {
-    SHUTDOWN_SIGNAL.store(sig, Ordering::Relaxed);
-    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+    // The first request fixes the action used by both orderly and emergency paths.
+    let _ = SHUTDOWN_SIGNAL.compare_exchange(0, sig, Ordering::Relaxed, Ordering::Relaxed);
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
 }
 
 /// No-op SIGALRM handler. Exists solely so the periodic `alarm(1)` interrupts
@@ -493,6 +566,9 @@ fn service_posture(marker: ExternalMediaMarkerState, early_init_succeeded: bool)
 /// the generic fallback: an absent, failed, or unexecutable early-init leaves
 /// PID 1 in its already-mounted recovery console posture with no service pass.
 fn run_early_init(external_media_posture: bool) -> bool {
+    if shutdown_requested() {
+        return false;
+    }
     match fs::symlink_metadata(EARLY_INIT) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             eprintln!("  [WARN] {} not found — skipping early init", EARLY_INIT);
@@ -522,7 +598,7 @@ fn run_early_init(external_media_posture: bool) -> bool {
     let shell = find_shell();
     println!("  Using shell: {}", shell);
 
-    let status = Command::new(&shell).arg(EARLY_INIT).status();
+    let status = child_wait::status(Command::new(&shell).arg(EARLY_INIT), true, || {});
 
     match status {
         Ok(s) if s.success() => {
@@ -533,6 +609,7 @@ fn run_early_init(external_media_posture: bool) -> bool {
             eprintln!("  [WARN] Early init exited with code {:?}", s.code());
             false
         }
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => false,
         Err(e) => {
             eprintln!("  [FAIL] Cannot run early init: {}", e);
             if external_media_posture {
@@ -659,29 +736,50 @@ fn run_init_scripts_from(
             eprintln!("  [FAIL] ExternalRestricted: {} is absent or unsafe; all services remain barred", gate.display());
             return ServicePassResult::default();
         }
-        let mut succeeded = execute_init_scripts(init_d, &["S45persistent".into()], action, true);
-        if succeeded.is_empty() { return ServicePassResult::default(); }
+        let mut pass = execute_init_scripts(init_d, &["S45persistent".into()], action, true);
+        if pass.succeeded.is_empty() {
+            return pass;
+        }
+        pass.external_gate_admitted = true;
         for name in EXTERNAL_MEDIA_SERVICES.iter().skip(1) {
+            if shutdown_requested() {
+                break;
+            }
             let path = init_d.join(name);
             if !is_exact_executable_regular_file(&path) {
                 eprintln!("  [RESTRICTED] {} is absent or unsafe; skipping this service", path.display());
                 continue;
             }
-            succeeded.extend(execute_init_scripts(init_d, &[(*name).into()], action, false));
+            let next = execute_init_scripts(init_d, &[(*name).into()], action, false);
+            pass.succeeded.extend(next.succeeded);
+            pass.attempted.extend(next.attempted);
         }
-        return ServicePassResult { succeeded, external_gate_admitted: true };
+        return pass;
     }
 
     let fail_fast = posture == ServicePosture::ExternalRestricted && action == "start";
-    let succeeded = execute_init_scripts(init_d, &scripts, action, fail_fast);
-    let external_gate_admitted = posture != ServicePosture::ExternalRestricted
+    let mut pass = execute_init_scripts(init_d, &scripts, action, fail_fast);
+    pass.external_gate_admitted = posture != ServicePosture::ExternalRestricted
         || action != "start"
-        || succeeded.first().map(String::as_str) == Some("S45persistent");
+        || pass.succeeded.first().map(String::as_str) == Some("S45persistent");
+    pass
+}
 
-    ServicePassResult {
-        succeeded,
-        external_gate_admitted,
-    }
+// The stop helper uses /proc/uptime (CLOCK_BOOTTIME). Sample that clock
+// before reading the remaining watchdog time so scheduler delay during or
+// after spawn cannot extend the script's share of the deadline.
+fn set_stop_budget(command: &mut Command, deadline: Instant) {
+    let mut boot = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes a single initialized timespec.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boot) };
+    let budget = deadline.saturating_duration_since(Instant::now()).saturating_sub(SHUTDOWN_RESERVE);
+    let cutoff = if rc == 0 {
+        boot.tv_sec as u128 * 100 + boot.tv_nsec as u128 / 10_000_000 + budget.as_millis() / 10
+    } else {
+        0 // Still request TERM. Without a clock, timed escalation is unavailable.
+    };
+    command.env("DCENTOS_STOP_BUDGET_SECONDS", budget.as_secs().to_string());
+    command.env("DCENTOS_STOP_DEADLINE_CS", cutoff.to_string());
 }
 
 fn execute_init_scripts(
@@ -689,11 +787,22 @@ fn execute_init_scripts(
     scripts: &[String],
     action: &str,
     fail_fast: bool,
-) -> Vec<String> {
+) -> ServicePassResult {
     let shell = find_shell();
-    let mut succeeded_scripts = Vec::new();
+    let mut pass = ServicePassResult::default();
+    let startup = action == "start";
 
     for script in scripts {
+        if startup && shutdown_requested() {
+            break;
+        }
+        if action == "stop" && (child_wait::pending_start_name().as_ref() == Some(script)
+            || (script == "S13watchdog_custody" && SHUTDOWN_DEADLINE.get().is_some()
+                && WATCHDOG_RELEASE.get().is_none()))
+        {
+            pass.deferred.push(script.clone());
+            continue;
+        }
         let path = init_d.join(script);
 
         // Check if executable
@@ -707,7 +816,16 @@ fn execute_init_scripts(
 
         println!("  [RUN] {} {}", script, action);
 
-        let status = Command::new(&shell).arg(&path).arg(action).status();
+        let mut command = Command::new(&shell);
+        command.arg(&path).arg(action);
+        if action == "stop" && script == "S82dcentrald" {
+            if let Some((_, deadline)) = SHUTDOWN_DEADLINE.get() {
+                set_stop_budget(&mut command, *deadline);
+            }
+        }
+        let status = child_wait::status(&mut command, startup, || {
+            pass.attempted.push(script.clone())
+        });
 
         let succeeded = match status {
             Ok(s) if s.success() => {
@@ -718,13 +836,14 @@ fn execute_init_scripts(
                 eprintln!("  [WARN] {} exited {:?}", path.display(), s.code());
                 false
             }
+            Err(e) if startup && e.kind() == io::ErrorKind::Interrupted => break,
             Err(e) => {
                 eprintln!("  [FAIL] {} error: {}", path.display(), e);
                 false
             }
         };
         if succeeded {
-            succeeded_scripts.push(script.clone());
+            pass.succeeded.push(script.clone());
         } else if fail_fast {
             eprintln!(
                 "  [FAIL] External-media service startup halted at {}; later services remain barred",
@@ -734,8 +853,10 @@ fn execute_init_scripts(
         }
     }
 
-    println!("  Init scripts {} complete", action);
-    succeeded_scripts
+    if !startup || !shutdown_requested() {
+        println!("  Init scripts {} complete", action);
+    }
+    pass
 }
 
 /// Spawn the serial-console login terminal. Returns the child PID.
@@ -1002,7 +1123,11 @@ fn fork_exec_with_tty(program: &str, args: &[&str], tty: &str) -> io::Result<i32
 /// The caller arms the emergency watchdog before entering this function or
 /// performing any shutdown logging. Its deadline includes service-specific
 /// stop, residual-process cleanup, and filesystem teardown.
-fn do_shutdown(service_posture: ServicePosture, external_started_services: &[String]) {
+fn do_shutdown(
+    service_posture: ServicePosture,
+    external_started_services: &[String],
+    startup_services: Option<&[String]>,
+) {
     println!("[init] Running shutdown sequence...");
 
     // Give each service its typed shutdown path before the global kill sweep.
@@ -1011,34 +1136,130 @@ fn do_shutdown(service_posture: ServicePosture, external_started_services: &[Str
     // still alive.  The old order SIGTERM'd everything, waited only 3 seconds,
     // SIGKILL'd survivors, and *then* called S82dcentrald stop, making the stop
     // script incapable of obtaining any in-process hardware disposition.
-    match service_posture {
+    let mut deferred = match service_posture {
         ServicePosture::ConsoleOnly => {
             println!("[init] Console-only posture: no service stop pass was admitted");
+            Vec::new()
         }
         ServicePosture::ExternalRestricted => {
             println!("[init] Running restricted stop scripts...");
-            let scripts = external_shutdown_scripts(external_started_services);
-            let _ = execute_init_scripts(Path::new(INIT_D), &scripts, "stop", false);
+            stop_external_services(
+                Path::new(INIT_D),
+                startup_services.unwrap_or(external_started_services),
+            )
         }
         ServicePosture::Normal => {
             println!("[init] Running stop scripts...");
-            let _ = run_init_scripts("stop", service_posture);
+            if let Some(started) = startup_services {
+                let scripts: Vec<_> = started.iter().rev().cloned().collect();
+                execute_init_scripts(Path::new(INIT_D), &scripts, "stop", false).deferred
+            } else {
+                let pass = run_init_scripts("stop", service_posture);
+                pass.deferred
+            }
         }
+    };
+    let custody = deferred.iter().any(|name| name == "S13watchdog_custody")
+        && child_wait::pending_start_name().as_deref() != Some("S13watchdog_custody");
+    if custody { deferred.retain(|name| name != "S13watchdog_custody"); }
+    let compatible = fs::read("/proc/device-tree/compatible").unwrap_or_default();
+    let deadline = shutdown_deadline().1 - SHUTDOWN_RESERVE;
+    let mut finish_deferred = || {
+        if !deferred.is_empty() && child_wait::pending_start_name().is_none() {
+            if deferred.iter().any(|name| name == "S13watchdog_custody") {
+                WATCHDOG_RELEASE.get_or_init(Instant::now);
+            }
+            if service_posture == ServicePosture::ExternalRestricted {
+                stop_external_services(Path::new(INIT_D), &deferred);
+            } else {
+                execute_init_scripts(Path::new(INIT_D), &deferred, "stop", false);
+            }
+            deferred.clear();
+        }
+    };
+    // Give a start released by an independent stop one scheduling interval.
+    // Beyond that, only a live update writer or an unpublished owner holds
+    // TERM. The exact published daemon has its own independent TERM path.
+    let release = Instant::now() + Duration::from_millis(250);
+    loop {
+        finish_deferred();
+        let pending = child_wait::pending_start_name();
+        if !(pending.is_some() && Instant::now() < release
+            || pending.as_deref() == Some("S99upgrade")
+            || ((pending.as_deref() == Some("S82dcentrald") || live_supervisor())
+                && published_daemon().is_none()))
+        {
+            break;
+        }
+        child_wait::reap_detached();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    finish_deferred();
+    if custody {
+        // Preserve feeding through a published owner's shutdown on short-
+        // watchdog platforms. Start the post-S13 allowance at actual dispatch.
+        if !long_residual_grace(&compatible) {
+            while published_daemon().is_some() || live_supervisor() {
+                child_wait::reap_detached();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let name = "S13watchdog_custody".to_string();
+        WATCHDOG_RELEASE.get_or_init(Instant::now);
+        execute_init_scripts(Path::new(INIT_D), &[name], "stop", false);
     }
 
     // Terminate only processes left behind after service-specific teardown.
     println!("[init] Sending SIGTERM to remaining processes...");
+    let broadcast_at = Instant::now();
+    let broadcast_owner = published_daemon();
     unsafe {
         libc::kill(-1, libc::SIGTERM);
     }
-    // Wait a few seconds for residual processes to exit gracefully.
-    sleep_ms(3000);
+    // S13 has already stopped feeding the hardware watchdog. Only extend
+    // the ordinary grace on known non-meson platforms.
+    wait_for_residual_owner(&compatible, deadline, || {
+        child_wait::reap_detached();
+        finish_deferred();
+        residual_owner_may_execute(
+            Path::new("/proc"),
+            Path::new("/var/run/dcentrald-child.pid"),
+        )
+    });
+    finish_deferred();
+    // A supervisor can still be classifying its child's exit. Its TERM trap
+    // permits closeout. Killing it here would destroy that evidence.
+    let mut last_term = broadcast_owner.map(|owner| (owner, broadcast_at));
+    loop {
+        let live = published_daemon();
+        if let Some(owner) = live {
+            if last_term.map(|(id, _)| id) != Some(owner) && term_published_daemon(owner).is_ok() {
+                last_term = Some((owner, Instant::now()));
+            }
+        }
+        let grace_over = live.is_none() || last_term.is_some_and(|(id, at)|
+            Some(id) == live && at.elapsed() >= Duration::from_secs(32));
+        if grace_over && !live_supervisor() { break; }
+        if !long_residual_grace(&compatible)
+            && WATCHDOG_RELEASE.get().is_some_and(|at| at.elapsed() >= Duration::from_secs(3))
+        {
+            // An unexpected owner appeared after the last pre-S13 check.
+            // Start the reserved sync now. Unmount and forced termination
+            // require a safe disposition; the armed watchdog owns this exit.
+            unsafe { libc::sync() };
+            loop { std::thread::park(); }
+        }
+        child_wait::reap_detached();
+        finish_deferred();
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
     println!("[init] Sending SIGKILL to remaining processes...");
     unsafe {
         libc::kill(-1, libc::SIGKILL);
     }
     sleep_ms(1000);
+    finish_deferred();
 
     // Save entropy seed if possible
     println!("[init] Syncing filesystems...");
@@ -1056,6 +1277,219 @@ fn do_shutdown(service_posture: ServicePosture, external_started_services: &[Str
     println!("[init] Shutdown complete.");
 }
 
+fn wait_for_residual_owner(compatible: &[u8], deadline: Instant, mut may_execute: impl FnMut() -> bool) {
+    let ordinary = Duration::from_secs(3);
+    let extend = long_residual_grace(compatible);
+    let deadline = if extend {
+        deadline
+    } else {
+        deadline.min(WATCHDOG_RELEASE.get().copied().unwrap_or_else(Instant::now) + ordinary)
+    };
+    std::thread::sleep(ordinary.min(deadline.saturating_duration_since(Instant::now())));
+    while extend && Instant::now() < deadline && may_execute() {
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn long_residual_grace(compatible: &[u8]) -> bool {
+    compatible.split(|&byte| byte == 0)
+        .any(|soc| matches!(soc, b"xlnx,zynq-7000" | b"ti,am33xx"))
+}
+
+// The legacy two-field record authorizes exact-process stop only. The current
+// record also identifies the boot and admission. Neither is a clean receipt.
+fn published_daemon() -> Option<(libc::pid_t, u64)> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut file = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open("/var/run/dcentrald-child.pid").ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.nlink() != 1 || meta.mode() & 0o022 != 0
+        || meta.len() > 512 { return None; }
+    let mut record = String::new();
+    (&mut file).take(513).read_to_string(&mut record).ok()?;
+    if record.len() > 512 || record.trim().lines().count() != 1 { return None; }
+    let fields: Vec<_> = record.split_ascii_whitespace().collect();
+    match &fields[..] {
+        [_, _] => {}
+        [_, _, token, boot] if token.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            && *boot == fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim() => {}
+        _ => return None,
+    }
+    let pid: libc::pid_t = fields[0].parse().ok()?;
+    let ticks = fields[1].parse().ok()?;
+    if pid <= 1 { return None; }
+    let exe = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    let known = ["/usr/local/bin/dcentrald", "/data/dcentrald"].iter().any(|path|
+        fs::metadata(path).is_ok_and(|m| m.dev() == exe.dev() && m.ino() == exe.ino()));
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(") ")?.1.split_ascii_whitespace();
+    if !known || matches!(fields.next()?, "Z" | "X") || fields.nth(18)?.parse::<u64>().ok()? != ticks {
+        return None;
+    }
+    Some((pid, ticks))
+}
+
+fn term_published_daemon(owner: (libc::pid_t, u64)) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    // A proc directory descriptor pins the original kernel PID object, even
+    // if its number is recycled during validation.
+    let directory = fs::File::open(format!("/proc/{}", owner.0))?;
+    if published_daemon() != Some(owner) { return Err(io::ErrorKind::NotFound.into()); }
+    // SAFETY: the proc directory descriptor is live and no siginfo is supplied.
+    if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, directory.as_raw_fd(),
+        libc::SIGTERM, std::ptr::null::<libc::siginfo_t>(), 0) } == 0 { return Ok(()); }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ENOSYS) { return Err(error); }
+
+    // Linux 4.4 predates pidfd_send_signal. F_SETOWN on a private pipe also
+    // retains a kernel struct pid. Choose its readiness signal, revalidate
+    // the identity *after* binding, then generate exactly one readable event.
+    let (reader, mut writer) = io::pipe()?;
+    let fd = reader.as_raw_fd();
+    const F_SETSIG_LINUX: libc::c_int = 10; // Linux UAPI asm-generic/fcntl.h
+    // SAFETY: these fcntl commands take integer arguments on an open pipe.
+    if unsafe { libc::fcntl(fd, libc::F_SETOWN, owner.0) } < 0
+        || unsafe { libc::fcntl(fd, F_SETSIG_LINUX, libc::SIGTERM) } < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_ASYNC) } < 0
+    { return Err(io::Error::last_os_error()); }
+    let result = if published_daemon() == Some(owner) {
+        writer.write_all(&[1])
+    } else {
+        Err(io::ErrorKind::NotFound.into())
+    };
+    // Drop the subscriber first, including on error, so closing the writer
+    // cannot generate another signal for a hangup.
+    drop(reader);
+    result
+}
+
+fn notify_published_daemon(deadline: Instant) {
+    // Give typed stop first use of its normal receipt protocol. Begin at
+    // T+12s, leaving 38s before the reserve (32s terminal receipt plus slack).
+    let start = deadline - SHUTDOWN_RESERVE - Duration::from_secs(38);
+    std::thread::sleep(start.saturating_duration_since(Instant::now()));
+    let mut sent = None;
+    while Instant::now() < deadline {
+        if let Some(owner) = published_daemon() {
+            if sent != Some(owner) && term_published_daemon(owner).is_ok() {
+                sent = Some(owner);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn live_supervisor() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let shells: Vec<_> = ["/bin/sh", "/bin/ash", "/bin/bash", "/bin/busybox"].iter()
+        .filter_map(|path| fs::metadata(path).ok()).map(|m| (m.dev(), m.ino())).collect();
+    let Ok(entries) = fs::read_dir("/proc") else { return true };
+    entries.flatten().any(|entry| {
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            return false;
+        }
+        let Ok(exe) = fs::metadata(entry.path().join("exe")) else { return false };
+        if !shells.contains(&(exe.dev(), exe.ino())) { return false; }
+        let Ok(cmd) = fs::read(entry.path().join("cmdline")) else { return false };
+        let mut args = cmd.split(|&byte| byte == 0);
+        args.next();
+        let mut script = args.next();
+        if matches!(script, Some(b"sh" | b"ash")) { script = args.next(); }
+        if script != Some(b"/usr/libexec/dcentos/dcentrald-session-latch.sh")
+            || !matches!(args.next(), Some(b"supervise" | b"supervise-firstlight-work" | b"supervise-census"))
+        { return false; }
+        fs::read_to_string(entry.path().join("status")).is_ok_and(|status|
+            status.lines().find_map(|line| line.strip_prefix("Uid:"))
+                .is_some_and(|ids| ids.split_ascii_whitespace().take(2).eq(["0", "0"])))
+    })
+}
+
+// The name is a reason to wait, never authority to signal an individual PID.
+// An unreadable or malformed live entry cannot establish that the owner exited.
+fn residual_owner_may_execute(proc_root: &Path, child_record: &Path) -> bool {
+    let identity = match fs::read_to_string(child_record) {
+        Ok(record) => {
+            let mut fields = record.split_whitespace();
+            match (
+                fields.next().and_then(|pid| pid.parse::<u32>().ok()),
+                fields.next().and_then(|ticks| ticks.parse::<u64>().ok()),
+            ) {
+                (Some(pid), Some(ticks)) if pid > 1 => Some((pid, ticks)),
+                _ => return true,
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return true,
+    };
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let stat = match fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        let Some((pid_and_name, fields)) = stat.rsplit_once(") ") else {
+            return true;
+        };
+        let Some((_, name)) = pid_and_name.split_once(" (") else {
+            return true;
+        };
+        if fields.starts_with("Z ") {
+            continue;
+        }
+        if let Some((owner, ticks)) = identity {
+            if owner == pid {
+                match fields
+                    .split_whitespace()
+                    .nth(19)
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    Some(started) if started != ticks => {}
+                    _ => return true,
+                }
+            }
+        }
+        if name == "dcentrald" {
+            return true;
+        }
+    }
+    false
+}
+
+// A failed S45 can need cleanup even though it admitted no later service.
+fn external_cleanup_services(pass: &ServicePassResult) -> &[String] {
+    if !pass.external_gate_admitted
+        && pass.attempted.first().map(String::as_str) == Some("S45persistent")
+    {
+        &pass.attempted[..1]
+    } else {
+        &pass.succeeded
+    }
+}
+
+fn stop_external_services(init_d: &Path, started: &[String]) -> Vec<String> {
+    let mut deferred = Vec::new();
+    for name in external_shutdown_scripts(started) {
+        if is_exact_executable_regular_file(&init_d.join(&name)) {
+            deferred.extend(execute_init_scripts(init_d, &[name], "stop", false).deferred);
+        }
+    }
+    deferred
+}
+
 fn external_shutdown_scripts(started: &[String]) -> Vec<String> {
     let mut scripts: Vec<String> = started
         .iter()
@@ -1070,9 +1504,9 @@ fn external_shutdown_scripts(started: &[String]) -> Vec<String> {
 /// action after one absolute monotonic deadline if the orderly shutdown
 /// sequence has not already reached `reboot(2)`. EINTR retries reuse the same
 /// deadline, so signals can neither fire the watchdog early nor extend it.
-fn arm_emergency_watchdog(rb_action: libc::c_int, deadline_ms: u64) {
-    let deadline = monotonic_deadline_after(deadline_ms);
+fn arm_emergency_watchdog(rb_action: libc::c_int, deadline_ms: u64) -> Instant {
     let fallback_deadline = Instant::now() + Duration::from_millis(deadline_ms);
+    let deadline = monotonic_deadline_after(deadline_ms);
     let watchdog = std::thread::Builder::new().spawn(move || {
         let absolute_wait_completed = deadline.map(sleep_until_monotonic).unwrap_or(false);
         if !absolute_wait_completed {
@@ -1086,12 +1520,27 @@ fn arm_emergency_watchdog(rb_action: libc::c_int, deadline_ms: u64) {
         // No deadline exists if thread creation failed. Do not log, allocate, or
         // enter the unbounded orderly path while falsely claiming otherwise.
         emergency_kernel_action(rb_action);
-        return;
+        return fallback_deadline;
+    }
+    // Typed stops, logs and sysrq setup can all block. Neither deadline
+    // worker depends on them or on the other worker's filesystem accesses.
+    while std::thread::Builder::new().spawn(move || notify_published_daemon(fallback_deadline)).is_err() {
+        if let Some(owner) = published_daemon() { let _ = term_published_daemon(owner); }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Refuse a new admission after shutdown begins. A supervisor crossing
+    // the fork boundary checks this boot-specific marker again at publication.
+    if let Ok(boot) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        let boot = boot.trim();
+        if !boot.is_empty() && boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            let _ = fs::File::create_new(format!("/var/run/dcentos-pid1-shutdown.{boot}"));
+        }
     }
     // The deadline thread now exists. Prepare immediate sysrq before generic
     // stop scripts can block; even if this best-effort procfs write misbehaves,
     // the watchdog can still reach its raw reboot(2) fallback.
     write_kernel_control_byte(b"/proc/sys/kernel/sysrq\0", b'1');
+    fallback_deadline
 }
 
 /// Unmount all filesystems in reverse order (except /, /proc, /sys, /dev).
@@ -1519,7 +1968,11 @@ mod tests {
         let witness_text = witness.to_string_lossy();
         assert!(!witness_text.contains('\''));
 
-        write_executable_script(directory.path(), "S45persistent", "exit 23");
+        write_executable_script(
+            directory.path(),
+            "S45persistent",
+            &format!("if [ \"$1\" = stop ]; then echo stop >> '{witness_text}'; fi; exit 23"),
+        );
         for name in EXTERNAL_MEDIA_SERVICES.iter().skip(1) {
             write_executable_script(
                 directory.path(),
@@ -1539,6 +1992,19 @@ mod tests {
             !witness.exists(),
             "network/Dropbear/later services must remain barred after gate failure"
         );
+        assert_eq!(result.attempted, ["S45persistent"]);
+        for eligible in [&result.attempted[..], external_cleanup_services(&result)] {
+            stop_external_services(directory.path(), eligible);
+            assert_eq!(fs::read_to_string(&witness).unwrap(), "stop\n");
+            fs::remove_file(&witness).unwrap();
+        }
+        // Replacing the gate with a symlink after its failed start cannot
+        // authorize a different executable at shutdown.
+        let gate = directory.path().join("S45persistent");
+        fs::remove_file(&gate).unwrap();
+        std::os::unix::fs::symlink(directory.path().join("S40network"), &gate).unwrap();
+        stop_external_services(directory.path(), external_cleanup_services(&result));
+        assert!(!witness.exists());
     }
 
     #[cfg(unix)]
@@ -1586,6 +2052,7 @@ mod tests {
         );
         assert!(!result.external_gate_admitted);
         assert!(result.succeeded.is_empty());
+        assert!(external_cleanup_services(&result).is_empty());
         assert!(!witness.exists());
     }
 
@@ -1612,6 +2079,7 @@ mod tests {
         );
         assert!(!result.external_gate_admitted);
         assert!(result.succeeded.is_empty());
+        assert!(external_cleanup_services(&result).is_empty());
         assert!(!witness.exists());
     }
 
@@ -1646,6 +2114,7 @@ mod tests {
         );
         assert!(!result.external_gate_admitted);
         assert!(result.succeeded.is_empty());
+        assert!(external_cleanup_services(&result).is_empty());
         assert!(!witness.exists());
     }
 
@@ -1827,6 +2296,86 @@ mod tests {
         }
     }
 
+    // --- Amlogic A113D console mapping --------------------------------------
+    //
+    // Every amlogic overlay board_target EXCEPT the three held donors above
+    // boots the A113D chain whose kernel console is the AXG always-on UART
+    // (ttyAML0). Before this pin those targets fell through to the Zynq
+    // ttyPS0 default — a cadence-uart name with no device on Amlogic silicon,
+    // so the recovery console never opened. The names below are the exact
+    // runtime values the overlays write to /etc/dcentos/board_target.
+
+    #[test]
+    fn amlogic_a113d_targets_get_the_axg_ao_uart_never_a_zynq_name() {
+        for target in [
+            "am3-s19jxp",
+            "am3-s19k",    // written by the am3-s19kpro overlay
+            "am3-s19kpro", // written by the am3-s19kpro-nopic overlay
+            "am3-s19xp",
+            "am3-s21",
+            "am3-s21pro",
+            "am3-s21xp",
+            "am3-t21",
+        ] {
+            let profile = console_profile(target);
+            assert_eq!(
+                profile,
+                ConsoleProfile {
+                    tty: "ttyAML0",
+                    baud: GETTY_BAUD,
+                },
+                "{target}: A113D recovery console must name the AXG AO UART"
+            );
+            assert_ne!(
+                profile.tty, "ttyPS0",
+                "{target}: no Amlogic target may map to the Zynq cadence UART"
+            );
+            // The same trim tolerance the held-donor branch guarantees.
+            assert_eq!(
+                console_profile(&format!("  {target}\n")).tty,
+                "ttyAML0",
+                "{target}: surrounding whitespace must not change the profile"
+            );
+            // Both getty dialects carry the Amlogic device name.
+            assert_eq!(
+                getty_args(true, profile),
+                ["-L", "115200", "ttyAML0", "vt100"]
+            );
+            assert_eq!(
+                getty_args(false, profile),
+                ["-L", "ttyAML0", "115200", "vt100"]
+            );
+        }
+    }
+
+    #[test]
+    fn amlogic_uart_does_not_leak_into_non_amlogic_defaults() {
+        // The default profile (Zynq am1/am2, BeagleBone am3-bb, unknown/empty)
+        // keeps ttyPS0; only the exact Amlogic overlay target strings move to
+        // ttyAML0. Near-misses (including the BeagleBone, which is AM335x and
+        // NOT Amlogic despite the am3- prefix) must stay on the default.
+        for target in [
+            "am1-s15",
+            "am1-s9",
+            "am2-s19jpro",
+            "am2-s19pro",
+            "am3-bb-s19jpro",
+            "am3-s21-other",
+            "am3-s19kpr0",
+            "",
+            "ttyAML0",
+        ] {
+            assert_eq!(
+                console_profile(target),
+                ConsoleProfile {
+                    tty: GETTY_TTY,
+                    baud: GETTY_BAUD,
+                },
+                "{target}: non-overlay and near-miss targets keep the Zynq default"
+            );
+        }
+    }
+
     #[test]
     fn getty_is_busybox_false_for_nonexistent_path() {
         // A path that doesn't resolve to a busybox symlink is treated as
@@ -1913,21 +2462,45 @@ mod tests {
         let global_term = shutdown
             .find("libc::kill(-1, libc::SIGTERM)")
             .expect("residual-process SIGTERM sweep");
+        let grace = shutdown
+            .find("wait_for_residual_owner(&compatible, deadline,")
+            .expect("bounded residual grace after typed stops");
         let global_kill = shutdown
             .find("libc::kill(-1, libc::SIGKILL)")
             .expect("residual-process SIGKILL sweep");
 
         assert!(
-            stop < global_term && global_term < global_kill,
+            stop < global_term && global_term < grace && grace < global_kill,
             "typed service shutdown must precede TERM/KILL of residual processes"
         );
+
+        let directory = TestDir::new("residual-custody");
+        let proc_root = directory.path().join("proc");
+        let pid = proc_root.join("45");
+        fs::create_dir_all(&pid).unwrap();
+        let record = directory.path().join("child.pid");
+        fs::write(&record, "45 99 exact-session boot").unwrap();
+        let stat = pid.join("stat");
+        let fields = std::iter::repeat_n("0", 18).collect::<Vec<_>>().join(" ");
+        fs::write(&stat, format!("45 (renamed) S {fields} 99")).unwrap();
+        assert!(residual_owner_may_execute(&proc_root, &record));
+        fs::write(&stat, format!("45 (renamed) S {fields} 100")).unwrap();
+        assert!(!residual_owner_may_execute(&proc_root, &record));
+        fs::write(&stat, "45 (dcentrald) Z ").unwrap();
+        assert!(!residual_owner_may_execute(&proc_root, &record));
+        fs::write(&stat, "malformed").unwrap();
+        assert!(residual_owner_may_execute(&proc_root, &record));
     }
 
     #[test]
     fn shutdown_watchdog_exceeds_daemon_typed_teardown_budget() {
         assert!(
             include_str!("main.rs").contains("const SHUTDOWN_WATCHDOG_MS: u64 = 60_000;"),
-            "PID 1 must exceed S82's 30s TERM, 5s death check, and 1s receipt retry budget"
+            "PID 1 must bound the typed stop and the final sync/unmount phase"
+        );
+        assert_eq!(
+            Duration::from_millis(SHUTDOWN_WATCHDOG_MS) - SHUTDOWN_RESERVE,
+            Duration::from_secs(50)
         );
     }
 
@@ -1999,21 +2572,44 @@ mod tests {
         assert!(!watchdog.contains("eprintln!"));
 
         let shutdown_entry = source
-            .split_once("if SHUTDOWN_REQUESTED.load")
+            .split_once("fn shutdown_if_requested")
             .expect("main shutdown branch")
             .1
             .split_once("fn shutdown_action_for_signal")
             .expect("bounded main shutdown branch")
             .0;
         let arm = shutdown_entry
-            .find("arm_emergency_watchdog")
-            .expect("deadline armed from main");
+            .find("shutdown_deadline();")
+            .expect("main reuses the armed deadline");
         let log = shutdown_entry
             .find("println!(")
             .expect("shutdown request log");
         let orderly = shutdown_entry
-            .find("do_shutdown(service_posture, &external_started_services);")
+            .find("do_shutdown(service_posture, external_started_services, startup_services);")
             .expect("orderly shutdown");
         assert!(arm < log && log < orderly);
+        let observe = source
+            .split_once("fn shutdown_requested()")
+            .unwrap()
+            .1
+            .split_once("fn shutdown_if_requested(")
+            .unwrap()
+            .0;
+        assert!(observe.contains("shutdown_deadline();"));
+        assert!(observe.contains("SHUTDOWN_DEADLINE.get_or_init("));
+        assert!(observe.contains("arm_emergency_watchdog(rb_action, SHUTDOWN_WATCHDOG_MS);"));
+        let waiter = include_str!("child_wait.rs")
+            .split_once("fn wait_pid1_children")
+            .unwrap()
+            .1
+            .split_once("fn settle_start")
+            .unwrap()
+            .0;
+        let observed = waiter.find("super::shutdown_requested()").unwrap();
+        let term = waiter
+            .find("libc::kill(awaited_pid, libc::SIGTERM)")
+            .unwrap();
+        let settle = waiter.find("settle_start(child, settle_until)").unwrap();
+        assert!(observed < term && term < settle);
     }
 }

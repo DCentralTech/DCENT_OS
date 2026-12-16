@@ -2,6 +2,9 @@ import React from 'react';
 import type { OperatingMode } from '../../api/types';
 import { MODE_DESCRIPTIONS } from '../../utils/constants';
 
+import { useMinerStore } from '../../store/miner';
+import { heatingBlockReason, heatingAvailability } from '../../utils/platformCapabilities';
+
 interface ModeSwitchProps {
   currentMode: OperatingMode;
   onSelect: (mode: OperatingMode) => void;
@@ -11,6 +14,10 @@ interface ModeSwitchProps {
 const MODES: OperatingMode[] = ['heater', 'standard', 'hacker'];
 
 export function ModeSwitch({ currentMode, onSelect, compact }: ModeSwitchProps) {
+  const heating = useMinerStore(heatingAvailability);
+  const blockReason = useMinerStore(heatingBlockReason);
+  const activeMode = currentMode === 'heater' && heating !== 'available' ? 'standard' : currentMode;
+  const reasonId = React.useId();
   return (
     <div
       role="group"
@@ -23,11 +30,15 @@ export function ModeSwitch({ currentMode, onSelect, compact }: ModeSwitchProps) 
     >
       {MODES.map(mode => {
         const info = MODE_DESCRIPTIONS[mode];
-        const isActive = currentMode === mode;
+        const blocked = mode === 'heater' && heating !== 'available';
+        const showReason = blocked && heating === 'unavailable';
+        const isActive = activeMode === mode;
         return (
           <button
             key={mode}
             type="button"
+            disabled={blocked}
+            aria-describedby={showReason ? reasonId : undefined}
             aria-pressed={isActive}
             data-mode={mode}
             data-active={isActive ? 'true' : 'false'}
@@ -44,7 +55,7 @@ export function ModeSwitch({ currentMode, onSelect, compact }: ModeSwitchProps) 
               padding: compact ? '10px 6px' : 24,
               minWidth: 0,
               overflow: 'hidden',
-              cursor: 'pointer',
+              cursor: blocked ? 'default' : 'pointer',
               textAlign: compact ? 'center' : 'left',
               transition: 'background var(--dur-med, 250ms) var(--ease-standard, cubic-bezier(.2,0,0,1)),'
                 + ' border-color var(--dur-med, 250ms) var(--ease-standard, cubic-bezier(.2,0,0,1)),'
@@ -63,6 +74,7 @@ export function ModeSwitch({ currentMode, onSelect, compact }: ModeSwitchProps) 
             }}>
               {info.title}
             </div>
+            {showReason && <small id={reasonId}>{blockReason}</small>}
             {!compact && (
               <>
                 <div style={{ color: 'var(--text-secondary, #9CA3AF)', fontSize: '0.85rem', marginTop: 4 }}>

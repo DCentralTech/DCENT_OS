@@ -21,7 +21,7 @@
 # (analogous to existing zig-cc-arm.bat / zig-cc-aarch64.bat in dcentos/).
 # Linux/CI uses the distro `riscv64-linux-gnu-gcc` package.
 #
-# for tier + gotchas.
+# See  for tier + gotchas.
 
 # --- K230 Linux (industrial home/Avalon Q + A14xx/A15xx/A16xx) ---
 #

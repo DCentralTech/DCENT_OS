@@ -227,13 +227,16 @@ def test_required_paths_resolution_against_the_real_tree(
     eeprom = workflow.resolve_required_paths(
         document, lane_of(document, "eeprom-format1-arm")
     )
-    # Partial unqualified paths stay exactly as written (fail closed, no
-    # prefix guessing); prose segments are recorded, never resolved.
+    # 607851386 restructured the manifest: the eeprom lane now pins five
+    # repo-root-relative required paths (structured list, no prose).
     assert eeprom["required_paths"] == [
-        "dcentrald-api-types/src/deployed_eeprom.rs",
+        "DCENT_OS_Antminer/dcentrald/dcentrald-api-types/src/deployed_eeprom.rs",
+        "DCENT_OS_Antminer/dcentrald/dcentrald-silicon-profiles/src/hashboards.rs",
+        "projects/dcent-toolbox/src/dcent_toolbox/core/eeprom_decoder.py",
+        "projects/dcent-toolbox/src/dcent_toolbox/core/preflight.py",
         "tools/decrypt_eeprom.py",
     ]
-    assert eeprom["ignored_prose"] == ["dcent-toolbox preflight"]
+    assert eeprom["ignored_prose"] == []
     assert workflow.resolve_required_paths(
         document, lane_of(document, "matrix-promotion-gates")
     )["required_paths"] == ["SUPPORT_MATRIX.md"]
@@ -450,9 +453,16 @@ def test_failed_checks_write_no_receipt(
 ) -> None:
     document, manifest_sha = manifest
     workflow.verify_lane(document, manifest_sha, "triplet-re-consolidated", evidence)
+    # 607851386 committed the real EPIC_LICENSE_POSTURE_20260825.md, so the
+    # eula lane now verifies green; keep the negative contract deterministic
+    # by pointing a mutated copy of the lane at a nonexistent required path.
+    mutated = copy.deepcopy(document)
+    mutated_lane = lane_of(mutated, "eula-posture-recorded")
+    missing_probe = ""
+    mutated_lane["verifier"]["required_paths"] = missing_probe
     with pytest.raises(workflow.WorkflowError) as excinfo:
-        workflow.verify_lane(document, manifest_sha, "eula-posture-recorded", evidence)
-    assert "EPIC_LICENSE_POSTURE_20260825.md" in str(excinfo.value)
+        workflow.verify_lane(mutated, manifest_sha, "eula-posture-recorded", evidence)
+    assert missing_probe in str(excinfo.value)
     assert not (evidence / "eula-posture-recorded").exists()
 
 
@@ -547,13 +557,13 @@ def test_operator_receipt_unblocks_dependents_without_controller_verification(
         )
 
 
-def test_emit_agent_tasks_cards_carry_contract_and_prohibitions(
+def test_emit_lane_tasks_cards_carry_contract_and_prohibitions(
     manifest: tuple[dict, str], evidence: Path
 ) -> None:
     document, manifest_sha = manifest
     report = workflow.derive_status(document, manifest_sha, evidence)
-    wave = workflow.emit_agent_tasks(document, report)
-    assert wave["max_parallel_agents"] == 3
+    wave = workflow.emit_lane_tasks(document, report)
+    assert wave["max_parallel_lanes"] == 3
     assert [card["lane_id"] for card in wave["tasks"]] == INITIAL_DISPATCHABLE
     for card in wave["tasks"] + wave["operator_gates"]:
         lane = lane_of(document, card["lane_id"])
@@ -578,7 +588,7 @@ def test_emit_agent_tasks_cards_carry_contract_and_prohibitions(
         card["requires_fresh_operator_authorization"] is True
         for card in wave["operator_gates"]
     )
-    again = workflow.emit_agent_tasks(
+    again = workflow.emit_lane_tasks(
         document, workflow.derive_status(document, manifest_sha, evidence)
     )
     assert again == wave  # deterministic
@@ -620,7 +630,7 @@ def test_cli_status_exits_zero_and_json_round_trips(
             str(workflow.DEFAULT_MANIFEST),
             "--evidence-root",
             str(evidence),
-            "emit-agent-tasks",
+            "emit-lane-tasks",
             "--json",
         ]
     )

@@ -27,7 +27,7 @@ S15_CGMINER = WORKSPACE / "tmp" / "bm1391-evidence" / "s15-cgminer"
 T15_CGMINER = WORKSPACE / "tmp" / "bm1391-evidence" / "t15-cgminer"
 GUIDE = (
     WORKSPACE
-    / "knowledge-base"
+    / "vendor-inputs"
     / "extractions"
     / "maintenance-guides"
     / "misc"
@@ -35,7 +35,7 @@ GUIDE = (
 )
 APW8_GUIDE = (
     WORKSPACE
-    / "knowledge-base"
+    / "vendor-inputs"
     / "extractions"
     / "maintenance-guides"
     / "psu"

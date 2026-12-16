@@ -41,7 +41,7 @@ def build(guest: Path, donor: Path, kernel: Path, tools: Path, rootfs: Path,
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
         destination.chmod(0o755)
-    archive = WORKSPACE / ""
+    archive = WORKSPACE / "vendor-inputs/firmware-archive/braiins-26.08.1/braiins-os_zynq-bm3-am2_ssh_2026-08-20-0-33fea20e-26.08.1-plus.tar.gz"
     with tarfile.open(archive) as tar:
         bitstream = tar.extractfile("firmware/system.bit.gz").read()
     (identity / "system.bit.gz").write_bytes(bitstream)
@@ -108,7 +108,7 @@ def prepare_restore(guest: Path, donor: Path, tools: Path, original: bytes, anch
     source.mkdir()
     full = source / "full_nand"
     full.mkdir()
-    boot = (WORKSPACE / "").read_bytes()
+    boot = (WORKSPACE / "vendor-inputs/extractions/asicminingsupplies/s19-pro-20211116/components/BOOT.bin").read_bytes()
     for i, (_, size) in enumerate(stock.PARTITIONS):
         with (full / f"mtd{i}.bin").open("xb") as handle:
             for _ in range(size // stock.MIB):

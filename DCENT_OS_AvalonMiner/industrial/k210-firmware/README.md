@@ -62,8 +62,22 @@ cargo +1.90.0 build --release \
   --no-default-features \
   --features renode-console \
   --bin dcent-k210-renode-console
-py -3 -m pytest DCENT_OS_AvalonMiner/scripts/test_k210_phase_a_runtime.py -q
+python3 DCENT_OS_AvalonMiner/scripts/test_k210_phase_a_runtime.py
 ```
+
+Run both exact bare-metal ELF builds in the headless K210 Renode model using
+the extracted Renode 1.17.0 portable distribution.
+
+```bash
+python3 DCENT_OS_AvalonMiner/scripts/k210_renode_boot.py \
+  --renode-dir /path/to/renode-portable
+```
+
+The replay checks that both harts reach `WFI`, only hart 0 initializes its
+stack, the machine trap handler parks with interrupts disabled, and a model
+reset followed by ELF reload repeats the boot result. The console must emit
+one startup line on each normal boot. Phase A must produce zero UART bytes.
+The [Renode results](docs/RENODE_FEASIBILITY.md) describe the model limits.
 
 A green build means only that the policy core, register facts, and desk
 pipeline are internally consistent. Use `../scripts/build_k210_candidate.py`
@@ -77,3 +91,5 @@ allowlist, SRAM-only address derivation, local-only control flow, and one sole
 memory store (`sd zero, 0(t0)`) for BSS clearing. These are negative host
 guarantees; they do not prove that an A1246 can boot the image or that its hash
 and cooling domains are safe.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

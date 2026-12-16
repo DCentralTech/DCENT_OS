@@ -21,7 +21,7 @@ from s21xp_production_route_evidence import (
 _WORKSPACE = Path(__file__).resolve().parents[3]
 _ROOTFS = (
     _WORKSPACE
-    / ""
+    / "vendor-inputs/extractions/re-armada"
     / "vnish-1.2.7-s21xp-aml-nand-v1.2.7-install/rootfs"
 )
 _PATHS = {

@@ -44,6 +44,14 @@ function stripComments(source: string): string {
 }
 
 describe('customer-facing dashboard copy', () => {
+  it('describes firmware readiness through evidence and keeps its read-only status visible', () => {
+    const card = stripComments(readFileSync(join(COMPONENTS_DIR, 'standard/CompetitiveReadinessCard.tsx'), 'utf8'));
+    expect(card).toContain('aria-label="Firmware readiness and decentralization gate"');
+    expect(card).toContain('>Firmware Readiness<');
+    expect(card).toContain('>read-only<');
+    expect(card).not.toMatch(/competitive firmware readiness|competitor parity|competitive gaps|RALPH contract/i);
+  });
+
   it('uses product-grade in-development wording instead of dev-negative unavailable copy', () => {
     const offenders: string[] = [];
     for (const path of walk(COMPONENTS_DIR)) {

@@ -25,11 +25,12 @@ from hardware_evidence import (
     required_production_gates,
     sha256_file,
 )
-from target_matrix import MANIFEST_PATH, ROOT, find_target, load_manifest, require_valid
+from target_matrix import MANIFEST_PATH, ROOT, find_target, load_manifest, package_eligible, require_valid
 
 AUTHORITY = "unreleased-exact-binary-promotion-candidate"
 RECEIPT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{7,127}$")
 IMMUTABLE_HARDWARE_FIELDS = {
+    "ds4432u",
     "feature",
     "board_target",
     "device_model",
@@ -126,6 +127,8 @@ def workspace_version() -> str:
 
 
 def proposed_registry_row(target: dict[str, Any], receipt_id: str) -> dict[str, Any]:
+    if not package_eligible(target):
+        raise CandidateError("DS4432U package ineligible for promotion")
     if not RECEIPT_ID_RE.fullmatch(receipt_id):
         raise CandidateError("receipt_id must be 8-128 lowercase letters, digits, dot, underscore, or dash")
     if target.get("runtime_mode") != "mining" or target.get("install_policy") == "blocked":
@@ -148,7 +151,10 @@ def create_descriptor(
     registry_sha256: str,
     firmware_version: str,
 ) -> dict[str, Any]:
-    row = proposed_registry_row(target, receipt_id)
+    registered = find_target(matrix, target["board_target"])
+    if registered != target:
+        raise CandidateError("candidate source must be the original registered target")
+    row = proposed_registry_row(registered, receipt_id)
     descriptor: dict[str, Any] = {
         "schema": 1,
         "product": "DCENT_OS for ESP",
@@ -201,6 +207,8 @@ def validate_descriptor(
     except (KeyError, ValueError):
         errors.append(f"candidate board_target {board_target!r} is not registered")
         return errors
+    if not package_eligible(target):
+        errors.append("DS4432U package ineligible for promotion")
     if not isinstance(receipt_id, str) or not RECEIPT_ID_RE.fullmatch(receipt_id):
         errors.append("candidate receipt_id format is invalid")
 

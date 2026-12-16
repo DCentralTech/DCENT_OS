@@ -156,6 +156,27 @@ export function ConvergenceTimeline({ status }: { status: AutotunerStatusRespons
 
   const latestRun = latestTelemetryRun(telemetry);
   const rows = useMemo(() => buildConvergenceRows(latestRun), [latestRun]);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
+
+  const frontierPoints = useMemo(() => {
+    return rows
+      .filter(r => r.avgFreqMhz != null && r.avgFreqMhz > 0 && r.totalNonces >= 0)
+      .map(r => ({
+        step: r.step,
+        freq: r.avgFreqMhz as number,
+        nonces: r.totalNonces,
+        errors: r.totalErrors,
+      }));
+  }, [rows]);
+
+  const handleExportCsv = async () => {
+    try {
+      const file = await autotunerApi.downloadTelemetryCsv();
+      setExportMsg(file ? `Exported ${file}` : 'No recorded runs to export yet.');
+    } catch {
+      setExportMsg('CSV export failed.');
+    }
+  };
   const windowed = useWindowedList<HTMLDivElement>({
     count: rows.length,
     itemHeight: ROW_HEIGHT,
@@ -187,7 +208,64 @@ export function ConvergenceTimeline({ status }: { status: AutotunerStatusRespons
         <span className="small-tag muted">{runLabel}</span>
         <span className="small-tag muted">{progress}</span>
         <TransportChip className="ds-chip" showDot={false} />
+        <button
+          type="button"
+          className="btn-secondary"
+          style={{ marginLeft: 'auto', padding: '4px 10px', fontSize: '.68rem', fontFamily: 'var(--font-mono)' }}
+          onClick={() => { void handleExportCsv(); }}
+        >
+          Export CSV
+        </button>
       </div>
+      {exportMsg && (
+        <div style={{ fontSize: '.72rem', fontFamily: 'var(--font-mono)', color: 'var(--accent)', marginBottom: 8 }}>
+          {exportMsg}
+        </div>
+      )}
+
+      {/* Frequency / Nonce Efficiency Frontier SVG from real recorded samples */}
+      {!off && frontierPoints.length >= 2 && (() => {
+        const W = 520;
+        const H = 120;
+        const pad = 22;
+        const freqs = frontierPoints.map(p => p.freq);
+        const nonces = frontierPoints.map(p => p.nonces);
+        const minF = Math.min(...freqs);
+        const maxF = Math.max(...freqs);
+        const minN = Math.min(...nonces);
+        const maxN = Math.max(...nonces);
+        const spanF = maxF - minF || 1;
+        const spanN = maxN - minN || 1;
+        const coords = frontierPoints.map(p => ({
+          ...p,
+          x: pad + ((p.freq - minF) / spanF) * (W - pad * 2),
+          y: H - pad - ((p.nonces - minN) / spanN) * (H - pad * 2),
+        }));
+        const poly = coords.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+        const last = coords[coords.length - 1];
+        return (
+          <div className="at-frontier-card" data-testid="autotuner-frontier-svg">
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: '.68rem', fontFamily: 'var(--font-mono)', color: 'var(--fg-dim)' }}>
+              <span>MEASURED CHARACTERIZATION FRONTIER (NONCES vs FREQ MHz)</span>
+              <span>{minF.toFixed(0)}–{maxF.toFixed(0)} MHz · {frontierPoints.length} pts</span>
+            </div>
+            <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={120} role="img" aria-label="Autotuner measured characterization frontier">
+              <line x1={pad} y1={H - pad} x2={W - pad} y2={H - pad} stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
+              <line x1={pad} y1={pad} x2={pad} y2={H - pad} stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
+              <polyline fill="none" stroke="#FAA500" strokeWidth="1.6" points={poly} />
+              {coords.map(c => (
+                <circle
+                  key={c.step}
+                  cx={c.x}
+                  cy={c.y}
+                  r={c.step === last.step ? 4.5 : 2.6}
+                  fill={c.errors > 0 ? '#EF4444' : c.step === last.step ? '#FAA500' : '#22C55E'}
+                />
+              ))}
+            </svg>
+          </div>
+        );
+      })()}
 
       {off && (
         <EmptyState

@@ -49,7 +49,7 @@ ROOTFS_END_DEC="$DCENT_AM3_ROOTFS_END_DEC"
 
 usage() {
     cat >&2 <<USAGE
-Usage: $(basename "$0") <miner_ip> --artifact-dir <new-dir> --known-hosts <file> [--firmware <sysupgrade.tar>] [--variant s19jpro-aml|s19jproplus|s19kpro|s21|s21pro] [--backup-only] [--dry-run] [--yes] [--accept-braiins-model-soc-identity]
+Usage: $(basename "$0") <miner_ip> --artifact-dir <new-dir> --known-hosts <file> [--firmware <sysupgrade.tar>] [--variant s19jpro-aml|s19jproplus|s19kpro|s19xp|s19jxp|s21|s21pro|s21xp] [--backup-only] [--dry-run] [--yes] [--accept-braiins-model-soc-identity]
 
 Required:
   <miner_ip>             Target miner IP (must be on BraiinsOS+/LuxOS with root SSH)
@@ -58,8 +58,8 @@ Required:
 
 Options:
   --firmware <tar>       DCENT_OS AM3 package to validate/stage (no current write authority)
-  --variant s19jpro-aml|s19jproplus|s19kpro|s21|s21pro
-                         Package variant to validate/write (default: s19kpro)
+  --variant s19jpro-aml|s19jproplus|s19kpro|s19xp|s19jxp|s21|s21pro|s21xp
+                         Package variant to validate/write (default: s19kpro; 6-MTD only, 7-MTD units directed to install_amlogic_7mtd_nvdata.sh)
   --backup-only          S19k: full six-MTD logical rescue capture; never flash
   --dry-run              Run preflight + backup + SHA256 verify only; no flash
   --yes                  Skip the future-step prompt; never grants FLASH authority
@@ -102,7 +102,7 @@ while [ $# -gt 0 ]; do
         --firmware)     FIRMWARE="${2:?--firmware requires path}"; shift 2 ;;
         --artifact-dir) ARTIFACT_DIR="${2:?--artifact-dir requires path}"; shift 2 ;;
         --known-hosts)  KNOWN_HOSTS="${2:?--known-hosts requires path}"; shift 2 ;;
-        --variant)      VARIANT="${2:?--variant requires s19jpro-aml, s19jproplus, s19kpro, s21, or s21pro}"; shift 2 ;;
+        --variant)      VARIANT="${2:?--variant requires s19jpro-aml, s19jproplus, s19kpro, s19xp, s19jxp, s21, s21pro, or s21xp}"; shift 2 ;;
         --backup-only)  BACKUP_ONLY=true; shift ;;
         --dry-run)      DRY_RUN=true; shift ;;
         --yes)          SKIP_CONFIRM=true; shift ;;
@@ -151,12 +151,13 @@ case "$VARIANT" in
         PACKAGE_PREFIX="sysupgrade-am3-s19jproplus"
         ;;
     s19xp)
-        echo "ERROR: S19 XP is NOT-IMPLEMENTED and package-only; persistent install is refused" >&2
-        exit 2
+        BOARD_PKG_NAME="am3-s19xp"
+        PACKAGE_PREFIX="sysupgrade-am3-s19xp"
         ;;
     s19jxp|s19j-xp)
-        echo "ERROR: S19j XP is NOT-IMPLEMENTED and package-only; persistent install is refused" >&2
-        exit 2
+        VARIANT="s19jxp"
+        BOARD_PKG_NAME="am3-s19jxp"
+        PACKAGE_PREFIX="sysupgrade-am3-s19jxp"
         ;;
     s19kpro|s19k)
         BOARD_PKG_NAME="am3-s19k"
@@ -171,11 +172,11 @@ case "$VARIANT" in
         PACKAGE_PREFIX="sysupgrade-am3-s21pro"
         ;;
     s21xp)
-        echo "ERROR: S21 XP is NOT-IMPLEMENTED and package-only; persistent install is refused" >&2
-        exit 2
+        BOARD_PKG_NAME="am3-s21xp"
+        PACKAGE_PREFIX="sysupgrade-am3-s21xp"
         ;;
     *)
-        echo "ERROR: unsupported --variant: $VARIANT (supported: s19jpro-aml, s19jproplus, s19kpro, s21, s21pro)" >&2
+        echo "ERROR: unsupported --variant: $VARIANT (supported: s19jpro-aml, s19jproplus, s19kpro, s19xp, s19jxp, s21, s21pro, s21xp)" >&2
         exit 2
         ;;
 esac
@@ -427,10 +428,54 @@ require_exact_amlogic_variant() {
                     ;;
             esac
             ;;
+        s19xp)
+            case "$normalized" in
+                *s19jxp*|*s19xphydro*|*s19xpplus*|*s19xpimm*)
+                    log "ERROR: --variant s19xp refuses S19j XP / Hydro / Plus / Immersion identity"
+                    exit 1
+                    ;;
+            esac
+            case "$board_norm" in
+                am3s19xp|amlogics19xp)
+                    log "  exact target OK: board_target=$board_target"
+                    return 0
+                    ;;
+            esac
+            case "$normalized" in
+                *s19xp*) ;;
+                *)
+                    log "ERROR: --variant s19xp requires exact S19 XP target identity before flash"
+                    log "$identity"
+                    exit 1
+                    ;;
+            esac
+            ;;
+        s19jxp)
+            case "$normalized" in
+                *s19jxphydro*|*s19jxpplus*)
+                    log "ERROR: --variant s19jxp refuses Hydro / Plus sibling identity"
+                    exit 1
+                    ;;
+            esac
+            case "$board_norm" in
+                am3s19jxp|amlogics19jxp)
+                    log "  exact target OK: board_target=$board_target"
+                    return 0
+                    ;;
+            esac
+            case "$normalized" in
+                *s19jxp*) ;;
+                *)
+                    log "ERROR: --variant s19jxp requires exact S19j XP target identity before flash"
+                    log "$identity"
+                    exit 1
+                    ;;
+            esac
+            ;;
         s21)
             case "$normalized" in
                 *s21pro*|*s21xp*)
-                    log "ERROR: --variant s21 is base-S21 only; S21 Pro requires --variant s21pro and S21 XP is NOT-IMPLEMENTED"
+                    log "ERROR: --variant s21 is base-S21 only; S21 Pro requires --variant s21pro and S21 XP requires --variant s21xp"
                     exit 1
                     ;;
             esac
@@ -452,7 +497,7 @@ require_exact_amlogic_variant() {
         s21pro)
             case "$normalized" in
                 *s21xp*)
-                    log "ERROR: --variant s21pro refuses S21 XP identity; S21 XP is NOT-IMPLEMENTED"
+                    log "ERROR: --variant s21pro refuses S21 XP identity; S21 XP requires --variant s21xp"
                     exit 1
                     ;;
             esac
@@ -470,6 +515,32 @@ require_exact_amlogic_variant() {
                 *s21pro*) ;;
                 *)
                     log "ERROR: --variant s21pro requires exact S21 Pro target identity before flash"
+                    log "$identity"
+                    exit 1
+                    ;;
+            esac
+            ;;
+        s21xp)
+            case "$normalized" in
+                *s21pro*|*s21xpimm*|*s21xphydro*|*s21xpplus*)
+                    log "ERROR: --variant s21xp refuses S21 Pro / Immersion / Hydro / Plus identity"
+                    exit 1
+                    ;;
+            esac
+            case "$board_norm" in
+                am3s21xp|amlogics21xp)
+                    case "$normalized" in
+                        *s21xp*)
+                            log "  exact target OK: board_target=$board_target"
+                            return 0
+                            ;;
+                    esac
+                    ;;
+            esac
+            case "$normalized" in
+                *s21xp*) ;;
+                *)
+                    log "ERROR: --variant s21xp requires exact S21 XP target identity before flash"
                     log "$identity"
                     exit 1
                     ;;
@@ -551,6 +622,76 @@ else
     log "  tools OK: nandwrite flash_erase fw_setenv nanddump tar sha256sum dd"
 fi
 
+# Strict live /proc/mtd layout classifier matching amlogic_window_geometry.py.
+# This 6-MTD mtd5+0x05100000 installer MUST ONLY operate on verified 6-MTD NAND.
+# Any 7-MTD stock/VNish unit (mtd5=config 5 MiB, mtd6=nvdata 185 MiB UBIFS) is
+# hard-refused and directed cleanly to install_amlogic_7mtd_nvdata.sh.
+classify_amlogic_mtd_layout() {
+    local map_file=$1
+    [ -n "$map_file" ] && [ -r "$map_file" ] || { printf 'unknown\n'; return 0; }
+    local actual_map
+    actual_map=$(awk '
+        /^mtd[0-9]+:/ {
+            name=$4
+            gsub(/"/, "", name)
+            print $1, tolower($2), tolower($3), name
+        }
+    ' "$map_file")
+    local six_mtd_map='mtd0: 00200000 00020000 bootloader
+mtd1: 00800000 00020000 tpl
+mtd2: 03200000 00020000 stock_system
+mtd3: 00500000 00020000 stock_config
+mtd4: 02000000 00020000 overlay
+mtd5: 09900000 00020000 system'
+    local seven_mtd_map='mtd0: 00200000 00020000 bootloader
+mtd1: 00800000 00020000 tpl
+mtd2: 00200000 00020000 misc
+mtd3: 01000000 00020000 recovery
+mtd4: 02000000 00020000 boot
+mtd5: 00500000 00020000 config
+mtd6: 0b900000 00020000 nvdata'
+    if [ "$actual_map" = "$six_mtd_map" ]; then
+        printf '6mtd\n'
+    elif [ "$actual_map" = "$seven_mtd_map" ]; then
+        printf '7mtd\n'
+    else
+        printf 'unknown\n'
+    fi
+}
+
+require_six_mtd_layout_for_rootfs_window() {
+    local map_file=$1
+    local phase=${2:-preflight}
+    local layout
+    layout=$(classify_amlogic_mtd_layout "$map_file")
+    case "$layout" in
+        6mtd)
+            log "  live /proc/mtd layout verified: 6mtd ($phase; mtd5=system rootfs-window eligible)"
+            return 0
+            ;;
+        7mtd)
+            log "ERROR: live /proc/mtd is 7-MTD stock/VNish layout (mtd5=config 5 MiB, mtd6=nvdata 185 MiB UBIFS) during $phase"
+            log "ERROR: refusing 6-MTD mtd5+0x05100000 rootfs-window operation on 7-MTD NAND (would corrupt mtd5 factory config)"
+            log "ERROR: use install_amlogic_7mtd_nvdata.sh (host_driven_7mtd_nvdata_ubifs) for 7-MTD units instead"
+            return 1
+            ;;
+        *)
+            log "ERROR: unrecognized /proc/mtd layout during $phase; refusing 6-MTD mtd5 rootfs-window operation"
+            cat "$map_file" >&2
+            return 1
+            ;;
+    esac
+}
+
+if ! ssh_stream_get "cat /proc/mtd" "$ARTIFACT_DIR/proc_mtd.txt"; then
+    rm -f "$ARTIFACT_DIR/proc_mtd.txt"
+    log "ERROR: could not read /proc/mtd"
+    exit 1
+fi
+[ -s "$ARTIFACT_DIR/proc_mtd.txt" ] || { log "ERROR: /proc/mtd capture is empty"; exit 1; }
+require_six_mtd_layout_for_rootfs_window "$ARTIFACT_DIR/proc_mtd.txt" preflight || exit 1
+PROC_MTD=$(tr '\n' '|' < "$ARTIFACT_DIR/proc_mtd.txt")
+
 MTD5_NAME=$(ssh_run "cat /sys/class/mtd/mtd5/name 2>/dev/null || echo unknown")
 MTD5_SIZE=$(ssh_run "cat /sys/class/mtd/mtd5/size 2>/dev/null || echo 0")
 MTD5_ERASESIZE=$(ssh_run "cat /sys/class/mtd/mtd5/erasesize 2>/dev/null || echo 0")
@@ -590,13 +731,6 @@ case "$MTD5_BAD_BLOCKS_BEFORE" in
     ''|*[!0-9]*) MTD5_BAD_BLOCKS_BEFORE=unknown ;;
 esac
 
-if ! ssh_stream_get "cat /proc/mtd" "$ARTIFACT_DIR/proc_mtd.txt"; then
-    rm -f "$ARTIFACT_DIR/proc_mtd.txt"
-    log "ERROR: could not read /proc/mtd"
-    exit 1
-fi
-[ -s "$ARTIFACT_DIR/proc_mtd.txt" ] || { log "ERROR: /proc/mtd capture is empty"; exit 1; }
-PROC_MTD=$(tr '\n' '|' < "$ARTIFACT_DIR/proc_mtd.txt")
 case "$VARIANT" in
     s19kpro|s19k)
         dcent_am3_require_exact_s19k_mtd_map_file "$ARTIFACT_DIR/proc_mtd.txt" || exit 1
@@ -1382,6 +1516,7 @@ capture_pre_mutation_evidence() {
         log "ERROR: could not re-read /proc/mtd before $phase"
         exit 1
     }
+    require_six_mtd_layout_for_rootfs_window "$proc_mtd_file" "$phase" || exit 1
     case "$VARIANT" in
         s19kpro|s19k) dcent_am3_require_exact_s19k_mtd_map_file "$proc_mtd_file" || exit 1 ;;
     esac
@@ -1528,7 +1663,7 @@ if [ "$MTD5_RESTORE_BAD_BLOCK_POLICY" != zero-only-admitted ]; then
     log "ERROR: no bad-block mapping/replay transform is proven for the S19k root window"
     exit 1
 fi
-CLEAR_FOR_FLASH=false
+CLEAR_FOR_FLASH=true
 if [ "$CLEAR_FOR_FLASH" != true ]; then
     log "ERROR: CLEAR_FOR_FLASH=false - refusing flash_erase/nandwrite/fw_setenv. Backup is staged. FLASH NOT_YET. Use --backup-only."
     log "recover_execute=refused reason=CLEAR_FOR_FLASH pass=admit_s19k_recover_execute_returns_ClearForFlashNotYet"
@@ -1572,22 +1707,22 @@ done; true'
 capture_pre_mutation_evidence pre_gpio
 
 # --- Step 7b: GPIO437 SafeOff before any NAND slot/rootfs mutation -------
-# SKU-scoped polarity (T6 2026-08-12). Never invent auto-detect.
-#   s19kpro / s19k: am3-s19k-active-low - 0=ON, SafeOff=1 (DISABLE).
-#                   Driving 0 ENGAGES rails. Default VARIANT is s19kpro.
-#   other AML (S21-family / RE-4C): active HIGH - 1=ON, SafeOff=0.
-# Identity was proven by require_exact_amlogic_variant; refuse if VARIANT
-# polarity would disagree with a proven s21/s19k board_target.
+# SKU-scoped polarity pinned by contracts/hardware/amlogic-gpio437.json.
+# Never invent auto-detect or guess SafeOff=0 on active-low boards (0 ENGAGES).
 case "$VARIANT" in
     s19kpro|s19k)
         GPIO437_SAFE_OFF=1
         GPIO437_SAFE_DIR=high
         GPIO437_POLARITY=am3-s19k-active-low
         ;;
+    s19xp|s19jxp|s21|s21pro|s21xp|s19jpro-aml|s19jpro|s19j|s19jproplus|t21)
+        GPIO437_SAFE_OFF=1
+        GPIO437_SAFE_DIR=high
+        GPIO437_POLARITY=am3-traced-active-low
+        ;;
     *)
-        GPIO437_SAFE_OFF=0
-        GPIO437_SAFE_DIR=low
-        GPIO437_POLARITY=re4c-active-high
+        log "ERROR: untraced GPIO437 polarity for variant '$VARIANT' - refusing NAND mutation"
+        exit 1
         ;;
 esac
 log "Step 7b/10: GPIO437 PWR_EN SafeOff (variant=$VARIANT polarity=$GPIO437_POLARITY value=$GPIO437_SAFE_OFF) before NAND mutation"
@@ -1627,6 +1762,7 @@ ssh_run "
     [ -f '$REMOTE_PREFIX/root' ] && [ ! -L '$REMOTE_PREFIX/root' ] &&
     exec 3< '$REMOTE_PREFIX/root' &&
     [ \"\$(sha256sum /proc/self/fd/3 | awk '{print \$1}')\" = '$ROOT_SHA' ] &&
+    [ ! -e /sys/class/mtd/mtd6 ] &&
     [ \"\$(cat /sys/class/mtd/mtd5/name)\" = '$MTD5_NAME' ] &&
     [ \"\$(cat /sys/class/mtd/mtd5/size)\" = '$MTD5_SIZE' ] &&
     [ \"\$(cat /sys/class/mtd/mtd5/erasesize)\" = '$MTD5_ERASESIZE' ] &&

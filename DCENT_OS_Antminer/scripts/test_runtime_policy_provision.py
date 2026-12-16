@@ -23,8 +23,27 @@ class RuntimePolicyProvisionTests(unittest.TestCase):
 
     def test_all_registered_rows_install_exact_independent_capabilities(self):
         rows = policy.load_policy()
-        self.assertEqual(len(rows), 40)
-        self.assertEqual(sum(row["daemon_hardware"] for row in rows.values()), 29)
+        # 66 rows since the am-hydro-rows lane added the hydro/container/R4
+        # wave (14 rows, 2026-10-11), C9 added am2-t19pro-hydro (2026-10-12),
+        # the bm1370-ladder lane added am2-s19-hydro + cv1835-u3s19xpplush
+        # (2026-10-12) and the r-queue-rows lane registered catalog-sweep
+        # R1-R7 (7 rows, 2026-10-13); 68 since the s19-refresh-rows lane
+        # registered the beyond-catalog S19 (88)/S19 (126) refreshes
+        # (2 rows, 2026-10-13); 69 since the silicon-rows lane registered
+        # the R9 air S19 XP+ (am3-s19xp-plus, 2026-10-13, single-vendor
+        # under the R2 precedent); 70 since the wave-19 fleet-lift lane
+        # registered the HHB30601-decoded S19 Pro Hydro (120) variant
+        # (am2-s19pro-hydro-120, 2026-10-16, unsupported/management-only);
+        # wave-20 bcb100-verdict +0 rows — am2-s17p flipped
+        # ota_storage/persistent_update_allowed to true (the s17-update
+        # integrator note applied, 2026-10-17); count and daemon_hardware
+        # stay 70/29.
+        # daemon_hardware stays 29 — every
+        # new row is management-only/capture-first with no executable runtime.
+        # 77 -> 78 by the round-5 G3 avalon-nano3s registration (2026-11-06,
+        # the first Canaan/K230 row — management-only, every facet denied).
+        self.assertEqual(len(rows), 83)
+        self.assertEqual(sum(row["daemon_hardware"] for row in rows.values()), 54)
         for board in ("am2-s19pro", "am2-s19", "am2-t19", "am2-s19a", "am2-s19plus"):
             with self.subTest(bm1398=board):
                 self.assertEqual(rows[board]["release_channel"], "beta")
@@ -32,7 +51,7 @@ class RuntimePolicyProvisionTests(unittest.TestCase):
                 self.assertTrue(rows[board]["daemon_hardware"])
         s17e = rows["am2-s17e"]
         self.assertTrue(s17e["daemon_hardware"] and s17e["boot_safeoff"])
-        self.assertFalse(s17e["ota_storage"])
+        self.assertTrue(s17e["ota_storage"])
         for board, row in rows.items():
             with self.subTest(board=board):
                 self.board(board)
@@ -43,11 +62,13 @@ class RuntimePolicyProvisionTests(unittest.TestCase):
                 for key, token in policy.CAPABILITIES.items():
                     self.assertEqual(token in raw.splitlines(), row[key])
         nopic = rows["am3-s19kpro"]
-        self.assertTrue(nopic["boot_safeoff"])
-        self.assertFalse(nopic["daemon_hardware"] or nopic["ota_storage"])
+        self.assertTrue(nopic["boot_safeoff"] and nopic["daemon_hardware"] and nopic["ota_storage"])
+        self.assertEqual(nopic["update_mechanism"], "host_nvdata_ubifs")
         guarded = rows["am3-s19k"]
-        self.assertTrue(guarded["boot_safeoff"] and guarded["daemon_hardware"])
-        self.assertFalse(guarded["ota_storage"])
+        self.assertTrue(guarded["boot_safeoff"] and guarded["daemon_hardware"] and guarded["ota_storage"])
+        self.assertEqual(guarded["update_mechanism"], "host_rootfs_window")
+        gated = rows["am1-t9"]
+        self.assertFalse(gated["boot_safeoff"] or gated["daemon_hardware"] or gated["ota_storage"])
 
     def test_unknown_alias_and_malformed_policy_fail_closed(self):
         self.board("am1-s9")
@@ -140,7 +161,7 @@ class RuntimePolicyProvisionTests(unittest.TestCase):
                     self.assertLess(hook, source.index("MUTATION_POLICY="), str(path))
             else:
                 self.assertTrue("exec " in source or "exit 78" in source, str(path))
-        self.assertEqual(covered, 15)
+        self.assertEqual(covered, 25)
         if os.name == "posix":
             for name in ("S37board_setup", "S82dcentrald", "S46post-install", "S99upgrade"):
                 path = base / "amlogic/rootfs-overlay/etc/init.d" / name

@@ -74,8 +74,8 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 DIGEST_REFERENCE = re.compile(r"^(?:[^/@]+/)*[^/@]+@sha256:[0-9a-f]{64}$")
 CACHE_DIRECTORY_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 REQUIRED_SOURCE_PATHS = {
-    "",
-    "",
+    "vendor-inputs/firmware-archive/stock-bitmain-manifest.json",
+    "vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig",
     "projects/dcent-schema/Cargo.toml",
     "DCENT_OS_Antminer/dcentrald/.cargo/config.toml",
     "DCENT_OS_Antminer/dcentrald/Cargo.lock",
@@ -236,8 +236,8 @@ def source_snapshot(args: argparse.Namespace) -> dict[str, object]:
         ("projects/dcent-schema", Path(args.dcent_schema_root).resolve(strict=True)),
     )
     explicit = (
-        ("", Path(args.stock_manifest).resolve(strict=True)),
-        ("", Path(args.stock_signature).resolve(strict=True)),
+        ("vendor-inputs/firmware-archive/stock-bitmain-manifest.json", Path(args.stock_manifest).resolve(strict=True)),
+        ("vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig", Path(args.stock_signature).resolve(strict=True)),
         ("DCENT_OS_Antminer/scripts/build-dcentrald.sh", Path(args.build_script).resolve(strict=True)),
         ("DCENT_OS_Antminer/scripts/s19k_tmp_build_artifact.py", Path(args.verifier).resolve(strict=True)),
     )

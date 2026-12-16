@@ -1,0 +1,629 @@
+--- a/common/proto/miner_ipc.h
++++ b/common/proto/miner_ipc.h
+@@ -44,6 +44,13 @@
+ #define MSG_ASIC_EFUSE   15u /* asic -> mm */
+ #define MSG_MM_EFUSE     16u /* mm   -> asic */
+ #define MSG_MM_BOOTBY    17u /* mm   -> core */
++#ifdef DCENT_NANO3S_RELEASE
++/* core -> mm, uint32_t job seq; 0 revokes. Renewed by the one-second job pump. */
++#define MSG_CORE_WORK_LEASE 19u
++#define MSG_ASIC_REVOKE     20u /* core -> ASIC, no payload */
++#define MSG_MM_WORK_GRANT   21u /* mm -> ASIC, uint32_t seq, 0 withdraws power authority */
++#define CORE_WORK_LEASE_MS  3000u
++#endif
+ #define MSG_MM_VERSION   18u /* mm   -> core */
+ 
+ #define MC_COINBASE_MAX   (6 * 1024 + 64)           /* max coinbase size, bytes */
+--- a/app/asic_miner_main.c
++++ b/app/asic_miner_main.c
+@@ -62,6 +62,19 @@
+ static mc_asic_job      g_job; /* latest job from core_miner */
+ static _Atomic uint32_t g_job_cnt;
+ 
++#ifdef DCENT_NANO3S_RELEASE
++/* Access under g_ipc_lock. Revocation and the final UART dispatch serialize. */
++static uint64_t g_lease_until, g_grant_until;
++static uint32_t g_granted_seq;
++
++static int work_live(void)
++{
++    uint64_t now = osif_now_ms();
++    return g_job.seq && g_job.seq == g_granted_seq &&
++           now < g_lease_until && now < g_grant_until;
++}
++
++#endif
+ static uint32_t    g_work_nonce2;     /* next extranonce2 to send */
+ static uint32_t    g_last_job_nonce2; /* last extranonce2 of the previous job */
+ static mc_asic_job g_cur_job;         /* job that work is built from */
+@@ -74,9 +87,36 @@
+ 
+ static uint8_t g_overflow_logged;
+ 
++#ifdef DCENT_NANO3S_RELEASE
++static void core_message(uint32_t type, const void *data, int len)
++{
++    if (type == MSG_ASIC_JOB || type == MSG_ASIC_REVOKE)
++        ipc_cb(type, data, len);
++}
++
++static void manager_message(uint32_t type, const void *data, int len)
++{
++    if (type == MSG_MM_WORK_GRANT) {
++        uint32_t seq = 0;
++        if (data && len == (int)sizeof seq)
++            memcpy(&seq, data, sizeof seq);
++        osif_lock_acquire(g_ipc_lock);
++        g_granted_seq = seq;
++        g_grant_until = osif_now_ms() + CORE_WORK_LEASE_MS;
++        osif_lock_release(g_ipc_lock);
++    } else if (type == MSG_ASIC_VF || type == MSG_MM_EFUSE) {
++        ipc_cb(type, data, len);
++    }
++}
++#endif
+ static const miner_chan_t g_chans[] = {
++#ifdef DCENT_NANO3S_RELEASE
++    { &g_ipc_asic_core, MINER_IPC_ASIC_CORE_PATH, 0, core_message, "datapath", 1 },
++    { &g_ipc_asic_mm, MINER_IPC_ASIC_MM_PATH, 0, manager_message, "asic-ctrl", 0 },
++#else
+     { &g_ipc_asic_core, MINER_IPC_ASIC_CORE_PATH, 0, ipc_cb, "datapath", 1 },
+     { &g_ipc_asic_mm, MINER_IPC_ASIC_MM_PATH, 0, ipc_cb, "asic-ctrl", 0 },
++#endif
+ };
+ 
+ static void on_sig(int s)
+@@ -124,6 +164,15 @@
+ {
+     static int badlen = -1;
+ 
++#ifdef DCENT_NANO3S_RELEASE
++    if (type == MSG_ASIC_REVOKE && len == 0) {
++        ipc_lock();
++        g_lease_until = 0;
++        g_granted_seq = 0;
++        ipc_unlock();
++        return;
++    }
++#endif
+     if (type == MSG_ASIC_JOB) {
+         if (data && len != (int)sizeof(mc_asic_job)) {
+             if (len != badlen) {
+@@ -141,6 +190,9 @@
+             asic_job_clamp(&j);
+             ipc_lock();
+             int moved = !g_job_cnt || j.target_h != g_job.target_h || j.target_l != g_job.target_l;
++#ifdef DCENT_NANO3S_RELEASE
++            g_lease_until = osif_now_ms() + CORE_WORK_LEASE_MS;
++#endif
+             g_job     = j;
+             g_job_cnt++;
+             if (moved)
+@@ -294,6 +346,7 @@
+     return 0;
+ }
+ 
++#ifndef DCENT_NANO3S_RELEASE
+ static void asic_send_default_work(uint8_t ch)
+ {
+     if (g_bd[ch].chips_n <= 0)
+@@ -322,6 +375,8 @@
+     osif_log(OSIF_LOG_DBG, "board %u swept the default work", (unsigned)ch);
+ }
+ 
++#endif
++
+ static int asic_job_same(const mc_asic_job *a, const mc_asic_job *b)
+ {
+     return a->seq == b->seq && a->xnonce2_size == b->xnonce2_size &&
+@@ -336,10 +391,14 @@
+ {
+     if (g_last_job_cnt != g_job_cnt) {
+         mc_asic_job j;
++#ifndef DCENT_NANO3S_RELEASE
+         ipc_lock();
++#endif
+         j              = g_job;
+         g_last_job_cnt = g_job_cnt;
++#ifndef DCENT_NANO3S_RELEASE
+         ipc_unlock();
++#endif
+         if (!asic_job_same(&j, &g_cur_job)) {
+             g_last_job_nonce2 = g_work_nonce2 - 1u;
+             g_work_nonce2     = j.n2_base;
+@@ -398,7 +457,9 @@
+     miner_chan_open(g_chans, (int)(sizeof g_chans / sizeof g_chans[0]));
+ 
+     asic_telem_init();
++#ifndef DCENT_NANO3S_RELEASE
+     mc_default_job(&g_cur_job);
++#endif
+     for (int bd = 0; bd < HBOARD_COUNT; bd++) {
+         g_bd[bd].work_freq = INIT_FREQ;
+         for (int i = 0; i < ASIC_PLL_POINTS; i++)
+@@ -481,14 +542,33 @@
+         case BS_COREREGS:
+             if (!g_pll_at_target)
+                 break;
++#ifdef DCENT_NANO3S_RELEASE
++            ipc_lock();
++            if (!work_live()) {
++                ipc_unlock();
++                break;
++            }
++#endif
+             asic_preset_work(ch);
++#ifndef DCENT_NANO3S_RELEASE
+             asic_send_default_work(ch);
++#endif
+             start_asic_work(ch);
++#ifdef DCENT_NANO3S_RELEASE
++            ipc_unlock();
++#endif
+             g_bd[ch].stage = BS_RUN;
+             osif_sleep_ms(SCAN_CADENCE_MS);
+             continue;
+         case BS_RUN:
++#ifdef DCENT_NANO3S_RELEASE
++            ipc_lock();
++            if (work_live())
++                asic_send_work(ch);
++            ipc_unlock();
++#else
+             asic_send_work(ch);
++#endif
+             g_bd[ch].chip = (uint8_t)((g_bd[ch].chip + 1) % n);
+             break;
+         default:
+--- a/app/core_stratum.c
++++ b/app/core_stratum.c
+@@ -20,6 +20,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#ifdef DCENT_NANO3S_RELEASE
++#include "avalon_gen.h"
++#include "pool_config.h"
++
++#endif
+ #define SHA256_BLOCK_BYTES 64
+ #define NONCE2_SIZE_MIN    3   /* minimum extranonce2 size, bytes */
+ #define POOL_TRACE_MAX     512 /* longest pool line traced in full, bytes */
+@@ -28,6 +33,9 @@
+     mc_pipeline *pipe;
+     const char  *user;
+     uint64_t     start_ms; /* connect time, ms */
++#ifdef DCENT_NANO3S_RELEASE
++    uint64_t     pending_job_at; /* arrival time of a notify before authorization */
++#endif
+     int          got_job;  /* a job of the session reached the ASICs */
+ } core_session_ctx;
+ 
+@@ -102,10 +110,95 @@
+     osif_log(OSIF_LOG_DBG, "Send %.*s for stratum pool %d", (int)(e - m), m, pj);
+ }
+ 
++#ifdef DCENT_NANO3S_RELEASE
++static const char *owner_pool_path;
++/* The committed pool table that core has actually published. Guarded by g_stratum.lock. */
++static pool_set owner_pools;
++
++void core_pool_watch(const char *path)
++{
++    owner_pool_path = path;
++}
++
++int core_job_expired(void)
++{
++    return now_ms() - atomic_load(&g_job_at_ms) >= STRATUM_RECV_TIMEOUT_S * 1000u;
++}
++
++static int same_config(const pool_set *a, const pool_set *b)
++{
++    if (a->count != b->count)
++        return 0;
++    for (int i = 0; i < a->count; ++i) {
++        const pool_t *p = &a->pools[i], *q = &b->pools[i];
++        if (p->slot != q->slot || p->enabled != q->enabled || strcmp(p->url, q->url) ||
++                strcmp(p->user, q->user) || strcmp(p->pass, q->pass))
++            return 0;
++    }
++    return 1;
++}
++
++static void load_owner_pools(pool_set *set)
++{
++    pool_init(set, POOL_BACKOFF_BASE_MS, POOL_BACKOFF_MAX_MS);
++    if (pool_config_load(set, owner_pool_path) < 0)
++        pool_init(set, POOL_BACKOFF_BASE_MS, POOL_BACKOFF_MAX_MS);
++}
++
++void core_pool_refresh(pool_set *active)
++{
++    pool_set next;
++    load_owner_pools(&next);
++    pthread_mutex_lock(&g_stratum.lock);
++    if (!same_config(&owner_pools, &next)) {
++        owner_pools = next;
++        *active = next;
++        publish_pools(active);
++    }
++    pthread_mutex_unlock(&g_stratum.lock);
++}
++
++/* Caller holds g_stratum.lock across job admission, revocation and IPC ordering. */
++void core_revoke_work(void)
++{
++    uint32_t zero = 0;
++    g_stratum.have_job = 0;
++    g_dead_seq = g_job_seq;
++    osif_ipc_send(g_ipc_asic_core, MSG_ASIC_REVOKE, NULL, 0);
++    osif_ipc_send(g_ipc_core_mm, MSG_CORE_WORK_LEASE, &zero, sizeof zero);
++}
++
++void core_lease_tick(void)
++{
++    pool_set next;
++    load_owner_pools(&next);
++    pthread_mutex_lock(&g_stratum.lock);
++    int changed = !same_config(&owner_pools, &next);
++    if (g_stratum.t && (changed || g_stratum.user_drop ||
++            (g_stratum.have_job && core_job_expired()))) {
++        g_stratum.user_drop |= changed;
++        g_stratum.release_closing = 1;
++        core_revoke_work();
++        stratum_tcp_shutdown(g_stratum.t);
++    } else if (!g_stratum.have_job) {
++        core_revoke_work();
++    }
++    pthread_mutex_unlock(&g_stratum.lock);
++}
++
++static int hex_field(const char *s, size_t n)
++{
++    return s && strlen(s) == n && strspn(s, "0123456789abcdefABCDEF") == n;
++}
++
++#endif
+ static void session_drop(void)
+ {
+     pthread_mutex_lock(&g_stratum.lock);
+     g_stratum.have_job = 0;
++#ifdef DCENT_NANO3S_RELEASE
++    core_revoke_work();
++#endif
+     g_stratum.t        = NULL;
+     snprintf(g_diff, sizeof g_diff, "1");
+     g_dead_seq = g_job_seq;
+@@ -339,11 +432,32 @@
+ 
+ static void on_notify(core_session_ctx *ctx, const sv1_client *c, int pa)
+ {
++#ifdef DCENT_NANO3S_RELEASE
++    if (c->state < SV1_AUTHORIZED) {
++        ctx->pending_job_at = now_ms();
++        return;
++    }
++    if (!*c->job.job_id ||
++            strlen(c->job.job_id) >= sizeof((job_tmpl *)0)->job_id ||
++            (c->job.coinb2 && strlen(c->job.coinb2) >= sizeof((job_tmpl *)0)->coinb2) ||
++            !hex_field(c->job.version, 8) ||
++            !hex_field(c->job.nbits, 8) || !hex_field(c->job.ntime, 8) ||
++            !hex_field(c->job.prevhash, 64) || c->xnonce2_size > 32 || !job_fits(c, pa)) {
++        if (c->job.clean_jobs || !c->job.prevhash || strcmp(c->job.prevhash, g_sess_prevhash)) {
++            pthread_mutex_lock(&g_stratum.lock);
++            core_revoke_work();
++            pthread_mutex_unlock(&g_stratum.lock);
++            g_pending_clean = 1;
++        }
++        return;
++    }
++#else
+     if (!job_fits(c, pa)) {
+         if (c->job.clean_jobs)
+             g_pending_clean = 1;
+         return;
+     }
++#endif
+     const char *ph    = c->job.prevhash ? c->job.prevhash : "";
+     int         clean = c->job.clean_jobs || g_pending_clean || strcmp(ph, g_sess_prevhash) != 0;
+ 
+@@ -352,6 +466,12 @@
+ 
+     job_tmpl snap;
+     pthread_mutex_lock(&g_stratum.lock);
++#ifdef DCENT_NANO3S_RELEASE
++    if (g_stratum.release_closing || g_stratum.user_drop || !g_stratum.t) {
++        pthread_mutex_unlock(&g_stratum.lock);
++        return;
++    }
++#endif
+     uint32_t seq = g_job_seq + 1;
+     if (seq == 0)
+         seq++;
+@@ -375,9 +495,11 @@
+     }
+     g_version_mask = c->version_rolling ? c->version_mask : 0;
+     snprintf(g_user, sizeof g_user, "%s", ctx->user ? ctx->user : "");
++#ifndef DCENT_NANO3S_RELEASE
+     g_job_seq = seq;
+     if (clean)
+         g_dead_seq = seq - 1;
++#endif
+     if (c->difficulty > 0)
+         snprintf(g_diff, sizeof g_diff, "%.8g", c->difficulty);
+     snap.seq          = seq;
+@@ -390,13 +512,39 @@
+     snprintf(snap.coinb1, sizeof snap.coinb1, "%s", c->job.coinb1 ? c->job.coinb1 : "");
+     snprintf(snap.coinb2, sizeof snap.coinb2, "%s", c->job.coinb2 ? c->job.coinb2 : "");
+     snprintf(snap.merkle, sizeof snap.merkle, "%s", merkle);
++#ifdef DCENT_NANO3S_RELEASE
++    /* Prove the coinbase, merkle path and header will produce work before authorizing power. */
++    mc_job check = hj;
++    char zero_nonce2[65];
++    mc_xnonce2_hex(0, snap.xnonce2_size, zero_nonce2, sizeof zero_nonce2);
++    check.coinb1 = snap.coinb1;
++    check.coinb2 = snap.coinb2;
++    check.xnonce1 = snap.xnonce1;
++    check.xnonce2 = zero_nonce2;
++    check.merkle = snap.merkle;
++    uint8_t root[32];
++    if (mc_merkle_root(&check, root) != 0) {
++        if (clean) {
++            core_revoke_work();
++            g_pending_clean = 1;
++        }
++        pthread_mutex_unlock(&g_stratum.lock);
++        return;
++    }
++    g_job_seq = seq;
++    if (clean)
++        g_dead_seq = seq - 1;
++    atomic_store(&g_job_at_ms, ctx->pending_job_at ? ctx->pending_job_at : now_ms());
++#endif
+     g_ring[seq % JOB_RING] = snap;
+     g_stratum.have_job     = 1;
+     send_asic_template(&snap);
+     pthread_mutex_unlock(&g_stratum.lock);
+     g_pending_clean = 0;
+     snprintf(g_sess_prevhash, sizeof g_sess_prevhash, "%s", ph);
++#ifndef DCENT_NANO3S_RELEASE
+     atomic_store(&g_job_at_ms, now_ms());
++#endif
+     session_got_job(ctx, pa);
+ 
+     osif_log(OSIF_LOG_DBG,
+@@ -448,6 +596,12 @@
+                 pa, c->xnonce1, c->xnonce2_size);
+         break;
+     case SV1_EV_AUTHORIZED:
++#ifdef DCENT_NANO3S_RELEASE
++        if (ctx->pending_job_at && c->has_job &&
++                now_ms() - ctx->pending_job_at < STRATUM_RECV_TIMEOUT_S * 1000u)
++            on_notify(ctx, c, pa);
++        ctx->pending_job_at = 0;
++#endif
+         on_authorized(pa);
+         break;
+     case SV1_EV_PING:
+@@ -457,6 +611,12 @@
+         osif_log(OSIF_LOG_DBG, "Pool %d asked our version", pa);
+         break;
+     case SV1_EV_SET_VERSION_MASK:
++#ifdef DCENT_NANO3S_RELEASE
++        /* Existing templates contain the previous negotiated fields. */
++        pthread_mutex_lock(&g_stratum.lock);
++        core_revoke_work();
++        pthread_mutex_unlock(&g_stratum.lock);
++#endif
+         osif_log(OSIF_LOG_INFO,
+                 "pool %d changed the version-rolling mask to %08x "
+                 "(rolling %s)",
+@@ -472,6 +632,14 @@
+                 pa);
+         break;
+     case SV1_EV_ERROR:
++#ifdef DCENT_NANO3S_RELEASE
++        /* A malformed clean notification may have retired the previous job. */
++        pthread_mutex_lock(&g_stratum.lock);
++        core_revoke_work();
++        g_stratum.release_closing = 1;
++        pthread_mutex_unlock(&g_stratum.lock);
++        return 1;
++#endif
+         osif_log(OSIF_LOG_WARN,
+                 "pool %d sent a message that could not be "
+                 "understood; ignored (state %d)",
+@@ -484,6 +652,12 @@
+                 pa, c->diff_after > 0 ? c->diff_after : c->next_diff, g_diff);
+         break;
+     case SV1_EV_SET_EXTRANONCE:
++#ifdef DCENT_NANO3S_RELEASE
++        /* Existing templates contain the previous negotiated fields. */
++        pthread_mutex_lock(&g_stratum.lock);
++        core_revoke_work();
++        pthread_mutex_unlock(&g_stratum.lock);
++#endif
+         osif_log(OSIF_LOG_DBG,
+                 "Pool %d confirmed "
+                 "mining.extranonce.subscribe with extranonce1 %s extran2size %d",
+@@ -594,6 +768,9 @@
+     pthread_mutex_unlock(&g_stats_lock);
+ 
+     pthread_mutex_lock(&g_stratum.lock);
++#ifdef DCENT_NANO3S_RELEASE
++    g_stratum.release_closing = 0;
++#endif
+     g_stratum.t         = &t;
+     g_stratum.have_job  = 0;
+     g_stratum.user_drop = 0;
+@@ -614,6 +791,12 @@
+         pthread_mutex_unlock(&g_stratum.lock);
+     }
+     int established = stratum_session_established(&sv1) && ctx.got_job;
++#ifdef DCENT_NANO3S_RELEASE
++    pthread_mutex_lock(&g_stratum.lock);
++    if (!g_stratum.user_drop && (g_stratum.release_closing || end != STRATUM_END_STOPPED))
++        established = 0; /* dropped sessions yield to the next available owner pool */
++    pthread_mutex_unlock(&g_stratum.lock);
++#endif
+     if (established)
+         pool_backoff_reset(ps);
+     session_drop();
+--- a/app/core_miner_main.c
++++ b/app/core_miner_main.c
+@@ -28,8 +28,6 @@
+ #include "mc_api_bootby.h"
+ #include "fault_report.h"
+ 
+-#define POOL_BACKOFF_BASE_MS 1000 /* first pool retry backoff, ms */
+-#define POOL_BACKOFF_MAX_MS  60000
+ 
+ _Static_assert((unsigned)STRATUM_RESOLVE_TOTAL_MS + (unsigned)STRATUM_CONNECT_TOTAL_MS +
+                         (unsigned)STRATUM_SEND_TIMEOUT_S * 1000u +
+@@ -198,6 +196,9 @@
+ int main(int argc, char **argv)
+ {
+     const char *conf = argc > 1 ? argv[1] : POOL_CONFIG_DEFAULT;
++#ifdef DCENT_NANO3S_RELEASE
++    core_pool_watch(conf);
++#endif
+     signal(SIGPIPE, SIG_IGN);
+     setenv("RES_OPTIONS", STRATUM_RESOLVE_RES_OPTIONS, 1);
+     osif_log_op_sink_open();
+@@ -211,10 +212,15 @@
+ 
+     pool_set pools;
+     pool_init(&pools, POOL_BACKOFF_BASE_MS, POOL_BACKOFF_MAX_MS);
++#ifdef DCENT_NANO3S_RELEASE
++    core_pool_refresh(&pools);
++    int np = pools.count;
++#else
+     int np = pool_config_load(&pools, conf);
+     if (np > 0)
+         publish_pools(&pools);
+ 
++#endif
+     mc_pipeline pipe;
+     mc_pipeline_init(&pipe);
+ 
+@@ -270,11 +276,17 @@
+     if (np <= 0)
+         osif_log(OSIF_LOG_WARN, "no mining pool is configured; mining waits until one is set");
+     while (np <= 0) {
++#ifdef DCENT_NANO3S_RELEASE
++        osif_sleep_ms(1000);
++        core_pool_refresh(&pools);
++        np = pools.count;
++#else
+         osif_sleep_ms(10000);
+         pool_init(&pools, POOL_BACKOFF_BASE_MS, POOL_BACKOFF_MAX_MS);
+         np = pool_config_load(&pools, conf);
+         if (np > 0)
+             publish_pools(&pools);
++#endif
+     }
+     osif_log(OSIF_LOG_INFO, "%d mining pool(s) configured", np);
+ 
+@@ -288,6 +300,10 @@
+     else
+         pthread_detach(probe);
+ 
+-    for (;;)
++    for (;;) {
++#ifdef DCENT_NANO3S_RELEASE
++        core_pool_refresh(&pools);
++#endif
+         pool_session_once(&pools, &pipe);
+-}
++    }
++}
+--- a/app/core_internal.h
++++ b/app/core_internal.h
+@@ -26,6 +26,8 @@
+ #include <stdint.h>
+ #include <time.h>
+ 
++#define POOL_BACKOFF_BASE_MS 1000 /* first pool retry backoff, ms */
++#define POOL_BACKOFF_MAX_MS  60000
+ #define MHS_WIN_MAX_S      900 /* hashrate window length, s */
+ #define MHS_WIN_SLOTS      (MHS_WIN_MAX_S + 1)
+ #define SUBMIT_LOG         8       /* recent submits kept, count */
+@@ -53,6 +55,9 @@
+     stratum_transport *t; /* transport, NULL without a session */
+     mc_pipeline       *pipe;
+     int                have_job;
++#ifdef DCENT_NANO3S_RELEASE
++    int                release_closing; /* lease expired or the pool configuration changed */
++#endif
+     int                user_drop; /* session closed by a pool command */
+     pthread_mutex_t    lock;      /* guards the members above, g_ring, g_job_seq and g_dead_seq */
+     pthread_mutex_t    send;      /* submit send lock */
+@@ -190,6 +195,13 @@
+ void api_snapshot(mc_api_stats *s, void *ctx);
+ 
+ void  nonce_cb(uint32_t type, const void *data, int len);
++#ifdef DCENT_NANO3S_RELEASE
++int core_job_expired(void);
++void core_pool_watch(const char *path);
++void core_pool_refresh(pool_set *active);
++void core_revoke_work(void);
++void core_lease_tick(void);
++#endif
+ void  send_asic_template(const job_tmpl *t);
+ void *pump_thread(void *arg);
+ 
+--- a/app/core_nonce.c
++++ b/app/core_nonce.c
+@@ -379,6 +379,18 @@
+     pthread_mutex_unlock(&g_stats_lock);
+ 
+     pthread_mutex_lock(&g_stratum.lock);
++#ifdef DCENT_NANO3S_RELEASE
++    if (g_stratum.have_job && (core_job_expired() || g_stratum.user_drop)) {
++        g_stratum.release_closing = 1;
++        core_revoke_work();
++        if (g_stratum.t)
++            stratum_tcp_shutdown(g_stratum.t);
++    }
++    if (no->miner_id >= HBOARD_COUNT || no->asic_id >= MINER_MAX_CHIPS) {
++        pthread_mutex_unlock(&g_stratum.lock);
++        return;
++    }
++#endif
+     job_tmpl *t       = &g_ring[no->job_id % JOB_RING];
+     int       matched = t->seq != 0 && t->seq == no->job_id;
+     if (g_stratum.pipe && g_stratum.t && matched && no->job_id > g_dead_seq)
+@@ -448,11 +460,17 @@
+     memcpy(tp.coinb1, t->coinb1, sizeof tp.coinb1);
+     memcpy(tp.coinb2, t->coinb2, sizeof tp.coinb2);
+     memcpy(tp.merkle, t->merkle, sizeof tp.merkle);
++#ifdef DCENT_NANO3S_RELEASE
++    osif_ipc_send(g_ipc_core_mm, MSG_CORE_WORK_LEASE, &tp.seq, sizeof tp.seq);
++#endif
+     osif_ipc_send(g_ipc_asic_core, MSG_ASIC_JOB, &tp, (int)sizeof tp);
+ }
+ 
+ static void pump_circle(void)
+ {
++#ifdef DCENT_NANO3S_RELEASE
++    core_lease_tick();
++#endif
+     nonce_ledger_tick();
+     if (g_pump_circles++ % CORE_STATS_CIRCLES == 0) {
+         tzset();
+--- a/miner_core/stratum/stratum_net.c
++++ b/miner_core/stratum/stratum_net.c
+@@ -113,6 +113,12 @@
+ 
+         sv1_event ev;
+         if (sv1_feed_line(c, line, &ev) != 0) {
++#ifdef DCENT_NANO3S_RELEASE
++            /* A malformed line can hide the retirement of prior work. */
++            if (on_event)
++                on_event(ctx, c, &ev);
++            return STRATUM_END_ERROR;
++#endif
+             if (!stratum_session_established(c))
+                 return STRATUM_END_REFUSED;
+             if (mono_ms() >= idle_at)

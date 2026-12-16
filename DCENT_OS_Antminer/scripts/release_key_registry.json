@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "keys": [
+    {
+      "hex": "131d0f0830b9a4118fe2bfb0670babef628a9611aa186d05db081ce0d1599bec",
+      "status": "current",
+      "lineage": "dcent-drop1-0110",
+      "der_sha256": "2bf0da8301d883f05d6964435feb720b8bda97021eeac0146ba3fdba09743336",
+      "pem_sha256": "e56e4fe6a4fc23d300b43fb0ef4ede0dcfda19c8988eb9c11476981445e55ee3",
+      "roles": [
+        "release_signing",
+        "device_anchor",
+        "host_verify"
+      ],
+      "note": "RK-BETA-1 (131d0f08): Drop-1 (v0.9.0-beta.1) and v0.11.0 release signing key and sole installed device rootfs/ELF trust anchor under operator decision D1. Offline custody per WP-10; RK-2 ceremony deferred to 0.11.x/0.12 (WP-10b)."
+    },
+    {
+      "hex": "26985575eae77d56c490ceeb9054af012eab5ae59119cd20eaa70dd7e722df83",
+      "status": "previous",
+      "lineage": "historical-xil-202606",
+      "der_sha256": "644c88278dd712e273abf5b53ba6548ef8f7e9a943d4af55b88fba26835c4908",
+      "pem_sha256": "9bc29b603d392bb8589a8835f76d3b717e2d91d6615ed0cd542872b49b2244b4",
+      "roles": [
+        "verify_only_legacy",
+        "host_verify",
+        "s19k_stage1_operational_w1_d14_exception"
+      ],
+      "note": "Historical June 2026 Xilinx beta public key (26985575): host verify-only legacy under D2; never installed as a device rootfs anchor or release signer. Retains dormant S19k stage-1/witness operational pins under scoped exception W1-D14 (no live authorization possible in 0.11.0)."
+    }
+  ],
+  "policy": {
+    "signing_hex": "131d0f0830b9a4118fe2bfb0670babef628a9611aa186d05db081ce0d1599bec",
+    "device_anchor_hexes": [
+      "131d0f0830b9a4118fe2bfb0670babef628a9611aa186d05db081ce0d1599bec"
+    ],
+    "host_verify_hexes": [
+      "131d0f0830b9a4118fe2bfb0670babef628a9611aa186d05db081ce0d1599bec",
+      "26985575eae77d56c490ceeb9054af012eab5ae59119cd20eaa70dd7e722df83"
+    ],
+    "historical_xil_hex": "26985575eae77d56c490ceeb9054af012eab5ae59119cd20eaa70dd7e722df83",
+    "bridge": null,
+    "s19k_operational_exception": "W1-D14: 26985575 retains S19k stage-1 and production witness operational pins; excluded from release-key generation; dormant (no live authorization possible in 0.11.0)."
+  },
+  "revocations": {
+    "revoked_key_ids": [],
+    "revoked_releases": []
+  }
+}

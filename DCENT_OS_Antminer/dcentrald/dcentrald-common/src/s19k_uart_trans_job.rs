@@ -281,12 +281,12 @@ pub const UART_TRANS_4CC0_PRESENT_ON_HOST_TREE: bool = false;
 /// nand tarball is `devicetree.dtb` + `uramdisk.image.gz` (uImage) +
 /// `vmlinux.bin` only. Held `uart_trans.ko` is CVCtrl S19j Pro.
 pub const UART_TRANS_4CC0_SEARCHED_HINTS: &[&str] = &[
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
+    "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries",
+    "vendor-inputs/firmware-archive/awesome-s19kpro-aml-nand-v1.2.6-install.tar.gz",
+    "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226/unpacked/inner/CVCtrl_extracted/lib/modules/uart_trans.ko",
+    "vendor-inputs/firmware-archive/epic-umcos",
+    "vendor-inputs/firmware-archive/vnish-farm-2026-05-01",
+    "vendor-inputs/repos/HashSource",
 ];
 
 /// Dry plan for the reconstructed 3-step bind. Does not open `/dev`.
@@ -680,7 +680,7 @@ mod tests {
         assert!(plan.contains("hashsource_s19x_4cc0=false"));
         assert!(refuse_uart_trans_set_baud_as_bind_step(UART_TRANS_IOCTL_SET_BAUD).is_err());
         assert!(refuse_uart_trans_set_baud_as_bind_step(UART_TRANS_IOCTL_STOP_TIMER).is_ok());
-        assert!(UART_TRANS_4CC0_SEARCHED_HINTS.contains(&""));
+        assert!(UART_TRANS_4CC0_SEARCHED_HINTS.contains(&"vendor-inputs/repos/HashSource"));
         assert!(UART_TRANS_4CC0_SEARCHED_HINTS
             .iter()
             .any(|p| p.contains("awesome-s19kpro-aml-nand")));

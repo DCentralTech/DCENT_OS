@@ -22,6 +22,7 @@ REGISTRY_PATH = (
 
 EXPECTED_MODULE_TESTS = {
     "client": {
+        "omitted_wire_temperature_or_age_is_unavailable_and_real_zero_is_valid",
         "ota_inputs_fail_closed_before_networking",
         "pair_response_proxy_url_accepts_mdns_alias",
         "pair_response_proxy_url_rejects_credentials",
@@ -78,13 +79,13 @@ EXPECTED_MODULE_TESTS = {
         "telemetry_parses_external_temperature_c",
     },
     "task": {
-        "clamp_room_temp_c10_bounds_and_quantization",
         "discovery_predicate_default",
         "discovery_predicate_override",
         "parse_default_gateway_never_panics_on_arbitrary_text",
         "parse_gateway_basic",
         "parse_gateway_customer_router",
         "parse_gateway_none",
+        "room_observation_charges_sample_and_request_age",
     },
 }
 
@@ -152,7 +153,7 @@ EXPECTED_PUBLIC = {
         "constants": set(),
     },
     "task": {
-        "types": {"BridgeRuntime", "MinerStatusProvider", "RoomTempSink"},
+        "types": {"BridgeRoomTemperature", "BridgeRuntime", "MinerStatusProvider", "RoomTempSink"},
         "functions": {
             "bridge_client_task",
             "is_bridge_gateway",
@@ -169,6 +170,7 @@ EXPECTED_REEXPORTS = {
     "BridgeClient",
     "BridgeConfig",
     "BridgeError",
+    "BridgeRoomTemperature",
     "BridgeRuntime",
     "BridgeTelemetry",
     "BridgeTemperature",
@@ -287,7 +289,7 @@ class DcentraldBridgeSurfaceRegistryTests(unittest.TestCase):
                 self.assertTrue((REPO_ROOT / row["source"]).is_file())
 
         self.assertEqual(set(self.registry["root_reexports"]), EXPECTED_REEXPORTS)
-        self.assertEqual(len(self.registry["root_reexports"]), 29)
+        self.assertEqual(len(self.registry["root_reexports"]), 30)
         for symbol in EXPECTED_REEXPORTS:
             self.assertRegex(self.lib_rs, rf"\b{re.escape(symbol)}\b")
 
@@ -296,6 +298,7 @@ class DcentraldBridgeSurfaceRegistryTests(unittest.TestCase):
         field_sources = {
             "BridgeClient": self.sources["client"],
             "BridgeConfig": self.sources["config"],
+            "BridgeRoomTemperature": self.sources["task"],
             "BridgeRuntime": self.sources["task"],
             **{
                 name: self.sources["protocol"]
@@ -341,7 +344,7 @@ class DcentraldBridgeSurfaceRegistryTests(unittest.TestCase):
         task_source = self.sources["task"]
         expected_trait_methods = {}
         for trait, end in (
-            ("RoomTempSink", "pub struct BridgeRuntime"),
+            ("RoomTempSink", "\n}\n"),
             ("MinerStatusProvider", "pub fn read_default_gateway"),
         ):
             block = named_block(task_source, f"pub trait {trait}", end)
@@ -388,11 +391,11 @@ class DcentraldBridgeSurfaceRegistryTests(unittest.TestCase):
             self.assertEqual(actual, expected_tests)
             self.assertEqual(set(suites[suite]["tests"]), expected_tests)
 
-        self.assertEqual(sum(map(len, EXPECTED_MODULE_TESTS.values())), 54)
+        self.assertEqual(sum(map(len, EXPECTED_MODULE_TESTS.values())), 55)
         self.assertEqual(sum(map(len, expected_suites.values())), 7)
-        self.assertEqual(self.registry["module_scoped_tests"], 54)
+        self.assertEqual(self.registry["module_scoped_tests"], 55)
         self.assertEqual(self.registry["integration_tests"], 7)
-        self.assertEqual(self.registry["total_tests"], 61)
+        self.assertEqual(self.registry["total_tests"], 62)
         self.assertEqual(
             self.registry["compile_profiles"],
             [
@@ -400,10 +403,10 @@ class DcentraldBridgeSurfaceRegistryTests(unittest.TestCase):
                     "profile": "default",
                     "features": [],
                     "public_modules": 6,
-                    "root_reexports": 29,
-                    "module_scoped_tests": 54,
+                    "root_reexports": 30,
+                    "module_scoped_tests": 55,
                     "integration_tests": 7,
-                    "total_tests": 61,
+                    "total_tests": 62,
                 }
             ],
         )
@@ -531,8 +534,9 @@ class DcentraldBridgeSurfaceRegistryTests(unittest.TestCase):
             't.temperature.status == "ok"',
             "t.temperature.last_sample_age_ms <= MAX_SAMPLE_AGE_MS",
             "t.temperature.external_temperature_c.is_finite()",
-            "cfg.feed_thermal && feedback_enabled",
-            "clamp_room_temp_c10(c)",
+            ".filter(|_| cfg.feed_thermal)",
+            "!telemetry.accessories.temperature_feedback.enabled",
+            "(0.0..=80.0).contains(c)",
         ):
             self.assertIn(needle, client if needle.startswith("t.temperature") else task)
 

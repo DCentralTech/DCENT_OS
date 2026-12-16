@@ -15,6 +15,7 @@ import stat
 import sys
 
 TARGETS = {
+    "am1-s9",
     "am1-s9i",
     "am1-s9j",
     "am2-s17p",
@@ -22,6 +23,11 @@ TARGETS = {
     "am2-t17",
     "am2-t17plus",
     "am2-s19pro",
+    "am2-s19",
+    "am2-t19",
+    "am2-s19a",
+    "am2-s19plus",
+    "am2-s19j",
 }
 COMMON_SERVICES = {
     "S01syslogd",

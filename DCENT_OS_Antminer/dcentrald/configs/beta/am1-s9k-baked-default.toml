@@ -2,7 +2,7 @@
 # D-Central Technologies — v0.5.0 Default
 #
 # This is the DEFAULT config baked into the firmware.
-# It is tuned as the clean-image AM1/S9 onboarding baseline: mining disabled,
+# It is tuned as the clean-image AM1/S9 onboarding baseline: mining awaits an owner pool,
 # quiet thermal defaults, and native-first runtime behavior.
 # To customize, copy to /data/dcentrald.toml (persistent storage)
 # and modify there. /data/ survives firmware updates.
@@ -14,13 +14,14 @@ hostname = "dcentos-s9k"
 log_level = "info"
 
 [pool]
+protocol = "sv1"
 url = ""
 worker = ""
 password = "d=1"
 
 [mining]
 model = "s9k"
-enabled = false
+enabled = true
 frequency_mhz = 100
 voltage_mv = 8500
 suggest_difficulty = 8192

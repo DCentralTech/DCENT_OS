@@ -114,6 +114,17 @@ case "$1" in
         [ -f "$FLAG" ] && exit 0
         rm -f "$FAIL_FLAG"
 
+        # A7 grants belong to the signed dcentrald owner. A persisted legacy
+        # compatibility flag cannot transfer an S9 grant to bosminer.
+        case "$(cat /etc/dcentos-version 2>/dev/null)" in
+            0.11.0|0.11.0-*|0.11.0+*)
+                echo "  [SKIP] S15pic_boot: native mining owner handles PIC startup"
+                # S82 uses this marker to stop waiting without claiming PIC init.
+                mark_failure
+                exit 0
+                ;;
+        esac
+
         if ! bosminer_pic_bootstrap_enabled; then
             echo "  [SKIP] S15pic_boot: legacy PIC compatibility bootstrap disabled"
             mark_success

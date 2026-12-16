@@ -1,5 +1,5 @@
 # Exact AM2 s19 / NBS1902 BM1398 native defaults.
-# Configure a pool and press Start; mining and autotuning start disabled.
+# Mining waits for your pool and worker. Autotuning requires a separate opt-in.
 # Operating point comes from this model's own held stock levels.json.
 # Signed image/route, decoded exact EEPROM names on every connected slot,
 # PIC1704 app0x89, APW12 version0x71, observed GPIO/FPGA/clock identity,
@@ -19,7 +19,7 @@ password = "x"
 protocol = "sv1"
 
 [mining]
-enabled = false
+enabled = true
 
 voltage_mv = 13800
 

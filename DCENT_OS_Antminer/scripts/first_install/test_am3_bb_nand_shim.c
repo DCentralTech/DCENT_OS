@@ -48,7 +48,8 @@ static uid_t fixture_uid(void) { return 0; }
 
 static const char *fixture_root;
 static int descriptor_part[4096];
-static int erased, pages_written;
+static int erased, pages_written, pages_read, ecc_observations;
+static uint32_t ecc_failed, ecc_corrected;
 static char translated[4096];
 static int fault(const char *name) { return getenv("BB_FAULT") && !strcmp(getenv("BB_FAULT"),name); }
 static const char *map_path(const char *path) {
@@ -88,6 +89,18 @@ static int fixture_stat(int fd,struct stat *st) {
 static int fixture_ioctl(int fd,unsigned long request,void *arg) {
     if(fd>=4096 || !descriptor_part[fd]) { errno=ENOTTY; return -1; }
     unsigned part=(unsigned)descriptor_part[fd]-1;
+    if(request==ECCGETSTATS) {
+        ecc_observations++;
+        if((fault("ecc-stats-before") && ecc_observations==1) ||
+           (fault("ecc-stats-after") && ecc_observations==2)) { errno=EIO; return -1; }
+        if(erased && ((fault("ecc-readback-stats-before") && ecc_observations%2==1) ||
+                       (fault("ecc-readback-stats-after") && ecc_observations%2==0))) {
+            errno=EIO; return -1;
+        }
+        struct mtd_ecc_stats *stats=arg;
+        memset(stats,0,sizeof(*stats)); stats->failed=ecc_failed; stats->corrected=ecc_corrected;
+        return 0;
+    }
     if(request==MEMGETINFO) {
         struct mtd_info_user *info=arg;
         memset(info,0,sizeof(*info)); info->type=MTD_NANDFLASH;
@@ -121,6 +134,15 @@ static ssize_t fixture_pwrite(int fd,const void *buf,size_t size,off_t offset) {
 }
 static ssize_t fixture_pread(int fd,void *buf,size_t size,off_t offset) {
     ssize_t got=pread(fd,buf,size,offset);
+    if(got>0 && fd<4096 && descriptor_part[fd]) {
+        pages_read++;
+        if(fault("ecc-corrected")) ecc_corrected++;
+        if((fault("ecc-before") && !erased && pages_read==1) ||
+           (fault("ecc-late") && !erased && pages_read==64) ||
+           (fault("ecc-readback") && erased) ||
+           (fault("ecc-readback-last") && erased && offset==(off_t)parts[descriptor_part[fd]-1].size-PAGE) ||
+           (fault("ecc-readback-tail") && erased && offset==PAGE) || fault("ecc-wrap")) ecc_failed++;
+    }
     if(got>0 && fd<4096 && descriptor_part[fd] && erased) {
         if(fault("readback") && !offset) ((unsigned char *)buf)[0]^=1;
         if(fault("tail") && offset==ERASE) ((unsigned char *)buf)[0]=0;
@@ -137,5 +159,6 @@ static int fixture_close(int fd) {
 int main(int argc,char **argv) {
     fixture_root=getenv("BB_FIXTURE_ROOT");
     if(!fixture_root || !*fixture_root) return 65;
+    if(fault("ecc-wrap")) ecc_failed=UINT32_MAX;
     return bb_production_main(argc,argv);
 }

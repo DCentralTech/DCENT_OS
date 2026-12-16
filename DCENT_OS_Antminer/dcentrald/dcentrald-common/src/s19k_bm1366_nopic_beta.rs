@@ -47,8 +47,11 @@ pub const S19K_BM1366_VOLTAGE_ADJUST_STEP: u16 = 10;
 /// CtrlBoard LM75A indices from HashSource PT configs (G2).
 pub const S19K_CTRLBOARD_LM75_ADDRS: [u8; 2] = [0, 4];
 /// Amlogic PWR_EN number. am3-s19k / Braiins S19k Pro SafeOff is sysfs **1**
-/// (T6: `0=ON`, `1=OFF`). S21-class NoPic SafeOff=0 is a **different**
-/// board_target — do not copy it here. See [`crate::s19k_am3_gpio437`].
+/// (T6: `0=ON`, `1=OFF`). The exact S21 boards join the same 0=ON / 1=OFF
+/// software mapping (two-vendor authority, commit `da26d87a0`); the pre-R13
+/// "S21-class NoPic SafeOff=0" reading is retired. Polarity stays
+/// board_target-scoped evidence — do not copy levels without each board's
+/// own trace. See [`crate::s19k_am3_gpio437`].
 pub const S19K_GPIO_PWR_EN: u32 = 437;
 pub const S19K_GPIO_PWR_EN_SAFE_OFF_VALUE: u8 = crate::s19k_am3_gpio437::S19K_AM3_GPIO437_VALUE_OFF;
 pub const S19K_HAS_PIC: bool = false;
@@ -127,7 +130,6 @@ pub enum S19kBm1366NopicAdmitError {
         observed: String,
     },
     AsicProtocolMismatch,
-    MiningDefaultMustStayOff,
     WorkEngineMustBeSerial,
 }
 
@@ -184,9 +186,6 @@ impl fmt::Display for S19kBm1366NopicAdmitError {
             Self::AsicProtocolMismatch => {
                 write!(f, "S19k NoPic admit: asic_protocol must be BM1366")
             }
-            Self::MiningDefaultMustStayOff => {
-                write!(f, "S19k NoPic admit: mining_default_enabled must stay false")
-            }
             Self::WorkEngineMustBeSerial => {
                 write!(
                     f,
@@ -232,9 +231,6 @@ pub fn admit_s19k_am3_board_desc(desc: &BoardDesc) -> Result<(), S19kBm1366Nopic
     }
     if desc.asic_protocol != AsicProtocolIdentity::Bm1366 {
         return Err(S19kBm1366NopicAdmitError::AsicProtocolMismatch);
-    }
-    if desc.mining_default_enabled {
-        return Err(S19kBm1366NopicAdmitError::MiningDefaultMustStayOff);
     }
     if desc.work_engine != WorkEngineKind::SerialWork {
         return Err(S19kBm1366NopicAdmitError::WorkEngineMustBeSerial);
@@ -579,7 +575,7 @@ mod tests {
         assert_eq!(desc.asic_protocol, AsicProtocolIdentity::Bm1366);
         assert_eq!(desc.voltage_controller, VoltageControllerClass::NoPic);
         assert_eq!(desc.work_engine, WorkEngineKind::SerialWork);
-        assert!(!desc.mining_default_enabled);
+        assert!(desc.mining_default_enabled);
         assert!(!matches!(
             desc.voltage_controller,
             VoltageControllerClass::DsPic33Ep
@@ -685,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn g6_mining_default_off_autotune_default_on_in_s19k_toml() {
+    fn g6_mining_and_autotune_defaults_in_s19k_toml() {
         assert!(S19K_TOML.contains("[mining]"));
         assert!(S19K_TOML.contains("enabled = false"));
         assert!(S19K_TOML.contains("[autotuner]"));
@@ -697,14 +693,15 @@ mod tests {
         let autotuner = S19K_TOML
             .split("[autotuner]")
             .nth(1)
-            .expect("autotuner section");
-        // C3a flip (operator decision 2026-09-01): autotune config is default-ON
-        // everywhere; the s19k honesty marker pins that this stays a config
-        // posture, not a tuning claim (no tuner runtime on this lane).
-        assert!(autotuner.contains("enabled = true"));
+            .expect("autotuner section")
+            .split("\n[")
+            .next()
+            .expect("autotuner settings");
+        // D19 applies to the autotuner section independently of mining.
+        assert!(autotuner.lines().any(|line| line.trim() == "enabled = false"));
         assert!(autotuner.contains("no tuner runtime yet"));
         assert!(autotuner.contains("posture, not a tuning claim"));
-        assert!(!BoardDesc::am3_s19kpro().public_beta_install());
+        assert!(BoardDesc::am3_s19kpro().public_beta_install());
     }
 
     #[test]
@@ -832,10 +829,12 @@ mod tests {
         let overlay_at = OVERLAY
             .split("[autotuner]")
             .nth(1)
-            .expect("overlay autotuner");
-        // C3a flip: default-ON with the refuse-never-tune-blind safety contract
-        // carried in the same comment block.
-        assert!(overlay_at.contains("enabled = true"));
+            .expect("overlay autotuner")
+            .split("\n[")
+            .next()
+            .expect("overlay autotuner settings");
+        // D19 applies to the autotuner section independently of mining.
+        assert!(overlay_at.lines().any(|line| line.trim() == "enabled = false"));
         assert!(overlay_at.contains("to tune blind"));
         assert!(TMP_TRIAL.contains("dcentrald_s19k_tmp_deploy.sh"));
         assert!(TMP_TRIAL.contains("exec \"$SCRIPT_DIR/dcentrald_s19k_tmp_deploy.sh\" \"$@\""));

@@ -28,6 +28,12 @@ OWNERS = {
 TEST_CHILD = HAL + "platform/stock_bm1391_pic_tests.rs"
 TEST_PARENT = HAL + "platform/stock_bm1391_pic.rs"
 TEST_REGISTRATION = '#[cfg(test)]\n#[path = "stock_bm1391_pic_tests.rs"]\nmod tests;'
+EEPROM_TEST_CHILD = HAL + "b2_hydro_linux_eeprom_tests.rs"
+EEPROM_TEST_PARENT = HAL + "i2c.rs"
+EEPROM_TEST_MOD = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+i2c_service_deadline_tests\s*\{")
+EEPROM_TEST_INCLUDE = re.compile(
+    r'#\s*\[\s*cfg\s*\(\s*feature\s*=\s*"sim-hal"\s*\)\s*\]\s*include!\s*\(\s*"b2_hydro_linux_eeprom_tests\.rs"\s*\)\s*;'
+)
 CALL = re.compile(r"\.\s*transaction\s*\(")
 IMPL_HEADERS = {
     "Nbp1901PicService": r"\bimpl\s+Nbp1901PicService\s*\{",
@@ -44,6 +50,23 @@ def private_test_child(sources: dict[str, str]) -> bool:
                for m in re.finditer(re.escape(TEST_REGISTRATION), parent))
 
 
+def private_eeprom_test_include(sources: dict[str, str]) -> bool:
+    parent = sources.get(EEPROM_TEST_PARENT, "")
+    masked = mask_rust(parent)
+    spans = [
+        (m.start(), match_brace_span(masked, m.end() - 1))
+        for m in EEPROM_TEST_MOD.finditer(masked)
+    ]
+    if not spans:
+        return False
+    for m in EEPROM_TEST_INCLUDE.finditer(parent):
+        # Verify the include! macro itself is unmasked (not inside a comment or
+        # string literal) and sits inside #[cfg(test)] mod i2c_service_deadline_tests.
+        if in_spans(m.start(), spans) and "include!" in masked[m.start():m.end()]:
+            return True
+    return False
+
+
 def violations(sources: dict[str, str]) -> list[str]:
     failures = []
     for path, text in sorted(sources.items()):
@@ -53,6 +76,9 @@ def violations(sources: dict[str, str]) -> list[str]:
             continue
         if path == TEST_CHILD and private_test_child(sources):
             # This exact private child is absent from production compilation.
+            continue
+        if path == EEPROM_TEST_CHILD and private_eeprom_test_include(sources):
+            # Included solely inside #[cfg(test)] mod i2c_service_deadline_tests.
             continue
         masked = mask_rust(text)
         spans = []
@@ -105,6 +131,10 @@ def self_test(sources: dict[str, str]) -> None:
             sources[TEST_PARENT].replace(TEST_REGISTRATION,
                 "/*" + TEST_REGISTRATION + "*/\n" +
                 '#[path = "stock_bm1391_pic_tests.rs"]\nmod tests;', 1)),
+        "eeprom-child-lost-test-cfg": (EEPROM_TEST_PARENT,
+            sources[EEPROM_TEST_PARENT].replace(
+                "#[cfg(test)]\nmod i2c_service_deadline_tests {",
+                "mod i2c_service_deadline_tests {", 1)),
         "foreign-generic-impl-in-known-file": (path, original +
             "\nimpl Foreign<Nbp1901PicService> { fn bad(&self) { self.transaction(0, vec![]); } }\n"),
     }

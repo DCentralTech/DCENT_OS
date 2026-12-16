@@ -271,6 +271,23 @@ impl<T: Bm1398RuntimeIo> Bm1398Runtime<T> {
         &self.io
     }
 
+    /// This run's certified per-chain census: `(chain, chips)` for every
+    /// chain whose fresh CRC-checked GetAddress window certified exactly the
+    /// expected address plan (`certify_chain`). Empty before a successful
+    /// `start()`; this is measured coverage, never the configured geometry.
+    pub fn certified_coverage(&self) -> Vec<(u8, u16)> {
+        self.coverage
+            .iter()
+            .map(|(chain, certificate)| {
+                (
+                    *chain,
+                    u16::try_from(certificate.addresses().len())
+                        .expect("certified coverage is bounded by the 256-address plan"),
+                )
+            })
+            .collect()
+    }
+
     async fn complete(&mut self, action: Bm1398RuntimeAction) -> Result<(), String> {
         match self.io.execute(&action).await? {
             Bm1398RuntimeReply::Complete => Ok(()),
@@ -560,7 +577,16 @@ impl<T: Bm1398RuntimeIo> Bm1398Runtime<T> {
                 Bm1398RuntimeReply::RegisterValue(observed) if observed == value => {}
                 _ => return Err("BM1398 baud transition register readback mismatch".into()),
             }
-            self.write_reg(chain, 0x14, 0).await?;
+            let ticket_mask = crate::ticket_mask::ticket_mask_from_difficulty(
+                crate::ticket_mask::TicketMaskEncoding::BitReversed,
+                crate::ticket_mask::BM1398_DEFAULT_TICKET_DIFFICULTY,
+            );
+            self.write_reg(
+                chain,
+                crate::ticket_mask::TICKET_MASK_REG_BM1397PLUS,
+                ticket_mask,
+            )
+            .await?;
             self.complete(Bm1398RuntimeAction::CheckHealth).await?;
         }
         Ok(())

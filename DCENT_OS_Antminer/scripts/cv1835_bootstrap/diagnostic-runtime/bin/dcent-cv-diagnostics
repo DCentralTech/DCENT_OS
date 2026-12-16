@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Read-only diagnostics, usable without Python or stock miner processes.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+printf '%s\n' 'dcent-cv-diagnostics: begin'
+printf '%s\n' 'scope=read-only recovery diagnostics; mining unqualified'
+printf '\n%s\n' '[kernel]'
+uname -a
+printf '\n%s\n' '[device tree model]'
+if [ -r /sys/firmware/devicetree/base/model ]; then
+    cat /sys/firmware/devicetree/base/model
+    printf '\n'
+else
+    printf '%s\n' 'unavailable'
+fi
+printf '\n%s\n' '[kernel partition map]'
+cat /proc/partitions
+printf '\n%s\n' '[memory]'
+cat /proc/meminfo
+printf '\n%s\n' '[mounts]'
+cat /proc/mounts
+printf '\n%s\n' '[watchdog status]'
+/run/dcentos/runtime/bin/dcent-cv-watchdog-status
+printf '%s\n' 'dcent-cv-diagnostics: complete'

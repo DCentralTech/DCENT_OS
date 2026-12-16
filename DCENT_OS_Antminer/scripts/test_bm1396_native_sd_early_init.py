@@ -24,7 +24,8 @@ DATA_UUID = "cc62df83-522e-43c1-89ac-ed13c4edc30a"
 class Bm1396EarlyInitTests(unittest.TestCase):
     TARGET = "am2-s17e"
 
-    def execute(self, root, *, wrong_uuid=False, fail_mount=False, writable_root=False):
+    def execute(self, root, *, wrong_uuid=False, fail_mount=False, writable_root=False,
+                seed_states=(), seed_refusal=False):
         for relative in ("etc/dcentos", "dev", "proc/sys/kernel/random", "sys/class/tty/ttyPS0",
                          "sys/class/watchdog/watchdog0", "tmp", "run", "data", "root", "bin"):
             (root / relative).mkdir(parents=True, exist_ok=True)
@@ -60,6 +61,16 @@ class Bm1396EarlyInitTests(unittest.TestCase):
             path = root / "bin" / name
             path.write_text(text)
             path.chmod(0o755)
+        seed_tool = root / "usr/sbin/seed-entropy"
+        seed_tool.parent.mkdir(parents=True)
+        seed_tool.write_text('#!/bin/sh\nprintf "seed-entropy %s\\n" "$*" >> "$TEST_TRACE"\n'
+                             '[ "$TEST_SEED_REFUSAL" != 1 ]\n')
+        seed_tool.chmod(0o755)
+        keys = root / "data/keys"
+        keys.mkdir()
+        for state in dict.fromkeys(seed_states):
+            # A dangling name must reach the helper's own refusal checks.
+            (keys / state).symlink_to("absent")
         source = (OVERLAY / "etc/dcentos-early-init.sh").read_text()
         # Longest/specific paths first; each replacement introduces only a
         # temporary prefix, so it cannot match another listed absolute prefix.
@@ -69,7 +80,8 @@ class Bm1396EarlyInitTests(unittest.TestCase):
         script = root / "early-init.sh"
         script.write_text(source)
         env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
-                   TEST_TRACE=str(root / "trace"), TEST_FAIL_MOUNT="1" if fail_mount else "0")
+                   TEST_TRACE=str(root / "trace"), TEST_FAIL_MOUNT="1" if fail_mount else "0",
+                   TEST_SEED_REFUSAL="1" if seed_refusal else "0")
         result = subprocess.run(["sh", str(script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
         trace = (root / "trace").read_text()
         return result, trace
@@ -87,23 +99,39 @@ class Bm1396EarlyInitTests(unittest.TestCase):
             self.assertNotIn("mtd", trace)
             self.assertNotIn("ubi", trace)
             self.assertNotIn("i2c", trace)
+            self.assertNotIn("seed-entropy", trace)
             self.assertTrue((root / "data/dcent").is_dir())
+
+    def test_pending_seed_without_public_name_reaches_reconciler_once(self):
+        for state in ("random-seed", ".random-seed.consumed", ".random-seed.credited",
+                      ".random-seed.born", ".random-seed.born.new", ".random-seed.new"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory(prefix="bm1396-seed-") as temp:
+                root = Path(temp)
+                result, trace = self.execute(root, seed_states=(state, ".random-seed.new"),
+                                             seed_refusal=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [line for line in trace.splitlines() if line.startswith("seed-entropy ")]
+                self.assertEqual(calls, [f"seed-entropy {root}/data/keys/random-seed"])
+                self.assertIn("saved entropy reconciliation deferred", result.stderr)
+                self.assertTrue((root / "run/dcentos/bm1396-sd-data-ready").is_file())
 
     def test_wrong_uuid_or_writable_root_never_mounts_persistent_data(self):
         for parameters in ({"wrong_uuid": True}, {"writable_root": True}):
             with self.subTest(parameters=parameters), tempfile.TemporaryDirectory(prefix="bm1396-init-") as temp:
                 root = Path(temp)
-                result, trace = self.execute(root, **parameters)
+                result, trace = self.execute(root, seed_states=(".random-seed.credited",), **parameters)
                 self.assertEqual(result.returncode, 81, result.stderr)
                 self.assertNotIn("mount -t ext4", trace)
+                self.assertNotIn("seed-entropy", trace)
                 self.assertFalse((root / "run/dcentos/bm1396-sd-data-ready").exists())
 
     def test_data_mount_failure_has_no_ready_receipt_or_volatile_data_fallback(self):
         with tempfile.TemporaryDirectory(prefix="bm1396-init-") as temp:
             root = Path(temp)
-            result, trace = self.execute(root, fail_mount=True)
+            result, trace = self.execute(root, fail_mount=True, seed_states=(".random-seed.credited",))
             self.assertEqual(result.returncode, 82, result.stderr)
             self.assertNotIn("mount --bind", trace)
+            self.assertNotIn("seed-entropy", trace)
             self.assertFalse((root / "run/dcentos/bm1396-sd-data-ready").exists())
             self.assertFalse((root / "data/dcent").exists())
 

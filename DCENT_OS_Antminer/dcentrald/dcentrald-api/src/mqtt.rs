@@ -4,8 +4,8 @@
 //! Home Assistant, Node-RED, Grafana, or any MQTT consumer.
 //!
 //! On connect, sends HA MQTT discovery configs so the miner appears
-//! automatically as sensor entities (hashrate, temp, power, fan) and
-//! a climate entity (space heater mode) in Home Assistant.
+//! automatically as read-only sensor entities for hashrate, temperature,
+//! power, and cooling in Home Assistant.
 //!
 //! Home Assistant MQTT auto-discovery is available when the MQTT publisher is
 //! enabled.
@@ -14,7 +14,7 @@
 //!   [mqtt]
 //!   enabled = true
 //!   broker = "mqtt://203.0.113.100:1883"
-//!   topic_prefix = "dcentrald"
+//!   topic_prefix = ""  # automatic dcentrald/<device-mac>
 //!   discovery = true
 
 use dcentrald_stratum::pool_api::sanitize_pool_url;
@@ -414,248 +414,262 @@ pub fn build_publisher_mqtt_options(
     mqttoptions
 }
 
-/// Run the MQTT publisher until shutdown.
-///
-/// Subscribes to the stats broadcast channel (same data as WebSocket)
-/// and publishes to the MQTT broker at the configured interval.
+/// Live broker state for the daemon's single MQTT notification publisher.
+#[derive(Clone, Debug, Default)]
+pub struct MqttRuntimeStatus {
+    pub phase: &'static str,
+    pub error: Option<String>,
+    pub active_broker: Option<String>,
+    pub active_prefix: Option<String>,
+    pub last_broker_ack_ms: Option<u64>,
+}
+
+static MQTT_RUNTIME_STATUS: std::sync::Mutex<Option<MqttRuntimeStatus>> =
+    std::sync::Mutex::new(None);
+
+pub fn mqtt_runtime_status() -> Option<MqttRuntimeStatus> {
+    MQTT_RUNTIME_STATUS.lock().ok()?.clone()
+}
+
+fn update_mqtt_runtime_status(update: impl FnOnce(&mut Option<MqttRuntimeStatus>)) {
+    if let Ok(mut status) = MQTT_RUNTIME_STATUS.lock() {
+        update(&mut status);
+    }
+}
+
+struct PublisherStatusGuard;
+
+impl Drop for PublisherStatusGuard {
+    fn drop(&mut self) {
+        update_mqtt_runtime_status(|status| *status = None);
+    }
+}
+
+pub fn validate_publish_interval(seconds: u16) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=3600).contains(&seconds),
+        "MQTT publish interval must be between 1 and 3600 seconds"
+    );
+    Ok(())
+}
+
+fn publisher_mac_id(mac: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(!mac.is_empty(), "MQTT unavailable: cannot read the eth0 MAC address");
+    let valid_shape = if mac.contains(':') {
+        mac.len() == 17 && mac.split(':').all(|octet| octet.len() == 2)
+    } else {
+        mac.len() == 12
+    };
+    let mac = mac.replace(':', "").to_ascii_lowercase();
+    anyhow::ensure!(
+        valid_shape && mac.len() == 12
+            && mac.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && mac != "000000000000"
+            && mac != "ffffffffffff",
+        "MQTT unavailable: eth0 must have a valid device MAC address"
+    );
+    Ok(mac)
+}
+
+fn publisher_topic_prefix(configured: &str, mac_id: &str) -> anyhow::Result<String> {
+    let configured = configured.trim().trim_matches('/');
+    anyhow::ensure!(
+        !configured.contains(['+', '#', '\0']),
+        "MQTT topic prefix must be a literal topic without wildcards"
+    );
+    Ok(if configured.is_empty() {
+        format!("dcentrald/{mac_id}")
+    } else {
+        configured.to_owned()
+    })
+}
+
+fn configure_broker_transport(
+    options: &mut MqttOptions,
+    config: &MqttPublisherConfig,
+) -> anyhow::Result<()> {
+    apply_mqtt_tls_transport(options, &config.broker)?;
+    match (
+        config.username.as_deref().filter(|user| !user.is_empty()),
+        config.password.as_deref().filter(|pass| !pass.is_empty()),
+    ) {
+        (Some(user), Some(pass)) => { options.set_credentials(user, pass); }
+        (None, None) => {}
+        _ => anyhow::bail!("MQTT username and password must both be set"),
+    }
+    Ok(())
+}
+
+/// Run the MQTT publisher until shutdown. Dropping its transport invokes the
+/// broker's retained offline will, including during a blocked or failed poll.
 pub async fn run_publisher(
     config: MqttPublisherConfig,
     mut stats_rx: broadcast::Receiver<String>,
     mac: String,
     shutdown: CancellationToken,
-    command_sink: Option<Arc<dyn MqttCommandSink>>,
+    _command_sink: Option<Arc<dyn MqttCommandSink>>,
 ) -> anyhow::Result<()> {
-    // P2-7 (Omega): per-entity HA command topics for the optional command
-    // subscriber. The subscriber only activates when `command_sink` is `Some`
-    // (the daemon supplies the validated-setter sink); every commanded value is
-    // clamped by that sink, never applied raw.
-    let command_topics = CommandTopics::new(&config.topic_prefix);
-
-    // Parse broker URL
-    let (host, port) = parse_broker_url(&config.broker)?;
-
-    // MQTT-4: the broker URL can carry inline `user:pass@host` credentials. Never
-    // emit it verbatim to any log line or error message — mask it through the same
-    // credential-stripping helper the pool surfaces use, so a `mqtts://user:pass@`
-    // URL is logged/reported as `mqtts://host:port` only.
-    let broker_display = sanitize_pool_url(&config.broker);
-
-    // Build MQTT client options (incl. the retained `offline` LastWill on the
-    // availability topic — see `build_publisher_mqtt_options`).
-    let mac_short = mac.replace(':', "");
-    let mac_last6 = &mac_short[mac_short.len().saturating_sub(6)..];
-    let client_id = format!("dcentrald_{}", mac_last6);
-
-    let mut mqttoptions =
-        build_publisher_mqtt_options(&client_id, &host, port, &config.topic_prefix);
-
-    // MQTT-TLS-DOWNGRADE-1: mqtts:// demands TLS. Default builds (mqtt-tls
-    // feature OFF) refuse rather than silently sending credentials in the clear.
-    apply_mqtt_tls_transport(&mut mqttoptions, &config.broker)?;
-
-    // Auth
-    if let (Some(user), Some(pass)) = (&config.username, &config.password) {
-        mqttoptions.set_credentials(user, pass);
-    }
-
-    let (client, mut eventloop) = AsyncClient::new(mqttoptions, 64);
-
-    tracing::info!(
-        broker = %broker_display,
-        prefix = %config.topic_prefix,
-        discovery = config.discovery,
-        interval_s = config.publish_interval_s,
-        client_id = %client_id,
-        "MQTT publisher connecting"
-    );
-
-    // Latest stats payload, shared between the main publish loop (writer) and
-    // the event-loop task (reader — the on-connect plan replays it after a
-    // reconnect so HA entities show a value immediately, not "unknown").
-    let (last_state_tx, last_state_rx) = watch::channel::<Option<String>>(None);
-
-    // Whether a validated-setter command sink is wired (default-OFF: `None`
-    // for transient/proxy bring-ups, so no command surface is opened).
-    // RELEASE images also refuse the command subscriber unless a mint token
-    // is present (MCP/MQTT/gRPC write-lock; same files `mcp_server.py --mint-token`
-    // writes).
-    let commands_enabled = mqtt_commands_admitted(
-        command_sink.is_some(),
-        crate::auth::is_release_image(),
-        mqtt_command_token_is_present(),
-    );
-    let command_sink = if commands_enabled { command_sink } else { None };
-
-    // Spawn the event loop processor (handles MQTT protocol, reconnects). It
-    // owns the per-connection bring-up: EVERY ConnAck (initial connect AND
-    // every rumqttc auto-reconnect) replays the on-connect plan — command
-    // subscribes + retained discovery + availability + latest state. Without
-    // the replay, `clean_session=true` means a broker restart/network blip
-    // silently kills the fan/watts/climate command entities while state keeps
-    // flowing. When a command sink is present it ALSO dispatches inbound HA
-    // command publishes (fan PWM / target watts / target temp) through the
-    // sink's clamped setters and echoes the APPLIED (clamped) value back to
-    // the entity's state topic, so Home Assistant reflects what was actually
-    // applied (e.g. a fan PWM 100 request shows 30 on a home unit) — never the
-    // raw request.
-    let el_shutdown = shutdown.clone();
-    let el_sink = command_sink.clone();
-    let el_topics = command_topics.clone();
-    let el_client = client.clone();
-    let el_prefix = config.topic_prefix.clone();
-    let el_mac_id = mac_last6.to_string();
-    let el_discovery = config.discovery;
-    let el_device = config.device.clone();
-    tokio::spawn(async move {
-        loop {
-            if el_shutdown.is_cancelled() {
-                break;
+    let mac_id = match publisher_mac_id(&mac) {
+        Ok(id) => id,
+        Err(error) => {
+            // Identity is captured when the stack starts. Keep its diagnosis
+            // visible until disable/restart and never create a broker transport.
+            if !shutdown.is_cancelled() {
+                let _status_guard = PublisherStatusGuard;
+                update_mqtt_runtime_status(|status| *status = Some(MqttRuntimeStatus {
+                    phase: "unavailable",
+                    error: Some(format!("{error}. Check eth0 and restart dcentrald.")),
+                    ..Default::default()
+                }));
+                shutdown.cancelled().await;
             }
+            return Err(error);
+        }
+    };
+    let (host, port) = parse_broker_url(&config.broker)?;
+    validate_publish_interval(config.publish_interval_s)?;
+    let prefix = publisher_topic_prefix(&config.topic_prefix, &mac_id)?;
+    let client_id = format!("dcentrald_{mac_id}");
+    let mut options = build_publisher_mqtt_options(&client_id, &host, port, &prefix);
+    configure_broker_transport(&mut options, &config)?;
+
+    let _status_guard = PublisherStatusGuard;
+    update_mqtt_runtime_status(|status| {
+        *status = Some(MqttRuntimeStatus {
+            phase: "connecting",
+            error: None,
+            active_broker: Some(config.broker.clone()),
+            active_prefix: Some(prefix.clone()),
+            last_broker_ack_ms: None,
+        })
+    });
+    let (client, mut eventloop) = AsyncClient::new(options, 64);
+    let (connection_tx, mut connection_rx) = watch::channel(false);
+
+    let poll_broker = async {
+        loop {
             match eventloop.poll().await {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    let last_state = last_state_rx.borrow().clone();
-                    let plan = build_on_connect_plan(
-                        &el_prefix,
-                        &el_mac_id,
-                        el_discovery,
-                        commands_enabled,
-                        &el_device,
-                        last_state.as_deref(),
-                    );
-                    let op_count = plan.len();
-                    for op in plan {
-                        let result = match &op {
-                            MqttConnectOp::Subscribe { topic, qos } => {
-                                el_client.subscribe(topic.as_str(), *qos).await
-                            }
-                            MqttConnectOp::Publish {
-                                topic,
-                                payload,
-                                retain,
-                                qos,
-                            } => {
-                                el_client
-                                    .publish(
-                                        topic.as_str(),
-                                        *qos,
-                                        *retain,
-                                        payload.clone().into_bytes(),
-                                    )
-                                    .await
-                            }
-                        };
-                        if let Err(e) = result {
-                            tracing::warn!(error = %e, op = ?op, "MQTT on-connect plan op failed");
+                    update_mqtt_runtime_status(|status| {
+                        if let Some(status) = status {
+                            status.phase = "connected";
                         }
-                    }
-                    tracing::info!(
-                        ops = op_count,
-                        discovery = el_discovery,
-                        commands_enabled,
-                        "MQTT connected — (re)subscribed command topics and (re)published HA discovery/availability/state"
-                    );
+                    });
+                    connection_tx.send_replace(true);
                 }
-                Ok(Event::Incoming(Packet::Publish(publish))) => {
-                    let Some(ref sink) = el_sink else { continue };
-                    // MQTT-RETAINED-CMD-1: ignore RETAINED command messages. A
-                    // retained value on a */set topic is redelivered on every
-                    // (re)subscribe, so acting on it would re-apply a stale
-                    // (possibly broker-injected) setpoint on each reconnect and
-                    // fight live local control. Only live operator publishes drive
-                    // the clamped setters.
-                    if publish.retain {
-                        tracing::debug!(topic = %publish.topic, "ignoring retained MQTT command message");
-                        continue;
-                    }
-                    let Some(command) = parse_command(&el_topics, &publish.topic, &publish.payload)
-                    else {
-                        continue;
-                    };
-                    if let Some((state_topic, applied)) =
-                        apply_command(sink.as_ref(), &el_topics, command).await
-                    {
-                        // Retained so HA shows the applied setpoint after restart.
-                        let _ = el_client
-                            .publish(&state_topic, QoS::AtLeastOnce, true, applied.into_bytes())
-                            .await;
-                    }
+                Ok(Event::Incoming(Packet::PubAck(_))) => {
+                    update_mqtt_runtime_status(|status| {
+                        if let Some(status) = status {
+                            status.last_broker_ack_ms = Some(unique_suffix());
+                        }
+                    });
                 }
-                Ok(_notification) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "MQTT eventloop error — reconnecting in 5s");
+                Err(error) => {
+                    update_mqtt_runtime_status(|status| {
+                        if let Some(status) = status {
+                            status.phase = "retrying";
+                        }
+                    });
+                    connection_tx.send_replace(false);
+                    tracing::warn!(%error, "MQTT broker connection lost or refused");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
+                Ok(_) => {}
             }
         }
-    });
+    };
 
-    // Subscribes + HA discovery + availability now run per-ConnAck in the
-    // event-loop task above (the on-connect plan), so a broker reconnect
-    // restores the command entities instead of silently killing them.
-    if commands_enabled {
-        tracing::info!(
-            "MQTT command subscriber active — Home Assistant can set fan PWM / target watts / \
-             target temp; every setpoint is clamped to the safety envelope (home fan PWM ≤ 30)"
-        );
-    }
-    if config.discovery {
-        tracing::info!("Home Assistant MQTT auto-discovery enabled — miner will appear in HA automatically on connect");
-    }
-
-    // Main publish loop
-    let interval = Duration::from_secs(config.publish_interval_s as u64);
-    let state_topic = state_topic(&config.topic_prefix);
-    let mut publish_timer = tokio::time::interval(interval);
-
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => {
-                tracing::info!("MQTT publisher shutting down");
-                // Publish offline availability (the LastWill covers the
-                // non-graceful paths).
-                let avail_topic = availability_topic(&config.topic_prefix);
-                let _ = client.publish(&avail_topic, QoS::AtLeastOnce, true, AVAILABILITY_OFFLINE).await;
-                break;
-            }
-
-            // Receive new stats from the broadcast channel (same as WebSocket)
-            result = stats_rx.recv() => {
-                match result {
-                    Ok(stats_json) => {
-                        let _ = last_state_tx.send(Some(stats_json));
+    // Only this future can enqueue packets. A slow broker can block discovery
+    // without starving the poller, while periodic state coalesces to one value.
+    let publish = async {
+        let mut stats: Option<String> = None;
+        let mut timer =
+            tokio::time::interval(Duration::from_secs(u64::from(config.publish_interval_s)));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let state = state_topic(&prefix);
+        let availability = availability_topic(&prefix);
+        loop {
+            tokio::select! {
+                changed = connection_rx.changed() => {
+                    changed?;
+                    if !*connection_rx.borrow_and_update() { continue; }
+                    for topic in discovery_withdrawals(&prefix, &mac_id, config.discovery, &config.device) {
+                        client.publish(topic, QoS::AtLeastOnce, true, Vec::new()).await?;
                     }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::debug!(lagged = n, "MQTT stats receiver lagged — using latest");
+                    // Broker ACLs alone cannot authenticate a hardware command to this daemon.
+                    for op in build_on_connect_plan(&prefix, &mac_id, config.discovery, false, &config.device, stats.as_deref()) {
+                        if let MqttConnectOp::Publish { topic, payload, retain, qos } = op {
+                            client.publish(topic, qos, retain, payload.into_bytes()).await?;
+                        }
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        tracing::info!("MQTT stats channel closed — publisher stopping");
-                        break;
+                }
+                result = stats_rx.recv() => match result {
+                    Ok(value) => stats = Some(value),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {},
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                _ = timer.tick(), if *connection_rx.borrow() => {
+                    let _ = client.try_publish(&availability, QoS::AtLeastOnce, true, AVAILABILITY_ONLINE);
+                    if let Some(value) = &stats {
+                        let _ = client.try_publish(&state, QoS::AtMostOnce, false, value.as_bytes());
                     }
                 }
             }
+        }
+    };
 
-            // Publish at configured interval
-            _ = publish_timer.tick() => {
-                let stats = last_state_tx.borrow().clone();
-                if let Some(stats) = stats {
-                    match client.publish(&state_topic, QoS::AtMostOnce, false, stats.into_bytes()).await {
-                        Ok(_) => {
-                            tracing::trace!("MQTT published to {}", state_topic);
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, topic = %state_topic, "MQTT publish failed");
-                        }
-                    }
+    tokio::select! {
+        _ = shutdown.cancelled() => Ok(()),
+        _ = poll_broker => Ok(()),
+        result = publish => result,
+    }
+}
 
-                    // Also publish availability
-                    let avail_topic = availability_topic(&config.topic_prefix);
-                    let _ = client.publish(&avail_topic, QoS::AtLeastOnce, true, AVAILABILITY_ONLINE).await;
-                }
+fn discovery_withdrawals(
+    prefix: &str,
+    mac_id: &str,
+    discovery: bool,
+    device: &MqttDeviceIdentity,
+) -> Vec<String> {
+    let desired: std::collections::HashSet<_> = if discovery {
+        build_ha_discovery_entities(prefix, mac_id, false, device)
+            .into_iter()
+            .map(|entity| entity.config_topic)
+            .collect()
+    } else {
+        Default::default()
+    };
+    build_ha_discovery_entities(prefix, mac_id, true, device)
+        .into_iter()
+        .map(|entity| entity.config_topic)
+        .filter(|topic| !desired.contains(topic))
+        .collect()
+}
+
+/// Retire this device's discovery records on a disabled or replaced broker.
+/// A dedicated connection makes every PUBACK attributable to a tombstone.
+pub async fn withdraw_device_discovery(config: &MqttPublisherConfig, mac: &str) -> anyhow::Result<()> {
+    let (host, port) = parse_broker_url(&config.broker)?;
+    let mac_id = publisher_mac_id(mac)?;
+    let prefix = publisher_topic_prefix(&config.topic_prefix, &mac_id)?;
+    let topics = discovery_withdrawals(&prefix, &mac_id, false, &config.device);
+    let count = topics.len();
+    let mut options = MqttOptions::new(format!("dcent_clear_{mac_id}"), host, port);
+    options.set_keep_alive(Duration::from_secs(10));
+    configure_broker_transport(&mut options, config)?;
+    let (client, mut eventloop) = AsyncClient::new(options, count.max(1));
+    for topic in topics {
+        client.try_publish(topic, QoS::AtLeastOnce, true, Vec::new())?;
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut remaining = count;
+        while remaining > 0 {
+            if matches!(eventloop.poll().await?, Event::Incoming(Packet::PubAck(_))) {
+                remaining -= 1;
             }
         }
-    }
-
-    Ok(())
+        Ok(())
+    }).await.map_err(|_| anyhow::anyhow!("MQTT discovery removal acknowledgement timed out"))?
 }
 
 /// Attempt a one-shot MQTT connection test.
@@ -670,31 +684,18 @@ pub async fn test_connection(config: &MqttPublisherConfig) -> anyhow::Result<Str
     mqttoptions.set_clean_session(true);
     // MQTT-TLS-DOWNGRADE-1: same fail-closed posture as run_publisher — never
     // probe an mqtts:// broker over plaintext with credentials attached.
-    apply_mqtt_tls_transport(&mut mqttoptions, &config.broker)?;
-
-    if let (Some(user), Some(pass)) = (&config.username, &config.password) {
-        mqttoptions.set_credentials(user, pass);
-    }
+    configure_broker_transport(&mut mqttoptions, config)?;
 
     let (_client, mut eventloop) = AsyncClient::new(mqttoptions, 8);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-
-    while tokio::time::Instant::now() < deadline {
-        let timeout = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(Duration::from_millis(500));
-
-        match tokio::time::timeout(timeout, eventloop.poll()).await {
-            Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => return Ok(client_id),
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Err(anyhow::anyhow!("{}", error)),
-            Err(_) => {}
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(eventloop.poll().await?, Event::Incoming(Packet::ConnAck(_))) {
+                return Ok(client_id);
+            }
         }
-    }
-
-    Err(anyhow::anyhow!(
-        "timed out waiting for MQTT broker connection acknowledgement"
-    ))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for MQTT broker connection acknowledgement"))?
 }
 
 /// One Home Assistant MQTT discovery message: the retained `config` topic plus
@@ -1050,25 +1051,73 @@ pub fn build_ha_discovery_entities(
 
 /// Parse a broker URL like "mqtt://host:port" into (host, port).
 pub fn parse_broker_url(url: &str) -> anyhow::Result<(String, u16)> {
-    let url = url
-        .trim_start_matches("mqtt://")
-        .trim_start_matches("mqtts://")
-        .trim_start_matches("tcp://")
-        .trim_start_matches("ssl://")
-        .trim_start_matches("tls://");
-
-    if let Some((host, port_str)) = url.rsplit_once(':') {
-        if host.trim().is_empty() {
-            return Err(anyhow::anyhow!("broker hostname is required"));
+    let url = url.trim();
+    let tls = broker_url_requires_tls(url);
+    let authority = match url.split_once("://") {
+        Some((scheme, authority)) => {
+            anyhow::ensure!(
+                tls || scheme.eq_ignore_ascii_case("mqtt") || scheme.eq_ignore_ascii_case("tcp"),
+                "unsupported MQTT broker scheme"
+            );
+            authority
         }
-        let port: u16 = port_str.parse().unwrap_or(1883);
-        Ok((host.to_string(), port))
+        None => url,
+    };
+    anyhow::ensure!(
+        !authority.contains('@'),
+        "MQTT broker address must omit inline credentials"
+    );
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (address, suffix) = bracketed
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("invalid MQTT broker IPv6 address"))?;
+        let address = address
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| anyhow::anyhow!("invalid MQTT broker IPv6 address"))?;
+        anyhow::ensure!(
+            suffix.is_empty() || suffix.starts_with(':'),
+            "invalid MQTT broker authority"
+        );
+        (address.to_string(), suffix.strip_prefix(':'))
     } else {
-        if url.trim().is_empty() {
-            return Err(anyhow::anyhow!("broker hostname is required"));
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        anyhow::ensure!(
+            !host.is_empty()
+                && host.len() <= 253
+                && host
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')),
+            "invalid MQTT broker hostname"
+        );
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        Some(port) => {
+            anyhow::ensure!(
+                !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()),
+                "invalid MQTT broker port"
+            );
+            port.parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| anyhow::anyhow!("invalid MQTT broker port"))?
         }
-        Ok((url.to_string(), 1883))
-    }
+        None => {
+            if tls {
+                8883
+            } else {
+                1883
+            }
+        }
+    };
+    Ok((host, port))
+}
+
+/// Reports only broker addresses that contain no inline authentication or path data.
+pub fn broker_address_for_display(url: &str) -> Option<&str> {
+    parse_broker_url(url).ok().map(|_| url.trim())
 }
 
 pub use crate::mqtt_security::{
@@ -1924,6 +1973,10 @@ mod broker_tls_guard_tests {
         // Empty hostname is a hard error, never a silent default.
         assert!(parse_broker_url("mqtt://").is_err());
         assert!(parse_broker_url("mqtt://:1883").is_err());
+        assert_eq!(parse_broker_url("MQTTS://[2001:0DB8::1]").unwrap(), ("2001:db8::1".into(), 8883));
+        for invalid in ["https://broker", "broker:nope", "broker:0", "broker:65536", "mqtt://user:secret@broker", "broker/path", "broker?query", "2001:db8::1"] {
+            assert!(parse_broker_url(invalid).is_err(), "accepted invalid broker: {invalid}");
+        }
     }
 }
 
@@ -2008,16 +2061,174 @@ mod broker_url_masking_tests {
             !shown.contains(":secretpass@") && !shown.contains("relay:"),
             "test_connection error must not leak the user:pass@ separator: {shown}"
         );
-        assert!(
-            shown.contains("broker.example"),
-            "test_connection error should still name the host so it stays useful: {shown}"
-        );
+        assert_eq!(shown, "MQTT broker address must omit inline credentials");
     }
 }
 
 #[cfg(test)]
 mod lwt_and_connect_plan_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_retirement_waits_for_device_scoped_tombstones_to_be_acked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = format!("mqtt://{}", listener.local_addr().unwrap());
+        let count = discovery_withdrawals("dcentrald/021122334455", "021122334455", false, &MqttDeviceIdentity::default()).len();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut connect = [0; 512];
+            assert!(socket.read(&mut connect).await.unwrap() > 0);
+            assert_eq!(connect[0], 0x10);
+            socket.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            for _ in 0..count {
+                assert_eq!(socket.read_u8().await.unwrap(), 0x33);
+                let remaining = socket.read_u8().await.unwrap();
+                assert!(remaining < 128);
+                let topic_len = usize::from(socket.read_u16().await.unwrap());
+                assert_eq!(usize::from(remaining), topic_len + 4);
+                let mut topic = vec![0; topic_len];
+                socket.read_exact(&mut topic).await.unwrap();
+                assert!(std::str::from_utf8(&topic).unwrap().contains("/dcentrald_021122334455/"));
+                let id = socket.read_u16().await.unwrap().to_be_bytes();
+                socket.write_all(&[0x40, 0x02, id[0], id[1]]).await.unwrap();
+            }
+            assert_eq!(socket.read(&mut connect).await.unwrap(), 0);
+        });
+        let config = MqttPublisherConfig {
+            broker,
+            topic_prefix: String::new(),
+            discovery: true,
+            username: None,
+            password: None,
+            publish_interval_s: 1,
+            device: MqttDeviceIdentity::default(),
+        };
+        withdraw_device_discovery(&config, "02:11:22:33:44:55").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_shot_test_accepts_connack_after_half_a_second() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = format!("mqtt://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut connect = [0; 512];
+            assert!(socket.read(&mut connect).await.unwrap() > 0);
+            assert_eq!(connect[0], 0x10);
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            socket.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        });
+        let result = test_connection(&MqttPublisherConfig {
+            broker,
+            topic_prefix: String::new(),
+            discovery: false,
+            username: None,
+            password: None,
+            publish_interval_s: 1,
+            device: MqttDeviceIdentity::default(),
+        }).await;
+        assert!(result.unwrap().starts_with("dcentrald_test_"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publisher_polls_delayed_broker_and_joins_while_acknowledgements_are_stalled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = format!("mqtt://{}", listener.local_addr().unwrap());
+        let shutdown = CancellationToken::new();
+        let (stats, receiver) = broadcast::channel(2);
+        let task = tokio::spawn(run_publisher(
+            MqttPublisherConfig {
+                broker,
+                topic_prefix: String::new(),
+                discovery: true,
+                username: None,
+                password: None,
+                publish_interval_s: 1,
+                device: MqttDeviceIdentity::default(),
+            },
+            receiver,
+            "02:11:22:33:44:55".into(),
+            shutdown.clone(),
+            None,
+        ));
+        let mut socket = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await.unwrap().unwrap().0;
+        let mut request = [0; 512];
+        let size = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut request))
+            .await.unwrap().unwrap();
+        assert_eq!(request[0], 0x10);
+        assert!(request[..size].windows(b"dcentrald/021122334455/availability".len())
+            .any(|bytes| bytes == b"dcentrald/021122334455/availability"));
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        socket.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        let size = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut request))
+            .await.unwrap().unwrap();
+        assert!(size > 0);
+        assert_eq!(request[0] >> 4, 3);
+        assert_eq!(mqtt_runtime_status().unwrap().phase, "connected");
+        assert!(mqtt_runtime_status().unwrap().last_broker_ack_ms.is_none());
+        let _ = stats.send("{}".into());
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+        assert!(mqtt_runtime_status().is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_publisher_identity_reports_unavailable_before_discovery() {
+        // An empty broker independently prevents I/O on both firmware revisions.
+        let config = MqttPublisherConfig {
+            broker: String::new(), topic_prefix: "fixture/unit".into(), discovery: true,
+            username: None, password: None, publish_interval_s: 5,
+            device: MqttDeviceIdentity::default(),
+        };
+        for (mac, reason) in [
+            ("", "cannot read the eth0 MAC"),
+            ("00:00:00:00:00:00", "valid device MAC"),
+            ("ff:ff:ff:ff:ff:ff", "valid device MAC"),
+            ("0123:45:67:89:ab", "valid device MAC"),
+            ("02:11:22:33:44:55", "broker"),
+        ] {
+            let (_, rx) = broadcast::channel(1);
+            let stopped = CancellationToken::new();
+            stopped.cancel();
+            let error = run_publisher(config.clone(), rx, mac.into(), stopped, None)
+                .await.unwrap_err();
+            assert!(error.to_string().to_lowercase().contains(&reason.to_lowercase()), "{error}");
+        }
+    }
+
+    #[test]
+    fn default_topics_and_discovery_withdrawals_are_device_scoped() {
+        let id1 = publisher_mac_id("01:02:03:00:00:01").unwrap();
+        let id2 = publisher_mac_id("04:05:06:00:00:01").unwrap();
+        assert_ne!(publisher_topic_prefix("", &id1).unwrap(), publisher_topic_prefix("", &id2).unwrap());
+        assert_eq!(publisher_topic_prefix("dcentrald", &id1).unwrap(), "dcentrald");
+        assert!(publisher_mac_id("00:00:00:00:00:00").is_err());
+        assert!(validate_publish_interval(0).is_err());
+        assert!(validate_publish_interval(3601).is_err());
+        let device = MqttDeviceIdentity::default();
+        let withdraw_all = discovery_withdrawals("dcentrald/one", &id1, false, &device);
+        let withdraw_controls = discovery_withdrawals("dcentrald/one", &id1, true, &device);
+        assert_eq!(withdraw_controls.len(), 3);
+        assert!(withdraw_all.len() > withdraw_controls.len());
+        assert!(withdraw_all.iter().all(|topic| topic.contains(&id1) && !topic.contains(&id2)));
+        let other = discovery_withdrawals("dcentrald/two", &id2, false, &device);
+        assert!(other.iter().all(|topic| topic.contains(&id2) && !withdraw_all.contains(topic)));
+        let suffix = &id1[id1.len() - 6..];
+        assert!(id2.ends_with(suffix));
+        for legacy in build_ha_discovery_entities("dcentrald", suffix, true, &device) {
+            assert!(!withdraw_all.contains(&legacy.config_topic));
+            assert!(!other.contains(&legacy.config_topic));
+        }
+    }
 
     #[test]
     fn publisher_options_register_retained_offline_lastwill_on_availability_topic() {
@@ -2238,6 +2449,7 @@ mod ws_stats_schema_contract_tests {
                 donation_active_url: None,
                 donation_active_worker: None,
                 donation_pool_index: None,
+                donation_metrics: None,
                 share_efficiency: None,
                 auto_fallback_active: None,
                 auto_retry_sv2_after_s: None,

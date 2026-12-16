@@ -18,13 +18,13 @@
 //!    `dcentrald_hal::glitch_monitor::BraiinsGlitchMonitor` for the mirror
 //!    surface.
 //!
-//! ## Two bitfield layouts coexist on BM1362
+//! ## Candidate bitfield layouts for BM1362
 //!
-//! BM1362 silicon hosts a single 32-bit register at `0x2C`, but two distinct
-//! decode layouts have been observed in the wild. Both are documented here
-//! for posterity; tests pin the stock-layout evidence per R4-2 carry-fwd.
+//! The source records two interpretations of register `0x2C`. R6-7 uses
+//! the opposite A/B labels. Compare the bit positions when reading captures.
+//! The BM1362 layout and power-on value still need a hardware measurement.
 //!
-//! ### Layout A — RE3 §7 stock-BM1362 (canonical for BM1362)
+//! ### Layout A — RE3 §7 stock-BM1362 hypothesis
 //!
 //! ```text
 //! value = chip_address      // bits [7:0]
@@ -35,7 +35,7 @@
 //! // bits [31:15] reserved — must preserve on RMW
 //! ```
 //!
-//! Default at cold boot: `0x000F_0000` (gap_cnt=15, all relays disabled).
+//! Reference value `0x000F_0000` decodes as gap 15 only with the `[31:16]` field below.
 //!
 //! XXX: R4-CONFIRMED — `uart_relay_blocker3_5_analysis.md` §3 (5-source
 //! consensus). Pinned by [`tests::stock_bitfield_layout_documented`].
@@ -48,11 +48,11 @@
 //!       | (GAP_CNT << 16)      // bits [31:16]
 //! ```
 //!
-//! Bosminer writes `0x007C_0003` (broadcast) and `0x000F_0003` (alt) on
-//! BM1362 via this layout. dcentrald retains these values as lab-gated
-//! candidates behind `DCENT_BM1362_ENABLE_UART_RELAY_LAB`. Matches the
-//! `bosminer.bin` `UartRelayReg` string-table layout cited in
-//! `phase9a_A1_binary_re.md:26-30`.
+//! The held .25 bosminer cold-boot strace contains no chip-serial writes to
+//! 0x2C or 0x34. It cannot observe FPGA mmap stores. The first candidate,
+//! `0x007C_0003`, comes from a BM1366 single-chip write. On am2-s19j the
+//! two broadcasts require an explicit lab capture request through
+//! `DCENT_BM1362_ENABLE_UART_RELAY_LAB`. The silicon layout is unverified.
 //!
 //! XXX: R4-INFERRED scope-narrow to BraiinsOS — NOT stock BM1362 truth.
 //! W12.7 was wrong about this being the stock layout. Pinned by
@@ -75,28 +75,28 @@ pub const UART_RELAY_REG_ADDR: u8 = 0x2C;
 /// [`crate::chain::SerialChainBackend::send_write_reg_broadcast_bm1397plus`].
 pub const BM1362_UART_RELAY_ASIC_REG: u32 = 0x00C1_002C;
 
-/// Stock BM1362 UART_RELAY default value at cold boot per RE3 §7
-/// (Layout A: gap_cnt=15, all relay enables off).
+/// Historical reference value. The BM1362 power-on value is unmeasured.
+/// The high halfword encodes gap 15 under Layout B.
 pub const BM1362_UART_RELAY_DEFAULT: u32 = 0x000F_0000;
 
-/// Bosminer-overload broadcast write value (Layout B). Retained as a
-/// lab-gated BM1362 relay candidate.
+/// BM1366-derived candidate for the am2 BM1362 lab capture. DCENT sends
+/// a broadcast, while the ESP-Miner BM1366 driver addresses chip zero.
 pub const UART_RELAY_BOSMINER_ENABLE: u32 = 0x007C_0003;
 
-/// Companion BM1362 UART_RELAY candidate register written by bosminer.
+/// Companion BM1362 UART_RELAY candidate register.
 pub const UART_RELAY_ALT_REG_ADDR: u8 = 0x34;
 
-/// Bosminer alt broadcast write value (Layout B alt — written to companion
-/// register `0x34` on BM1362, NOT a different value for `0x2C`).
+/// Candidate lab broadcast value for companion register `0x34`. The AM2
+/// writer sends this second, after the candidate value for `0x2C`.
 pub const UART_RELAY_BOSMINER_ENABLE_ALT: u32 = 0x000F_0003;
 
 /// Typed bitfield for BM1362 UART_RELAY register `0x2C`, Layout A
-/// (RE3 §7 stock canonical).
+/// (the RE3 §7 stock-layout hypothesis).
 ///
 /// XXX: R4-CONFIRMED — uart_relay_blocker3_5_analysis.md §3 (5-source
 /// consensus). The bit positions match RE3's inferred layout but exact
 /// write values for cold-boot enable are not yet confirmed against live
-/// silicon. Future agents must not wire this bitfield into any platform's
+/// silicon. Future maintainers must not wire this bitfield into any platform's
 /// cold-boot path until R4-2 returns a live-captured bit pattern.
 ///
 /// ## Field bit windows (RE3 §7)
@@ -110,11 +110,11 @@ pub const UART_RELAY_BOSMINER_ENABLE_ALT: u32 = 0x000F_0003;
 /// | [14]   | co_relay_en   | 1     | Carry-over relay enable            |
 /// | [31:15]| Reserved      | 17    | Must preserve on read-modify-write |
 ///
-// W14.B cross-ref: W4 handoff `bm1362_nonce_format_update_summary.md` §9
-// confirms this exact bitfield layout. Handoff also notes "in stock
-// firmware, the 'no need to set uart relay' string means the condition
-// check ALWAYS skips this write" — consistent with the W13.B1 design
-// decision to keep this write OFF by default.
+// W4 handoff `bm1362_nonce_format_update_summary.md` §9 describes this
+// layout and cites the stock firmware string "no need to set uart relay".
+// The string suggests a path that skips the write. The held bosminer
+// trace and accepted-share runs provide the am2 evidence for keeping the
+// chip registers untouched during production cold boot.
 //
 // PR-024 (2026-05-16): `cold_boot_enable_nonce_path()` now EXISTS (added
 // below) so a future bench CV1835 unit has an opt-in path, but it is
@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn uart_relay_default_value_is_0x000f0000() {
-        // RE3 §7 stock-BM1362 default (Layout A: gap_cnt=15, all relays off).
+        // Historical reference word. Its value on cold BM1362 silicon is unmeasured.
         assert_eq!(BM1362_UART_RELAY_DEFAULT, 0x000F_0000);
     }
 
@@ -584,7 +584,7 @@ mod tests {
     fn uart_relay_reg_xxx_marker_present_in_doc() {
         // Regression-pin: the load-bearing `XXX: R4-CONFIRMED` /
         // `XXX: R4-INFERRED` markers must stay in this file. Future
-        // agents who delete them as "unnecessary defensive comments"
+        // maintainers who delete them as "unnecessary defensive comments"
         // silently lose R4 traceability.
         let src = include_str!("uart_relay.rs");
         assert!(
@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn pr024_xxx_inferred_and_r11_6_todo_markers_present() {
         // Regression-pin the load-bearing provenance markers on the
-        // gated path. A future agent who deletes them as "noise" silently
+        // gated path. A future maintainer who deletes them as "noise" silently
         // loses R11-6 traceability + the PR-024 default-off rationale.
         let src = include_str!("uart_relay.rs");
         assert!(

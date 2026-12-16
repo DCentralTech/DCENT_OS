@@ -39,11 +39,12 @@
 //!   thresholds).
 //!
 //! For most chip families the two values are identical (BM1387=114,
-//! BM1366=894, BM1368=1280). **BM1362 is the exception**:
-//! `cores_per_chip = 4` big engines vs a much larger slot count. Mixing
-//! the two breaks hashrate prediction by an order of magnitude on BM1362
-//! and by 30% on BM1368 (the legacy autotuner constant of 894 was wrong
-//! for BM1368).
+//! BM1366=894, BM1368=1280). **BM1362 and BM1370 are the split cases**:
+//! 65 big (hashing) cores vs 514 small-core nonce slots, and 128 big vs
+//! 2040 slots respectively (all first-party stock `topol.conf` facts —
+//! 2026-10-12 graduations, see the SG-1 section below). Mixing
+//! the two breaks hashrate prediction by ~8x on BM1362 and by ~44% on
+//! BM1370 (the legacy autotuner constant of 894 was wrong for BM1368).
 //!
 //! ## SG-1 corrected slot counts (rank 24, 2026-08-02 hardware-enablement queue)
 //!
@@ -51,26 +52,57 @@
 //! same profile's own `ghs_per_mhz` (identity: `slots ≈ ghs_per_mhz ×
 //! 1000`, see `expected_nps`):
 //!
-//! - **BM1362**: declared 894, our own `ghs_per_mhz = 0.550` implies ~550.
-//!   Corrected value **514** (7.0% from our own implied value, inside the
-//!   rank-3 gate's 10% bar; 894 is 38.5% off and over-predicts, so a
-//!   healthy chain ratios ~0.615 < `min_hashrate_ratio` 0.70 → permanent
-//!   `step_down_freq` throttling of healthy S19j Pro silicon).
-//! - **BM1370**: declared 1280 (copied from BM1368, never measured), our
-//!   own `ghs_per_mhz = 2.286` implies ~2286. Corrected value **2040**,
-//!   independently held in OUR OWN live-mining ESP tree (Bitaxe Gamma
-//!   BM1370: `dcentos-esp/dcentaxe/src/{api.rs:992, capabilities.rs:237,
-//!   main.rs:853}`). 2040 is 12.06% from the implied 2286 — outside the
-//!   10% bar — because 2286 stands on the PLACEHOLDER 525 MHz spec
-//!   frequency; the residual is pinned, not hidden, in
-//!   `tests/profile_core_ghs_consistency_gate.rs`.
+//! - **BM1362**: declared 894 until 2026-10-12, our own `ghs_per_mhz =
+//!   0.550` implies ~550. **GRADUATED 2026-10-12 (lane
+//!   `prod-ready/bm1362-cores-20261012`)**: the corrected value **514** is
+//!   now the DECLARED default — first-party stock `topol.conf`
+//!   `asic_small_core_num: 514` (S19j/S19j Pro images, sha256
+//!   `61a6404b…`;
+//!   2026-10-11-e15-stock-topol-registry-crosscheck-re.md` §3 +
 //!
-//! The corrected values ship behind the **default-OFF** env flag
-//! [`SG1_CORRECTED_NONCE_CORES_ENV`]; with the flag unset, every declared
-//! field and every prediction is byte-identical to the pre-rank-24 tree.
-//! Prediction paths consume [`MinerProfile::nonce_attribution_cores_effective`]
-//! (or `expected_nps`, which routes through it); the raw field remains the
-//! declared legacy default and is what the rank-3 consistency gate pins.
+//!   2026-10-11-e15-bm1362-stock-nonce-decode-re.md` §2). The same
+//!   evidence re-derived `cores_per_chip` 4 → **65** big cores
+//!   (`asic_core_num`, 8 small per big core). 514 sits 6.5% from the
+//!   implied ~550 (inside the 10% bar); the retired 894 sat 38.5% off,
+//!   over-predicted by 63%, and drove permanent `step_down_freq`
+//!   throttling of healthy S19j Pro silicon.
+//! - **BM1370**: declared 1280 until 2026-10-12 (copied from BM1368,
+//!   never measured), the then-current `ghs_per_mhz = 2.286` implied
+//!   ~2286. Corrected value **2040**, held in OUR OWN live-mining ESP tree
+//!   (Bitaxe Gamma BM1370: `dcentos-esp/dcentaxe/src/{api.rs:992,
+//!   capabilities.rs:237, main.rs:853}`). **GRADUATED 2026-10-12 (lane
+//!   `prod-ready/bm1370-ladder-20261012`)**: first-party stock
+//!   `topol.conf` from the S21-XP-Hydro Zynq image (sha256
+//!   `d765e8ef74534ccc5bfb7b1f6a1fc8e38af10ef2b0f8d3327b0d3ef4b6b70a57`,
+//!   machines H6HB70601/02 + H6HB70501 + H1HB70601; E15 nonce doc §1
+//!   artifact P8 / §3 table) declares `asic_small_core_num: 2040`,
+//!   `asic_core_num: 128`, `core_small_core_num: 16` — exactly the
+//!   corrected census (stock + our live ESP tree + the ePIC DB, three
+//!   independent sources agreeing). The same evidence re-derived
+//!   `cores_per_chip` 1280 → **128** big engines. Independently
+//!   corroborated by the U3S21EXPH `.bmu` decode (frontier doc §9.2:
+//!   topol machines H1HB70601..04, `asic_id BM1370`, 128 cores).
+//!   `ghs_per_mhz` was then RE-DERIVED 2.286 → **2.04** (2026-10-12,
+//!   catalog-sweep lane `prod-ready/catalog-sweep-20261012`): the old
+//!   2.286 stood on the PLACEHOLDER 525 MHz spec frequency (an assumed
+//!   S21 Pro frequency, never held in any first-party artifact — the
+//!   S21 Pro air images are sealed AML). The re-derivation is
+//!   `asic_small_core_num 2040 / 1000` (Bitmain's own per-MHz hashrate
+//!   accounting, same sha-pinned topol), cross-checked by three held
+//!   stock pairs that all land within 2.5% BELOW it (the profile row
+//!   comment carries the arithmetic); the row now sits at 0% on the
+//!   SG-1 identity bar and its allowlist entry was REMOVED in the same
+//!   commit.
+//!
+//! **Both corrected chips have now graduated on stock evidence**; the
+//! flag is a no-op for every chip and
+//! `sg1_corrected_nonce_attribution_cores` carries no arm. The
+//! `DCENT_SG1_CORRECTED_NONCE_CORES` flag and its wiring tests are
+//! retained as the audit trail for the rank-24 sequencing. Prediction
+//! paths consume
+//! [`MinerProfile::nonce_attribution_cores_effective`] (or `expected_nps`,
+//! which routes through it); the raw field remains the declared default and
+//! is what the rank-3 consistency gate pins.
 //!
 //! Single source of truth: `dcentrald-autotuner` consumes
 //! `MinerProfile::nonce_attribution_cores_effective` directly. Per-chip
@@ -124,45 +156,65 @@ use dcentrald_hal::fpga_chain::FpgaChain;
 pub const ALLOW_SCAFFOLD_ASIC_DRIVERS_ENV: &str = "DCENT_ALLOW_SCAFFOLD_ASIC_DRIVERS";
 
 /// Default-OFF opt-in for the SG-1 corrected `nonce_attribution_cores`
-/// values (rank 24, 2026-08-02 hardware-enablement queue). Set to `1` to
-/// make hashrate-prediction paths use the corrected slot counts from
-/// [`sg1_corrected_nonce_attribution_cores`] (BM1362 894→514, BM1370
-/// 1280→2040). Unset (the default), runtime behaviour is byte-identical
-/// to the pre-rank-24 tree. See the module docs §"SG-1 corrected slot
-/// counts" for the full derivation from our own `ghs_per_mhz`.
+/// values (rank 24, 2026-08-02 hardware-enablement queue). Historically
+/// made hashrate-prediction paths use the corrected slot counts from
+/// [`sg1_corrected_nonce_attribution_cores`] (BM1370 1280→2040; BM1362
+/// 894→514). **Both chips GRADUATED 2026-10-12** (BM1362 in lane
+/// `prod-ready/bm1362-cores-20261012`, BM1370 in lane
+/// `prod-ready/bm1370-ladder-20261012`): the corrected values are now the
+/// DECLARED `nonce_attribution_cores` on first-party stock `topol.conf`
+/// evidence, the correction table carries no arm, and the flag is a NO-OP
+/// in every mode. The env var, the flag parsing and the wiring tests are
+/// deliberately retained as the rank-24 audit trail (the sequencing proof
+/// "rank 3 ships and fails before rank 24" cites them). See the module
+/// docs §"SG-1 corrected slot counts" for the full derivation from our own
+/// `ghs_per_mhz`.
 pub const SG1_CORRECTED_NONCE_CORES_ENV: &str = "DCENT_SG1_CORRECTED_NONCE_CORES";
 
 /// SG-1 (rank 24) corrected nonce-attribution slot counts, as pure data.
 ///
-/// Every value here must trace to evidence:
+/// **EMPTY since 2026-10-12 — both corrected chips graduated on
+/// first-party stock evidence and the corrected values are now the
+/// DECLARED `nonce_attribution_cores`:**
 ///
-/// - `0x1362` (BM1362 / S19j Pro) → **514**. Our own profile's
-///   `ghs_per_mhz = 0.550` (104 TH/s / 378 chips / 500 MHz, this file)
-///   implies `0.550 × 1000 ≈ 550` slots by the `expected_nps` identity;
-///   514 sits 7.0% from that — inside the rank-3 gate's 10% bar — while
-///   the legacy 894 sits 38.5% off and would imply a physically
-///   impossible ~169 TH/s S19j Pro (894 × 500 MHz × 378 chips). ePIC's
-///   transcription supplied the 514 candidate; OUR ghs_per_mhz is the
-///   authority that admits it.
-/// - `0x1370` (BM1370 / S21 Pro) → **2040**. Our own live-mining ESP tree
-///   (Bitaxe Gamma, BM1370) declares 2040 small cores in five places
-///   (`dcentos-esp/dcentaxe/src/api.rs:992`, `capabilities.rs:237`,
-///   `cgminer_tcp.rs:641`, `main.rs:853`, `derived_metrics.rs:123-124`);
-///   ePIC corroborates. Our profile's `ghs_per_mhz = 2.286` implies
-///   ~2286 — a 12.06% residual vs 2040 that is attributable to the
-///   PLACEHOLDER 525 MHz spec frequency in that derivation and is pinned
-///   (not hidden) by `tests/profile_core_ghs_consistency_gate.rs`. The
-///   legacy 1280 was copied from BM1368 ("same geometry" — asserted,
-///   never measured) and under-predicts by 44%, masking degradation.
+/// - `0x1362` (BM1362 / S19j Pro): graduated 2026-10-12, lane
+///   `prod-ready/bm1362-cores-20261012` — stock `topol.conf`
+///   `asic_small_core_num: 514` (S19j/S19j Pro zynq images, sha256
+///   `61a6404b…`; E15 stock-topol crosscheck §3 + E15 nonce doc §2).
+///   Historical derivation, kept for the audit trail: our own profile's
+///   `ghs_per_mhz = 0.550` implies ~550 slots; 514 sat 7.0% from that
+///   (inside the rank-3 gate's 10% bar) while the legacy 894 sat 38.5%
+///   off and implied a physically impossible ~169 TH/s S19j Pro.
+/// - `0x1370` (BM1370 / S21 Pro): graduated 2026-10-12, lane
+///   `prod-ready/bm1370-ladder-20261012` — stock `topol.conf` of the
+///   S21-XP-Hydro Zynq image (sha256 `d765e8ef…`, E15 nonce doc P8)
+///   declares `asic_small_core_num: 2040` for machines
+///   H6HB70601/02/H6HB70501/H1HB70601, agreeing with the corrected
+///   2040 already held in OUR OWN live-mining ESP tree (Bitaxe Gamma
+///   BM1370: `dcentos-esp/dcentaxe/src/api.rs:992`, `capabilities.rs:237`,
+///   `cgminer_tcp.rs:641`, `main.rs:853`, `derived_metrics.rs:123-124`)
+///   and the ePIC DB (128 big / 2040 small). The same census re-derived
+///   `cores_per_chip` to 128 big engines (`asic_core_num`). Corroborated
+///   by the U3S21EXPH `.bmu` decode (frontier doc §9.2: H1HB70601..04,
+///   `asic_id BM1370`, 128 cores). The retired 1280 was copied from
+///   BM1368 ("same geometry" — asserted, never measured) and
+///   under-predicted by 44%, masking degradation. The 12.06% residual of
+///   2040 vs the placeholder-frequency-derived 2286 was RESOLVED
+///   2026-10-12 (catalog-sweep lane `prod-ready/catalog-sweep-20261012`):
+///   `ghs_per_mhz` re-derived 2.286 → 2.04 from the same stock census
+///   (see the profile row), the row now passes the rank-3 gate at 0%
+///   error, and its allowlist entry was removed in the same commit.
 ///
 /// Chips NOT listed here have no SG-1 correction: their declared
 /// `nonce_attribution_cores` either passes the rank-3 consistency gate
-/// (BM1387, BM1366, BM1368) or is a pinned allowlisted divergence whose
-/// resolution is owned elsewhere (BM1397/BM1398 — see the gate test).
+/// (BM1387, BM1366, BM1368 — and, since 2026-10-12, BM1362 and BM1370)
+/// or is a pinned allowlisted divergence whose resolution is owned
+/// elsewhere (BM1397/BM1398 — see the gate test).
 pub const fn sg1_corrected_nonce_attribution_cores(chip_id: u16) -> Option<u32> {
     match chip_id {
-        0x1362 => Some(514),
-        0x1370 => Some(2040),
+        // Empty since the 2026-10-12 graduations (BM1362 then BM1370).
+        // Kept as a callable so the gate test can pin "no chip carries a
+        // silent correction" without hard-coding the empty set twice.
         _ => None,
     }
 }
@@ -504,8 +556,9 @@ impl MinerProfile {
     /// Uses the effective nonce-attribution slot count (the count of distinct
     /// nonce-attribution slots, honouring the default-OFF SG-1 correction
     /// flag), NOT the driver-facing `cores_per_chip`. For BM1362 these
-    /// differ: `cores_per_chip = 4` big engines vs 894 declared (514
-    /// SG-1-corrected) slots. Autotuner hashrate prediction depends on the
+    /// differ: `cores_per_chip = 65` big (hashing) cores vs 514 declared
+    /// small-core nonce slots (both stock-cited since 2026-10-12). Autotuner
+    /// hashrate prediction depends on the
     /// slot count.
     pub fn expected_nps(&self, freq_mhz: u16, difficulty: u32) -> f64 {
         self.expected_nps_with_correction(freq_mhz, difficulty, sg1_corrected_nonce_cores_enabled())
@@ -651,7 +704,7 @@ pub static MINER_PROFILES: &[MinerProfile] = &[
         // EXPERIMENTAL: the inherited 672-slot carrier/work-time assumption has
         // not been proven by accepted shares. Keep it distinct from die geometry.
         nonce_attribution_cores: 672,
-        hardware_difficulty: 256,
+        hardware_difficulty: dcentrald_common::ticket_mask::BM1398_DEFAULT_TICKET_DIFFICULTY,
         // S19 Pro spec: ~29.5 J/TH, 110 TH/s, ~3245W, 342 chips (114*3)
         // P_dynamic = 3245 - 170 = 3075W, P/chip = 8.99W
         // C_eff = 8.99 / (13.8^2 * 675) = 0.0000699
@@ -669,17 +722,17 @@ pub static MINER_PROFILES: &[MinerProfile] = &[
     // am2-s17 control board: chains 1-3, UIO bases 0/4/8, fan at uio16
     //
     // BM1362 is the canonical "split" chip in the W6.8 cores model:
-    //   - cores_per_chip = 4 (big SHA-256 engines, what the driver reports
-    //     via ChipDriver::cores_per_chip() — used for engine-level
-    //     bookkeeping and open-core dispatch).
-    //   - nonce_attribution_cores = 894 (distinct nonce slots the FPGA can
-    //     attribute back to a chip — same nonce-space partitioning as
-    //     BM1366).
+    //   - cores_per_chip = 65 big (hashing) cores — stock first-party
+    //     `asic_core_num` (E15 stock evidence, 2026-10-12; see
+    //     `bm1362::BM1362_BIG_CORES`).
+    //   - nonce_attribution_cores = 514 small-core nonce slots per chip —
+    //     stock first-party `asic_small_core_num` (the SG-1 rank-24
+    //     corrected value, GRADUATED to the declared default 2026-10-12).
     // Hashrate / nonces-per-second math (autotuner, chip-health) MUST use
     // nonce_attribution_cores. Engine-state code MUST use cores_per_chip.
     // See module docs for the contract; the BM1362 driver unit test pins
-    // the 4-engine value, and the autotuner W6.8 unit test pins the
-    // 894-slot value.
+    // the 65-big-core value, and the autotuner W6.8 unit test pins the
+    // 514-slot value.
     MinerProfile {
         name: "Antminer S19j Pro",
         chip_id: 0x1362,
@@ -691,24 +744,34 @@ pub static MINER_PROFILES: &[MinerProfile] = &[
         default_freq_mhz: 500,
         default_voltage_mv: 13700,
         max_freq_mhz: 700,
-        cores_per_chip: 4,
-        // BM1362: 4 big SHA-256 engines per chip; the FPGA additionally
-        // attributes nonces to per-chip slots. The autotuner needs the slot
-        // count for hashrate prediction; the driver uses the big-engine
-        // count for open-core / engine-state bookkeeping. W6.8
-        // (DCENT_Perf, 2026-05-07).
+        cores_per_chip: 65,
+        // BM1362: 65 big (hashing) cores per chip (stock `asic_core_num`),
+        // 8 small cores per big core (stock `core_small_core_num`), 514
+        // small-core nonce slots per chip total (stock
+        // `asic_small_core_num`). The autotuner needs the slot count for
+        // hashrate prediction; engine-state code uses the big-core count.
+        // W6.8 (DCENT_Perf, 2026-05-07) + E15 stock re-derivation
+        // (2026-10-12).
         //
-        // ⚠ SG-1 (rank 24, 2026-08-02): 894 appears borrowed from BM1366
-        // and is inconsistent with this profile's OWN `ghs_per_mhz = 0.550`
-        // a few fields below (implies ~550 slots; 894 is 38.5% off and
-        // would mean a ~169 TH/s S19j Pro). The corrected value 514 ships
-        // behind the default-OFF `DCENT_SG1_CORRECTED_NONCE_CORES=1` flag —
-        // see `sg1_corrected_nonce_attribution_cores`. This declared field
-        // stays 894 so flag-off behaviour is byte-identical; it is pinned
-        // by `tests/profile_core_ghs_consistency_gate.rs` and the W6.8
-        // autotuner pins, all of which must move together when the default
-        // eventually flips.
-        nonce_attribution_cores: 894,
+        // SG-1 GRADUATED (2026-10-12, lane
+        // `prod-ready/bm1362-cores-20261012`): the rank-24 corrected
+        // value 514 — previously behind the default-OFF
+        // `DCENT_SG1_CORRECTED_NONCE_CORES=1` flag — is now the DECLARED
+        // default, promoted by first-party stock `topol.conf`
+        // `asic_small_core_num: 514` (S19j/S19j Pro zynq images, sha256
+        // `61a6404b…`;
+        // 2026-10-11-e15-stock-topol-registry-crosscheck-re.md §3 +
+        //
+        // 2026-10-11-e15-bm1362-stock-nonce-decode-re.md §2). The retired
+        // 894 was borrowed from BM1366, sat 38.5% off this profile's OWN
+        // `ghs_per_mhz = 0.550` (implies ~550), over-predicted hashrate by
+        // 63%, and drove permanent `step_down_freq` throttling of healthy
+        // S19j Pro silicon. The flag is now a NO-OP for 0x1362 (declared
+        // == corrected); `sg1_corrected_nonce_attribution_cores` no longer
+        // carries an 0x1362 arm. The gate entry in
+        // `tests/profile_core_ghs_consistency_gate.rs` was shrunk in the
+        // same commit, and the W6.8 autotuner pins moved with it.
+        nonce_attribution_cores: 514,
         hardware_difficulty: 256,
         // S19j Pro reference: ~29.5 J/TH, 104 TH/s, ~3068W, 378 chips.
         // P_dynamic = 3068 - 170 = 2898W, P/chip = 7.67W
@@ -791,7 +854,7 @@ pub static MINER_PROFILES: &[MinerProfile] = &[
         // 200 TH/s / 324 chips / 500 MHz
         ghs_per_mhz: 1.235,
     },
-    // BM1370 — Antminer S21 Pro (estimated from spec sheets)
+    // BM1370 — Antminer S21 Pro (stock-census graduated 2026-10-12)
     // NOTE: S21 Pro also uses Amlogic/CVitek. UIO/GPIO/I2C values are placeholders.
     MinerProfile {
         name: "Antminer S21 Pro",
@@ -801,39 +864,74 @@ pub static MINER_PROFILES: &[MinerProfile] = &[
         chain_ids: &[1, 2, 3],
         pic_addrs: &[], // NoPic model
         pic_type: PicType::NoPic,
-        default_freq_mhz: 525,
+        // S21 Pro stock frequency is UNHELD (the air images are sealed
+        // AML-generation): 585 MHz is the nearest PLL-lattice-exact point
+        // (25*117/5 at refdiv=1, VCO 2925) to the 588.2 MHz implied by the
+        // 234 TH/s nameplate under the stock-derived ghs_per_mhz 2.04
+        // (below). The old 525 was the same placeholder the retired 2.286
+        // stood on.
+        default_freq_mhz: 585,
         default_voltage_mv: 12000,
         max_freq_mhz: 750,
-        cores_per_chip: 1280,
-        // ⚠ SG-1 (2026-08-02 hardware-enablement queue): the 1280 value was
-        // COPIED from the BM1368 row ("same geometry" — asserted, never
-        // measured on BM1370 silicon). This profile's own `ghs_per_mhz:
-        // 2.286` (234 TH/s / 195 chips / 525 MHz spec, a few fields below)
-        // implies ~2286 slots (−44% prediction error at 1280). Rank 24
-        // shipped the corrected value 2040 — held in OUR OWN live-mining ESP
-        // tree (Bitaxe Gamma BM1370, `dcentos-esp/dcentaxe/src/api.rs:992`
-        // et al.), ePIC-corroborated — behind the default-OFF
-        // `DCENT_SG1_CORRECTED_NONCE_CORES=1` flag; see
-        // `sg1_corrected_nonce_attribution_cores` for the 12.06% residual
-        // vs the placeholder-frequency-derived 2286. This declared field
-        // stays 1280 so flag-off behaviour is byte-identical; pinned
-        // byte-exact by `tests/profile_core_ghs_consistency_gate.rs` — DO
-        // NOT change it without updating that gate's allowlist in the same
-        // commit.
-        nonce_attribution_cores: 1280,
+        // BM1370: 128 big (hashing) engines per chip — stock `asic_core_num`
+        // (SG-1 graduation, 2026-10-12). The legacy 1280 was COPIED from the
+        // BM1368 row ("same geometry" — asserted, never measured on BM1370
+        // silicon); the stock census and the ePIC DB both say 128 big x 16
+        // small on this die.
+        cores_per_chip: 128,
+        // BM1370: 2040 small-core nonce slots per chip — stock
+        // `asic_small_core_num` (SG-1 GRADUATED 2026-10-12, lane
+        // `prod-ready/bm1370-ladder-20261012`). The rank-24 corrected value
+        // 2040 — held in OUR OWN live-mining ESP tree (Bitaxe Gamma BM1370,
+        // `dcentos-esp/dcentaxe/src/api.rs:992` et al.), ePIC-corroborated —
+        // was promoted to the DECLARED default by first-party stock
+        // `topol.conf`: the S21-XP-Hydro Zynq image (sha256 `d765e8ef…`,
+        // E15 nonce doc P8; machines H6HB70601/02, H6HB70501, H1HB70601)
+        // declares `asic_small_core_num: 2040` / `asic_core_num: 128` /
+        // `core_small_core_num: 16`; the U3S21EXPH .bmu decode (frontier
+        // doc §9.2, H1HB70601..04) corroborates. The retired 1280 sat 44%
+        // under the implied census.
+        nonce_attribution_cores: 2040,
         hardware_difficulty: 256,
         // S21 Pro spec: ~15 J/TH, 234 TH/s, ~3510W, 195 chips
         // P_dynamic = 3510 - 170 = 3340W, P/chip = 17.13W
-        // C_eff = 17.13 / (12.0^2 * 525) = 0.000227
-        c_eff: 0.000227,
+        // C_eff = 17.13 / (12.0^2 * 585) = 0.000203
+        // (frequency basis re-derived 2026-10-12 with ghs_per_mhz below;
+        // the 12.0 V rail convention is inherited unchanged)
+        c_eff: 0.000203,
         static_per_chain_w: 50.0,
         control_board_w: 20.0,
         uio_bases: &[], // Amlogic/CVitek platform, no UIO
         i2c_bus: 0,
         plugo_gpio_base: 0,  // TBD
         enable_gpio_base: 0, // TBD
-        // 234 TH/s / 195 chips / 525 MHz
-        ghs_per_mhz: 2.286,
+        // BM1370: 2.04 GH/s per MHz per chip — RE-DERIVED 2026-10-12
+        // (catalog-sweep lane `prod-ready/catalog-sweep-20261012`) from
+        // the first-party stock census: `asic_small_core_num: 2040` /
+        // 1000 (Bitmain's own per-MHz accounting; S21-XP-Hydro Zynq
+        // topol sha256 `d765e8ef…`, E15 nonce doc P8). Cross-checked by
+        // three held stock pairs, each within 2.5% BELOW 2.04 (real-machine
+        // overhead vs the nominal census):
+        //   (1) S21-XP-Hydro image internal budget: power_target 5400 W ÷
+        //       jt_target 16.00 J/TH = 337.5 TH/s at the uniform 350 MHz
+        //       mix level × 480 chips (3×160) ⇒ 2.009 (−1.5%);
+        //   (2) S21 XP Hyd nameplate 473 TH/s (POWER_PROFILES_CATALOG §2.20
+        //       flagship row, = Bitmain marketing) at the 495 MHz top stock
+        //       level (levels.json, sha256 `976deb8d…`) × 480 chips ⇒
+        //       1.991 (−2.4%);
+        //   (3) U3S21EXPH: decoded stock freq table 450 MHz / 1900 mV
+        //       (frontier §9.2, H1HB7060x) against the §2.22 flat-top
+        //       439 TH/s row ⇒ 2.032 (−0.4%; VNish rows carry no freq, so
+        //       the row↔freq pairing is corroboration, not anchor).
+        // The retired 2.286 = 234 TH/s / 195 chips / 525 MHz stood on a
+        // PLACEHOLDER frequency (BM1373_S23_RESEARCH.md line 79 assumed
+        // 525; no held artifact states an S21 Pro air stock frequency).
+        // Under 2.04 the 234 TH/s nameplate implies stock ≈ 588 MHz
+        // (default_freq_mhz above pins the 585 lattice point). The SG-1
+        // identity (ghs_per_mhz×1000 ≈ nonce_attribution_cores) now holds
+        // at 0% error; the gate allowlist entry was REMOVED in the same
+        // commit (tests/profile_core_ghs_consistency_gate.rs).
+        ghs_per_mhz: 2.04,
     },
     // BM1373 — Antminer S23 (SCAFFOLD — pre-hardware)
     // Chip designation from internal intel (2026-04-14). Not publicly disclosed by Bitmain.
@@ -876,7 +974,7 @@ pub static MINER_PROFILES: &[MinerProfile] = &[
     },
     // BM1489 — Antminer L7 / L9 (Litecoin Scrypt) — SCAFFOLD (wave-7 W7-F)
     //
-    // L9 = BM1489:199-200
+    // L9 = BM1489 per :199-200
     // (libbitmain `aml/chip.c` BM1489). L7 also = BM1489 per
     //  §2:42.
     //
@@ -1119,6 +1217,22 @@ pub trait ChipDriver: Send + Sync {
 
     /// TicketMask register value for target difficulty.
     fn ticket_mask(&self, difficulty: u32) -> u32;
+
+    /// Rewrite the runtime ticket mask (hardware difficulty filter) on one
+    /// chain: a broadcast register write, the same write class `init_chain`
+    /// uses for TicketMask and `set_frequency` uses at runtime.
+    ///
+    /// Adaptive share-difficulty policy hook (adversarial campaign M-01 /
+    /// FIX-M01, `dcentrald_common::adaptive_ticket`): drivers whose chains
+    /// accept mid-mining register broadcasts implement this; the default
+    /// REFUSES so a policy-driven rewrite can never reach unsupported
+    /// silicon. `mask` is the ENCODED register value produced by
+    /// [`ChipDriver::ticket_mask`].
+    fn write_runtime_ticket_mask(&self, _chain: &mut FpgaChain, _mask: u32) -> Result<()> {
+        Err(crate::AsicError::InvalidParameter(
+            "driver does not support runtime ticket-mask rewrite".to_string(),
+        ))
+    }
 
     /// PLL parameters for a target frequency.
     fn pll_params(&self, freq_mhz: u16) -> PllConfig;
@@ -2048,17 +2162,20 @@ mod tests {
         }
 
         let bm1362 = MinerProfile::for_chip(bm1362::CHIP_ID).expect("BM1362 profile registered");
-        assert_eq!(bm1362.cores_per_chip, 4);
-        // Declared field = flag-off default (SG-1 rank 24: 894 stays the
-        // declared legacy value until the default flips).
-        assert_eq!(bm1362.nonce_attribution_cores, 894);
-        // SG-1 rank-24 corrected value, pure path (no env): 514, derived
-        // from this profile's own ghs_per_mhz 0.550 → ~550 implied slots.
-        assert_eq!(bm1362.nonce_attribution_cores_with_correction(false), 894);
+        // Stock census (E15, 2026-10-12): 65 big cores / 514 small-core
+        // slots / 8 small per core — the SG-1 rank-24 corrected 514
+        // graduated to the declared default on first-party stock topol
+        // evidence (`asic_small_core_num: 514`, sha256 `61a6404b…`).
+        assert_eq!(bm1362.cores_per_chip, 65);
+        assert_eq!(bm1362.nonce_attribution_cores, 514);
+        // Graduated: the pure correction path is identical to the declared
+        // field in both modes (no SG-1 arm remains for 0x1362 — the flag
+        // is a no-op for this chip).
+        assert_eq!(bm1362.nonce_attribution_cores_with_correction(false), 514);
         assert_eq!(bm1362.nonce_attribution_cores_with_correction(true), 514);
         assert!(
             514 >= bm1362.cores_per_chip,
-            "corrected slot count must not be smaller than the engine count"
+            "declared slot count must not be smaller than the big-core count"
         );
 
         let bm1366 = MinerProfile::for_chip(bm1366::CHIP_ID).expect("BM1366 profile registered");
@@ -2077,17 +2194,20 @@ mod tests {
         assert_eq!(bm1368.nonce_attribution_cores_with_correction(true), 1280);
 
         let bm1370 = MinerProfile::for_chip(bm1370::CHIP_ID).expect("BM1370 profile registered");
-        assert_eq!(bm1370.cores_per_chip, 1280);
-        // Declared field = flag-off default (SG-1 rank 24: 1280 stays the
-        // declared legacy value until the default flips).
-        assert_eq!(bm1370.nonce_attribution_cores, 1280);
-        // SG-1 rank-24 corrected value, pure path: 2040 (our own ESP-tree
-        // Bitaxe Gamma evidence; ePIC-corroborated).
-        assert_eq!(bm1370.nonce_attribution_cores_with_correction(false), 1280);
+        // Stock census (E15 P8, 2026-10-12 SG-1 graduation): 128 big
+        // engines / 2040 small-core slots / 16 small per core — the
+        // corrected 2040 graduated to the declared default on first-party
+        // stock topol evidence (`asic_small_core_num: 2040`, S21-XP-Hydro
+        // Zynq image sha256 `d765e8ef…`; ESP tree + ePIC corroborate).
+        assert_eq!(bm1370.cores_per_chip, 128);
+        assert_eq!(bm1370.nonce_attribution_cores, 2040);
+        // Graduated: the pure correction path is identical to the declared
+        // field in both modes (no SG-1 arm remains — the flag is a no-op).
+        assert_eq!(bm1370.nonce_attribution_cores_with_correction(false), 2040);
         assert_eq!(bm1370.nonce_attribution_cores_with_correction(true), 2040);
         assert!(
             2040 >= bm1370.cores_per_chip,
-            "corrected slot count must not be smaller than the engine count"
+            "declared slot count must not be smaller than the engine count"
         );
 
         let bm1398 = MinerProfile::for_chip(bm1398::CHIP_ID).expect("BM1398 profile registered");
@@ -2651,4 +2771,89 @@ mod tests {
             "generic BM1366 chip-id profile must not carry dsPIC/PIC addresses"
         );
     }
+    // ---- FIX-M01 (adversarial campaign wave 3) adaptive ticket wiring ----
+
+    /// Every FPGA driver whose init_chain writes a TicketMask must route the
+    /// difficulty through the adaptive policy resolver — the bare hardcoded
+    /// literals are gone (M-01 pinned `bm1366.rs ticket_mask(256)`).
+    #[test]
+    fn fix_m01_driver_init_ticket_difficulty_routes_through_adaptive_policy() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/drivers");
+        for (file, default_needle) in [
+            ("bm1387.rs", "256"),
+            ("bm1362.rs", "256"),
+            ("bm1366.rs", "256"),
+            ("bm1368.rs", "DEFAULT_ASIC_DIFFICULTY"),
+            ("bm1397.rs", "256"),
+            ("bm1398.rs", "256"),
+        ] {
+            let src = std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(
+                src.contains("adaptive_ticket::resolve_initial_ticket_difficulty"),
+                "{file}: init ticket difficulty must resolve through the adaptive policy (FIX-M01)"
+            );
+            assert!(
+                src.contains("hardware_difficulty"),
+                "{file}: the engine default must come from the MinerProfile SSOT"
+            );
+            // The pre-policy bare call shape must be gone from production.
+            let production = src
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap_or(&src);
+            assert!(
+                !production.contains(&format!("self.ticket_mask({default_needle});")),
+                "{file}: the hardcoded ticket_mask({default_needle}) pin is removed (M-01)"
+            );
+        }
+    }
+
+    /// The default trait implementation refuses runtime rewrites, so a
+    /// policy-driven mask write can never reach unsupported silicon
+    /// (FpgaChain cannot be constructed off hardware — pin the contract at
+    /// the source level, the codebase's established pattern).
+    #[test]
+    fn fix_m01_runtime_ticket_mask_default_refuses() {
+        let src = include_str!("mod.rs");
+        let default_start = src
+            .find("fn write_runtime_ticket_mask(&self, _chain: &mut FpgaChain, _mask: u32)")
+            .expect("trait default for write_runtime_ticket_mask");
+        let default_body = &src[default_start..default_start + 400];
+        assert!(
+            default_body.contains("InvalidParameter"),
+            "the trait default must REFUSE (InvalidParameter), never silently no-op"
+        );
+        // Every wired driver implements the hook.
+        for file in ["bm1387.rs", "bm1362.rs", "bm1366.rs", "bm1368.rs", "bm1397.rs", "bm1398.rs"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/drivers").join(file);
+            let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(
+                src.contains("fn write_runtime_ticket_mask"),
+                "{file} must implement the FIX-M01 runtime ticket-mask hook"
+            );
+        }
+    }
+
+    /// Driver engine defaults equal the MinerProfile hardware difficulty, so
+    /// the resolver seed and the daemon-side bookkeeping (hw_difficulty from
+    /// MinerProfile) can never diverge.
+    #[test]
+    fn fix_m01_driver_defaults_equal_miner_profile_difficulty() {
+        for (chip_id, default) in [
+            (0x1387u16, 256u32),
+            (0x1362, 256),
+            (0x1366, 256),
+            (0x1368, 128),
+            (0x1397, 256),
+            (0x1398, 256),
+        ] {
+            let profile = MinerProfile::for_chip(chip_id)
+                .unwrap_or_else(|| panic!("no MinerProfile for 0x{chip_id:04X}"));
+            assert_eq!(
+                profile.hardware_difficulty, default,
+                "engine default drifted from MinerProfile for 0x{chip_id:04X}"
+            );
+        }
+    }
+
 }

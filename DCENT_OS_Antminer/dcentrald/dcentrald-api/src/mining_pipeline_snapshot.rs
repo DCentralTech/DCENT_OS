@@ -194,6 +194,13 @@ impl MiningPipelineSnapshotAccumulator {
                 copy_job_id(&mut self.snapshot, msg);
                 copy_last_share(&mut self.snapshot, msg, "lucky");
             }
+            WsMiningSyncEventKind::BlockFound => {
+                // jd-blockfound lane: JD block-found events are rare and
+                // durable (latched in PoolState by the daemon handler); the
+                // pipeline snapshot only records that the stream is alive.
+                self.snapshot.last_notify_timestamp_ms = Some(msg.timestamp_ms);
+                copy_job_id(&mut self.snapshot, msg);
+            }
         }
 
         self.snapshot
@@ -285,6 +292,7 @@ mod tests {
             intensity: None,
             error_code: None,
             error_msg: None,
+            block_hash: None,
         }
     }
 

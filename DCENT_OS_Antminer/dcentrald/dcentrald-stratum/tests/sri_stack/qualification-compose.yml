@@ -1,0 +1,17 @@
+# Compose 5.6.0. The launcher owns the external internal network.
+networks:
+  sri: !override
+    external: true
+    name: ${SRI_QUAL_NETWORK:?missing qualification network}
+
+services:
+  bitcoind:
+    ports: !reset []
+  sv2_tp:
+    ports: !reset []
+  pool_sv2:
+    ports: !reset []
+    env_file:
+      - ./qualification-pool.conf
+  tproxy_sv2:
+    ports: !reset []

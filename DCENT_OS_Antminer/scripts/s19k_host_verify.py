@@ -1614,7 +1614,7 @@ def main() -> int:
     assert "S19kBoardTtyEvidenceKind::DescendingAml" not in serial
     model_json = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "03-bosminer/bosminer_model.json"
     )
     if model_json.is_file():
@@ -1694,7 +1694,7 @@ def main() -> int:
     assert "S19K_78_DAEMONC_CMP_C8_INSN: u32 = 0xE350_00C8" in install_rs
     daemonc = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "09-stock-bitmain-current/usr_sbin_daemonc"
     )
     update_daemon = daemonc.parent / "usr_sbin_update-daemon"
@@ -1722,13 +1722,13 @@ def main() -> int:
         assert struct.unpack_from("<I", db, 0xEBC)[0] == 0xE35000C8
         if update_daemon.is_file():
             assert update_daemon.read_bytes() == db
-    mtd2 = ROOT.parents[1] / ""
+    mtd2 = ROOT.parents[1] / "vendor-inputs/extractions/s19k/mtd2_stock_system.bin"
     if mtd2.is_file():
         mb = mtd2.read_bytes()
         assert len(mb) == 52_428_800
         assert mb.find(b"updateporc") < 0
         assert mb[2_097_152 : 2_097_152 + 8] == b"ANDROID!"
-    mtd3 = ROOT.parents[1] / ""
+    mtd3 = ROOT.parents[1] / "vendor-inputs/extractions/s19k/mtd3_stock_config.bin"
     if mtd3.is_file():
         m3 = mtd3.read_bytes()
         assert len(m3) == 5_242_880
@@ -1750,7 +1750,7 @@ def main() -> int:
         assert m3[395_264:395_268] == b"UBI!"
     s97 = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "00-system/etc/init.d/S97recovery-flag"
     )
     if s97.is_file():
@@ -1766,7 +1766,7 @@ def main() -> int:
         assert "RECOVERY_FLAG_INSTALLED" not in s97t
     cgi = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "09-stock-bitmain-current/www_pages_cgi-bin_upgrade.cgi"
     )
     if cgi.is_file():
@@ -1789,7 +1789,7 @@ def main() -> int:
     assert "refuse_s19k_78_bosminer_log_as_fastuart_proof" in enum_rs
     bos_log = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "00-system/cap_init/bosminer.log.before"
     )
     if bos_log.is_file():
@@ -2538,7 +2538,7 @@ def main() -> int:
     assert "admit_s19k_aml_factory_sd_execute" in install_rs
     aml_sd = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/firmware-archive/vnish-farm-2026-05-01/stock/x19/s19kpro"
         / "AML-19k-Pro-202311151447-sd-card.zip"
     )
     if aml_sd.is_file():
@@ -3268,7 +3268,7 @@ def main() -> int:
     assert "admit_s19k_78_recovery_set_flag" in nand_env_rs
     nand_env_bin = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "00-system/nand_env.bin"
     )
     if nand_env_bin.is_file():
@@ -3653,7 +3653,7 @@ def main() -> int:
     assert "refuse_s19k_usb_acmdlin_as_nand_bootargs" in dtb_rs
     vnish_tar = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/firmware-archive"
         / "awesome-s19kpro-aml-nand-v1.2.6-install.tar.gz"
     )
     if vnish_tar.is_file():
@@ -3685,7 +3685,7 @@ def main() -> int:
         assert "admit_s19k_stock_revert_uimage" in install_rs
     dtb = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "08-luxos-capture/axg_s400_antminer.dtb"
     )
     if dtb.is_file():
@@ -3752,7 +3752,7 @@ def main() -> int:
         assert b"twoplane" in db
         xml_emmc = (
             ROOT.parents[1]
-            / ""
+            / "vendor-inputs/extractions/antminer-stock/s19kpro/stock-20231115"
             / "partition_emmc_miner.xml"
         )
         if xml_emmc.is_file():
@@ -3765,7 +3765,7 @@ def main() -> int:
     assert "U-Boot interrupt **not held**" not in uart_doc
     nand_env_bin = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "00-system/nand_env.bin"
     )
     if nand_env_bin.is_file():
@@ -3795,7 +3795,7 @@ def main() -> int:
         assert "earlycon=aml_uart,0xff803000" in env_txt
     recon_78 = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "00-system/recon.txt"
     )
     if recon_78.is_file():
@@ -3856,7 +3856,7 @@ def main() -> int:
     )
     held_s37_cap = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "03-bosminer/init_capture.txt"
     )
     if held_s37_cap.is_file():
@@ -3872,7 +3872,7 @@ def main() -> int:
         assert "echo 454" in held_s37
     dmesg_78 = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "00-system/cap_init/dmesg.before"
     )
     if dmesg_78.is_file():
@@ -3930,7 +3930,7 @@ def main() -> int:
     assert 'BOSMINER_GPIOD_RS: &str = "gpiod-0.2.3/src/lib.rs"' in gpio
     bos = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked"
     )
     if bos.is_file():
         bb = bos.read_bytes()
@@ -6785,7 +6785,7 @@ def main() -> int:
         assert "FUN_00bf2478" in share_rs
     bmu = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/antminer-stock/s19kpro/stock-20231108/update.bmu"
     )
     if bmu.is_file():
         bmu_b = bmu.read_bytes()
@@ -6800,7 +6800,7 @@ def main() -> int:
         )
         cv_pub = (
             ROOT.parents[1]
-            / ""
+            / "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226"
             / "unpacked/inner/CVCtrl_extracted/etc/bitmain.pub"
         )
         if cv_pub.is_file():
@@ -6845,7 +6845,7 @@ def main() -> int:
         assert int.from_bytes(bmu_b[0x800 + 0x40C : 0x800 + 0x410], "little") == 3
     fp_cv = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226"
         / "unpacked/inner/CVCtrl_extracted/usr/bin/FileParser"
     )
     if fp_cv.is_file():
@@ -6858,14 +6858,14 @@ def main() -> int:
         assert b"PEM_read_bio_RSA_PUBKEY" in fpb
     fp_sd = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/repos/HashSource/Antminer-Firmware-Internals"
         / "antminer_sd_fw/update_no_header/usr/bin/FileParser"
     )
     if fp_sd.is_file():
         assert b"datafile" not in fp_sd.read_bytes()
     zynq_uimage = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/repos/HashSource/Antminer-Firmware-Internals"
         / "Antminer_S19_Pro_zynq7007_BHB42XXX/uImage"
     )
     if zynq_uimage.is_file():
@@ -7543,7 +7543,7 @@ def main() -> int:
 
     stock_cgi = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "09-stock-bitmain-current/www_pages_cgi-bin_upgrade.cgi"
     )
     if stock_cgi.is_file():
@@ -7552,7 +7552,7 @@ def main() -> int:
         assert "/usr/sbin/daemonc" in cgi
     daemonc = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "09-stock-bitmain-current/usr_sbin_daemonc"
     )
     if daemonc.is_file():
@@ -7564,7 +7564,7 @@ def main() -> int:
         assert b"updateporc.sh" in blob
     cvitek_porc = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226"
         / "unpacked/inner/CVCtrl_extracted/usr/sbin/updateporc.sh"
     )
     if cvitek_porc.is_file():
@@ -7577,7 +7577,7 @@ def main() -> int:
         assert cvitek_porc.stat().st_size == 3920
     fileparser = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226"
         / "unpacked/inner/CVCtrl_extracted/usr/bin/FileParser"
     )
     if fileparser.is_file():
@@ -7591,7 +7591,7 @@ def main() -> int:
         assert b"input miner_type and bmu miner type donot match!" in fp
     zynq_porc = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/repos/HashSource/Antminer-Firmware-Internals"
         / "Antminer_S19_Pro_zynq7007_BHB42XXX/minerfs_no_header/usr/sbin/updateporc.sh"
     )
     if zynq_porc.is_file():
@@ -7603,7 +7603,7 @@ def main() -> int:
         assert zynq_porc.stat().st_size == 2627
     s19k_bmu = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/antminer-stock/s19kpro/stock-20231108/update.bmu"
     )
     if s19k_bmu.is_file():
         hdr = s19k_bmu.read_bytes()[:64]
@@ -7620,7 +7620,7 @@ def main() -> int:
         assert any(x != 0 for x in sig4)
     burn = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/firmware-archive/bitmain-amlogic-downgrade/aml_sdc_burn.ini"
     )
     if burn.is_file():
         ini = burn.read_text(encoding="utf-8", errors="replace")
@@ -8036,7 +8036,7 @@ def main() -> int:
     init_order_spec.loader.exec_module(init_order_mod)
     held_bosminer = (
         ROOT.parent.parent
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked"
     )
     if held_bosminer.is_file():
         init_order_lines = init_order_mod.verify(held_bosminer)
@@ -8624,7 +8624,7 @@ def main() -> int:
     assert "observe_bm1366_uart_rx" in discover
     cap_serial = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/cap_serial"
     )
     assert (cap_serial / "ttyS1.rx.bin").read_bytes() == b""
     assert (cap_serial / "ttyS2.rx.bin").read_bytes() == b""
@@ -9034,7 +9034,7 @@ def main() -> int:
 
     jig = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/repos/amtc-s19kpro-jig/single_board_test_bm1366"
     )
     if jig.is_file():
         blob = jig.read_bytes()
@@ -9088,10 +9088,10 @@ def main() -> int:
     assert "refuse_held_cvctrl_uart_trans_as_s19k_aml_4cc0" in uart_job
     assert "format_uart_trans_host_bind_plan" in uart_job
     assert "refuse_uart_trans_set_baud_as_bind_step" in uart_job
-    assert "" in uart_job
+    assert "vendor-inputs/repos/HashSource" in uart_job
     live_bins = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29"
         / "04-binaries"
     )
     if live_bins.is_dir():
@@ -9100,7 +9100,7 @@ def main() -> int:
         assert not any(n.startswith("bmminer") for n in named)
     cv_ko = (
         ROOT.parents[1]
-        / ""
+        / "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226"
         / "unpacked/inner/CVCtrl_extracted/lib/modules/uart_trans.ko"
     )
     if cv_ko.is_file():
@@ -9567,7 +9567,7 @@ def main() -> int:
     ).read_text(encoding="utf-8", errors="replace")
     bosminer_bin = (
         ROOT.parent.parent
-        / ""
+        / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked"
     )
     if bosminer_bin.is_file():
         bos = bosminer_bin.read_bytes()
@@ -9577,7 +9577,7 @@ def main() -> int:
         assert bos[first_5305 - 4 : first_5305] == bytes.fromhex("52050000")
     jig_bin = (
         ROOT.parent.parent
-        / ""
+        / "vendor-inputs/repos/amtc-s19kpro-jig/single_board_test_bm1366"
     )
     if jig_bin.is_file():
         jig = jig_bin.read_bytes()

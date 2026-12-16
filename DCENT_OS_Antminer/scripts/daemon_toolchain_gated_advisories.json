@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "expires_at": "2027-03-01T00:00:00Z",
+  "findings": [
+    {
+      "advisory": "RUSTSEC-2026-0620",
+      "package": "curve25519-dalek",
+      "version": "4.1.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+      "rationale": "The affected AVX-512 backend is compiled only under cfg(all(curve25519_dalek_backend = \"simd\", nightly)) (curve25519-dalek 4.1.3 src/backend/mod.rs:56; build.rs emits cfg(nightly) only on a nightly rustc). Release and gate builds use the exact stable Rust pinned in daemon_supply_chain_tools.json and rust-toolchain.toml, and device targets are ARMv7/AArch64 (serial backend). Consumers: ed25519-dalek 2.2.0 (signature verification; non-optional, shipped in every daemon build) and crypto_box 0.9.1 (optional DATUM feature); dormant on stable regardless of consumer. The nightly fuzz-smoke CI job does compile the AVX-512 backend on x86_64, but fuzz builds are test-only and never shipped. 5.0.0 enables AVX-512 on stable rustc >= 1.89 and is never admitted; 5.1.0 carries the fix and arrives with the ed25519-dalek 3 upgrade, which must update this entry.",
+      "consumers": [
+        "crypto_box 0.9.1",
+        "ed25519-dalek 2.2.0"
+      ],
+      "reviewer": "DCENT_SEC (D-Central Technologies), 0.11.0 WP-34",
+      "reviewed_at": "2026-11-30T00:00:00Z"
+    }
+  ]
+}

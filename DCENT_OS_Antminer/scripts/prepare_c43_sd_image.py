@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from removable_media_tools import remove_environment_writer
 import shutil
 import struct
 import subprocess
@@ -17,7 +18,7 @@ import zlib
 PROJECT = Path(__file__).resolve().parents[1]
 DASHBOARD = PROJECT / "dashboard/dist"
 WORKSPACE = PROJECT.parents[1]
-DONOR = WORKSPACE / ""
+DONOR = WORKSPACE / "vendor-inputs/extractions/s9se/inner"
 OVERLAY = PROJECT / "br2_external_dcentos/board/zynq/c43/rootfs-overlay"
 TARGETS = ("am1-s9se", "am1-s9k")
 # Stable target/layout identifiers allow reviewed root updates to preserve the
@@ -148,6 +149,11 @@ def extract_fpga(boot: bytes) -> bytes:
 
 
 def boot_environment() -> dict[str, str]:
+    # SD-ADV-M5 law: uenvcmd boots kernel + dtb with NO ramdisk slot
+    # (bootm 0x02000000 - 0x03000000) and mounts the root from partition 2
+    # (root=/dev/mmcblk0p2). The stock nandboot_sd fallback fatloads a
+    # ramdisk we deliberately do not compose; see the BOOT_NAMES law in
+    # the toolbox reader (c43_native_image.py). Never invent a ramdisk.
     digest = bytes.fromhex(BITSTREAM_SHA256)
     writes = " && ".join(f"mw.l 0x{0x7F0000 + offset:x} 0x{int.from_bytes(digest[offset:offset+4], 'little'):08x} 1"
                          for offset in range(0, 32, 4))
@@ -321,6 +327,7 @@ def prepare_root(root: Path, target: str, binaries: Path, root_uuid: str, data_u
             if not path.is_file():
                 raise ValueError("foreign image override is not a regular file")
             path.unlink()
+    remove_environment_writer(root)
     # The audited base has no active XIL seed directory. Reject one rather than
     # permitting an unknown baked payload to affect this image composition.
     if checked_path(root, "etc/dcentos/xil-seed").exists():
@@ -390,6 +397,16 @@ def assemble(output: Path, target: str) -> Path:
     with image.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
+    # SD-ADV-L1/L2: record the actual filesystem identities beside the
+    # artifacts so the independent reader can claim-check them (any claimed
+    # UUID/serial must equal inspection; historical manifests without these
+    # fields stay admissible).
+    with (output / "rootfs.ext2").open("rb") as stream:
+        stream.seek(1128)
+        root_uuid = str(uuid.UUID(bytes=stream.read(16)))
+    with (output / "boot.vfat").open("rb") as stream:
+        stream.seek(67)
+        boot_fat_serial = f"0x{struct.unpack('<I', stream.read(4))[0]:08x}"
     artifacts = {}
     for name in ("BOOT.BIN", "uImage", "devicetree.dtb", "c43-system.bin", "c43-fabric.itb", "uEnv.txt", "rootfs.ext2", "data.ext4"):
         path = output / name
@@ -400,6 +417,8 @@ def assemble(output: Path, target: str) -> Path:
                 "boot_artifacts_complete": True, "artifacts": artifacts,
                 "partitions": [{"index": index + 1, "start_sector": start, "sectors": sectors, "type": kind}
                                for index, (_, start, sectors, kind) in enumerate(parts)],
+                "root_uuid": root_uuid, "data_uuid": DATA_UUIDS[target],
+                "boot_fat_serial": boot_fat_serial,
                 "nand_writes": False, "physical_qualification": "pending"}
     image.with_suffix(image.suffix + ".manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return image

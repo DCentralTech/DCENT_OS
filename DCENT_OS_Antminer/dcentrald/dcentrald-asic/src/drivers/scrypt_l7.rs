@@ -3,7 +3,7 @@
 //! **KICKOFF (W3-B, 2026-07-07).** This is DCENT_OS's FIRST non-SHA256 chip
 //! driver. It is default-OFF behind the `scrypt-l7` Cargo feature (production
 //! SHA256 builds do not compile it). It pins the W3-A reverse-engineering facts
-//! and mirrors the
+//! () and mirrors the
 //! structure of `bm1397.rs`. It is NOT a live miner: the chain / work-FIFO
 //! bring-up is deliberately DEFERRED (see §"Deferred: chain-FIFO" below), so
 //! `init_chain` / `send_work` fail closed with a clear message.

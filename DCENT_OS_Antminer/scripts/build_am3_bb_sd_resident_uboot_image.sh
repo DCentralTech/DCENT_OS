@@ -486,7 +486,9 @@ loadfdt=load mmc ${mmcdev}:${mmcpart} ${fdtaddr} ${fdtfile}
 loadinitramfs=load mmc ${mmcdev}:${mmcpart} ${initramfsaddr} ${initramfsfile}
 loaduimage=load mmc ${mmcdev}:${mmcpart} ${loadaddr} ${bootfile}
 bootinitramfs=bootm ${loadaddr} ${initramfsaddr} ${fdtaddr}
-uenvcmd=echo DCENT_OS SD-first multi-firmware-ready boot; run loaduimage; run loadfdt; run loadinitramfs; run bootinitramfs
+# A single multi-variable run stops at the first failure on both U-Boot command
+# parsers. Separate commands would still boot with stale RAM after a failed load.
+uenvcmd=echo DCENT_OS SD-first multi-firmware-ready boot; run loaduimage loadfdt loadinitramfs bootinitramfs
 EOF
 
 cat > "$README_TMP" <<EOF

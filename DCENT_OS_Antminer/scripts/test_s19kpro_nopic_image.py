@@ -11,9 +11,9 @@ PROJECT = Path(__file__).resolve().parents[1]
 ROOT = PROJECT.parents[1]
 BOARD = PROJECT / "br2_external_dcentos/board/amlogic"
 TARGET = "am3-s19kpro-nopic"
-DONOR = ROOT / (""
+DONOR = ROOT / ("vendor-inputs/extractions/re-armada/"
                 "vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install")
-LEGACY_DONOR = (ROOT / ""
+LEGACY_DONOR = (ROOT / "vendor-inputs/extractions/vnish-farm/s19kpro/"
                 "vnishfarm-1.2.6-rc5-aml-nand-install")
 
 
@@ -137,7 +137,7 @@ class ImageRecipes(unittest.TestCase):
         self.assertIn("boot-safeoff", policy)
         self.assertIn("daemon-hardware", policy)
         self.assertNotIn("ota-storage", policy)
-        self.assertEqual((overlay / "etc/dcentos-version").read_text().strip(), "0.9.0")
+        self.assertEqual((overlay / "etc/dcentos-version").read_text().strip(), "0.11.0")
 
     def test_post_image_rejects_foreign_identity_before_tool_execution(self):
         with tempfile.TemporaryDirectory() as temporary:

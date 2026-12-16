@@ -3,6 +3,7 @@
 //! Stratum V1 uses newline-delimited JSON over raw TCP.
 //! This module handles the TCP stream, line buffering, and reconnection.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{
@@ -12,13 +13,83 @@ use tokio::io::{
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::{self, pki_types::ServerName};
 use tokio_rustls::TlsConnector;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
 
 type BoxedStream = Box<dyn AsyncReadWrite>;
+
+/// FIX-H / H-03 (2026-11-03): dead-peer detection on every pool socket.
+///
+/// Before this change a silently-dead pool peer (half-open TCP — the most
+/// common real-world failure in the NAT'd home networks our space-heater
+/// fleet deploys into) was invisible until the 300 s read timeout: 5
+/// minutes of 100 % stale hashrate per event. cgminer-class miners set
+/// `tcp_keepidle = 45` on every pool socket and fail over on the first IO
+/// error (`canaan-cgminer/util.c:66,84-86`).
+///
+/// Tuning (deliberate, cgminer-informed):
+/// - idle 45 s: first probe well inside the ~30 s notify cadence window x2,
+///   matching cgminer's keepidle exactly;
+/// - interval 15 s, retries 3: a peer is declared dead after 45 + 3*15 =
+///   90 s of silence — 3 probes instead of cgminer's KEEPCNT=1 to avoid
+///   false failovers on transient NAT/LAN loss, still in the same
+///   detection class (~90 s vs their ~45-60 s, vs our previous ≥ 300 s).
+/// Together with the 90 s `no_notify_failover_secs` default and the 120 s
+/// read backstop below, the whole detection stack now fires in the
+/// 90-120 s class instead of 300+.
+pub const POOL_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(45);
+pub const POOL_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const POOL_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+/// Apply the full pool-socket option set (TCP_NODELAY + TCP keepalive) to a
+/// freshly connected pool stream. Shared by the V1 TCP/TLS connect paths and
+/// the SV2 client's own TCP connect so every pool socket in the daemon gets
+/// identical dead-peer detection. `pub` so the integration-test crate can
+/// verify the kernel-level socket options (tests/pool_socket_keepalive.rs;
+/// the lib itself is `#![forbid(unsafe_code)]`).
+pub fn configure_pool_stream(stream: &TcpStream) {
+    // Disable Nagle's algorithm (TCP_NODELAY) for lower latency.
+    // Without this, the OS may buffer small writes (like share submissions)
+    // and delay them by up to 200ms waiting for more data. Mining shares
+    // are time-sensitive — every millisecond of latency increases stale risk.
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "set_nodelay failed on pool socket");
+    }
+    // SO_KEEPALIVE + idle/interval/retries (see the constants above).
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(POOL_TCP_KEEPALIVE_IDLE)
+        .with_interval(POOL_TCP_KEEPALIVE_INTERVAL)
+        .with_retries(POOL_TCP_KEEPALIVE_RETRIES);
+    match socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        Ok(()) => {
+            debug!(
+                idle_secs = POOL_TCP_KEEPALIVE_IDLE.as_secs(),
+                interval_secs = POOL_TCP_KEEPALIVE_INTERVAL.as_secs(),
+                retries = POOL_TCP_KEEPALIVE_RETRIES,
+                "pool socket keepalive armed (dead-peer detection in the ~90 s class)"
+            );
+        }
+        Err(error) => {
+            warn!(
+                %error,
+                "set_tcp_keepalive failed on pool socket; relying on the no-notify watchdog and read timeout for dead-peer detection"
+            );
+        }
+    }
+}
+
+/// Backstop for a stream that never yields a line. With keepalive armed
+/// (dead peer → IO error in ~90 s) and the no-notify watchdog at its 90 s
+/// default (polled at ≤ 15 s granularity), a healthy session always has
+/// traffic far below this bound; the timeout exists so a hostile/buggy
+/// peer that sends partial lines, or an operator who disabled both
+/// detectors, still fails over in bounded time. Aligned to 120 s
+/// (90 s policy window + 15 s watchdog granularity + slack) rather than
+/// the old 300 s backstop (FIX-H / H-03).
+const READ_LINE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const STRATUM_WIRE_LOG_SECRET_PLACEHOLDER: &str = "<redacted>";
 
@@ -93,6 +164,24 @@ pub struct PoolEndpoint {
     pub host: String,
     pub port: u16,
     pub tls: bool,
+}
+
+/// Socket tuple resolution and TLS IP identities require bare IPv6 literals;
+/// URL authorities retain brackets. Only unwrap a valid IPv6 literal so a
+/// malformed bracketed DNS name cannot become a valid certificate identity.
+fn socket_host(host: &str) -> &str {
+    match host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        Some(value) if value.parse::<std::net::Ipv6Addr>().is_ok() => value,
+        _ => host,
+    }
+}
+
+fn tls_server_name(host: &str) -> Result<ServerName<'static>, ConnectionError> {
+    ServerName::try_from(socket_host(host).to_string())
+        .map_err(|_| ConnectionError::InvalidServerName(host.to_string()))
 }
 
 /// Parse a Stratum V1 pool URL into an endpoint.
@@ -198,6 +287,45 @@ pub(crate) fn v1_line_over_cap(read_len: usize, had_newline: bool, cap: usize) -
     read_len > 0 && !had_newline && read_len >= cap
 }
 
+async fn connect_tls_in_budget<Plain, Secure, Handshake>(
+    timeout: Duration,
+    dial: impl Future<Output = std::io::Result<Plain>>,
+    handshake: impl FnOnce(Plain) -> Handshake,
+) -> Result<Secure, ConnectionError>
+where
+    Handshake: Future<Output = std::io::Result<Secure>>,
+{
+    let deadline = tokio::time::sleep(timeout).deadline();
+    let timed_out = |phase: &'static str| {
+        debug!(
+            phase,
+            ?timeout,
+            "TLS pool connection exhausted its connect budget"
+        );
+        ConnectionError::Timeout
+    };
+    let stream = tokio::time::timeout_at(deadline, dial)
+        .await
+        .map_err(|_| timed_out("tcp"))?
+        .map_err(ConnectionError::Io)?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(timed_out("tcp"));
+    }
+    let handshake = handshake(stream);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(timed_out("tls"));
+    }
+    let stream = tokio::time::timeout_at(deadline, handshake)
+        .await
+        .map_err(|_| timed_out("tls"))?
+        .map_err(ConnectionError::Io)?;
+    // Tokio can return an immediately ready future at its timer boundary.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(timed_out("tls"));
+    }
+    Ok(stream)
+}
+
 impl StratumConnection {
     /// Connect to a plaintext TCP pool with a timeout.
     pub async fn connect(
@@ -243,21 +371,18 @@ impl StratumConnection {
             timeout.as_secs(),
         );
 
-        let addr = format!("{}:{}", host, port);
-        let stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+        let stream = tokio::time::timeout(timeout, TcpStream::connect((socket_host(host), port)))
             .await
             .map_err(|_| ConnectionError::Timeout)?
             .map_err(ConnectionError::Io)?;
 
-        // Disable Nagle's algorithm (TCP_NODELAY) for lower latency.
-        // Without this, the OS may buffer small writes (like share submissions)
-        // and delay them by up to 200ms waiting for more data. Mining shares
-        // are time-sensitive — every millisecond of latency increases stale risk.
-        stream.set_nodelay(true).ok();
+        // TCP_NODELAY + FIX-H keepalive (dead-peer detection), one shared
+        // option set for every pool socket (see `configure_pool_stream`).
+        configure_pool_stream(&stream);
 
         info!(
             host, port,
-            "TCP connection established to {}:{} (TCP_NODELAY enabled for low-latency share submission)",
+            "TCP connection established to {}:{} (TCP_NODELAY + keepalive 45s/15sx3 enabled for low-latency share submission and dead-peer detection)",
             host, port,
         );
 
@@ -279,30 +404,31 @@ impl StratumConnection {
             timeout.as_secs(),
         );
 
-        let addr = format!("{}:{}", host, port);
-        let stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| ConnectionError::Timeout)?
-            .map_err(ConnectionError::Io)?;
-        stream.set_nodelay(true).ok();
+        let server_name = tls_server_name(host)?;
+        let tls_stream = connect_tls_in_budget(
+            timeout,
+            TcpStream::connect((socket_host(host), port)),
+            |stream| {
+                // Same socket options as plaintext. The TLS session runs over
+                // this TCP stream, so keepalive protects it too.
+                configure_pool_stream(&stream);
 
-        let root_store =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(config));
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| ConnectionError::InvalidServerName(host.to_string()))?;
-        let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, stream))
-            .await
-            .map_err(|_| ConnectionError::Timeout)?
-            .map_err(ConnectionError::Io)?;
+                let root_store = rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                );
+                let config = rustls::ClientConfig::builder()
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth();
+                let connector = TlsConnector::from(Arc::new(config));
+                connector.connect(server_name, stream)
+            },
+        )
+        .await?;
 
         info!(
             host,
             port,
-            "TLS connection established to {}:{} (rustls certificate verification and SNI enabled)",
+            "TLS connection established to {}:{} (rustls certificate verification enabled)",
             host,
             port,
         );
@@ -326,6 +452,15 @@ impl StratumConnection {
             max_line_bytes: DEFAULT_V1_MAX_LINE_BYTES,
             partial_line: Vec::new(),
         })
+    }
+
+    /// Test-only transport injection; normal socket/TLS construction is unchanged.
+    #[cfg(test)]
+    pub(crate) fn from_test_stream<S>(stream: S) -> Result<Self, ConnectionError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::from_stream(Box::new(stream), "in-memory-submit-fixture", 0, false)
     }
 
     /// Set the operational inbound-line byte cap from config
@@ -356,7 +491,7 @@ impl StratumConnection {
         // `\n` — can no longer grow this buffer without limit and OOM a
         // 228 MB-class miner on the primary live mining path.
         let n = tokio::time::timeout(
-            Duration::from_secs(300),
+            READ_LINE_TIMEOUT,
             (&mut self.reader)
                 .take(remaining as u64)
                 .read_until(b'\n', &mut self.partial_line),
@@ -445,7 +580,7 @@ pub enum ConnectionError {
     #[error("connection timeout")]
     Timeout,
 
-    #[error("read timeout (no data from pool for 5 minutes — pool may be down or connection dropped silently)")]
+    #[error("read timeout (no data from pool for 2 minutes — pool may be down or connection dropped silently; keepalive + no-notify watchdog should usually catch this first)")]
     ReadTimeout,
 
     #[error("pool sent an over-cap Stratum V1 line (exceeded {cap} bytes with no newline — hostile or buggy pool; connection will reconnect)")]
@@ -646,6 +781,235 @@ mod tests {
             assert_eq!(endpoint.host, "pool.example.com");
             assert_eq!(endpoint.port, 443);
             assert!(endpoint.tls);
+        }
+    }
+
+    #[test]
+    fn ipv6_socket_hosts_preserve_other_host_spellings() {
+        for (host, expected) in [
+            ("[::1]", "::1"),
+            ("::1", "::1"), // Pool-directed reconnects can supply bare literals.
+            ("[::ffff:192.0.2.1]", "::ffff:192.0.2.1"),
+            ("pool.example.com", "pool.example.com"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("[pool.example.com]", "[pool.example.com]"),
+            ("[::1", "[::1"),
+            ("[not:ipv6]", "[not:ipv6]"),
+        ] {
+            assert_eq!(socket_host(host), expected);
+        }
+        for invalid in ["[pool.example.com]", "[::1", "[not:ipv6]"] {
+            assert!(matches!(
+                tls_server_name(invalid),
+                Err(ConnectionError::InvalidServerName(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ipv6_tls_urls_use_ip_certificate_identity() {
+        for scheme in ["stratum+tls", "stratum+ssl"] {
+            let endpoint = parse_pool_endpoint(&format!("{scheme}://[::1]:443")).unwrap();
+            assert!(endpoint.tls);
+            assert_eq!(endpoint.port, 443);
+            // Keep the public parser's authority spelling compatible.
+            assert_eq!(endpoint.host, "[::1]");
+            assert_eq!(
+                tls_server_name(&endpoint.host).unwrap(),
+                ServerName::from(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+            );
+        }
+    }
+
+    fn memory_tls_configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../../tests/fixtures/v1_tls/ca.der").to_vec(),
+            ))
+            .unwrap();
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(
+                    include_bytes!("../../tests/fixtures/v1_tls/server.der").to_vec(),
+                )],
+                PrivatePkcs8KeyDer::from(
+                    include_bytes!("../../tests/fixtures/v1_tls/server-key.der").to_vec(),
+                )
+                .into(),
+            )
+            .unwrap();
+        (Arc::new(client_config), Arc::new(server_config))
+    }
+
+    fn memory_tls_handshake(host: &str) -> Result<Option<String>, rustls::Error> {
+        use std::io::Cursor;
+        let (client_config, server_config) = memory_tls_configs();
+        let mut client =
+            rustls::ClientConnection::new(client_config, tls_server_name(host).unwrap())?;
+        let mut server = rustls::ServerConnection::new(server_config)?;
+        // Real certificate verification over memory records; no sockets or miners.
+        for _ in 0..16 {
+            let mut outbound = Vec::new();
+            client.write_tls(&mut outbound).unwrap();
+            if !outbound.is_empty() {
+                server.read_tls(&mut Cursor::new(outbound)).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut inbound = Vec::new();
+            server.write_tls(&mut inbound).unwrap();
+            if !inbound.is_empty() {
+                client.read_tls(&mut Cursor::new(inbound)).unwrap();
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(server.server_name().map(str::to_string));
+            }
+        }
+        panic!("in-memory V1 TLS handshake did not complete");
+    }
+
+    async fn memory_tls_with_phases(
+        host: &str,
+        dial_delay: Duration,
+        handshake_delay: Duration,
+        budget: Duration,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>, ConnectionError> {
+        let (client_config, server_config) = memory_tls_configs();
+        let (client, server) = tokio::io::duplex(8_192);
+        let (dial_complete, start_accept) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            if start_accept.await.is_ok() {
+                tokio::time::sleep(handshake_delay).await;
+                let _ = tokio_rustls::TlsAcceptor::from(server_config)
+                    .accept(server)
+                    .await;
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let result = connect_tls_in_budget(
+            budget,
+            async move {
+                tokio::time::sleep(dial_delay).await;
+                dial_complete.send(()).unwrap();
+                Ok(client)
+            },
+            |stream| {
+                TlsConnector::from(client_config).connect(tls_server_name(host).unwrap(), stream)
+            },
+        )
+        .await;
+        let expected_result = match &result {
+            Ok(_) => "tls-ready",
+            Err(ConnectionError::Timeout) => "timeout",
+            Err(_) => "error",
+        };
+        eprintln!(
+            "elapsed_ms={} budget_ms={} result={expected_result}",
+            start.elapsed().as_millis(),
+            budget.as_millis()
+        );
+        server.abort();
+        let _ = server.await;
+        result
+    }
+
+    #[tokio::test]
+    async fn tls_budget_covers_both_connection_phases() {
+        // Each phase fits 450 ms alone. Together they exceed that budget.
+        let result = memory_tls_with_phases(
+            "pool.example.test",
+            Duration::from_millis(310),
+            Duration::from_millis(310),
+            Duration::from_millis(450),
+        )
+        .await;
+        assert!(matches!(result, Err(ConnectionError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn tls_budget_keeps_authenticated_success_and_identity_errors() {
+        assert!(memory_tls_with_phases(
+            "pool.example.test",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(3),
+        )
+        .await
+        .is_ok());
+        let wrong = memory_tls_with_phases(
+            "wrong.example.test",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(
+            matches!(wrong, Err(ConnectionError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+        );
+
+        let slow_dial = memory_tls_with_phases(
+            "pool.example.test",
+            Duration::from_millis(200),
+            Duration::ZERO,
+            Duration::from_millis(60),
+        )
+        .await;
+        assert!(matches!(slow_dial, Err(ConnectionError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn tls_budget_closes_waiting_loopback_endpoint() {
+        let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = endpoint.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut stream, address) = endpoint.accept().await.unwrap();
+            assert!(address.ip().is_loopback());
+            let mut first = [0];
+            stream.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, [0x16], "authentic TLS handshake record");
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+        });
+        let result = StratumConnection::connect_endpoint(
+            PoolEndpoint {
+                host: "127.0.0.1".into(),
+                port,
+                tls: true,
+            },
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(matches!(result, Err(ConnectionError::Timeout)));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn ipv6_tls_validates_certificate_address_and_preserves_dns_sni() {
+        for host in ["[::1]", "::1"] {
+            assert_eq!(memory_tls_handshake(host).unwrap(), None);
+        }
+        assert_eq!(
+            memory_tls_handshake("pool.example.test")
+                .unwrap()
+                .as_deref(),
+            Some("pool.example.test")
+        );
+        for host in ["[::2]", "wrong.example.test"] {
+            assert!(matches!(
+                memory_tls_handshake(host),
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForNameContext { .. }
+                ))
+            ));
         }
     }
 
@@ -951,6 +1315,61 @@ mod tests {
         assert!(
             s.to_lowercase().contains("reconnect"),
             "must hint reconnect: {s}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // FIX-H / H-03 (2026-11-03): pool-socket dead-peer detection.
+    // The KERNEL-level getsockopt verification lives in
+    // tests/pool_socket_keepalive.rs (an integration-test crate — this lib
+    // is `#![forbid(unsafe_code)]`, so raw libc socket-option reads cannot
+    // live in unit tests).
+    // -----------------------------------------------------------------------
+
+    /// The detection stack is coherent: keepalive detects in the ~90 s
+    /// class, the read backstop is 120 s (90 s policy + 15 s watchdog
+    /// granularity + slack), and both sit far below the retired 300 s.
+    #[test]
+    fn dead_peer_detection_stack_is_coherent_and_fast() {
+        assert_eq!(POOL_TCP_KEEPALIVE_IDLE, Duration::from_secs(45));
+        assert_eq!(POOL_TCP_KEEPALIVE_INTERVAL, Duration::from_secs(15));
+        assert_eq!(POOL_TCP_KEEPALIVE_RETRIES, 3);
+        let worst_keepalive =
+            POOL_TCP_KEEPALIVE_IDLE + POOL_TCP_KEEPALIVE_INTERVAL * POOL_TCP_KEEPALIVE_RETRIES;
+        assert_eq!(worst_keepalive, Duration::from_secs(90));
+        assert_eq!(READ_LINE_TIMEOUT, Duration::from_secs(120));
+        assert!(READ_LINE_TIMEOUT > worst_keepalive);
+        assert!(READ_LINE_TIMEOUT < Duration::from_secs(300));
+        assert!(
+            ConnectionError::ReadTimeout
+                .to_string()
+                .contains("2 minutes"),
+            "the diagnostic must match the 120 s backstop: {}",
+            ConnectionError::ReadTimeout
+        );
+    }
+
+    /// Source contract: BOTH V1 connect paths (plaintext and TLS) route
+    /// through the one shared option set, so no future connect site can
+    /// regress to nodelay-only sockets.
+    #[test]
+    fn every_v1_connect_path_applies_the_shared_pool_socket_options() {
+        let src = include_str!("connection.rs");
+        let tcp = src
+            .split_once("async fn connect_tcp(")
+            .expect("connect_tcp");
+        let tcp_body = tcp.1.split_once("async fn connect_tls(").expect("body");
+        assert!(
+            tcp_body.0.contains("configure_pool_stream(&stream);"),
+            "connect_tcp must use the shared pool-socket option set"
+        );
+        let tls_body = tcp_body
+            .1
+            .split_once("fn from_stream(")
+            .expect("connect_tls body");
+        assert!(
+            tls_body.0.contains("configure_pool_stream(&stream);"),
+            "connect_tls must use the shared pool-socket option set"
         );
     }
 }

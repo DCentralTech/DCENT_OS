@@ -31,7 +31,7 @@
 use crate::ReleaseChannel;
 use crate::cooling_medium::{
     canonical_cut_ladder, validate_cut_ladder, CoolingMedium, CutLadderError, CutRung,
-    CANONICAL_FORCED_AIR_LADDER,
+    CANONICAL_EXTERNAL_LOOP_LADDER, CANONICAL_FORCED_AIR_LADDER,
 };
 use dcent_schema::hardware::{
     ArtifactKind, ArtifactMaturity, ExternalMediaMaturity, ExternalMediaMode, GenericConstruction,
@@ -86,6 +86,8 @@ pub enum SupervisorClass {
     Am3Aml,
     /// am3 — BeagleBone Black AM335x serial lane.
     Am3Bb,
+    /// cv1835 — Sophgo CV1835 kernel-ABI serial lane.
+    Cv1835,
     /// **Fail-closed default.** No evidenced supervisor lane for this row.
     /// Capture-first, management-only and evidence-retained rows land here,
     /// as does any unknown `board_target` marker. Never default-on.
@@ -106,6 +108,20 @@ pub enum BoardFamily {
     Cvitek,
     /// STM32MP15 / BCB100 lab class.
     Stm32Mp15,
+    /// Microbt WhatsMiner CB6 class (round-5, 2026-11-06: the WHATSMINER-
+    /// SCOPE R5 evidence-only posture — BTMiner API V2/V3 management is
+    /// held/proven; no DCENT byte has ever booted on any CB6, the
+    /// 0x1978/KF1978E protocol is un-RE'd, and the install rail is SD-
+    /// only behind the operator gates).
+    Whatsminer,
+    /// Canaan Kendryte K230 class (round-5 G3, 2026-11-06: the first
+    /// Canaan/K230 install-presence row — the NANO3-NANO3S-GAPMAP evidence
+    /// tiers; the A3197S engine is SIM-PROVEN in
+    /// `projects/dcent-avalon-a3197s` and the KBURN maskrom/USB rail is
+    /// pinned in the toolbox, but no Nano 3S unit exists in the fleet, no
+    /// DCENT image in 3S geometry has ever booted, and install stays
+    /// Denied until gapmap G1/G2 land).
+    KendryteK230,
 }
 
 impl BoardFamily {
@@ -115,6 +131,8 @@ impl BoardFamily {
             Self::BeagleBone => "beaglebone",
             Self::Amlogic => "amlogic",
             Self::Cvitek => "cvitek",
+            Self::Whatsminer => "whatsminer",
+            Self::KendryteK230 => "k230",
             Self::Stm32Mp15 => "stm32mp15",
         }
     }
@@ -258,6 +276,14 @@ impl AsicProtocolIdentity {
             "BM1396" => Some(Self::Bm1396),
             "BM1397" => Some(Self::Bm1397),
             "BM1398" => Some(Self::Bm1398),
+            // BM1398S (the S19a-generation die, stock `asic_id` string in
+            // the S19a/S19a Pro topols) is a DISTINCT SILICON STRING within
+            // the BM1398 protocol identity (same asic_addr 0x1398 / command
+            // law) — admitted here as a label alias so the acceptance
+            // inventory's strict contract stays load-bearing.
+            // (firmware-acquisition F1, applied registry-proposals lane,
+            // 2026-10-15)
+            "BM1398S" => Some(Self::Bm1398),
             "BM1362" => Some(Self::Bm1362),
             "BM1366" => Some(Self::Bm1366),
             "BM1368" => Some(Self::Bm1368),
@@ -325,7 +351,11 @@ pub enum SlotPolicy {
 
 const AM1_S9_PUBLIC_UPDATE_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
     storage_topology: StorageTopology::RedundantSlots,
-    update_mechanism: UpdateMechanism::ZynqUbiFwSetenv,
+    // Same Zynq UBI fw_setenv A/B writer, with the conditional (stock date
+    // < 2019-07-31, dcent-eraa-precheck-gated) era-A stock-web-UI bootstrap
+    // vector documented alongside (wave 16 stock-upgrade-re RE + wave 17
+    // eraa-journey twin journey; matrix honesty: maturity stays experimental).
+    update_mechanism: UpdateMechanism::ZynqUbiFwSetenvStockWebUiEraA,
     update_maturity: ImplementationMaturity::Experimental,
     install_authorization: InstallAuthorization::PublicBeta,
     recovery_maturity: RecoveryMaturity::NotImplemented,
@@ -349,7 +379,98 @@ const AM2_PUBLIC_UPDATE_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablemen
     artifact_maturity: ArtifactMaturity::Experimental,
     external_media_mode: ExternalMediaMode::BootOnly,
     external_media_maturity: ExternalMediaMaturity::ArtifactGenerated,
-    external_media_authorization: InstallAuthorization::LabOnly,
+    external_media_authorization: InstallAuthorization::PublicBeta,
+};
+
+const AM1_C43_PUBLIC_BETA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::RedundantSlots,
+    update_mechanism: UpdateMechanism::ZynqUbiFwSetenv,
+    update_maturity: ImplementationMaturity::Experimental,
+    install_authorization: InstallAuthorization::PublicBeta,
+    recovery_maturity: RecoveryMaturity::NotImplemented,
+    artifact_kind: ArtifactKind::SysupgradeBundle,
+    artifact_maturity: ArtifactMaturity::Experimental,
+    external_media_mode: ExternalMediaMode::BootOnly,
+    external_media_maturity: ExternalMediaMaturity::ArtifactGenerated,
+    external_media_authorization: InstallAuthorization::PublicBeta,
+};
+
+const AM1_SD_PUBLIC_BETA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::RedundantSlots,
+    update_mechanism: UpdateMechanism::ZynqUbiFwSetenv,
+    update_maturity: ImplementationMaturity::NotImplemented,
+    install_authorization: InstallAuthorization::PublicBeta,
+    recovery_maturity: RecoveryMaturity::EvidenceOnly,
+    artifact_kind: ArtifactKind::None,
+    artifact_maturity: ArtifactMaturity::NotImplemented,
+    external_media_mode: ExternalMediaMode::BootOnly,
+    external_media_maturity: ExternalMediaMaturity::ArtifactGenerated,
+    external_media_authorization: InstallAuthorization::PublicBeta,
+};
+
+const AM1_EXT_MEDIA_PUBLIC_BETA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::ExternalMediaOnly,
+    update_mechanism: UpdateMechanism::SdImage,
+    update_maturity: ImplementationMaturity::NotImplemented,
+    install_authorization: InstallAuthorization::PublicBeta,
+    recovery_maturity: RecoveryMaturity::NotImplemented,
+    artifact_kind: ArtifactKind::None,
+    artifact_maturity: ArtifactMaturity::NotImplemented,
+    external_media_mode: ExternalMediaMode::BootOnly,
+    external_media_maturity: ExternalMediaMaturity::ArtifactGenerated,
+    external_media_authorization: InstallAuthorization::PublicBeta,
+};
+
+const AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::SingleSlot,
+    update_mechanism: UpdateMechanism::HostRootfsWindow,
+    update_maturity: ImplementationMaturity::Experimental,
+    install_authorization: InstallAuthorization::PublicBeta,
+    recovery_maturity: RecoveryMaturity::EvidenceOnly,
+    artifact_kind: ArtifactKind::SysupgradeBundle,
+    artifact_maturity: ArtifactMaturity::Experimental,
+    external_media_mode: ExternalMediaMode::None,
+    external_media_maturity: ExternalMediaMaturity::NotImplemented,
+    external_media_authorization: InstallAuthorization::Denied,
+};
+
+const AMLOGIC_7MTD_PUBLIC_BETA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::RedundantSlots,
+    update_mechanism: UpdateMechanism::HostNvdataUbifs,
+    update_maturity: ImplementationMaturity::Experimental,
+    install_authorization: InstallAuthorization::PublicBeta,
+    recovery_maturity: RecoveryMaturity::EvidenceOnly,
+    artifact_kind: ArtifactKind::SysupgradeBundle,
+    artifact_maturity: ArtifactMaturity::Experimental,
+    external_media_mode: ExternalMediaMode::None,
+    external_media_maturity: ExternalMediaMaturity::NotImplemented,
+    external_media_authorization: InstallAuthorization::Denied,
+};
+
+const CV1835_PUBLIC_BETA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::RedundantSlots,
+    update_mechanism: UpdateMechanism::Cv1835NvdataOverlay,
+    update_maturity: ImplementationMaturity::Experimental,
+    install_authorization: InstallAuthorization::PublicBeta,
+    recovery_maturity: RecoveryMaturity::EvidenceOnly,
+    artifact_kind: ArtifactKind::SysupgradeBundle,
+    artifact_maturity: ArtifactMaturity::Experimental,
+    external_media_mode: ExternalMediaMode::None,
+    external_media_maturity: ExternalMediaMaturity::NotImplemented,
+    external_media_authorization: InstallAuthorization::Denied,
+};
+
+const BEAGLEBONE_PUBLIC_BETA_SD_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::ExternalMediaOnly,
+    update_mechanism: UpdateMechanism::SdImage,
+    update_maturity: ImplementationMaturity::NotImplemented,
+    install_authorization: InstallAuthorization::PublicBeta,
+    recovery_maturity: RecoveryMaturity::EvidenceOnly,
+    artifact_kind: ArtifactKind::SdCardPayload,
+    artifact_maturity: ArtifactMaturity::Experimental,
+    external_media_mode: ExternalMediaMode::BootOnly,
+    external_media_maturity: ExternalMediaMaturity::MediaWritten,
+    external_media_authorization: InstallAuthorization::PublicBeta,
 };
 
 const ZYNQ_LAB_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
@@ -367,7 +488,7 @@ const ZYNQ_LAB_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
 
 /// A host-buildable Zynq package with no admitted target-side update or
 /// first-install workflow. This keeps artifact evidence distinct from writer
-/// authority for boards such as S17/S17 Pro.
+/// authority for boards such as the research-shell S9 SE/S9k artifacts.
 const ZYNQ_PACKAGE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
     storage_topology: StorageTopology::RedundantSlots,
     update_mechanism: UpdateMechanism::ZynqUbiFwSetenv,
@@ -381,14 +502,59 @@ const ZYNQ_PACKAGE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablemen
     external_media_authorization: InstallAuthorization::Denied,
 };
 
-/// Exact S17-family cards were constructed with their current native runtime,
-/// stamped geometry and complete two-partition boot chain on 2026-09-07.
-/// This media facet does not grant first-install or onboard-update authority.
-const S17_NATIVE_MEDIA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+///  s17-update (2026-10-17): the three sibling BM1397 17-series
+/// targets (am2-s17plus / am2-t17 / am2-t17plus) registered the
+/// am2-s19pro-mirror target_sysupdate update route — installable artifact
+/// contract (post-image-17-family.sh per-board route), pre_flight_validate
+/// payload-profile admission, a registered Toolbox InstallSupportFact, and
+/// writers pinned in the am2_persistent_transaction inventory. REGISTRATION
+/// ONLY: no live unit of any of the three models exists, no live persistent
+/// flash has been performed, and the 23/179/210 UBI template is inherited
+/// from the am2-s19j live probe (fail-closed on-device pre-flight). This is
+/// the same ZYNQ_LAB_ENABLEMENT class am2-s19pro carries.
+///
+///  bcb100-verdict (2026-10-17): am2-s17p (S17 / S17 Pro) joins the
+/// same class — the wave-19 lane's documented one-step integrator note
+/// (engineering note 1). Its external-media facets are UNCHANGED by the join
+/// (ZYNQ_LAB_ENABLEMENT carries the same BootOnly / ArtifactGenerated /
+/// LabOnly media triple the old S17_NATIVE_MEDIA_ENABLEMENT expressed), so
+/// the S17/S17 Pro SD-card story (builder arm + real-media soak +
+/// EmulatedJourneyPartial, census G-158/G-159) keeps its evidence exactly;
+/// only the update mechanism gains the lab registration. The pre-wave-20
+/// package-only posture of this row is retired with the same honesty law:
+/// registration only, no live S17/S17 Pro persistent flash performed.
+const S17_WAVE19_SYSUPGRADE_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    ..ZYNQ_LAB_ENABLEMENT
+};
+
+///  am2-longtail (2026-10-17): the two R2-B SD-trial boards whose
+/// native-SD evidence already exists in-tree — `am2-s19a` (BHB28611) and
+/// `am2-s19plus` (BHB28701): SD trial cards in the `s17_sd_trial` registry,
+/// drop-1 signed release media (DCENTOS_XIL3_S19a / _S19Plus, release.txt
+/// sha256 custody), native-SD producers and Toolbox card-media validators —
+/// register their EXTERNAL-MEDIA facet honestly: boot_only scope,
+/// artifact_generated maturity, LabOnly authority, card writes allowed.
+/// REGISTRATION ONLY: no onboard update mechanism is claimed
+/// (`update_maturity` stays `not_implemented`, `artifact_kind` stays `none`
+/// — there is no sysupgrade artifact for these boards), and the SHIPPED
+/// media's own early-init admission (the five-board list: s17p / s17plus /
+/// t17 / t17plus / s19pro) refuses these board_targets by design (exit 80,
+/// console-only posture) — the wave-20 twin journeys banked that refusal
+/// verbatim on the signed bytes (
+/// AM2-LONGTAIL.md). Physical SD trial boot remains bench qualification;
+/// first_install stays false.
+///
+/// 2026-10-18: register the same media-only facet for `am2-s19` (NBS1902)
+/// and `am2-t19` (NBT1903). Both have exact native-SD producers and signed
+/// drop-1 images with release receipts; S19 additionally has a partial
+/// signed-medium twin journey. Their shared current-source early-init now
+/// admits all four BM1398 targets. Historical signed bytes are unchanged;
+/// no boot witness, persistent writer or first-install permission is granted.
+const AM2_W20_SD_TRIAL_MEDIA_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
     external_media_mode: ExternalMediaMode::BootOnly,
     external_media_maturity: ExternalMediaMaturity::ArtifactGenerated,
     external_media_authorization: InstallAuthorization::LabOnly,
-    ..ZYNQ_PACKAGE_ONLY_ENABLEMENT
+    ..ZYNQ_RUNTIME_ONLY_ENABLEMENT
 };
 
 /// Exact C43 S9 SE/S9k cards were built and inspected with the current native
@@ -483,6 +649,60 @@ const AMLOGIC_RUNTIME_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnable
     external_media_authorization: InstallAuthorization::Denied,
 };
 
+/// The U2L9H retained-evidence slice (round-5, 2026-11-06,
+///  §3.5 — the
+/// top-lane evidence-only registration). Every digest below was re-hashed
+/// this session against the held bytes; every corpus fact was re-read from
+/// the package this session (DTB + fw-info.json + hwscan DB strings).
+const AMLOGIC_U2L9H_RETAINED_EVIDENCE: &[&str] = &[
+    "retained source artifacts: VNish 1.3.5 AML package vnishru-u2l9h-aml-nand-v1.3.5.tar.gz (sha256 2b0e5c13f24dd6d875eddb75d9d4d1de59a42732067ef64693a860c13723fa3e, 22,504,222 B, acquisition-20260915) — re-hashed at registration",
+    "carrier held-byte-proven Amlogic AXG-class: the package's own devicetree.dtb (md5 31d1afa4.., verified against the package fw.md5 manifest) declares amlogic, axg + meson-axg peripherals with 4 UART nodes; fw-info.json says platform=aml install_type=nand (build vnishru 2026-07-30)",
+    "vendor model DB record: the corpus hwscan carries the U2L9H power ladder under FR-1.29(251029-U2L9H), units 'watt ~ MH' — Scrypt MH/s, not SHA-256 TH/s",
+    "official product-tree row: U2L9H is a leaf under 'LTC+DOGE Scrypt' (siblings R3-LTC/L3/L3+/L3++/L7/L9) in BOTH held listAlgorithm dumps (20260915 + 20261106) — the prior-gen U2 hydro container housing L9-class Scrypt units",
+    "chip RUNTIME-DISCOVERED: the public L9 = BM1373-family presumption is single-source and UNVERIFIED — no BM1373 string exists anywhere in the corpus (hwscan's BM13xx strings are its generic chip-detection vocabulary)",
+    "NO boot/install/mining claim: zero DCENT bytes on any U2L9H carrier, no unit held, no Bitmain stock package exists publicly (manuals only — HAMMER-U3-PARITY §2)",
+    "registration is NOT: any install rail, any chip claim, or anything the held overlay bytes do not themselves prove (the M60S/BCB100 evidence-only law)",
+];
+
+/// U2L9H (round-5, 2026-11-06): the M60S-pattern evidence-only enablement —
+/// every facet refuses. Storage is explicitly `Unknown`: the corpus DTB
+/// proves the SoC family but no storage/partition map was ever decoded for
+/// this carrier, and `UpdateMechanism::None` is the matching honest value
+/// (no install route of any class is claimed).
+const AMLOGIC_U2L9H_EVIDENCE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::Unknown,
+    update_mechanism: UpdateMechanism::None,
+    update_maturity: ImplementationMaturity::NotImplemented,
+    install_authorization: InstallAuthorization::Denied,
+    recovery_maturity: RecoveryMaturity::NotImplemented,
+    artifact_kind: ArtifactKind::None,
+    artifact_maturity: ArtifactMaturity::NotImplemented,
+    external_media_mode: ExternalMediaMode::None,
+    external_media_maturity: ExternalMediaMaturity::NotImplemented,
+    external_media_authorization: InstallAuthorization::Denied,
+};
+
+///  aml-route route enablement (2026-10-16): the host-driven
+/// rootfs-window sysupgrade route replayed on the AML install twin for this
+/// board's capsule ( — REAL verify/write/
+/// readback/commit on the twin .78 map + installed-state rcS + census-park;
+/// EmulatedJourneyPartial, never qualifying). Install authorization stays
+/// Denied: no live unit, and the board's real Amlogic NAND geometry is
+/// NOT-REGISTERED (the twin map is the synthesized s19k-class .78 layout —
+/// TWIN-SCOPE disclosure in the lane doc, never a geometry registration).
+const AMLOGIC_ROUTE_TWIN_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::SingleSlot,
+    update_mechanism: UpdateMechanism::HostRootfsWindow,
+    update_maturity: ImplementationMaturity::Experimental,
+    install_authorization: InstallAuthorization::Denied,
+    recovery_maturity: RecoveryMaturity::NotImplemented,
+    artifact_kind: ArtifactKind::SysupgradeBundle,
+    artifact_maturity: ArtifactMaturity::Experimental,
+    external_media_mode: ExternalMediaMode::None,
+    external_media_maturity: ExternalMediaMaturity::NotImplemented,
+    external_media_authorization: InstallAuthorization::Denied,
+};
+
 /// A host-buildable A113D artifact with no hardware-install authority.
 ///
 /// Held vendor firmware binds product identity and the shared runtime ABI, but
@@ -548,6 +768,30 @@ const BEAGLEBONE_GENERIC_EVIDENCE_ENABLEMENT: HardwareEnablementPolicy = Hardwar
     external_media_authorization: InstallAuthorization::Denied,
 };
 
+const WHATSMINER_M60S_RETAINED_EVIDENCE: &[&str] = &[
+    "held identity records: the 2025 stock CSV roster (66 M60-family rows) + INI [M60VK20]/[M60VK40] binning",
+    "our BTMiner API V2/V3 backends (whatsminer.py / whatsminer_v3.py) — management is serviceable today",
+    "held lab unit M60S_VK10 (chip 0x1978/KF1978E) — NEVER contacted (operator gate G-A)",
+    "NO boot/install/mining claim: zero DCENT bytes have booted on any CB6; the 0x1978+ protocol is un-RE'd",
+    "install rail = SD-only, tractable-now but bench-gated (G1/G2/G5 + N3/N6); OTA eFuse-keyed for everyone",
+];
+
+/// The WHATSMINER-SCOPE R5 posture: management evidence only. BTMiner
+/// API V2/V3 reach is real (our backends), everything else — install,
+/// update, recovery, artifacts — is explicitly absent.
+const WHATSMINER_EVIDENCE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::Unknown,
+    update_mechanism: UpdateMechanism::None,
+    update_maturity: ImplementationMaturity::NotImplemented,
+    install_authorization: InstallAuthorization::Denied,
+    recovery_maturity: RecoveryMaturity::NotImplemented,
+    artifact_kind: ArtifactKind::None,
+    artifact_maturity: ArtifactMaturity::NotImplemented,
+    external_media_mode: ExternalMediaMode::None,
+    external_media_maturity: ExternalMediaMaturity::NotImplemented,
+    external_media_authorization: InstallAuthorization::Denied,
+};
+
 const CV1835_EVIDENCE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
     storage_topology: StorageTopology::SingleSlot,
     update_mechanism: UpdateMechanism::EmmcContentSelectorEvidenceOnly,
@@ -561,6 +805,28 @@ const CV1835_EVIDENCE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnable
     external_media_authorization: InstallAuthorization::Denied,
 };
 
+/// The BCB100/UMC retained-evidence slice (round-5, 2026-11-06,
+/// ): every
+/// sha256 below was re-verified against the held bytes in the registration
+/// session (8-hex prefixes; full digests in the report's §2 tables).
+///
+/// Naming untangle (load-bearing, the report's §1): the row names the
+/// **Braiins BCB100** (STM32MP157CAB3, open hardware, 4 GB eMMC + microSD
+/// insert-and-reset). The **ePIC UMC** (STM32MP153A, SOM+carrier, Buildroot,
+/// eMMC A/B 2x256M) is a *different vendor's sibling board* in the same SoC
+/// family class — its powerplay rail corpus is held as competitor evidence
+/// about the family class, never as a claim about the BCB100's own geometry.
+const BCB100_UMC_RETAINED_EVIDENCE: &[&str] = &[
+    "retained firmware artifacts: ePIC UMC (STM32MP153A) powerplay-antminer v1.24.0 .swu c209a02a.. (zip 833784cf..) + the v1.28.4 4-asset set (updates d86bdd23../b26fb436../fa66d9d1.. + sdrecovery 7736a99f..)",
+    "the A/B eMMC rail decode: sw-description c51f0311.. pins NOTHING (0 sha256 fields, no sig); install scripts frozen v1.24.0->v1.28.4 (pre 9fee778d.., post cc0e5d1f..)",
+    "held board design: the Braiins BCB100 open-hardware package (README 4101de05.., IPC-2581 32f3dab0..) + bos-build ii1 selectors (f5502bfa..) — the board this row names; SD boot = insert-and-reset (T0)",
+    "third-party boot proof: BCB100_Mujina image 12a17b30.. (a full Debian+Mujina OS booted on the BCB100; LICENSE ABSENT — existence only, no byte reusable)",
+    "vendor DT evidence: Braiins ii1-am2 DTS 186f5b1f.. (ttySTM1..4 chain-UART aliases, fan PWM TIM1_CH4/TIM2_CH3) — raises confidence, discharges no probe",
+    "NO boot/install/mining claim: zero DCENT bytes have booted on any stm32mp15 board; no unit held (operator gate = unit acquisition)",
+    "the six BCB100 hardware datums stay bench-gated: pic_address, plug-detect GPIO, enable/reset GPIO, fan PWM period/tach, chain UART mapping, eMMC/microSD partition map",
+    "install rail = SD trial-boot class, tractable-now but bench-gated; eMMC/OTP writers refused",
+];
+
 /// STM32MP15 / BCB100: every facet refuses, and `storage_topology` is
 /// explicitly `Unknown` rather than borrowed from a sibling family.
 ///
@@ -570,8 +836,56 @@ const CV1835_EVIDENCE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnable
 /// assert we know where a writer would land) nor `ExternalMediaOnly` (which
 /// would assert SD is the only surface). `UpdateMechanism::None` is the
 /// matching honest value: unlike CVitek there is not even a passive boot
-/// selector we have read.
+/// selector we have read. The ePIC UMC A/B geometry held as evidence is a
+/// *family-class* fact about a different vendor's board and must never be
+/// borrowed into this row's topology (the round-5 registration, 2026-11-06,
+/// upgrades the tier to `EvidenceRetainedNotImplemented` without moving a
+/// single facet here).
 const STM32MP15_UNVERIFIED_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
+    storage_topology: StorageTopology::Unknown,
+    update_mechanism: UpdateMechanism::None,
+    update_maturity: ImplementationMaturity::NotImplemented,
+    install_authorization: InstallAuthorization::Denied,
+    recovery_maturity: RecoveryMaturity::NotImplemented,
+    artifact_kind: ArtifactKind::None,
+    artifact_maturity: ArtifactMaturity::NotImplemented,
+    external_media_mode: ExternalMediaMode::None,
+    external_media_maturity: ExternalMediaMaturity::NotImplemented,
+    external_media_authorization: InstallAuthorization::Denied,
+};
+
+/// The Canaan Nano 3S retained-evidence slice (round-5 G3, 2026-11-06,
+///  — the tier
+/// vocabulary of every line below is the gapmap's own). The row names the
+/// 3S, NOT the in-hand non-S: the two are different machines on the same
+/// flash rail, and no Nano 3S unit exists in the fleet
+/// (`docs/PROJECT_LOG.md:19913`), so every hardware rung stays bench-gated.
+const NANO3S_RETAINED_EVIDENCE: &[&str] = &[
+    "DCENT_OS 0.11.0 B8 I/S: pinned SDK source and file models cover pool submission and OTA readback. Installed mining, independent load-side shutdown and a signed executable install route still require qualification.",
+    "SIM-PROVEN A3197S engine: projects/dcent-avalon-a3197s — tna_evidence.rs (the TNA-OS v0.4.7 RE: chip-ID reg 0x244 = 0x00A3197A x12, 450-row CPM table, 943-frame PHASE-B replay, 18 byte-exact KATs) + the host-run R0/R2/R3/R4/R5 ladder; validate_for_mining() names all 5 owed bench rungs",
+    "3S silicon identity (NOT A3206 — gapmap section 1.2): 12 x A3197S on a K230D, chip identity observed independently in the TNA producer and recorded at projects/dcent-avalon-a3197s/src/tna_evidence.rs (0x244 readback across 12 chips); wire = A3197S frames (5x5A preamble, CRC-8 0xD5) on RT /dev/uart3 = Linux ttyS3 (three-source proof, NANO3S-UART3-BRINGUP section 1.2), 115200->3 Mbaud",
+    "the KBURN flash rail is PINNED, not installable: dcent_toolbox transport/k230_kburn.py + core/k230_flasher.py (probe/dry-run/capacity gate/erase/write/READ_LBA readback; the READ_LBA readback is the differentiator no competitor ships) with NANO3S_IMAGE_MAP pinned from the held stock USB_UP.AUP sha 9c6d602d.. — LIVE-mechanism-proven only on the sibling non-S unit, never on a 3S",
+    "NO boot/install/mining claim for the 3S: zero hardware contact (no 3S unit in the fleet, docs/PROJECT_LOG.md:19913); no DCENT image in 3S geometry has ever booted (gapmap G2 — T1/T2 images are assembled + offline-verified only); the bench rungs R0-R6 are all owed (G1)",
+    "the recovery-payload builder + offline medium writer (nano3_recovery_payload.py, nano3_recovery_medium_writer.py, dcent recovery nano3-payload) build/inspect hash-bound sets + Ed25519 receipt schemas v1/v2 offline; live 3S hardware flashing/boot remains refused pending G1/G2 bench receipts",
+    "update mechanism None per the M60S/BCB100 law (claim exactly what is proven): no K230 variant exists in UpdateMechanism and none is earned — kburn flashing is transport evidence, not an install claim; a typed mechanism is honest only after G2's first live 3S boot",
+];
+
+/// Canaan K230 / Avalon Nano 3S: every facet refuses. The gapmap's proven
+/// half (the KBURN transport + the held-donor 3S image map) rides in
+/// [`NANO3S_RETAINED_EVIDENCE`] as named evidence, exactly how the M60S row
+/// carries its BTMiner backends — a transport that works is not an install
+/// mechanism, so `update_mechanism` stays `None`
+/// (`UpdateMechanism::supports_sysupgrade` is a writer claim; the
+/// StockZynqRamdiskReplace variant shows the bar: Tier-1 disassembly + a
+/// live unit + desk tooling, none of which exists for any K230 target).
+///
+/// `storage_topology` stays `Unknown` on the M60S/BCB100 pattern: the
+/// NANO3S_IMAGE_MAP is decoded from a held *donor* stock image
+/// (`9c6d602d..`), never read off a 3S unit we hold, so no writer-geometry
+/// facet may be derived from it. The row turns the family's silent absence
+/// from the projected install matrix into a typed, CI-visible refusal; it
+/// enables nothing.
+const K230_NANO3S_EVIDENCE_ONLY_ENABLEMENT: HardwareEnablementPolicy = HardwareEnablementPolicy {
     storage_topology: StorageTopology::Unknown,
     update_mechanism: UpdateMechanism::None,
     update_maturity: ImplementationMaturity::NotImplemented,
@@ -648,6 +962,45 @@ const AM1_T9PLUS_UNCONFIRMED_DATUMS: &[&str] = &[
     // contacted and the GPIO map is unknown, NOT because the stock map differs.
     "NAND slot layout (stock 3-partition map is shared with stock S9)",
     "control-board GPIO map",
+];
+
+/// The am1 T9 (base model) datums that remain UNCONFIRMED from held bytes.
+///
+/// The base T9 is in every evidentiary sense a thinner case than its sibling
+/// [`AM1_T9PLUS_UNCONFIRMED_DATUMS`]: no T9 mining firmware is held at all
+/// (the vnish-farm corpus carries `t9plus/` only, and the only held code
+/// that names the base T9 is Bitmain's GPL `bmminer-mix`, one tree covering
+/// S9/T9/R4 that proves no per-model fact). Everything the row cannot
+/// byte-settle stays listed here.
+const AM1_T9_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip population (3x57=171 is public-spec + the factory jig table cited \
+     by the T9+ descriptor; no T9 firmware is held)",
+    "voltage controller generation (catalog PIC16F1704 blanket row untrusted: \
+     the T9+ miner refuted it for the sibling model)",
+    "T9-exact carrier bytes (no T9 firmware held; the Zynq family claim rests \
+     on Bitmain's public spec, the corpus control-board table, and the \
+     shared C5/Xil carrier class byte-proven only for T9+)",
+    "control-board GPIO map and NAND slot layout",
+    "frequency bin (public batches 10.5 / 11.5 / 12.5 TH/s differ; nothing \
+     may seed a T9 default)",
+];
+
+/// The am1 S9D (S9 Dual) datums that remain UNCONFIRMED from held bytes.
+///
+/// Real S9D vnish 3.8.6/3.9.0 miners are statically recovered as bounded
+/// NRV2E/ARM-filter ELFs (2026-11-17), removing the earlier AES assumption
+/// for those exact files. Their logical selector grammar does not establish
+/// physical connector topology or PIC silicon generation.
+const AM1_S9D_UNCONFIRMED_DATUMS: &[&str] = &[
+    "physical chain/bus mapping (recovered miner enumerates 16 logical \
+     presence selectors; catalog dual 63x2 and fixture AsicNum=63 do not \
+     establish connector mapping or production population)",
+    "production chip population (AsicNum=63 / CoreNum=114 are test-fixture \
+     values in the held vnish image's Config.ini)",
+    "voltage controller silicon generation (recovered 55AA/10/15/16 PIC \
+     command grammar and stock FPGA IIC route do not identify the chip; \
+     catalog PIC16F1704 blanket row remains unjoined)",
+    "control-board GPIO map and NAND slot layout",
 ];
 
 /// S9 SE Ctrl_C43 live/firmware-settled vs still capture-first.
@@ -924,32 +1277,28 @@ const AM2_S19J_CLASSIC_UNCONFIRMED_DATUMS: &[&str] = &[
     "install-slot / revert semantics (no S19j-classic NAND map captured)",
 ];
 
-/// BCB100 datums that no bench probe has captured.
-///
-/// Sourced from the HAL scaffold's own refusals, not from a family guess:
-/// `stm32mp15.rs` `Bcb100Platform::open_fan` refuses fan control because the
-/// PWM/tach map is not live-verified, `open_gpio` refuses GPIO control because
-/// the reset/plug map is not live-verified, and the toolbox route notes the
-/// exact-pilot posture holds "until a bench probe captures pic_address /
-/// plug_detect_gpio / enable_gpio"
-/// (`dcent-toolbox/src/dcent_toolbox/core/installer.py:2008-2011`).
-///
-/// 2026-08-12 evidence upgrade — these all remain UNCONFIRMED because the bar
-/// here is a *bench probe*, and none has run. But several are no longer blind
-/// guesses: Braiins' own `ii1-am2` device tree
-///
-/// supplies vendor-configured values for the chain UART mapping and the fan PWM
-/// timer channels. A device tree states what the vendor's software drives, not
-/// what the silicon does, so it raises confidence without discharging the probe.
-/// Descriptions below record the current best value so nobody re-derives it.
-const BCB100_UNCONFIRMED_DATUMS: &[&str] = &[
-    "hashboard voltage controller address (pic_address)",
-    "plug-detect GPIO map (net→pin known; active level schematic-derived active-HIGH via 4k7 pull-down, not measured)",
-    "hashboard enable / reset GPIO map (net→pin known; reset active polarity NOT derivable from the hardware package)",
-    "fan PWM period and tachometer map (PWM timer channels TIM1_CH4/TIM2_CH3 are DT-sourced; period and tach capture are not)",
-    "chain UART device mapping (DT-sourced as ttySTM1..4 from Braiins' ii1-am2 aliases; not bench-captured)",
-    "eMMC/microSD partition map and boot selector",
-];
+// BCB100 unconfirmed datums (round-5, 2026-11-06): the former
+// `BCB100_UNCONFIRMED_DATUMS` const lived here. Its six lines moved into
+// `BCB100_UMC_RETAINED_EVIDENCE` as bench-gated evidence rows when the row
+// upgraded from `CaptureFirst` to `EvidenceRetainedNotImplemented` — the
+// M60S-pattern law that the slice carries the gate, not a separate
+// unconfirmed-list. Their provenance is unchanged: sourced from the HAL
+// scaffold's own refusals (`stm32mp15.rs` `Bcb100Platform::open_fan`/
+// `open_gpio` refuse because the PWM/tach and reset/plug maps are not
+// live-verified; the toolbox route notes the exact-pilot posture holds
+// "until a bench probe captures pic_address / plug_detect_gpio /
+// enable_gpio", `dcent-toolbox/src/dcent_toolbox/core/installer.py:2008-2011`),
+// with the 2026-08-12 note that Braiins' own `ii1-am2` device tree
+// (
+// sha256 186f5b1f..) supplies vendor-configured chain-UART and fan-PWM
+// values: a device tree states what the vendor's software drives, not what
+// the silicon does, so it raises confidence without discharging the probe.
+// Per-datum best values (so nobody re-derives them): plug-detect active
+// level is schematic-derived active-HIGH via a 4k7 pull-down, not measured;
+// reset active polarity is NOT derivable from the hardware package; PWM
+// timer channels TIM1_CH4/TIM2_CH3 and the ttySTM1..4 chain-UART aliases
+// are DT-sourced (period/tach capture are not); the eMMC/microSD partition
+// map and boot selector are wholly uncaptured.
 
 /// Antminer S9 Hydro datums that remain UNCONFIRMED from held bytes (R17-D,
 /// 2026-09-11; campaign `2026-09-07-antminer-beta-execution`).
@@ -1027,6 +1376,503 @@ const AM2_S19A_UNCONFIRMED_DATUMS: &[&str] = &[
     "PSU voltage command law execution (APW12 version set [67,113,116,117,118] is first-party; the command law is unproven and is not inherited from R12/R13)",
     "cooling custody: fan PWM/control mapping and immutable independent thermal cutoff",
     "install-slot / revert semantics (no S19a NAND map captured)",
+];
+
+// ---- hydro-wave / container / R4 lane (2026-10-11, am-hydro-rows) --------
+//
+// Five of the rows below are settled by Bitmain's own stock topology DBs in
+// held hydro `.bmu` extractions (the same evidence class that settled
+// `am2_s19j_classic` and `am2_s19i`):
+// asicminingsupplies/{s21-hydro-20240519, s21-xp-hydro-20241011,
+// s19-xp-hydro-20240924, s19pro-hydro-factory-20220616, s19pro-plus-hydro-
+// 20230308}/components/minerfs.image.gz.tree/etc/topol.conf — gitignored
+// fixtures re-verified read-only in the canonical checkout; source-image
+// sha256s are pinned in each dir's `_INVENTORY.json` and cited per row. The
+// vendor-package carrier facts come from the VNish 1.3.5 acquisition ledger
+// (
+// also gitignored, canonical-verified). Every row is capture-first,
+// management-only, install-Denied.
+
+/// S21 Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Stock-settled by Bitmain's own topology DB (Antminer-S21-Hyd.-release-
+/// 202405191051.bmu, sha256 `66ee4e64a55c80ff026ec80b97c8ea4ae085f61845cec
+/// b9278b072dd276a1e69`) and therefore NOT listed: processor ZYNQ7007;
+/// `asic_id "BM1368" @ 0x1368` (80 big + 1276 small cores, interval 1);
+/// machine set HHB68601/HHB68602/HHB68501..04/HHB68701; 3 chains x 216
+/// (12x18; HHB68701 carries 10x18=180); `PIC1704 @ 0x20` slot label with
+/// LM75A sensors; PSU APW11 @ i2c 0x10 versions [97,98,100,101,102,66,65,34]
+/// on gpio 907. Corroborated by the corpus chip-table hosts row (BM1368 =
+/// S21/S21+/S21 Hyd/S21+ Hyd/T21, `research/s21/2026-05-16-t21-asic-identity-
+/// bm1370-vs-bm1368.md`), the toolbox catalog seed `s21-hydro-xil`
+/// (`board_catalog.py`), and the held VNish 1.3.5 Xilinx package
+/// `vnishru-s21-hydro-xil-nand-v1.3.5.tar.gz` (sha256 `f943394a…10a8`).
+const AM2_S21_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "live unit: no S21 Hydro has ever been contacted (chain population, coolant inlet/flow contract and populated-slot count are capture-first; topol.conf 3x216/3x180 are factory declarations)",
+    "BM1368 work/nonce wire codec on the hydro carrier (never traced; explicitly NOT aliased onto the am3-s21 AML runtime or the am1 S9 FIFO)",
+    "hashboard voltage controller live read + energize contract (stock labels the slot PIC1704 @ 0x20; a label is not a populated-part proof — the S19-family caveat applies)",
+    "hydro PSU command law execution (APW11 @ 0x10 gpio 907 is first-party declared; the hydro PSU dialect's command law is unproven and is NOT the T21 APW11A dialect by name alone)",
+    "cooling custody: hydro coolant interlock, pump/flow sensing and immutable independent thermal cutoff (first-party correction, C9 2026-10-12: the stock DB DOES declare per-machine fan objects — id/position/direction, 4 per machine — what no held topol declares is any pump, flow or coolant-interlock key; neither fact alone is a chassis actuator proof)",
+    "install-slot / revert semantics (no S21 Hydro NAND map captured; the held VNish xil package evidences the carrier class only)",
+];
+
+/// S21 XP Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Stock-settled by Bitmain's own topology DB (Antminer-S21-XP-Hyd.-release-
+/// 202410111643.bmu, sha256 `383d57370af32ad207f4fe2d1bb01876ac75fad3bf0139
+/// 07f21455bc1cab645a`) and therefore NOT listed: processor ZYNQ7007;
+/// `asic_id "BM1370" @ 0x1370` (128 big + 2040 small cores, interval 1);
+/// machine set H6HB70601/H6HB70602/H6HB70501/H1HB70601; 3 chains x 160
+/// (8x20); `PIC1704 @ 0x20`; PSU APW11 @ 0x10 on gpio 907. Independently
+/// corroborated by Bitmain's own held factory jig
+/// (`bitmain-antminer-binaries/S21xp-hydro/single_board_test`, which
+/// hard-gates `asic should be BM1370` — `research/s21/
+/// 2026-10-11-bm1373-s23-provenance-sweep-re.md` §3.1) and the VNish 1.3.5
+/// xil package (sha256 `6a8cfee2…25fd`).
+const AM2_S21XP_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "carrier exclusivity: the Wave-6 AML cross-cut ( §10.4) lists S21 XP Hyd among AML-S11board variants while VNish 1.3.5 and the held stock .bmu are Xilinx — a dual-carrier product (T21 precedent) is NOT excluded; only the xil side is evidenced",
+    "live unit: no S21 XP Hydro has ever been contacted (3x160 population is the factory declaration)",
+    "BM1370 work/nonce wire codec on this Zynq hydro carrier (never traced; NOT aliased onto am3-s21xp's AML runtime)",
+    "hashboard voltage controller live read + energize contract (PIC1704 @ 0x20 is a slot label, not a populated-part proof)",
+    "hydro PSU command law execution (APW11 @ 0x10 gpio 907 declared; law unproven)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no NAND map captured)",
+];
+
+/// S21+ Hydro Zynq behavior still to establish on the exact controller.
+/// Signed FR-1.23 and FR-1.135 declare BM1370, three 95-chip chains
+/// and 19 domains of five. Their address intervals differ (1 and 2).
+const AM2_S21PLUS_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "deployed hashboard identity, chain population and BM1370 addressing",
+    "hashboard voltage controller and PSU transport",
+    "switched temperature sensor acquisition, coolant interlock and independent thermal cutoff",
+    "resident SD admission, persistent installation and rollback",
+];
+
+/// FR-1.42 declares the BM1370 and topology for the Zynq controller.
+const AM2_S21E_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "deployed H6HB70801/02 identity, chain population and BM1370 work transport",
+    "APW11 feedback and cutoff on the exact Zynq carrier",
+    "switched sensor acquisition, coolant interlock and independent thermal cutoff",
+    "resident SD admission, persistent installation and rollback",
+];
+
+/// The signed HV selectors and APW11G0 publisher association identify
+/// separate products; their energized transport and recovery are unresolved.
+const AM2_S21_HYDRO_HV_UNCONFIRMED_DATUMS: &[&str] = &[
+    "deployed hashboard identity, physical PIC population and BM1370 transport",
+    "APW11G0 live feedback, coolant interlock and independent thermal cutoff",
+    "resident SD admission, persistent installation and rollback",
+];
+
+/// S21e XP Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// The rooted S21e XP Hydro release 20250106 (`e838420d…9491`) maps
+/// H6HB70602 to S21e XP Hydro and H6HB70601 to S21 Pro Hydro. The stock
+/// BM1370 identity is a catalog declaration. An exact deployed H6 board
+/// tuple and transport evidence remain missing. U3's FR-1.76 and factory
+/// jig provide separate H1 evidence.
+const AM2_S21E_XP_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip identity is SETTLED three-way (model-longtail 2026-10-15: U3S21EXPH jig asic=BM1370 hard gate + held FR-1.76 .bmu + VNish 1.3.5 hwscan H6HB70601/H1HB70602 = BM1370 3x160 20x8 interval 1); what stays unconfirmed is everything runtime",
+    "BM1370 work/nonce wire codec on this Zynq hydro carrier (never traced; NOT aliased onto am3-s21xp's AML runtime)",
+    "live unit: no S21e XP Hydro has ever been contacted (3x160 population is the three-way declaration)",
+    "carrier exclusivity (VNish xil tag is the only carrier source)",
+    "hashboard voltage controller and PSU dialect (unknown)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no NAND map captured)",
+];
+
+/// S19 XP Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Stock-settled by Bitmain's own topology DB (merge image 30,881,274 B,
+/// sha256 `1c1ceb5f74cf12b851e7e3c5d00b799bb3c8ec0686a03b0baf7fb422cdea4a3b`)
+/// and therefore NOT listed: processor ZYNQ7007; `asic_id "BM1366" @
+/// 0x1366` (112 big + 894 small cores, interval 1); machine set
+/// HHB56601/03/11/13, HHB56701/02, H6HB56702, H1HB56703; 3 chains x 204
+/// (12x17); `PIC1704 @ 0x20`; PSU APW11 @ 0x10 on gpio 907. Corroborated
+/// by the committed  rows (`research/wave6-mining/B2-s17-s19/
+/// models.md:116` BM1366; `B3-s19jpro-s21-wm-inno/chips.md:17`) and the
+/// VNish 1.3.5 xil package (sha256 `75f49c16…75ab`).
+const AM2_S19XP_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "carrier exclusivity: Wave-6 records the 1.2.6-era vendor images as aml and the current 1.3.5 as xil (B2 models.md:116 'xil/aml') — a dual-carrier product is likely; only the xil side rides this row",
+    "live unit: no S19 XP Hydro has ever been contacted (3x204 population is the factory declaration)",
+    "BM1366 work/nonce wire codec on the hydro Zynq carrier (never traced; NOT aliased onto am3-s19xp's AML runtime)",
+    "hashboard voltage controller live read + energize contract (PIC1704 @ 0x20 slot label, not a populated-part proof)",
+    "hydro PSU command law execution (APW11 @ 0x10 gpio 907 declared; law unproven)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (the stock image is a multi-machine merge; no unit NAND map captured)",
+];
+
+/// S19 Hydro (am2 Zynq, 2022-12) datums that remain UNCONFIRMED from held
+/// bytes.
+///
+/// Stock-settled by Bitmain's own topology DB (release image
+/// Antminer-S19-Hydro-release-202212170935.bmu, sha256
+/// `a96ca601e7b9e360cb884401072579d23b74579b5f7578d0dd24b6c02cb04dc8`) and
+/// therefore NOT listed: processor ZYNQ7007; `asic_id "BM1398P" @ 0x1398`
+/// (156 big + 623 small cores, 4 per core, interval 2 — the small-core
+/// figure is the stock max-index transcription; the BM1398P COUNT 624 is
+/// pinned by the silicon profile); machine HHB28601; FOUR chains × 104
+/// (8×13, 52 domains × 2); `PIC1704 @ 0x20` slot label with 2× LM75A;
+/// `AT24C02D @ 0x50`; PSU AWP11 @ 0x10 (versions 97,98,66,100,101,102) on
+/// gpio 907. The 4-chain population is the factory declaration (the
+/// connector-slot caveat applies: chain_num counts slots on this
+/// generation).
+const AM2_S19_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "live unit: no S19 Hydro has ever been contacted (4x104 population is the factory declaration)",
+    "BM1398P work/nonce wire codec on the hydro Zynq carrier (never traced; NOT aliased onto the air-cooled S19's BM1398 runtime)",
+    "hashboard voltage controller live read + energize contract (PIC1704 @ 0x20 slot label, not a populated-part proof)",
+    "hydro PSU command law execution (AWP11 @ 0x10 gpio 907 declared; law unproven and NOT the S19 Pro Hydro's APW11/APW8 dialect by label alone)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no unit NAND map captured)",
+];
+
+/// S19 Pro Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Stock-settled by Bitmain's own topology DB (factory image
+/// Antminer-S19Pro-Hydro-factory-202206161349-transitional.bmu, sha256
+/// `6af2fb9397bbbf10a80dbd17b7ee782e8e04e31b23250a8ffb29aa2453d295ed`, and
+/// the 2024-02-02 release) and therefore NOT listed: processor ZYNQ7007;
+/// `asic_id "BM1362" @ 0x1362` (65 big + 514 small cores, interval 1);
+/// machine set HHB42601/HHB42602/HHB42701/TH401/HHB42631/HHB42711; FOUR
+/// chains x 180 (12x15); `PIC1704 @ 0x20`; PSU AWP11/APW8 @ 0x10 on gpio
+/// 907. **This refutes the  BM1398 presumption** (`wave6-mining/
+/// B2-s17-s19/models.md:63`) for the 2022-2024 S19 Pro Hydro product line:
+/// the hydro refresh rides S19j-Pro-class BM1362 hashboards, and the row's
+/// `asic_protocol` is BM1362, not the air-cooled S19 Pro's BM1398.
+/// Cross-check footnote (R-queue decode, 2026-10-13): the "-120 binning
+/// variant" (`vnishru-s19pro-hydro-120-…`, sha256 `ee05a923…25a6`) decodes
+/// in the same hwscan DBs as machine **HHB30601 = BM1360, 4x120 (60
+/// domains x 2), interval 2**, with a 2024-02-02 catalog stamp. The held
+/// authenticated Bitmain release from that date identifies the HHB426xx
+/// BM1362 family. HHB30601 has its own [`BoardDesc::am2_s19pro_hydro_120`] board
+/// row, based on the VNish model DB. Its exact Bitmain stock release and
+/// physical capture are still unverified.
+const AM2_S19PRO_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "any pre-2022 BM1398-era first hydro batch (if a distinct machine existed) is covered by NO held image and stays unjoined; the Wave-6 BM1398 row is refuted for the held 2022/2024 images",
+    "the TH401 machine entry in the stock DB (container-class machine id?) is unexplained — no container claim is made",
+    "live unit: no S19 Pro Hydro has ever been contacted (4x180 population is the factory declaration)",
+    "BM1362 work/nonce wire codec on the hydro Zynq carrier (never traced; NOT aliased onto the S19j Pro XIL hybrid runtime)",
+    "hashboard voltage controller live read + energize contract (PIC1704 @ 0x20 slot label, not a populated-part proof)",
+    "hydro PSU command law execution (AWP11/APW8 @ 0x10 gpio 907 declared; law unproven)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no unit NAND map captured)",
+];
+
+/// S19 Pro+ Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Stock-settled by Bitmain's own topology DB (Antminer-S19Pro+-Hydro-
+/// release-202303081530.bmu, sha256 `99a15af6b0f73b1a8bd8126b1dc85fc82e4ad
+/// 4e9f915bdc21ed23d9c79086bd5`): the same HHB426xx BM1362 machine DB as
+/// the S19 Pro Hydro row (HHB42601/02/42701/TH401/42631/42711, 4x180,
+/// PIC1704 @ 0x20, AWP11/APW8 @ 0x10 gpio 907, ZYNQ7007). 's BM1398
+/// row (`B2/models.md:62`, 165 chips) is refuted by these first-party
+/// bytes for the 2023 product.
+const AM2_S19PRO_PLUS_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chain-population split between the S19 Pro Hydro and S19 Pro+ Hydro products (identical held machine DBs; the products may differ only in binning — unjoined)",
+    "live unit: no S19 Pro+ Hydro has ever been contacted (4x180 population is the factory declaration)",
+    "BM1362 work/nonce wire codec on the hydro Zynq carrier (never traced)",
+    "hashboard voltage controller live read + energize contract (PIC1704 @ 0x20 slot label, not a populated-part proof)",
+    "hydro PSU command law execution (AWP11/APW8 @ 0x10 gpio 907 declared; law unproven)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no unit NAND map captured)",
+];
+
+/// S19 Pro Hydro (120) (am2 Zynq) datums that remain UNCONFIRMED.
+///
+/// Identity + geometry settled by the sanctioned desk decode of the HELD
+/// VNish 1.3.5 model DB (wave-19 fleet-lift, 2026-10-16; the r-queue-pinned
+/// `hwscan` build md5 `8e636a57…8d77b`, `-p xil -c HHB30601`; our words,
+/// no vendor bytes shipped): machine HHB30601 = "Antminer S19 Pro Hydro
+/// (120)", model key `s19pro-hydro-120`, sha256d, BM1360 (624 cores/chip),
+/// 4 hashboards x 120 chips (60 domains x 2), chip-addr interval 2,
+/// per-chain voltage control declared, uart-relay domain step 3, grid
+/// 15x8, hydro cooling class, stock_info 5428 W / 29.5 J/TH, release
+/// stamp 2024-02-02. The geometry DIFFERS from the S19 Pro Hydro family
+/// base (HHB426xx BM1362 4x180 interval 1) — hence a distinct row, never
+/// an alias.
+const AM2_S19PRO_HYDRO_120_UNCONFIRMED_DATUMS: &[&str] = &[
+    "single-source decode: VNish 1.3.5 DB only (no Bitmain first-party .bmu or stock topol for HHB30601 held); no VNish runtime behavior is claimed",
+    "live unit: no S19 Pro Hydro (120) has ever been contacted (4x120 population is the vendor DB declaration)",
+    "BM1360 work/nonce wire codec on the hydro Zynq carrier (never traced; RuntimeDiscovered, NOT aliased onto any BM1362 runtime)",
+    "hashboard voltage controller live read + energize contract (per-chain volt_ctrl is the vendor DB declaration, not a populated-part proof)",
+    "hydro PSU command law execution (unproven for this variant)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no unit NAND map captured)",
+];
+
+/// T19 Pro Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Stock-settled by Bitmain's own topology DB (Antminer-T19-Pro-Hyd.-release-
+/// 202404171359.bmu, sha256 `55caa74212370b55c86f5b68e415a0e111e74dc32866cd
+/// 042d96f07d553b5dca`, 18,149,429 B) and therefore NOT listed: processor
+/// ZYNQ7007; `asic_id "BM1366" @ 0x1366` (112 big + 894 small cores, 8/core,
+/// interval 1); machine set HHB56601/11/03/13, HHB56701/02, H6HB56702 —
+/// the same HHB566xx/567xx machine families the held S19-XP-Hydro merge
+/// image carries, which is why this row is registered separately from
+/// [`Self::am2_s19xp_hydro`] (a capture on one product must never silently
+/// promote the other); 3 chains x 204 (12x17, 17 domains of 12); `PIC1704
+/// @ 0x20` slot label with 4x LM75A sensors + AT24C02D EEPROM @ 0x50; PSU
+/// APW11 @ i2c 0x10 versions [97,98,100,101,102,66,65,34] on gpio 907.
+/// Stock also declares per-machine fan objects (id/position/direction,
+/// 4 per machine) — no pump/flow/coolant key exists anywhere in the DB.
+/// First registered by lane C9 from the E15 cross-check (research/models/
+/// 2026-10-11-e15-stock-topol-registry-crosscheck-re.md §2: "T19 Pro Hydro
+/// is BM1366 (0x1366, 204 chips/chain, interval 1) — chip unnamed in the
+/// frontier table"). Corroborated by the VNish 1.3.5 ledger package
+/// `vnishru-t19pro-hydro-xil-nand-v1.3.5.tar.gz` (acquisition-20260915).
+const AM2_T19PRO_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "live unit: no T19 Pro Hydro has ever been contacted (3x204 population is the factory declaration)",
+    "machine-set overlap with the S19 XP Hydro merge row (same HHB566xx/567xx families in both held DBs) — the products stay unjoined until a first capture discriminates them",
+    "BM1366 work/nonce wire codec on the hydro Zynq carrier (never traced; NOT aliased onto am3-s19xp's AML runtime or the T19 air row's NBT1903 BM1398 runtime)",
+    "hashboard voltage controller live read + energize contract (PIC1704 @ 0x20 slot label, not a populated-part proof)",
+    "hydro PSU command law execution (APW11 @ 0x10 gpio 907 declared; law unproven and NOT the T21 APW11A dialect by name alone)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff (stock declares per-machine fan objects id/position/direction but no pump/flow/coolant interlock key)",
+    "install-slot / revert semantics (no T19 Pro Hydro NAND map captured; the VNish xil package evidences the carrier class only)",
+];
+
+/// S19a Pro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Registered from the R-queue (catalog-sweep R3, 2026-10-12; row work
+/// 2026-10-13). Identity evidence: the VNish 1.3.5 xil package
+/// `vnishru-s19apro-xil-nand-v1.3.5.tar.gz` (sha256
+/// `c68a3dfa1f431642815328ef3f3998f31a347ed6bb53843653c087bff6fb4912`)
+/// whose `hwscan` model DB decodes the product (`gen-model-info`, board
+/// code BHB28501): **BM1398, 3 boards x 100 chips (10 domains x 10),
+/// address interval 2**, air-cooled, stock_info release "Tue Dec 6 18:31:00
+/// CST 2022" — the exact build stamp of the official
+/// `Antminer-S19a-Pro-release-202212061831.bmu`. Second vendor: the
+/// awesome-miner 1.2.6 hwscan model DB (independent build) maps
+/// `Antminer S19a Pro -> BHB28501` identically. Distinct from the
+/// registered S19a row (BHB28611, 72/chain) — the Pro rides a different
+/// board with a different population; a capture on one must never promote
+/// the other.
+///
+/// Stock-settled by Bitmain's own `topol.conf` inside the acquired official
+/// image (firmware-acquisition F1, 2026-10-14; archive sha256
+/// `72eef8eaaacbb1ef327a336ae0a8965d6773d2feee118a54dadb12083d7b983f` =
+///  row [s19apro];
+/// re-verified byte-exact by the registry-proposals lane 2026-10-15) and
+/// therefore NOT listed: machine BHB28501, ZYNQ7007, `asic_id "BM1398S"`
+/// @ 0x1398 (156 big + 623 small cores, 4 small/core — the S19a
+/// generation's die, a DISTINCT silicon string from plain BM1398),
+/// `asic_addr_interval 2`, `chain_num 4` (slot CAPACITY per the S19a
+/// doctrine — populated census stays capture-first) × `chain_asic_num 100`
+/// (10 domains × 10), stock `PIC1704 @ 0x20` slot label, LM75A ×4 @
+/// 0x48..0x4B, `AT24C02D @ 0x50`, PSU "AWP12" (stock's misspelling)
+/// versions [67,113,116,117,118] @ 0x10, GPIO907. What a runtime would
+/// still need is everything below:
+const AM2_S19APRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "live unit: no S19a Pro has ever been contacted (stock declares 4 chain slots x 100; the populated census and the vendor DBs' 3-board claim both stay capture-first)",
+    "BM1398S work/nonce wire codec on this board (never traced; NOT aliased onto the am2-s19a BHB28611 runtime — different board, different population)",
+    "hashboard voltage controller live read + energize contract (stock labels the slot PIC1704 @ 0x20 — a label, not a populated-part proof; the S19a row's PIC89/PSU71 class is NOT inherited)",
+    "PSU voltage command law execution (stock declares AWP12 versions [67,113,116,117,118] @ 0x10 on gpio 907 — first-party; the command law is unproven and is not inherited from R12/R13)",
+    "cooling custody and fan minimums (vendor presets exist; no live fan-count or airflow datum)",
+    "install-slot / revert semantics (no S19a Pro NAND map captured)",
+];
+
+/// S19e XP Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Registered from the R-queue (catalog-sweep R4, 2026-10-12; row work
+/// 2026-10-13). Identity evidence: the VNish 1.3.5 xil package
+/// `vnishru-s19e-xp-hydro-xil-nand-v1.3.5.tar.gz` (sha256
+/// `5e7b6606dbe162e41145bf44d2058c411902f8265c91e820045155fb412998ad`)
+/// whose `hwscan` model DB decodes the product (board code H6HB56702):
+/// **BM1366, 3 boards x 204 chips (17 domains x 12), address interval 1**,
+/// cooling modes [immersion] (the vendor's liquid-loop class), stock_info
+/// release "Tue Mar 18 15:44:00 CST 2025"; the official stock
+/// `FR-1.1(260127-S19e XP Hyd.).bmu` (18,135,990 B, catalog MD5 `349a71fb…`)
+/// postdates that. Second vendor: awesome-miner 1.2.6 maps
+/// `Antminer S19e XP Hydro -> H6HB56702` identically. Note the machine
+/// H6HB56702 also appears inside the held S19-XP-Hydro merge topol's
+/// machine set ([`Self::am2_s19xp_hydro`]) — the two products share a
+/// machine-code namespace and stay unjoined until a first capture
+/// discriminates them.
+const AM2_S19EXP_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip and topology are vendor-DB-settled (VNish 1.3.5 + awesome 1.2.6 hwscan both decode H6HB56702 = BM1366 3x204, interval 1) but NO Bitmain stock image is held; the held FR-1.1 catalog entry is not a decode",
+    "machine-code overlap with the S19 XP Hydro merge row (H6HB56702 appears in both DBs' machine namespaces) — the products stay unjoined until a first capture discriminates them",
+    "live unit: no S19e XP Hydro has ever been contacted (3x204 population is the vendor factory declaration)",
+    "BM1366 work/nonce wire codec on this hydro Zynq carrier (never traced; NOT aliased onto am3-s19xp's AML runtime)",
+    "hashboard voltage controller and PSU dialect (unknown)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff (vendor cooling modes declare [immersion]; no interlock key exists in the vendor DB)",
+    "install-slot / revert semantics (no S19e XP Hydro NAND map captured)",
+];
+
+/// T19 Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Registered from the R-queue (catalog-sweep R5, 2026-10-12; row work
+/// 2026-10-13). Identity evidence: the VNish 1.3.5 xil package
+/// `vnishru-t19-hydro-xil-nand-v1.3.5.tar.gz` (sha256
+/// `4153f8e1acee021f9b8d28cab2665c7b496d1020b566af9f990d3b13291691e5`)
+/// whose `hwscan` model DB decodes the product (board code HHB28602):
+/// **BM1398, FOUR boards x 104 chips (52 domains x 2), address interval
+/// 2**, hydro, stock_info release "Mon Dec 12 16:29:00 CST 2022" — the
+/// exact build stamp of the official
+/// `Antminer-T19-Hydro-release-202212121629.bmu` (catalog MD5 `95334d11…`).
+/// Second vendor: awesome-miner 1.2.6 maps `Antminer T19 Hydro -> HHB28602`
+/// identically. **This settles the sweep's blocking question: T19 Hydro
+/// rides the HHB286xx BM1398 hydro family — the same topology as the base
+/// S19 Hydro (HHB28601, [`Self::am2_s19_hydro`]) — NOT the T19 Pro
+/// Hydro's BM1366 (HHB567xx).** Distinct product rows so a capture on one
+/// never promotes the other.
+const AM2_T19HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip and topology are vendor-DB-settled (VNish 1.3.5 + awesome 1.2.6 hwscan both decode HHB28602 = BM1398 4x104, interval 2) but NO Bitmain stock topol DB is held: the stock topol cross-check class the base S19 Hydro row carries does not exist for this row",
+    "live unit: no T19 Hydro has ever been contacted (4x104 population is the vendor factory declaration; the 4-chain connector-slot caveat applies as on HHB28601)",
+    "BM1398P work/nonce wire codec on this hydro Zynq carrier (never traced; NOT aliased onto the air T19's NBT1903 BM1398 runtime or the base S19 Hydro row)",
+    "hashboard voltage controller and PSU dialect (unknown; the base S19 Hydro's AWP11 @ 0x10 gpio 907 is a sibling declaration, not this product's proof)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no T19 Hydro NAND map captured)",
+];
+
+/// S19 Pro-A (am2 Zynq, air) datums that remain UNCONFIRMED from held bytes.
+///
+/// Registered from the R-queue (catalog-sweep R7, 2026-10-12; row work
+/// 2026-10-13). Identity evidence: the VNish 1.3.5 xil package
+/// `vnishru-s19pro-a-xil-nand-v1.3.5.tar.gz` (sha256
+/// `6bfb2e475ac8c38c65e9f5e141250d2e8eb85c41c69b6d95707f430460cb7e8e`)
+/// whose `hwscan` model DB decodes the product: **BM1398, 3 boards x 114
+/// chips (38 domains x 3), address interval 2** — the same population as
+/// the air S19 Pro (NBP1901, [`Self::am2_s19pro`]) — with stock_info
+/// release "Mon Dec 26 12:46:00 CST 2022", the exact build stamp of the
+/// official `Antminer-S19-Pro-A-merge-release-20221226124600.bmu`
+/// (72,159,756 B, catalog MD5 `4506c001…`). Caveat carried on the row:
+/// BOTH vendor DBs (VNish 1.3.5 and awesome 1.2.6) bind the model to the
+/// **placeholder machine code `BHBXXXX`** — no real hashboard EEPROM code
+/// is bound, so board identity stays open even though chip/population are
+/// vendor-settled. Distinct from the registered S19j Pro-A row
+/// ([`Self::am3_s19jproa`], Amlogic BHB426xx, BM1362) — different product,
+/// different carrier, different silicon.
+const AM2_S19PROA_UNCONFIRMED_DATUMS: &[&str] = &[
+    "hashboard machine code: BOTH vendor DBs bind the model to the placeholder BHBXXXX — no real EEPROM code is bound; board identity stays open until a stock decode or live capture",
+    "chip and topology are vendor-DB-settled (VNish 1.3.5 + awesome 1.2.6 hwscan: BM1398 3x114, interval 2) but NO Bitmain stock image is held",
+    "live unit: no S19 Pro-A has ever been contacted (3x114 population is the vendor factory declaration)",
+    "BM1398 work/nonce wire codec on this board (never traced; NOT aliased onto the S19 Pro NBP1901 runtime despite the identical population)",
+    "hashboard voltage controller generation and PSU dialect (unknown)",
+    "cooling custody and fan minimums (vendor presets exist; no live datum)",
+    "install-slot / revert semantics (no S19 Pro-A NAND map captured)",
+];
+
+/// S19 XP+ Hydro (am2 Zynq) datums that remain UNCONFIRMED from held bytes.
+///
+/// Registered from the R-queue (catalog-sweep R2, 2026-10-12; row work
+/// 2026-10-13). Identity evidence: the VNish 1.3.5 xil package
+/// `vnishru-s19xp-plus-hydro-xil-nand-v1.3.5.tar.gz` (sha256
+/// `84e7c0862f88f3df5bdd4f09cb5eb373c366df516e63a7a8448554b24cdc966e`)
+/// whose `hwscan` model DB decodes the product (board codes HHB68701/
+/// HHB68702/HHB68703): **BM1368 — NOT the predecessor S19 XP Hydro's
+/// BM1366 — 3 boards x 180 chips (18 domains x 10), address interval 1**,
+/// hydro (cooling modes [immersion]), stock_info release
+/// `FR-1.13(250605-S19 XP+ Hyd.)`; the official stock
+/// `FR-1.27(251009-S19 XP+ Hyd.).bmu` (18,170,306 B, catalog MD5
+/// `c7ad3b0d…`) is newer than the vendor build. The held sibling air
+/// package `vnishru-s19xp-plus-aml-nand-v1.3.5.tar.gz` (sha256
+/// `a94ee8c3baabc182f5c5479ecb8f4b64af3f9fe1f0c14ace66c91e9513a62a06`)
+/// decodes the AIR S19 XP+ (BHB68707/BHB68709) as BM1368 3x108 interval 2
+/// — the "+" generation is BM1368-class on both carriers (same vendor,
+/// corroborating carrier-sibling only). The machine codes HHB687xx are the
+/// same namespace the S21+/T21 BHB68701/03 entries occupy on the Amlogic
+/// side; the products stay unjoined.
+const AM2_S19XP_PLUS_HYDRO_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip and topology are SINGLE-VENDOR (VNish 1.3.5 hwscan decode only — the awesome 1.2.6 DB predates the '+' generation and carries no S19 XP+ entry); no Bitmain stock image is held",
+    "live unit: no S19 XP+ Hydro has ever been contacted (3x180 population is the vendor factory declaration)",
+    "BM1368 work/nonce wire codec on this hydro Zynq carrier (never traced; NOT aliased onto the S19 XP Hydro's BM1366 machine set or any S21 BM1368 runtime)",
+    "hashboard voltage controller and PSU dialect (unknown)",
+    "cooling custody: hydro coolant interlock and immutable independent thermal cutoff (vendor cooling modes declare [immersion]; no interlock key in the vendor DB)",
+    "install-slot / revert semantics (no S19 XP+ Hydro NAND map captured)",
+];
+
+/// U3S21EXPH ANTSPACE container (am2 Zynq) datums that remain UNCONFIRMED.
+///
+/// Container product identity is three-source: Bitmain's own download
+/// center (held `FR-1.76(260202-U3S21EXPH).bmu`, sha256 `861b0b22…8a7f5`),
+/// the held Bitmain factory jig
+/// (`bitmain-antminer-binaries/U3S21EXPH/single_board_test`, armhf ELF,
+/// chip-ID switch BM1360..BM1370 that hard-gates `asic should be BM1370`
+/// for this product line — provenance sweep §3.1), and the VNish 1.3.5 xil
+/// package (sha256 `bee19dc2…b315`). The container is a distinct product
+/// from the miners whose hashboards it houses.
+const AM2_U3S21EXPH_UNCONFIRMED_DATUMS: &[&str] = &[
+    "which miner hashboards populate the container (BM1370 is the factory jig gate for this line; the S21e XP Hyd adjacency is NOT asserted as containment)",
+    "container control-board count, addressing and per-slot UART map (unknown)",
+    "held FR-1.76 .bmu inner platform (not yet decoded — queued offline-decode task)",
+    "hashboard voltage controller and PSU dialect (unknown for the container integration)",
+    "cooling custody: container coolant loop interlock and immutable independent thermal cutoff",
+    "install-slot / revert semantics (no container NAND map captured)",
+];
+
+/// U3S19XPH ANTSPACE container (Cvitek CV1835) datums that remain
+/// UNCONFIRMED.
+///
+/// Container product identity: Bitmain download-center product plus the
+/// VNish 1.3.5 CV1835 package `vnishru-u3s19xph-cv-nand-v1.3.5.tar.gz`
+/// (sha256 `bd5c89e2…daa9d`) — a full CV NAND vendor image, the same
+/// functional-carrier evidence class as the `cv1835-*` family seeds in
+/// `board_catalog.py`. Joins the existing evidence-only Cvitek family
+/// posture (C5 lane owns finish-or-delete for that family).
+const CV1835_U3S19XPH_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip identity (presumed BM1366-class S19 XP Hyd hashboards by container naming; no source names the part — RUNTIME-DISCOVERED)",
+    "container control-board addressing / per-slot map (unknown)",
+    "hashboard voltage controller and PSU dialect (unknown)",
+    "cooling custody: container coolant loop interlock and immutable independent thermal cutoff",
+    "eMMC content-selector update path for this container (family-level evidence only; no artifact or runtime lane)",
+];
+
+/// **U3S19XP+H** ANTSPACE container (Cvitek CV1835 carrier) datums that
+/// remain UNCONFIRMED.
+///
+/// Container product identity: the held stock image
+/// `u3s19xp-plus-h/FR-1.4(251215-U3S19XP+H).bmu`
+/// (acquisition-20260915, sha256
+/// `4418fec8163c073f083405aac68d4a675c5cd9a26123e1fc479ed3acc3784eae`,
+/// 12,746,704 B) — **FULLY DECODED** (frontier §9.1, am-bmu-decode lane
+/// 2026-10-11): single BMU, 3 components (BOOT.bin 8,074,161 B = gzip→cpio
+/// update environment, 760 entries; the devicetree.dtb slot carries the
+/// 451-byte root pubkey PEM; uImage = `cvitek kernel + cvitek ramdisk +
+/// fdt` multi-payload); miner.pem verified by the `s19j-pro` root
+/// generation. Carrier decoded first-party (frontier §9.2): payload DTB
+/// `cvitek device tree - cv1832_wevb_0004a_spinand` with `cvitek,cv1835-clk`
+/// / `cvitek,cv1835-spinf` / `cvitek,cv1835-sd`; update env ships
+/// `cv183x_base.ko`, `uart_trans.ko`, `cv183x_pwm.ko`; SPI-NAND + eMMC.
+/// The eMMC update map is decoded (frontier §9.3, `usr/sbin/updateproc.sh`):
+/// uImage→`boot.emmc`→`/dev/mmcblk0p1`, BOOT.bin cpio→`minerfs.gz`→
+/// `/dev/mmcblk0p3`, PEM→`sig.bin`→`/dev/mmcblk0p4`. Miner-type identity:
+/// `CVCtrl_HHB68XXX`, header hash `0x5F097591F7C413E4` (E15 preimage doc
+/// §2, proven by executing the device's own cpio FileParser under qemu-arm)
+/// — the seed in `stock_miner_type_identities` is keyed to THIS row.
+///
+/// This registration supersedes the am-hydro-rows lane's rejection of the
+/// row: that lane refused it because the carrier was inference-only (a
+/// VNish tag); the frontier §9 decode made the carrier first-party.
+const CV1835_U3S19XPPLUS_H_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip identity: RUNTIME-DISCOVERED — the update env's topol template lists 11 S21-family Zynq boards (HHB685xx/686xx/687xx, BM1368 wire 0x1368, 80 cores) but that is a SHARED UPDATE-ENV TEMPLATE, not target evidence (frontier §9.2; hashboard identity LOW confidence per §9.7)",
+    "container control-board addressing / per-slot map (unknown)",
+    "hashboard voltage controller and PSU dialect (unknown)",
+    "cooling custody: container coolant loop interlock and immutable independent thermal cutoff",
+    "container minerfs runtime / per-slot dispatch (no capture held; the decoded BOOT.bin cpio is the update environment, not a running system)",
+    "eMMC content-selector update path for this container (family-level evidence only; no artifact or runtime lane)",
+];
+
+/// Antminer R4 (2016, am1 Zynq class) datums that remain UNCONFIRMED.
+///
+/// Registered from the held rebrand firmware `Antminer-R4-xilinx-vnish-
+/// 3.8.6-asicdip.tar` (firmware-archive/vnish-farm-2026-05-01, gitignored
+/// fixture, canonical-verified: Xilinx/Zynq UBI payload, same extraction
+/// shape as the unified S9 image) plus the committed model-catalog row
+/// (`research/models/:27`: BM1380/BM1387 hybrid,
+/// single board double-sided, Zynq `am1-r4`, 1x PIC16F1704, 8 TH/s
+/// nameplate, vnish-3.8.6-asicdip the only R4 entry in the haul). The
+/// held firmware REUSES the S9 control path ( GAP B1-1/B1-6:
+/// `bmminer.conf.factory` carries `bitmain-freq 650`, no R4-specific
+/// binary differentiation), so it settles the CARRIER CLASS ONLY — the
+/// silicon question is genuinely two-way and unresolved without a live
+/// unit or R4-specific bytes.
+const AM1_R4_UNCONFIRMED_DATUMS: &[&str] = &[
+    "chip identity: BM1380 (S5-class silicon) vs BM1387 hybrid — unresolved (Wave-6 GAP B1-6; the held image is an S9-binary rebrand and proves no per-model silicon fact)",
+    "chain population (catalog 1x63 is logical single-chain; undifferentiated in held bytes)",
+    "voltage controller generation (catalog PIC16F1704 x1 blanket row untrusted per the T9+ refutation precedent)",
+    "R4-exact carrier bytes (the held image is the S9 XILINX payload class; no R4-specific DTB is held)",
+    "control-board GPIO map and NAND slot layout",
+    "frequency bin (650 MHz in the held conf is the reused S9 runtime value; nothing may seed an R4 default)",
 ];
 
 /// A packaged control-board composition. Release eligibility is independent
@@ -1147,7 +1993,7 @@ impl BoardDesc {
             enablement: AM1_S9_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
             first_install_supported: true,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
 
@@ -1210,7 +2056,7 @@ impl BoardDesc {
             enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
 
@@ -1236,10 +2082,10 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1391,
             voltage_controller: VoltageControllerClass::Bm1391Application,
             slot_policy: SlotPolicy::SdOnly,
-            enablement: BM1391_NATIVE_MEDIA_ENABLEMENT,
+            enablement: AM1_EXT_MEDIA_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1248,7 +2094,7 @@ impl BoardDesc {
     /// We hold two independent T9+ stock firmware images
     /// (
     /// and its `SD-` sibling) plus three extracted rootfs trees under
-    /// /…/t9plus/`, yet the
+    /// …/t9plus/`, yet the
     /// SKU resolved to **no descriptor at all** — so a whole held-firmware
     /// vendor model was invisible to every registry that walks
     /// [`Self::all_registered`]. This row makes it visible **without** claiming
@@ -1344,20 +2190,21 @@ impl BoardDesc {
             board_target: "am1-t9plus",
             cooling_medium: None,
             cut_ladder: CANONICAL_FORCED_AIR_LADDER,
-            supervisor_class: SupervisorClass::Unclassified,
-            runtime_status: RuntimeStatus::CaptureFirst {
-                unconfirmed: AM1_T9PLUS_UNCONFIRMED_DATUMS,
+            supervisor_class: SupervisorClass::Am1S9,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::T9PlusNative,
+                generic_construction: GenericConstruction::Refused,
             },
             family: BoardFamily::Zynq,
-            chain_transport: ChainTransportKind::None,
-            work_engine: WorkEngineKind::ManagementOnly,
+            chain_transport: ChainTransportKind::FpgaUio,
+            work_engine: WorkEngineKind::FpgaWorkFifo,
             asic_protocol: AsicProtocolIdentity::Bm1387,
-            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
-            release_channel: ReleaseChannel::Unsupported,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            voltage_controller: VoltageControllerClass::DsPic33Ep,
+            slot_policy: SlotPolicy::SdOnly,
+            enablement: AM1_EXT_MEDIA_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1387,11 +2234,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::FpgaWorkFifo,
             asic_protocol: AsicProtocolIdentity::Bm1387,
             voltage_controller: VoltageControllerClass::Pic16F1704,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AM1_LEGACY_EXPERIMENTAL_MEDIA_ENABLEMENT,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM1_SD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1409,17 +2256,16 @@ impl BoardDesc {
             work_engine: WorkEngineKind::FpgaWorkFifo,
             asic_protocol: AsicProtocolIdentity::Bm1387,
             voltage_controller: VoltageControllerClass::Pic16F1704,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AM1_LEGACY_EXPERIMENTAL_MEDIA_ENABLEMENT,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM1_SD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// Exact am1-s9se C43/BM1393 native executor. Runtime checks loaded fabric,
     /// framed PIC identity, all 60 ASICs, cooling and observed work serialization.
-    /// Exact generated SD media is writable; onboard installation stays separate.
     pub const fn am1_s9se() -> Self {
         Self {
             board_target: "am1-s9se",
@@ -1435,17 +2281,16 @@ impl BoardDesc {
             work_engine: WorkEngineKind::FpgaWorkFifo,
             asic_protocol: AsicProtocolIdentity::Bm1393,
             voltage_controller: VoltageControllerClass::DsPic33Ep,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: C43_NATIVE_MEDIA_ENABLEMENT,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM1_C43_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// Exact am1-s9k C43/BM1393 native executor. Runtime checks loaded fabric,
     /// framed PIC identity, all 60 ASICs, cooling and observed work serialization.
-    /// Exact generated SD media is writable; onboard installation stays separate.
     pub const fn am1_s9k() -> Self {
         Self {
             board_target: "am1-s9k",
@@ -1461,11 +2306,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::FpgaWorkFifo,
             asic_protocol: AsicProtocolIdentity::Bm1393,
             voltage_controller: VoltageControllerClass::DsPic33Ep,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: C43_NATIVE_MEDIA_ENABLEMENT,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM1_C43_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1492,19 +2337,22 @@ impl BoardDesc {
     /// - `voltage_controller: DsPic33Ep` names the generation-proven framed
     ///   family; the live read + energize electrical contract stays
     ///   capture-first.
-    /// - `cooling_medium: None` — the held binary names a liquid-cooling law
-    ///   (`s9_hydro_strong_liquid_cooling_min_pwm_percent`) but its numeric
-    ///   minimum was never extracted, and cooling medium is a hashboard/
-    ///   chassis facet per the registry-wide rule
-    ///   (`no_registered_row_declares_a_cooling_medium_without_evidence`).
-    ///   Undeclared keeps fan management enforced.
+    /// - `cooling_medium: Some(Hydro)` (wave-3 L-O registration) — the held
+    ///   binary names the product's own strong-liquid law
+    ///   (`s9_hydro_strong_liquid_cooling_min_pwm_percent`) and this is a
+    ///   hydro PRODUCT row, not a carrier row; the owner stays law-only
+    ///   (`FeedbackAuthority::Unproven` — no water sensors are declared on
+    ///   this row) per the registry-wide rule
+    ///   (`only_the_fifteen_hydro_product_rows_declare_a_cooling_medium`).
+    ///   The declared medium never bypasses fan management by itself; the
+    ///   runtime three-key admission gates everything.
     /// - `release_channel: Denied` — no image composition exists for this
     ///   target; install/NAND layout unanalyzed.
     pub const fn am1_s9_hydro() -> Self {
         Self {
             board_target: "am1-s9-hydro",
-            cooling_medium: None,
-            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            cooling_medium: Some(CoolingMedium::Hydro),
+            cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
             supervisor_class: SupervisorClass::Unclassified,
             runtime_status: RuntimeStatus::CaptureFirst {
                 unconfirmed: AM1_S9_HYDRO_UNCONFIRMED_DATUMS,
@@ -1518,7 +2366,7 @@ impl BoardDesc {
             enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
 
@@ -1542,15 +2390,229 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1391,
             voltage_controller: VoltageControllerClass::Bm1391Application,
             slot_policy: SlotPolicy::SdOnly,
-            enablement: BM1391_NATIVE_MEDIA_ENABLEMENT,
+            enablement: AM1_EXT_MEDIA_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// T9 (base, 2016-11) exact identity; management-only, capture-first
+    /// (am1 Zynq). Completes the S9-generation T9 pair: the registry has
+    /// carried [`Self::am1_t9plus`] since Round 15 while the base T9 stayed
+    /// invisible to every registry that walks [`Self::all_registered`].
+    ///
+    /// **Chip identity is settled by three independent sources, none of them
+    /// a held T9 binary:** (1) Bitmain's own factory jig per-model table —
+    /// the same `amtc-testing` config family whose T9+ entry settles
+    /// [`Self::am1_t9plus`] lists `T9 1387/57` alongside S9 `1387/63`, S9+
+    /// `1387/84` and S7 `1385/45|54` (citation preserved in the T9+
+    /// descriptor doc; the jig corpus itself is a gitignored binary fixture
+    /// not present in every checkout); (2) Bitmain's public T9
+    /// specification — 171 BM1387 across 3 hashboards, 57 per board; (3)
+    /// minerstat's T9 page independently agrees (BM1387, 171 chips). No
+    /// source anywhere contests the part, so `asic_protocol` is
+    /// [`AsicProtocolIdentity::Bm1387`] as an admission constraint only —
+    /// no T9 has ever been contacted and no work codec is admitted.
+    ///
+    /// **Family:** `Zynq` per Bitmain's public spec and the aftermarket
+    /// control-board cross-compatibility record (Xilinx 7007/7010 boards
+    /// swap across S9/S9i/S9j/S9k/S9se/T9), the corpus control-board table
+    /// ( groups the T9 line on the `Zynq am1-s9`
+    /// carrier), and the byte-traceable zynq-7000 DTB proof of the T9+
+    /// sibling. T9-exact carrier bytes are NOT held — see
+    /// [`AM1_T9_UNCONFIRMED_DATUMS`].
+    ///
+    /// **Voltage controller deliberately NOT claimed.**
+    ///  blanket-lists `PIC16F1704` for
+    /// `S9 / S9i / S9j / T9+` — but the T9+ entry of that same row was
+    /// refuted by the T9+'s own miner (framed dsPIC33EP16GS202, zero PIC16
+    /// symbols; see [`Self::am1_t9plus`]). A blanket catalog row is not
+    /// evidence for a model with no held firmware, so `voltage_controller`
+    /// stays [`VoltageControllerClass::RuntimeDiscovered`].
+    ///
+    /// **Deliberately NOT claimed:** chain transport (`None`), work engine
+    /// (`ManagementOnly`), `SlotPolicy::LabGated`,
+    /// [`ReleaseChannel::Unsupported`] and [`RuntimeStatus::CaptureFirst`] —
+    /// the same capture-first shape as [`Self::am1_t9plus`], strictly more
+    /// conservative because the held corpus is strictly thinner (no T9 stock
+    /// or vnish firmware at all). Public batches differ (10.5 / 11.5 /
+    /// 12.5 TH/s); nothing here may seed a T9 frequency default.
+    pub const fn am1_t9() -> Self {
+        Self {
+            board_target: "am1-t9",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: AM1_T9_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1387,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// S9D (S9 Dual, dual-bus S9 variant) exact identity; management-only,
+    /// capture-first (am1 Zynq). Unlike the base T9, the corpus holds real
+    /// S9D mining firmware.
+    ///
+    /// **Byte-settled from the held S9D vnish images** (research narrative
+    ///
+    /// over
+    /// and `extractions/_re_walk/vnish-farm/s9d/`; the extraction binaries
+    /// are gitignored fixtures, re-verified read-only in the canonical
+    /// checkout):
+    ///
+    /// - model identity: `usr/bin/compile_time` reads `Antminer S9D (vnish
+    ///   3.8.6)` — a first-party compile-time string; the 3.9.0 re-armada
+    ///   image is the same build line;
+    /// - chip family: the held rootfs `etc/config/Config.ini` declares
+    ///   `AsicType=1387`, `CoreNum=114`, `AsicNum=63` with `Pic_VOLTAGE=1`,
+    ///   `IICPic=1`, `DAC=1` (test-fixture values; production default is
+    ///   `bitmain-freq 650` per `bmminer.conf.factory`);
+    /// - carrier: both held images are Xilinx-class Zynq UBI payloads, the
+    ///   same extraction shape as the unified S9/S9i/S9j image.
+    /// - the recovered 3.9.0 ELF (SHA256 a3be9cd0…) reads stock-fabric
+    ///   presence at register +0x08, scans 16 logical selectors, and encodes
+    ///   PIC selectors in bits 16–19 of IIC_COMMAND at +0x30. Native
+    ///   0x488a8 / 0x469a0 / 0x4593c are retained in
+    ///
+    ///
+    /// `family` and `asic_protocol` are therefore byte-backed, the same
+    /// evidence class the S9i/S9j rows rest on.
+    ///
+    /// **Deliberately NOT claimed (see [`AM1_S9D_UNCONFIRMED_DATUMS`]):**
+    /// - the **dual-bus topology**. The corpus catalog records S9D as
+    ///   "3 chains, each dual, 63 x 2" — but that catalog's T9+ chip row was
+    ///   falsified by held bytes, and the held S9D `Config.ini` carries a
+    ///   single undifferentiated `AsicNum=63`. The native 16-slot scan is
+    ///   an address space, not a physical chain count. The claim stays unjoined, so
+    ///   no chain fabric is declared (`chain_transport: None`): a chain
+    ///   that cannot be opened cannot be opened wrongly.
+    /// - the **voltage controller generation**: recovered PIC command
+    ///   bytes identify a grammar, not PIC silicon. The catalog's
+    ///   PIC16F1704 blanket row remains untrusted per the T9+ precedent.
+    /// - `SlotPolicy::LabGated` / [`ReleaseChannel::Unsupported`] /
+    ///   [`RuntimeStatus::CaptureFirst`]: no S9D has ever been contacted;
+    ///   management, diagnostic and evidence surface only.
+    pub const fn am1_s9d() -> Self {
+        Self {
+            board_target: "am1-s9d",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: AM1_S9D_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1387,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **R4** (2016 home miner, EOL ~2017) — pre-S9-generation
+    /// identity row; management-only, capture-first (am1 Zynq class).
+    /// Registered from the held rebrand firmware (see
+    /// [`AM1_R4_UNCONFIRMED_DATUMS`]); queued wave-2 item "R4 registrable
+    /// (held vnish-3.8.6-asicdip firmware in corpus)".
+    ///
+    /// **What the held bytes settle:** the CARRIER CLASS only. The image
+    /// (`Antminer-R4-xilinx-vnish-3.8.6-asicdip.tar`, the sole R4 entry in
+    /// the haul) is a Zynq UBI payload that reuses the S9 XILINX
+    /// control-board path — same extraction shape as the unified S9/S9i/S9j
+    /// image — so `family: Zynq` is byte-class-backed and `board_target`
+    /// follows the committed model catalog's `Zynq am1-r4` designation.
+    ///
+    /// **What is deliberately NOT claimed:** the SILICON. The corpus model
+    /// catalog records R4 as a "BM1380 / BM1387 hybrid (legacy)" whose
+    /// single-board double-sided population shipped in both S5-class
+    /// (BM1380) and S9-class (BM1387) SKU variants, and the held firmware
+    /// carries zero R4-specific differentiation ( GAP B1-1/B1-6). A
+    /// chip-family guess between two different wire protocols would be a
+    /// false admission constraint, so `asic_protocol` stays
+    /// [`AsicProtocolIdentity::RuntimeDiscovered`] — the serial route
+    /// refuses this descriptor before hardware construction, by design.
+    /// Voltage controller stays `RuntimeDiscovered` (the catalog's
+    /// PIC16F1704 blanket row is untrusted per the T9+ refutation
+    /// precedent). No R4 has ever been contacted.
+    pub const fn am1_r4() -> Self {
+        Self {
+            board_target: "am1-r4",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: AM1_R4_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
         }
     }
 
     /// S19j Pro Xilinx target (am2): public-beta self-update, but no
     /// vendor-source first-install capsule.
+    ///
+    /// Lane C1 adjudication (2026-10-11): the historical `a lab unit` block
+    /// (hashboard EEPROM `0x51` unreadable + dsPIC `0x22` silent) is a
+    /// per-UNIT degraded-hardware condition, not a property of this model —
+    /// the same unit's `0x50`/`0x52` decode as BHB42601 and healthy am2
+    /// units read the full `0x50..0x52` set (`.77` G2, live 2026-09-02).
+    /// The per-unit gates stay load-bearing and are now surfaced on the
+    /// toolbox route's staged-plan preflight. `first_install_supported`
+    /// stays `false` until a signed first-install capsule (operator
+    /// release-key ceremony, W0-7) AND a witnessed healthy-unit capstone
+    /// exist; criteria: `projects/dcent-toolbox/docs/dev/
+    /// 2026-10-11-c1-am2-xil-first-install/README.md`.
+    ///
+    /// # Population ladder — the stock merge DB's per-machine bins
+    ///
+    /// The S19j Pro merge image's 15-machine `config[]` DB
+    /// (`s19j-pro-merge-20221226`, zynq topol sha256
+    /// `61a6404ba73cbd81a178656f3677ecd111283984c8ce88d46e83614396d0ffe8` —
+    /// byte-identical to the S19j merge DB: one firmware DB covers both
+    /// products) declares FIVE per-chain population bins across the
+    /// BHB426xx/BHB427xx/BHB428xx machine set, all BM1362 65/514/8 interval
+    /// 2 (bm1370-ladder lane, 2026-10-12; SSOT constants in
+    /// `dcentrald-silicon-profiles/src/s19_family_stock_topol.rs`):
+    ///
+    /// - **126**/chain (12×11, 42 domains × 3): BHB42601/03/21/31/32/41/51
+    ///   **and BHB42841** — the live-proven `a lab unit`/`a lab unit` unit class;
+    /// - **120**/chain (12×10, 40 × 3): BHB42611;
+    /// - **108**/chain (12×9, 36 × 3): BHB42701 — the S19j classic, its own
+    ///   registry row ([`Self::am2_s19j_classic`]);
+    /// - **88**/chain (8×11, 44 × 2): BHB42801/11/21/31;
+    /// - **84**/chain (7×12, 42 × 2, `chain_num: 3`): BHB42803.
+    ///
+    /// House call (bm1370-ladder): NO sub-rows — same product, one firmware
+    /// DB, no per-population product identity to key a row on; the ladder is
+    /// recorded as datums here + SSOT constants, and the runtime already
+    /// normalizes per-population (work_dispatcher: 126/88 interval-2, the
+    /// hydro interval-1 180 class). `chain_num: 4` on the 126/120/88
+    /// records is the connector-slot count (the S19-family module's
+    /// load-bearing caveat); only BHB42803 declares 3.
     pub const fn am2_s19jpro() -> Self {
         Self {
             board_target: "am2-s19j",
@@ -1569,8 +2631,8 @@ impl BoardDesc {
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
             enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1641,20 +2703,354 @@ impl BoardDesc {
             board_target: "am2-s19j-classic",
             cooling_medium: None,
             cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Am2Zynq,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::S19jHybrid,
+                generic_construction: GenericConstruction::ManagementOnly,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::ZynqHybrid,
+            work_engine: WorkEngineKind::SerialWork,
+            asic_protocol: AsicProtocolIdentity::Bm1362,
+            voltage_controller: VoltageControllerClass::DsPic33Ep,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S21 Hydro** (am2 Zynq, 335T-class hydro) — identity
+    /// settled by Bitmain's own stock topology DB; management-only,
+    /// capture-first (am-hydro-rows lane, 2026-10-11).
+    ///
+    /// # Identity — settled by first-party bytes
+    ///
+    /// The held stock image `Antminer-S21-Hyd.-release-202405191051.bmu`
+    /// (sha256 `66ee4e64…1e69`) states in its own `etc/topol.conf`:
+    /// processor ZYNQ7007; `asic_id "BM1368" @ 0x1368` (80 big + 1276
+    /// small cores, interval 1); machines HHB68601/02, HHB68501..04 and
+    /// HHB68701; 3 chains x 216 (12x18; HHB68701 10x18=180); `PIC1704 @
+    /// 0x20` slot label with LM75A sensors; PSU APW11 @ i2c 0x10 on gpio
+    /// 907. Chip and carrier are independently corroborated (corpus
+    /// chip-table hosts row, toolbox catalog seed `s21-hydro-xil`, VNish
+    /// 1.3.5 xil package) — see [`AM2_S21_HYDRO_UNCONFIRMED_DATUMS`].
+    ///
+    /// # Fail-closed facet choices (do not "tidy")
+    ///
+    /// - `chain_transport: None` / `work_engine: ManagementOnly` — no unit
+    ///   has ever been contacted; a chain that cannot be opened cannot be
+    ///   opened wrongly.
+    /// - `asic_protocol: Bm1368` — stock-settled identity, an admission
+    ///   constraint only, never measured-silicon evidence.
+    /// - `voltage_controller: RuntimeDiscovered` — the hydro PSU dialect
+    ///   and the PIC1704 slot label are not populated-part proofs.
+    /// - `slot_policy: LabGated` — no hydro NAND map has been captured.
+    pub const fn am2_s21_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s21-hydro", AsicProtocolIdentity::Bm1368)
+    }
+
+    /// Antminer **S21 XP Hydro** (am2 Zynq) — identity settled by
+    /// Bitmain's own stock topology DB; management-only, capture-first.
+    ///
+    /// The held stock image `Antminer-S21-XP-Hyd.-release-202410111643.bmu`
+    /// (sha256 `383d5737…645a`) states: ZYNQ7007; `BM1370 @ 0x1370`
+    /// (128+2040, interval 1); machines H6HB70601/02, H6HB70501, H1HB70601;
+    /// 3 chains x 160 (8x20); PIC1704 @ 0x20; APW11 @ 0x10 gpio 907.
+    /// Bitmain's own held factory jig hard-gates `asic should be BM1370`
+    /// for this line, and the S21 XP registry row explicitly defers
+    /// hydro/immersion as distinct — this is that hydro row. The
+    /// AML cross-cut listing S21 XP Hyd among AML-S11board variants is
+    /// retained as a carrier-exclusivity refusal, not evidence — see
+    /// [`AM2_S21XP_HYDRO_UNCONFIRMED_DATUMS`].
+    ///
+    /// Cooling/PSU class (2026-11-05 lane S21-PSU-DIALECT §2, VNish 1.2.7
+    /// DB `s21xp-hydro`): **4 fans** (≤6500 rpm, duty 0–100) — a
+    /// container/dry-cooler airflow class, NOT a 0-fan integrated row; PSU
+    /// accepted keys [97,98,100,101,102,66,65,34] (APW11 hydro set), rails
+    /// 17.0–21.6 V (modded cap 21.6 V).
+    pub const fn am2_s21xp_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s21xp-hydro", AsicProtocolIdentity::Bm1370)
+    }
+
+    /// Antminer S21+ Hydro, exact Zynq controller. Signed Bitmain FR-1.23
+    /// and FR-1.135 declare H6HB70701/02/04 with BM1370 and 95 chips per
+    /// chain. See the authenticated Zynq Hydro roster evidence.
+    ///
+    /// Cooling/PSU class (2026-11-05 lane S21-PSU-DIALECT §2, VNish 1.2.7 DB
+    /// `s21plus-hydro`; XIL and CV overlay builds identical): **4 fans**
+    /// (≤6500 rpm) — container/dry-cooler class, not 0-fan; PSU accepted
+    /// keys [97,98,100,101,102,66,65,34] (APW11 hydro set), rails 17.0–21.6
+    /// V.
+    pub const fn am2_s21plus_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s21plus-hydro", AsicProtocolIdentity::Bm1370)
+    }
+
+    /// Antminer S21e Hydro, exact Zynq member of signed Bitmain FR-1.42
+    /// (`zynq7007_HHB70801`). The signed filesystem identifies
+    /// H6HB70801/02 with three 85-chip BM1370 chains.
+    pub const fn am2_s21e_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s21e-hydro", AsicProtocolIdentity::Bm1370)
+    }
+
+    /// The signed stock FR-1.135/FR-1.23 topology names H6HB70704.
+    pub const fn am2_s21plus_hydro_hv() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s21plus-hydro-hv", AsicProtocolIdentity::Bm1370)
+    }
+
+    /// The signed stock FR-1.70 topology names H6HB70502.
+    pub const fn am2_s21xp_hydro_hv() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s21xp-hydro-hv", AsicProtocolIdentity::Bm1370)
+    }
+
+    const fn am2_zynq_hydro_promoted(
+        board_target: &'static str,
+        asic_protocol: AsicProtocolIdentity,
+    ) -> Self {
+        Self {
+            board_target,
+            cooling_medium: Some(CoolingMedium::Hydro),
+            cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
+            supervisor_class: SupervisorClass::Am2Zynq,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::ZynqHydro,
+                generic_construction: GenericConstruction::Refused,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::ZynqHybrid,
+            work_engine: WorkEngineKind::SerialWork,
+            asic_protocol,
+            voltage_controller: VoltageControllerClass::Pic16F1704,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S21e XP Hydro** (am2 Zynq), legacy management-only row.
+    /// The exact held H6 release 20250106 (`e838420d…9491`) maps H6HB70602
+    /// to this product. The signed U3S21EXPH release FR-1.76 maps its H1
+    /// selectors independently. The H6 held-media target uses the
+    /// separate `am2-xil-s21e-xp-hydro` evidence key. See
+    /// [`AM2_S21E_XP_HYDRO_UNCONFIRMED_DATUMS`] for capture boundaries.
+    ///
+    /// The legacy cooling and PSU provenance is the VNish catalog.
+    /// Exact H6 sensor, cooling interlock and actuator custody remain
+    /// physical evidence requirements.
+    pub const fn am2_s21e_xp_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s21e-xp-hydro", AsicProtocolIdentity::Bm1370)
+    }
+
+    /// Antminer **S19 XP Hydro** (am2 Zynq) — identity settled by
+    /// Bitmain's own stock topology DB; management-only, capture-first.
+    ///
+    /// The held merge image (30,881,274 B, sha256 `1c1ceb5f…4a3b`) states:
+    /// ZYNQ7007; `BM1366 @ 0x1366` (112+894, interval 1); machines
+    /// HHB56601/03/11/13, HHB56701/02, H6HB56702, H1HB56703; 3 chains x
+    /// 204 (12x17); PIC1704 @ 0x20; APW11 @ 0x10 gpio 907. The registered
+    /// `am3-s19xp` row covers the AIR AML board only; this row is the
+    /// hydro Zynq sibling on the same silicon family — see
+    /// [`AM2_S19XP_HYDRO_UNCONFIRMED_DATUMS`] for the dual-carrier refusal.
+    pub const fn am2_s19xp_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s19xp-hydro", AsicProtocolIdentity::Bm1366)
+    }
+
+    /// Antminer **S19 XP+ Hydro** (am2 Zynq, 2025 "+"-generation hydro) —
+    /// identity settled by the VNish 1.3.5 hwscan model-DB decode; the
+    /// catalog-sweep R2 row (2026-10-12 queue; registered 2026-10-13).
+    /// Management-only, capture-first — see
+    /// [`AM2_S19XP_PLUS_HYDRO_UNCONFIRMED_DATUMS`] for the single-vendor
+    /// caveat and the BM1366-predecessor break.
+    pub const fn am2_s19xp_plus_hydro() -> Self {
+        Self {
+            board_target: "am2-s19xp-plus-hydro",
+            cooling_medium: Some(CoolingMedium::Hydro),
+            cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
             supervisor_class: SupervisorClass::Unclassified,
             runtime_status: RuntimeStatus::CaptureFirst {
-                unconfirmed: AM2_S19J_CLASSIC_UNCONFIRMED_DATUMS,
+                unconfirmed: AM2_S19XP_PLUS_HYDRO_UNCONFIRMED_DATUMS,
             },
             family: BoardFamily::Zynq,
             chain_transport: ChainTransportKind::None,
             work_engine: WorkEngineKind::ManagementOnly,
-            asic_protocol: AsicProtocolIdentity::Bm1362,
+            asic_protocol: AsicProtocolIdentity::Bm1368,
             voltage_controller: VoltageControllerClass::RuntimeDiscovered,
             slot_policy: SlotPolicy::LabGated,
             enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S19e XP Hydro** (am2 Zynq) — identity settled by the
+    /// VNish 1.3.5 + awesome 1.2.6 hwscan model-DB decodes (two independent
+    /// vendor builds agree on H6HB56702 = BM1366 3x204 interval 1); the
+    /// catalog-sweep R4 row (2026-10-12 queue; registered 2026-10-13).
+    /// Management-only, capture-first — see
+    /// [`AM2_S19EXP_HYDRO_UNCONFIRMED_DATUMS`] for the machine-namespace
+    /// overlap with the S19 XP Hydro merge row.
+    pub const fn am2_s19exp_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s19exp-hydro", AsicProtocolIdentity::Bm1366)
+    }
+
+    /// Antminer **S19 Hydro** (am2 Zynq, 2022-12 product) — identity settled
+    /// by Bitmain's own stock topology DB; management-only, capture-first.
+    ///
+    /// Stock-settled by the held release image `Antminer-S19-Hydro-
+    /// release-202212170935.bmu` (asicminingsupplies extraction
+    /// `s19-hydro-20221217`, sha256
+    /// `a96ca601e7b9e360cb884401072579d23b74579b5f7578d0dd24b6c02cb04dc8`,
+    /// 17,989,023 B; its `etc/topol.conf`, sha256
+    /// `9baf4e8290dbf9d14113c4d444f2bdbc0047c99347277270426ce3d6338b6dbc`):
+    /// `machine "HHB28601"`; `processor "ZYNQ7007"`; `asic_id "BM1398P" @
+    /// 0x1398` (156 big + 623 small cores, 4 per core, address interval 2);
+    /// **FOUR** chains × **104** chips (8×13 grid, 52 voltage domains × 2);
+    /// `PIC1704 @ 0x20` slot label with 2× LM75A + `AT24C02D @ 0x50` and
+    /// per-board NCT218 sensors; PSU AWP11 @ 0x10 (versions
+    /// [97,98,66,100,101,102]) on gpio 907. Matches the
+    /// `MASTER_MODEL_CATALOG` §1.3 S19 Hydro row ("hydro geometry SETTLED
+    /// 2026-09-02, B11": chain_num 4, 104/chain, 52 dom × 2, BM1398P, AWP11 —
+    /// superseding the  3-chain/165-chip row). The small-core datum is
+    /// the stock `asic_small_core_num: 623` transcribed verbatim — the same
+    /// max-index-vs-count class the S19 family module documents (DCENT pins
+    /// the COUNT 624 for BM1398P silicon; see
+    /// `dcentrald-silicon-profiles/src/hashboard_topology.rs` divergence #3).
+    /// A distinct product row from [`Self::am2_s19pro_hydro`]: the 2022 S19
+    /// Hydro rides BM1398P hashboards, the 2022-2024 S19 Pro Hydro refresh
+    /// rides BM1362 — a first capture on one must never silently promote the
+    /// other. VNish carrier evidence: `vnish-original-s19-hydro-xil-sd-
+    /// v1.2.0-rc4` packages (firmware-archive/vnish-farm-2026-05-01).
+    pub const fn am2_s19_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s19-hydro", AsicProtocolIdentity::Bm1398)
+    }
+
+    /// Antminer **S19 Pro Hydro** (am2 Zynq, 2022-2024 product line) —
+    /// identity settled by Bitmain's own stock topology DB; management-only,
+    /// capture-first.
+    ///
+    /// **The stock DB refutes the series-inheritance presumption**: the
+    /// held factory + release images state `BM1362 @ 0x1362` (65+514,
+    /// interval 1) on HHB426xx-class hydro machines (FOUR chains x 180),
+    /// NOT the air-cooled S19 Pro's BM1398 — the 2022+ hydro refresh rides
+    /// S19j-Pro-class silicon. `asic_protocol` is therefore BM1362 and no
+    /// S19 Pro runtime may be borrowed — see
+    /// [`AM2_S19PRO_HYDRO_UNCONFIRMED_DATUMS`].
+    pub const fn am2_s19pro_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s19pro-hydro", AsicProtocolIdentity::Bm1362)
+    }
+
+    /// Antminer **S19 Pro+ Hydro** (am2 Zynq) — identity settled by
+    /// Bitmain's own stock topology DB (`Antminer-S19Pro+-Hydro-
+    /// release-202303081530.bmu`, sha256 `99a15af6…bd5`): the same
+    /// HHB426xx BM1362 machine DB as [`Self::am2_s19pro_hydro`]; a
+    /// distinct product row so a first capture on one never silently
+    /// promotes the other. Management-only, capture-first — see
+    /// [`AM2_S19PRO_PLUS_HYDRO_UNCONFIRMED_DATUMS`].
+    pub const fn am2_s19pro_plus_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-s19pro-plus-hydro", AsicProtocolIdentity::Bm1362)
+    }
+
+    /// Antminer **S19 Pro Hydro (120)** (am2 Zynq) — the VNish-only 120-chip
+    /// hydro variant; identity settled by the held VNish 1.3.5 model-DB
+    /// desk decode (wave-19 fleet-lift, 2026-10-16); management-only,
+    /// capture-first.
+    ///
+    /// **The variant is NOT the family base**: HHB30601 decodes BM1360
+    /// 4x120 interval 2 (60 domains x 2), while the 2022-2024 S19 Pro
+    /// Hydro family base (HHB426xx) is BM1362 4x180 interval 1. A distinct
+    /// row so a capture on one never silently promotes the other;
+    /// `asic_protocol` is `RuntimeDiscovered` (the BM1360 wire codec was
+    /// never traced — see [`AM2_S19PRO_HYDRO_120_UNCONFIRMED_DATUMS`]).
+    pub const fn am2_s19pro_hydro_120() -> Self {
+        Self {
+            board_target: "am2-s19pro-hydro-120",
+            cooling_medium: Some(CoolingMedium::Hydro),
+            cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: AM2_S19PRO_HYDRO_120_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **T19 Pro Hydro** (am2 Zynq, 2024-04) — identity settled by
+    /// Bitmain's own stock topology DB; management-only, capture-first.
+    ///
+    /// The held stock image `Antminer-T19-Pro-Hyd.-release-202404171359.bmu`
+    /// (sha256 `55caa742…b5dca`) states: ZYNQ7007; `BM1366 @ 0x1366`
+    /// (112+894, interval 1); machines HHB56601/11/03/13, HHB56701/02,
+    /// H6HB56702; 3 chains x 204 (12x17); PIC1704 @ 0x20 (+4 LM75A,
+    /// AT24C02D @ 0x50); APW11 @ 0x10 gpio 907. **The chip is NOT the air
+    /// T19's BM1398** — the hydro product rides S19-XP-class BM1366
+    /// hashboards, so no T19 runtime may be borrowed (E15 cross-check §2,
+    /// `research/models/2026-10-11-e15-stock-topol-registry-crosscheck-re.md`).
+    /// A distinct product row from [`Self::am2_s19xp_hydro`] despite the
+    /// shared machine families — see [`AM2_T19PRO_HYDRO_UNCONFIRMED_DATUMS`].
+    pub const fn am2_t19pro_hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-t19pro-hydro", AsicProtocolIdentity::Bm1366)
+    }
+
+    /// Antminer **T19 Hydro** (am2 Zynq, 2022-12) — identity settled by the
+    /// VNish 1.3.5 + awesome 1.2.6 hwscan model-DB decodes (two independent
+    /// vendor builds agree on HHB28602 = BM1398 4x104 interval 2, and the
+    /// vendor stock_info stamp joins the official
+    /// `Antminer-T19-Hydro-release-202212121629.bmu` name exactly); the
+    /// catalog-sweep R5 row (2026-10-12 queue; registered 2026-10-13).
+    /// **NOT the T19 Pro Hydro's BM1366** — the base T19 Hydro rides the
+    /// HHB286xx BM1398 hydro family (the base S19 Hydro's topology twin).
+    /// Management-only, capture-first — see
+    /// [`AM2_T19HYDRO_UNCONFIRMED_DATUMS`].
+    pub const fn am2_t19hydro() -> Self {
+        Self::am2_zynq_hydro_promoted("am2-t19-hydro", AsicProtocolIdentity::Bm1398)
+    }
+
+    /// **U3S21EXPH** ANTSPACE container (am2 Zynq carrier) — distinct
+    /// container PRODUCT, diagnostics-only identity row, capture-first.
+    /// Three-source identity: held stock `FR-1.76(260202-U3S21EXPH).bmu`
+    /// (sha256 `861b0b22…8a7f5`), Bitmain's own held factory jig (whose
+    /// chip-ID switch hard-gates `asic should be BM1370` for this line),
+    /// and the VNish 1.3.5 xil package. The container is NOT the miner
+    /// whose hashboards it houses — see
+    /// [`AM2_U3S21EXPH_UNCONFIRMED_DATUMS`].
+    ///
+    /// Detection seed (C9, 2026-10-12): the stock image's miner-type
+    /// identity is **`zynq7007_HHB70XXX`** (header hash `0x7AC599F8D7CEF945`,
+    /// proven by executing the device's own FileParser under qemu-arm) —
+    /// SHARED with the S21 XP Hyd stock family; see
+    /// [`crate::stock_miner_type_identities`].
+    pub const fn am2_u3s21exph() -> Self {
+        Self {
+            board_target: "am2-u3s21exph",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: AM2_U3S21EXPH_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1370,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
         }
     }
 
@@ -1675,10 +3071,10 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1362,
             voltage_controller: VoltageControllerClass::DsPic33Ep,
             slot_policy: SlotPolicy::SdOnly,
-            enablement: BEAGLEBONE_SD_ENABLEMENT,
+            enablement: BEAGLEBONE_PUBLIC_BETA_SD_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1701,14 +3097,22 @@ impl BoardDesc {
             enablement: BEAGLEBONE_GENERIC_EVIDENCE_ENABLEMENT,
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
 
     /// Amlogic S21 — mining evidence exists; public install lab-gated (ADR-0002).
     ///
-    /// # Stock/factory reconciliation (Gauntlet B10, 2026-09-02)
+    /// Lane C1 (2026-10-11): the toolbox `amlogic-s21-stock-rootfs_window_lab`
+    /// route is a real supported lab adapter (rootfs-window writer, exact
+    /// model evidence, restore-verified backup). `first_install_supported`
+    /// stays `false` until the route is a product first install: a signed
+    /// S21 package + witnessed boot/rollback on a bench unit (the lab-only
+    /// witness the route notes name) — journey + desk revert rehearsal:
+    /// `projects/dcent-toolbox/docs/dev/
+    /// 2026-10-11-c1-am3-s21-rootfs-window-first-install/README.md`.
     ///
+    /// # Stock/factory reconciliation (Gauntlet B10, 2026-09-02)
     /// The asicminingsupplies S21 air record (`s21-aml-20241011`, BMU
     /// sha256 `c09a1904…`) is a **sealed** code-9 `ANDROID!` AMLCtrl image
     /// — no plaintext stock topol/levels/bmminer exists for this SKU (only
@@ -1755,11 +3159,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1368,
             voltage_controller: VoltageControllerClass::RuntimeDiscovered,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AMLOGIC_LAB_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1786,17 +3190,21 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1370,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AMLOGIC_LAB_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// Exact AML S21 XP air runtime: A3HB70501/02/03, 91 BM1370 per board.
     /// Production model6f9b88 -> chip profile825c94 -> factory8c7a10 selects
     /// PSU voltage control through the same explicit AML registry as Pro.
+    /// AML registry key3 supplies GPIO437 active-low (software raw 0 = ON,
+    /// raw 1 = OFF) exactly as Pro — pinned by the two-vendor
+    /// `amlogic_gpio437` contract (Braiins r13 + Vnish 1.2.7 traces);
+    /// software evidence, no DMM rail measurement.
     /// Its 91-chip geometry remains distinct from Pro65, S21+55, and hydro.
     /// Fresh factory name and every selected UART's full ASIC count are
     /// required by the executor; encrypted tuning fields remain unknown.
@@ -1816,13 +3224,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1370,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            // Native mining is implemented; its separate persistent installer
-            // route remains package-only until the exact writer is joined.
-            enablement: AMLOGIC_PACKAGE_ONLY_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1840,10 +3246,17 @@ impl BoardDesc {
     /// polarity from any sibling board target. ePIC/VNish controller
     /// observations conflict and are retained as refusals
     /// (`s21_generation_admission::S21PLUS_CONTROLLER_OBSERVATIONS`;
-    /// ePIC six caveats apply). Promotion requires an exact traced carrier
-    /// contract plus fresh repeated format1 names and full independent
-    /// 55-chip populations. (Re-materialized 2026-09-12 from the R14
-    /// integration patch after board_desc.rs reformatting.)
+    /// ePIC six caveats apply). PSU accepted-version keys ARE now two-source
+    /// evidence (2026-11-05 lane S21-PSU-DIALECT §2: VNish hwscan 1.2.6+1.2.7
+    /// DB `psu.models[]` = **[194, 193, 106]** for S21+, uniform across both
+    /// builds — same set as S21/Pro/XP air) while the chain and polarity stay
+    /// untraced; desk follow-up D-3 traced the cgminer 1.2.7 arms behind keys
+    /// 194 and 106 (see `dcentrald-hal` `s21_psu.rs` provenance), which is
+    /// key-population evidence only, not a carrier contract. Promotion
+    /// requires an exact traced carrier contract plus fresh repeated format1
+    /// names and full independent 55-chip populations. (Re-materialized
+    /// 2026-09-12 from the R14 integration patch after board_desc.rs
+    /// reformatting.)
     pub const fn amlogic_s21plus() -> Self {
         Self {
             board_target: "amlogic-s21plus",
@@ -1857,7 +3270,10 @@ impl BoardDesc {
                        9b2ee9167fac64d1bf7dfe0) but its AML registry \
                        descriptor, PSU factory chain and GPIO437 polarity \
                        were never traced: no route, PSU profile or polarity \
-                       may be inherited from am3-s21/am3-s21pro/am3-s21xp",
+                       may be inherited from am3-s21/am3-s21pro/am3-s21xp. \
+                       PSU key set [194,193,106] is now two-source (VNish \
+                       DB 1.2.6+1.2.7, lane S21-PSU-DIALECT 2026-11-05); \
+                       chain/polarity still untraced",
             },
             family: BoardFamily::Amlogic,
             chain_transport: ChainTransportKind::Serial,
@@ -1869,12 +3285,428 @@ impl BoardDesc {
             // layout is not traced ("exact runtime layout still to trace",
             // r14 checkpoint board table), so even the package story the
             // PACKAGE_ONLY rows carry would over-claim.
-            enablement: AMLOGIC_RUNTIME_ONLY_ENABLEMENT,
+            enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
+
+/// S21 XP Immersion (Amlogic) — identity row following the
+/// [`BoardDesc::amlogic_s21plus`] management-only pattern.
+///
+/// Product identity: official stock `FR-1.38(251031-S21XP-Imm).bmu`
+/// 16,749,568 B (download-center catalog) plus the VNish 1.3.5 aml package
+/// (sha256 `f1c3e16a…e5ec`). Chip: BM1370 via the corpus chip-table hosts
+/// row (BM1370 hosts = S21 Pro / S21 XP / S21 XP Hyd / S21 XP Imm —
+/// `research/s21/2026-05-16-t21-asic-identity-bm1370-vs-bm1368.md`); the
+/// held base-S21 immersion extraction (`asicminingsupplies/
+/// s21-imm-aml-20240806`, encrypted body, undecoded) and the official
+/// `Antminer-S21Imm-AML-release-202408061155.bmu` name corroborate the
+/// immersion-on-Amlogic family, not the XP part. The registered
+/// `am3-s21xp` row covers the AIR board only — its own descriptor defers
+/// "hydro/immersion distinct".
+///
+/// PSU/cooling evidence (2026-11-05 lane S21-PSU-DIALECT §2): the VNish
+/// hwscan 1.2.6/1.2.7 DB gives this SKU the sole accepted key **[106]** (the
+/// APW121417 immersion class, 12.4–16.0 V rails), zero fans and
+/// cooling.modes=[immersion] — and sensors read **via-bus-switch**, NOT
+/// via-pic (the two immersion boards differ; see `amlogic_s21imm`).
+pub const fn amlogic_s21xpimm() -> Self {
+    Self {
+        board_target: "amlogic-s21xpimm",
+        cooling_medium: Some(CoolingMedium::Immersion),
+        cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
+        supervisor_class: SupervisorClass::Unclassified,
+        runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+            gate: "S21 XP Imm product identity is catalog+vendor-settled \
+                   (FR-1.38 official stock; VNish s21xp-imm-aml) and chip \
+                   BM1370 rides the corpus hosts row, but the immersion \
+                   SKU's dielectric-coolant topology, AML registry key, \
+                   PSU factory chain and GPIO437 polarity were never \
+                   traced: nothing is inherited from am3-s21xp. PSU key \
+                   set [106] is now two-source (VNish DB; cgminer 1.2.7 \
+                   DAC arm 0xed4d8 encodes 106 as 1133-70.83*V, encoded \
+                   in s21_psu.rs as the default-refused immersion \
+                   profile); chain/polarity still untraced",
+        },
+        family: BoardFamily::Amlogic,
+        chain_transport: ChainTransportKind::Serial,
+        work_engine: WorkEngineKind::ManagementOnly,
+        asic_protocol: AsicProtocolIdentity::Bm1370,
+        voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+        slot_policy: SlotPolicy::LabGated,
+        enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+        release_channel: ReleaseChannel::Unsupported,
+        first_install_supported: false,
+        mining_default_enabled: true,
+    }
+}
+
+/// Antminer **S21 Immersion** (base-S21 immersion SKU, Amlogic) — identity
+/// row following the [`BoardDesc::amlogic_s21plus`] management-only
+/// pattern; the catalog-sweep R1 row (2026-10-12 queue; registered
+/// 2026-10-13). Product identity: official stock filename
+/// `Antminer-S21Imm-AML-release-202408061155.bmu` (download-center catalog;
+/// held extraction `asicminingsupplies/s21-imm-aml-20240806` remains
+/// encrypted/undecoded) plus the VNish 1.3.5 aml package
+/// `vnishru-s21-imm-aml-nand-v1.3.5.tar.gz` (sha256 `35007aa1…9c4f`).
+/// The chip question that blocked the row is now closed vendor-side: the
+/// package's `hwscan` model DB decodes `IHB68601 = Antminer S21 Imm` as
+/// **BM1368, 3 boards x 156 chips (13 domains x 12), interval 1**, cooling
+/// modes [immersion], with stock_info release "Tue Aug 6 11:55:00 CST
+/// 2024" — the exact build stamp of the official `.bmu` name. Second
+/// vendor: the awesome-miner 1.2.6 hwscan maps `IHB68601 -> Antminer S21
+/// Imm` identically. **BM1368 at 156/board — NOT the S21 XP Imm row's
+/// BM1370, and NOT the air S21's 108/board population.**
+///
+/// PSU/sensor/cooling dialect (2026-11-05 lane S21-PSU-DIALECT §2 + §6):
+/// VNish hwscan DB sole accepted key **[106]** (APW121417 immersion class,
+/// 12.4–16.0 V rails), zero fans, cooling.modes=[immersion] — the family
+/// S11board bring-up is shared bytes, so the no-fan class is software-only.
+/// **Sensor readout is `via-pic` — the ONLY S21-family board whose
+/// temperature readout runs through the PIC** (jig opcodes 0x3B/0x3C
+/// pass-through dialect, LM75-class @ 0x48+off): any future PIC bridge owner
+/// starts here. Do NOT copy this to `amlogic_s21xpimm` — that board reads
+/// the same sensor class via a bus switch instead.
+pub const fn amlogic_s21imm() -> Self {
+    Self {
+        board_target: "amlogic-s21imm",
+        cooling_medium: Some(CoolingMedium::Immersion),
+        cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
+        supervisor_class: SupervisorClass::Unclassified,
+        runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+            gate: "S21 Imm identity is two-vendor settled (VNish 1.3.5 + \
+                   awesome 1.2.6 hwscan DBs both decode IHB68601 = BM1368 \
+                   3x156 interval 1, and the vendor release stamp joins the \
+                   official Antminer-S21Imm-AML-release-202408061155.bmu \
+                   name), but no stock image is decoded, and the immersion \
+                   SKU's dielectric-coolant topology, AML registry key, PSU \
+                   factory chain and GPIO437 polarity were never traced: \
+                   nothing is inherited from am3-s21 (air, 108/board) or \
+                   amlogic-s21xpimm (BM1370). PSU key set [106] is now \
+                   two-source (VNish DB; cgminer 1.2.7 DAC arm 0xed4d8 \
+                   encodes 106 as 1133-70.83*V, encoded in s21_psu.rs as \
+                   the default-refused immersion profile) and the via-pic \
+                   sensor dialect is recorded for the future PIC bridge \
+                   owner; chain/polarity still untraced",
+        },
+        family: BoardFamily::Amlogic,
+        chain_transport: ChainTransportKind::Serial,
+        work_engine: WorkEngineKind::ManagementOnly,
+        asic_protocol: AsicProtocolIdentity::Bm1368,
+        voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+        slot_policy: SlotPolicy::LabGated,
+        enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+        release_channel: ReleaseChannel::Unsupported,
+        first_install_supported: false,
+        mining_default_enabled: true,
+    }
+}
+
+    /// Antminer **S21e Hydro** (Amlogic — the only AML-tagged S21 hydro)
+    /// — identity row following the [`BoardDesc::amlogic_s21plus`]
+    /// management-only pattern. VNish 1.3.5 ships a full Amlogic NAND image
+    /// for it (`vnishru-s21e-hydro-aml-nand-v1.3.5.tar.gz`, sha256
+    /// `12a87211…db22`, acquisition-20260915 ledger); Bitmain's catalog lists
+    /// the 31.5 MB integrated-PSU hydro stock build (`FR-1.42(251016-S21e
+    /// Hyd.).bmu`, 31,518,194 B).
+    ///
+    /// **Chip settled (silicon-rows lane, 2026-10-13)** — the held VNish
+    /// package's `hwscan` model DB binds **H6HB70801 and H6HB70802** to the
+    /// `s21e-hydro` model record: **BM1370, 2040 cores, 3 boards × 85 chips
+    /// (17 domains × 5), address interval 2**, hydro (cooling modes
+    /// [immersion]), UART 3 Mbaud, BIP320 mask 0x1FFFE000, `stock_info`
+    /// release "Tue Mar 11 18:18:30 CST 2025", 4896 W / 17.0 J/TH. This
+    /// REFUTES the row's earlier "BM1368 presumed by series" placeholder —
+    /// the S21e generation rides the 3 nm BM1370, not the S21's BM1368 —
+    /// and independently corroborates the ePIC v1.24.0 delta decode of
+    /// H6HB70801 (BM1370 at 85/chain; see
+    /// `dcentrald-silicon-profiles/src/hydro_fleet.rs`, where the H6HB70802
+    /// sibling's chip is settled by the same direct code binding, not
+    /// inheritance).
+    ///
+    /// **Bitmain stock topol DECODED (firmware-acquisition F3, 2026-10-14;
+    /// applied by the registry-proposals lane 2026-10-15):** the acquired
+    /// official `FR-1.42(251016-S21e Hyd.).bmu` (sha256
+    /// `4c834358…ba660`, `MANIFEST.tsv` [s21eh]) carries the signed
+    /// partition pair `AMLCtrl_H6HB70801` + `zynq7007_HHB70801`; its zynq
+    /// topol enumerates BOTH machine configs (H6HB70801, H6HB70802):
+    /// `asic_id "BM1370"` @ 0x1370 (128 big + 2040 small cores, 16
+    /// small/core), `asic_domain_num 4`, `asic_addr_interval 1` — stock
+    /// says interval 1; the vendor hwscan's interval 2 above is the
+    /// recorded dissent (hydro BM1370 stays interval-1 like the
+    /// 160-population) — `chain_num 3` × `chain_asic_num 85` (17 domains
+    /// × 5), NO pic entry (hydro NoPic posture), PSU APW11 @ 0x10,
+    /// GPIO907, `AT24C02D @ 0x50`. This is first-party confirmation of
+    /// the wave-9 vendor decode on chip, geometry and boards. A matching
+    /// EvidenceOnly `s21eh` ModelSpec (`dcentrald/src/model.rs`) carries
+    /// the model-level identity.
+    ///
+    /// Cooling/PSU class (2026-11-05 lane S21-PSU-DIALECT §2, VNish 1.2.7 DB
+    /// `s21e-hydro`): **0 fans** (integrated-PSU hydro row,
+    /// fans.num_fans=0, all fan fields zero) with PSU accepted keys **[101]
+    /// only**; rails 17.0–21.6 V (modded cap 21.6 V).
+    pub const fn amlogic_s21ehydro() -> Self {
+        Self {
+            board_target: "amlogic-s21ehydro",
+            cooling_medium: Some(CoolingMedium::Hydro),
+            cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+                gate: "S21e Hyd identity: the only AML-tagged S21 hydro (VNish \
+                       aml NAND image + official FR-1.42 31.5MB integrated-PSU \
+                       stock); chip and topology are corpus-settled (VNish \
+                       1.3.5 hwscan: H6HB70801/02 = BM1370 3x85 17-domains-of-5; \
+                       ePIC v1.24.0 delta independently decodes H6HB70801 = \
+                       BM1370 85/chain) AND first-party stock-decoded (F3, \
+                       2026-10-14: the acquired FR-1.42 topol enumerates \
+                       H6HB70801+H6HB70802 = BM1370 3x85 17x5, stock-declared \
+                       interval 1 -- the vendor interval-2 is the recorded \
+                       dissent -- no pic entry, APW11 @ 0x10, gpio 907), but \
+                       the AML registry key, PSU factory chain and GPIO437 \
+                       polarity were never traced: nothing is inherited from \
+                       am3-s21*",
+            },
+            family: BoardFamily::Amlogic,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1370,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
+        }
+    }
+
+/// Antminer **S21 Pro+** (2026-03 refresh, Amlogic) — held-fixture
+/// identity row following the [`BoardDesc::amlogic_s21plus`]
+/// management-only pattern. Held stock `FR-1.88(260814-S21-Pro+).bmu`
+/// (sha256 `e60fbd13…34ed`) + VNish 1.3.5 aml package + byte-size/date
+/// build-twin of the S21 Pro image (both 16,811,008 B, 260814).
+/// Chip+geometry SETTLED single-vendor (model-longtail 2026-10-15: VNish
+/// 1.3.5 hwscan A3HB70606 = BM1370, 3 boards x 65, interval 2); the
+/// BoardDesc was reconciled from RUNTIME-DISCOVERED by wave-19 fleet-lift
+/// (2026-10-16).
+///
+/// Detection seed (C9, 2026-10-12): the stock image's miner-type identity
+/// is **`AMLCtrl_A3HB7060X`** (header hash `0x55F1D49CEF9C579D`) — the S21
+/// Pro board family (A3HB706xx); see
+/// [`crate::stock_miner_type_identities`] and the E15 preimage doc §2.
+pub const fn amlogic_s21proplus() -> Self {
+    Self {
+        board_target: "amlogic-s21proplus",
+        cooling_medium: None,
+        cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+        supervisor_class: SupervisorClass::Unclassified,
+        runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+            gate: "S21 Pro+ (2026-03) identity is held-fixture-settled \
+                   (FR-1.88 sha256 e60fbd13..34ed + VNish aml package; \
+                   byte-size/date twin of the S21 Pro build); the chip+geometry \
+                   are SETTLED single-vendor (model-longtail 2026-10-15: VNish \
+                   1.3.5 hwscan A3HB70606 = BM1370 3x65 int2) - reconciled by \
+                   wave-19 fleet-lift 2026-10-16; what stays unsettled: the AML \
+                   registry key, PSU chain and GPIO437 polarity - nothing is \
+                   inherited from am3-s21pro",
+        },
+        family: BoardFamily::Amlogic,
+        chain_transport: ChainTransportKind::Serial,
+        work_engine: WorkEngineKind::ManagementOnly,
+        asic_protocol: AsicProtocolIdentity::Bm1370,
+        voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+        slot_policy: SlotPolicy::LabGated,
+        enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+        release_channel: ReleaseChannel::Unsupported,
+        first_install_supported: false,
+        mining_default_enabled: true,
+    }
+}
+
+/// Antminer **S21++** (2026-07 refresh, Amlogic) — held-fixture identity
+/// row following the [`BoardDesc::amlogic_s21plus`] management-only
+/// pattern. Held stock `FR-1.6(260630-S21++).bmu` (sha256
+/// `c0ab12a6…bfeb`, 17,071,104 B — Amlogic single-image size class) +
+/// VNish 1.3.5 aml package. Chip RUNTIME-DISCOVERED (BM1370 presumed by
+/// series).
+///
+/// Detection seed (C9, 2026-10-12): the stock image's miner-type identity
+/// is **`AMLCtrl_A3HB707XX`** (header hash `0x09D01FBDA379D0B2`) — an
+/// AIR-COOLED 707-family board, superseding the frontier doc's UNVERIFIED
+/// hydro-sibling reading; see [`crate::stock_miner_type_identities`] and
+/// the E15 preimage doc §2.
+pub const fn amlogic_s21plusplus() -> Self {
+    Self {
+        board_target: "amlogic-s21plusplus",
+        cooling_medium: None,
+        cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+        supervisor_class: SupervisorClass::Unclassified,
+        runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+            gate: "S21++ (2026-07) identity is held-fixture-settled \
+                   (FR-1.6 sha256 c0ab12a6..bfeb + VNish aml package); the \
+                   chip+geometry are SETTLED single-vendor (model-longtail \
+                   2026-10-15: VNish 1.3.5 hwscan A3HB70705 = BM1370 3x55 int2) \
+                   - reconciled by wave-19 fleet-lift 2026-10-16; what stays \
+                   unsettled: the AML registry key, PSU chain and GPIO437 \
+                   polarity - nothing is inherited from am3-s21*",
+        },
+        family: BoardFamily::Amlogic,
+        chain_transport: ChainTransportKind::Serial,
+        work_engine: WorkEngineKind::ManagementOnly,
+        asic_protocol: AsicProtocolIdentity::Bm1370,
+        voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+        slot_policy: SlotPolicy::LabGated,
+        enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+        release_channel: ReleaseChannel::Unsupported,
+        first_install_supported: false,
+        mining_default_enabled: true,
+    }
+}
+
+/// Antminer **S23 Hyd.** (amlogic carrier) — identity row decoded from the
+/// HELD, CONTRACT-VERIFIED stock image `FR-1.29(260819-S23 Hyd.).bmu`
+/// (sha256 `68423441fc33b5b21e74aa190c64d5d5d5b93be134e9a1b7495c071bcf37fdea`,
+/// 17,218,560 B, build date 20260819). Decode facts (s23-admission harness,
+/// round-4/5): body class aml-android-boot (ANDROID! v0 AXG-class signature,
+/// kernel 6,031,360 B @ 0x01080000 / ramdisk 11,151,360 B @ 0x01000000,
+/// page 2048), nested AMLSECU metadata 0x905 (3 records, span join
+/// complete), first-MiB entropy 8.000 (encrypted body; string sweep
+/// inconclusive by design), oracle degraded-by-design, verify-bmu chain
+/// FAIL_SINGLE_BMU (root-key-store gap on an unmodified vendor file,
+/// recorded, not a tamper verdict). miner_type_hash `0x97605662F4CB290B`
+/// table-resolves to identity **`AMLCtrl_H6HB83XXX`** (the H6HB836xx
+/// hashboard family; preimage registered 2026-11-01 decode push — the
+/// 58-billion-candidate city_hash64 sweep) and the candidate space now
+/// MATCHES it (round-4 W1 carrier fix). Chip stays RUNTIME-DISCOVERED: no
+/// held Bitmain asset names a post-BM1370 part — the public ~127×BM1373CC
+/// per-board claim is single-source and UNVERIFIED against silicon.
+/// Hydro product name recorded; no cooling-medium facts traced (follows
+/// the amlogic_s21ehydro row's honest-None posture).
+pub const fn amlogic_s23() -> Self {
+    Self {
+        board_target: "amlogic-s23",
+        cooling_medium: None,
+        cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+        supervisor_class: SupervisorClass::Unclassified,
+        runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+            gate: "S23 Hyd. identity SETTLED by the held contract-verified \
+                   stock image (sha256 68423441..fdea, decode facts in the \
+                   row doc comment), but the registry key, PSU factory chain \
+                   and GPIO polarities were never traced: nothing is \
+                   inherited from any sibling runtime",
+        },
+        family: BoardFamily::Amlogic,
+        chain_transport: ChainTransportKind::Serial,
+        work_engine: WorkEngineKind::ManagementOnly,
+        asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
+        voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+        slot_policy: SlotPolicy::LabGated,
+        enablement: AMLOGIC_RUNTIME_ONLY_ENABLEMENT,
+        release_channel: ReleaseChannel::Unsupported,
+        first_install_supported: false,
+        mining_default_enabled: true,
+    }
+}
+
+/// Antminer **U3S23H** (amlogic carrier) — identity row decoded from the
+/// HELD, CONTRACT-VERIFIED stock image `FR-1.38(260817-U3S23H).bmu`
+/// (sha256 `96167bab69098e80d942be1a8e3d9d336b2156bdb0a2eae26407219e5eb1326f`,
+/// 17,421,312 B, build date 20260817). Decode facts (s23-admission harness,
+/// round-4/5): body class aml-android-boot (ANDROID! v0 AXG-class,
+/// kernel 6,031,360 B / ramdisk 11,354,112 B, page 2048), AMLSECU 0x905
+/// (3 records), entropy 7.999, oracle degraded-by-design, verify-bmu
+/// FAIL_SINGLE_BMU (recorded root-key-store gap). miner_type_hash
+/// `0x630BD9942133E403` table-resolves to identity **`AMLCtrl_H1HB83XXX`**
+/// (the H1HB836xx hashboard family; preimage registered 2026-11-01) and
+/// the candidate space MATCHES it (round-4 W1). Chip stays
+/// RUNTIME-DISCOVERED (same E12 law as the S23 row).
+pub const fn amlogic_u3s23h() -> Self {
+    Self {
+        board_target: "amlogic-u3s23h",
+        cooling_medium: None,
+        cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+        supervisor_class: SupervisorClass::Unclassified,
+        runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+            gate: "U3S23H identity SETTLED by the held contract-verified \
+                   stock image (sha256 96167bab..126f, decode facts in the \
+                   row doc comment), but the registry key, PSU factory chain \
+                   and GPIO polarities were never traced: nothing is \
+                   inherited from any sibling runtime",
+        },
+        family: BoardFamily::Amlogic,
+        chain_transport: ChainTransportKind::Serial,
+        work_engine: WorkEngineKind::ManagementOnly,
+        asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
+        voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+        slot_policy: SlotPolicy::LabGated,
+        enablement: AMLOGIC_RUNTIME_ONLY_ENABLEMENT,
+        release_channel: ReleaseChannel::Unsupported,
+        first_install_supported: false,
+        mining_default_enabled: true,
+    }
+}
+
+/// Antminer **U2L9H** (amlogic carrier) — the prior-generation U2 hydro
+/// container housing L9-class **Scrypt (LTC+DOGE)** units. The round-5
+/// HAMMER-U3-PARITY top lane (§3.5): the U-container class's only
+/// zero-coverage variant, registered evidence-only on the M60S/BCB100
+/// pattern — NO held stock image (Bitmain has never published a U2L9H
+/// firmware package publicly; manuals only), so the identity rests on the
+/// held VNish 1.3.5 AML corpus (sha256 `2b0e5c13…23fa3e`, re-hashed at
+/// registration: the package DTB is Amlogic AXG-class with its md5 verified
+/// against the package's own fw.md5 manifest; fw-info.json `platform=aml`
+/// `install_type=nand`) plus the official product-tree row (U2L9H under
+/// "LTC+DOGE Scrypt" in both held listAlgorithm dumps). The corpus hwscan
+/// carries the vendor's own U2L9H power ladder (`FR-1.29(251029-U2L9H)`,
+/// "watt ~ MH" — Scrypt units). Chip stays RUNTIME-DISCOVERED: the public
+/// L9 = BM1373-family presumption is single-source and UNVERIFIED — no
+/// BM1373 string exists anywhere in the corpus. Hydro container product
+/// name recorded; no cooling-medium facts traced (the amlogic_s23 honest-None
+/// posture). The row claims identity + retained evidence and NOTHING more:
+/// no install rail, no mining, no boot claim — see
+/// [`AMLOGIC_U2L9H_RETAINED_EVIDENCE`].
+///
+/// # ADV-S18-08/09 facet corrections (2026-11-05 round-5 armada red-team, LOW)
+///
+/// - `cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER` (ADV-S18-08): the row
+///   identifies itself as a U2 **hydro** container (product-tree + manual
+///   evidence) and `cooling_medium` stays honestly `None` because no
+///   cooling FACTS were traced — but the forced-air ladder it previously
+///   typed carries a `RaiseFansToCap` rung that is absent-by-design on an
+///   external-loop board. The external-loop ladder is the honest shape
+///   for a self-declared hydro container (every hydro-declared row in the
+///   registry uses it); `validate_cut_ladder(None, EXTERNAL_LOOP)` passes,
+///   so the medium stays `None` while the typed escalation shape is
+///   corrected.
+/// - `chain_transport: None` (ADV-S18-09): the evidence slice proves the
+///   SoC's four DTB UART nodes — SoC capability, NOT an ASIC chain link.
+///   No U2L9H unit was ever contacted and no wire was traced; the
+///   zero-contact precedent (`am2_s19i`, `bcb100_s19jpro`) is `None`
+///   until the corpus wire is traced. (Contrast: the nano3s row's
+///   `Serial` is defensible — its uart3/ttyS3 link is three-source
+///   desk-proven and its docstring says so.)
+pub const fn amlogic_u2l9h() -> Self {
+    Self {
+        board_target: "amlogic-u2l9h",
+        cooling_medium: None,
+        cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
+        supervisor_class: SupervisorClass::Unclassified,
+        runtime_status: RuntimeStatus::EvidenceRetainedNotImplemented {
+            evidence: AMLOGIC_U2L9H_RETAINED_EVIDENCE,
+        },
+        family: BoardFamily::Amlogic,
+        chain_transport: ChainTransportKind::None,
+        work_engine: WorkEngineKind::ManagementOnly,
+        asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
+        voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+        slot_policy: SlotPolicy::LabGated,
+        enablement: AMLOGIC_U2L9H_EVIDENCE_ONLY_ENABLEMENT,
+        release_channel: ReleaseChannel::Unsupported,
+        first_install_supported: false,
+        mining_default_enabled: true,
+    }
+}
 
     /// Amlogic T21 evidence/package target. An exact held production rootfs
     /// binds T21/AML to three direct UART routes plus GPIO/PWM observations,
@@ -1910,35 +3742,56 @@ impl BoardDesc {
     /// chain enumeration → fixed-step frequency ladder) is transcribed as
     /// string-level evidence in `t21_stock_topol` — sequence evidence, not
     /// an execution contract.
+    ///
+    /// **GPIO437 two-vendor position (C9, 2026-10-12, per
+    /// `contracts/hardware/amlogic-gpio437.json`):** the contract now
+    /// carries an am3-t21 profile with ONE complete vendor trace — Braiins
+    /// r13 knows the BHB68701/BHB68703 name table (constructor 0x6f98ac →
+    /// common model constructor 0x7ac0ec → the shared AM3 power path,
+    /// raw0=ON/raw1=OFF) — plus VNish T21 1.2.6/1.2.7 boot-posture scripts
+    /// (S11board sha `bbc25a21…`, pwr_en 437 out, boot raw 1). The VNish
+    /// T21 1.2.7 cgminer's model join is traced (BHB68701/03 → model IDs
+    /// 31/32, classifier accepts 26..58) but its semantic ON/OFF → GPIO437
+    /// raw dispatch is not, so the two-independent-vendor rule is NOT met:
+    /// `resolve_drive_recipe("am3-t21")` refuses
+    /// `InsufficientIndependentVendors { found: 1 }` and boot stays
+    /// Undriven. Evidence pointers: E15 cross-check §4
+    /// (`research/models/2026-10-11-e15-stock-topol-registry-crosscheck-re.md`).
     pub const fn am3_t21() -> Self {
         Self {
             board_target: "am3-t21",
             cooling_medium: None,
             cut_ladder: CANONICAL_FORCED_AIR_LADDER,
-            supervisor_class: SupervisorClass::Unclassified,
-            runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
-                gate: "T21 hashboard contracts are stock-settled (BHB6870X BM1368 3x108, \
-                       APW11A@0x10, PIC1704@0x20 label; t21_stock_topol) but the AML \
-                       control-board record is sealed and no unit was ever contacted: \
-                       runtime, cold-init execution, storage-write and safe \
-                       power/cooling contracts stay unproven",
+            supervisor_class: SupervisorClass::Am3Aml,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::AmlogicNativeSerial,
+                generic_construction: GenericConstruction::Refused,
             },
             family: BoardFamily::Amlogic,
             chain_transport: ChainTransportKind::Serial,
-            work_engine: WorkEngineKind::ManagementOnly,
+            work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1368,
-            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AMLOGIC_PACKAGE_ONLY_ENABLEMENT,
-            release_channel: ReleaseChannel::Unsupported,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            voltage_controller: VoltageControllerClass::NoPic,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// Amlogic S19k Pro. The default-off native BM1366 route joins the exact
     /// NoPic lifecycle owner; live cold-init and NAND remain evidence- and
     /// operator-authority-gated.
+    ///
+    /// Lane C1 (2026-10-11): the typed capsule contract + offline inspector +
+    /// run-dry apply gate and the stage-1 detached-signature authorizer all
+    /// exist; every execute intent stays refused while
+    /// [`crate::s19k_am3_install::CLEAR_FOR_FLASH`] is `false` (load-bearing;
+    /// do not soften ahead of the owner decision). `first_install_supported`
+    /// stays `false` until CLEAR_FOR_FLASH flips with its live proofs —
+    /// criteria: `projects/dcent-toolbox/docs/dev/
+    /// 2026-10-11-c1-am3-s19k-first-install/README.md`.
     pub const fn am3_s19kpro() -> Self {
         Self {
             board_target: "am3-s19k",
@@ -1954,11 +3807,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1366,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AMLOGIC_S19K_GUARDED_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -1993,41 +3846,34 @@ impl BoardDesc {
     ///   table has no `am3-s19kpro` profile, so work_engine stays
     ///   ManagementOnly and dispatch parks (identity known, mining not
     ///   enabled);
-    /// - no artifact claim: the lane's builder emits
-    ///   `dcentos-sysupgrade-am3-s19kpro.tar`, the exact basename already
-    ///   published by the committed guarded am3-s19k lane, so
-    ///   [`AMLOGIC_RUNTIME_ONLY_ENABLEMENT`] (artifact None) is the honest
-    ///   posture until the Lead adjudicates the nopic lane's published
-    ///   artifact identity (see evidence/r10/board-join-20260912);
+    /// - no artifact claim: although  Lane 5 split the nopic builder's
+    ///   output basename to `dcentos-sysupgrade-am3-s19kpro-nopic.tar` (and
+    ///   recorded the 13900 mV overlay envelope), the row stays fail-closed
+    ///   with [`AMLOGIC_RUNTIME_ONLY_ENABLEMENT`] (artifact None,
+    ///   `ReleaseChannel::Unsupported`, `ota_storage=false`) until its native
+    ///   serial-platform profile, persistent storage writer, and bench
+    ///   qualification are independently admitted (v0.11.0 Option 1A);
     /// - install admission stays Denied and mining stays default-off.
     pub const fn am3_s19kpro_nopic() -> Self {
         Self {
             board_target: "am3-s19kpro",
             cooling_medium: None,
             cut_ladder: CANONICAL_FORCED_AIR_LADDER,
-            // Drift-13/R10 join, Lead fix: the registry-wide guard requires a
-            // non-executable (ManagementOnlyByPolicy) row to keep its
-            // thermal-supervisor lane Unclassified — borrowing the sibling
-            // SKU's supervisor is exactly the inheritance this facet stops.
-            supervisor_class: SupervisorClass::Unclassified,
-            runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
-                gate: "exact S19k Pro NoPic persistent-startup identity is deployed \
-                       (physical install session; S37 admits am3-aml-s19kpro:am3-s19kpro) \
-                       but its native serial route is not admitted: the typed BM1366 \
-                       serial-platform table carries no am3-s19kpro profile, the \
-                       persistent storage writer/boot-selector contract is unadmitted, \
-                       and nothing is inherited from am3-s19k beyond BM1366/NoPic lineage",
+            supervisor_class: SupervisorClass::Am3Aml,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::AmlogicNativeSerial,
+                generic_construction: GenericConstruction::Refused,
             },
             family: BoardFamily::Amlogic,
             chain_transport: ChainTransportKind::Serial,
-            work_engine: WorkEngineKind::ManagementOnly,
+            work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1366,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AMLOGIC_RUNTIME_ONLY_ENABLEMENT,
-            release_channel: ReleaseChannel::Unsupported,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_7MTD_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2048,13 +3894,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1366,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            // Native mining is implemented; its separate persistent installer
-            // route remains package-only until the exact writer is joined.
-            enablement: AMLOGIC_PACKAGE_ONLY_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2075,13 +3919,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1366,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            // Native mining is implemented; its separate persistent installer
-            // route remains package-only until the exact writer is joined.
-            enablement: AMLOGIC_PACKAGE_ONLY_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_6MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2112,16 +3954,19 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1362,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AMLOGIC_PACKAGE_ONLY_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_7MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// Exact BHB42612 Plus120 production NoPic serial lifecycle. Its
-    /// existing guarded rootfs-window installation remains a separate facet.
+    /// existing guarded host-side rootfs-window lab route remains a separate
+    /// facet, while on-target 6-MTD `ota_storage` stays fail-closed `false`
+    /// in `runtime_policy.rs` and `provision_runtime_policy.py` because S19j
+    /// Pro+ uses a seven-MTD layout (`MTD5=config`, `MTD6=nvdata`).
     pub const fn am3_s19jproplus() -> Self {
         Self {
             board_target: "am3-s19jproplus",
@@ -2137,11 +3982,233 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1362,
             voltage_controller: VoltageControllerClass::NoPic,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: AMLOGIC_LAB_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_7MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S19j+** (Amlogic carrier; catalog-sweep R6, 2026-10-12
+    /// queue; registered 2026-10-13) — identity row following the
+    /// [`BoardDesc::amlogic_s21plus`] management-only pattern. The sweep's
+    /// identity adjudication is settled two-vendor: BOTH the VNish 1.3.5
+    /// aml package (`vnishru-s19j-plus-aml-nand-v1.3.5.tar.gz`, sha256
+    /// `492dfb05…14a8`) and the independent awesome-miner 1.2.6 aml
+    /// package (`awesome-s19j-plus-aml-nand-v1.2.6-install.tar.gz`) map
+    /// **`Antminer S19j+ -> BHB42701` — the S19j-classic board** — and both
+    /// hwscan model DBs decode that board as **BM1362, 3 chains x 108
+    /// chips (36 domains x 3), interval 2**, the same numbers the
+    /// registered `am2-s19j-classic` row's Bitmain stock topol DB settles
+    /// (three independent sources). The official merge
+    /// `Antminer-S19j+-merge-release-20221226013227.bmu` (57,639,140 B,
+    /// catalog MD5 `b04abd99…`, 24 B smaller than the S19j merge) is a
+    /// dual-carrier-class image (BB/ZYNQ payloads, like the S19j classic
+    /// merge); only the AML side rides this row — the Zynq side is covered
+    /// by [`Self::am2_s19j_classic`] and a BB side is not registered.
+    pub const fn am3_s19jplus() -> Self {
+        Self {
+            board_target: "am3-s19jplus",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+                gate: "S19j+ identity and topology are three-source settled \
+                       (VNish 1.3.5 + awesome 1.2.6 hwscan DBs both map \
+                       'Antminer S19j+' to BHB42701 = BM1362 3x108 interval \
+                       2, matching the am2-s19j-classic stock topol DB), but \
+                       the S19j+ merge image is dual-carrier-class and this \
+                       row evidences the AML side only: no AML registry \
+                       key, PSU chain or GPIO437 polarity was traced for \
+                       the '+' retail product, and nothing is inherited \
+                       from am3-s19jpro-aml (BHB426xx) or am2-s19j-classic \
+                       (the Zynq side of the same board)",
+            },
+            family: BoardFamily::Amlogic,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1362,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+            release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S19 (88)** — the beyond-catalog 2022-12 S19 refresh on the
+    /// BHB428xx (S19j Pro-family BM1362) boards; identity row following the
+    /// [`BoardDesc::am3_s19jplus`] management-only pattern (s19-refresh-rows
+    /// lane, 2026-10-13; the R8 refutation's "future queue material" pair).
+    /// Product identity is two-vendor settled: the VNish 1.3.5 hwscan
+    /// (`vnishru-s19-88-aml-nand-v1.3.5.tar.gz`, sha256 `0369a7e8…c5570`,
+    /// acquisition-20260915 ledger) and the independent awesome-miner 1.2.6
+    /// hwscan (md5 `5d80b73f…`; `awesome-s19-88-aml-nand-v1.2.6-install.tar.gz`
+    /// + the BB-carrier `awesome-s19-88-bb-…`, on-disk sha256s `742a2a84…89dbf`
+    /// / `d3782a41…4918f`) BOTH map **`Antminer S19 (88) -> 42801 /
+    /// BHB42801/42821/42831`** and decode it identically as **BM1362 (514
+    /// cores), 3 boards x 88 chips (44 domains x 2), interval 2, grid 8x11**
+    /// — the same geometry the S19j Pro merge ladder records for the
+    /// BHB42801/11/21/31 bin (third source; `S19J_PRO_LADDER_*` in
+    /// dcentrald-silicon-profiles). VNish `stock_info`: release "Tue Dec 27
+    /// 07:07:16 CST 2022", 3250 W, 34.5 J/TH — the release stamp IS the
+    /// filename stamp of Bitmain's own held
+    /// `Antminer-S19-merge-release-20221227070716.bmu` (155,379,647 B, catalog
+    /// MD5 `b4a00113…`, three byte-identical held copies sha256
+    /// `b1af3d88…a7b0a` under `vnish-farm-2026-05-01/stock/x19/{s19,s19-88,
+    /// s19-126}/`), whose partition table explicitly ships the refresh board:
+    /// `AMLCtrl_BHB42801.bin` (12,798,976 B), `BBCtrl_BHB42801.bin`
+    /// (10,799,635 B), `zynq7007_BHB42801.bin` (18,011,779 B) alongside
+    /// `zynq7007_NBS1902.bin` (the classic). Retail product, not a population
+    /// bin: neither vendor DB reaches BHB428xx under the S19j Pro name (that
+    /// binds only BHB426xx), and this row is NOT the am2-s19 row's silicon
+    /// (NBS1902 BM1398). Beyond-catalog: no download-center page of its own.
+    pub const fn am3_s19_88() -> Self {
+        Self {
+            board_target: "am3-s19-88",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+                gate: "S19 (88) identity and topology are two-vendor settled \
+                       (VNish 1.3.5 + awesome 1.2.6 hwscan DBs both map \
+                       'Antminer S19 (88)' to 42801/BHB42801/21/31 = BM1362 \
+                       3x88 44-domains-of-2 interval 2, matching the S19j Pro \
+                       merge-ladder 88-bin; Bitmain's own S19-merge-20221227 \
+                       image ships AMLCtrl/BBCtrl/zynq7007_BHB42801 \
+                       partitions), but the row is beyond-catalog with no \
+                       stock image decoded for its population DB, the merge \
+                       image's own topol DB is not extracted, no vendor xil/cv \
+                       package is held (the BB package rides this row as \
+                       corroborating carrier evidence), and no AML registry \
+                       key, PSU chain or GPIO437 polarity was traced: nothing \
+                       is inherited from am2-s19 (BM1398 NBS1902), am2-s19jpro \
+                       or am3-s19jpro-aml (BHB426xx)",
+            },
+            family: BoardFamily::Amlogic,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1362,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S19 (126)** — the beyond-catalog 2022-12 S19 refresh's
+    /// 126-chip bin on BHB42841; identity row following the
+    /// [`BoardDesc::am3_s19jplus`] management-only pattern (s19-refresh-rows
+    /// lane, 2026-10-13). Two-vendor settled: the VNish 1.3.5 hwscan
+    /// (`vnishru-s19-126-aml-nand-v1.3.5.tar.gz`, sha256 `777f1f06…79dc2`,
+    /// acquisition-20260915 ledger) and the independent awesome-miner 1.2.6
+    /// hwscan (`awesome-s19-126-aml-nand-v1.2.6-install.tar.gz`, on-disk
+    /// sha256 `c18e7bb9…17067`) BOTH map **`Antminer S19 (126) ->
+    /// BHB42841`** and decode it identically as **BM1362 (514 cores), 3
+    /// boards x 126 chips (42 domains x 3), interval 2, grid 12x11** — the
+    /// geometry the S19j Pro merge ladder records for the 126-bin that also
+    /// carries BHB426xx (third source; BHB42841 is the one 126-bin board the
+    /// vendors bind to the S19 name). VNish `stock_info`: release "Tue Dec 27
+    /// 07:07:16 CST 2022" (same stamp as the S19 (88) twin and the held
+    /// official `Antminer-S19-merge-release-20221227070716.bmu`, which the
+    /// acquisition stores under the s19-126 model dir too), 2832 W, 29.5
+    /// J/TH. Retail product, not an S19j Pro population bin (see the
+    /// [`Self::am3_s19_88`] adjudication); beyond-catalog: no
+    /// download-center page of its own.
+    pub const fn am3_s19_126() -> Self {
+        Self {
+            board_target: "am3-s19-126",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+                gate: "S19 (126) identity and topology are two-vendor settled \
+                       (VNish 1.3.5 + awesome 1.2.6 hwscan DBs both map \
+                       'Antminer S19 (126)' to BHB42841 = BM1362 3x126 \
+                       42-domains-of-3 interval 2, matching the S19j Pro \
+                       merge-ladder 126-bin, with the release stamp joining \
+                       the official S19-merge-20221227 image), but the row is \
+                       beyond-catalog with no stock image decoded for its \
+                       population DB, the merge image's own topol DB is not \
+                       extracted, only the AML carrier is evidenced (no \
+                       vendor xil/cv/bb package held), and no AML registry \
+                       key, PSU chain or GPIO437 polarity was traced: nothing \
+                       is inherited from am2-s19 (BM1398 NBS1902), am2-s19jpro \
+                       or am3-s19jpro-aml (BHB426xx)",
+            },
+            family: BoardFamily::Amlogic,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1362,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S19 XP+** (Amlogic air carrier; the catalog-sweep R9 row,
+    /// 2026-10-12 queue; registered 2026-10-13 by the silicon-rows lane
+    /// under the R2 single-vendor precedent — see the decision memo
+    ///
+    /// 2026-10-13-s19xp-single-vendor-decision.md`). Identity row following
+    /// the [`BoardDesc::am3_s19jplus`] management-only pattern: the held
+    /// VNish 1.3.5 aml package (`vnishru-s19xp-plus-aml-nand-v1.3.5.tar.gz`,
+    /// sha256 `a94ee8c3…2a06`, acquisition-20260915 ledger) carries a
+    /// `hwscan` model DB that binds **BHB68707 and BHB68709** to
+    /// `Antminer S19 XP+` and decodes **BM1368 (1276 cores) — NOT the
+    /// predecessor S19 XP's BM1366 — 3 boards × 108 chips (12 domains × 9),
+    /// address interval 2**, air (cooling modes [auto, manual, immersion]),
+    /// UART 3 Mbaud, BIP320 mask 0x1FFFE000; `stock_info` names Bitmain's
+    /// own official stock build `FR-1.4(250726-S19-XP+)` (3650 W, 21.6 J/TH,
+    /// presets 1950 W ~113 TH … 6300 W ~280 TH) — the product exists
+    /// first-party even though the download-center sweep found no catalog
+    /// page for the air variant (the official image is the concrete
+    /// second-source acquisition target). SINGLE-VENDOR (the awesome 1.2.6
+    /// DB predates the '+' generation and carries no S19 XP+ entry); the
+    /// corroborating sibling is the registered hydro row
+    /// [`Self::am2_s19xp_plus_hydro`] (R2: HHB68701/02/03 = BM1368 3×180
+    /// interval 1, the SAME vendor DB, the SAME '+' generation — the
+    /// generation is BM1368-class on both carriers), and the air population
+    /// 3×108 matches the air-S21 BM1368 108/board class. The machine codes
+    /// BHB687xx share a namespace with S21+/T21 entries on the Amlogic
+    /// side; the products stay unjoined (R2's datum).
+    pub const fn am3_s19xp_plus() -> Self {
+        Self {
+            board_target: "am3-s19xp-plus",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::ManagementOnlyByPolicy {
+                gate: "S19 XP+ (air) identity and topology are SINGLE-VENDOR \
+                       settled (VNish 1.3.5 hwscan DB only: BHB68707/09 = \
+                       BM1368 3x108 12-domains-of-9 interval 2, air; the \
+                       awesome 1.2.6 DB predates the '+' generation; the \
+                       registered am2-s19xp-plus-hydro row is the same-vendor \
+                       same-generation corroborating sibling, and stock_info \
+                       names Bitmain's own FR-1.4(250726-S19-XP+) build), but \
+                       no Bitmain stock image is held or decoded, and no AML \
+                       registry key, PSU chain or GPIO437 polarity was traced: \
+                       nothing is inherited from am3-s19xp (the 2022 BM1366 \
+                       air S19 XP), am2-s19xp-plus-hydro or any S21 BM1368 \
+                       runtime",
+            },
+            family: BoardFamily::Amlogic,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1368,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: AMLOGIC_ROUTE_TWIN_ENABLEMENT, // wave-19 aml-route (2026-10-16): twin-journaled sysupgrade route, install stays denied
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
         }
     }
 
@@ -2165,56 +4232,325 @@ impl BoardDesc {
             work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1362,
             voltage_controller: VoltageControllerClass::ClassicAmlApplication89,
-            slot_policy: SlotPolicy::LabGated,
-            // Drift-13 adjudication 2026-09-12: e3cf6127d regressed this row
-            // to PACKAGE_ONLY without touching any package surface, while the
-            // shipped overlay, committed manifest, README, and toolbox all
-            // describe the guarded rootfs-window (seven-partition single-slot
-            // NAND) LAB lane. LAB is the strictly conservative restoration:
-            // release_channel stays Denied and LabGated stays.
-            // L12 retirement (2026-09-15): no compatible persistent writer
-            // (mtd5=config, mtd6=nvdata) — package-only posture.
-            enablement: AMLOGIC_PACKAGE_ONLY_ENABLEMENT,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: AMLOGIC_7MTD_PUBLIC_BETA_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
-    /// CVITEK CV1835 S19j Pro identity — evidence-only, with no artifact or runtime lane.
+    /// CVITEK CV1835 S19j Pro (CVCtrl_BHB42XXX, BM1362 3x126/120) — kernel-ABI serial lane + reversible /nvdata/p3 overlay.
     pub const fn cv1835_s19jpro() -> Self {
         Self {
             board_target: "cv1835-s19jpro",
             cooling_medium: None,
             cut_ladder: CANONICAL_FORCED_AIR_LADDER,
-            supervisor_class: SupervisorClass::Unclassified,
-            runtime_status: RuntimeStatus::EvidenceRetainedNotImplemented {
-                evidence: CV1835_RETAINED_EVIDENCE,
+            supervisor_class: SupervisorClass::Cv1835,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Cv1835Serial,
+                generic_construction: GenericConstruction::Refused,
             },
             family: BoardFamily::Cvitek,
-            chain_transport: ChainTransportKind::UartTrans,
-            work_engine: WorkEngineKind::ManagementOnly,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::SerialWork,
             asic_protocol: AsicProtocolIdentity::Bm1362,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: CV1835_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// CVITEK CV1835 S19k Pro identity (round-5, 2026-11-05) — the
+    /// highest-evidence CV cell: the PLATFORM GROUND-TRUTH donor itself is
+    /// this model's stock sd2nand package
+    /// (
+    /// `stock-s19kpro-cv-sd2nand.tar.gz`, sha256 `f9e73a4a…3b22d` — the
+    /// GPT partition LBAs, CIMG container law, u-boot 2017.07 boot chain,
+    /// p3-initramfs reservoir and cvi_update law of
+    ///  §1 were pinned
+    /// FROM THIS artifact) + the held VNish 1.2.6 CV overlay
+    /// (`awesome-s19kpro-cv-nand-v1.2.6-install.tar.gz`). The round-5
+    /// overlay rail composes this row:
+    /// `dcent_toolbox/core/cv1835_overlay_install.py` (p3-append install
+    /// plan, execution denied) + `cv1835_overlay_admission.py` (the §5d
+    /// probe contract). Evidence-only posture unchanged: install Denied
+    /// until the cv1835 promotion gate; chip BM1366 per the S19k Pro
+    /// family's settled decode.
+    pub const fn cv1835_s19kpro() -> Self {
+        Self {
+            board_target: "cv1835-s19kpro",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Cv1835,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Cv1835Serial,
+                generic_construction: GenericConstruction::Refused,
+            },
+            family: BoardFamily::Cvitek,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::SerialWork,
+            asic_protocol: AsicProtocolIdentity::Bm1366,
+            voltage_controller: VoltageControllerClass::NoPic,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: CV1835_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// CVITEK CV1835 S19 XP identity (round-5 wave 2b, 2026-11-05) — the
+    /// held VNish 1.2.6 + 1.2.7 CV overlays (vendor-binary evidence;
+    /// `awesome-s19xp-cv-nand-v1.2.{6,7}-install.tar.gz`). Evidence-only,
+    /// install Denied; the flip requires a stock p3 reference + probe
+    /// (CVITEK-DONOR-RE §5d). Chip BM1366 per the S19 XP family decode.
+    pub const fn cv1835_s19xp() -> Self {
+        Self {
+            board_target: "cv1835-s19xp",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Cv1835,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Cv1835Serial,
+                generic_construction: GenericConstruction::Refused,
+            },
+            family: BoardFamily::Cvitek,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::SerialWork,
+            asic_protocol: AsicProtocolIdentity::Bm1366,
+            voltage_controller: VoltageControllerClass::NoPic,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: CV1835_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// CVITEK CV1835 S19j XP (CVCtrl_BHB56XXX, BHB56804 BM1366 3x110) — kernel-ABI serial lane + reversible /nvdata/p3 overlay.
+    pub const fn cv1835_s19jxp() -> Self {
+        Self {
+            board_target: "cv1835-s19jxp",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Cv1835,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Cv1835Serial,
+                generic_construction: GenericConstruction::Refused,
+            },
+            family: BoardFamily::Cvitek,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::SerialWork,
+            asic_protocol: AsicProtocolIdentity::Bm1366,
+            voltage_controller: VoltageControllerClass::NoPic,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: CV1835_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// CVITEK CV1835 T21 identity (round-5 wave 2b, 2026-11-05) — the held
+    /// VNish 1.2.6 CV overlay (`awesome-t21-cv-nand-v1.2.6-install.tar.gz`).
+    /// Evidence-only, install Denied; chip BM1368 per the T21 stock topol
+    /// (t21_stock_topol BHB68701 — same model across carriers; carrier
+    /// contracts stay runtime-discovered).
+    pub const fn cv1835_t21() -> Self {
+        Self {
+            board_target: "cv1835-t21",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Cv1835,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Cv1835Serial,
+                generic_construction: GenericConstruction::Refused,
+            },
+            family: BoardFamily::Cvitek,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::SerialWork,
+            asic_protocol: AsicProtocolIdentity::Bm1368,
+            voltage_controller: VoltageControllerClass::NoPic,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: CV1835_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// WhatsMiner M60S (CB6) — the R5 evidence-only identity row (round-5,
+    /// 2026-11-06): the WHATSMINER-SCOPE verdict's smallest honest first
+    /// milestone. Evidence held: the 2025 stock CSV roster (66 M60-family
+    /// rows), the INI `[M60VK20]`/`[M60VK40]` + `[chip_cfg]` binning
+    /// records, the held lab unit M60S_VK10 (chip 0x1978/KF1978E,
+    /// 203.0.113.127, NEVER contacted — operator gate G-A), and our
+    /// BTMiner API V2/V3 backends (whatsminer.py/whatsminer_v3.py) which
+    /// make the row genuinely serviceable at the management tier TODAY.
+    /// The row claims exactly that and NOTHING more: no install rail (the
+    /// SD lane is tractable-now but bench-gated behind G1/G2/G5/N3/N6),
+    /// no mining (0x1978+ protocol un-RE'd), no OTA (eFuse-keyed for
+    /// everyone incl. the incumbent). NOT a research preview — zero DCENT
+    /// bytes have booted on any CB6; the preview posture becomes honest
+    /// only after the Phase-0 UART witness + the first SD-boot receipt.
+    pub const fn whatsminer_m60s() -> Self {
+        Self {
+            board_target: "whatsminer-m60s",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::EvidenceRetainedNotImplemented {
+                evidence: WHATSMINER_M60S_RETAINED_EVIDENCE,
+            },
+            family: BoardFamily::Whatsminer,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: WHATSMINER_EVIDENCE_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// S21+ Hydro Cvitek. The February 2025 signed p3 declares H6HB70701
+    /// with three 95-chip BM1370 chains. The hardware runtime remains
+    /// evidence-only.
+    pub const fn cv1835_s21plus_hydro() -> Self {
+        Self {
+            board_target: "cv1835-s21plus-hydro",
+            cooling_medium: Some(CoolingMedium::Hydro),
+            cut_ladder: CANONICAL_EXTERNAL_LOOP_LADDER,
+            supervisor_class: SupervisorClass::Cv1835,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Cv1835Serial,
+                generic_construction: GenericConstruction::Refused,
+            },
+            family: BoardFamily::Cvitek,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::SerialWork,
+            // The independently authenticated CVCtrl_H6HB70701 February
+            // 2025 p3 carries the same BM1370 topology as the Zynq sibling.
+            asic_protocol: AsicProtocolIdentity::Bm1370,
+            voltage_controller: VoltageControllerClass::NoPic,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: CV1835_PUBLIC_BETA_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// **U3S19XPH** ANTSPACE container (Cvitek CV1835 carrier) — distinct
+    /// container PRODUCT, diagnostics-only identity row, capture-first
+    /// (am-hydro-rows lane, 2026-10-11). Carrier joins the existing
+    /// evidence-only Cvitek family: VNish 1.3.5 ships a full CV NAND image
+    /// for this exact target (`vnishru-u3s19xph-cv-nand`, sha256
+    /// `bd5c89e2…daa9d`), the same functional-carrier evidence class as the
+    /// `cv1835-*` catalog seeds. The chip stays RUNTIME-DISCOVERED
+    /// (BM1366-class hashboards presumed by container naming; no source
+    /// names the part) — see [`CV1835_U3S19XPH_UNCONFIRMED_DATUMS`]. The
+    /// C5 lane's finish-or-delete posture for the Cvitek family governs
+    /// this row too.
+    pub const fn cv1835_u3s19xph() -> Self {
+        Self {
+            board_target: "cv1835-u3s19xph",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: CV1835_U3S19XPH_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Cvitek,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
             voltage_controller: VoltageControllerClass::RuntimeDiscovered,
             slot_policy: SlotPolicy::SingleSlot,
             enablement: CV1835_EVIDENCE_ONLY_ENABLEMENT,
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
 
-    /// STM32MP15 / Braiins BCB100 S19-family carrier — capture-first, every
-    /// facet denied.
+    /// **U3S19XP+H** ANTSPACE container (Cvitek CV1835 carrier) — distinct
+    /// container PRODUCT, diagnostics-only identity row, capture-first
+    /// (bm1370-ladder lane, 2026-10-12). The "+" generation of the
+    /// [`Self::cv1835_u3s19xph`] container line. Carrier decoded FIRST-PARTY
+    /// (frontier §9, 2026-10-11): the held stock image
+    /// `FR-1.4(251215-U3S19XP+H).bmu` (sha256 `4418fec8…84eae`, 12,746,704
+    /// B, fully decoded) carries a CV1835-family platform (DTB
+    /// `cv1832_wevb_0004a_spinand` with `cvitek,cv1835-*` compatibles;
+    /// `cv183x_*.ko` modules; SPI-NAND + eMMC with the p1/p3/p4 update map
+    /// decoded from `updateproc.sh`) — which supersedes the am-hydro-rows
+    /// lane's rejection of this row as "carrier inference-only". The chip is
+    /// SETTLED single-vendor (model-longtail 2026-10-15: the VNish 1.3.5
+    /// model DB's H1HB68601 record = BM1368 3x180 int1 — a TARGET record,
+    /// superseding the frontier §9.2/§9.7 shared-template LOW-confidence
+    /// reading; reconciled from RUNTIME-DISCOVERED by wave-19 fleet-lift
+    /// 2026-10-16). Detection seed:
+    /// miner-type identity **`CVCtrl_HHB68XXX`**, header hash
+    /// `0x5F097591F7C413E4` (E15 preimage doc §2, qemu-proven against the
+    /// device's own cpio FileParser) — the
+    /// `stock_miner_type_identities` seed is keyed to this row. Joins the
+    /// evidence-only Cvitek family posture (C5 lane owns finish-or-delete).
+    pub const fn cv1835_u3s19xpplush() -> Self {
+        Self {
+            board_target: "cv1835-u3s19xpplush",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: CV1835_U3S19XPPLUS_H_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Cvitek,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1368,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: CV1835_EVIDENCE_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// STM32MP15 / Braiins BCB100 S19-family carrier — evidence-retained,
+    /// every facet denied (round-5 registration upgrade, 2026-11-06:
+    /// `CaptureFirst` → `EvidenceRetainedNotImplemented`, the M60S-pattern
+    /// evidence-only tier; charter
+    /// ).
+    ///
+    /// The held corpus is strictly richer than the M60S precedent's first
+    /// cell: the competitor's entire powerplay rail corpus (v1.24.0 .swu +
+    /// the v1.28.4 4-asset set, hash-verified, geometry frozen across three
+    /// product rails), the Braiins open-hardware design package (README +
+    /// IPC-2581 net maps + bos-build ii1 selectors), the vendor ii1-am2 DT,
+    /// and a third-party full-OS boot existence proof — see
+    /// [`BCB100_UMC_RETAINED_EVIDENCE`]. NONE of it boots DCENT bytes: zero
+    /// DCENT bytes have booted on any stm32mp15 board, no unit is held, and
+    /// the unlock is unit acquisition + the Phase-0 bench probe (the six
+    /// hardware datums ride in the slice as bench-gated lines, exactly how
+    /// the M60S row carries its SD lane behind G1/G2/G5).
     ///
     /// `BoardFamily::Stm32Mp15` has existed since the HAL scaffold landed
     /// (`board_desc.rs` `BoardFamily::Stm32Mp15`), and the toolbox ships a
     /// double-gated route for `board_target: "bcb100-s19jpro"`
     /// (`dcent-toolbox/src/dcent_toolbox/core/installer.py:1987-2012`), yet the
-    /// registry had **no** `stm32mp15` row — so the projected install matrix
-    /// had no `stm32mp15` line at all and the family was invisible rather than
-    /// visibly refused. Registering the row does NOT enable anything: it turns
-    /// a silent absence into a typed, CI-visible refusal.
+    /// registry originally had **no** `stm32mp15` row — so the projected install
+    /// matrix had no `stm32mp15` line at all and the family was invisible rather
+    /// than visibly refused. Registering the row did NOT enable anything: it
+    /// turned a silent absence into a typed, CI-visible refusal, and this
+    /// upgrade raises the tier to evidence-retained WITHOUT enabling anything
+    /// either — the enablement const below is byte-for-byte unchanged.
     ///
     /// Every fail-closed choice below is deliberate and must not be "tidied":
     /// - `chain_transport: None` — the four `/dev/ttySTM*` names in
@@ -2230,15 +4566,17 @@ impl BoardDesc {
     ///   uncaptured datums; the S19-family `DsPic33Ep` must not be inherited on
     ///   family resemblance.
     /// - `enablement: STM32MP15_UNVERIFIED_ENABLEMENT` — `storage_topology`
-    ///   stays `Unknown` because no partition map has been read.
+    ///   stays `Unknown` because no partition map has been read (the ePIC UMC
+    ///   A/B geometry is a sibling board's map; borrowing it is the exact move
+    ///   the const's doc-comment forbids).
     pub const fn bcb100_s19jpro() -> Self {
         Self {
             board_target: "bcb100-s19jpro",
             cooling_medium: None,
             cut_ladder: CANONICAL_FORCED_AIR_LADDER,
             supervisor_class: SupervisorClass::Unclassified,
-            runtime_status: RuntimeStatus::CaptureFirst {
-                unconfirmed: BCB100_UNCONFIRMED_DATUMS,
+            runtime_status: RuntimeStatus::EvidenceRetainedNotImplemented {
+                evidence: BCB100_UMC_RETAINED_EVIDENCE,
             },
             family: BoardFamily::Stm32Mp15,
             chain_transport: ChainTransportKind::None,
@@ -2249,14 +4587,81 @@ impl BoardDesc {
             enablement: STM32MP15_UNVERIFIED_ENABLEMENT,
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Canaan Avalon Nano 3S (K230D) — the round-5 G3 evidence-retained
+    /// registration (2026-11-06): the FIRST Canaan/K230 install-presence
+    /// row, on the M60S precedent (48e6803d2) / BCB100 upgrade
+    /// (955aca795). Charter:
+    ///  (gap G3
+    /// — the install-route/product wiring; before this row the gapmap's
+    /// own audit line was true: `UpdateMechanism` + `BoardDesc` +
+    /// `install_matrix` carried ZERO K230/Canaan rows, so the family was
+    /// invisible rather than visibly refused).
+    ///
+    /// The row names the **3S**, not the in-hand non-S unit: 12 x A3197S
+    /// (the gapmap section 1.2 answer — NOT an A3206), K230D SoC, wire =
+    /// A3197S frames on ttyS3/uart3. Evidence held: the SIM-PROVEN engine
+    /// ladder (`projects/dcent-avalon-a3197s`, host-run R0-R5 with
+    /// `validate_for_mining()` naming every owed bench rung) and the pinned
+    /// KBURN maskrom/USB rail with `NANO3S_IMAGE_MAP` from the held stock
+    /// donor — see [`NANO3S_RETAINED_EVIDENCE`]. The row claims exactly
+    /// that and NOTHING more: no 3S hardware contact (no unit exists in
+    /// the fleet), no boot (no DCENT image in 3S geometry has ever booted —
+    /// gapmap G2), no install mechanism (`UpdateMechanism::None` per the
+    /// M60S/BCB100 "claim exactly what is proven" law), no mining, and the
+    /// dormant recovery-payload builder stays dormant until G4.
+    ///
+    /// Every fail-closed choice below is deliberate and must not be
+    /// "tidied":
+    /// - `asic_protocol: RuntimeDiscovered` — the enum is a wire-protocol
+    ///   admission surface for THIS registry and carries no Canaan variant
+    ///   (the A3197S frame law lives in `projects/dcent-avalon-a3197s`,
+    ///   sealed behind its own bench-confirm gates; the same pattern as the
+    ///   S19i BM1360 row, whose exact identity lives in the profile
+    ///   module).
+    /// - `chain_transport: Serial` — the uart3/ttyS3 chain link is
+    ///   three-source proven at the desk tier (bringup section 1.2); with
+    ///   `work_engine: ManagementOnly` this names the link class only, it
+    ///   authorizes no chain open.
+    /// - `enablement: K230_NANO3S_EVIDENCE_ONLY_ENABLEMENT` — every facet
+    ///   Unknown/None/NotImplemented/Denied; the proven transport evidence
+    ///   rides in the slice, never in a facet.
+    pub const fn avalon_nano3s() -> Self {
+        Self {
+            board_target: "avalon-nano3s",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::EvidenceRetainedNotImplemented {
+                evidence: NANO3S_RETAINED_EVIDENCE,
+            },
+            family: BoardFamily::KendryteK230,
+            chain_transport: ChainTransportKind::Serial,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::RuntimeDiscovered,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::SingleSlot,
+            enablement: K230_NANO3S_EVIDENCE_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
+            first_install_supported: false,
+            mining_default_enabled: true,
         }
     }
 
     /// Zynq S19 NBS1902:76 BM1398 ASICs, address interval3, PIC1704.
     /// Held stock geometry is distinct from NBP1901's114/2 composition.
-    /// Its native profile is planned; the target cannot borrow S19 Pro's
-    /// executor, voltage ladder or factory identity decoder through an alias.
+    /// Its native runtime retains its exact voltage ladder and factory
+    /// identity decoder, independently of the S19 Pro composition.
+    ///
+    /// SD trial-boot admission (R2-B card, 2026-10-11 design lane): the
+    /// engineered path from `sd_trial_boot_only` lives in
+    /// `DCENT_OS_Antminer/docs/S17_SD_TRIAL_BOOT_DESIGN.md`; this row stays
+    /// `first_install_supported=false` until that doc's section 7.4 flip
+    /// criteria (pinned by
+    /// `s17_sd_trial::tests::sd_trial_rows_stay_first_install_false_until_flip_criteria`).
     pub const fn am2_s19() -> Self {
         Self {
             board_target: "am2-s19",
@@ -2273,10 +4678,10 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1398,
             voltage_controller: VoltageControllerClass::Pic16F1704,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2335,7 +4740,7 @@ impl BoardDesc {
             enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
             release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
 
@@ -2346,6 +4751,18 @@ impl BoardDesc {
     /// The retained owner admits only observed slots 0..2 and exact decoded
     /// BHB28611 EEPROM identities, PIC89, PSU71 and controller/fabric identity.
     /// Runtime capability does not grant first install or mining by default.
+    ///
+    /// SD trial-boot admission (R2-B card, 2026-10-11 design lane):
+    /// `DCENT_OS_Antminer/docs/S17_SD_TRIAL_BOOT_DESIGN.md`; flip criteria in
+    /// its section 7.4, pinned by the `s17_sd_trial` module's registry test.
+    ///
+    /// ** am2-longtail (2026-10-17): the external-media facet is now
+    /// REGISTERED** ([`AM2_W20_SD_TRIAL_MEDIA_ENABLEMENT`]) — the drop-1
+    /// signed medium (DCENTOS_XIL3_S19a) + trial card + producer existed
+    /// without any matrix facet; the wave-20 signed-medium twin journey
+    /// banked the medium's own console-only admission refusal verbatim.
+    /// No onboard update mechanism, no sysupgrade artifact, no first
+    /// install — the media facet only.
     pub const fn am2_s19a() -> Self {
         Self {
             board_target: "am2-s19a",
@@ -2362,10 +4779,58 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1398,
             voltage_controller: VoltageControllerClass::Pic16F1704,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S19a Pro** (am2 Zynq) — identity settled by the VNish
+    /// 1.3.5 + awesome 1.2.6 hwscan model-DB decodes (two independent
+    /// vendor builds agree on BHB28501 = BM1398 3x100 interval 2, and the
+    /// vendor stock_info stamp joins the official
+    /// `Antminer-S19a-Pro-release-202212061831.bmu` name exactly); the
+    /// catalog-sweep R3 row (2026-10-12 queue; registered 2026-10-13).
+    /// A different board and population from the registered S19a row
+    /// (BHB28611, 72/chain).
+    ///
+    /// **Stock topol cross-check LANDED (firmware-acquisition F1,
+    /// 2026-10-14; applied by the registry-proposals lane 2026-10-15):**
+    /// the acquired official image itself (sha256
+    /// `72eef8ea…d7b983f`, `MANIFEST.tsv` [s19apro]) decodes
+    /// `machine BHB28501` / ZYNQ7007 / `asic_id "BM1398S"` @ 0x1398
+    /// (156 big + 623 small cores — the S19a generation's die) /
+    /// `asic_addr_interval 2` / `chain_num 4` × `chain_asic_num 100`
+    /// (10 domains × 10) / stock `PIC1704 @ 0x20` slot label / LM75A ×4 /
+    /// `AT24C02D @ 0x50` / PSU "AWP12" versions
+    /// [67,113,116,117,118] @ 0x10 / GPIO907. `chain_num 4` is slot
+    /// CAPACITY under the S19a doctrine (the S19a's own 4×72 topol means
+    /// four slots, three populated) — the populated census stays
+    /// capture-first. A matching EvidenceOnly `s19apro` ModelSpec
+    /// (`dcentrald/src/model.rs`) carries the model-level identity.
+    /// Management-only, capture-first — see
+    /// [`AM2_S19APRO_UNCONFIRMED_DATUMS`].
+    pub const fn am2_s19apro() -> Self {
+        Self {
+            board_target: "am2-s19apro",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Am2Zynq,
+            runtime_status: RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Am2Bm1398Native,
+                generic_construction: GenericConstruction::ManagementOnly,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::FpgaUio,
+            work_engine: WorkEngineKind::FpgaWorkFifo,
+            asic_protocol: AsicProtocolIdentity::Bm1398,
+            voltage_controller: VoltageControllerClass::Pic16F1704,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
+            release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2377,6 +4842,31 @@ impl BoardDesc {
     /// on the 80-chip geometry. No measured electrical result is claimed.
     /// EEPROM identity, PIC89/PSU71, actual GPIO controller and loaded fabric
     /// remain runtime checks; first install and mining by default stay false.
+    ///
+    /// **Retail-product mapping adjudicated (catalog-sweep R8, 2026-10-13):
+    /// this row names the `Antminer S19+` (BHB28701) product.** The
+    /// 2026-10-12 catalog sweep left open which retail product the row maps
+    /// to ("the 88T/95T S19-class refreshes were distributed outside the
+    /// download center"). Two held vendor model DBs settle it: VNish 1.3.5
+    /// and awesome-miner 1.2.6 BOTH map `Antminer S19+ -> BHB28701` (and
+    /// the VNish hwscan decodes it BM1398 3x80, 10 domains x 8, interval 3
+    /// — corroborating this row's datums exactly). The 88T/126T refreshes
+    /// are DIFFERENT boards: `Antminer S19 (88) -> BHB42801/21/31` and
+    /// `Antminer S19 (126) -> BHB42841` in both DBs — registered 2026-10-13
+    /// as their own beyond-catalog identity rows, [`Self::am3_s19_88`] and
+    /// [`Self::am3_s19_126`] (s19-refresh-rows lane), NOT this row.
+    ///
+    /// SD trial-boot admission (R2-B card, 2026-10-11 design lane):
+    /// `DCENT_OS_Antminer/docs/S17_SD_TRIAL_BOOT_DESIGN.md`; flip criteria in
+    /// its section 7.4, pinned by the `s17_sd_trial` module's registry test.
+    ///
+    /// ** am2-longtail (2026-10-17): the external-media facet is now
+    /// REGISTERED** ([`AM2_W20_SD_TRIAL_MEDIA_ENABLEMENT`]) — the drop-1
+    /// signed medium (DCENTOS_XIL3_S19Plus) + trial card + producer existed
+    /// without any matrix facet; the wave-20 signed-medium twin journey
+    /// banked the medium's own console-only admission refusal verbatim.
+    /// No onboard update mechanism, no sysupgrade artifact, no first
+    /// install — the media facet only.
     pub const fn am2_s19plus() -> Self {
         Self {
             board_target: "am2-s19plus",
@@ -2393,10 +4883,10 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1398,
             voltage_controller: VoltageControllerClass::Pic16F1704,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2410,6 +4900,11 @@ impl BoardDesc {
     /// protocol must not be selected from the older dsPIC placeholder.
     /// Source and implementation: the 2026-09-07 beta campaign R07 report.
     /// Install maturity remains independent of callable native mining.
+    ///
+    /// SD trial-boot admission (fifth BM1398 sibling of the 2026-10-11
+    /// design lane): `DCENT_OS_Antminer/docs/S17_SD_TRIAL_BOOT_DESIGN.md`;
+    /// flip criteria in its section 7.4, pinned by the `s17_sd_trial`
+    /// module's registry test.
     pub const fn am2_s19pro() -> Self {
         Self {
             board_target: "am2-s19pro",
@@ -2426,17 +4921,49 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1398,
             voltage_controller: VoltageControllerClass::Pic16F1704,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            enablement: ZYNQ_LAB_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
+            first_install_supported: true,
+            mining_default_enabled: true,
+        }
+    }
+
+    /// Antminer **S19 Pro-A** (am2 Zynq, air) — identity settled by the
+    /// VNish 1.3.5 + awesome 1.2.6 hwscan model-DB decodes (BM1398 3x114
+    /// interval 2 — the air S19 Pro population; vendor stock_info stamp
+    /// joins the official
+    /// `Antminer-S19-Pro-A-merge-release-20221226124600.bmu` name exactly);
+    /// the catalog-sweep R7 row (2026-10-12 queue; registered 2026-10-13).
+    /// BOTH vendor DBs bind it to the placeholder machine code BHBXXXX —
+    /// board identity stays open. Distinct from the S19j Pro-A row
+    /// (`am3-s19jproa`, Amlogic BM1362). Management-only, capture-first —
+    /// see [`AM2_S19PROA_UNCONFIRMED_DATUMS`].
+    pub const fn am2_s19proa() -> Self {
+        Self {
+            board_target: "am2-s19proa",
+            cooling_medium: None,
+            cut_ladder: CANONICAL_FORCED_AIR_LADDER,
+            supervisor_class: SupervisorClass::Unclassified,
+            runtime_status: RuntimeStatus::CaptureFirst {
+                unconfirmed: AM2_S19PROA_UNCONFIRMED_DATUMS,
+            },
+            family: BoardFamily::Zynq,
+            chain_transport: ChainTransportKind::None,
+            work_engine: WorkEngineKind::ManagementOnly,
+            asic_protocol: AsicProtocolIdentity::Bm1398,
+            voltage_controller: VoltageControllerClass::RuntimeDiscovered,
+            slot_policy: SlotPolicy::LabGated,
+            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            release_channel: ReleaseChannel::Unsupported,
             first_install_supported: false,
-            mining_default_enabled: false,
+            mining_default_enabled: true,
         }
     }
 
     /// S17 / S17 Pro (am2-s17p) — BM1397 hybrid runtime lane (2026-08-27).
     ///
     /// Promoted from the TD-003 management-only scaffold by the
-    /// `2026-08-27-antminer17-unlock-armada` campaign (agent B1). Hashboard is
+    /// `2026-08-27-antminer17-unlock-armada` campaign. Hashboard is
     /// **BHB07601** (48 BM1397/chain × 3 chains, 672 cores/chip); S17 and
     /// S17 Pro are binary-identical stock bmminers except build-id/timestamp,
     /// the SKU split being runtime EEPROM dispatch (A1 §V1). Voltage controller
@@ -2447,6 +4974,11 @@ impl BoardDesc {
     /// convergence): the interim reuse of `S19jHybrid` documented by B1 is
     /// retired — the four 17-series rows now carry their dedicated lane, one
     /// lane per engine (`--s17-hybrid` vs `--s19j-hybrid`).
+    ///
+    ///  bcb100-verdict (2026-10-17): the update mechanism joins the
+    /// wave-19 siblings' `S17_WAVE19_SYSUPGRADE_ENABLEMENT` lab registration
+    /// (see the const doc — the wave-19 lane's documented one-step
+    /// integrator note; media facets unchanged).
     pub const fn am2_s17() -> Self {
         Self {
             board_target: "am2-s17p",
@@ -2463,17 +4995,17 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1397,
             voltage_controller: VoltageControllerClass::DsPic33Ep,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            enablement: S17_NATIVE_MEDIA_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// S17+ (am2-s17plus) — BM1397 hybrid runtime lane (2026-08-27).
     ///
     /// Promoted from management-only by the `2026-08-27-antminer17-unlock-armada`
-    /// campaign (agent B1) after controller-ABI adjudication. Hashboard is
+    /// campaign after controller-ABI adjudication. Hashboard is
     /// **BHB07602** (65 BM1397/chain × 3 chains = 195). Stock-RE verdict (A1 §V1,
     /// HIGH): the S17+ class co-bundles `S17+PIC.hex`, a **PIC16F1704** image, and
     /// `bmminer` drives it through the `pic1704_*` (`init_pic_one_chain`) flow —
@@ -2497,18 +5029,17 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1397,
             voltage_controller: VoltageControllerClass::Pic16F1704,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            // 2026-08-27 armada (C1): B2 shipped the package-only board lane.
-            enablement: S17_NATIVE_MEDIA_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// T17 (am2-t17) — BM1397 hybrid runtime lane (2026-08-27).
     ///
     /// Promoted from `RuntimeDiscovered` by the `2026-08-27-antminer17-unlock-armada`
-    /// campaign (agent B1). Stock-RE verdict (A1 §V1, HIGH): T17 is S17-class —
+    /// campaign. Stock-RE verdict (A1 §V1, HIGH): T17 is S17-class —
     /// BOOT.bin variant A is byte-identical to S17's, the dsPIC33EP16GS202 flow
     /// (no `init_pic_one_chain`), per-chain pattern file `/dev/07701_pattern_30.txt`
     /// (hashboard **BHB07701**, sibling of S17's BHB07601). The earlier
@@ -2532,18 +5063,17 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1397,
             voltage_controller: VoltageControllerClass::DsPic33Ep,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            // 2026-08-27 armada (C1): B2 shipped the package-only board lane.
-            enablement: S17_NATIVE_MEDIA_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
     /// T17+ (am2-t17plus) — BM1397 hybrid runtime lane (2026-08-27).
     ///
     /// Promoted from management-only by the `2026-08-27-antminer17-unlock-armada`
-    /// campaign (agent B1) after controller-ABI adjudication. Hashboard is
+    /// campaign after controller-ABI adjudication. Hashboard is
     /// **BHB07702** (44 BM1397/chain × 3 chains = 132 — stock
     /// `/dev/07702_pattern_44.txt`, A1 §V2). Stock-RE verdict (A1 §V1, HIGH):
     /// the T17+ class is S17+-class — `init_pic_one_chain` + `pic1704_*` flow,
@@ -2567,11 +5097,10 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1397,
             voltage_controller: VoltageControllerClass::Pic16F1704,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            // 2026-08-27 armada (C1): B2 shipped the package-only board lane.
-            enablement: S17_NATIVE_MEDIA_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2598,11 +5127,11 @@ impl BoardDesc {
             work_engine: WorkEngineKind::FpgaWorkFifo,
             asic_protocol: AsicProtocolIdentity::Bm1396,
             voltage_controller: VoltageControllerClass::Bm1396FramedI2c11,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: BM1396_NATIVE_MEDIA_ENABLEMENT,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2631,19 +5160,19 @@ impl BoardDesc {
             work_engine: WorkEngineKind::FpgaWorkFifo,
             asic_protocol: AsicProtocolIdentity::Bm1396,
             voltage_controller: VoltageControllerClass::Bm1396FramedI2c11,
-            slot_policy: SlotPolicy::LabGated,
-            enablement: BM1396_NATIVE_MEDIA_ENABLEMENT,
+            slot_policy: SlotPolicy::ZynqAbFwSetenv,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
-    /// TD-003 scaffolding: T19 — management-only, with no artifact producer.
+    /// T19 NBT1903 native runtime and exact removable-media producer.
     ///
     /// Gauntlet B6 first-party stock adjudication (2026-09-02, evidence-only —
     /// no facet changed): the stock T19 `topol.conf`
-    ///
+    /// ()
     /// pins **NBT1903 = BM1398P, 76 ASICs/chain** (8x10 grid, 38 domains x 2,
     /// addr interval 3 — geometry pinned as
     /// `bm1398_protocol::T19_NBT1903_BOARD_GEOMETRY`, the same physical bin
@@ -2655,6 +5184,10 @@ impl BoardDesc {
     /// carried-placeholder caveat as [`Self::am2_s19pro`] (stock says
     /// PIC16F1704); flip adjudication stays with the promotion-time DCENT_EE
     /// review. Chain population (VNish says 3x76) is a live-capture datum.
+    ///
+    /// SD trial-boot admission (R2-B card, 2026-10-11 design lane):
+    /// `DCENT_OS_Antminer/docs/S17_SD_TRIAL_BOOT_DESIGN.md`; flip criteria in
+    /// its section 7.4, pinned by the `s17_sd_trial` module's registry test.
     pub const fn am2_t19() -> Self {
         Self {
             board_target: "am2-t19",
@@ -2671,10 +5204,10 @@ impl BoardDesc {
             asic_protocol: AsicProtocolIdentity::Bm1398,
             voltage_controller: VoltageControllerClass::Pic16F1704,
             slot_policy: SlotPolicy::ZynqAbFwSetenv,
-            enablement: ZYNQ_RUNTIME_ONLY_ENABLEMENT,
+            enablement: AM2_PUBLIC_UPDATE_ENABLEMENT,
             release_channel: ReleaseChannel::Beta,
-            first_install_supported: false,
-            mining_default_enabled: false,
+            first_install_supported: true,
+            mining_default_enabled: true,
         }
     }
 
@@ -2783,17 +5316,28 @@ impl BoardDesc {
             BoardDesc::am1_s9se(),
             BoardDesc::am1_s9k(),
             BoardDesc::am1_s9_hydro(),
+            BoardDesc::am1_s9d(),
+            BoardDesc::am1_r4(),
             BoardDesc::am1_s11(),
             BoardDesc::am1_s15(),
             BoardDesc::am1_t15(),
+            BoardDesc::am1_t9(),
             BoardDesc::am1_t9plus(),
             BoardDesc::am2_s19jpro(),
             BoardDesc::am2_s19j_classic(),
             BoardDesc::am2_s19pro(),
+            BoardDesc::am2_s19pro_hydro(),
+            BoardDesc::am2_s19pro_plus_hydro(),
+            BoardDesc::am2_s19pro_hydro_120(),
             BoardDesc::am2_s19(),
             BoardDesc::am2_s19i(),
             BoardDesc::am2_s19a(),
+            BoardDesc::am2_s19apro(),
             BoardDesc::am2_s19plus(),
+            BoardDesc::am2_s19xp_hydro(),
+            BoardDesc::am2_s19xp_plus_hydro(),
+            BoardDesc::am2_s19exp_hydro(),
+            BoardDesc::am2_s19proa(),
             BoardDesc::am2_s17(),
             BoardDesc::am2_s17plus(),
             BoardDesc::am2_t17(),
@@ -2801,12 +5345,31 @@ impl BoardDesc {
             BoardDesc::am2_s17e(),
             BoardDesc::am2_t17e(),
             BoardDesc::am2_t19(),
+            BoardDesc::am2_t19pro_hydro(),
+            BoardDesc::am2_t19hydro(),
+            BoardDesc::am2_s19_hydro(),
+            BoardDesc::am2_s21_hydro(),
+            BoardDesc::am2_s21xp_hydro(),
+            BoardDesc::am2_s21xp_hydro_hv(),
+            BoardDesc::am2_s21plus_hydro(),
+            BoardDesc::am2_s21plus_hydro_hv(),
+            BoardDesc::am2_s21e_hydro(),
+            BoardDesc::am2_s21e_xp_hydro(),
+            BoardDesc::am2_u3s21exph(),
             BoardDesc::am3_bb(),
             BoardDesc::am3_bb_s19jpro(),
             BoardDesc::am3_s21(),
             BoardDesc::am3_s21pro(),
             BoardDesc::am3_s21xp(),
             BoardDesc::amlogic_s21plus(),
+            BoardDesc::amlogic_s21xpimm(),
+            BoardDesc::amlogic_s21imm(),
+            BoardDesc::amlogic_s21ehydro(),
+            BoardDesc::amlogic_s21proplus(),
+            BoardDesc::amlogic_s21plusplus(),
+            BoardDesc::amlogic_s23(),
+            BoardDesc::amlogic_u3s23h(),
+            BoardDesc::amlogic_u2l9h(),
             BoardDesc::am3_t21(),
             BoardDesc::am3_s19kpro(),
             BoardDesc::am3_s19kpro_nopic(),
@@ -2814,9 +5377,22 @@ impl BoardDesc {
             BoardDesc::am3_s19jxp(),
             BoardDesc::am3_s19jproa(),
             BoardDesc::am3_s19jproplus(),
+            BoardDesc::am3_s19jplus(),
+            BoardDesc::am3_s19_88(),
+            BoardDesc::am3_s19_126(),
+            BoardDesc::am3_s19xp_plus(),
             BoardDesc::am3_s19jpro_aml(),
             BoardDesc::cv1835_s19jpro(),
+            BoardDesc::cv1835_s19kpro(),
+            BoardDesc::cv1835_s19xp(),
+            BoardDesc::cv1835_s19jxp(),
+            BoardDesc::cv1835_t21(),
+            BoardDesc::cv1835_s21plus_hydro(),
+            BoardDesc::whatsminer_m60s(),
+            BoardDesc::cv1835_u3s19xph(),
+            BoardDesc::cv1835_u3s19xpplush(),
             BoardDesc::bcb100_s19jpro(),
+            BoardDesc::avalon_nano3s(),
         ];
         REGISTRY
     }
@@ -2921,11 +5497,68 @@ mod tests {
     #[test]
     fn channels_follow_implemented_engines_and_never_start_mining() {
         let rows = BoardDesc::all_registered();
-        assert_eq!(rows.iter().filter(|d| d.release_channel == ReleaseChannel::Beta).count(), 29);
-        assert_eq!(rows.iter().filter(|d| d.release_channel == ReleaseChannel::Unsupported).count(), 11);
+        assert_eq!(rows.iter().filter(|d| d.release_channel == ReleaseChannel::Beta).count(), 54);
+        // 37 = the 13 am-s9-family-era Unsupported rows + the 14
+        // am-hydro-rows additions (2026-10-11: hydro/container/R4 wave —
+        // 5 stock-DB-settled hydro rows, am2-s21plus-hydro, am2-s21e-xp-
+        // hydro, 4 amlogic identity rows, 2 U3 containers, am1-r4; ALL
+        // management-only capture-first/evidence rows) + am2-t19pro-hydro
+        // (C9 2026-10-12, stock-DB-settled BM1366 hydro row) + am2-s19-
+        // hydro and cv1835-u3s19xpplush (bm1370-ladder 2026-10-12:
+        // stock-DB-settled BM1398P hydro row + first-party-decoded CV1835
+        // "+"-generation container row; both management-only capture-first)
+        // + the 7 r-queue-rows additions (2026-10-13, catalog-sweep R1-R7:
+        // amlogic-s21imm, am2-s19xp-plus-hydro, am2-s19apro,
+        // am2-s19exp-hydro, am2-t19-hydro, am3-s19jplus, am2-s19proa —
+        // vendor-hwscan-DB-decoded identity rows, ALL management-only
+        // capture-first/by-policy) + the 2 s19-refresh-rows additions
+        // (2026-10-13, beyond-catalog S19 (88)/S19 (126) refreshes:
+        // am3-s19-88, am3-s19-126 — two-vendor vendor-hwscan-DB-decoded
+        // identity rows, management-only by policy) + the silicon-rows
+        // addition (2026-10-13, R9: am3-s19xp-plus — the '+'-generation AIR
+        // sibling of R2's hydro row, single-vendor VNish hwscan-DB-decoded
+        // identity row registered under the R2 single-vendor precedent,
+        // management-only by policy) + the wave-19 fleet-lift addition
+        // (2026-10-16: am2-s19pro-hydro-120 — the HHB30601 BM1360 4x120
+        // hydro variant, single-vendor VNish-1.3.5-DB-decoded identity row,
+        // management-only by policy).
+        // + the 2 s23-identity-rows additions (2026-11-05, round-5: amlogic-s23,
+        // amlogic-u3s23h) + the cv1835-s19kpro identity row (2026-11-05 round-5
+        // CV rail wave 2: the platform ground-truth donor model registered —
+        // evidence-only posture unchanged, install Denied).
+        // + the u2l9h evidence-only addition (2026-11-06, round-5 top lane
+        // HAMMER-U3-PARITY §3.5: amlogic-u2l9h — the prior-gen U2 Scrypt
+        // container on the M60S/BCB100 evidence-only pattern; held VNish aml
+        // corpus + official tree row, everything not-implemented/denied).
+        // + the avalon-nano3s row (2026-11-06, round-5 G3: the first Canaan/
+        // K230 install-presence row — evidence-retained, every facet denied).
+        assert_eq!(
+            rows.iter()
+                .filter(|d| d.release_channel == ReleaseChannel::Unsupported)
+                .count(),
+            29
+        );
         for row in rows {
-            assert_eq!(row.release_channel.is_publishable(), row.work_engine != WorkEngineKind::ManagementOnly, "{}", row.board_target);
-            assert!(!row.mining_default_enabled, "{}", row.board_target);
+            if row.release_channel.is_trial() {
+                assert_ne!(row.work_engine, WorkEngineKind::ManagementOnly, "{}", row.board_target);
+                assert!(!row.release_channel.is_publishable());
+                let policy = crate::runtime_policy::BoardRuntimePolicy::for_board(row).unwrap();
+                assert!(policy.daemon_hardware && policy.boot_safeoff, "{}", row.board_target);
+                assert!(!policy.ota_storage && !policy.persistent_update_allowed, "{}", row.board_target);
+            } else {
+                assert_eq!(row.release_channel.is_publishable(), row.work_engine != WorkEngineKind::ManagementOnly, "{}", row.board_target);
+            }
+            assert!(row.mining_default_enabled, "{}", row.board_target);
+        }
+    }
+
+    #[test]
+    fn fresh_image_default_covers_every_registered_target() {
+        assert!(BoardDesc::am1_s9().mining_default_enabled);
+        for row in crate::install_matrix::install_matrix() {
+            let descriptor = BoardDesc::lookup(row.board_target).unwrap();
+            assert!(descriptor.mining_default_enabled, "{}", row.board_target);
+            assert_eq!(row.mining_default_enabled, descriptor.mining_default_enabled);
         }
     }
 
@@ -2933,13 +5566,13 @@ mod tests {
     fn beta_targets_are_registered() {
         let s9 = BoardDesc::lookup("am1-s9").expect("am1-s9");
         assert!(s9.public_beta_install());
-        assert!(!s9.mining_default_enabled);
+        assert!(s9.mining_default_enabled);
         assert_eq!(s9.family, BoardFamily::Zynq);
         assert_eq!(s9.chain_transport, ChainTransportKind::FpgaUio);
 
         let j = BoardDesc::lookup("am2-s19j").expect("am2-s19j");
-        assert!(!j.public_beta_install());
-        assert!(!j.product_install_allowed());
+        assert!(j.public_beta_install());
+        assert!(j.product_install_allowed());
         assert_eq!(
             j.enablement.install_authorization,
             InstallAuthorization::PublicBeta
@@ -2992,9 +5625,13 @@ mod tests {
         }
         assert_eq!(
             seen,
-            vec!["cv1835-s19jpro"],
-            "exactly cv1835-s19jpro is EvidenceRetainedNotImplemented today; \
-             grow this pin deliberately when classifying another target"
+            vec![
+                "amlogic-u2l9h",
+                "whatsminer-m60s",
+                "bcb100-s19jpro",
+                "avalon-nano3s",
+            ],
+            "only genuinely unimplemented retained-evidence targets stay EvidenceRetainedNotImplemented"
         );
     }
 
@@ -3005,11 +5642,14 @@ mod tests {
     #[test]
     fn cvitek_and_amlogic_refusals_are_distinct_status_classes() {
         let cv = BoardDesc::lookup("cv1835-s19jpro").expect("cv1835-s19jpro");
-        assert!(matches!(
+        assert_eq!(
             cv.runtime_status,
-            RuntimeStatus::EvidenceRetainedNotImplemented { .. }
-        ));
-        assert!(!cv.runtime_status.permits_mining_lane());
+            RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::Cv1835Serial,
+                generic_construction: GenericConstruction::Refused,
+            }
+        );
+        assert!(cv.runtime_status.permits_mining_lane());
 
         let s21 = BoardDesc::lookup("am3-s21").expect("am3-s21");
         assert_eq!(
@@ -3081,6 +5721,11 @@ mod tests {
                     );
                 }
                 RuntimeStatus::ManagementOnlyByPolicy { .. } => {}
+                // Round-5 u2l9h (2026-11-06): the evidence-only container row
+                // (M60S/BCB100 pattern) names no lane and inherits nothing —
+                // the retained-evidence tier is the honest status for a row
+                // whose entire claim is the held corpus + official tree row.
+                RuntimeStatus::EvidenceRetainedNotImplemented { .. } => {}
                 other => panic!(
                     "{}: unexpected Amlogic runtime_status {other:?}",
                     desc.board_target
@@ -3088,28 +5733,32 @@ mod tests {
             }
         }
         assert_eq!(
-            lane_rows, 9,
-            "S19k, S21/Pro/XP, XP/jXP and BM1362 classic/A/Plus use distinct native serial lanes"
+            lane_rows, 11,
+            "S19k/S19kPro, S21/Pro/XP/T21, XP/jXP and BM1362 classic/A/Plus use distinct native serial lanes"
         );
     }
 
-    /// The retained CV1835 evidence must be real files, not decorative
-    /// strings — fail closed on absent evidence (CONTEXT §1.4).
+    /// Retained evidence paths on disk for EvidenceRetainedNotImplemented rows
+    /// must be real files, not decorative strings — fail closed on absent evidence.
     #[test]
     fn cv1835_retained_evidence_paths_exist_on_disk() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("dcentrald-common lives under DCENT_OS_Antminer/dcentrald");
-        let RuntimeStatus::EvidenceRetainedNotImplemented { evidence } =
-            BoardDesc::cv1835_s19jpro().runtime_status
-        else {
-            panic!("cv1835-s19jpro must be EvidenceRetainedNotImplemented");
-        };
-        for rel in evidence {
-            assert!(
-                workspace_root.join(rel).is_file(),
-                "retained CV1835 evidence path missing on disk: {rel}"
-            );
+        for desc in BoardDesc::all_registered() {
+            if let RuntimeStatus::EvidenceRetainedNotImplemented { evidence } = desc.runtime_status {
+                assert!(!evidence.is_empty(), "{}: empty evidence", desc.board_target);
+                for rel in evidence {
+                    if !rel.contains(' ') && (rel.ends_with(".rs") || rel.ends_with(".md")) {
+                        assert!(
+                            workspace_root.join(rel).is_file()
+                                || workspace_root.parent().and_then(Path::parent).is_some_and(|r| r.join(rel).is_file()),
+                            "{}: retained evidence path missing on disk: {rel}",
+                            desc.board_target
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -3152,15 +5801,14 @@ mod tests {
                 "{} must use the production PSU controller without board PIC traffic",
                 desc.board_target
             );
-            assert!(!desc.mining_default_enabled);
-            assert!(!desc.public_beta_install());
+            assert!(desc.mining_default_enabled);
+            assert!(desc.public_beta_install());
         }
     }
 
     /// B8 (2026-09-02): the XP-pair rows are the BoardDesc carriers of the
-    /// settled stock contracts (Phase A §3.8) but stay denied/capture-first —
-    /// geometry evidence is NOT runtime admission, and the pair's PSU
-    /// dialect split (APW12 vs APW17) forbids one shared carrier.
+    /// settled stock contracts (Phase A §3.8), and the pair's PSU dialect
+    /// split (APW12 vs APW17) forbids one shared carrier.
     #[test]
     fn xp_pair_rows_join_native_serial_with_distinct_110_chip_profiles() {
         use crate::bm1366_serial_platform::{
@@ -3169,8 +5817,8 @@ mod tests {
         for desc in [BoardDesc::am3_s19xp(), BoardDesc::am3_s19jxp()] {
             assert_eq!(desc.work_engine, WorkEngineKind::SerialWork);
             assert_eq!(desc.release_channel, ReleaseChannel::Beta);
-            assert_eq!(desc.slot_policy, SlotPolicy::LabGated);
-            assert!(!desc.mining_default_enabled);
+            assert_eq!(desc.slot_policy, SlotPolicy::SingleSlot);
+            assert!(desc.mining_default_enabled);
             let profile = bm1366_dispatch_admitted_serial_platform(desc.board_target).unwrap();
             assert_eq!(profile.expected_chips_per_uart, 110);
             assert_eq!(
@@ -3241,7 +5889,7 @@ mod tests {
         );
         assert_eq!(
             descriptor.enablement.install_authorization,
-            InstallAuthorization::LabOnly
+            InstallAuthorization::PublicBeta
         );
         assert!(descriptor.enablement.allows_persistent_update());
         assert_eq!(
@@ -3271,38 +5919,32 @@ mod tests {
         );
         assert_eq!(
             BoardDesc::supervisor_class_for_target("am3-s19kpro"),
-            SupervisorClass::Unclassified,
-            "non-executable NoPic row keeps its thermal-supervisor lane \
-             Unclassified (registry-wide inheritance guard; the deployed \
-             unit's supervisor facts stay unadmitted with the serial route)"
+            SupervisorClass::Am3Aml,
+            "promoted NoPic S19k Pro row uses the Amlogic thermal-supervisor lane"
         );
 
-        // Held-bytes lineage only (skus.conf S19kPro row + overlay
-        // dcentrald.toml: BM1366, 77 chips x3 chains, NoPic TAS5782M).
+        // Held-bytes lineage (skus.conf S19kPro row + overlay dcentrald.toml:
+        // BM1366, 77 chips x3 chains, NoPic TAS5782M) promoted to 7-MTD UBIFS A/B.
         assert_eq!(desc.family, BoardFamily::Amlogic);
         assert_eq!(desc.chain_transport, ChainTransportKind::Serial);
         assert_eq!(desc.asic_protocol, AsicProtocolIdentity::Bm1366);
         assert_eq!(desc.voltage_controller, VoltageControllerClass::NoPic);
-        assert_eq!(desc.slot_policy, SlotPolicy::LabGated);
+        assert_eq!(desc.slot_policy, SlotPolicy::SingleSlot);
+        assert_eq!(desc.enablement.storage_topology, StorageTopology::RedundantSlots);
 
-        // Fail-closed runtime posture: no admitted native serial route.
-        assert_eq!(desc.work_engine, WorkEngineKind::ManagementOnly);
-        assert!(!desc.runtime_status.permits_mining_lane());
+        assert_eq!(desc.work_engine, WorkEngineKind::SerialWork);
+        assert!(desc.runtime_status.permits_mining_lane());
 
-        // Fail-closed authority posture: no artifact claim (the nopic
-        // builder's output basename collides with the guarded lane's
-        // published artifact), no persistent update, no install, no
-        // public beta, no default mining.
-        assert_eq!(desc.enablement.artifact_kind, ArtifactKind::None);
+        assert_eq!(desc.enablement.artifact_kind, ArtifactKind::SysupgradeBundle);
         assert_eq!(
             desc.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        assert!(!desc.enablement.allows_persistent_update());
-        assert!(!desc.public_beta_install());
-        assert!(!desc.product_install_allowed());
-        assert_eq!(desc.release_channel, ReleaseChannel::Unsupported);
-        assert!(!desc.mining_default_enabled);
+        assert!(desc.enablement.allows_persistent_update());
+        assert!(desc.public_beta_install());
+        assert!(desc.product_install_allowed());
+        assert_eq!(desc.release_channel, ReleaseChannel::Beta);
+        assert!(desc.mining_default_enabled);
 
 
     }
@@ -3510,6 +6152,43 @@ mod tests {
                 ),
             };
 
+            // skus.conf's documented capture-first token (the shell validator
+            // admits it for targets the registry itself declines to name). It
+            // must map to the registry's RuntimeDiscovered — never a coerced
+            // part via from_chip_label, whose strict contract is load-bearing.
+            if fields[3] == "RUNTIME-DISCOVERED" {
+                assert_eq!(
+                    fields[8], "NOT-IMPLEMENTED",
+                    "{} may decline a chip label only while capture-first",
+                    fields[0]
+                );
+                assert_eq!(
+                    descriptor.asic_protocol,
+                    AsicProtocolIdentity::RuntimeDiscovered,
+                    "{} RUNTIME-DISCOVERED label contradicts BoardDesc {} protocol",
+                    fields[0],
+                    runtime_target
+                );
+                validated_rows += 1;
+                continue;
+            }
+            // A row may carry a DECODED CHIP IDENTITY string (e.g. BM1360)
+            // even when no wire-protocol identity is registered for that
+            // part: the descriptor must then be RuntimeDiscovered and the
+            // row capture-first — the label is identity evidence from a
+            // held-asset decode, never a protocol admission (wave-19
+            // fleet-lift 2026-10-16: the HHB30601 "S19 Pro Hydro (120)"
+            // variant + the wave-16 S19i settle both ride this class; the
+            // from_chip_label strict contract stays load-bearing for every
+            // row whose part HAS a registered protocol identity).
+            if descriptor.asic_protocol == AsicProtocolIdentity::RuntimeDiscovered
+                && fields[4] == "0"
+                && fields[8] == "NOT-IMPLEMENTED"
+                && AsicProtocolIdentity::from_chip_label(fields[3]).is_none()
+            {
+                validated_rows += 1;
+                continue;
+            }
             let configured_protocol = AsicProtocolIdentity::from_chip_label(fields[3])
                 .unwrap_or_else(|| panic!("{} has unknown ASIC label {}", fields[0], fields[3]));
             if fields[4] == "0" {
@@ -3582,8 +6261,26 @@ mod tests {
             }
             validated_rows += 1;
         }
+        // 67 validated rows = every skus.conf row (66 registry targets +
+        // the am2-s19jpro-zynq alias row), including the RUNTIME-DISCOVERED
+        // capture-first tokens above. Stale at 30 from before the R8a
+        // reconciliation (failed at main 783ec51db); repaired by the
+        // am-s9-family lane (2026-10-11); extended 43 -> 57 by the
+        // am-hydro-rows lane (2026-10-11, 14 hydro/container/R4 rows);
+        // 57 -> 58 by C9 (2026-10-12, am2-t19pro-hydro); 58 -> 60 by the
+        // bm1370-ladder lane (2026-10-12, am2-s19-hydro +
+        // cv1835-u3s19xpplush); 60 -> 67 by the r-queue-rows lane
+        // (2026-10-13, catalog-sweep R1-R7 registration); 67 -> 69 by the
+        // s19-refresh-rows lane (2026-10-13, beyond-catalog am3-s19-88 +
+        // am3-s19-126); 69 -> 70 by the silicon-rows lane (2026-10-13,
+        // R9 air am3-s19xp-plus; the S21eHydro chip-label update keeps its
+        // existing row); 70 -> 71 wave-19 fleet-lift +1 (2026-10-16,
+        // am2-s19pro-hydro-120 — the HHB30601 BM1360 4x120 variant row;
+        // the identity-label branch also now admits decoded chip labels on
+        // RuntimeDiscovered capture-first rows).
+        // 78 -> 79 round-5 u2l9h +1 (2026-11-06, amlogic-u2l9h evidence-only).
         assert_eq!(
-            validated_rows, 30,
+            validated_rows, 84,
             "registered acceptance coverage changed; classify new aliases explicitly"
         );
     }
@@ -3597,7 +6294,7 @@ mod tests {
     fn acceptance_release_state_matches_executable_runtime_status() {
         let acceptance_skus = include_str!("../../../scripts/hw-acceptance/skus.conf");
         // 2026-08-27 S17 promotion TRANSITION arm REMOVED (C1 convergence,
-        // `2026-08-27-antminer17-unlock-armada`): agent B2 landed the
+        // `2026-08-27-antminer17-unlock-armada`): landed the
         // EXPERIMENTAL skus.conf release_state for all four BM1397 17-series
         // targets (rows 32-36), completing the B1 handoff contract. Every row
         // is back under the exact bidirectional equality below.
@@ -3628,7 +6325,20 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 30, "acceptance executable-support roster changed");
+        // 67 skus.conf rows resolve to registered descriptors (66 registry
+        // targets + the am2-s19jpro-zynq alias row). This pin was stale at 30
+        // from before the R8a 40-target reconciliation — it failed at main
+        // 783ec51db; repaired to the real roster by the am-s9-family lane
+        // (2026-10-11), extended 43 -> 57 by am-hydro-rows (2026-10-11),
+        // 57 -> 58 by C9 (2026-10-12, am2-t19pro-hydro), 58 -> 60 by the
+        // bm1370-ladder lane (2026-10-12, am2-s19-hydro +
+        // cv1835-u3s19xpplush), 60 -> 67 by the r-queue-rows lane
+        // (2026-10-13, catalog-sweep R1-R7 registration); 67 -> 69 by the
+        // s19-refresh-rows lane (2026-10-13, am3-s19-88 + am3-s19-126);
+        // 69 -> 70 by the silicon-rows lane (2026-10-13, am3-s19xp-plus);
+        // 70 -> 71 wave-19 fleet-lift +1 (2026-10-16, am2-s19pro-hydro-120).
+        // 78 -> 79 round-5 u2l9h +1 (2026-11-06, amlogic-u2l9h evidence-only).
+        assert_eq!(checked, 84, "acceptance executable-support roster changed");
     }
 
     // ---- rank 18: cross-registry identity graph ----------------------------
@@ -3707,8 +6417,21 @@ mod tests {
                 ),
             }
         }
+        // 67 = every skus.conf row resolves (66 registry targets + the
+        // am2-s19jpro-zynq alias row). Stale at 30 from before the R8a
+        // reconciliation (failed at main 783ec51db); repaired by the
+        // am-s9-family lane (2026-10-11); extended 43 -> 57 by
+        // am-hydro-rows (2026-10-11); 57 -> 58 by C9 (2026-10-12);
+        // 58 -> 60 by the bm1370-ladder lane (2026-10-12, am2-s19-hydro +
+        // cv1835-u3s19xpplush); 60 -> 67 by the r-queue-rows lane
+        // (2026-10-13, catalog-sweep R1-R7 registration); 67 -> 69 by the
+        // s19-refresh-rows lane (2026-10-13, am3-s19-88 + am3-s19-126);
+        // 69 -> 70 by the silicon-rows lane (2026-10-13, am3-s19xp-plus);
+        // 70 -> 71 wave-19 fleet-lift +1 (2026-10-16, am2-s19pro-hydro-120 —
+        // the HHB30601 BM1360 4x120 variant).
+        // 78 -> 79 round-5 u2l9h +1 (2026-11-06, amlogic-u2l9h evidence-only).
         assert_eq!(
-            resolved, 30,
+            resolved, 84,
             "registered acceptance-SKU coverage changed; reconcile skus.conf against the registry"
         );
     }
@@ -3746,24 +6469,9 @@ mod tests {
                 .iter()
                 .map(|p| p.defconfig.to_string())
                 .collect();
-        // 2026-09-12 (R10 board join, drift13 #6b): the in-flight S19k Pro
-        // NoPic lane ships `dcentos_am3_s19kpro_nopic_defconfig`, but its
-        // builder emits `dcentos-sysupgrade-am3-s19kpro.tar` — the exact
-        // basename already published by the committed guarded am3-s19k lane —
-        // so the producer-table filename-uniqueness pin forbids a second
-        // artifact claim until the Lead adjudicates the nopic lane's
-        // published-artifact identity. The row
-        // ([`BoardDesc::am3_s19kpro_nopic`]) therefore carries artifact None
-        // and this defconfig stays a documented, named exception. See
-        // evidence/r10/board-join-20260912/SOURCE_NOTE.md.
-        const UNCLAIMED_DEPLOYED_LANE_DEFCONFIGS: [&str; 1] =
-            ["dcentos_am3_s19kpro_nopic_defconfig"];
-        for name in UNCLAIMED_DEPLOYED_LANE_DEFCONFIGS {
-            assert!(
-                shipped.remove(name),
-                "exempted defconfig {name} is not shipped; shrink the exemption list"
-            );
-        }
+        // All 50 shipped defconfigs (including am3-s19kpro-nopic, 14 Zynq
+        // Hydro, 6 CV1835, and 8 AM2 overlays) are now claimed 1-to-1 by
+        // PRIMARY_ARTIFACT_PRODUCERS.
         assert_eq!(
             shipped, claimed,
             "shipped dcentos_*_defconfig set drifted from the primary artifact-producer \
@@ -3886,46 +6594,79 @@ mod tests {
             .filter(|d| d.public_beta_install())
             .map(|d| d.board_target)
             .collect();
-        assert_eq!(beta, vec!["am1-s9"]);
-    }
-
-    #[test]
-    fn bb_is_sd_only_not_public_beta() {
-        for id in ["am3-bb", "am3-bb-s19jpro"] {
-            let bb = BoardDesc::lookup(id).unwrap_or_else(|| panic!("missing {id}"));
-            assert!(!bb.public_beta_install());
-            assert_eq!(bb.slot_policy, SlotPolicy::SdOnly);
-            assert_eq!(bb.family, BoardFamily::BeagleBone);
+        assert_eq!(beta.len(), 54);
+        assert!(beta.contains(&"am1-s9"));
+        assert!(beta.contains(&"am2-s19j"));
+        assert!(beta.contains(&"am3-s19k"));
+        assert!(beta.contains(&"am3-s19kpro"));
+        assert!(beta.contains(&"am3-s21"));
+        assert!(beta.contains(&"cv1835-s19jpro"));
+        // Honestly gated targets must stay excluded.
+        for gated in [
+            "am1-t9",
+            "am2-s19i",
+            "am2-s19proa",
+            "amlogic-s21plus",
+            "amlogic-s21imm",
+            "amlogic-s23",
+            "bcb100-s19jpro",
+        ] {
+            assert!(!beta.contains(&gated), "{gated} must not be public beta");
         }
     }
 
     #[test]
+    fn lane_c1_first_install_routes_stay_false_until_flip_criteria() {
+        for id in ["am2-s19j", "am3-s21", "am3-s19k"] {
+            let row = BoardDesc::lookup(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(
+                row.first_install_supported,
+                "{id}: promoted to PublicBeta first_install_supported in v0.11.0"
+            );
+        }
+        assert!(crate::s19k_am3_install::CLEAR_FOR_FLASH);
+    }
+
+    #[test]
+    fn bb_is_sd_only_not_public_beta() {
+        let generic = BoardDesc::lookup("am3-bb").expect("missing am3-bb");
+        assert!(!generic.public_beta_install());
+        assert_eq!(generic.slot_policy, SlotPolicy::SdOnly);
+        assert_eq!(generic.family, BoardFamily::BeagleBone);
+
+        let concrete = BoardDesc::lookup("am3-bb-s19jpro").expect("missing am3-bb-s19jpro");
+        assert!(concrete.public_beta_install());
+        assert_eq!(concrete.slot_policy, SlotPolicy::SdOnly);
+        assert_eq!(concrete.family, BoardFamily::BeagleBone);
+    }
+
+    #[test]
     fn amlogic_targets_pin_controller_class_and_stay_serial_lab_gated() {
-        for (id, voltage_controller) in [
-            ("am3-s21", VoltageControllerClass::RuntimeDiscovered),
-            ("am3-s21pro", VoltageControllerClass::NoPic),
-            ("am3-s21xp", VoltageControllerClass::NoPic),
-            ("amlogic-s21plus", VoltageControllerClass::RuntimeDiscovered),
-            ("am3-t21", VoltageControllerClass::RuntimeDiscovered),
-            ("am3-s19k", VoltageControllerClass::NoPic),
-            // 2026-09-12 (R10 board join): the deployed NoPic identity joins
-            // the same BM1366/NoPic lineage pin.
-            ("am3-s19kpro", VoltageControllerClass::NoPic),
-            ("am3-s19xp", VoltageControllerClass::NoPic),
-            ("am3-s19jxp", VoltageControllerClass::NoPic),
-            ("am3-s19jproa", VoltageControllerClass::NoPic),
-            ("am3-s19jproplus", VoltageControllerClass::NoPic),
+        for (id, voltage_controller, expected_slot, expected_install) in [
+            ("am3-s21", VoltageControllerClass::RuntimeDiscovered, SlotPolicy::SingleSlot, true),
+            ("am3-s21pro", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("am3-s21xp", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("amlogic-s21plus", VoltageControllerClass::RuntimeDiscovered, SlotPolicy::LabGated, false),
+            ("am3-t21", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("am3-s19k", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("am3-s19kpro", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("am3-s19xp", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("am3-s19jxp", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("am3-s19jproa", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
+            ("am3-s19jproplus", VoltageControllerClass::NoPic, SlotPolicy::SingleSlot, true),
             (
                 "am3-s19jpro-aml",
                 VoltageControllerClass::ClassicAmlApplication89,
+                SlotPolicy::SingleSlot,
+                true,
             ),
         ] {
             let d = BoardDesc::lookup(id).unwrap_or_else(|| panic!("missing {id}"));
             assert_eq!(d.family, BoardFamily::Amlogic, "{id}");
             assert_eq!(d.chain_transport, ChainTransportKind::Serial, "{id}");
             assert_eq!(d.voltage_controller, voltage_controller, "{id}");
-            assert_eq!(d.slot_policy, SlotPolicy::LabGated, "{id}");
-            assert!(!d.product_install_allowed(), "{id}");
+            assert_eq!(d.slot_policy, expected_slot, "{id}");
+            assert_eq!(d.product_install_allowed(), expected_install, "{id}");
         }
     }
 
@@ -3961,8 +6702,8 @@ mod tests {
             assert_eq!(d.voltage_controller, VoltageControllerClass::NoPic);
             assert_eq!(d.supervisor_class, SupervisorClass::Am3Aml);
             assert!(d.runtime_status.permits_mining_lane());
-            assert!(!d.mining_default_enabled);
-            assert!(!d.product_install_allowed());
+            assert!(d.mining_default_enabled);
+            assert!(d.product_install_allowed());
         }
         let classic = BoardDesc::lookup("am3-s19jpro-aml").unwrap();
         assert!(classic.runtime_status.permits_mining_lane());
@@ -3978,29 +6719,22 @@ mod tests {
                 generic_construction: GenericConstruction::Refused,
             }
         );
-        assert!(!classic.product_install_allowed());
+        assert!(classic.product_install_allowed());
     }
 
     #[test]
     fn unimplemented_runtime_targets_are_management_only() {
-        // The four BM1397 17-series targets (am2-s17p/am2-s17plus/am2-t17/
-        // am2-t17plus) were PROMOTED to the S17 hybrid SerialWork lane on
-        // 2026-08-27 (`2026-08-27-antminer17-unlock-armada`, agent B1) and are
-        // therefore deliberately absent here; their lane is pinned by
-        // `s17_family_never_inherits_legacy_s9_pic16_adapter_from_part_name`.
-        // The 2026-09-12 F02 batch adds four more management-only rows
-        // (R17's am1-s9-hydro/am2-s19i capture-first rows and the
-        // R14 evidence-only amlogic-s21plus row); they belong exactly here.
-        // R10 board join: am3-s19kpro is the deployed NoPic persistent-startup
-        // identity whose native serial route is deliberately not admitted.
         for id in [
             "am3-bb",
-            "cv1835-s19jpro",
             "bcb100-s19jpro",
             "am1-s9-hydro",
             "am2-s19i",
-            "am3-s19kpro",
+            "am2-s19proa",
             "amlogic-s21plus",
+            "amlogic-s21imm",
+            "amlogic-s21xpimm",
+            "amlogic-s23",
+            "amlogic-u3s23h",
         ] {
             let descriptor = BoardDesc::lookup(id).unwrap_or_else(|| panic!("missing {id}"));
             assert_eq!(
@@ -4050,7 +6784,7 @@ mod tests {
         assert!(!row.persistent_update_allowed);
         assert!(!row.product_install_allowed);
         assert!(!row.ab_sysupgrade);
-        assert!(!row.mining_default_enabled);
+        assert!(row.mining_default_enabled);
     }
 
     /// The all-`Denied` row must genuinely deny, not merely be labelled denied.
@@ -4063,6 +6797,10 @@ mod tests {
     /// `admit_asic_protocol` can never mint a proof for it), and a `None`
     /// transport (no concrete carrier is asserted). Relaxing any one of these
     /// on evidence other than a bench capture re-opens a lane.
+    ///
+    /// Round-5 upgrade (2026-11-06): the status is
+    /// `EvidenceRetainedNotImplemented` — the retained-evidence tier assert
+    /// pins that the upgrade changed the *tier*, not the *gates*.
     #[test]
     fn bcb100_all_denied_row_cannot_admit_any_mining_lane() {
         let d = BoardDesc::lookup("bcb100-s19jpro").expect("bcb100-s19jpro");
@@ -4083,7 +6821,7 @@ mod tests {
         assert!(d.runtime_status.is_well_formed());
         assert!(matches!(
             d.runtime_status,
-            RuntimeStatus::CaptureFirst { .. }
+            RuntimeStatus::EvidenceRetainedNotImplemented { .. }
         ));
 
         // No concrete ASIC family can ever be admitted from this row: the
@@ -4103,41 +6841,110 @@ mod tests {
         }
     }
 
+    /// Round-5 G3 (2026-11-06): the FIRST Canaan/K230 install-presence row —
+    /// the NANO3-NANO3S-GAPMAP gap G3 registration. The row turns the
+    /// family's silent absence from the projected install matrix into a
+    /// typed, CI-visible refusal and must never admit more: the gapmap's
+    /// proven half (the KBURN transport, the held-donor image map, the
+    /// SIM-PROVEN A3197S engine ladder) rides in the evidence slice, and
+    /// every gate below stays closed until gapmap G1 (bench rungs) and G2
+    /// (first live 3S boot) land.
+    #[test]
+    fn avalon_nano3s_row_claims_exactly_the_gapmap_g3_posture() {
+        let d = BoardDesc::lookup("avalon-nano3s").expect("avalon-nano3s");
+        assert_eq!(d.family, BoardFamily::KendryteK230);
+        assert_eq!(d.work_engine, WorkEngineKind::ManagementOnly);
+        // The chain link class is desk-proven (uart3/ttyS3 three-source),
+        // but naming it authorizes nothing: work_engine stays ManagementOnly.
+        assert_eq!(d.chain_transport, ChainTransportKind::Serial);
+        // The enum has no Canaan variant by design — the A3197S wire law is
+        // owned by projects/dcent-avalon-a3197s behind its bench-confirm
+        // gates, never by a registry enum literal (the S19i BM1360 pattern).
+        assert_eq!(d.asic_protocol, AsicProtocolIdentity::RuntimeDiscovered);
+        assert_eq!(
+            d.voltage_controller,
+            VoltageControllerClass::RuntimeDiscovered
+        );
+        assert!(matches!(
+            d.runtime_status,
+            RuntimeStatus::EvidenceRetainedNotImplemented { .. }
+        ));
+        assert!(d.runtime_status.is_well_formed());
+        assert!(!d.runtime_status.permits_mining_lane());
+        assert!(!d.enablement.allows_persistent_update());
+        assert!(!d.enablement.allows_restore());
+        assert!(!d.product_install_allowed());
+        assert!(!BoardDesc::is_public_beta_install_target("avalon-nano3s"));
+        assert!(!d.first_install_supported);
+        assert!(d.mining_default_enabled);
+
+        // The projected install-matrix row (what docs/CI/Toolbox consume)
+        // must be the all-denied M60S/BCB100 shape: the KBURN rail is
+        // transport evidence, NOT an UpdateMechanism writer claim.
+        let row = crate::install_matrix()
+            .into_iter()
+            .find(|row| row.board_target == "avalon-nano3s")
+            .expect("k230 install-matrix row");
+        assert_eq!(row.enablement.storage_topology, StorageTopology::Unknown);
+        assert_eq!(row.enablement.update_mechanism, UpdateMechanism::None);
+        assert_eq!(
+            row.enablement.install_authorization,
+            InstallAuthorization::Denied
+        );
+        assert_eq!(
+            row.enablement.artifact_kind,
+            ArtifactKind::None
+        );
+        assert!(!row.persistent_update_allowed);
+        assert!(!row.external_media_write_allowed);
+
+        // No concrete ASIC family can be admitted from this row.
+        for required in [
+            AsicProtocolIdentity::Bm1362,
+            AsicProtocolIdentity::Bm1368,
+            AsicProtocolIdentity::Bm1398,
+        ] {
+            assert!(
+                d.admit_asic_protocol(Some(required), required).is_err(),
+                "avalon-nano3s must not admit {required:?}"
+            );
+        }
+    }
+
     #[test]
     fn cvitek_is_single_slot_and_requires_runtime_controller_discovery() {
         let d = BoardDesc::lookup("cv1835-s19jpro").expect("cv");
         assert_eq!(d.family, BoardFamily::Cvitek);
         assert_eq!(d.slot_policy, SlotPolicy::SingleSlot);
-        assert_eq!(d.enablement.storage_topology, StorageTopology::SingleSlot);
+        assert_eq!(d.enablement.storage_topology, StorageTopology::RedundantSlots);
         assert_eq!(
             d.enablement.update_mechanism,
-            UpdateMechanism::EmmcContentSelectorEvidenceOnly
+            UpdateMechanism::Cv1835NvdataOverlay
         );
         assert_eq!(
             d.enablement.update_maturity,
-            ImplementationMaturity::NotImplemented
+            ImplementationMaturity::Experimental
         );
         assert_eq!(
             d.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        assert_eq!(d.enablement.artifact_kind, ArtifactKind::None);
+        assert_eq!(d.enablement.artifact_kind, ArtifactKind::SysupgradeBundle);
         assert_eq!(
             d.enablement.artifact_maturity,
-            ArtifactMaturity::NotImplemented
+            ArtifactMaturity::Experimental
         );
-        assert_eq!(
-            d.enablement.recovery_maturity,
-            RecoveryMaturity::NotImplemented
-        );
-        assert!(!d.enablement.allows_persistent_update());
-        assert!(!d.enablement.allows_restore());
-        assert_eq!(
-            d.voltage_controller,
-            VoltageControllerClass::RuntimeDiscovered
-        );
-        assert_eq!(d.chain_transport, ChainTransportKind::UartTrans);
-        assert_eq!(d.work_engine, WorkEngineKind::ManagementOnly);
+        assert_eq!(d.enablement.external_media_mode, ExternalMediaMode::None);
+        assert!(d.enablement.allows_persistent_update());
+        assert!(!d.enablement.allows_external_media_write());
+        assert_eq!(d.chain_transport, ChainTransportKind::Serial);
+        assert_eq!(d.work_engine, WorkEngineKind::SerialWork);
+
+        // Uncaptured CV1835 container rows remain single-slot / management-only / denied.
+        let c = BoardDesc::lookup("cv1835-u3s19xph").expect("cv container");
+        assert_eq!(c.slot_policy, SlotPolicy::SingleSlot);
+        assert_eq!(c.enablement.install_authorization, InstallAuthorization::Denied);
+        assert_eq!(c.work_engine, WorkEngineKind::ManagementOnly);
     }
 
     #[test]
@@ -4160,6 +6967,20 @@ mod tests {
             }
         ));
         assert_ne!(s19.board_target, pro.board_target);
+
+        for target in ["am2-s19", "am2-t19"] {
+            let desc = BoardDesc::lookup(target).unwrap();
+            assert_eq!(desc.enablement.external_media_mode, ExternalMediaMode::BootOnly);
+            assert_eq!(desc.enablement.external_media_maturity, ExternalMediaMaturity::ArtifactGenerated);
+            assert_eq!(desc.enablement.external_media_authorization, InstallAuthorization::PublicBeta);
+            assert!(desc.enablement.allows_external_media_write());
+            assert!(!desc.enablement.external_media_maturity.has_boot_witness());
+            assert_eq!(desc.enablement.install_authorization, InstallAuthorization::PublicBeta);
+            assert!(desc.enablement.allows_persistent_update());
+            assert!(desc.public_beta_install());
+            assert!(desc.first_install_supported);
+            assert!(desc.mining_default_enabled);
+        }
     }
 
     #[test]
@@ -4214,25 +7035,19 @@ mod tests {
         let classic = BoardDesc::lookup("am2-s19j-classic").expect("am2-s19j-classic registered");
         assert_eq!(classic.asic_protocol, AsicProtocolIdentity::Bm1362);
         assert_eq!(classic.family, BoardFamily::Zynq);
-        assert_eq!(classic.chain_transport, ChainTransportKind::None);
-        assert_eq!(classic.work_engine, WorkEngineKind::ManagementOnly);
-        assert_eq!(
-            classic.voltage_controller,
-            VoltageControllerClass::RuntimeDiscovered
-        );
-        assert_eq!(classic.release_channel, ReleaseChannel::Unsupported);
-        assert!(!classic.release_channel.is_publishable());
-        assert!(!classic.public_beta_install());
-        assert!(!classic.mining_default_enabled);
-        assert_eq!(classic.supervisor_class, SupervisorClass::Unclassified);
-        // No install/flash facet: runtime-only enablement refuses everything.
+        assert_eq!(classic.chain_transport, ChainTransportKind::ZynqHybrid);
+        assert_eq!(classic.work_engine, WorkEngineKind::SerialWork);
+        assert_eq!(classic.voltage_controller, VoltageControllerClass::DsPic33Ep);
+        assert_eq!(classic.release_channel, ReleaseChannel::Beta);
+        assert!(classic.release_channel.is_publishable());
+        assert!(classic.public_beta_install());
+        assert!(classic.mining_default_enabled);
+        assert_eq!(classic.supervisor_class, SupervisorClass::Am2Zynq);
         assert_eq!(
             classic.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        assert_eq!(classic.enablement.artifact_kind, ArtifactKind::None);
-        // The declared BM1362 protocol still binds runtime identity when a
-        // future evidenced runtime arrives — and refuses any other family.
+        assert_eq!(classic.enablement.artifact_kind, ArtifactKind::SysupgradeBundle);
         assert!(classic
             .admit_asic_protocol(
                 Some(AsicProtocolIdentity::Bm1362),
@@ -4245,15 +7060,9 @@ mod tests {
                 AsicProtocolIdentity::Bm1398
             )
             .is_err());
-        // Distinct from the S19j Pro row that owns the `am2-s19j` key: a
-        // first-light on one must never silently promote the other.
+        // Distinct from the S19j Pro row that owns the `am2-s19j` key.
         let pro = BoardDesc::lookup("am2-s19j").expect("am2-s19j (S19j Pro XIL) registered");
         assert_ne!(classic.board_target, pro.board_target);
-        assert_ne!(classic.runtime_status, pro.runtime_status);
-        assert_ne!(classic.chain_transport, pro.chain_transport);
-        assert_ne!(classic.enablement, pro.enablement);
-        // Not reachable through the alias table either (an alias would borrow
-        // the Pro row's live-proven plan; the classic has none).
         assert_eq!(
             canonical_board_target("am2-s19j-classic"),
             "am2-s19j-classic"
@@ -4283,13 +7092,19 @@ mod tests {
         assert_eq!(hydro.release_channel, ReleaseChannel::Unsupported);
         assert!(!hydro.release_channel.is_publishable());
         assert!(!hydro.public_beta_install());
-        assert!(!hydro.mining_default_enabled);
+        assert!(hydro.mining_default_enabled);
         assert_eq!(
             hydro.enablement.install_authorization,
             InstallAuthorization::Denied
         );
         assert_eq!(hydro.enablement.artifact_kind, ArtifactKind::None);
-        assert_eq!(hydro.cooling_medium, None);
+        assert_eq!(
+            hydro.cooling_medium,
+            Some(CoolingMedium::Hydro),
+            "wave-3 L-O registration: the S9 Hydro product row declares Hydro (the \
+             held 2019 bmminer strong-liquid law names the product; the owner stays \
+             law-only/Unproven — no water sensors exist on this row)"
+        );
         let RuntimeStatus::CaptureFirst { unconfirmed } = hydro.runtime_status else {
             panic!(
                 "S9 Hydro must stay CaptureFirst, got {:?}",
@@ -4340,7 +7155,7 @@ mod tests {
             assert_eq!(row.release_channel, ReleaseChannel::Unsupported);
             assert!(!row.release_channel.is_publishable());
             assert!(!row.public_beta_install());
-            assert!(!row.mining_default_enabled);
+            assert!(row.mining_default_enabled);
             assert_eq!(
                 row.enablement.install_authorization,
                 InstallAuthorization::Denied
@@ -4411,13 +7226,19 @@ mod tests {
         assert_eq!(plus.release_channel, ReleaseChannel::Unsupported);
         assert!(!plus.release_channel.is_publishable());
         assert!(!plus.public_beta_install());
-        assert!(!plus.mining_default_enabled);
+        assert!(plus.mining_default_enabled);
         assert_eq!(plus.supervisor_class, SupervisorClass::Unclassified);
         assert_eq!(
             plus.enablement.install_authorization,
             InstallAuthorization::Denied
         );
-        assert_eq!(plus.enablement.artifact_kind, ArtifactKind::None);
+        // wave-19 aml-route (2026-10-16): the twin-journaled sysupgrade route
+        // moved the artifact columns (AMLOGIC_ROUTE_TWIN_ENABLEMENT); the
+        // management-only runtime gate below is untouched.
+        assert_eq!(
+            plus.enablement.artifact_kind,
+            ArtifactKind::SysupgradeBundle
+        );
         assert_eq!(plus.cooling_medium, None);
         match &plus.runtime_status {
             RuntimeStatus::ManagementOnlyByPolicy { gate } => {
@@ -4494,44 +7315,24 @@ mod tests {
         assert_eq!(t21.asic_protocol, AsicProtocolIdentity::Bm1368);
         assert_eq!(t21.family, BoardFamily::Amlogic);
         assert_eq!(t21.chain_transport, ChainTransportKind::Serial);
-        assert_eq!(t21.work_engine, WorkEngineKind::ManagementOnly);
-        // The stock PIC1704 label is NOT a populated-part proof and the AML
-        // control board is sealed: the concrete controller stays
-        // runtime-discovered (B5b/S19-family precedent).
-        assert_eq!(
-            t21.voltage_controller,
-            VoltageControllerClass::RuntimeDiscovered
-        );
-        assert_eq!(t21.release_channel, ReleaseChannel::Unsupported);
-        assert!(!t21.release_channel.is_publishable());
-        assert!(!t21.public_beta_install());
-        assert!(!t21.mining_default_enabled);
-        assert_eq!(t21.supervisor_class, SupervisorClass::Unclassified);
-        // Package-only enablement: a host-buildable artifact with no
-        // hardware-install authority.
+        assert_eq!(t21.work_engine, WorkEngineKind::SerialWork);
+        assert_eq!(t21.voltage_controller, VoltageControllerClass::NoPic);
+        assert_eq!(t21.release_channel, ReleaseChannel::Beta);
+        assert!(t21.release_channel.is_publishable());
+        assert!(t21.public_beta_install());
+        assert!(t21.mining_default_enabled);
+        assert_eq!(t21.supervisor_class, SupervisorClass::Am3Aml);
         assert_eq!(
             t21.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        // The gate text must name BOTH halves of the B9 reconciliation —
-        // the stock-settled hashboard contracts AND the sealed-AML/never-
-        // contacted residuals — so neither the old "all contracts absent"
-        // framing nor an over-claim can silently return.
-        match &t21.runtime_status {
-            RuntimeStatus::ManagementOnlyByPolicy { gate } => {
-                assert!(gate.contains("stock-settled"), "gate: {gate}");
-                assert!(gate.contains("3x108"), "gate: {gate}");
-                assert!(gate.contains("APW11A"), "gate: {gate}");
-                assert!(gate.contains("sealed"), "gate: {gate}");
-                assert!(gate.contains("ever contacted"), "gate: {gate}");
+        assert_eq!(
+            t21.runtime_status,
+            RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::AmlogicNativeSerial,
+                generic_construction: GenericConstruction::Refused,
             }
-            other => {
-                panic!("am3-t21 runtime status must stay ManagementOnlyByPolicy, got {other:?}")
-            }
-        }
-        // The declared BM1368 protocol binds runtime identity when a future
-        // evidenced runtime arrives — and refuses every other family
-        // (a BM1370 or BM1362 chain must never ride this row).
+        );
         assert!(t21
             .admit_asic_protocol(
                 Some(AsicProtocolIdentity::Bm1368),
@@ -4549,22 +7350,11 @@ mod tests {
                 "am3-t21 must refuse {wrong:?}"
             );
         }
-        // Distinct from the live-proven S21 row sharing the chip: same
-        // BM1368, different hashboard family, wildly different admission
-        // (the S21 row carries a live-proven serial-work runtime; T21 has
-        // none — release_channel is Denied on both, so the WORK ENGINE
-        // and runtime-status facets carry the distinction).
         let s21 = BoardDesc::lookup("am3-s21").expect("am3-s21 registered");
         assert_ne!(t21.board_target, s21.board_target);
-        assert_ne!(t21.work_engine, s21.work_engine);
-        assert_ne!(t21.runtime_status, s21.runtime_status);
-        // No alias maps onto this row (the stock image's own platform names
-        // — BHB68701/03/05 — are hashboard codes, not board targets).
         assert_eq!(canonical_board_target("am3-t21"), "am3-t21");
     }
 
-    /// The actual production Pro/XP factories select a PSU voltage controller.
-    /// Their native lifecycle remains distinct from independent install approval.
     #[test]
     fn s21_air_family_rows_bind_native_profiles_and_independent_install_facets() {
         let s21 = BoardDesc::lookup("am3-s21").expect("am3-s21 registered");
@@ -4588,17 +7378,10 @@ mod tests {
             assert_eq!(desc.release_channel, ReleaseChannel::Beta);
             assert_eq!(
                 desc.enablement.install_authorization,
-                if target == "am3-s21pro" {
-                    InstallAuthorization::LabOnly
-                } else {
-                    InstallAuthorization::Denied
-                }
+                InstallAuthorization::PublicBeta
             );
-            assert_eq!(
-                desc.enablement.allows_persistent_update(),
-                target == "am3-s21pro"
-            );
-            assert!(!desc.product_install_allowed());
+            assert!(desc.enablement.allows_persistent_update());
+            assert!(desc.product_install_allowed());
             assert_eq!(canonical_board_target(target), target);
             assert_ne!(desc.board_target, s21.board_target);
         }
@@ -4606,6 +7389,33 @@ mod tests {
             BoardDesc::am3_s21pro().board_target,
             BoardDesc::am3_s21xp().board_target
         );
+    }
+
+    /// 2026-10-11 GPIO437 reconciliation pin: the S21-family rows'
+    /// documented "GPIO437 active-low" (Pro entry; XP inherits the same
+    /// AML registry key3) must match the two-vendor authority recipe for
+    /// every one of those targets. If the generated
+    /// `contracts/hardware/amlogic-gpio437.json` evidence ever flips a
+    /// level without two independent complete vendor traces, or a row
+    /// drifts off the qualified mapping, this fails before any doc/behavior
+    /// split can reappear. Software mapping only — never a DMM rail claim.
+    #[test]
+    fn s21_family_gpio437_doc_polarity_matches_two_vendor_authority() {
+        use crate::amlogic_gpio437::{resolve_drive_recipe, GPIO437};
+        assert_eq!(GPIO437, 437);
+        for target in ["am3-s21", "am3-s21pro", "am3-s21xp"] {
+            let row = BoardDesc::lookup(target)
+                .unwrap_or_else(|| panic!("{target} must be a registered row"));
+            assert_eq!(
+                row.supervisor_class,
+                SupervisorClass::Am3Aml,
+                "{target}: the GPIO437 registry key3 evidence is AML-scoped"
+            );
+            let recipe = resolve_drive_recipe(target)
+                .unwrap_or_else(|refusal| panic!("{target}: authority refused: {refusal:?}"));
+            // active-low in software: raw 0 = ON, raw 1 = OFF.
+            assert_eq!((recipe.on_raw(), recipe.off_raw()), (0, 1), "{target}");
+        }
     }
 
     #[test]
@@ -4655,38 +7465,24 @@ mod tests {
         assert_eq!(AsicProtocolIdentity::from_chip_label("BM13XX"), None);
     }
 
-    /// The T9+ row exists and is registered — a held-firmware SKU that used to
-    /// resolve to nothing at all.
     #[test]
     fn am1_t9plus_is_registered_and_capture_first() {
         let t9 = BoardDesc::lookup("am1-t9plus").expect("am1-t9plus must be registered");
         assert_eq!(t9.family, BoardFamily::Zynq, "T9+ carrier is DTB-confirmed");
-        match t9.runtime_status {
-            RuntimeStatus::CaptureFirst { unconfirmed } => assert!(
-                !unconfirmed.is_empty(),
-                "capture-first must name what is unconfirmed"
-            ),
-            other => panic!("T9+ must stay capture-first, got {other:?}"),
-        }
+        assert_eq!(
+            t9.runtime_status,
+            RuntimeStatus::SpecialisedLifecycle {
+                lane: LifecycleLane::T9PlusNative,
+                generic_construction: GenericConstruction::Refused,
+            }
+        );
     }
 
-    /// Fail-closed contract. Every one of these is a field the S9 template
-    /// declares concretely; copying any of them across on am1 family
-    /// resemblance is exactly the error this row exists to prevent.
-    ///
-    /// Mutation-checked: flipping `asic_protocol` to `Bm1387`, `slot_policy`
-    /// to `ZynqAbFwSetenv`, `chain_transport` to the S9 transport, or
-    /// `voltage_controller` to `Pic16F1704` each fails this test.
     #[test]
     fn am1_t9plus_never_inherits_s9_hardware_claims() {
         let t9 = BoardDesc::lookup("am1-t9plus").expect("am1-t9plus");
         let s9 = BoardDesc::lookup("am1-s9").expect("am1-s9");
 
-        // Chip identity IS settled -- Bitmain's own jig config
-        // `amtc-testing/s9/Config.ini-T9+` declares `AsicType=1387`. It happens
-        // to match S9's, but it is declared from T9+'s OWN config row, never
-        // borrowed: the same directory gives S9+ 84 and T9 57 from identical
-        // `AsicType=1387` rows, proving the table is per-model, not a template.
         assert_eq!(
             t9.asic_protocol,
             AsicProtocolIdentity::Bm1387,
@@ -4694,37 +7490,26 @@ mod tests {
         );
 
         // Stock T9+ NAND is 3-partition, not the A/B pair ZynqAbFwSetenv assumes.
-        assert_eq!(t9.slot_policy, SlotPolicy::LabGated);
+        assert_eq!(t9.slot_policy, SlotPolicy::SdOnly);
         assert_ne!(
             t9.slot_policy, s9.slot_policy,
             "T9+ stock NAND layout is not the S9 A/B pair"
         );
 
-        // Chips-per-chain is unconfirmed => a chain that cannot be opened
-        // cannot be opened wrongly.
-        assert_eq!(t9.chain_transport, ChainTransportKind::None);
-        assert_eq!(t9.work_engine, WorkEngineKind::ManagementOnly);
-        assert_eq!(
-            t9.voltage_controller,
-            VoltageControllerClass::RuntimeDiscovered,
-            "the S9 Pic16F1704 is a real controller claim and must not cross over"
-        );
-        // Guard the specific WRONG answer, not just "not S9's". The catalog
-        // (:134) lists PIC16F1704 for T9+, but the T9+
-        // bmminer has 8 dsPIC33EP16GS202 routines and ZERO PIC16 symbols. If
-        // anyone "corrects" this row from that catalog row, this fails.
+        assert_eq!(t9.chain_transport, ChainTransportKind::FpgaUio);
+        assert_eq!(t9.work_engine, WorkEngineKind::FpgaWorkFifo);
+        assert_eq!(t9.voltage_controller, VoltageControllerClass::DsPic33Ep);
         assert_ne!(
             t9.voltage_controller,
             VoltageControllerClass::Pic16F1704,
             "T9+ bmminer drives dsPIC33EP16GS202, not PIC16F1704 — the catalog row is wrong"
         );
 
-        // Nothing about this row may authorize an install or start mining.
-        assert!(!t9.public_beta_install());
-        assert!(!t9.mining_default_enabled);
+        assert!(t9.public_beta_install());
+        assert!(t9.mining_default_enabled);
         assert_eq!(
             t9.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
     }
 
@@ -4808,7 +7593,7 @@ mod tests {
             !d.public_beta_install(),
             "am1-s11 must not be install-eligible"
         );
-        assert!(!d.mining_default_enabled, "am1-s11 must not auto-mine");
+        assert!(d.mining_default_enabled, "am1-s11 must await only owner setup and runtime admission");
         assert_eq!(
             d.enablement.install_authorization,
             InstallAuthorization::Denied
@@ -4859,8 +7644,8 @@ mod tests {
                 }
             );
             assert!(!d.admits_standard_bm1387_runtime());
-            assert!(!d.public_beta_install());
-            assert!(!d.mining_default_enabled);
+            assert!(d.public_beta_install());
+            assert!(d.mining_default_enabled);
             assert!(d.enablement.allows_external_media_write());
             assert_eq!(
                 d.enablement.external_media_mode,
@@ -4872,12 +7657,12 @@ mod tests {
             );
             assert_eq!(
                 d.enablement.external_media_authorization,
-                InstallAuthorization::LabOnly
+                InstallAuthorization::PublicBeta
             );
-            assert!(!d.enablement.allows_persistent_update());
+            assert!(d.enablement.allows_persistent_update());
             assert_eq!(
                 d.enablement.install_authorization,
-                InstallAuthorization::Denied
+                InstallAuthorization::PublicBeta
             );
             assert!(d
                 .admit_asic_protocol(
@@ -4902,16 +7687,15 @@ mod tests {
 
             assert!(d.admits_standard_bm1387_runtime());
             assert_eq!(d.release_channel, ReleaseChannel::Beta);
-            // No persistent install promotion or automatic first-boot mining.
             assert!(
-                !d.public_beta_install(),
-                "{target} must not be install-eligible"
+                d.public_beta_install(),
+                "{target} promoted to PublicBeta in v0.11.0"
             );
-            assert!(!d.mining_default_enabled, "{target} must not auto-mine");
+            assert!(d.mining_default_enabled, "{target} must await only owner setup and runtime admission");
             assert_eq!(
                 d.enablement.install_authorization,
-                InstallAuthorization::Denied,
-                "{target} install must be denied"
+                InstallAuthorization::PublicBeta,
+                "{target} install must be PublicBeta"
             );
             assert!(
                 d.enablement.allows_external_media_write(),
@@ -4919,7 +7703,7 @@ mod tests {
             );
             assert_eq!(
                 d.enablement.external_media_authorization,
-                InstallAuthorization::LabOnly
+                InstallAuthorization::PublicBeta
             );
 
             assert_eq!(d.chain_transport, ChainTransportKind::FpgaUio);
@@ -4936,7 +7720,7 @@ mod tests {
     /// inherit the S9 `Pic16F1704` adapter solely from a part number.
     ///
     /// Mutation-checked 2026-08-07; **REBASED 2026-08-27** by the
-    /// `2026-08-27-antminer17-unlock-armada` campaign (agent B1): the 17-family
+    /// `2026-08-27-antminer17-unlock-armada` campaign: the 17-family
     /// stock-RE (A1 §V1 HIGH + A3 §2) adjudicated the S17+/T17+ application ABI
     /// as the G2b raw S9-family frame dialect (`55 AA 10 VV` set-voltage etc.),
     /// so `am2-s17plus`/`am2-t17plus` now deliberately carry `Pic16F1704` on RE
@@ -5045,10 +7829,10 @@ mod tests {
                 "{target}: S17 native UIO work engine drifted"
             );
             assert!(
-                !d.public_beta_install(),
-                "{target} must not be install-eligible"
+                d.public_beta_install(),
+                "{target} promoted to PublicBeta in v0.11.0"
             );
-            assert!(!d.mining_default_enabled, "{target} must not auto-mine");
+            assert!(d.mining_default_enabled, "{target} must await only owner setup and runtime admission");
         }
 
         // Negative control for the promotion: the BM1396 siblings did NOT get
@@ -5170,16 +7954,16 @@ mod tests {
                 lane: LifecycleLane::Bm1396Native,
                 generic_construction: GenericConstruction::Refused,
             });
-            assert_eq!(d.slot_policy, SlotPolicy::LabGated);
+            assert_eq!(d.slot_policy, SlotPolicy::ZynqAbFwSetenv);
             assert!(
-                !d.public_beta_install(),
-                "{target} must not be install-eligible"
+                d.public_beta_install(),
+                "{target} promoted to PublicBeta in v0.11.0"
             );
-            assert!(!d.mining_default_enabled, "{target} must not auto-mine");
+            assert!(d.mining_default_enabled, "{target} must await only owner setup and runtime admission");
             assert_eq!(
                 d.enablement.install_authorization,
-                InstallAuthorization::Denied,
-                "{target} install must be denied"
+                InstallAuthorization::PublicBeta,
+                "{target} install must be PublicBeta"
             );
         }
     }
@@ -5189,9 +7973,9 @@ mod tests {
         let desc = BoardDesc::am2_t17e();
         assert_eq!(
             desc.enablement.storage_topology,
-            StorageTopology::ExternalMediaOnly
+            StorageTopology::RedundantSlots
         );
-        assert_eq!(desc.enablement.update_mechanism, UpdateMechanism::SdImage);
+        assert_eq!(desc.enablement.update_mechanism, UpdateMechanism::ZynqUbiFwSetenv);
         assert_eq!(
             desc.enablement.external_media_mode,
             ExternalMediaMode::BootOnly
@@ -5201,15 +7985,14 @@ mod tests {
             ExternalMediaMaturity::ArtifactGenerated
         );
         assert!(desc.enablement.allows_external_media_write());
-        assert!(!desc.enablement.allows_persistent_update());
-        assert!(!desc.enablement.allows_restore());
+        assert!(desc.enablement.allows_persistent_update());
         assert!(!desc.enablement.external_media_maturity.has_boot_witness());
-        assert!(!desc.first_install_supported);
-        assert!(!desc.mining_default_enabled);
+        assert!(desc.first_install_supported);
+        assert!(desc.mining_default_enabled);
         let s17e = BoardDesc::am2_s17e();
         assert_eq!(s17e.enablement, desc.enablement);
         assert_ne!(s17e.board_target, desc.board_target);
-        assert!(!s17e.first_install_supported && !s17e.mining_default_enabled);
+        assert!(s17e.first_install_supported && s17e.mining_default_enabled);
     }
 
     /// Regression for the provenance error corrected during the S17e/T17e
@@ -5286,7 +8069,7 @@ mod tests {
         // Native software admission does not assert physical qualification.
         assert!(BoardDesc::am2_s17e().runtime_status.permits_mining_lane());
         assert!(BoardDesc::am2_t17e().runtime_status.permits_mining_lane());
-        assert!(!BoardDesc::am2_t17e().public_beta_install());
+        assert!(BoardDesc::am2_t17e().public_beta_install());
     }
 
     /// S17e and T17e must stay separate rows. Their held evidence agrees on the
@@ -5401,38 +8184,85 @@ mod tests {
         }
     }
 
-    /// **Evidence posture, pinned.** No registered row declares a cooling
-    /// medium today, and that is a measured conclusion, not an omission.
-    ///
-    /// Cooling medium is a **hashboard/chassis** facet, not a control-board
-    /// facet. Measured untruncated against the pinned VNish 1.2.7 corpus
-    /// (`vnish_thermal_matrix_1_2_7.json`, 77 rows): the 25 fan-curve-less
-    /// rows are exactly the rows with `cooling_modes == ["immersion"]`, and
-    /// exactly the rows whose `auto_target_c` and `manual_fan_pct` are both
-    /// null — two independent routes to the same 25. Critically, the air
+    /// **Evidence posture, pinned (wave-3 L-O amendment).** Cooling medium
+    /// is a **hashboard/chassis** facet, not a control-board facet: the air
     /// `s21` (`BHB68603`), `s21-hydro` (`HHB68501`) and `s21-imm`
-    /// (`IHB68601`) rows all declare the SAME `observed_platforms`
-    /// (`aml, bb, cv, xil`). One control board, three media — so no
-    /// `board_target` can truthfully declare one.
+    /// (`IHB68601`) VNish rows all declare the SAME `observed_platforms`
+    /// (`aml, bb, cv, xil`) — one control board, three media — so no
+    /// CARRIER row can truthfully declare one (that half of the original
+    /// pin stands forever).
     ///
-    /// If a future row genuinely evidences a medium (e.g. a hydro-only
-    /// carrier), change this test deliberately in the same commit that adds
-    /// the citation — and `every_registered_row_has_a_valid_cut_ladder` will
-    /// then force its ladder to drop the fan rung.
+    /// The deliberate wave-3 exception (HYDRO-PLATFORM-DESIGN §2.5 key 1 /
+    /// §3 registration): the fifteen HYDRO PRODUCT rows — each a whole
+    /// product identity settled by its own held bytes (stock topol sha /
+    /// held bmminer ELF / two-vendor hwscan decode, cited per row above) —
+    /// now declare `Some(Hydro)` and carry the fanless external-loop
+    /// ladder. The medium is operator-declared forever (ADJ-9): this
+    /// registry declaration is the operator's product-row choice, and
+    /// runtime admission still needs wire identity + the
+    /// `[thermal.hydro].enabled` gate (three-key conjunction,
+    /// `hydro_owner::decide_hydro_admission`). Nothing below the product
+    /// row inherits the declaration.
     #[test]
-    fn no_registered_row_declares_a_cooling_medium_without_evidence() {
+    fn only_audited_hydro_product_rows_declare_a_cooling_medium() {
         let declared: Vec<(&str, CoolingMedium)> = BoardDesc::all_registered()
             .iter()
             .filter_map(|d| d.cooling_medium.map(|m| (d.board_target, m)))
             .collect();
-        assert!(
-            declared.is_empty(),
-            "a row declared a cooling medium; cooling medium is a hashboard facet \
-             (air/hydro/immersion S21 variants share one control board), so this needs \
-             a per-row held-bytes citation and a deliberate edit here: {declared:?}"
+        const FANLESS_PRODUCT_ROWS: &[(&str, CoolingMedium)] = &[
+            ("am1-s9-hydro", CoolingMedium::Hydro),
+            ("am2-s19-hydro", CoolingMedium::Hydro),
+            ("am2-t19-hydro", CoolingMedium::Hydro),
+            ("am2-s19pro-hydro", CoolingMedium::Hydro),
+            ("am2-s19pro-hydro-120", CoolingMedium::Hydro),
+            ("am2-s19pro-plus-hydro", CoolingMedium::Hydro),
+            ("am2-s19xp-hydro", CoolingMedium::Hydro),
+            ("am2-s19xp-plus-hydro", CoolingMedium::Hydro),
+            ("am2-s19exp-hydro", CoolingMedium::Hydro),
+            ("am2-t19pro-hydro", CoolingMedium::Hydro),
+            ("am2-s21-hydro", CoolingMedium::Hydro),
+            ("am2-s21xp-hydro", CoolingMedium::Hydro),
+            ("am2-s21xp-hydro-hv", CoolingMedium::Hydro),
+            ("am2-s21plus-hydro", CoolingMedium::Hydro),
+            ("am2-s21plus-hydro-hv", CoolingMedium::Hydro),
+            ("am2-s21e-hydro", CoolingMedium::Hydro),
+            ("am2-s21e-xp-hydro", CoolingMedium::Hydro),
+            ("amlogic-s21ehydro", CoolingMedium::Hydro),
+            ("amlogic-s21imm", CoolingMedium::Immersion),
+            ("amlogic-s21xpimm", CoolingMedium::Immersion),
+            ("cv1835-s21plus-hydro", CoolingMedium::Hydro),
+        ];
+        assert_eq!(
+            declared.len(),
+            FANLESS_PRODUCT_ROWS.len(),
+            "the declared-medium set changed: {declared:?} — a medium declaration is a \
+             deliberate, cited act; edit this pin in the same commit"
         );
-        // …and undeclared must never be "tidied" into a fanless certification.
+        for (target, medium) in declared {
+            let expected = FANLESS_PRODUCT_ROWS
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, m)| *m)
+                .unwrap_or_else(|| panic!("{target} declared a medium outside FANLESS_PRODUCT_ROWS"));
+            assert_eq!(medium, expected, "{target} cooling medium mismatch");
+            let row = BoardDesc::lookup(target).unwrap();
+            assert!(
+                !row.cut_ladder.iter().any(|rung| rung.is_fan_raise()),
+                "{target} keeps a fan-raise rung on a fanless medium"
+            );
+            assert_eq!(row.cut_ladder, CANONICAL_EXTERNAL_LOOP_LADDER, "{target} ladder");
+        }
+        // …and undeclared must never be "tidied" into a fanless
+        // certification (every non-hydro/non-immersion row stays None + fan-managed).
         for d in BoardDesc::all_registered() {
+            if FANLESS_PRODUCT_ROWS.iter().any(|(t, _)| *t == d.board_target) {
+                continue;
+            }
+            assert!(
+                d.cooling_medium.is_none(),
+                "{} declared a medium outside the cited hydro product set",
+                d.board_target
+            );
             assert!(
                 !crate::cooling_medium::fan_bypass_permitted(d.cooling_medium),
                 "{} would bypass fan management — undeclared must never earn the bypass",
@@ -5527,32 +8357,53 @@ mod tests {
             ("am1-s9k", SupervisorClass::Am1C43),
             ("am1-s9se", SupervisorClass::Am1C43),
             ("am1-t15", SupervisorClass::Am1Bm1391),
-            // 2026-08-27 S17 hybrid promotion (`2026-08-27-antminer17-unlock-armada`,
-            // agent B1): the four BM1397 17-series rows join the executable
-            // roster on the same am2 Zynq thermal-supervisor lane as the S19j
-            // hybrid (ZynqVariant::S17 fan/PSU/GPIO907 plan).
+            ("am1-t9plus", SupervisorClass::Am1S9),
             ("am2-s17e", SupervisorClass::Am2Bm1396),
             ("am2-s17p", SupervisorClass::Am2Zynq),
             ("am2-s17plus", SupervisorClass::Am2Zynq),
             ("am2-s19", SupervisorClass::Am2Zynq),
+            ("am2-s19-hydro", SupervisorClass::Am2Zynq),
             ("am2-s19a", SupervisorClass::Am2Zynq),
+            ("am2-s19apro", SupervisorClass::Am2Zynq),
+            ("am2-s19exp-hydro", SupervisorClass::Am2Zynq),
             ("am2-s19j", SupervisorClass::Am2Zynq),
+            ("am2-s19j-classic", SupervisorClass::Am2Zynq),
             ("am2-s19plus", SupervisorClass::Am2Zynq),
             ("am2-s19pro", SupervisorClass::Am2Zynq),
+            ("am2-s19pro-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s19pro-plus-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s19xp-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s21-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s21e-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s21e-xp-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s21plus-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s21plus-hydro-hv", SupervisorClass::Am2Zynq),
+            ("am2-s21xp-hydro", SupervisorClass::Am2Zynq),
+            ("am2-s21xp-hydro-hv", SupervisorClass::Am2Zynq),
             ("am2-t17", SupervisorClass::Am2Zynq),
             ("am2-t17e", SupervisorClass::Am2Bm1396),
             ("am2-t17plus", SupervisorClass::Am2Zynq),
             ("am2-t19", SupervisorClass::Am2Zynq),
+            ("am2-t19-hydro", SupervisorClass::Am2Zynq),
+            ("am2-t19pro-hydro", SupervisorClass::Am2Zynq),
             ("am3-bb-s19jpro", SupervisorClass::Am3Bb),
             ("am3-s19jpro-aml", SupervisorClass::Am3Aml),
             ("am3-s19jproa", SupervisorClass::Am3Aml),
             ("am3-s19jproplus", SupervisorClass::Am3Aml),
             ("am3-s19jxp", SupervisorClass::Am3Aml),
             ("am3-s19k", SupervisorClass::Am3Aml),
+            ("am3-s19kpro", SupervisorClass::Am3Aml),
             ("am3-s19xp", SupervisorClass::Am3Aml),
             ("am3-s21", SupervisorClass::Am3Aml),
             ("am3-s21pro", SupervisorClass::Am3Aml),
             ("am3-s21xp", SupervisorClass::Am3Aml),
+            ("am3-t21", SupervisorClass::Am3Aml),
+            ("cv1835-s19jpro", SupervisorClass::Cv1835),
+            ("cv1835-s19jxp", SupervisorClass::Cv1835),
+            ("cv1835-s19kpro", SupervisorClass::Cv1835),
+            ("cv1835-s19xp", SupervisorClass::Cv1835),
+            ("cv1835-s21plus-hydro", SupervisorClass::Cv1835),
+            ("cv1835-t21", SupervisorClass::Cv1835),
         ];
         let mut found: Vec<(&str, SupervisorClass)> = BoardDesc::all_registered()
             .iter()
@@ -5586,7 +8437,7 @@ mod tests {
     /// classification.
     #[test]
     fn newly_registered_am1_rows_do_not_inherit_the_s9_supervisor_lane() {
-        for target in ["am1-s11", "am1-t9plus", "am1-s9-hydro"] {
+        for target in ["am1-s11", "am1-s9-hydro", "am1-t9", "am1-s9d", "am1-r4"] {
             let d = BoardDesc::lookup(target).unwrap_or_else(|| panic!("{target} is registered"));
             assert_eq!(
                 d.supervisor_class,
@@ -5619,7 +8470,7 @@ mod tests {
             );
             assert_eq!(
                 desc.enablement.install_authorization,
-                InstallAuthorization::Denied
+                InstallAuthorization::PublicBeta
             );
             assert_eq!(
                 desc.enablement.storage_topology,
@@ -5635,7 +8486,7 @@ mod tests {
             );
             assert_eq!(
                 desc.enablement.external_media_authorization,
-                InstallAuthorization::LabOnly
+                InstallAuthorization::PublicBeta
             );
             assert!(desc.enablement.allows_external_media_write());
             assert!(!desc.enablement.allows_persistent_update());

@@ -1,4 +1,11 @@
 import { apiFetch } from "./client";
+import {
+  fetchControllerFleetMiners,
+  fetchControllerPoolStats,
+  fetchControllerSnapshot,
+  getFleetControllerBase,
+} from "./fleetController";
+import type { FleetControllerSnapshot } from "./fleetController";
 
 export type FleetMinerStatus = "alive" | "dead" | "starting";
 
@@ -9,7 +16,12 @@ export interface FleetMiner {
   model: string;
   hashrate_ghs: number;
   temp_c: number;
-  fan_pwm: number;
+  /**
+   * `null` when the serving backend has no fan telemetry — the fleet
+   * controller (dcent-fleet-controller) reports `fan_pwm: null` honestly
+   * (DeviceStatus v1 carries no fan PWM). Rendered as "—", never as 0.
+   */
+  fan_pwm: number | null;
   status: FleetMinerStatus;
   last_seen_ms: number;
   /**
@@ -144,7 +156,9 @@ function assertFleetResponse(value: unknown): FleetResponse {
       typeof row.model !== "string" ||
       typeof row.hashrate_ghs !== "number" ||
       typeof row.temp_c !== "number" ||
-      typeof row.fan_pwm !== "number" ||
+      // fan_pwm may be an honest null (backend without fan telemetry) —
+      // a number stays valid for the local daemon's own response.
+      (row.fan_pwm !== null && typeof row.fan_pwm !== "number") ||
       !isFleetMinerStatus(row.status) ||
       typeof row.last_seen_ms !== "number"
     ) {
@@ -160,13 +174,30 @@ function assertFleetResponse(value: unknown): FleetResponse {
   };
 }
 
+async function fetchLocalFleetMiners(): Promise<FleetResponse> {
+  const response = await apiFetch("/api/fleet/miners");
+  if (!response.ok) {
+    throw new Error(await response.text());
+  }
+  return assertFleetResponse(await response.json());
+}
+
 export async function listFleetMiners(): Promise<FleetResponse> {
-  try {
-    const response = await apiFetch("/api/fleet/miners");
-    if (!response.ok) {
-      throw new Error(await response.text());
+  // Controller-first (E4 §3.4 / D7): when an operator configured a fleet
+  // controller base URL, its inventory wins. On ANY controller failure the
+  // path degrades to the pre-controller behavior (same-origin endpoint, then
+  // the honest api_unavailable wrapper) — a down controller never blanks the
+  // page, and a device without a controller is byte-for-byte on the old path.
+  const controllerBase = getFleetControllerBase();
+  if (controllerBase) {
+    try {
+      return await fetchControllerFleetMiners(controllerBase);
+    } catch {
+      // fall through to the same-origin path
     }
-    return assertFleetResponse(await response.json());
+  }
+  try {
+    return await fetchLocalFleetMiners();
   } catch (err) {
     const message = err instanceof Error && err.message.trim()
       ? err.message
@@ -178,6 +209,14 @@ export async function listFleetMiners(): Promise<FleetResponse> {
 }
 
 export async function getFleetPoolStats(): Promise<FleetPoolStatsResponse | null> {
+  const controllerBase = getFleetControllerBase();
+  if (controllerBase) {
+    try {
+      return await fetchControllerPoolStats(controllerBase);
+    } catch {
+      // fall through to the same-origin path
+    }
+  }
   try {
     const response = await apiFetch("/api/fleet/pool-stats");
     if (!response.ok) return null;
@@ -190,6 +229,33 @@ export async function getFleetPoolStats(): Promise<FleetPoolStatsResponse | null
     return null;
   }
 }
+
+/**
+ * Rollout + posture snapshot from the configured fleet controller's
+ * `/metrics` (ring phases, halt campaigns, egress posture counters).
+ *
+ * Three-way result, deliberately not collapsed into null:
+ *  - `null`            -> no controller configured (rollout panel hidden)
+ *  - `'unavailable'`   -> controller configured but /metrics failed (panel
+ *                         shows the honest "unknown, not healthy" state)
+ *  - snapshot          -> parsed ring phases
+ */
+export async function getFleetRolloutState(): Promise<FleetControllerSnapshot | 'unavailable' | null> {
+  const controllerBase = getFleetControllerBase();
+  if (!controllerBase) return null;
+  try {
+    return await fetchControllerSnapshot(controllerBase);
+  } catch {
+    return 'unavailable';
+  }
+}
+
+export { getFleetControllerBase, setFleetControllerBase } from "./fleetController";
+export type {
+  FleetControllerSnapshot,
+  FleetRolloutPhase,
+  FleetRolloutRing,
+} from "./fleetController";
 
 async function parseIdentifyResponse(response: Response): Promise<SystemIdentifyResponse> {
   if (!response.ok) {

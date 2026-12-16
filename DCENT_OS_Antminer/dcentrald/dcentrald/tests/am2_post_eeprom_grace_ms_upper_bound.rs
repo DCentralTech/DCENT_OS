@@ -42,7 +42,7 @@ fn clamp_error_message_cites_default_and_ceiling() {
             && validate_block.contains("10_000"),
         "clamp error must name the field + cite the 10_000 ms ceiling"
     );
-    // The doc reference for the operator/agent who hits this bail.
+    // The doc reference for the operator/maintainer who hits this bail.
     assert!(
         validate_block.contains("CE-architecture-review.md") || validate_block.contains("CE §5"),
         "clamp error must cite the originating review doc (CE §5)"

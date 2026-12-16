@@ -3072,13 +3072,8 @@ EXTRA_ARGS=""
 if [ "$PLATFORM_FAMILY" = "amlogic" ]; then
     EXTRA_ARGS="--serial-mining"
 fi
-if [ "$PLATFORM_FAMILY" = "am2" ]; then
-    # am2 (S19j Pro / S17 / S19 / T17 / T19) requires the hybrid serial-init +
-    # FPGA work-dispatch path. main.rs auto-detects this from /etc/bos_platform,
-    # but passing the flag explicitly is belt-and-suspenders in case the
-    # platform file is unreadable on degraded boots.
-    EXTRA_ARGS="--s19j-hybrid"
-fi
+# AM2 engine selection belongs to the daemon's board-bound runtime admission.
+# A shared carrier identity must not force the BM1362 S19j protocol on S17/T17.
 
 launch_authorized="$REMOTE_RUN_DIR/runtime-launch.authorized"
 launch_starting="$REMOTE_RUN_DIR/runtime-launch.starting"

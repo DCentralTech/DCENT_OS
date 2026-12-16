@@ -585,8 +585,9 @@ pub fn admit_voltage_rail_op(
 
     if matches!(adapter, VoltageRailAdapterKind::ExternalDacNoPic) && op.is_energizing() {
         return Err(unsupported_voltage_path(
-            "VoltageRail ExternalDacNoPic energize not implemented: \
-             TAS5782M / kernel-DAC path has no VoltageRail adapter yet \
+            "VoltageRail ExternalDacNoPic energize not supported on generic ChipDriver path: \
+             modern Amlogic NoPic rail voltage is owned by the APW12/APW17 GPIO PSU controller \
+             (GPIO476/477 @0x10 + GPIO437), not a generic I2C DAC \
              (do not map to Ok(()) — ADR-0010 P1-2)",
         ));
     }
@@ -781,47 +782,45 @@ impl VoltageRail for UnsupportedExternalDacRail {
 }
 
 // ---------------------------------------------------------------------------
-// TAS5782M ExternalDac (S21 NoPic) — evidence-backed constants + EXPERIMENTAL rail
+// Legacy ExternalDac stub (Tas5782mVoltageRail) — fail-closed NoPic sentinel
 // ---------------------------------------------------------------------------
 
-/// S21 NoPic TAS5782M I²C addresses (chain A/B/C class; Bible + platform config).
-///
-/// Evidence: `HARDWARE_REFERENCE.md`,
-/// `platform/config.rs` S21 NoPic DTB notes (i2c-0 0x49/0x4A/0x4B).
+/// Legacy Amlogic DTB audio-DAC / NoPic placeholder I²C addresses retained for
+/// fail-closed API compatibility. Real S21/S19k/S19XP rail voltage is controlled
+/// by the APW12/APW17 PSU controller over bit-banged GPIO476/477 at I²C 0x10,
+/// NOT via a TAS5782M audio DAC.
 pub const TAS5782M_I2C_ADDRS: [u8; 3] = [0x49, 0x4A, 0x4B];
 
-/// Whether an I²C 7-bit address is a known TAS5782M voltage DAC slot.
+/// Whether an I²C 7-bit address matches the legacy fail-closed NoPic stub set.
 pub const fn is_tas5782m_i2c_addr(addr: u8) -> bool {
     matches!(addr, 0x49..=0x4B)
 }
 
-/// EXPERIMENTAL TAS5782M VoltageRail — **userland write path not RE'd**.
+/// Fail-closed legacy NoPic `VoltageRail` stub (retained for API compatibility).
 ///
-/// On S21 NoPic, platform notes state voltage is **kernel DTB-managed**. This
-/// type encodes known topology (addresses) and fail-closed mutation so engines
-/// can construct ExternalDac adapters without inventing I2C register writes.
-/// Disable is a no-op Ok (safe-off scaffolding); set/enable remain Unsupported.
-///
-/// Maturity: **EXPERIMENTAL** (topology) / **NOT IMPLEMENTED** (wire set_mv).
-/// Safety: never GPIO-reset NoPic.
+/// Modern Amlogic NoPic miners (S21 / S21 Pro / S21 XP / S19 XP / S19j XP /
+/// S19k) regulate rail voltage through `dcentrald-hal`'s APW12/APW17 GPIO PSU
+/// controller (GPIO476/477 @0x10 + GPIO437), NOT via a TAS5782M audio DAC.
+/// This type remains fail-closed (`set_mv`/`enable` always return `Unsupported`)
+/// so generic `ChipDriver` callers cannot invent I²C register writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tas5782mVoltageRail {
-    /// I²C 7-bit address for this rail instance (must be in [`TAS5782M_I2C_ADDRS`]).
+    /// I²C 7-bit address for this fail-closed stub (must be in [`TAS5782M_I2C_ADDRS`]).
     pub i2c_addr: u8,
 }
 
 impl Tas5782mVoltageRail {
-    /// Construct only for known TAS addresses; refuse unknown (fail-closed).
+    /// Construct only for the legacy stub address set; refuse unknown (fail-closed).
     pub fn try_new(i2c_addr: u8) -> Result<Self, VoltageRailError> {
         if !is_tas5782m_i2c_addr(i2c_addr) {
             return Err(unsupported_voltage_path(format!(
-                "TAS5782M VoltageRail refuse: i2c_addr=0x{i2c_addr:02X} not in {{0x49,0x4A,0x4B}}"
+                "NoPic ExternalDac stub refuse: i2c_addr=0x{i2c_addr:02X} not in {{0x49,0x4A,0x4B}}"
             )));
         }
         Ok(Self { i2c_addr })
     }
 
-    /// All known chain DAC addresses (host-safe inventory).
+    /// Legacy stub addresses (host-safe inventory).
     pub fn known_addrs() -> &'static [u8] {
         &TAS5782M_I2C_ADDRS
     }
@@ -836,8 +835,8 @@ impl VoltageRail for Tas5782mVoltageRail {
             VoltageRailOp::SetMv,
         )?;
         Err(unsupported_voltage_path(format!(
-            "TAS5782M@0x{:02X} set_mv not implemented: S21 NoPic voltage is kernel/DTB-managed; \
-             userland I2C DAC write sequence not RE'd offline (do not invent registers)",
+            "NoPic ExternalDac@0x{:02X} set_mv refused: Amlogic NoPic rail voltage is owned by \
+             the APW12/APW17 PSU controller (GPIO476/477 @0x10), not a board I2C DAC",
             self.i2c_addr
         )))
     }
@@ -850,8 +849,8 @@ impl VoltageRail for Tas5782mVoltageRail {
             VoltageRailOp::Enable,
         )?;
         Err(unsupported_voltage_path(format!(
-            "TAS5782M@0x{:02X} enable not implemented: kernel-managed DAC; \
-             never GPIO-reset NoPic to 'wake' the rail",
+            "NoPic ExternalDac@0x{:02X} enable refused: use the APW12/APW17 PSU controller \
+             (GPIO476/477 @0x10 + GPIO437); never GPIO-reset NoPic to 'wake' the rail",
             self.i2c_addr
         )))
     }
@@ -1086,11 +1085,16 @@ mod tests {
             assert_eq!(p.chips_per_chain(), count);
             let card = p.polarity_card();
             assert!(card.starts_with(target));
-            if target == "am3-t21" || target == "amlogic-s21plus" {
+            if target == "amlogic-s21plus" {
+                // Still single-vendor (Braiins r13 only): the honest
+                // undriven card, no levels.
                 assert!(card.contains("undriven"));
                 assert!(!card.contains("ON=0"));
                 assert!(!card.contains("ON=1"));
             } else {
+                // am3-t21 joined the qualified set 2026-10-12 (ghidra-quad
+                // lane: VNish T21 1.2.7 cgminer dispatch trace completed the
+                // second vendor half, raw0=ON/raw1=OFF agreeing with Braiins).
                 assert!(card.contains("ON=0 OFF=1"));
             }
         }
@@ -1516,43 +1520,56 @@ mod tests {
                 "daemon.rs thermal path must wire `{needle}` (P1-6)"
             );
         }
-        // Both emergency arms must plan SafetyAction (not only ad-hoc fan set).
-        let em_idx = src
-            .find("ThermalAction::EmergencyShutdown =>")
-            .expect("EmergencyShutdown arm");
-        let em_slice = &src[em_idx..em_idx.saturating_add(2500).min(src.len())];
+        // Both terminal arms plan SafetyAction through the shared
+        // orchestration helper (as_safety_action + apply_safety_action live
+        // in orchestrate_terminal_thermal_generation since the terminal
+        // thermal generation refactor); the arms must delegate to it.
+        let action_match = src.split("match action {")
+            .find(|body| body.trim_start().starts_with("ThermalAction::SetFanPwm(pwm) =>"))
+            .expect("daemon hardware action match");
+        let (ordinary, terminal) = action_match.split_once("ThermalAction::EmergencyShutdown =>")
+            .expect("EmergencyShutdown after ordinary arms");
+        let (emergency, remaining) = terminal.split_once("ThermalAction::FanFailure =>")
+            .expect("FanFailure after EmergencyShutdown");
+        let fan = remaining.split_once("ThermalAction::RestartInit =>")
+            .expect("RestartInit after FanFailure").0;
+        for (name, arm) in [("EmergencyShutdown", emergency), ("FanFailure", fan)] {
+            assert!(
+                arm.contains("orchestrate_terminal_thermal_generation("),
+                "{name} arm must delegate to the SafetyAction-planning orchestration"
+            );
+        }
+        let orchestration = src
+            .split_once("async fn orchestrate_terminal_thermal_generation<")
+            .expect("terminal thermal orchestration helper")
+            .1
+            .split_once("fn mark_thermal_emergency_active(")
+            .expect("orchestration helper boundary")
+            .0;
         assert!(
-            em_slice.contains("as_safety_action") && em_slice.contains("apply_safety_action"),
-            "EmergencyShutdown arm must call as_safety_action + apply_safety_action"
-        );
-        let ff_idx = src
-            .find("ThermalAction::FanFailure =>")
-            .expect("FanFailure arm");
-        let ff_slice = &src[ff_idx..ff_idx.saturating_add(2500).min(src.len())];
-        assert!(
-            ff_slice.contains("as_safety_action") && ff_slice.contains("apply_safety_action"),
-            "FanFailure arm must call as_safety_action + apply_safety_action"
+            orchestration.contains("as_safety_action")
+                && orchestration.contains("apply_safety_action"),
+            "the terminal thermal orchestration must call as_safety_action + apply_safety_action"
         );
         // FanOnly arms — match exact match-arm openers (not earlier pattern matches).
-        let set_idx = src
-            .find("ThermalAction::SetFanPwm(pwm) =>")
-            .expect("SetFanPwm arm");
-        let thr_idx = src
+        let set_idx = action_match.find("ThermalAction::SetFanPwm(pwm) =>").unwrap();
+        let thr_idx = action_match
             .find("ThermalAction::ThrottleAndFan { pwm, freq_reduction_pct } =>")
-            .expect("ThrottleAndFan arm");
-        let em_arm_idx = src
-            .find("ThermalAction::EmergencyShutdown =>")
-            .expect("EmergencyShutdown match arm");
+            .unwrap();
+        let em_arm_idx = ordinary.len();
         assert!(
             set_idx < thr_idx && thr_idx < em_arm_idx,
             "expected arm order SetFanPwm < ThrottleAndFan < EmergencyShutdown"
         );
-        let set_slice = &src[set_idx..thr_idx];
+        let ordinary = ordinary.trim_start().strip_prefix("ThermalAction::SetFanPwm(pwm) =>")
+            .expect("SetFanPwm before throttle and emergency");
+        let (set_slice, thr_slice) = ordinary
+            .split_once("ThermalAction::ThrottleAndFan { pwm, freq_reduction_pct } =>")
+            .expect("ThrottleAndFan between SetFanPwm and EmergencyShutdown");
         assert!(
             set_slice.contains("as_safety_action") && set_slice.contains("apply_safety_action"),
             "SetFanPwm arm must call as_safety_action + apply_safety_action"
         );
-        let thr_slice = &src[thr_idx..em_arm_idx];
         assert!(
             thr_slice.contains("as_safety_action") && thr_slice.contains("apply_safety_action"),
             "ThrottleAndFan arm must call as_safety_action + apply_safety_action"
@@ -1905,14 +1922,43 @@ mod tests {
         for needle in [
             "Pic0x89VoltageRail",
             "safe_off_voltage_rail",
-            "apply_safety_action",
-            "home_thermal_hard_stop_action",
         ] {
             assert!(
                 serial.contains(needle),
                 "serial_mining.rs must wire `{needle}`"
             );
         }
+
+        let hot = serial.split_once("_ = thermal_timer.tick(), if amlogic_fan.is_some()")
+            .unwrap().1.split_once(".filter(|temp| *temp >= dangerous_celsius)").unwrap().1;
+        let (before_handoff, _) = hot.split_once("cooling_continuation = Some(").unwrap();
+        let revoke = before_handoff.find("serial_revoke_and_stop_watchdog_feed(").unwrap();
+        let cut = before_handoff.find("match checked_nopic_emergency_safe_off_blocking(").unwrap();
+        let receipt = before_handoff
+            .find("Ok(receipt) => early_safe_off_receipt = Some(receipt)")
+            .expect("retain checked cutoff receipt");
+        let stop = before_handoff.find("break;").unwrap();
+        assert!(revoke < cut && cut < receipt && receipt < stop);
+        assert!(!before_handoff.contains("io.poll(") && !before_handoff.contains("io.submit("));
+        let teardown = serial.split_once("\"NoPic operator-stop first-stage safe-off\"").unwrap().1
+            .split_once("exact_cutoff_timing_result =").unwrap().0;
+        let (check, after_cut) = teardown.split_once("if let (Some(io), Ok(timed))").unwrap();
+        assert!(check.contains("guard.first_stage_safe_off()"));
+        let (caps, result) = after_cut
+            .split_once("io.try_quiet_after_checked_cut(&timed.value,")
+            .expect("same-owner quiet request");
+        assert!(caps.contains("first_stage_result.as_ref()"));
+        assert!(caps.contains("serial_live_night_fan_pwm("));
+        assert!(caps.contains("effective_fan_max_pwm") && caps.contains("&home_night_fan_rx"));
+        assert!(result.contains("Ok(None)") && result.contains("Err(error)"));
+        let fan_io = std::fs::read_to_string(root.join("dcentrald/src/serial_fan_io.rs")).unwrap();
+        let quiet = fan_io.split_once("pub fn try_quiet_after_checked_cut(").unwrap().1
+            .split_once("pub fn close_ordinary(").unwrap().0;
+        assert!(quiet.contains("&super::NoPicEmergencyCutReceipt"));
+        assert!(quiet.contains("!self.idle()") && quiet.contains("return Ok(None)"));
+        assert!(quiet.contains("submit_until("));
+        assert!(quiet.contains("Operation::QuietAfterCheckedCut(pwm)"));
+        assert!(fan_io.contains("ensure!(pwm <= dcentrald_hal::fan::PWM_SAFETY_MAX"));
 
         let daemon = std::fs::read_to_string(root.join("dcentrald/src/daemon.rs")).expect("daemon");
         assert!(

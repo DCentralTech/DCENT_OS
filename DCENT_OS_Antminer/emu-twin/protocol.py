@@ -434,10 +434,13 @@ class JobFields:
     merkle_root: bytes   # 32 B, internal byte order (un-reversed)
     prev_block_hash: bytes  # 32 B, internal byte order (un-reversed)
     version: int         # LE on the wire
+    job_length: int = JOB_LEN_BYTE_PROVEN
 
     def __post_init__(self) -> None:
         if len(self.merkle_root) != 32 or len(self.prev_block_hash) != 32:
             raise ProtocolError("merkle_root/prev_block_hash must be 32 bytes")
+        if self.job_length not in JOB_LEN_ACCEPTED:
+            raise ProtocolError("unproven job length byte")
 
     def header_prefix(self, version_bits: int = 0) -> bytes:
         """First 76 header bytes (everything but the nonce), internal order.
@@ -479,7 +482,7 @@ def build_job_frame(fields: JobFields) -> bytes:
     frame = bytearray(JOB_FRAME_WIRE_BYTES)
     frame[0:2] = CMD_PREAMBLE
     frame[2] = HDR_JOB_WRITE
-    frame[3] = JOB_LEN_BYTE_PROVEN
+    frame[3] = fields.job_length
     frame[4:86] = payload
     csum = crc16(bytes(frame[2:86]))
     frame[86] = (csum >> 8) & 0xFF
@@ -517,6 +520,7 @@ def parse_job_frame(buf: bytes) -> JobFields:
         merkle_root=_reverse_32bit_words(payload[14:46]),
         prev_block_hash=_reverse_32bit_words(payload[46:78]),
         version=struct.unpack("<I", payload[78:82])[0],
+        job_length=buf[3],
     )
 
 
@@ -561,22 +565,36 @@ def build_nonce_response(
     version_bits: int = 0,
     midstate_idx: int = 0,
     small_core: int = 0,
+    job_length: int = JOB_LEN_BYTE_PROVEN,
 ) -> bytes:
     """Build the 11-byte BM1362 serial nonce frame.
 
     Layout per `am3_bb_mining.rs` module doc + `uart_transport.rs
     parse_bm1362_serial_nonce`:
       [AA 55][nonce LE(4)][midstate_idx][result][vbits BE(2)][flags]
-    result = job_id bits [6:3] in the high nibble | small core in the low
-    nibble; flags = 0x80 (job-response) | response_crc5(payload) in 4:0.
+    The local 0x56 model echoes bits [6:3] in the result's high nibble.
+    Captured factory 0x36 jobs echo bits [7:3] in place.
     """
-    result = (((job_id >> 3) & 0x0F) << 4) | (small_core & 0x0F)
+    factory = job_length == JOB_LEN_BYTE_S19K_T1
+    # Six hash-linked stock BM1362 pairs in mining_kat_vectors.json preserve
+    # bits 7:3, including bit 7 on jobs 0x80..0xe0.
+    result = ((job_id & 0xf8) | (small_core & 7) if factory else
+              (((job_id >> 3) & 0x0F) << 4) | (small_core & 0x0F))
     payload = (
         struct.pack("<I", nonce & 0xFFFFFFFF)
         + bytes([midstate_idx & 0xFF, result & 0xFF])
         + struct.pack(">H", version_bits & 0xFFFF)
     )
-    flags = NONCE_FLAGS_JOB_RESPONSE | (response_crc5(payload) & 0x1F)
+    if factory:
+        # Clock the three flag bits into the stock full-body CRC. Appending
+        # the resulting five bits makes crc5(payload + trailer) zero.
+        remainder = crc5(payload)
+        for bit in (1, 0, 0):
+            feedback = (remainder >> 4) ^ bit
+            remainder = ((remainder << 1) & 31) ^ (5 if feedback else 0)
+    else:
+        remainder = response_crc5(payload)
+    flags = NONCE_FLAGS_JOB_RESPONSE | remainder
     return RESP_PREAMBLE + payload + bytes([flags])
 
 
@@ -604,7 +622,7 @@ class NonceResponse:
         )
 
 
-def parse_nonce_response(buf: bytes) -> NonceResponse:
+def parse_nonce_response(buf: bytes, job_length: int = JOB_LEN_BYTE_PROVEN) -> NonceResponse:
     """Parse an 11-byte BM1362 serial nonce frame.
 
     Validates preamble and length only — the proven daemon path does not
@@ -618,9 +636,9 @@ def parse_nonce_response(buf: bytes) -> NonceResponse:
     id_byte = b[5]
     return NonceResponse(
         nonce=struct.unpack("<I", b[0:4])[0],
-        job_id=(id_byte & 0xF0) >> 1,
+        job_id=id_byte & 0xf8 if job_length == JOB_LEN_BYTE_S19K_T1 else (id_byte & 0xF0) >> 1,
         result_byte=id_byte,
-        small_core=id_byte & 0x0F,
+        small_core=id_byte & (7 if job_length == JOB_LEN_BYTE_S19K_T1 else 0x0F),
         midstate_idx=b[4],
         version_bits_raw=struct.unpack(">H", b[6:8])[0],
         flags=b[8],

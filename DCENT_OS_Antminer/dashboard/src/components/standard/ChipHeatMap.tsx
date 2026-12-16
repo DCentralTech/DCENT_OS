@@ -36,7 +36,7 @@ import {
  */
 export type ChipCellState = 'idle' | 'active' | 'warm' | 'hot' | 'error';
 
-type ColorMode = 'freq' | 'temp' | 'health' | 'errors';
+type ColorMode = 'freq' | 'temp' | 'voltage' | 'health' | 'errors';
 
 export function chipLivenessPulseOrdinals(presentChips: number, pulse: number): number[] {
   if (presentChips <= 0) return [];
@@ -60,8 +60,12 @@ export function chipLivenessPulseOrdinals(presentChips: number, pulse: number): 
 // inventing a number.
 interface ChipCell {
   index: number;
+  address: number;
+  domain: number;
+  domainMv: number;
   freq: number;        // frequency_mhz
-  temp: number | null; // die_temp_c (null = not yet exposed by firmware)
+  temp: number | null; // die_temp_c (null = absent from firmware telemetry)
+  nonces: number;
   errors: number;      // crc_errors
   health_score: number;
   grade: string;
@@ -113,6 +117,12 @@ function chipColor(mode: ColorMode, chip: ChipCell): string {
     if (chip.temp < 70) return '#F97316';
     return '#EF4444';
   }
+  if (mode === 'voltage') {
+    if (!chip.present || chip.domainMv <= 0) return '#333';
+    // Color voltage domains distinctly along cyan -> amber -> ember spectrum
+    const palette = ['#22D3EE', '#38BDF8', '#22C55E', '#FAA500', '#FA6700', '#A855F7'];
+    return palette[chip.domain % palette.length];
+  }
   // errors
   if (chip.errors === 0) return '#22C55E';
   if (chip.errors < 3) return '#EAB308';
@@ -126,7 +136,9 @@ interface ChipHeatMapProps {
 
 export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
   const chains = useMinerStore(s => s.status?.chains ?? []);
+  const setCurrentPage = useMinerStore(s => s.setCurrentPage);
   const [colorMode, setColorMode] = useState<ColorMode>('freq');
+  const [groupByDomain, setGroupByDomain] = useState(false);
   const [hoveredChip, setHoveredChip] = useState<number | null>(null);
   const [expandedChip, setExpandedChip] = useState<number | null>(null);
   // Chain-level liveness pulse. The daemon does not expose per-chip nonce
@@ -172,6 +184,12 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
           setGridCols(null);
           return;
         }
+        const domainCols = snapChain?.chipmap?.columns && snapChain.chipmap.columns > 0
+          ? snapChain.chipmap.columns
+          : 9;
+        const chainRailMv = chains[chainIndex]?.voltage_mv ?? 0;
+        const domainCount = Math.max(1, Math.ceil(rawCells.length / domainCols));
+        const perDomainMv = chainRailMv > 0 ? Math.round(chainRailMv / domainCount) : 0;
         const projected: ChipCell[] = rawCells
           .slice()
           .sort((a, b) => a.index - b.index)
@@ -193,8 +211,12 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
             const useAutotuner = autotunerChip !== null && autotunerTone !== null && autotunerTone !== 'no-data';
             return {
               index: c.index,
+              address: c.address,
+              domain: Math.floor(c.index / domainCols),
+              domainMv: perDomainMv,
               freq: c.frequency_mhz,
               temp: c.die_temp_c ?? null,
+              nonces: c.nonce_count ?? 0,
               errors: c.crc_errors,
               health_score: c.health_score,
               grade: c.grade,
@@ -302,9 +324,9 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
 
   const tempLabel = (t: number | null) => (t == null ? 'n/a' : `${t.toFixed(1)}C`);
 
-  const legendLbl = colorMode === 'freq' ? 'MHz' : colorMode === 'temp' ? '°C' : 'errors';
-  const legendMin = colorMode === 'freq' ? '200' : colorMode === 'temp' ? '45' : '0';
-  const legendMax = colorMode === 'freq' ? '700+' : colorMode === 'temp' ? '75+' : '3+';
+  const legendLbl = colorMode === 'freq' ? 'MHz' : colorMode === 'temp' ? '°C' : colorMode === 'voltage' ? 'Domain' : 'errors';
+  const legendMin = colorMode === 'freq' ? '200' : colorMode === 'temp' ? '45' : colorMode === 'voltage' ? 'D0' : '0';
+  const legendMax = colorMode === 'freq' ? '700+' : colorMode === 'temp' ? '75+' : colorMode === 'voltage' ? `D${Math.max(0, Math.ceil(totalChips / cols) - 1)}` : '3+';
 
   // Per-chip die temp is null until firmware exposes it. Surface that honestly
   // when the operator selects the temperature color mode.
@@ -327,8 +349,8 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
           background: 'rgba(217, 119, 6, 0.06)',
           borderRadius: 'var(--radius-sm)',
         }}>
-          <span style={{ marginRight: 4 }}>&#9432;</span>
-          Per-chip die temperature is not yet reported by this firmware. Cells are
+          <span style={{ marginRight: 6, fontWeight: 700 }}>GRADE FALLBACK (NO PER-DIE SENSOR):</span>
+          Per-chip die temperature is omitted by this hardware. Cells are
           colored by per-chip health grade instead — no temperature is estimated.
         </div>
       )}
@@ -364,7 +386,7 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
             role="group"
             aria-label={`Chain ${chainId} chip map color mode`}
           >
-            {(['freq', 'temp', 'health', 'errors'] as ColorMode[]).map(mode => (
+            {(['freq', 'temp', 'voltage', 'health', 'errors'] as ColorMode[]).map(mode => (
               <button
                 key={mode}
                 type="button"
@@ -375,13 +397,24 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
                   ? 'Color chips by frequency'
                   : mode === 'temp'
                     ? 'Color chips by temperature'
-                    : mode === 'health'
-                      ? 'Color chips by health grade'
-                      : 'Color chips by hardware errors'}
+                    : mode === 'voltage'
+                      ? 'Color chips by voltage domain'
+                      : mode === 'health'
+                        ? 'Color chips by health grade'
+                        : 'Color chips by hardware errors'}
               >
-                {mode === 'freq' ? 'Frequency' : mode === 'temp' ? 'Temperature' : mode === 'health' ? 'Health' : 'Errors'}
+                {mode === 'freq' ? 'Freq' : mode === 'temp' ? 'Temp' : mode === 'voltage' ? 'Voltage' : mode === 'health' ? 'Health' : 'Errors'}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => setGroupByDomain(v => !v)}
+              className={`chipmap-mode-btn time-tab ${groupByDomain ? 'active' : ''}`}
+              aria-pressed={groupByDomain}
+              aria-label="Toggle voltage domain banding"
+            >
+              Domains
+            </button>
           </div>
         </div>
       </div>
@@ -401,6 +434,7 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
           const isHealthy = !isMissing && (
             (colorMode === 'freq' && chip.freq > 0) ||
             (colorMode === 'temp' && (chip.temp == null ? chip.health_score >= 0.7 : (chip.temp > 0 && chip.temp < 65))) ||
+            (colorMode === 'voltage' && chip.present) ||
             (colorMode === 'health' && chip.healthTone === 'healthy') ||
             (colorMode === 'errors' && chip.errors === 0)
           );
@@ -424,9 +458,11 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
             ? (chip.freq > 0 ? chip.freq : 'off')
             : colorMode === 'temp'
               ? (chip.temp == null ? chip.grade : (chip.temp > 0 ? chip.temp.toFixed(0) : 'off'))
-              : colorMode === 'health'
-                ? (chip.healthTone === 'no-data' ? 'n/d' : formatHealthPercent(chip.autotunerHealth?.health_score ?? chip.health_score))
-              : String(chip.errors);
+              : colorMode === 'voltage'
+                ? `D${chip.domain}`
+                : colorMode === 'health'
+                  ? (chip.healthTone === 'no-data' ? 'n/d' : formatHealthPercent(chip.autotunerHealth?.health_score ?? chip.health_score))
+                  : String(chip.errors);
           const healthScoreLabel = formatHealthPercent(chip.autotunerHealth?.health_score ?? chip.health_score);
           const healthLabel = CHIP_HEALTH_LABELS[chip.healthTone].toLowerCase();
           const sourceLabel = chipHealthSourceLabel(chip.healthSource);
@@ -498,57 +534,92 @@ export function ChipHeatMap({ chainIndex, chainId }: ChipHeatMapProps) {
         </div>
       )}
 
-      {/* Expanded chip detail */}
-      {expandedData && (
-        <div id={expandedPanelId} className="ds-chip-detail-panel" style={{
-          marginTop: 8, padding: 12,
-          background: 'var(--card-bg)', borderRadius: 'var(--radius-sm)',
-          border: '1px solid var(--accent)',
-          fontSize: '0.8rem',
-          fontVariantNumeric: 'tabular-nums',
-        }}>
-          <div style={{
-            fontWeight: 700, color: 'var(--accent)',
-            fontFamily: "var(--font-heading)",
-            marginBottom: 8,
-          }}>
-            Estimated Details - Chip {expandedData.index} (grade {expandedData.grade})
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8 }}>
-            <div>
-              <div style={{ fontSize: '0.65rem', color: 'var(--text-dim)', marginBottom: 2 }}>Frequency</div>
-              <div style={{ fontFamily: "'JetBrains Mono', monospace", fontWeight: 700 }}>
-                {expandedData.freq} MHz
+      {/* Voltage-Domain Summary Bands when Domains toggle is active */}
+      {groupByDomain && (
+        <div className="die-domain-groups" style={{ marginTop: 10 }} data-testid="die-domain-bands">
+          {Array.from({ length: Math.ceil(chipData.length / cols) }, (_, d) => {
+            const band = chipData.slice(d * cols, (d + 1) * cols);
+            const bandPresent = band.filter(c => c.present).length;
+            const bandAvgFreq = bandPresent > 0
+              ? Math.round(band.reduce((s, c) => s + (c.present ? c.freq : 0), 0) / bandPresent)
+              : 0;
+            const bandErr = band.reduce((s, c) => s + c.errors, 0);
+            const railSplitMv = band[0]?.domainMv ?? 0;
+            return (
+              <div key={d} className="die-domain-band">
+                <div className="die-domain-head">
+                  <span>DOMAIN #{d} (chips {band[0]?.index ?? 0}..{band[band.length - 1]?.index ?? 0})</span>
+                  <span>
+                    {bandPresent}/{band.length} live · {bandAvgFreq} MHz
+                    {railSplitMv > 0 ? ` · ~${(railSplitMv / 1000).toFixed(2)}V/dom` : ''}
+                    {bandErr > 0 ? ` · ${bandErr} CRC err` : ''}
+                  </span>
+                </div>
               </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Interactive Die Inspector Drawer */}
+      {expandedData && (
+        <div id={expandedPanelId} className="ds-chip-detail-panel die-inspector-drawer" data-testid="die-inspector-drawer">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ fontWeight: 800, color: 'var(--accent)', fontFamily: 'var(--font-mono)' }}>
+              DIE INSPECTOR — CHIP #{expandedData.index.toString().padStart(2, '0')} · ADDR 0x{expandedData.address.toString(16).toUpperCase().padStart(2, '0')} · DOMAIN #{expandedData.domain} · GRADE {expandedData.grade}
             </div>
-            <div>
-              <div style={{ fontSize: '0.65rem', color: 'var(--text-dim)', marginBottom: 2 }}>Die Temp</div>
-              <div style={{
-                fontFamily: "'JetBrains Mono', monospace", fontWeight: 700,
-                color: expandedData.temp == null ? 'var(--text-dim)' : expandedData.temp >= 65 ? 'var(--red)' : expandedData.temp >= 55 ? 'var(--yellow)' : 'var(--green)',
-              }}>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: '4px 9px', fontSize: '.68rem' }}
+                onClick={() => setCurrentPage('tuning')}
+              >
+                Per-Chip Override →
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: '4px 9px', fontSize: '.68rem' }}
+                onClick={() => setExpandedChip(null)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+          <div className="die-inspector-grid">
+            <div className="die-inspector-kv">
+              <div className="die-inspector-k">Frequency</div>
+              <div className="die-inspector-v">{expandedData.freq} MHz</div>
+            </div>
+            <div className="die-inspector-kv">
+              <div className="die-inspector-k">Die Temp</div>
+              <div className="die-inspector-v" style={{ color: expandedData.temp == null ? 'var(--fg-dim)' : expandedData.temp >= 65 ? 'var(--red)' : expandedData.temp >= 55 ? 'var(--yellow)' : 'var(--green)' }}>
                 {tempLabel(expandedData.temp)}
               </div>
             </div>
-            <div>
-              <div style={{ fontSize: '0.65rem', color: 'var(--text-dim)', marginBottom: 2 }}>HW Errors</div>
-              <div style={{
-                fontFamily: "'JetBrains Mono', monospace", fontWeight: 700,
-                color: expandedData.errors > 0 ? 'var(--red)' : 'var(--green)',
-              }}>
-                {expandedData.errors}
+            <div className="die-inspector-kv">
+              <div className="die-inspector-k">Voltage Domain</div>
+              <div className="die-inspector-v">
+                D{expandedData.domain}{expandedData.domainMv > 0 ? ` (~${(expandedData.domainMv / 1000).toFixed(2)} V)` : ''}
               </div>
             </div>
-            <div>
-              <div style={{ fontSize: '0.65rem', color: 'var(--text-dim)', marginBottom: 2 }}>Health</div>
-              <div style={{
-                fontFamily: "'JetBrains Mono', monospace", fontWeight: 700,
-                color: CHIP_HEALTH_COLORS[expandedData.healthTone],
-              }}>
+            <div className="die-inspector-kv">
+              <div className="die-inspector-k">CRC Errors / Nonces</div>
+              <div className="die-inspector-v" style={{ color: expandedData.errors > 0 ? 'var(--red)' : 'var(--green)' }}>
+                {expandedData.errors} err · {expandedData.nonces.toLocaleString()}
+              </div>
+            </div>
+            <div className="die-inspector-kv">
+              <div className="die-inspector-k">Health ({chipHealthSourceLabel(expandedData.healthSource)})</div>
+              <div className="die-inspector-v" style={{ color: CHIP_HEALTH_COLORS[expandedData.healthTone] }}>
                 {formatHealthPercent(expandedData.autotunerHealth?.health_score ?? expandedData.health_score)}
               </div>
-              <div style={{ fontSize: '0.62rem', color: 'var(--text-dim)', marginTop: 2 }}>
-                {chipHealthSourceLabel(expandedData.healthSource)}
+            </div>
+            <div className="die-inspector-kv">
+              <div className="die-inspector-k">Autotuner Status</div>
+              <div className="die-inspector-v">
+                {expandedData.autotunerHealth?.status ?? (expandedData.present ? 'Responding' : 'Absent')}
               </div>
             </div>
           </div>

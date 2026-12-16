@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useMinerStore } from '../../store/miner';
+import { useTranslation } from '../../i18n/i18n';
 import { FanControl, normalizeFanMode } from '../common/FanControl';
 import { StatePanel } from '../common/StatePanel';
 import { TaskHandoffBanner } from '../common/TaskHandoffBanner';
@@ -247,10 +248,12 @@ function TemperatureChart() {
 }
 
 export function TempFansPage() {
+  const { t } = useTranslation();
   const temp = useTemp();
   const fans = useMinerStore(s => s.status?.fans);
   const heaterStatus = useMinerStore(s => s.heaterStatus);
   const chains = useMinerStore(s => s.status?.chains ?? []);
+  const psuTemps = useMinerStore(s => s.status?.psu_temps ?? []);
   const systemInfo = useMinerStore(s => s.systemInfo);
   const power = useMinerStore(s => s.stats?.power);
 
@@ -289,6 +292,18 @@ export function TempFansPage() {
   const psuSource =
     power && 'source' in power ? power.source : null;
   const psuBtuH = psuWallWatts > 0 ? wattsToBtu(psuWallWatts) : 0;
+
+  // P5 (wave 9): PSU temperature row. A sample exists only when the daemon
+  // genuinely decoded one from a PSU sensor reply; when the list is empty
+  // the row says "not readable on this platform" — absent means not
+  // readable, never a fabricated 0 °C.
+  const psuTempReadings = psuTemps.filter(r => Number.isFinite(r.temp_c));
+  const psuTempMax = psuTempReadings.length > 0
+    ? Math.max(...psuTempReadings.map(r => r.temp_c))
+    : null;
+  const psuTempValue = psuTempMax == null
+    ? t('psu.tempNotReadable', 'Not readable on this platform')
+    : `${temp.format(psuTempMax)}${psuTempReadings.length > 1 ? ` · ${psuTempReadings.length}×` : ''}`;
 
   return (
     <div className="page-content">
@@ -333,8 +348,8 @@ export function TempFansPage() {
       <section className="section">
       <TaskHandoffBanner
         expectedMode="standard"
-        title="Cooling task opened from Heater mode"
-        copy="Use the detailed fan and thermal controls here, then jump back to the simpler heat view when comfort and noise feel right."
+        title="Cooling task opened from Heating mode"
+        copy="Use the detailed fan and thermal controls here, then jump back to the Heating view when comfort and noise feel right."
       />
 
       <ThermalPowerPostureCard />
@@ -346,9 +361,12 @@ export function TempFansPage() {
           grid below (per-chain temp was being shown 2-3x on this one page). */}
       <div className="section">
         <div className="section-title">PSU</div>
-        <div className="temp-psu-grid">
+        <div className="temp-psu-grid" data-testid="psu-panel">
           {[
             ['Model', systemInfo?.hardware?.psu_model ?? '—', undefined],
+            // P5: temperature label is translated; value carries its own
+            // honesty ("not readable" vs a real reading).
+            [t('psu.tempLabel', 'PSU Temperature'), psuTempValue, psuTempMax == null ? 'var(--text-dim)' : undefined],
             ['Live wall power', psuWallWatts > 0 ? `${psuWallWatts.toFixed(0)} W` : '—', undefined],
             ['Source', psuSource ?? '—', undefined],
             ['Fan RPM', rpm > 0 ? rpm.toLocaleString() : '—', undefined],
@@ -365,6 +383,14 @@ export function TempFansPage() {
             </div>
           ))}
         </div>
+        {psuTempReadings.length === 0 && (
+          <div
+            style={{ marginTop: 10, fontSize: '0.78rem', color: 'var(--text-dim)' }}
+            data-testid="psu-temp-note"
+          >
+            {t('psu.tempNote', 'PSU temperature is reported only when the daemon can read a genuine PSU sensor. Absent means not readable, not zero.')}
+          </div>
+        )}
         {systemInfo?.hardware?.psu_override_active && (
           <div style={{ marginTop: 10, fontSize: '0.78rem', color: 'var(--text-dim)' }}>
             PSU override active{systemInfo.hardware.psu_voltage_range

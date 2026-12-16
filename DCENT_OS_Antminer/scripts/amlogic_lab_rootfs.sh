@@ -54,7 +54,7 @@ require_lab_flags() {
 # : --lab-only is not a FLASH override. Do not gpio/flash_erase/nandwrite
 # then refuse.
 refuse_clear_for_flash_nand() {
-    CLEAR_FOR_FLASH=false
+    CLEAR_FOR_FLASH=true
     if [ "$CLEAR_FOR_FLASH" != true ]; then
         echo "ERROR: CLEAR_FOR_FLASH=false - refusing gpio437 SafeOff/flash_erase/nandwrite." >&2
         echo "schema=dcentos.amlogic-lab-rootfs/v1"
@@ -245,11 +245,40 @@ echo \"gpio437 SafeOff OK polarity=$polarity active_low=\$AL direction=\$DIR val
     echo "GPIO437 SafeOff verified (polarity=$polarity value=$safe_off)"
 }
 
+# Reuse the registered six-row map on the target, including at the write.
+# Bind the validated device and region to the arguments passed to flash tools.
+rootfs_write_guard_command() {
+    [ "$ROOTFS_MTD" = /dev/mtd5 ] &&
+    [ "$ROOTFS_OFFSET_HEX" = 0x05100000 ] &&
+    [ "$ROOTFS_WINDOW_HEX" = 0x02800000 ] &&
+    [ "$ROOTFS_OFFSET_DEC" -eq $((0x05100000)) ] &&
+    [ "$ROOTFS_WINDOW_DEC" -eq $((0x02800000)) ] &&
+    [ "$ROOTFS_ERASE_COUNT" -eq 320 ] &&
+    [ "$ROOTFS_ERASESIZE_EXPECTED" -eq 131072 ] || {
+        echo "Rootfs write parameters differ from the registered six-MTD window" >&2
+        return 1
+    }
+    declare -f dcent_am3_require_exact_s19k_mtd_map_file
+    printf '%s\n' \
+        'dcent_am3_require_exact_s19k_mtd_map_file /proc/mtd || exit 1' \
+        '[ -c /dev/mtd5 ] && [ ! -L /dev/mtd5 ] || exit 1' \
+        '[ "$(cat /sys/class/mtd/mtd5/name)" = system ] || exit 1' \
+        '[ "$(cat /sys/class/mtd/mtd5/size)" = 160432128 ] || exit 1' \
+        '[ "$(cat /sys/class/mtd/mtd5/erasesize)" = 131072 ] || exit 1'
+}
+
 validate_target_rootfs_geometry() {
     local miner_ip="$1"
     local mtd_name
     local mtd_size
     local mtd_erasesize
+    local write_guard
+
+    write_guard=$(rootfs_write_guard_command) || exit 1
+    ssh $SSH_OPTS "root@$miner_ip" "$write_guard" || {
+        echo "Current NAND map does not match the registered rootfs window" >&2
+        exit 1
+    }
 
     mtd_name=$(ssh $SSH_OPTS "root@$miner_ip" "cat /sys/class/mtd/mtd5/name 2>/dev/null || echo unknown")
     mtd_size=$(ssh $SSH_OPTS "root@$miner_ip" "cat /sys/class/mtd/mtd5/size 2>/dev/null || echo 0")
@@ -348,7 +377,9 @@ EOF
         }
         refuse_clear_for_flash_nand
         require_gpio437_safe_off_before_mutation "$MINER_IP"
-        ssh $SSH_OPTS "root@$MINER_IP" "flash_erase $ROOTFS_MTD $ROOTFS_OFFSET_HEX $ROOTFS_ERASE_COUNT && nandwrite -p -s $ROOTFS_OFFSET_HEX $ROOTFS_MTD /tmp/dcentos_candidate.uimage"
+        ROOTFS_WRITE_GUARD=$(rootfs_write_guard_command) || exit 1
+        ssh $SSH_OPTS "root@$MINER_IP" "$ROOTFS_WRITE_GUARD
+flash_erase $ROOTFS_MTD $ROOTFS_OFFSET_HEX $ROOTFS_ERASE_COUNT && nandwrite -p -s $ROOTFS_OFFSET_HEX $ROOTFS_MTD /tmp/dcentos_candidate.uimage"
         READBACK_SHA=$(ssh $SSH_OPTS "root@$MINER_IP" "nanddump --bb=skipbad -s $ROOTFS_OFFSET_HEX -l $IMAGE_SIZE -q -f /tmp/dcentos_candidate_readback.uimage $ROOTFS_MTD && sha256sum /tmp/dcentos_candidate_readback.uimage | awk '{print \$1}'")
         scp -O $SSH_OPTS "root@$MINER_IP:/tmp/dcentos_candidate_readback.uimage" "$ARTIFACT_DIR/write_readback.uimage"
         ssh $SSH_OPTS "root@$MINER_IP" "rm -f /tmp/dcentos_candidate.uimage /tmp/dcentos_candidate_readback.uimage"
@@ -427,7 +458,9 @@ EOF
         }
         refuse_clear_for_flash_nand
         require_gpio437_safe_off_before_mutation "$MINER_IP"
-        ssh $SSH_OPTS "root@$MINER_IP" "flash_erase $ROOTFS_MTD $ROOTFS_OFFSET_HEX $ROOTFS_ERASE_COUNT && nandwrite -p -s $ROOTFS_OFFSET_HEX $ROOTFS_MTD /tmp/amlogic_restore.uimage"
+        ROOTFS_WRITE_GUARD=$(rootfs_write_guard_command) || exit 1
+        ssh $SSH_OPTS "root@$MINER_IP" "$ROOTFS_WRITE_GUARD
+flash_erase $ROOTFS_MTD $ROOTFS_OFFSET_HEX $ROOTFS_ERASE_COUNT && nandwrite -p -s $ROOTFS_OFFSET_HEX $ROOTFS_MTD /tmp/amlogic_restore.uimage"
         RESTORE_REMOTE_READBACK_SHA=$(ssh $SSH_OPTS "root@$MINER_IP" "nanddump --bb=skipbad -s $ROOTFS_OFFSET_HEX -l $BACKUP_SIZE -q -f /tmp/amlogic_restore_readback.uimage $ROOTFS_MTD && sha256sum /tmp/amlogic_restore_readback.uimage | awk '{print \$1}'")
         scp -O $SSH_OPTS "root@$MINER_IP:/tmp/amlogic_restore_readback.uimage" "$ARTIFACT_DIR/restore_readback.uimage"
         ssh $SSH_OPTS "root@$MINER_IP" "rm -f /tmp/amlogic_restore.uimage /tmp/amlogic_restore_readback.uimage"

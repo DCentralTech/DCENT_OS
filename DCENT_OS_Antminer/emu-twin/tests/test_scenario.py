@@ -42,7 +42,7 @@ def test_builtin_header_search_finds_accept_all_target_immediately():
     result = scenario.find_nonce_for_header(header, target, max_attempts=16)
     assert result is not None
     nonce, digest = result
-    assert digest <= target
+    assert digest[::-1] <= target  # block-hash (reversed) form
     # the winning header must be the dispatched header with the found nonce
     assert header[76:80] == struct.pack("<I", nonce)
 
@@ -94,7 +94,7 @@ def test_evidence_file_written_with_hashes(evidence_dir):
     share = loaded["share"]
     recomputed = stratum_stub.sha256d(bytes.fromhex(share["header_hex"]))
     assert recomputed.hex() == share["share_hash"]
-    assert recomputed <= bytes.fromhex(share["target"])
+    assert recomputed[::-1] <= bytes.fromhex(share["target"])  # block-hash form
     assert loaded["independent_check"]["matches_stub"] is True
     assert loaded["independent_check"]["recomputed_hash"] == share["share_hash"]
 

@@ -1,0 +1,12 @@
+{
+  "board_target": "bitaxe-ultra",
+  "device_model": "bitaxeUltra",
+  "version": "0.3.2",
+  "size": 59,
+  "sha256": "f2ff311c7d1425c3cb56ec58119a1c0a2bd764c506e745cb5fc8fc6602e3c08e",
+  "key_id": "b7-disposable-fixture",
+  "public": "5362a9db088340188ddc5d7b851196b694679752bc31d52b0875de9af29bb77d",
+  "signature": "e58759709cb73e727059958e37362d346e132c9373e1f3683c7a6e80441377c86af85168d78dd7032d2143c23ac54eb4ec09cb62de3fc572ed0a8bfcbc842d05",
+  "payload_ascii": "B7 offline schema-2 update fixture. No executable content.\n",
+  "origin": "Synthetic disposable in-memory signer. Only the public verifier input is retained. ESP update canonicalization independently serialized from its schema-2 contract."
+}

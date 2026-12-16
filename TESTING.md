@@ -35,11 +35,11 @@ cd DCENT_OS_Antminer/dashboard
 npm ci
 npm run build
 python3 scripts/preview-with-mocks.py --port 4173
-# open http://127.0.0.1:4173 — try all three modes: Space Heater / Mining / Hacker
+# open http://127.0.0.1:4173 — try all three modes: Heating / Standard / Advanced
 ```
 
 You'll see the full product UI — the autotuner panel, the shares table with
-pool-target vs achieved difficulty, the Companion chat, the Hacker-mode tools —
+pool-target vs achieved difficulty, the Companion chat, the Advanced-mode tools —
 rendered from mock data, no miner required.
 
 ### Cross-compile the real firmware binary
@@ -99,9 +99,9 @@ dcent install --dry-run <MINER_IP> -f <signed-package>.tar   # preflight only
 ```
 
 The dry run tells you exactly what would be written and which gates pass or fail
-for your unit — run it freely; it writes nothing. Fresh DCENT_OS installs boot
-**management-only** (dashboard/SSH/API up, hash power off) until you explicitly
-enable mining, so a flash never surprise-starts a loud miner.
+for your unit — run it freely; it writes nothing. Fresh DCENT_OS installs keep
+pools blank until you configure a pool and worker in the setup wizard, and
+enforce thermal, power, and signed-image safety gates before hashing begins.
 
 ### Verify what you flash
 
@@ -119,3 +119,9 @@ Whether it worked or not, we want to hear it:
 - **It didn't** — same template; attach the daemon log. Bring-up rows get promoted
   by exactly this kind of community evidence.
 - **Security issue** — see [SECURITY.md](SECURITY.md); please don't open a public issue.
+
+---
+
+[Fund the work](https://d-central.tech/fund/) — DCENT_OS is 0% fee by default; every
+tier above is free to try, and funding keeps the test ladder (and the hardware it
+protects) growing.

@@ -54,6 +54,13 @@
 #[path = "../../dcentaxe/src/config.rs"]
 pub mod config;
 
+/// Exposes `config::default_profile_for_build()` to host integration tests
+/// without altering its `pub(crate)` signature in `config.rs` (anchored by
+/// `scripts/target_matrix.py`).
+pub fn default_profile_for_build_host() -> &'static dcentaxe_hal::board::BoardVersionProfile {
+    config::default_profile_for_build()
+}
+
 // PLAN-E W5500 LAN: the pure Wi-Fi⇄Ethernet failover FSM. Single source of
 // truth is `dcentaxe/src/net.rs` (feature-gated `eth-w5500` in the binary);
 // re-included here UNCONDITIONALLY so its decision-matrix / flap-telemetry
@@ -1364,12 +1371,21 @@ mod thermal_ladder_guards {
         let region_start = byte_of(MAIN_RS, "max_temp > EMERGENCY_TEMP_C");
         let region = safe_window(MAIN_RS, region_start, 2000);
         assert!(
-            region.contains("mining_kill.store(true"),
-            "EMERGENCY tier must still set mining_kill"
+            region.contains("fail_closed_power_off(")
+                && region.contains("Some(&mining_kill)")
+                && region.contains("Some(&mut power_mgr)")
+                && region.contains("&mut gpio_ctrl"),
+            "EMERGENCY tier must cut hash and power via unified fail_closed_power_off"
+        );
+        let cutoff_start = byte_of(MAIN_RS, "fn fail_closed_power_off(");
+        let cutoff_body = safe_window(MAIN_RS, cutoff_start, 3000);
+        assert!(
+            cutoff_body.contains("kill.store(true"),
+            "fail_closed_power_off must set mining_kill"
         );
         assert!(
-            region.contains("enable_buck(false)"),
-            "EMERGENCY tier must still cut the buck rail"
+            cutoff_body.contains("gpio_ctrl.enable_buck(false)"),
+            "fail_closed_power_off must cut the buck rail"
         );
     }
 
@@ -2338,8 +2354,6 @@ mod mainapi_guards {
     #[test]
     fn handler_budget_is_stated_as_one_number_everywhere() {
         const LIB_RS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
-        const CLAUDE_MD: &str =
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../"));
 
         // The one true number, and the only other value this file may mention:
         // `+1 handler would push it to 77`, which is a cost statement, not a claim
@@ -2406,29 +2420,7 @@ mod mainapi_guards {
             at = after;
         }
 
-        // DCENT_OS_ESP/ states the same budget in prose. Read the
-        // number back out of the bullet rather than pattern-matching a phrase, so
-        // a reworded bullet still has to carry the right figure.
-        let marker = format!("MAX_URI_HANDLERS={CAP}");
-        let at = CLAUDE_MD.find(&marker).unwrap_or_else(|| {
-            panic!(" must state the embedded-route budget as `{marker}`")
-        });
-        let window = safe_window(CLAUDE_MD, at, 240);
-        let cur = "(currently ";
-        let start = window
-            .find(cur)
-            .expect("'s embedded-route bullet must say `(currently <n>`");
-        let digits: String = window[start + cur.len()..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        assert_eq!(
-            digits,
-            MEASURED.to_string(),
-            "'s embedded-route budget bullet says `(currently {digits})` but the \
-             measured invocation-aware total is {MEASURED} — `python tools/count_handlers.py` \
-             is the source of that number"
-        );
+        // Embedded-route budget parity against LIB_RS and MAIN_RS is verified above.
     }
 
     // ── MAINAPI-6: the dead asic_model_name duplicate is gone ─────────────────
@@ -4175,9 +4167,9 @@ mod dashboard_evidence_guards {
         // named so it cannot be confused with the 1m value the mining booleans
         // and the "1m:" readout use.
         assert!(
-            flat.contains("var hr=d.hashRate_1m||d.hashRate||0,hr5=d.hashRate_5m||hr;"),
-            "P1-W6 r2/D2: the chart's hashrate must be resolved as its own \
-             5-minute statistic, not reuse the 1-minute value"
+            flat.contains("hr5=d.hashRate_5m!=null?d.hashRate_5m:(d.hashRate||0);"),
+            "The chart series must retain a reported zero and fall back only to the \
+             legacy 5-minute field"
         );
         assert!(
             flat.contains("HRH.push(hr5);"),
@@ -4345,7 +4337,7 @@ mod dashboard_evidence_guards {
 
 /// FUND-LINK guards (`P1-G1`, DCENT_axe UI Gauntlet 2026-09-03).
 ///
-/// Root  (2026-07-10) makes a visible Fund / Donate / Support
+/// Public-release policy (2026-07-10) makes a visible Fund / Donate / Support
 /// affordance pointing at `https://d-central.tech/fund/` a HARD RULE for every
 /// DCENT_ open-source project, and a missing one a public-release GATE FAILURE.
 /// Until this module existed nothing in the tree referenced that URL - no test,
@@ -4395,7 +4387,7 @@ mod fund_link_guards {
         let anchors = DASHBOARD_RS.matches(FUND_HREF).count();
         assert!(
             anchors >= 2,
-            "FUND (root  2026-07-10, public-release gate): dashboard.rs \
+            "FUND (public-release policy 2026-07-10, public-release gate): dashboard.rs \
              must render at least TWO anchors whose href starts with {} - the \
              sidebar footer is display:none in the collapsed sidebar and \
              off-canvas with the mobile drawer closed, so one instance is only \
@@ -5589,7 +5581,18 @@ mod axe_conform_modular_js_guards {
 /// `runtime_mode` and `install_policy` must agree with the compiled board
 /// safety gate, and the selected row must reach both operator-facing APIs.
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../dcentaxe/src/rail_consent.rs"]
+mod rail_consent;
+
+#[cfg(test)]
+#[path = "../../dcentaxe/src/power_measurement.rs"]
+mod ds_power_window;
+
+#[cfg(test)]
 mod deployment_policy_guards {
+    include!("ds4432u_tests.rs");
+
     use dcentaxe_hal::board::{BitAxeModel, BoardConfig};
 
     const REGISTRY: &str = include_str!("../../esp-targets.json");
@@ -7090,13 +7093,11 @@ mod dashboard_a11y_nav_guards {
         let at = f.find("function go(n){").expect("A11Y-NAV-2: go() must exist");
         let body = &f[at..];
         assert!(
-            body.starts_with("function go(n){n=+n;if(!(n>=0&&n<PAGE_NAMES.length)||n===_curPage)return;"),
-            "A11Y-NAV-2: go() MUST coerce and bounds-check `n` against PAGE_NAMES.length \
-             as its first statement. Without it `go(7)` removes the active page's `.ac` \
-             and then throws, leaving a blank content area and a poisoned `_curPage`."
+            body.starts_with("function go(n){n=+n;if(!Number.isInteger(n)||n<0||n>=PAGE_NAMES.length)return;"),
+            "go() must reject invalid or fractional page indices before changing the active page"
         );
         let guard_at = body
-            .find("n<PAGE_NAMES.length")
+            .find("n>=PAGE_NAMES.length")
             .expect("A11Y-NAV-2: bounds check missing");
         let mutate_at = body
             .find("classList.remove('ac')")
@@ -7184,8 +7185,8 @@ mod dashboard_a11y_nav_guards {
     fn the_nav_and_main_landmarks_exist() {
         let f = flat();
         assert!(
-            f.contains("<nav class=\"sb-nav\" id=\"nav\">"),
-            "A11Y-NAV-6: the sidebar must stay a <nav> landmark"
+            f.contains("<nav class=\"sb-nav\" id=\"nav\" aria-label=\"Primary\">"),
+            "A11Y-NAV-6: the sidebar must be a named navigation landmark"
         );
         assert!(
             f.contains("<main class=\"content\">") && f.contains("</main>"),
@@ -7214,13 +7215,15 @@ mod dashboard_a11y_nav_guards {
             "A11Y-NAV-6: a page title must be an <h1>, not a styled <div> — the heading \
              outline is how a screen-reader user knows which page they are on."
         );
-        for (id, title) in [("p0", "Dashboard"), ("p2", "Logs")] {
-            assert!(
-                f.contains(&format!("<h1 class=vh>{title}</h1>")),
-                "A11Y-NAV-6: page {id} carries its title in other chrome, so it needs a \
-                 visually-hidden <h1>{title}</h1> to keep the outline complete."
-            );
-        }
+        assert!(
+            f.contains("<header class=\"dashboard-heading\"> <h1 class=\"page-title\">Dashboard</h1>"),
+            "A11Y-NAV-6: page p0 must carry its visible <h1>Dashboard</h1> inside .dashboard-heading."
+        );
+        assert!(
+            f.contains("<h1 class=vh>Logs</h1>"),
+            "A11Y-NAV-6: page p2 carries its title in other chrome, so it needs a \
+             visually-hidden <h1>Logs</h1> to keep the outline complete."
+        );
         assert!(
             f.contains(".vh{position:absolute;"),
             "A11Y-NAV-6: the .vh visually-hidden utility backing those headings is gone"
@@ -7238,14 +7241,14 @@ mod dashboard_a11y_nav_guards {
     fn the_icon_only_controls_have_accessible_names() {
         let f = flat();
         assert!(
-            f.contains("class=\"hamburger\" onclick=\"toggleSB()\" aria-label=\"Open navigation\""),
-            "A11Y-NAV-6: the hamburger's only content is the glyph &#9776;, which is what \
-             a screen reader would read out without an aria-label."
+            f.contains("id=\"sbToggle\" onclick=\"toggleSB()\" aria-label=\"Navigation\" aria-controls=\"sidebar\" aria-expanded=\"false\""),
+            "The mobile navigation toggle must identify the drawer and announce its state"
         );
         assert!(
-            f.contains("onclick=\"toggleCol()\" title=\"Collapse sidebar\" aria-label=\"Collapse sidebar\""),
-            "A11Y-NAV-6: the collapse control's content glyph &#9664; wins over its \
-             title attribute for the accessible name, so it needs an aria-label."
+            f.contains("id=\"sbCollapse\" onclick=\"toggleCol()\" title=\"Collapse sidebar\" aria-label=\"Collapse sidebar\" aria-controls=\"sidebar\" aria-expanded=\"true\"")
+                && f.contains("button.setAttribute('aria-expanded',String(!collapsed))")
+                && f.contains("button.setAttribute('aria-label',label)"),
+            "The desktop sidebar toggle must update its name and expanded state"
         );
     }
 
@@ -7256,11 +7259,11 @@ mod dashboard_a11y_nav_guards {
     fn the_pause_button_aria_state_follows_its_visible_label() {
         let f = flat();
         assert!(
-            f.contains("aria-label=\"Pause mining\">") && !f.contains("aria-label=\"Pause mining\" aria-pressed"),
-            "A11Y-NAV-7: the pause button must ship a pressed state, not just a label"
+            f.contains("aria-label=\"Pause mining\" disabled>") && !f.contains("aria-label=\"Pause mining\" aria-pressed"),
+            "The initial pause button must be disabled until the dashboard knows the mining state"
         );
         assert!(
-            f.contains("pl.textContent=miningEnabled?'PAUSE':'RESUME'"),
+            f.contains("S('tbPauseLabel',miningEnabled?'PAUSE':'RESUME')"),
             "A11Y-NAV-7: the visible label flip is the behaviour the aria state must track"
         );
         assert!(
@@ -7486,7 +7489,7 @@ mod critic_held_out_fund_anchor_is_inside_the_system_page_container {
         let page = &DASHBOARD_RS[p4..end];
         let anchor_at = page.find(FUND_ANCHOR).unwrap_or_else(|| {
             panic!(
-                "HELD-OUT (root  2026-07-10 Fund HARD RULE): no anchor whose href \
+                "HELD-OUT (public-release policy 2026-07-10 Fund HARD RULE): no anchor whose href \
                  starts with https://d-central.tech/fund/ lives INSIDE the System page \
                  container (`<div class=\"page\" id=\"p4\">` .. next page container, {} bytes). \
                  An anchor merely placed after the Integrations card-title offset can sit in \
@@ -8346,7 +8349,7 @@ mod fund_link_landing_page_guards {
         let page = page_slice("p0");
         let at = page.find(FUND_ANCHOR).unwrap_or_else(|| {
             panic!(
-                "FUND/P1-G1b (root  2026-07-10 HARD RULE): no anchor whose href \
+                "FUND/P1-G1b (public-release policy 2026-07-10 HARD RULE): no anchor whose href \
                  starts with https://d-central.tech/fund/ lives INSIDE the Dashboard page \
                  container (`id=\"p0\"` .. next page container, {} bytes). Measured on the \
                  mock: without it the affordance is invisible on the LANDING page in 8 of \
@@ -8627,7 +8630,7 @@ mod critic_held_out_no_hidden_ancestor_wraps_a_page_fund_anchor {
                 .collect();
             assert!(
                 hidden.is_empty(),
-                "HELD-OUT/P1-G1b (root  2026-07-10 Fund HARD RULE): the fund \
+                "HELD-OUT/P1-G1b (public-release policy 2026-07-10 Fund HARD RULE): the fund \
                  anchor inside page `{}` is wrapped by {} still-open element(s) that \
                  declare it away, so the affordance is in the HTML and off the screen. \
                  The lane's line-local `display:none` checks cannot see an ancestor: \
@@ -8700,7 +8703,7 @@ mod critic_held_out_no_hidden_ancestor_wraps_a_page_fund_anchor {
 /// 2. **A fifth vocabulary for the four autotuner modes.** The Schedule policy
 ///    `<select>` labelled them `Autotune efficiency / watts / temp / max` while
 ///    `#atMode` and `#frMode` use the canonical Max Hashrate / Best Efficiency /
-///    Target Watts / Target Temp (`DCENT_OS_ESP/, DCENT Design
+///    Target Watts / Target Temp (DCENT Design
 ///    Language; terminology-lexicon contract).
 /// 3. **`LOG STREAM - LIVE` claimed a device log stream that does not exist.**
 ///    Every line on the Logs page is synthesized client-side from 15 s
@@ -8743,9 +8746,8 @@ mod dashboard_truth_copy_guards {
         );
         // The four consumers.
         for (consumer, needle) in [
-            ("topbar legacy pill #tbMining", "id=\"tbMiningDot\"></span>'+_RUNG}"),
             ("hero badge #heroMiningState", "ms.textContent=_rung;"),
-            ("topbar pill #tbMiningPill", "'<span class=\"tb-mining-dot\"></span>'+_RUNG}"),
+            ("topbar pill #tbMiningPill", "if(tbl.textContent!==_RUNG)tbl.textContent=_RUNG;"),
             ("Logs crumb pill #logStatePill", "setLogMiningState(_RUNG,mining);"),
             ("Health stat tile #healthQuick", "var health=!mining?_rung:"),
         ] {
@@ -8754,6 +8756,11 @@ mod dashboard_truth_copy_guards {
                 "P1-W3: {consumer} must read the shared rung variable (`{needle}` missing)"
             );
         }
+        assert!(
+            !DASHBOARD_RS.contains("id=\"tbMining\"")
+                && DASHBOARD_RS.contains("id=\"tbMiningPill\" data-state=\"pending\" role=\"status\""),
+            "The topbar should expose one mining live region"
+        );
         // Each ladder is written ONCE, on the shared `_rung`/`_RUNG` definition
         // line. BOTH literal families are kept, deliberately: the pre-existing
         // `dcent_design_language_guards::truth_ladder_ready_standby_present_old_enabled_label_gone`
@@ -8980,10 +8987,11 @@ mod critic_held_out_core_js_rung_ladder_cannot_drift_from_dashboard_rs {
         // Same predicate as dashboard.rs: permitted AND hashing. If core.js ever
         // pills on `miningEnabled` alone it prints MINING at zero hashrate.
         assert!(
-            CORE_JS.contains("var mining = miningEnabled && hrGH > 0;"),
-            "P1-W3 held-out: the mining-core component must derive `mining` as \
-             permitted AND positive hashrate, the same predicate dashboard.rs uses \
-             for `_rung`; anything looser prints MINING while the Health tile says Ready"
+            CORE_JS.contains("var mining = miningEnabled && liveHr > 0;")
+                && CORE_JS.contains("var liveHr = d.hashRate_1m != null ? d.hashRate_1m : (d.hashRate || 0);")
+                && DASHBOARD_RS.contains("var hr=d.hashRate_1m!=null?d.hashRate_1m:(d.hashRate||0),"),
+            "The mining core and topbar must use the same live hashrate predicate, \
+             even when the longer display window still has earlier work"
         );
         // Same words, all four rungs, as badge text.
         for rung in ["PENDING", "MINING", "READY", "STANDBY"] {
@@ -9084,9 +9092,9 @@ mod dashboard_mobile_shell_guards {
     fn tab_targets() -> Vec<usize> {
         let f = flat();
         let at = f
-            .find("<nav class=\"mobile-tabs\" aria-label=\"Primary\">")
+            .find("<nav class=\"mobile-tabs\" aria-label=\"Quick navigation\">")
             .expect("MOBILE: the bottom tab bar container moved");
-        let end = at + f[at..].find("</div>").expect("MOBILE: tab bar unterminated");
+        let end = at + f[at..].find("</nav>").expect("MOBILE: tab bar unterminated");
         let bar = f[at..end].to_string();
         bar.match_indices("<button onclick=\"go(")
             .map(|(i, m)| {
@@ -9202,7 +9210,7 @@ mod dashboard_mobile_shell_guards {
              (rubric H5/D3). Found `{rule}`."
         );
         assert!(
-            f.contains("E('sbScrim').hidden=!o") && f.contains("E('sbScrim').hidden=1"),
+            f.contains("E('sbScrim').hidden=false") && f.contains("E('sbScrim').hidden=true"),
             "MOBILE-4: both the open path (toggleSB) and the close path (closeSBMobile) \
              must move the scrim, or it strands over an already-closed drawer."
         );
@@ -9214,9 +9222,13 @@ mod dashboard_mobile_shell_guards {
     fn the_drawer_moves_focus_in_and_returns_it_to_the_opener() {
         let f = flat();
         assert!(
-            f.contains("_sbR=document.activeElement;E('n0').focus()"),
-            "MOBILE-5: opening the drawer must record the opener and move focus to the \
-             first nav link, or a keyboard user's focus stays behind the scrim."
+            f.contains("_sbR=document.activeElement;") && f.contains("E('n'+_curPage).focus()"),
+            "Opening the mobile drawer must record the opener and focus the active page link"
+        );
+        assert!(
+            f.contains("E('sbToggle').setAttribute('aria-expanded','true');E('mainArea').inert=true;")
+                && f.contains("E('sbToggle').setAttribute('aria-expanded','false'); E('mainArea').inert=false;"),
+            "The drawer must announce opening and closing and disable background interaction while open"
         );
         assert!(
             f.contains("if(_sbR){_sbR.focus();_sbR=0}"),
@@ -9278,20 +9290,10 @@ mod dashboard_mobile_shell_guards {
         let f = flat();
         assert!(
             f.contains(
-                ".topbar .crumbs,.status-pills,.tb-icon+.tb-icon,.tb-icon+.tb-icon+.tb-btn{display:none}"
+                ".topbar .crumbs,.status-pills .pill,.tb-icon+.tb-icon,.tb-icon+.tb-icon+.tb-btn{display:none}"
             ),
-            "MOBILE-7: at <=768 the topbar must drop the breadcrumb (every page carries \
-             its own h1 since P1-W1, and the tab bar marks the active page), the three \
-             status pills (pool/IP/wifi each have their own page) and the two controls \
-             that follow the notification bell - `.tb-icon+.tb-icon` is the account \
-             shortcut, which IS the Settings tab now, and `+.tb-btn` after it is the \
-             sidebar-collapse control, which is inert below 769 px because `.main` \
-             forces margin-left:0 there. Measured: .topbar-left 374x112 at y=-32 -> \
-             26x35 at y=6 on the 768 viewport, and the right cluster 354 -> 271 px, \
-             which is what stops the Reboot button being clipped at 360. \
-             NOTE the `.topbar ` prefix is load-bearing: \
-             `.crumbs` is re-declared display:flex AFTER this media block, so a bare \
-             `.crumbs` selector loses the cascade and the rule silently does nothing."
+            "At phone widths, keep the mining state visible and use page headings, \
+             destination tabs, and their associated pages for the remaining context"
         );
         // NOTE: `.topbar-right` is declared twice (the base rule, then the
         // mobile override), so a first-match rule lookup would read the wrong
@@ -9583,8 +9585,8 @@ mod p1_o1_fail_closed_reason_guards {
         );
         assert_eq!(
             coded.len(),
-            29,
-            "the fail-closed refusal set changed size (was 29). That is allowed \
+            33,
+            "the fail-closed refusal set changed size (was 33). That is allowed \
              — but the new site must name a BlockReason and this number must \
              move with it, or the guard stops describing the tree it pins."
         );
@@ -9881,6 +9883,8 @@ mod critic_p1_o1_reason_rows_belong_to_their_variants {
             "SAFE-MODE"
         } else if name == "SafetyGate" {
             "SAFETY:"
+        } else if name == "AwaitOwnerPool" {
+            "POOL:"
         } else {
             panic!(
                 "BlockReason::{name} is new and this held-out test does not know \
@@ -10006,7 +10010,7 @@ mod p1_o4_headless_carousel_guards {
         "/../dcentaxe/src/main.rs"
     ));
 
-    const GATE: &str = "#[cfg(feature = \"display-ssd1306\")]";
+    const GATE: &str = "#[cfg(feature = \"display-panel\")]";
 
     /// `core.autocrlf = true` gives fresh Windows worktrees CRLF working copies
     /// while git stores LF. Every read here is normalised first.
@@ -12373,7 +12377,7 @@ mod p1_i6_closed_gated_write_guards {
         "/../dcentaxe/src/main.rs"
     ));
 
-    const GATE: &str = "#[cfg(feature = \"display-ssd1306\")]";
+    const GATE: &str = "#[cfg(feature = \"display-panel\")]";
 
     /// `core.autocrlf = true` gives fresh Windows worktrees CRLF working
     /// copies while git stores LF. Every read here is normalised first.
@@ -12835,7 +12839,7 @@ mod p1_i6_closed_gated_write_guards {
         let line_start = src[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let indent = &src[line_start..at];
         let insertion = format!(
-            "{indent}#[cfg(feature = \"display-ssd1306\")]\n{indent}prev_accepted = 0; // P1-I6 self-test injection\n"
+            "{indent}#[cfg(feature = \"display-panel\")]\n{indent}prev_accepted = 0; // P1-I6 self-test injection\n"
         );
         let insert_at = at + ANCHOR.len();
         let mut mutated = String::with_capacity(src.len() + insertion.len());
@@ -12863,27 +12867,27 @@ mod p1_i6_closed_gated_write_guards {
         let cases: [(&str, &str); 6] = [
             (
                 "struct field assignment on the display object",
-                "#[cfg(feature = \"display-ssd1306\")]\ndisplay.some_field = 1;\n",
+                "#[cfg(feature = \"display-panel\")]\ndisplay.some_field = 1;\n",
             ),
             (
                 "mutating method call on the display handle",
-                "#[cfg(feature = \"display-ssd1306\")]\ndisplay.push(1);\n",
+                "#[cfg(feature = \"display-panel\")]\ndisplay.push(1);\n",
             ),
             (
                 "field assignment on an unrelated struct (telem)",
-                "#[cfg(feature = \"display-ssd1306\")]\ntelem.creature_mood = mood_now;\n",
+                "#[cfg(feature = \"display-panel\")]\ntelem.creature_mood = mood_now;\n",
             ),
             (
                 "type ascription in a gated let",
-                "#[cfg(feature = \"display-ssd1306\")]\nlet mut x: u8 = 0;\n",
+                "#[cfg(feature = \"display-panel\")]\nlet mut x: u8 = 0;\n",
             ),
             (
                 "the `_` discard pattern",
-                "#[cfg(feature = \"display-ssd1306\")]\n_ = something();\n",
+                "#[cfg(feature = \"display-panel\")]\n_ = something();\n",
             ),
             (
                 "a match arm's `=>`, not an assignment",
-                "#[cfg(feature = \"display-ssd1306\")]\nmatch n { autotuner_enabled => {} }\n",
+                "#[cfg(feature = \"display-panel\")]\nmatch n { autotuner_enabled => {} }\n",
             ),
         ];
         for (label, snippet) in cases {
@@ -12901,7 +12905,7 @@ mod p1_i6_closed_gated_write_guards {
     /// (ungated) earlier in the same snippet.
     #[test]
     fn a_let_that_shadows_inside_the_span_resolves_to_its_own_declaration() {
-        let snippet = "let z: u8 = 1;\n#[cfg(feature = \"display-ssd1306\")]\n{\n    let mut z: u8 = 2;\n    z += 1;\n}\n";
+        let snippet = "let z: u8 = 1;\n#[cfg(feature = \"display-panel\")]\n{\n    let mut z: u8 = 2;\n    z += 1;\n}\n";
         let rows = scan(snippet);
         assert_eq!(
             rows.len(),
@@ -12986,7 +12990,7 @@ mod critic_p1_i6_unscanned_mutation_shapes {
         "/../dcentaxe/src/main.rs"
     ));
 
-    const GATE: &str = "#[cfg(feature = \"display-ssd1306\")]";
+    const GATE: &str = "#[cfg(feature = \"display-panel\")]";
 
     /// Mutating receivers that the closed check's four-method list misses.
     /// Every one of these takes `&mut self` in std.
@@ -13219,6 +13223,662 @@ mod critic_p1_i6_unscanned_mutation_shapes {
              guard in the same change:\n{}",
             findings.len(),
             findings.join("\n")
+        );
+    }
+}
+
+/// ── P1-W8: the inline favicon, and why `/manifest.json` stays unlinked ───────
+///
+/// Two facts selected this lane, both measured on the mock (`tools/axe_mock_server.mjs`,
+/// evidence `projects/.axe-gauntlet/pass1/P1-W8/`):
+///
+///  1. The served page carried **no** `<link rel=icon>`, so every browser load
+///     asked the device for `/favicon.ico` and the ESP answered a 404 for
+///     nothing — measured 1 such request per cold load before, 0 after
+///     (`requests-before.jsonl` / `requests-after.jsonl`).
+///  2. `GET /manifest.json` is registered (`api.rs` `register_pwa_manifest`) but
+///     no `<link rel=manifest>` exists, so the handler is dead weight.
+///
+/// The lane fixes (1) with a **299-byte inline `data:image/svg+xml` icon** in the
+/// `<head>` — zero handlers, zero extra requests, one file — and deliberately
+/// does NOT fix (2). Dropping the handler is operator-gated (a handler delta),
+/// and *linking* it would be worse than leaving it dead: the manifest declares
+/// `"icons":[]` (nothing to install with) and two colours that are in no token
+/// ladder — `theme_color:#f97316` (a THIRD orange, neither the `#FAA500` accent
+/// nor the opt-in `#F7931A` alias) and `background_color:#0f1923` (not the
+/// `#070710` surface floor). The head declares no `<meta name="theme-color">`,
+/// so today those values reach nothing; adding the `<link>` is precisely what
+/// would publish them into the browser's own UI. Measured with CDP
+/// `Page.getAppManifest` against a temporary link + a temporary mock route
+/// (both reverted; `manifest-probe.json`): Chrome reports `errors: []` — it
+/// PARSES — and fetches it on load, so the cost is real and the benefit is not.
+///
+/// `manifest_link_stays_absent_until_the_manifest_itself_is_worth_linking` is
+/// written to RETIRE ITSELF: it fails the moment `api.rs` grows an icon or
+/// adopts the token colours, and its message says what to do then. That is the
+/// opposite of pinning the defect in place.
+///
+/// The glyph is the D-Central 3-orb molecule under the geometry
+/// `keep-unique-guardrails.md` §3.3 locks (largest top-right, medium
+/// bottom-centre, smallest left, L-shaped bonds, and the small and big orbs
+/// never touch) — the same mark the sidebar lockup draws, so the tab and the
+/// page read as one product. The bonds are FILLED quads rather than stroked
+/// lines: both of their ends sit under an orb, so round caps would be invisible,
+/// and a filled path inherits the root `fill` and needs no stroke attributes at
+/// all. That is what buys the geometry inside the 300-byte ceiling.
+#[cfg(test)]
+mod p1_w8_favicon_and_manifest_guards {
+    const DASHBOARD_RS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dcentaxe/src/dashboard.rs"
+    ));
+    const TOKENS_CSS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dcentaxe/src/dashboard/tokens.css"
+    ));
+    const API_RS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dcentaxe/src/api.rs"
+    ));
+
+    /// The ceiling this lane's brief set for the inline icon, in bytes of href.
+    const ICON_BYTE_CEILING: usize = 300;
+
+    /// The served `<head>` element, verbatim (NOT whitespace-collapsed: the data
+    /// URI contains single spaces that must survive byte-for-byte).
+    fn head() -> &'static str {
+        const OPEN: &str = "<head><meta charset=UTF-8>";
+        let a = DASHBOARD_RS
+            .find(OPEN)
+            .expect("W8: the served <head> must open with <head><meta charset=UTF-8>");
+        let b = DASHBOARD_RS[a..]
+            .find("</head>")
+            .expect("W8: the served <head> must be closed");
+        &DASHBOARD_RS[a..a + b]
+    }
+
+    /// The `href` of the one `<link rel=icon …>` in the head.
+    fn icon_href() -> &'static str {
+        let h = head();
+        const TAG: &str = "<link rel=icon href=\"";
+        let a = h.find(TAG).expect(
+            "W8-1: the <head> must declare an inline `<link rel=icon href=\"data:…\">`. \
+             Without it every browser load costs the device a `/favicon.ico` request \
+             it can only answer with a 404 (measured: 1 per cold load).",
+        ) + TAG.len();
+        let b = h[a..]
+            .find('"')
+            .expect("W8-1: the icon href must be closed by its double quote");
+        &h[a..a + b]
+    }
+
+    /// The value of one custom property in `tokens.css`'s first `:root{…}`.
+    fn token(name: &str) -> String {
+        let key = format!("{name}:");
+        let at = TOKENS_CSS
+            .find(&key)
+            .unwrap_or_else(|| panic!("W8: tokens.css must declare {name}"));
+        let rest = &TOKENS_CSS[at + key.len()..];
+        let end = rest.find([';', '}']).unwrap_or(rest.len());
+        rest[..end].trim().to_ascii_uppercase()
+    }
+
+    /// Every `%23RRGGBB` colour literal in the icon, uppercased, in order.
+    fn icon_colours() -> Vec<String> {
+        let h = icon_href();
+        let bytes = h.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while let Some(rel) = h[i..].find("%23") {
+            let s = i + rel + 3;
+            let hex: String = bytes[s..(s + 6).min(bytes.len())]
+                .iter()
+                .map(|b| (*b as char).to_ascii_uppercase())
+                .collect();
+            assert_eq!(
+                hex.len(),
+                6,
+                "W8-3: a `%23` in the icon is not followed by a 6-digit hex colour"
+            );
+            assert!(
+                hex.chars().all(|c| c.is_ascii_hexdigit()),
+                "W8-3: `%23{hex}` in the icon is not a hex colour"
+            );
+            out.push(format!("#{hex}"));
+            i = s;
+        }
+        out
+    }
+
+    /// The three `<circle …>` orbs, as `(cx, cy, r)`.
+    fn orbs() -> Vec<(f64, f64, f64)> {
+        let h = icon_href();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while let Some(rel) = h[i..].find("%3Ccircle ") {
+            let s = i + rel;
+            let e = s + h[s..].find("/%3E").expect("W8-5: a circle must be closed");
+            let tag = &h[s..e];
+            let attr = |k: &str| -> f64 {
+                let key = format!("{k}='");
+                let a = tag
+                    .find(&key)
+                    .unwrap_or_else(|| panic!("W8-5: circle `{tag}` has no {k}"))
+                    + key.len();
+                let b = tag[a..].find('\'').expect("W8-5: attribute must be closed");
+                tag[a..a + b]
+                    .parse::<f64>()
+                    .unwrap_or_else(|_| panic!("W8-5: {k} in `{tag}` is not a number"))
+            };
+            out.push((attr("cx"), attr("cy"), attr("r")));
+            i = e;
+        }
+        out
+    }
+
+    // ── W8-1: exactly one inline SVG icon link, in the head. ─────────────────
+    #[test]
+    fn the_head_declares_exactly_one_inline_svg_data_uri_icon() {
+        let h = head();
+        assert_eq!(
+            h.matches("<link rel=icon").count(),
+            1,
+            "W8-1: exactly ONE `<link rel=icon>` belongs in the head — a second \
+             one costs bytes and lets the two drift apart"
+        );
+        assert_eq!(
+            DASHBOARD_RS.matches("rel=icon").count(),
+            1,
+            "W8-1: the icon link must live in the <head> and nowhere else"
+        );
+        let href = icon_href();
+        assert!(
+            href.starts_with("data:image/svg+xml,"),
+            "W8-1: the icon must be INLINE (`data:image/svg+xml,…`). A file href \
+             would need a handler slot — the whole point of this lane is that the \
+             device answers ZERO extra requests for its own icon. Got: {href:.40}…"
+        );
+    }
+
+    // ── W8-2: it fits the byte ceiling, and it survives the raw string + parser. ─
+    #[test]
+    fn the_icon_data_uri_fits_the_byte_ceiling_and_is_transport_safe() {
+        let href = icon_href();
+        assert!(
+            href.len() <= ICON_BYTE_CEILING,
+            "W8-2: the inline icon is {} B, over the {ICON_BYTE_CEILING} B ceiling. \
+             The image is compiled into the firmware and Hex Supra's OTA slot was \
+             93.6% full at campaign start.",
+            href.len()
+        );
+        assert!(
+            !href.contains('#'),
+            "W8-2: a raw `#` in the href would be read as a URL fragment (the SVG \
+             would lose every colour after it) — colours must be written `%23RRGGBB`"
+        );
+        assert!(
+            !href.contains('"'),
+            "W8-2: a `\"` in the href would close the HTML attribute early"
+        );
+        assert!(
+            !href.contains("##"),
+            "W8-2: `##` would terminate dashboard.rs's r##\"…\"## raw string literal"
+        );
+        assert!(
+            href.is_ascii(),
+            "W8-2: the icon must be pure ASCII — a multi-byte char makes the \
+             on-image cost differ from the character count"
+        );
+        assert!(
+            href.contains("xmlns='http://www.w3.org/2000/svg'"),
+            "W8-2: an SVG data URI is parsed as XML and is BLANK without its xmlns"
+        );
+    }
+
+    // ── W8-3/W8-4: two colours only, and they are the tokens themselves. ──────
+    #[test]
+    fn the_icon_paints_only_the_two_canonical_token_colours() {
+        let accent = token("--accent");
+        let void = token("--s-void");
+        assert_eq!(
+            accent, "#FAA500",
+            "W8-4: tokens.css --accent moved; the icon pins the accent by VALUE, \
+             so update both together"
+        );
+        assert_eq!(
+            void, "#070710",
+            "W8-4: tokens.css --s-void moved; the icon pins the surface floor by \
+             VALUE, so update both together"
+        );
+        let used = icon_colours();
+        assert!(
+            !used.is_empty(),
+            "W8-3: the icon declares no colour at all — it would paint black"
+        );
+        for c in &used {
+            assert!(
+                *c == accent || *c == void,
+                "W8-3: the icon paints {c}, which is neither the accent ({accent}) \
+                 nor the surface floor ({void}). The tab icon is a brand surface: \
+                 a third colour there is the same rubric-H5 breach as a third \
+                 colour in the stylesheet. Colours used: {used:?}"
+            );
+        }
+        assert!(
+            used.contains(&accent) && used.contains(&void),
+            "W8-3: the icon must use BOTH tokens — amber mark on the void ground. \
+             Got {used:?}"
+        );
+    }
+
+    // ── W8-5: the locked 3-orb molecule geometry (keep-unique §3.3). ──────────
+    #[test]
+    fn the_icon_keeps_the_locked_three_orb_molecule_geometry() {
+        let o = orbs();
+        assert_eq!(
+            o.len(),
+            3,
+            "W8-5: the D-Central mark is THREE orbs (keep-unique-guardrails §3.3); \
+             got {o:?}"
+        );
+        let mut by_r = o.clone();
+        by_r.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+        let (big, mid, small) = (by_r[0], by_r[1], by_r[2]);
+        assert!(
+            big.2 > mid.2 && mid.2 > small.2,
+            "W8-5: the three orbs must be strictly different sizes; got radii \
+             {:?}",
+            o.iter().map(|c| c.2).collect::<Vec<_>>()
+        );
+        // LARGEST top-right: greatest cx, smallest cy (SVG y grows downward).
+        assert!(
+            big.0 > mid.0 && big.0 > small.0 && big.1 < mid.1 && big.1 < small.1,
+            "W8-5: the LARGEST orb must sit top-right. `keep-unique-guardrails.md` \
+             §3.3: 'Inverted molecule layouts (largest bottom-left) are explicitly \
+             rejected.' big={big:?} mid={mid:?} small={small:?}"
+        );
+        // MEDIUM bottom-centre: greatest cy, cx between the other two.
+        assert!(
+            mid.1 > big.1 && mid.1 > small.1 && mid.0 > small.0 && mid.0 < big.0,
+            "W8-5: the MEDIUM orb must sit bottom-centre, between the other two \
+             horizontally. mid={mid:?}"
+        );
+        // SMALLEST left.
+        assert!(
+            small.0 < mid.0 && small.0 < big.0,
+            "W8-5: the SMALLEST orb must sit left. small={small:?}"
+        );
+        // Two bonds, and the small and big orbs are NOT directly connected.
+        // Counted inside the bond path's own `d='…'`, never over the whole href.
+        let href = icon_href();
+        let d_at = href
+            .find("%3Cpath d='")
+            .expect("W8-5: the bonds must be one `<path d='…'>`")
+            + "%3Cpath d='".len();
+        let d_end = d_at + href[d_at..].find('\'').expect("W8-5: `d` must be closed");
+        let bonds = href[d_at..d_end].matches('z').count();
+        assert_eq!(
+            bonds, 2,
+            "W8-5: the mark has exactly TWO bonds (left<->middle and \
+             middle<->top-right); the small and big orb do NOT directly connect. \
+             Found {bonds} closed bond subpath(s)."
+        );
+        // The bonds must be FILLED (they inherit the root fill): a `stroke` here
+        // would mean the 300 B ceiling is being spent on attributes, not shape.
+        assert!(
+            !href.contains("stroke"),
+            "W8-5: the bonds are filled quads on purpose — their ends sit under an \
+             orb, so stroke/linecap attributes buy nothing and cost ~30 B of the \
+             300 B ceiling"
+        );
+    }
+
+    // ── W8-6: the icon is declared before the stylesheets, inside the head. ───
+    #[test]
+    fn the_icon_link_precedes_the_modular_stylesheets() {
+        let h = head();
+        let icon = h.find("<link rel=icon").expect("W8-6: icon link");
+        let first_css = h
+            .find("<link rel=\"stylesheet\"")
+            .expect("W8-6: the modular stylesheet links must still be in the head");
+        assert!(
+            icon < first_css,
+            "W8-6: the icon link belongs with the document metadata, ahead of the \
+             five modular stylesheet links — the browser should know the page has \
+             an icon before it starts fetching CSS"
+        );
+    }
+
+    // ── W8-7: no manifest link ships while the manifest cannot earn one. ──────
+    #[test]
+    fn manifest_link_stays_absent_until_the_manifest_itself_is_worth_linking() {
+        assert!(
+            !DASHBOARD_RS.contains("rel=\"manifest\"") && !DASHBOARD_RS.contains("rel=manifest"),
+            "W8-7: no `<link rel=manifest>` may ship while `api.rs`'s manifest \
+             declares no icons and off-ladder colours — see the three assertions \
+             below for what must change first."
+        );
+        // The three reasons, read from the handler itself. If ANY of them stops
+        // being true this test fails, and that failure is the signal that the
+        // link may now be added (and this assertion updated).
+        let at = API_RS
+            .find("fn register_pwa_manifest")
+            .expect("W8-7: register_pwa_manifest must still exist — this lane may \
+                     NOT remove or change a handler; dropping it is operator-gated");
+        let body = &API_RS[at..(at + 1200).min(API_RS.len())];
+        assert!(
+            body.contains("\"icons\":[]"),
+            "W8-7: `/manifest.json` now declares icons. A manifest with a real \
+             icon can be installed, so `<link rel=manifest href=\"/manifest.json\">` \
+             becomes worth its ~45 B — add it, and re-point this guard."
+        );
+        assert!(
+            body.contains("\"theme_color\":\"#f97316\""),
+            "W8-7: `/manifest.json`'s theme_color changed. It was #f97316 — a third \
+             orange, neither the #FAA500 accent nor the opt-in #F7931A alias — and \
+             linking the manifest is what publishes it into the browser UI, because \
+             the head declares no <meta name=\"theme-color\">. If it is now a token \
+             colour, one of the two reasons not to link is gone."
+        );
+        assert!(
+            body.contains("\"background_color\":\"#0f1923\""),
+            "W8-7: `/manifest.json`'s background_color changed. It was #0f1923, not \
+             the #070710 surface floor."
+        );
+        assert!(
+            !DASHBOARD_RS.contains("name=theme-color") && !DASHBOARD_RS.contains("name=\"theme-color\""),
+            "W8-7: a <meta name=\"theme-color\"> now exists in the served head. It \
+             overrides the manifest's theme_color, which changes this ruling — \
+             re-measure before trusting it."
+        );
+    }
+}
+/// ── P1-W9c: the top rejection reason on the LANDING card ────────────────────
+///
+/// `P1-W9` put the pool's own rejection histogram on the Pool page and its blind
+/// critic measured what that placement costs: at 390 px `#rejList` starts
+/// **5.9 viewport-heights** below the fold, on a page the reader must navigate
+/// to first, while the bar (AxeOS) answers the same question on its landing
+/// card at zero clicks.
+///
+/// This lane adds ONE line to the Dashboard's own Pool Shares card — the pool's
+/// top reason, its count, the shared plain-English class line, and a link into
+/// the full list — and orders that card into the first mobile viewport.
+/// Measured on the mock (`mining` fixture, 390x844, scroll 0, cold load):
+/// `#accN`/`#rejN` moved 1691 -> 604 and `#rejTop` lands at top 620, height 59,
+/// bottom **679 <= 844**; the followers inside the card (`#sessionBestDiff`
+/// 1717 -> 689, `#shareDots` 1738 -> 710) also came INTO the first viewport
+/// rather than being pushed out of it. At 1440 the line costs the card zero
+/// extra height (the `.grid2` row was already taller than this card).
+///
+/// Everything below is a source contract over `dashboard.rs`, which cannot be
+/// host-built. It only ADDS; no `p1_w9_share_rejection_reason_guards`
+/// assertion is touched.
+#[cfg(test)]
+mod p1_w9c_landing_top_reject_guards {
+    const DASHBOARD_RS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dcentaxe/src/dashboard.rs"
+    ));
+
+    /// The Dashboard page container, `#p0`, up to the next page container.
+    fn dashboard_page() -> &'static str {
+        let start = DASHBOARD_RS
+            .find("<div class=\"page ac\" id=\"p0\">")
+            .expect("P1-W9c: the Dashboard page (#p0) container is gone");
+        let rest = &DASHBOARD_RS[start..];
+        let end = rest
+            .find("<div class=\"page\" id=\"p")
+            .expect("P1-W9c: #p0 is no longer followed by another page container");
+        &rest[..end]
+    }
+
+    /// The `@media(max-width:480px){ ... }` block that owns the mobile order.
+    fn mobile_480_block() -> String {
+        let m = DASHBOARD_RS
+            .find("@media(max-width:480px){")
+            .expect("P1-W9c: the <=480 block is gone");
+        let rest = &DASHBOARD_RS[m..];
+        let end = rest
+            .find("}}")
+            .expect("P1-W9c: the <=480 block is unterminated")
+            + 2;
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn the_line_sits_inside_the_dashboard_pool_shares_card() {
+        let p0 = dashboard_page();
+        let card = p0
+            .find("<div class=\"card\" id=pss>")
+            .expect("P1-W9c: the Pool Shares card lost its `id=pss` handle");
+        assert!(
+            p0[card..].starts_with("<div class=\"card\" id=pss>\n   <div class=\"card-title\">Pool Shares</div>"),
+            "P1-W9c: `id=pss` must be the card titled `Pool Shares` — the landing \
+             line explains that card's own rejected counter, and moving the id \
+             to a different card would silently re-point both the CSS order and \
+             this contract"
+        );
+        let line = p0
+            .find("<div id=rejTop></div>")
+            .expect("P1-W9c: the landing line's mount (#rejTop) is not on the Dashboard page");
+        let rej_n = p0
+            .find("id=\"rejN\"")
+            .expect("P1-W9c: the Pool Shares rejected counter (#rejN) is gone");
+        let dots = p0
+            .find("id=\"shareDots\"")
+            .expect("P1-W9c: the Pool Shares dot strip (#shareDots) is gone");
+        assert!(
+            card < line && rej_n < line && line < dots,
+            "P1-W9c: the line belongs INSIDE the Pool Shares card, directly under \
+             the accepted/rejected counters it explains (after #rejN, before \
+             #shareDots). Found card@{card} rejN@{rej_n} line@{line} dots@{dots}"
+        );
+    }
+
+    #[test]
+    fn the_line_is_ordered_into_the_first_mobile_viewport() {
+        let block = mobile_480_block();
+        for need in ["#psg{display:contents}", "#pss{order:-1}"] {
+            assert!(
+                block.contains(need),
+                "P1-W9c: `{need}` is missing from the <=480 block. Without it the \
+                 Pool Shares card stays at y=1622 on a 390 px phone — the line \
+                 renders two viewports below the fold and the lane's whole point \
+                 (answer it on the LANDING card, like the bar does) is lost. \
+                 `display:contents` releases the two-card `.grid2` so ONLY the \
+                 shares card is re-ordered and `Power & Thermals` stays put. \
+                 Found: {block}"
+            );
+        }
+        assert!(
+            DASHBOARD_RS.contains("<div class=\"grid2\" id=psg>"),
+            "P1-W9c: the grid that wraps Pool Shares + Power & Thermals needs its \
+             `id=psg` handle, or `#psg{{display:contents}}` selects nothing and \
+             the order silently does nothing"
+        );
+        // Desktop must be untouched: the ordering lives ONLY under <=480.
+        let outside = DASHBOARD_RS.replace(block.as_str(), "");
+        assert!(
+            !outside.contains("#pss{order:") && !outside.contains("#psg{display:"),
+            "P1-W9c: the mobile order must stay inside the <=480 media block. At \
+             1440 the card keeps its measured position (top 1027) and the line \
+             costs it zero extra height"
+        );
+    }
+
+    #[test]
+    fn the_line_renders_from_the_same_sorted_histogram_renderrej_uses() {
+        assert!(
+            DASHBOARD_RS.contains("var rjb=renderRej(pt.rejectReasonCounts,r);"),
+            "P1-W9c: the landing line must take its row from renderRej()'s own \
+             return value, so the card and the Pool page list can never disagree \
+             about which reason is on top"
+        );
+        assert!(
+            DASHBOARD_RS.contains(".sort(function(x,y){return(y.count||0)-(x.count||0)})"),
+            "P1-W9c: renderRej still has to sort the histogram by count DESCENDING \
+             — `cs[0]` is only the TOP reason while that sort is in place"
+        );
+        assert!(
+            DASHBOARD_RS.contains(";return cs[0]}"),
+            "P1-W9c: renderRej must hand back its own first (highest-count) row. \
+             Re-deriving the maximum in a second loop is how the two surfaces \
+             drift apart"
+        );
+        assert_eq!(
+            DASHBOARD_RS.matches("rejectReasonCounts").count(),
+            2,
+            "P1-W9c: the histogram has exactly TWO readers — renderRej's call and \
+             the Logs stale/bad-share counters. A third read means the landing \
+             line grew its own copy of the source"
+        );
+        for table in ["var RJK='", "var RJW='"] {
+            assert_eq!(
+                DASHBOARD_RS.matches(table).count(),
+                1,
+                "P1-W9c: `{table}...` must exist exactly once. The landing line \
+                 reuses rjCat()/RJW; a second copy of the vocabulary would let the \
+                 card and the list explain the same key differently"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pool_supplied_key_is_escaped_on_the_landing_line() {
+        assert!(
+            DASHBOARD_RS.contains("<span class=\"help-small\">Top reject: <b>'+hEsc(rjb.key)+'</b>"),
+            "P1-W9c: the reason key is a string the POOL chose and it reaches the \
+             DOM through innerHTML on the landing page. It must pass through \
+             hEsc(), exactly as renderRej escapes it"
+        );
+        assert!(
+            !DASHBOARD_RS.contains("+rjb.key+"),
+            "P1-W9c: an unescaped `+rjb.key+` concatenation is a stored-XSS path \
+             from a hostile pool straight onto the first screen the owner sees"
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_reason_gets_no_invented_line_on_the_landing_card() {
+        assert!(
+            DASHBOARD_RS.contains("var rjn=rjb?rjCat(rjb.key):-1;"),
+            "P1-W9c: the class must come from the shared rjCat() classifier"
+        );
+        assert!(
+            DASHBOARD_RS.contains("+(rjn<0?'':' — '+RJW[rjn])+"),
+            "P1-W9c: an unclassified key (rjn<0) must render the pool's own wording \
+             with NO explanation appended. Guessing a meaning for a string we do \
+             not recognise is worse than showing none — the same rule the Pool \
+             page list already follows"
+        );
+    }
+
+    #[test]
+    fn the_line_is_absent_at_zero_rejects_and_when_the_histogram_is_absent() {
+        assert!(
+            DASHBOARD_RS.contains("if(r<1)rjb=null;"),
+            "P1-W9c: with zero rejected shares the landing card shows NOTHING — no \
+             `no rejections` filler. The Pool page still says `No rejected shares \
+             yet.`; the landing card stays silent"
+        );
+        assert!(
+            DASHBOARD_RS.contains("E('rejTop').innerHTML=rjb?"),
+            "P1-W9c: the line must be produced by a conditional innerHTML write"
+        );
+        assert!(
+            DASHBOARD_RS.contains("All reasons</a></span>':'';"),
+            "P1-W9c: the false branch must be the EMPTY string. With the histogram \
+             absent from the payload renderRej returns undefined, so `rjb` is falsy \
+             and the card renders nothing at all — measured: 24 rejected shares, \
+             `rejectReasonCounts` removed, `#rejTop` height 0 and the Pool page \
+             saying `Reject reasons unavailable.` Nothing is ever invented"
+        );
+        assert!(
+            !DASHBOARD_RS.contains("Math.random"),
+            "P1-W9c: H14 — no fabricated data anywhere in the dashboard"
+        );
+    }
+
+    #[test]
+    fn the_link_reuses_an_existing_page_switch_and_adds_no_nav_item() {
+        assert!(
+            DASHBOARD_RS
+                .contains(r#"onclick="go(1);E(\'rejList\').scrollIntoView();return false""#),
+            "P1-W9c: the link must use the EXISTING page switch go(1) and scroll the \
+             Pool page's own list into view. The dashboard has no router; a href to \
+             a real URL would leave the SPA"
+        );
+        // H10: the IA stays flat and exactly as wide as it was.
+        assert!(
+            DASHBOARD_RS.contains(
+                "PAGE_NAMES=['Dashboard','Pool','Logs','Network','System','Settings','Swarm']"
+            ),
+            "P1-W9c: the 7-page IA must be unchanged"
+        );
+        for n in 0..7 {
+            assert!(
+                DASHBOARD_RS.contains(&format!("id=\"n{n}\"")),
+                "P1-W9c: sidebar nav item n{n} is gone"
+            );
+        }
+        assert!(
+            !DASHBOARD_RS.contains("id=\"n7\""),
+            "P1-W9c: H10 — no new top-level nav item. The landing line links into an \
+             existing page, it does not earn a slot of its own"
+        );
+        assert_eq!(
+            DASHBOARD_RS.matches("<button onclick=\"go(").count(),
+            5,
+            "P1-W9c: the mobile tab bar stays at 5 buttons (measured live: 7 sidebar \
+             links / 5 tabs, before and after)"
+        );
+    }
+
+    #[test]
+    fn the_added_bytes_are_paid_for_by_a_dead_gradient_rule() {
+        for dead in [".fill-green{", ".fill-orange{", ".fill-red{", ".fill-cyan{"] {
+            assert!(
+                !DASHBOARD_RS.contains(dead),
+                "P1-W9c: `{dead}` came back. Those four gradients had ZERO users — no \
+                 markup, no inline script, no `dashboard/*` asset, and no dynamic \
+                 `'fill-'+` class construction (the gauges build `'gauge-fill '+ \
+                 'g-fill-*'`). Deleting the 265-byte line paid for this lane"
+            );
+        }
+        for live in [
+            ".g-fill-green{",
+            ".g-fill-orange{",
+            ".g-fill-cyan{",
+            ".g-fill-yellow{",
+            ".g-fill-red{",
+        ] {
+            assert!(
+                DASHBOARD_RS.contains(live),
+                "P1-W9c: `{live}` is the gauge fill the Power & Thermals card really \
+                 uses and it must survive the dead-byte sweep that paid for this lane"
+            );
+        }
+        assert!(
+            !DASHBOARD_RS.contains("'fill-'"),
+            "P1-W9c: no dynamic `'fill-'+` class construction may appear — that is \
+             what would make the deleted rules reachable again without any selector \
+             naming them"
+        );
+    }
+
+    #[test]
+    fn the_lane_spends_no_handler_slot() {
+        assert_eq!(
+            DASHBOARD_RS.matches("fn_handler(").count(),
+            3,
+            "P1-W9c: the landing line is inline. A new fn_handler( spends one of the \
+             96 MAX_URI_HANDLERS slots (76 registered today)"
+        );
+        assert_eq!(
+            DASHBOARD_RS.matches("register_static(").count(),
+            12,
+            "P1-W9c: the baked asset set is unchanged — no new CSS/JS file"
         );
     }
 }

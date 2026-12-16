@@ -1,1 +1,3 @@
-management-only
+boot-safeoff
+daemon-hardware
+ota-storage

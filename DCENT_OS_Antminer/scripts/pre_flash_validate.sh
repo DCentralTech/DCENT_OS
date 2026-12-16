@@ -21,7 +21,7 @@
 # of the INACTIVE NAND slot (read-only mount-style attach) followed by
 # immediate ubidetach. The active slot is never touched.
 #
-# Phase 5B Agent E. D-Central Technologies, 2026.
+# Phase 5B. D-Central Technologies, 2026.
 
 set -eu
 
@@ -119,7 +119,7 @@ payload_magic() {
 
 # The Linux arm64 boot Image header carries the ASCII magic "ARM\x64" at
 # byte offset 0x38 (41524d64 as hex bytes). Every Amlogic lane ships the
-# donor vmlinux.bin raw — a uImage-wrapped kernel has never been produced
+# donor vmlinux.bin raw -- a uImage-wrapped kernel has never been produced
 # or consumed on these targets (see require-exact-build-inputs.sh pins).
 payload_magic_at() {
     _pm_file=$1
@@ -147,6 +147,7 @@ validate_board_payload_profile() {
     root_size=$4
     kernel_size=$5
     install_mode=${6:-absent}
+    storage_profile=${7:-legacy}
 
     case "$board" in
         # Amlogic targets with an evidence-backed host-driven rootfs-window
@@ -166,7 +167,7 @@ validate_board_payload_profile() {
             pass "AM3 root payload fits am3 rootfs window (${root_size}B <= ${DCENT_AM3_ROOTFS_WINDOW_DEC}B)"
             ;;
         # Denied-contract boards: magic-only admission. These emit
-        # package_only_denied (PACKAGE_ONLY_DENIED_TARGETS) — no storage
+        # package_only_denied (PACKAGE_ONLY_DENIED_TARGETS) -- no storage
         # window or flash authority is claimed, so none is imported.
         am3-s19xp|am3-s19jxp|am3-s21xp|am3-t21|am3-s19jproa|am3-s19jproplus|am3-s19jpro-aml|am3-s19kpro)
             ROOT_MAGIC=$(payload_magic "$root_path")
@@ -175,7 +176,15 @@ validate_board_payload_profile() {
             [ "$KERNEL_ARM64" = "41524d64" ] || fail "$board kernel payload is not a raw arm64 Image (magic@0x38=$KERNEL_ARM64)"
             pass "$board root uImage + kernel arm64 Image magic valid; no storage window or flash authority implied"
             ;;
-        am1-s9|am2-s19j|am2-s19jpro|am2-s19pro|am2-s17p)
+        #  s17-update (2026-10-17): am2-s17plus|am2-t17|am2-t17plus
+        # join the Zynq squashfs+FIT profile. Their device writers are
+        # fw_setenv-model clones of the am2-s17p writer, the geometry helper
+        # resolves them to the am2-s17p 23/179/210 inherited template, and
+        # their manifests now carry the target_sysupgrade installable
+        # contract (post-image-17-family.sh per-board route). Same admission
+        # rules as the siblings: squashfs root magic, bootm-ready kernel
+        # container, unconditional AM2 payload windows.
+        am1-s9|am2-s19j|am2-s19jpro|am2-s19pro|am2-s17p|am2-s17plus|am2-t17|am2-t17plus)
             ROOT_MAGIC=$(payload_magic "$root_path")
             case "$ROOT_MAGIC" in
                 68737173|73717368)
@@ -206,7 +215,7 @@ validate_board_payload_profile() {
                     fail "$board kernel payload is NOT a bootm-ready FIT/uImage (magic=$KERNEL_MAGIC) -- a bare zImage will brick the unit"
                     ;;
             esac
-            if ! dcent_zynq_geometry_select "$board"; then
+            if ! dcent_zynq_geometry_select_storage "$board" "$storage_profile"; then
                 fail "no canonical Zynq payload geometry for board '$board'"
             fi
             # AM1-A Drop-1 route scoping (owner adjudication
@@ -217,8 +226,8 @@ validate_board_payload_profile() {
             # DENIED self-update, so the self-update window admission is
             # waived for that package (the first-install route's containment
             # is the stock installer's own self-validating write path). Every
-            # other shape — including a legacy manifest with NO install_mode
-            # or one claiming target_sysupgrade — still fails closed here
+            # other shape -- including a legacy manifest with NO install_mode
+            # or one claiming target_sysupgrade -- still fails closed here
             # when oversized. The squashfs/FIT brick-safety magic checks
             # above stay unconditional. AM2 boards are unchanged:
             # unconditional windows.
@@ -227,7 +236,7 @@ validate_board_payload_profile() {
                 # The waiver is BOUNDED (merge-critic follow-up, both
                 # critics): the first-install route is the stock two-reboot
                 # transaction with HARD-SIZED phase-2 volumes (kernel -s
-                # 8MiB / rootfs -s 20MiB — stage1_builder.py:640/:642). A
+                # 8MiB / rootfs -s 20MiB -- stage1_builder.py:640/:642). A
                 # payload beyond those aborts MID-TRANSACTION (phase-1 flash
                 # + reboot already done), so an over-capacity payload keeps
                 # NO installable route and must fail closed here too.
@@ -383,16 +392,16 @@ validate_package_only() {
     # Typed operator-route contract (AM1-A Drop-1 route scoping): the
     # semantic helper admits exactly the known install_mode values and
     # validates the first_install_only denial shape (update_command must be
-    # JSON null). "absent" keeps legacy manifests (no toolbox block) valid —
+    # JSON null). "absent" keeps legacy manifests (no toolbox block) valid --
     # they claim the historical dual route and the geometry windows below
     # stay fully enforced for them.
     PACKAGE_INSTALL_MODE=$("$PYTHON3" "$MANIFEST_JSON_HELPER" query-install-mode "$MANIFEST" 2>/dev/null || echo)
     case "$PACKAGE_INSTALL_MODE" in
-        absent|target_sysupgrade|host_driven_rootfs_window_lab|first_install_only) ;;
+        absent|target_sysupgrade|host_driven_rootfs_window_lab|host_driven_7mtd_nvdata_ubifs|first_install_only) ;;
         package_only_denied)
             # Denial is a typed contract here, not a contradiction: boards
             # whose persistent-writer authority is unproven or incompatible
-            # (the PACKAGE_ONLY_DENIED_TARGETS set — am3-s19xp/s19jxp/
+            # (the PACKAGE_ONLY_DENIED_TARGETS set -- am3-s19xp/s19jxp/
             # s21xp/t21/s19jproa/s19jproplus) ship inspection-only
             # archives through this same structural validation, pinned by
             # the gates on their post-image scripts. The contradiction rule
@@ -405,6 +414,12 @@ validate_package_only() {
             ;;
     esac
     pass "MANIFEST.json toolbox route contract admitted (install_mode=$PACKAGE_INSTALL_MODE)"
+    PACKAGE_STORAGE_PROFILE=$("$PYTHON3" "$MANIFEST_JSON_HELPER" query-storage-profile "$MANIFEST" 2>/dev/null) \
+        || fail "MANIFEST.json storage profile is not an admitted typed contract"
+    if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+        "$PYTHON3" "$SCRIPT_DIR/lib/sysupgrade_s9_stock95.py" contract --manifest "$MANIFEST" >/dev/null \
+            || fail "signed stock95 artifacts differ from their exact admitted descriptors/bytes"
+    fi
     PACKAGE_INSTALLABLE=$(manifest_boolean_field installable "$MANIFEST" || echo)
     case "$PACKAGE_INSTALLABLE" in
         true|false) ;;
@@ -444,13 +459,13 @@ validate_package_only() {
     pass "payload sizes are non-zero (kernel=${KERNEL_SIZE}B root=${ROOT_SIZE}B)"
 
     # NOTE (merge-critic LOW-5, deliberately left as-is): the payload-profile
-    # admission — including the first-install-only waiver PASS lines — prints
+    # admission -- including the first-install-only waiver PASS lines -- prints
     # BEFORE the signature verification at the end of this function. Output
     # order is not a behavior contract, and reordering the signature check
     # ahead of the profile admission would change which failure surfaces
     # first for a doubly-invalid package (e.g. bad signature + oversized
     # payload); not a risk worth taking for cosmetics.
-    validate_board_payload_profile "$EXPECTED_BOARD" "$SUP_DIR/kernel" "$SUP_DIR/root" "$ROOT_SIZE" "$KERNEL_SIZE" "$PACKAGE_INSTALL_MODE"
+    validate_board_payload_profile "$EXPECTED_BOARD" "$SUP_DIR/kernel" "$SUP_DIR/root" "$ROOT_SIZE" "$KERNEL_SIZE" "$PACKAGE_INSTALL_MODE" "$PACKAGE_STORAGE_PROFILE"
 
     KERNEL_SHA=$(sha256sum "$SUP_DIR/kernel" | awk '{ print $1 }')
     ROOT_SHA=$(sha256sum "$SUP_DIR/root" | awk '{ print $1 }')
@@ -490,6 +505,14 @@ validate_package_only() {
             pass "unsigned-lab/v1 package accepted only because DCENT_ALLOW_UNSIGNED_SYSUPGRADE=1"
             ;;
     esac
+
+    if [ "$PACKAGE_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+        "$PYTHON3" "$SCRIPT_DIR/lib/stock95_target_runtime.py" \
+            --rootfs "$SUP_DIR/root" --capsule "$SUP_DIR/stock95-updater.tar" \
+            --pubkey "$DCENT_RELEASE_PUBKEY_FILE" --manifest "$MANIFEST" >/dev/null \
+            || fail "stock95 target runtime/key/ABI differs from signed source declaration"
+        pass "stock95 target/capsule/source ABI and installed authority match"
+    fi
 
     echo ""
     echo "PACKAGE-ONLY VALIDATION PASSED"

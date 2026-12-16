@@ -27,7 +27,7 @@ pub(super) fn admit(
 ) -> Result<()> {
     anyhow::ensure!(
         !requested || (!passthrough && identity == AsicProtocolIdentity::Bm1366
-            && matches!(board_target, "am3-s19k" | "am3-s19xp" | "am3-s19jxp")),
+            && matches!(board_target, "am3-s19k" | "am3-s19kpro" | "am3-s19xp" | "am3-s19jxp")),
         "native no-work initialization requires an exact S19k Pro, S19 XP or S19j XP native dispatch"
     );
     Ok(())
@@ -81,12 +81,12 @@ mod tests {
 
     #[test]
     fn native_diagnostic_is_exact_model_and_owner_bound() {
-        for target in ["am3-s19k", "am3-s19xp", "am3-s19jxp"] {
+        for target in ["am3-s19k", "am3-s19kpro", "am3-s19xp", "am3-s19jxp"] {
             assert!(admit(true, target, AsicProtocolIdentity::Bm1366, false).is_ok());
             assert!(admit(true, target, AsicProtocolIdentity::Bm1366, true).is_err());
             assert!(admit(true, target, AsicProtocolIdentity::Bm1368, false).is_err());
         }
-        for target in ["am3-s19kpro", "am3-s21", "am2-s19pro", "", "am3-s19k-extra"] {
+        for target in ["am3-s21", "am2-s19pro", "", "am3-s19k-extra"] {
             assert!(admit(true, target, AsicProtocolIdentity::Bm1366, false).is_err());
             assert!(admit(false, target, AsicProtocolIdentity::Bm1366, false).is_ok());
         }

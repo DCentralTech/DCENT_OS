@@ -4,6 +4,7 @@ import { rememberUpdateJob } from '../utils/updateJob';
 
 import type {
   StatusResponse, ConfigResponse, ConfigUpdateRequest, ConfigUpdateResponse,
+  TelemetryConsentResponse,
   DonationConfig, DonationConfigResponse, DonationInfoResponse,
   DashboardVersionResponse,
   DiagnosticsResponse,
@@ -24,7 +25,7 @@ import type {
   AutotunerStatusResponse, AutotunerChipHealthResponse, AutotunerVisibilityResponse,
   ChipHealthSnapshotResponse,
   HeaterStatusResponse, HeaterTargetRequest, HeaterTargetResponse,
-  HeaterPresetsResponse, RoomTempRequest, NightModeResponse, NightModeRequest,
+  HeaterPresetsResponse, RoomTempRequest, RoomTargetRequest, RoomThermostatStatus, NightModeResponse, NightModeRequest,
   ActionResponse, FirmwareUploadResponse,
   ChannelUpdateCheck, ChannelUpdateOperation,
   PowerCalibrationRequest, PowerCalibrationResponse,
@@ -64,6 +65,7 @@ import type {
   SolarTestResponse,
   SolarVerificationHistoryResponse,
   SolarVerificationSample,
+  TouPowerSchedule,
 } from './feature-types';
 import {
   getSessionToken,
@@ -322,7 +324,7 @@ type RawConfigResponse = Omit<ConfigResponse, 'mode'> & { mode: { active: ApiOpe
 type RawConfigUpdateRequest = Omit<ConfigUpdateRequest, 'mode'> & { mode?: { active: ApiOperatingMode } };
 type RawSystemInfoResponse = Omit<SystemInfoResponse, 'mode'> & { mode: ApiOperatingMode };
 
-function fromApiMode(mode: ApiOperatingMode): OperatingMode {
+export function fromApiMode(mode: ApiOperatingMode): OperatingMode {
   return mode === 'home' ? 'heater' : mode;
 }
 
@@ -602,6 +604,9 @@ export const api = {
   // Status & Config
   getStatus: async () => normalizeStatus(await get<RawStatusResponse>('/api/status')),
   getDashboardVersion: () => get<DashboardVersionResponse>('/api/dashboard/version'),
+  getMiningOwnerRisk: () => get<import('./types').MiningOwnerView>('/api/mining/owner-risk'),
+  changeMiningOwnerRisk: (action: '--accept-crash-cut-gap' | '--revoke-crash-cut-gap', disclosure: string) =>
+    post<import('./types').MiningOwnerView>('/api/mining/owner-risk', { action, disclosure }),
   getConfig: async () => normalizeConfig(await get<RawConfigResponse>('/api/config')),
   getDonationConfig: async () => {
     try {
@@ -716,6 +721,10 @@ export const api = {
     return null;
   },
   completeSetup: () => post<ActionResponse>('/api/setup/complete'),
+  // W9-D2 G7 — read-only live consent state for the telemetry consent pane.
+  // The route always answers on an image carrying the feature (404 = the
+  // image predates it); it exposes no write surface of its own.
+  getTelemetryConsent: () => get<TelemetryConsentResponse>('/api/telemetry/consent'),
   updateConfig: (cfg: ConfigUpdateRequest) => post<ConfigUpdateResponse>('/api/config', toApiConfigUpdate(cfg)),
   getSystemInfo: async () => normalizeSystemInfo(await get<RawSystemInfoResponse>('/api/system/info')),
   getDeviceCapability: () => get<DeviceCapabilityDescriptor>('/api/v1/capabilities'),
@@ -771,9 +780,61 @@ export const api = {
       throw err;
     }
   },
+  /**
+   * Chain-observability lane (wave 12): fetch the §9.6 chain-tag law
+   * descriptor + live ledger readout (per-path derivation counters, RX
+   * cross-check verdicts). Unauthenticated. Null on older daemons without
+   * the route — the panel renders nothing there. The mismatch counter is
+   * HW-error-class accounting, never a share gate.
+   */
+  getChainTagLedgerInfo: async (): Promise<import('./types').ChainTagLedgerInfoResponse | null> => {
+    try {
+      const info = await get<import('./types').ChainTagLedgerInfoResponse>('/api/chains/info');
+      return Array.isArray(info?.ledger?.paths) ? info : null;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+  /**
+   * Rollback target discovery is read-only. Use confirm:false to plan and
+   * confirm:true with the typed phrase ROLL BACK FIRMWARE to execute.
+   * Returns null when an older daemon lacks the route.
+   */
+  getRollbackTargets: async (): Promise<import('./types').RollbackTargetsResponse | null> => {
+    try {
+      return await get<import('./types').RollbackTargetsResponse>('/api/system/rollback/targets');
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+  requestRollbackPlan: (kind: string, targetId: string) =>
+    post<import('./types').RollbackPlanResponse>('/api/system/rollback', {
+      kind, target_id: targetId, confirm: false,
+    }),
+  executeRollback: (kind: string, targetId: string, confirmStringTyped: string) =>
+    post<import('./types').RollbackExecuteResponse>('/api/system/rollback', {
+      kind, target_id: targetId, confirm_string_typed: confirmStringTyped, confirm: true,
+    }),
+  getRollbackStatus: async (): Promise<import('./types').RollbackStatusResponse | null> => {
+    try {
+      return await get<import('./types').RollbackStatusResponse>('/api/system/rollback/status');
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        return null;
+      }
+      throw err;
+    }
+  },
   getChainPresence: async (): Promise<import('./types').ChainPresenceResponse | null> => {
     try {
-      return await get<import('./types').ChainPresenceResponse>('/api/mining/chain/presence');
+      const presence = await get<import('./types').ChainPresenceResponse>('/api/mining/chain/presence');
+      return Array.isArray(presence?.chains) ? presence : null;
     } catch (err) {
       if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
         return null;
@@ -815,12 +876,50 @@ export const api = {
       throw err;
     }
   },
-  getThermalPowerPosture: () => get<ThermalPowerPostureResponse>('/api/thermal/posture'),
+  //  H5 — per-hashboard telemetry history (dcentos.chain-history/v1).
+  // POLLED at the sample cadence (10 s), deliberately not WebSocket: the
+  // dataset is a 10 s-cadence ring, so WS buys nothing and costs
+  // backpressure (R3 §2.4 call; wsManager REST-fallback resilience
+  // already covers transport loss). Degrades to null on older daemons so
+  // the Hashboards view renders its honest unavailable state.
+  getChainHistory: async (
+    window: '10m' | '1h' | '2h' | '48h' = '1h',
+  ): Promise<import('./types').ChainHistoryResponse | null> => {
+    try {
+      const history = await get<import('./types').ChainHistoryResponse | null>(
+        `/api/metrics/chain-history?window=${encodeURIComponent(window)}`,
+      );
+      if (history?.profile !== 'dcentos.chain-history/v1'
+        || !Array.isArray(history.chains)
+        || !Array.isArray(history.fans)
+        || !history.chains.every(chain => Array.isArray(chain?.points)
+          && chain.points.every(point => Number.isFinite(point?.timestamp_ms)))
+        || !history.fans.every(fan => Array.isArray(fan?.points)
+          && fan.points.every(point => Number.isFinite(point?.timestamp_ms)))) {
+        return null;
+      }
+      return history;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+  getThermalPowerPosture: async () => {
+    const posture = await get<ThermalPowerPostureResponse>('/api/thermal/posture');
+    if (!posture?.thermal?.thresholds || !posture.fans || !posture.power
+      || !posture.runtime_ownership || !posture.curtailment) {
+      throw new Error('Thermal and power posture is unavailable');
+    }
+    return posture;
+  },
   getMiningWorkPosture: () => get<MiningWorkPostureResponse>('/api/mining/work/posture'),
   getMiningPipelineManifest: () => get<MiningPipelineManifestResponse>('/api/mining/pipeline/manifest'),
   getMiningPipelineSnapshot: () => get<MiningPipelineSnapshot>('/api/mining/pipeline/snapshot'),
   getMiningPipelineSnapshotSchema: () => get<MiningPipelineSnapshotSchemaResponse>('/api/mining/pipeline/snapshot/schema'),
-  saveTouSchedule: (schedule: unknown) => post<ActionResponse>('/api/tou/schedule', schedule),
+  getTouSchedule: () => get<TouPowerSchedule>('/api/tou/schedule'),
+  saveTouSchedule: (schedule: TouPowerSchedule) => post<ActionResponse & { persisted?: boolean }>('/api/tou/schedule', schedule),
   getHistory: async () => normalizeHistory(await get<HistoryResponse>('/api/history')),
   getShareHistory: async () => normalizeShareHistory(await get<{ events?: RawRecentShareEvent[] }>('/api/history/shares')),
   getHistoryAudit: (limit = 64) => get<HistoryAuditResponse>(`/api/history/audit?limit=${encodeURIComponent(String(limit))}`),
@@ -853,6 +952,18 @@ export const api = {
   // Read-only thermal supervisor snapshot (Wave-G). Carries the DIAGNOSTIC
   // chip-imbalance telemetry (inter-chip temp spread; never a control input).
   getThermalSupervisor: () => get<ThermalSupervisorSnapshot>('/api/thermal/supervisor'),
+  // Read-only cooling-mode taxonomy (Auto/Manual/Immersion/Hydro + fans-disabled flags).
+  getCoolingModes: () => get<{
+    schema?: string;
+    read_only?: boolean;
+    cooling_modes?: Array<{
+      mode: string;
+      value: number;
+      fans_disabled: boolean;
+      requires_pid_loop: boolean;
+    }>;
+    notes?: string;
+  }>('/api/thermal/cooling_modes'),
   // Persistent, redacted, newest-first audit log (W10). Survives reboots.
   getAuditLog: (offset = 0, limit = 50) =>
     get<AuditLogResponse>(`/api/audit-log?offset=${offset}&limit=${limit}`),
@@ -862,8 +973,13 @@ export const api = {
   setHeaterTarget: (target: HeaterTargetRequest) => post<HeaterTargetResponse>('/api/home/target', target),
   getHeaterPresets: () => get<HeaterPresetsResponse>('/api/home/presets'),
   setRoomTemp: (req: RoomTempRequest) => post<ActionResponse>('/api/home/room-temp', req),
+  setRoomTarget: (req: RoomTargetRequest) => post<{ room_thermostat: RoomThermostatStatus }>('/api/home/room-target', req),
   getNightMode: () => get<NightModeResponse>('/api/home/night-mode'),
-  setNightMode: (req: NightModeRequest) => post<ActionResponse>('/api/home/night-mode', req),
+  setNightMode: async (req: NightModeRequest) => {
+    const result = await post<ActionResponse & { appliedRuntime?: boolean; savedOnly?: boolean }>('/api/home/night-mode', req);
+    if (result.status !== 'ok') throw new Error(result.message || 'Failed to save night mode settings');
+    return result;
+  },
   getHeaterHistory: async () => normalizeHistory(await get<HistoryResponse>('/api/home/history')),
 
   // Fan control
@@ -874,7 +990,12 @@ export const api = {
   getPowerCalibration: () => get<PowerCalibrationResponse>('/api/config/power-calibration'),
   updatePowerCalibration: (req: PowerCalibrationRequest) => post<PowerCalibrationResponse>('/api/config/power-calibration', req),
   getPsuOverride: () => get<PsuOverrideResponse>('/api/config/psu-override'),
-  updatePsuOverride: (req: PsuOverrideRequest) => post<{ status: string; message?: string }>('/api/config/psu-override', req),
+  updatePsuOverride: (req: PsuOverrideRequest) => post<{
+    status: string;
+    message?: string;
+    persisted?: boolean;
+    variant_surfaces_agree?: boolean | null;
+  }>('/api/config/psu-override', req),
   getMqttConfig: () => get<MqttConfig>('/api/config/mqtt'),
   updateMqttConfig: (cfg: MqttConfig) => post<{ status: string; message: string; config?: MqttConfig }>('/api/config/mqtt', cfg),
   testMqttConfig: (cfg: MqttConfig) => post<MqttTestResponse>('/api/config/mqtt/test', cfg),
@@ -930,7 +1051,13 @@ export const api = {
   getBoardHealthStatus: (id: string) => get<DiagnosticStatusResponse>(`/api/diagnostics/board-health/status?test_id=${id}`),
   getBoardHealthResult: (id: string) => get<DiagnosticResultResponse>(`/api/diagnostics/board-health/result?test_id=${id}`),
   getRecentDiagnosticReports: (limit = 10) => get<RecentDiagnosticReportsResponse>(`/api/diagnostics/reports/recent?limit=${limit}`),
-  getLogManifest: () => get<LogManifestResponse>('/api/diagnostics/logs/manifest'),
+  getLogManifest: async () => {
+    const manifest = await get<LogManifestResponse>('/api/diagnostics/logs/manifest');
+    if (!Array.isArray(manifest?.sources) || !Array.isArray(manifest.limitations)) {
+      throw new Error('Log source manifest is unavailable');
+    }
+    return manifest;
+  },
   getDiagnosticFailureModes: () => get<DiagnosticsFailureModesResponse>('/api/diagnostics/failure_modes'),
   getChainDiagnostics: (id: number) => get<ChainDiagnosticsResponse>(`/api/diagnostics/chain?id=${encodeURIComponent(String(id))}`),
   getLocalRejects: (limit?: number) => get<LocalRejectsResponse>(

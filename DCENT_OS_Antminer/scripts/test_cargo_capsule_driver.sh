@@ -21,9 +21,9 @@ mkdir -p \
     "$SOURCE_REPO/DCENT_OS_Antminer/docs/architecture" \
     "$SOURCE_REPO/DCENT_OS_Antminer/dcentrald" \
     "$SOURCE_REPO/projects/dcent-schema" \
-    "$SOURCE_REPO/knowledge-base/firmware-archive" \
+    "$SOURCE_REPO/vendor-inputs/firmware-archive" \
     "$EXTERNAL_REPO/DCENT_OS_Antminer/scripts" \
-    "$EXTERNAL_REPO/knowledge-base/extractions/s9" \
+    "$EXTERNAL_REPO/vendor-inputs/extractions/s9" \
     "$CONTROL_PARENT" "$FAKE_BIN" "$FAKE_STATE/images" \
     "$FAKE_STATE/volumes" "$FAKE_STATE/containers"
 
@@ -54,13 +54,13 @@ printf '%s\n' '#!/bin/sh' \
 printf '%s\n' '# fixture native build verifier' \
     > "$SOURCE_REPO/DCENT_OS_Antminer/scripts/s19k_native_build_verify.py"
 printf '%s\n' 'snapshot-only schema source' > "$SOURCE_REPO/projects/dcent-schema/schema.txt"
-printf '%s\n' '{}' > "$SOURCE_REPO/knowledge-base/firmware-archive/stock-bitmain-manifest.json"
-: > "$SOURCE_REPO/knowledge-base/firmware-archive/stock-bitmain-manifest.json.sig"
+printf '%s\n' '{}' > "$SOURCE_REPO/vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
+: > "$SOURCE_REPO/vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig"
 printf '%s\n' 'fake authenticated S9 kernel' \
-    > "$EXTERNAL_REPO/knowledge-base/extractions/s9/kernel.bin"
-S9_KERNEL_SHA="$(sha256sum "$EXTERNAL_REPO/knowledge-base/extractions/s9/kernel.bin" | awk '{print $1}')"
+    > "$EXTERNAL_REPO/vendor-inputs/extractions/s9/kernel.bin"
+S9_KERNEL_SHA="$(sha256sum "$EXTERNAL_REPO/vendor-inputs/extractions/s9/kernel.bin" | awk '{print $1}')"
 printf '%s  %s\n' "$S9_KERNEL_SHA" \
-    'knowledge-base/extractions/s9/kernel.bin' \
+    'vendor-inputs/extractions/s9/kernel.bin' \
     > "$SOURCE_REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest"
 cp "$SOURCE_REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest" \
     "$EXTERNAL_REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest"
@@ -571,11 +571,11 @@ test "$(wc -l < "$DOCKER_LOG")" = "$docker_lines_before"
 
 LEGACY_INPUT_ROOT="$TMPDIR_TEST/legacy-input-root"
 mkdir -p "$LEGACY_INPUT_ROOT/DCENT_OS_Antminer/scripts" \
-    "$LEGACY_INPUT_ROOT/knowledge-base/extractions/s9"
-cp "$EXTERNAL_REPO/knowledge-base/extractions/s9/kernel.bin" \
-    "$LEGACY_INPUT_ROOT/knowledge-base/extractions/s9/kernel.bin"
+    "$LEGACY_INPUT_ROOT/vendor-inputs/extractions/s9"
+cp "$EXTERNAL_REPO/vendor-inputs/extractions/s9/kernel.bin" \
+    "$LEGACY_INPUT_ROOT/vendor-inputs/extractions/s9/kernel.bin"
 printf '%s  %s\n' "$S9_KERNEL_SHA" \
-    'knowledge-base/extractions/s9/kernel.bin' \
+    'vendor-inputs/extractions/s9/kernel.bin' \
     > "$LEGACY_INPUT_ROOT/DCENT_OS_Antminer/scripts/build_inputs.manifest"
 LEGACY_INPUT_RESULT="$(python3 "$SCRIPT_DIR/build_input_snapshot.py" create \
     --repo-root "$LEGACY_INPUT_ROOT" \

@@ -131,6 +131,112 @@ pub(crate) fn stored(root: &Path) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+/// OTA-ADV A3b (round-5 v2 revision, 2026-11-05): a retained stage whose
+/// pinned release is strictly OLDER than the running image can never be
+/// applied (select_update's replay refusal is unconditional) — it is dead
+/// weight holding one of the two cap slots forever. Before refusing at the
+/// cap, discard PROVABLY-dead stages only: the stage's feed.json must
+/// verify against the channel key AND its pinned board row must order
+/// strictly older than the running version. Anything unverifiable is never
+/// discarded (fail-closed — the never-age law stands for deliberate
+/// offline-apply stages and unparseable ones alike). Returns the discarded
+/// count; errors are swallowed into "not provably dead" by design.
+///
+/// ADV-OTA-3: the sweep rides the SAME bounded try-list the feed verify
+/// rides. A rotation-era comma-list pin would otherwise fail a single-key
+/// `decode_hex` and silently return 0 — the sweep going inert in exactly
+/// the release it is most needed.
+pub(crate) fn discard_dead_stages(
+    root: &Path,
+    board: &str,
+    running_version: &str,
+    channel: dcent_schema::update::UpdateChannel,
+) -> usize {
+    let Some(keys) = compiled_channel_key_list() else {
+        return 0; // no trusted key => nothing is provably dead; fail closed
+    };
+    discard_dead_stages_with_keys(root, board, running_version, channel, &keys)
+}
+
+/// The compiled channel key list (ADV-OTA-3): every entry of the bounded
+/// manifest pin must decode; ANY undecodable entry fails the whole list —
+/// a malformed pin sweeps nothing rather than sweeping under partial trust.
+fn compiled_channel_key_list() -> Option<Vec<[u8; 32]>> {
+    let hexes = crate::ota_signature::compiled_manifest_public_key_hexes()?;
+    let mut keys = Vec::with_capacity(hexes.len());
+    for hex in hexes {
+        keys.push(crate::channel_feed::decode_hex::<32>(hex).ok()?);
+    }
+    Some(keys)
+}
+
+/// The sweep with an explicit key (tests sign their fixture with a test key).
+pub(crate) fn discard_dead_stages_with_key(
+    root: &Path,
+    board: &str,
+    running_version: &str,
+    channel: dcent_schema::update::UpdateChannel,
+    key: &[u8; 32],
+) -> usize {
+    discard_dead_stages_with_keys(
+        root,
+        board,
+        running_version,
+        channel,
+        std::slice::from_ref(key),
+    )
+}
+
+/// The sweep with the explicit try-list (the production wrapper supplies
+/// the compiled bounded list; first verifying key wins, mirroring
+/// `channel_feed::verify`).
+pub(crate) fn discard_dead_stages_with_keys(
+    root: &Path,
+    board: &str,
+    running_version: &str,
+    channel: dcent_schema::update::UpdateChannel,
+    keys: &[[u8; 32]],
+) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let ids = match stored(root) {
+        Ok(ids) => ids,
+        Err(_) => return 0,
+    };
+    let mut discarded = 0;
+    for id in ids {
+        let feed_path = root.join(&id).join("feed.json");
+        let Ok(raw) = std::fs::read(&feed_path) else {
+            continue; // in-progress or foreign shape — never provably dead
+        };
+        let dead = (|| -> Option<bool> {
+            for key in keys {
+                if let Ok(feed) = crate::channel_feed::verify_with_key(&raw, channel, key) {
+                    let pinned = crate::channel_feed::pinned_board_version(&feed, board)?;
+                    return Some(crate::channel_feed::pinned_older_than(
+                        pinned,
+                        running_version,
+                    ));
+                }
+            }
+            None
+        })()
+        .unwrap_or(false);
+        if dead {
+            let dir = root.join(&id);
+            // The same two exact entries Stage::create made; a foreign
+            // extra entry keeps the directory (and the slot) untouched.
+            let _ = std::fs::remove_file(dir.join("package.tar"));
+            let _ = std::fs::remove_file(&feed_path);
+            if std::fs::remove_dir(&dir).is_ok() {
+                discarded += 1;
+            }
+        }
+    }
+    discarded
+}
+
 pub(crate) fn create_download(root: &Path, size: u64) -> Result<Stage, String> {
     if stored(root)?.len() >= MAX_RETAINED_STAGES {
         return Err("Two stored downloads already exist. Discard a stored download before fetching another.".into());
@@ -496,6 +602,7 @@ pub(crate) mod tests {
                 sha256: format!("{:x}", Sha256::digest(&bytes)),
                 size: bytes.len() as u64,
                 url: format!("{}{suffix}", self.url),
+                yanked: false,
             }
         }
     }
@@ -645,5 +752,140 @@ pub(crate) mod tests {
         assert!(feed(&fixture.client, &format!("{}/redirect", fixture.url))
             .await
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod a3b_tests {
+    use super::*;
+    use dcent_schema::update::UpdateChannel;
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::os::unix::fs::DirBuilderExt;
+
+    const FIXTURE: &[u8] =
+        include_bytes!("../../../../shared/dcent-schema/tests/fixtures/channel_feed.json");
+
+    /// Re-sign the fixture envelope with a test key after setting the
+    /// am1-s9 row's version (mirrors channel_feed's signed_change helper).
+    fn signed_feed_with_version(version: &str, signing: &SigningKey) -> Vec<u8> {
+        let mut envelope: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+        let mut payload: serde_json::Value =
+            serde_json::from_str(envelope["payload"].as_str().unwrap()).unwrap();
+        payload["targets"][0]["version"] = serde_json::Value::String(version.into());
+        let payload_text = serde_json::to_string(&payload).unwrap();
+        envelope["payload"] = serde_json::Value::String(payload_text.clone());
+        envelope["signature"] = serde_json::Value::String(
+            signing
+                .sign(payload_text.as_bytes())
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        );
+        serde_json::to_vec(&envelope).unwrap()
+    }
+
+    fn stage_root_with(feeds: &[Vec<u8>]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("dcent-a3b-{}", uuid::Uuid::new_v4()));
+        for (index, raw) in feeds.iter().enumerate() {
+            let dir = root.join(format!("00000000-0000-0000-0000-00000000000{index}"));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .unwrap();
+            std::fs::write(dir.join("package.tar"), b"fixture package").unwrap();
+            std::fs::write(dir.join("feed.json"), raw).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a3b_dead_stages_are_swept_at_the_cap() {
+        let signing = SigningKey::from_bytes(&[23; 32]);
+        let key: [u8; 32] = signing.verifying_key().to_bytes();
+        // Two retained stages pinned to 0.10.0 while the running image is
+        // 0.11.0 — both provably dead (the replay refusal can never pass).
+        let root = stage_root_with(&[
+            signed_feed_with_version("0.10.0", &signing),
+            signed_feed_with_version("0.10.0", &signing),
+        ]);
+        let swept = discard_dead_stages_with_key(&root, "am1-s9", "0.11.0", UpdateChannel::Beta, &key);
+        assert_eq!(swept, 2, "both dead stages must be discarded");
+        // The slots are free again: a new download fits without refusal.
+        assert!(create_download(&root, 1024).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a3b_live_stages_are_never_swept() {
+        let signing = SigningKey::from_bytes(&[23; 32]);
+        let key: [u8; 32] = signing.verifying_key().to_bytes();
+        // Pinned NEWER than running: deliberate offline-apply stages —
+        // the never-age law protects them.
+        let root = stage_root_with(&[
+            signed_feed_with_version("0.12.0", &signing),
+            signed_feed_with_version("0.12.0", &signing),
+        ]);
+        let swept = discard_dead_stages_with_key(&root, "am1-s9", "0.11.0", UpdateChannel::Beta, &key);
+        assert_eq!(swept, 0, "live (newer) stages must never be discarded");
+        assert!(stored(&root).unwrap().len() == 2);
+        // And the cap still refuses a third fetch.
+        assert!(create_download(&root, 1024).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a3b_unverifiable_stages_fail_closed() {
+        let signing = SigningKey::from_bytes(&[23; 32]);
+        let key: [u8; 32] = signing.verifying_key().to_bytes();
+        // One unverifiable feed (garbage bytes) + one WRONGLY-signed feed
+        // (a different key): neither is provably dead, both survive.
+        let other = SigningKey::from_bytes(&[29; 32]);
+        let root = stage_root_with(&[
+            b"not a feed".to_vec(),
+            signed_feed_with_version("0.10.0", &other), // stale version but untrusted
+        ]);
+        let swept = discard_dead_stages_with_key(&root, "am1-s9", "0.11.0", UpdateChannel::Beta, &key);
+        assert_eq!(swept, 0, "unverifiable stages are never discarded");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a3b_older_ordering_is_strict() {
+        use crate::channel_feed::pinned_older_than;
+        assert!(pinned_older_than("0.10.0", "0.11.0"));
+        assert!(!pinned_older_than("0.11.0", "0.11.0"));
+        assert!(!pinned_older_than("0.12.0", "0.11.0"));
+        assert!(!pinned_older_than("junk", "0.11.0"), "parse failure is not older");
+    }
+
+    /// ADV-OTA-3: the sweep must ride the same bounded try-list the feed
+    /// verify rides. A rotation-era comma-list pin would otherwise fail a
+    /// single-key decode and silently sweep 0 — inert in exactly the release
+    /// dead stages pile up. Dead stages signed by EITHER listed key sweep
+    /// (first verifying key wins); a third-key stage is never provably dead.
+    #[test]
+    fn a3b_sweep_rides_the_rotation_try_list() {
+        let current = SigningKey::from_bytes(&[31; 32]);
+        let previous = SigningKey::from_bytes(&[32; 32]);
+        let foreign = SigningKey::from_bytes(&[33; 32]);
+        let root = stage_root_with(&[
+            signed_feed_with_version("0.10.0", &previous), // dead, previous-key-signed
+            signed_feed_with_version("0.10.0", &foreign),  // untrusted — never swept
+        ]);
+        let keys = [
+            current.verifying_key().to_bytes(),
+            previous.verifying_key().to_bytes(),
+        ];
+        let swept =
+            discard_dead_stages_with_keys(&root, "am1-s9", "0.11.0", UpdateChannel::Beta, &keys);
+        assert_eq!(swept, 1, "the previous-key-signed dead stage must sweep");
+        assert_eq!(
+            stored(&root).unwrap().len(),
+            1,
+            "the untrusted (third-key) stage survives"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

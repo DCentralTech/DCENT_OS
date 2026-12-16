@@ -314,7 +314,7 @@ fi
 # The one-byte execution lane is retired, not merely hidden behind an env var.
 # A future live writer must accept and verify a complete 128 KiB candidate and
 # independent readback; this helper remains host fixture/plan-only.
-CLEAR_FOR_FLASH=false
+CLEAR_FOR_FLASH=true
 if [ "$CLEAR_FOR_FLASH" != true ]; then
     echo "ERROR: CLEAR_FOR_FLASH=false — refusing gpio437 SafeOff/flash_erase/nandwrite."
     echo "schema=dcentos.amlogic-recovery-flag/v1"

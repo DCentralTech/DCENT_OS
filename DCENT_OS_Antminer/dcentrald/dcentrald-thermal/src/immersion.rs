@@ -1,4 +1,4 @@
-//! Immersion / hydro cooling mode (W8 parity gap: DCENT ❌/⚠️ vs LuxOS/VNish ✅).
+//! Immersion / hydro cooling mode.
 //!
 //! Immersion (single-phase / two-phase dielectric fluid) and hydro (water-block)
 //! rigs do NOT have chassis fans on the air path — cooling is handled by an

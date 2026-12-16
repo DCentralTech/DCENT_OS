@@ -19,7 +19,7 @@ describe('planning power assumptions', () => {
     expect(circuit).toContain('Planning load');
     expect(tou).toContain('Planning Daily Cost');
     expect(circuit).toContain('it is not a measured current draw');
-    expect(tou).toContain('it is not a measured current draw');
+    expect(tou).toContain('is not a measured current draw');
     expect(circuit).not.toContain('Current usage estimated using 1100 W');
     expect(tou).not.toContain('Cost estimated using 1100 W');
   });

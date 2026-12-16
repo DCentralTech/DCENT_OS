@@ -1,0 +1,436 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Flip the Zynq A/B boot selection back to the OTHER firmware slot —
+# the rollback executor for the
+# redundant_slots + zynq_ubi_fw_setenv board class.
+#
+# NEVER-DESTRUCTIVE LAW: the target slot's UBI volumes (kernel uImage
+# CRC + rootfs magic) are verified intact BEFORE the env flip, and
+# re-verified semantics are fail-closed: an unverifiable previous slot
+# REFUSES (exit 21), never a best-effort flip. The flip itself is
+# fw_setenv --script only (libubootenv redundant-copy atomic) — raw
+# dd/flash_erase/nandwrite on the env partition are forbidden by the
+# am2 pl35x law and are not present here.
+#
+# Usage: dcent-rollback-slot-flip --plan /tmp/dcent-rollback-plan.json
+# The plan JSON is produced by the daemon (or dcent-rollback host tool)
+# and re-validated here against the device's ACTUAL state; the executor
+# trusts nothing it did not just observe. On success a receipt is
+# published to /data/dcent/rollback/<plan_id>/receipt.json for the
+# post-reboot verification hook. The caller reboots after reviewing
+# the readback.
+#
+# Exit codes:
+#    0 rollback prepared (env committed to the previous slot; reboot pending)
+#    1 unexpected operational failure
+#    2 usage error
+#   20 plan rejected: schema/state mismatch (env or slots drifted)
+#   21 rollback target verification REFUSED (previous slot not proven intact)
+#   22 environment flip not committed (unchanged or indeterminate readback)
+set -eu
+umask 077
+LIB=/usr/libexec/dcentos
+
+[ "$(id -u)" = 0 ] || exit 1
+
+PLAN_FILE=
+INSPECT=0
+SOURCE_PROOF=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --source-proof) SOURCE_PROOF=1; shift ;;
+        --inspect) INSPECT=1; shift ;;
+        --plan) PLAN_FILE=${2:-}; shift 2 ;;
+        *) echo "Usage: dcent-rollback-slot-flip --plan FILE" >&2; exit 2 ;;
+    esac
+done
+if [ "$SOURCE_PROOF" = 1 ]; then
+    [ -z "$PLAN_FILE" ] && [ "$INSPECT" = 0 ] || exit 2
+else
+case "$PLAN_FILE" in ''|*[!A-Za-z0-9./_-]*|*..*)
+    echo "Invalid plan path" >&2; exit 2 ;; esac
+fi
+
+DEPLOY_LOCK_HELPER=$LIB/dcentos-deploy-lock
+if [ "${DCENT_ROLLBACK_DEPLOY_LOCK_HELD:-0}" != 1 ]; then
+    if [ "$SOURCE_PROOF" = 1 ]; then
+        exec "$DEPLOY_LOCK_HELPER" -- env DCENT_ROLLBACK_DEPLOY_LOCK_HELD=1 "$0" --source-proof
+    fi
+    if [ "$INSPECT" = 1 ]; then set -- --inspect; else set --; fi
+    exec "$DEPLOY_LOCK_HELPER" -- env DCENT_ROLLBACK_DEPLOY_LOCK_HELD=1 "$0" --plan "$PLAN_FILE" "$@"
+fi
+[ "$(readlink "/proc/$PPID/exe")" = "$DEPLOY_LOCK_HELPER" ] || exit 1
+
+# Keep the machine-readable inspection/proof separate from UBI utility output.
+if [ "$INSPECT" = 1 ] || [ "$SOURCE_PROOF" = 1 ]; then
+    exec 3>&1 1>&2
+fi
+
+. "$LIB/sysupgrade-transaction-lock.sh"
+. "$LIB/sysupgrade-transaction-workspace.sh"
+. "$LIB/sysupgrade-uboot-env-admission.sh"
+. "$LIB/dcentrald-deploy-upgrade-guard.sh"
+. "$LIB/sysupgrade-ubi-identity.sh"
+. "$LIB/sysupgrade-ubi-node.sh"
+. "$LIB/sysupgrade-rollback-attachment.sh"
+
+SYSUPGRADE_LOCK_DIR=/run/dcentos-sysupgrade.lock
+FW_ENV_CONFIG=/etc/fw_env.config
+VERIFY_TOOL=$LIB/dcent_rollback_verify.py
+RECEIPT_ROOT=/data/dcent/rollback
+DATA_MOUNT=
+DATA_MODE=ro
+
+dcent_rollback_ubi_attach_device()
+{
+    dcent_ubi_node_admit /sys/class/misc/ubi_ctrl/dev /dev ubi_ctrl || return 1
+    ubiattach -m "$1" -d "$2" -O 2048 --max-beb-per1024=20
+}
+
+dcent_rollback_ubi_detach_device()
+{
+    dcent_ubi_node_admit /sys/class/misc/ubi_ctrl/dev /dev ubi_ctrl || return 1
+    ubidetach -d "$1"
+}
+
+# Only unmount a read-only mount we created for this exact UBI attachment.
+release_data_mount()
+{
+    [ -n "$DATA_MOUNT" ] || return 0
+    mount_state=$(awk -v path="$DATA_MOUNT" -v mode="$DATA_MODE" -v src="ubi$RB_UBI_NUMBER:rootfs_data" '
+        $2 == path {
+            if (++hits == 1 && $1 == src && $3 == "ubifs" && index("," $4 ",", "," mode ",")) owned=1
+        }
+        END { print hits == 0 ? "absent" : (hits == 1 && owned ? "owned" : "unknown") }
+    ' /proc/mounts) || return 1
+    case "$mount_state" in
+        absent) ;;
+        owned) umount "$DATA_MOUNT" || return 1 ;;
+        *) return 1 ;;
+    esac
+    DATA_MOUNT=
+}
+
+cleanup()
+{
+    _rb_result=$?
+    trap - EXIT HUP INT TERM
+    if ! release_data_mount || ! dcent_rollback_ubi_detach_owned || ! dcent_sysupgrade_workspace_cleanup /proc/mounts; then
+        if [ "${DCENT_SYSUPGRADE_LOCK_PHASE:-}" = active ]; then
+            dcent_sysupgrade_lock_require_cleanup || :
+        fi
+        echo "rollback resource cleanup is unresolved; retaining transaction lock and workspace for inspection" >&2
+        _rb_result=1
+    elif ! dcent_sysupgrade_lock_release; then
+        _rb_result=1
+    fi
+    exit "$_rb_result"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+dcent_sysupgrade_lock_acquire "$SYSUPGRADE_LOCK_DIR" /proc /proc/sys/kernel/random/boot_id
+dcent_sysupgrade_workspace_create /tmp
+dcent_deploy_upgrade_guard
+dcent_zynq_uboot_env_admit "$FW_ENV_CONFIG" /proc/mtd /sys/class/mtd /dev/mtd4
+
+# --- Plan re-validation: the plan is a REQUEST, never authority -------
+if [ "$SOURCE_PROOF" = 0 ]; then
+[ -f "$PLAN_FILE" ] && [ ! -L "$PLAN_FILE" ] && [ "$(stat -c %u "$PLAN_FILE")" = 0 ] || exit 20
+[ "$(stat -c %s "$PLAN_FILE")" -le 8192 ] || exit 20
+
+PLAN_KEY=$(python3 - "$PLAN_FILE" "$VERIFY_TOOL" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("v", sys.argv[2])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+plan = json.loads(open(sys.argv[1]).read())
+if plan.get("schema") != 1 or plan.get("kind") != "zynq_slot_flip":
+    sys.exit(20)
+key = plan.get("env_key")
+target = plan.get("env_value_target")
+current = plan.get("env_value_current")
+if key not in v.ALLOWED_SELECTOR_KEYS:
+    sys.exit(20)
+if v.flip_value(current) != target:
+    sys.exit(20)
+print(f"{key}\n{current}\n{target}\n{plan.get('plan_id','')}\n"
+      f"{plan.get('expected_kernel_sha256') or ''}")
+PY
+) || exit 20
+PLAN_ENV_KEY=$(printf '%s\n' "$PLAN_KEY" | sed -n 1p)
+PLAN_ENV_CURRENT=$(printf '%s\n' "$PLAN_KEY" | sed -n 2p)
+PLAN_ENV_TARGET=$(printf '%s\n' "$PLAN_KEY" | sed -n 3p)
+PLAN_ID=$(printf '%s\n' "$PLAN_KEY" | sed -n 4p)
+PLAN_KERNEL_SHA=$(printf '%s\n' "$PLAN_KEY" | sed -n 5p)
+case "$PLAN_ID" in ''|*[!A-Za-z0-9._-]*|.|..) echo "Invalid plan id" >&2; exit 2 ;; esac
+
+else
+    PLAN_ENV_KEY=
+    PLAN_ENV_CURRENT=
+    PLAN_KERNEL_SHA=
+fi
+
+RB_DIR=$(dcent_sysupgrade_workspace_path rollback-slot-flip)
+mkdir -m 700 "$RB_DIR"
+
+# --- Observe the ACTUAL environment ----------------------------------
+fw_printenv -c "$FW_ENV_CONFIG" > "$RB_DIR/env.before" 2> "$RB_DIR/env.errors" || exit 1
+[ ! -s "$RB_DIR/env.errors" ] || exit 1
+ACTUAL_TARGET=$(python3 - "$RB_DIR/env.before" "$VERIFY_TOOL" "$PLAN_ENV_KEY" "$PLAN_ENV_CURRENT" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("v", sys.argv[2])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+env = v.parse_env(open(sys.argv[1]).read())
+key, value = v.selector_from_env(env, tuple(k for k in (sys.argv[3], "bootslot", "active_slot", "firmware", "dcent_boot_slot") if k))
+if sys.argv[3] and (key != sys.argv[3] or value != sys.argv[4]):
+    sys.exit(20)
+print(v.flip_value(value))
+PY
+) || { [ "$?" = 20 ] && exit 20 || exit 1; }
+
+# --- Resolve + verify the target slot from /proc/mtd -----------------
+TARGET_MTD_INDEX=$(python3 - /proc/mtd "$VERIFY_TOOL" "$ACTUAL_TARGET" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("v", sys.argv[2])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+try:
+    print(v.destination_mtd_index(open(sys.argv[1]).read(), sys.argv[3]))
+except v.VerificationError as error:
+    sys.exit(str(error))
+PY
+) || exit 21
+TARGET_MTD="/dev/mtd$TARGET_MTD_INDEX"
+
+# Attach the TARGET slot UBI read-first: attach only creates the kernel
+# UBI device context (no fastmap on the target kernel); detach follows
+# before any env arming. This is the same attach discipline the updater
+# uses on the inactive slot.
+if ! dcent_rollback_ubi_attach_owned /sys/class/ubi "$RB_DIR" "$TARGET_MTD_INDEX"; then
+    echo "rollback target slot $TARGET_MTD could not be attached as UBI" >&2
+    exit 21
+fi
+UBI_NUM=$RB_UBI_NUMBER
+dcent_ubi_node_admit "/sys/class/ubi/ubi$UBI_NUM/dev" /dev "ubi$UBI_NUM" || exit 21
+
+KERNEL_VOL=""
+ROOTFS_VOL=""
+KERNEL_VOL_BYTES=0
+ROOTFS_VOL_BYTES=0
+VOLUME_MAP=$(python3 - "/sys/class/ubi/ubi${UBI_NUM}" <<'PY'
+import os, sys
+root = sys.argv[1]
+names = {}
+for entry in sorted(os.listdir(root)):
+    if not entry.startswith(os.path.basename(root) + "_") or not entry.rsplit("_", 1)[-1].isdigit():
+        continue
+    vol = os.path.join(root, entry, "name")
+    if os.path.isfile(vol):
+        name = open(vol).read().strip()
+        if name in names:
+            sys.exit(21)
+        names[name] = entry
+if "kernel" not in names or "rootfs" not in names:
+    print("kernel/rootfs volumes missing on the rollback target slot", file=sys.stderr)
+    sys.exit(21)
+print(f"{names['kernel']}\n{names['rootfs']}\n{names.get('rootfs_data', '')}")
+PY
+) || exit 21
+KERNEL_ENTRY=$(printf '%s\n' "$VOLUME_MAP" | sed -n 1p)
+ROOTFS_ENTRY=$(printf '%s\n' "$VOLUME_MAP" | sed -n 2p)
+KERNEL_VOL="/dev/$KERNEL_ENTRY"
+ROOTFS_VOL="/dev/$ROOTFS_ENTRY"
+dcent_ubi_node_admit "/sys/class/ubi/$KERNEL_ENTRY/dev" /dev "$KERNEL_ENTRY" || exit 21
+dcent_ubi_node_admit "/sys/class/ubi/$ROOTFS_ENTRY/dev" /dev "$ROOTFS_ENTRY" || exit 21
+KERNEL_VOL_BYTES=$(cat "/sys/class/ubi/$KERNEL_ENTRY/data_bytes" 2>/dev/null || echo 0)
+ROOTFS_VOL_BYTES=$(cat "/sys/class/ubi/$ROOTFS_ENTRY/data_bytes" 2>/dev/null || echo 0)
+
+DATA_ENTRY=$(printf '%s\n' "$VOLUME_MAP" | sed -n 3p)
+DATA_ROOT=
+# An unavailable data volume yields unknown config evidence.
+if [ -n "$DATA_ENTRY" ] && dcent_ubi_node_admit "/sys/class/ubi/$DATA_ENTRY/dev" /dev "$DATA_ENTRY"; then
+    DATA_MOUNT="$RB_DIR/data"
+    mkdir -m 700 "$DATA_MOUNT"
+    if mount -t ubifs -o ro,nodev,nosuid,noexec "ubi$UBI_NUM:rootfs_data" "$DATA_MOUNT"; then
+        awk -v path="$DATA_MOUNT" -v src="ubi$UBI_NUM:rootfs_data" '
+            $2 == path { count++; if ($1 == src && $3 == "ubifs" && ("," $4 ",") ~ /,ro,/) owned=1 }
+            END { exit !(count == 1 && owned) }
+        ' /proc/mounts || exit 21
+        DATA_ROOT=$DATA_MOUNT
+    fi
+fi
+
+# Candidate-first boot, before the daemon or a config writer starts. Admit
+# only the *other* bank of the currently mounted data device. Both image
+# members and the previous config bytes must match independently.
+if [ "$SOURCE_PROOF" = 1 ]; then
+    [ -n "$DATA_ROOT" ] || exit 21
+    python3 - "$VERIFY_TOOL" "$ROOTFS_VOL" "$KERNEL_VOL" "$DATA_ROOT" "$TARGET_MTD_INDEX" >&3 <<'PY' || exit 21
+import hashlib, importlib.util, re, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("v", sys.argv[1])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+active_data = v.active_data_bank(int(sys.argv[5]))
+if Path("/etc/dcentos/board_target").read_text().strip() != "am1-s9":
+    sys.exit(21)
+with open(sys.argv[2], "rb") as root, open(sys.argv[3], "rb") as kernel:
+    if not v.drop1_s9_root_matches(root) or not v.drop1_s9_kernel_matches(kernel.read(v.DROP1_S9_KERNEL_BYTES)):
+        sys.exit(21)
+source = v.bounded_primary(Path(sys.argv[4]) / "dcentrald.toml")
+if source != v.bounded_primary(active_data / "dcentrald.toml"):
+    sys.exit(21)
+print(hashlib.sha256(source).hexdigest())
+PY
+    exit 0
+fi
+
+# Verify kernel uImage CRCs + rootfs magic on the target slot volumes.
+# Kernel volume: full bounded read; rootfs: the superblock head. A
+# refusal here is exit 21 — NEVER a best-effort flip.
+VERIFY_RESULT=$(python3 - "$VERIFY_TOOL" "$KERNEL_VOL" "$ROOTFS_VOL" \
+    "$KERNEL_VOL_BYTES" "$ROOTFS_VOL_BYTES" "$PLAN_KERNEL_SHA" "$DATA_ROOT" "$PLAN_FILE" "$ACTUAL_TARGET" "$PLAN_ENV_KEY" "$RB_DIR" "$INSPECT" "$TARGET_MTD_INDEX" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("v", sys.argv[1])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+with open(sys.argv[2], "rb") as f:
+    kernel = f.read(int(sys.argv[4]))
+with open(sys.argv[3], "rb") as f:
+    rootfs_head = f.read(96)
+expected = sys.argv[6] or None
+evidence = v.verify_slot_volumes(kernel, rootfs_head, int(sys.argv[5]), expected)
+try:
+    with open(sys.argv[3], "rb") as f:
+        known = v.drop1_s9_root_matches(f) and v.drop1_s9_kernel_matches(kernel)
+except OSError:
+    config = {"status": "unknown", "reason": "destination_identity_unavailable"}
+else:
+    config = v.destination_config_schema(known, v.Path(sys.argv[7]) if sys.argv[7] else None)
+evidence["destination_config"] = config
+import hashlib
+from pathlib import Path
+plan = json.loads(Path(sys.argv[8]).read_bytes())
+binding = [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), sys.argv[9], sys.argv[10],
+           hashlib.sha256(kernel).hexdigest(), v.DROP1_S9_ROOT_SHA256]
+try:
+    active_data = v.active_data_bank(int(sys.argv[13]))
+    action, repair = v.rollback_config_action(config, Path(sys.argv[7]) if sys.argv[7] else None,
+                                              binding, plan, active_data)
+except (OSError, v.VerificationError) as error:
+    if sys.argv[12] != "1":
+        sys.exit(str(error))
+    evidence["warning"] = str(error)
+    action, repair = "review_required", None
+evidence["destination_action"] = action
+if repair and sys.argv[12] != "1":
+    before, replacement = repair
+    stage = Path(sys.argv[11])
+    (stage / "original.sha256").write_text(before)
+    (stage / "replacement.toml").write_bytes(replacement)
+print(json.dumps(evidence))
+PY
+) || { echo "rollback target slot verification REFUSED" >&2; exit 21; }
+if [ "$INSPECT" = 1 ]; then
+    printf '%s\n' "$VERIFY_RESULT" >&3
+    exit 0
+fi
+if [ -f "$RB_DIR/replacement.toml" ]; then
+    [ -n "$DATA_ROOT" ] || exit 21
+    mount -o remount,rw,nodev,nosuid,noexec "$DATA_MOUNT" || exit 21
+    DATA_MODE=rw
+    python3 - "$VERIFY_TOOL" "$DATA_ROOT" "$RB_DIR" <<'PY' || exit 21
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("v", sys.argv[1])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+stage = Path(sys.argv[3])
+v.install_rollback_repair(Path(sys.argv[2]), (stage / "original.sha256").read_text(), v.bounded_primary(stage / "replacement.toml"))
+PY
+    mount -o remount,ro,nodev,nosuid,noexec "$DATA_MOUNT" || exit 21
+    DATA_MODE=ro
+    cmp "$RB_DIR/replacement.toml" "$DATA_MOUNT/dcentrald.toml" || exit 21
+fi
+release_data_mount || exit 1
+dcent_rollback_ubi_detach_owned || exit 1
+
+# --- Nothing may stay attached when the env commit is armed ----------
+RB_EVIDENCE="$RB_DIR/slot-evidence.json"
+printf '%s\n' "$VERIFY_RESULT" > "$RB_EVIDENCE"
+
+/bin/sh "$LIB/dcentrald-session-latch.sh" admit-update /data "$SYSUPGRADE_LOCK_DIR" "$((TARGET_MTD_INDEX))"
+
+# Recheck immediately before committing: the latch admission must not
+# have changed the environment.
+fw_printenv -c "$FW_ENV_CONFIG" > "$RB_DIR/env.recheck" 2> "$RB_DIR/env.errors" || exit 1
+[ ! -s "$RB_DIR/env.errors" ] && cmp "$RB_DIR/env.before" "$RB_DIR/env.recheck" || exit 20
+
+dcent_sysupgrade_lock_arm_env_commit
+
+FLIP_SCRIPT="$RB_DIR/env.flip"
+python3 - "$VERIFY_TOOL" "$PLAN_ENV_KEY" "$PLAN_ENV_TARGET" "$FLIP_SCRIPT" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("v", sys.argv[1])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+script = v.build_flip_script({}, sys.argv[2], sys.argv[3])
+open(sys.argv[4], "wb").write(script)
+PY
+
+WRITE_STATUS=0
+fw_setenv -c "$FW_ENV_CONFIG" --script "$FLIP_SCRIPT" || WRITE_STATUS=$?
+rm -f "$FLIP_SCRIPT" || exit 1
+
+READ_STATUS=0
+fw_printenv -c "$FW_ENV_CONFIG" > "$RB_DIR/env.after" 2> "$RB_DIR/env.errors" || READ_STATUS=$?
+if [ "$READ_STATUS" != 0 ] || [ -s "$RB_DIR/env.errors" ]; then
+    echo "Rollback environment result is indeterminate; the journal remains for inspection." >&2
+    exit 22
+fi
+
+CLASSIFICATION=$(python3 - "$VERIFY_TOOL" "$RB_DIR/env.before" "$RB_DIR/env.after" "$PLAN_ENV_KEY" "$PLAN_ENV_TARGET" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("v", sys.argv[1])
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+before = v.parse_env(open(sys.argv[2]).read())
+after = v.parse_env(open(sys.argv[3]).read())
+print(v.classify_env_transition(before, after, sys.argv[4], sys.argv[5]))
+PY
+) || exit 22
+
+if [ "$CLASSIFICATION" = committed ]; then
+    dcent_sysupgrade_lock_preserve
+    # Publish the durable receipt for the post-reboot verification hook.
+    for path in /data /data/dcent /data/dcent/rollback "$RECEIPT_ROOT/$PLAN_ID"; do
+        [ ! -L "$path" ] || exit 1
+        if [ ! -e "$path" ]; then mkdir -m 700 "$path" || exit 1; fi
+        [ "$(stat -c %u "$path")" = 0 ] || exit 1
+    done
+    RECEIPT="$RECEIPT_ROOT/$PLAN_ID/receipt.json"
+    [ ! -e "$RECEIPT" ] || { echo "rollback receipt already exists; refusing to overwrite" >&2; exit 20; }
+    sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+    {
+        printf '{"schema":1,"kind":"zynq_slot_flip","plan_id":"%s","status":"env_committed",\n' "$PLAN_ID"
+        printf '"env_key":"%s","env_value_before":"%s","env_value_after":"%s",\n' \
+            "$PLAN_ENV_KEY" "$PLAN_ENV_CURRENT" "$PLAN_ENV_TARGET"
+        printf '"target_slot_mtd":"%s","slot_evidence":%s,\n' "$TARGET_MTD" "$(cat "$RB_EVIDENCE")"
+        printf '"boot_id_at_commit":"%s",\n' "$(cat /proc/sys/kernel/random/boot_id)"
+        printf '"env_before_sha256":"%s","env_after_sha256":"%s",\n' \
+            "$(sha256_of "$RB_DIR/env.before")" "$(sha256_of "$RB_DIR/env.after")"
+        printf '"fw_setenv_status":%s,"committed_at_epoch":%s}\n' \
+            "$WRITE_STATUS" "$(date +%s)"
+    } > "$RECEIPT.tmp"
+    chmod 600 "$RECEIPT.tmp"
+    sync || exit 1
+    mv "$RECEIPT.tmp" "$RECEIPT" || exit 1
+    sync || exit 1
+    echo "Rollback prepared: $PLAN_ENV_KEY=$PLAN_ENV_TARGET ($TARGET_MTD verified intact); fw_setenv_status=$WRITE_STATUS."
+    echo "Reboot to start the previous slot image."
+    exit 0
+fi
+
+if [ "$CLASSIFICATION" = unchanged ]; then
+    dcent_sysupgrade_lock_abort_env_commit
+    echo "Rollback was not committed; the original selector remains unchanged." >&2
+    exit 22
+fi
+echo "Rollback environment result is indeterminate; the journal remains for inspection." >&2
+exit 22

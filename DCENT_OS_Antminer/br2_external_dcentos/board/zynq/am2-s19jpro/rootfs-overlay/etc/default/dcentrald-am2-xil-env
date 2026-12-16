@@ -77,8 +77,8 @@ export DCENT_AM2_SKIP_115200_PER_CHIP=1
 # proven AM2 path.
 export DCENT_AM2_SERIAL_WORK_DISPATCH=1
 
-# Enable BM1362 UART relay register 0x2C broadcast so chips forward UART
-# signals chip-to-chip down the chain.
+# Historical lab/handoff request for the BM1362 0x2C/0x34 capture.
+# Release binaries ignore this export (PF-03b).
 export DCENT_BM1362_ENABLE_UART_RELAY_LAB=1
 
 # ---------------------------------------------------------------------------

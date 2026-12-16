@@ -1,0 +1,62 @@
+{
+  "schema": "dcent-hashboard-identity-only-v1",
+  "source_bms_sha256": "cb3c84f25639b5737155042f4b36f2d408e333e9913dd4f6a2fcdcc493ee617e",
+  "source_pickle_offset": 17380511,
+  "boards": [
+    {
+      "model_id": "H1HB70603",
+      "chip_name": "BM1370",
+      "chips_per_chain": 160
+    },
+    {
+      "model_id": "H1HB70604",
+      "chip_name": "BM1370",
+      "chips_per_chain": 160
+    },
+    {
+      "model_id": "H6HB56703",
+      "chip_name": "BM1366",
+      "chips_per_chain": 204
+    },
+    {
+      "model_id": "H6HB56704",
+      "chip_name": "BM1366",
+      "chips_per_chain": 204
+    },
+    {
+      "model_id": "H6HB56711",
+      "chip_name": "BM1366",
+      "chips_per_chain": 204
+    },
+    {
+      "model_id": "H6HB70502",
+      "chip_name": "BM1370",
+      "chips_per_chain": 160
+    },
+    {
+      "model_id": "H6HB70603",
+      "chip_name": "BM1370",
+      "chips_per_chain": 160
+    },
+    {
+      "model_id": "H7HB70501",
+      "chip_name": "BM1370",
+      "chips_per_chain": 160
+    },
+    {
+      "model_id": "HHB68505",
+      "chip_name": "BM1368",
+      "chips_per_chain": 216
+    },
+    {
+      "model_id": "HHB68703",
+      "chip_name": "BM1368",
+      "chips_per_chain": 180
+    },
+    {
+      "model_id": "HHB68704",
+      "chip_name": "BM1368",
+      "chips_per_chain": 180
+    }
+  ]
+}

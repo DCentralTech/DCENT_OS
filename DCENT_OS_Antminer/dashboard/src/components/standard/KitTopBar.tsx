@@ -20,6 +20,8 @@ import { fundContributeUrl } from '../../utils/links';
 // FindMyMiner, and the ModePillSwitch. The Mining/REST chips reflect REAL
 // dashboard-health state (truth contract: "connecting" ≠ "connected").
 import React, { useEffect, useState } from 'react';
+import { useMinerStore } from '../../store/miner';
+import { getLiveWallWatts } from '../../utils/power';
 import { DonatingIndicator } from '../common/DonatingIndicator';
 import { FindMyMiner } from '../common/FindMyMiner';
 import { ModePillSwitch } from '../common/ModePillSwitch';
@@ -47,7 +49,7 @@ function TopbarClock() {
     hour12: false,
     timeZone: 'UTC',
   });
-  return <>{stamp} UTC</>;
+  return <time className="topbar-refresh" dateTime={now.toISOString()} title="UTC clock">{stamp} UTC</time>;
 }
 
 export interface KitTopBarProps {
@@ -63,14 +65,34 @@ export interface KitTopBarProps {
   onToggleMobileMenu: () => void;
   onOpenSearch: () => void;
   onOpenConfig: () => void;
+  onRefreshStatus: () => Promise<void>;
   sidebarId: string;
 }
 
 export function KitTopBar(props: KitTopBarProps) {
-  const [spin, setSpin] = useState(false);
-  const triggerRefresh = () => {
-    setSpin(true);
-    window.setTimeout(() => setSpin(false), 900);
+  const [refreshing, setRefreshing] = useState(false);
+  const status = useMinerStore(s => s.status);
+  const systemInfo = useMinerStore(s => s.systemInfo);
+  const setCurrentPage = useMinerStore(s => s.setCurrentPage);
+  const consoleDrawerOpen = useMinerStore(s => s.consoleDrawerOpen);
+  const toggleConsoleDrawer = useMinerStore(s => s.toggleConsoleDrawer);
+  const setShortcutHudOpen = useMinerStore(s => s.setShortcutHudOpen);
+
+  const watts = getLiveWallWatts(status?.power);
+  const hashrateThs = (status?.hashrate_ghs ?? 0) / 1000;
+  const liveJth = watts > 0 && hashrateThs > 0 ? watts / hashrateThs : null;
+  const fwVersion = systemInfo?.version || status?.firmware_version || '';
+  const hwTag = [systemInfo?.model, systemInfo?.hardware?.hb_type, systemInfo?.platform_key]
+    .filter(Boolean)
+    .join(' · ');
+
+  const triggerRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await props.onRefreshStatus();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   return (
@@ -84,7 +106,6 @@ export function KitTopBar(props: KitTopBarProps) {
           aria-label={props.mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
           className="mobile-menu-btn icon-btn"
         >
-          {/* Kit replicates icons as inline SVG (Icons.jsx) — no glyph/emoji. */}
           <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="M3 5h14M3 10h14M3 15h14" />
           </svg>
@@ -96,52 +117,32 @@ export function KitTopBar(props: KitTopBarProps) {
           <span className="dot" aria-hidden="true" />
           {props.minerState.label}
         </span>
-        {props.showHashrate && (
-          <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 8,
-              padding: '4px 12px',
-              borderRadius: 999,
-              background: 'rgba(10,10,15,.5)',
-              border: '1px solid var(--border-glass)',
-            }}
-          >
-            <span
-              style={{
-                fontSize: '.64rem',
-                color: 'var(--fg-dim)',
-                textTransform: 'uppercase',
-                letterSpacing: '.12em',
-                fontWeight: 700,
-              }}
-            >
-              HR
-            </span>
-            <span
-              style={{
-                fontFamily: 'var(--font-heading)',
-                fontWeight: 800,
-                fontSize: '.98rem',
-                color: 'var(--accent)',
-                filter: 'drop-shadow(0 0 6px rgba(250,165,0,.35))',
-                fontVariantNumeric: 'tabular-nums',
-              }}
-            >
-              {props.hashrateValue}
-            </span>
-            <span style={{ fontSize: '.66rem', color: 'var(--fg-secondary)', fontWeight: 500 }}>
-              {props.hashrateUnit}
-            </span>
-          </div>
-        )}
+        <div className="topbar-telem-pill" data-testid="topbar-telemetry-pill">
+          <span style={{ color: 'var(--accent)' }}>
+            {props.showHashrate ? `${props.hashrateValue} ${props.hashrateUnit}` : '—'}
+          </span>
+          <span className="sep" aria-hidden="true">·</span>
+          <span>{watts > 0 ? `${Math.round(watts)} W` : '— W'}</span>
+          <span className="sep" aria-hidden="true">·</span>
+          <span style={{ color: 'var(--green)' }}>
+            {liveJth != null ? `${liveJth.toFixed(1)} J/TH` : '— J/TH'}
+          </span>
+        </div>
         <TransportChip className="chip" dotClassName="dot" />
+        <button
+          type="button"
+          className="topbar-slot-chip"
+          onClick={() => setCurrentPage('system/firmware')}
+          data-tip="Open Firmware, A/B Slots, and Cryptographic OTA verification"
+          aria-label="Open Firmware and A/B Slots"
+        >
+          <span>OTA · {fwVersion ? `v${fwVersion.replace(/^v/i, '')}` : 'SLOTS'}</span>
+        </button>
       </div>
 
       <div className="topbar-center">
         <div className="page-context-title">{props.pageTitle}</div>
-        <div className="page-context-copy">{props.pageDescription}</div>
+        <div className="page-context-copy">{hwTag || props.pageDescription}</div>
       </div>
 
       <div className="topbar-right">
@@ -151,48 +152,46 @@ export function KitTopBar(props: KitTopBarProps) {
           style={{ background: 'transparent', border: 0, padding: 0, font: 'inherit' }}
           onClick={props.onOpenSearch}
           aria-label="Search pages and glossary"
-          data-tip="Search pages, settings, and glossary terms."
+          data-tip="Command Palette (Ctrl+K)"
         >
-          Search <kbd>Ctrl+K</kbd>
+          Cmd <kbd>Ctrl+K</kbd>
         </button>
-        {/* Kit TopBar.jsx right cluster: Help desk + Documentation links,
-            then a divider, the UTC clock, refresh, and config. The links
-            point at the real DCENT_OS docs (open in a new tab). */}
-        <a
-          className="topbar-link"
-          href="https://d-central.tech/contact/"
-          target="_blank"
-          rel="noopener noreferrer"
-          data-tip="Open the D-Central help desk in a new tab."
+        <button
+          type="button"
+          className={`topbar-console-btn ${consoleDrawerOpen ? 'is-open' : ''}`}
+          onClick={toggleConsoleDrawer}
+          aria-pressed={consoleDrawerOpen}
+          aria-label="Toggle live daemon console drawer"
+          data-tip="Toggle Quake Console Drawer (`)"
         >
-          Help desk
-        </a>
-        <a
-          className="topbar-link"
-          href="https://github.com/d-central-tech/dcentos"
-          target="_blank"
-          rel="noopener noreferrer"
-          data-tip="Firmware reference, troubleshooting, install paths."
+          <span>`_`</span>
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => setShortcutHudOpen(true)}
+          aria-label="Keyboard shortcuts"
+          data-tip="Keyboard shortcuts (?)"
         >
-          Documentation
-        </a>
+          ?
+        </button>
         <a
           className="topbar-link"
           href={fundContributeUrl('topbar')}
           target="_blank"
           rel="noopener noreferrer"
-          data-tip="Keep this open firmware alive — Bitcoin or card."
+          data-tip="0% mandatory fee — voluntarily fund DCENT_OS development."
         >
           Fund
         </a>
         <span className="topbar-divider" aria-hidden="true" />
-        <span className="topbar-refresh" aria-label="Live telemetry">
-          <TopbarClock />
-        </span>
+        <TopbarClock />
         <button
-          className={`icon-btn ${spin ? 'spin' : ''}`}
+          className={`icon-btn ${refreshing ? 'spin' : ''}`}
           onClick={triggerRefresh}
           type="button"
+          disabled={refreshing}
+          aria-busy={refreshing}
           data-tip="Refresh miner status now"
           aria-label="Refresh miner status now"
         >
@@ -213,8 +212,6 @@ export function KitTopBar(props: KitTopBarProps) {
             <path d="M10 2v2.5M10 15.5V18M2 10h2.5M15.5 10H18M4.2 4.2l1.8 1.8M14 14l1.8 1.8M4.2 15.8L6 14M14 6l1.8-1.8" />
           </svg>
         </button>
-        {/* Production-only real actions (no kit slot) grouped after a
-            divider so the kit's icon cluster reads cleanly first. */}
         <span className="topbar-divider" aria-hidden="true" />
         <DonatingIndicator />
         <FindMyMiner />

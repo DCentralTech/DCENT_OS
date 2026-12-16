@@ -316,6 +316,39 @@ impl Drop for Custody {
 }
 type NativeRuntime = Bm1393Runtime<C43Bm1393Adapter<C43NativeMmio, Custody>>;
 
+fn c43_mode_cooling_cap_pwm(mode_active: &str, configured_max_pwm: u8) -> u8 {
+    let ceiling = match mode_active.trim().to_ascii_lowercase().as_str() {
+        "standard" | "advanced" | "industrial" | "hacker" | "performance" | "balanced"
+        | "mining" => dcentrald_hal::fan::PWM_INDUSTRIAL_MAX,
+        // Fail closed: empty, home/quiet/silent/heater/heating, and any unknown mode
+        // stay strictly capped at Home PWM-30 (`PWM_SAFETY_MAX`).
+        _ => dcentrald_hal::fan::PWM_SAFETY_MAX,
+    };
+    configured_max_pwm.min(ceiling)
+}
+
+/// One-shot C43 (`am1-s9se` / `am1-s9k`) emergency SafeOff: opens C43 MMIO,
+/// enumerates populated hashboards via `HASH_ON_PLUG`, and runs
+/// `C43Transport::terminal_cut()` (asserting every chain reset LOW and cutting
+/// dsPIC voltage with ACK verification), failing closed if incomplete.
+pub(crate) async fn safe_off_oneshot() -> Result<()> {
+    let registers = C43NativeMmio::open().await.map_err(anyhow::Error::msg)?;
+    let plug = registers
+        .read(dcentrald_common::s9se_fpga::HASH_ON_PLUG.byte_offset)
+        .map_err(anyhow::Error::msg)?;
+    let chains: Vec<u8> = (0..16)
+        .filter(|chain| dcentrald_common::s9se_fpga::hash_on_plug_populated(plug, *chain))
+        .collect();
+    let transport = C43Transport::new(registers, chains).map_err(anyhow::Error::msg)?;
+    let cut = transport.terminal_cut().await;
+    ensure!(
+        cut.completed(),
+        "C43 terminal cut incomplete: {:?}",
+        cut.errors()
+    );
+    Ok(())
+}
+
 pub(crate) async fn run(
     config: DcentraldConfig,
     shutdown: CancellationToken,
@@ -345,8 +378,11 @@ pub(crate) async fn run(
         .voltage_mv
         .try_into()
         .context("C43 voltage overflow")?;
-    let pwm = config.thermal.fan_max_pwm.min(30);
-    ensure!((5..=30).contains(&pwm), "C43 cooling duty invalid");
+    let pwm = c43_mode_cooling_cap_pwm(&config.mode.active, config.thermal.fan_max_pwm);
+    ensure!(
+        (5..=dcentrald_hal::fan::PWM_INDUSTRIAL_MAX).contains(&pwm),
+        "C43 cooling duty invalid"
+    );
     let registers = C43NativeMmio::open().await.map_err(anyhow::Error::msg)?;
     let plug = registers
         .read(dcentrald_common::s9se_fpga::HASH_ON_PLUG.byte_offset)
@@ -610,5 +646,10 @@ mod tests {
         temperatures[0].readings[0].2 = 45.0;
         temperatures[0].sampled = Instant::now() - Duration::from_secs(6);
         assert!(validate_health(&fans, &temperatures, &[0], true, 80.0, xadc).is_err());
+        assert_eq!(c43_mode_cooling_cap_pwm("home", 80), 30);
+        assert_eq!(c43_mode_cooling_cap_pwm("heating", 80), 30);
+        assert_eq!(c43_mode_cooling_cap_pwm("unknown_mode", 80), 30);
+        assert_eq!(c43_mode_cooling_cap_pwm("standard", 75), 75);
+        assert_eq!(c43_mode_cooling_cap_pwm("hacker", 100), 80);
     }
 }

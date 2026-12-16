@@ -19,3 +19,5 @@ Overrides (preferred in CI/lab):
 
 Private monorepo remains a last-resort lab fallback
 only and must not be required for a clean public clone.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

@@ -1,0 +1,36 @@
+Subject: [PATCH] Preserve string qualifiers with C23 generic search functions
+
+GCC 15 with glibc 2.43 preserves the const qualifier of search inputs.
+The overlay separator only reads a const property value. Keep it const,
+while retaining the separate mutable end pointer required by strtoul.
+create_node already modifies its argv-backed node_name in place, as its
+comment documents; give that private helper the matching mutable type.
+
+Scoped to host DTC 1.7.2 by the external-tree hook. No warning suppression,
+public API change, target-toolchain change, or DTB byte-format change.
+
+Upstream-Status: Pending
+---
+--- a/libfdt/fdt_overlay.c
++++ b/libfdt/fdt_overlay.c
+@@ -409,7 +409,8 @@
+ 		const char *fixup_str = value;
+ 		uint32_t path_len, name_len;
+ 		uint32_t fixup_len;
+-		char *sep, *endptr;
++		const char *sep;
++		char *endptr;
+ 		int poffset, ret;
+ 
+ 		fixup_end = memchr(value, '\0', len);
+--- a/fdtput.c
++++ b/fdtput.c
+@@ -227,7 +227,7 @@
+  * @param node_name	Name of node to create
+  * @return new node offset if found, or -1 on failure
+  */
+-static int create_node(char **blob, const char *node_name)
++static int create_node(char **blob, char *node_name)
+ {
+ 	int node = 0;
+ 	char *p;

@@ -45,9 +45,8 @@
 //!
 //! I2C transaction format:
 //!   Write commands: BraiinsOS PICs need byte-by-byte, Stock PICs accept single transaction
-//!   Read commands: I2C_RDWR ioctl for combined write+read with repeated START
+//!   Service read commands: bytewise command writes followed by a separate read
 //!   JUMP command: Always byte-by-byte (bootloader parser requires it)
-//!   Separate write() + read() returns garbage (I2C address echo)
 
 use crate::Result;
 use dcentrald_hal::i2c::I2cBus;
@@ -69,12 +68,9 @@ use dcentrald_hal::i2c::I2cBus;
 // command set (`BRAIINS_CMD_*` despite the name — used by both families
 // in app mode) lives here.
 //
-// Per memory rules ,
-// , and
-// , the 7 PIC heartbeat rules
-// must hold across both firmware families: no SET_VOLTAGE before 5
-// stable heartbeat ticks, always flush 16 zero bytes after any NACK,
-// and always use byte-by-byte writes during init / RESET / JUMP traffic.
+// Service admission requires five stable heartbeat observations before voltage
+// changes. An ambiguous prefixed write fences the endpoint for the worker
+// lifetime because parser continuation could consume a flush as a command byte.
 pub mod braiinsos;
 pub mod stock;
 
@@ -308,32 +304,6 @@ fn classify_pic_raw_state(raw: u8) -> PicFirmware {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pic16ApplicationEvidence {
-    Stock(u8),
-    BraiinsOs,
-    AppModeUnknown,
-}
-
-impl Pic16ApplicationEvidence {
-    const fn from_raw_state(raw: u8) -> Option<Self> {
-        match raw {
-            0x56 | 0x5A | 0x5E => Some(Self::Stock(raw)),
-            0x03 => Some(Self::BraiinsOs),
-            0x60 => Some(Self::AppModeUnknown),
-            _ => None,
-        }
-    }
-
-    const fn firmware(self) -> PicFirmware {
-        match self {
-            Self::Stock(version) => PicFirmware::Stock(version),
-            Self::BraiinsOs => PicFirmware::BraiinsOs,
-            Self::AppModeUnknown => PicFirmware::Unknown,
-        }
-    }
-}
-
 /// PIC microcontroller controller for one hash board.
 pub struct PicController<'a> {
     /// I2C bus reference.
@@ -466,7 +436,7 @@ impl<'a> PicController<'a> {
     const MIN_SAFE_PIC_VALUE: u8 = 6;
 
     pub fn set_voltage(&mut self, pic_value: u8) -> Result<()> {
-        // SAFETY CLAMP (Agent 5, 2026-03-24): Prevent overvolting.
+        // SAFETY CLAMP (2026-03-24): Prevent overvolting.
         // PIC DAC value 0 = 9.44V which exceeds BM1387 safe operating voltage.
         // Clamp to MIN_SAFE_PIC_VALUE (6 = 9.40V).
         let clamped = pic_value.max(Self::MIN_SAFE_PIC_VALUE);
@@ -1073,7 +1043,10 @@ pub fn parse_pic_firmware(path: &str) -> Option<Vec<u8>> {
 }
 
 // v0.13.0: PicServiceController -- PIC operations via I2C service thread
-use dcentrald_hal::i2c::{I2cMutationLabel, I2cPic16JumpOutcome, I2cPicFirmware, I2cServiceHandle};
+use dcentrald_hal::i2c::{
+    I2cMutationLabel, I2cPic16JumpOutcome, I2cPicFirmware, I2cServiceHandle, I2cTransactionStep,
+    Pic16ApplicationEvidence, Pic16CompensationStatus,
+};
 use dcentrald_hal::platform::{VoltageControllerEndpoint, VoltageControllerKind};
 use std::sync::Arc;
 
@@ -1208,19 +1181,17 @@ impl PicServiceController {
     }
 
     pub fn detect_firmware(&mut self) -> Result<PicFirmware> {
-        let detected = match self.read_raw() {
-            Ok(raw) => classify_pic_raw_state(raw),
-            Err(e) => {
-                tracing::warn!(
-                    addr = format_args!("0x{:02X}", self.address),
-                    error = %e,
-                    "PIC service firmware detection fell back to Unknown after raw read failure",
-                );
-                PicFirmware::Unknown
-            }
-        };
-        self.firmware = detected;
-        Ok(detected)
+        if let Err(error) = self.read_raw() {
+            tracing::warn!(
+                addr = format_args!("0x{:02X}", self.address),
+                %error,
+                "PIC service raw state unavailable",
+            );
+        }
+        // Raw observations lack a correlated VERSION request and may return
+        // a previous command's value. Keep revision identity unknown.
+        self.firmware = PicFirmware::Unknown;
+        Ok(self.firmware)
     }
 
     fn send_mutating_command(&self, label: I2cMutationLabel, data: &[u8]) -> Result<()> {
@@ -1309,6 +1280,8 @@ impl PicServiceController {
         )
     }
 
+    /// Submit the protective DISABLE. Success acknowledges the wire write.
+    /// Completion of shutdown also needs dispatch drain and rail feedback.
     pub fn disable_voltage(&self) -> Result<()> {
         let firmware = match self.firmware {
             PicFirmware::Stock(_) => I2cPicFirmware::Stock,
@@ -1323,25 +1296,51 @@ impl PicServiceController {
             })
     }
 
-    pub fn read_voltage(&self) -> Result<u8> {
-        let cmd = [PIC_PREAMBLE[0], PIC_PREAMBLE[1], BRAIINS_CMD_GET_VOLTAGE];
-        let buf =
-            self.i2c
-                .write_read(self.address, &cmd, 1)
-                .map_err(|e| crate::AsicError::Pic {
-                    addr: self.address,
-                    detail: format!("write_read: {}", e),
-                })?;
-        match buf.as_slice() {
-            [voltage] => Ok(*voltage),
-            _ => Err(crate::AsicError::Pic {
+    /// Disable voltage output via the serialized PIC16 service and return
+    /// whether independent power-down readback confirmed OFF (`Disabled`) or
+    /// only the wire write succeeded (`WriteCompleted`).
+    pub fn disable_voltage_with_status(&self) -> Result<Pic16CompensationStatus> {
+        let firmware = match self.firmware {
+            PicFirmware::Stock(_) => I2cPicFirmware::Stock,
+            PicFirmware::BraiinsOs => I2cPicFirmware::BraiinsOs,
+            PicFirmware::Unknown => I2cPicFirmware::Unknown,
+        };
+        self.i2c
+            .disable_pic16_with_status(self.address, firmware)
+            .map_err(|e| crate::AsicError::Pic {
                 addr: self.address,
-                detail: format!(
-                    "voltage read returned {} byte(s); exact one-byte response is required",
-                    buf.len()
-                ),
-            }),
+                detail: format!("svc disable status: {}", e),
+            })
+    }
+
+    pub fn read_voltage(&self) -> Result<u8> {
+        let reads = self
+            .i2c
+            .transaction_mutating(
+                I2cMutationLabel::QueryPrelude,
+                self.address,
+                vec![
+                    I2cTransactionStep::WriteByteByByte(vec![
+                        PIC_PREAMBLE[0],
+                        PIC_PREAMBLE[1],
+                        BRAIINS_CMD_GET_VOLTAGE,
+                    ]),
+                    I2cTransactionStep::Read(1),
+                ],
+            )
+            .map_err(|e| crate::AsicError::Pic {
+                addr: self.address,
+                detail: format!("GET voltage: {e}"),
+            })?;
+        if let [reply] = reads.as_slice() {
+            if let [voltage] = reply.as_slice() {
+                return Ok(*voltage);
+            }
         }
+        Err(crate::AsicError::Pic {
+            addr: self.address,
+            detail: "GET voltage requires one exact one-byte response".into(),
+        })
     }
 
     /// Fail-closed cold-boot admission via the discovery-bound service.
@@ -1370,7 +1369,7 @@ impl PicServiceController {
             } => post_jump_raw_state,
         };
 
-        let evidence = Pic16ApplicationEvidence::from_raw_state(observed_raw).ok_or_else(|| {
+        Pic16ApplicationEvidence::from_raw_state(observed_raw).ok_or_else(|| {
             crate::AsicError::Pic {
                 addr: self.address,
                 detail: format!(
@@ -1378,7 +1377,7 @@ impl PicServiceController {
                 ),
             }
         })?;
-        self.firmware = evidence.firmware();
+        self.firmware = PicFirmware::Unknown;
 
         for stable_tick in 1..=5_u8 {
             self.i2c
@@ -1402,12 +1401,22 @@ impl PicServiceController {
                 detail: format!("post-stability SET_VOLTAGE/ENABLE failed: {e}"),
             })?;
         self.current_voltage_pic = clamped;
-        self.i2c
-            .pic16_heartbeat(endpoint.as_ref())
-            .map_err(|e| crate::AsicError::Pic {
+        if let Err(e) = self.i2c.pic16_heartbeat(endpoint.as_ref()) {
+            // Post-ENABLE heartbeat failed after rail energization: immediately
+            // latch terminal safe-off to close all subsequent energizing and
+            // keepalive traffic, and attempt a protective cut (retaining custody
+            // when physical OFF readback is unavailable).
+            self.i2c.latch_terminal_safe_off();
+            let _ = self
+                .i2c
+                .disable_pic16_with_status(self.address, I2cPicFirmware::Unknown);
+            return Err(crate::AsicError::Pic {
                 addr: self.address,
-                detail: format!("final post-enable heartbeat failed: {e}"),
-            })?;
+                detail: format!(
+                    "final post-enable heartbeat failed (terminal safe-off latched): {e}"
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -1415,7 +1424,7 @@ impl PicServiceController {
 #[cfg(test)]
 mod tests {
     use super::{
-        pic_needs_jump, Pic16ApplicationEvidence, PicFirmware, S9FactoryBadCore, S9FactoryFreq,
+        pic_needs_jump, Pic16ApplicationEvidence, S9FactoryBadCore, S9FactoryFreq,
         S9_BADCORE_FLASH_BYTES, S9_FACTORY_CHIPS, S9_FREQ_FLASH_BYTES,
     };
     use proptest::prelude::*;
@@ -1448,22 +1457,11 @@ mod tests {
     fn pic16_application_evidence_is_an_exhaustive_allowlist() {
         for raw_state in u8::MIN..=u8::MAX {
             let expected = match raw_state {
-                0x56 | 0x5A | 0x5E => Some(Pic16ApplicationEvidence::Stock(raw_state)),
-                0x03 => Some(Pic16ApplicationEvidence::BraiinsOs),
-                0x60 => Some(Pic16ApplicationEvidence::AppModeUnknown),
+                0x03 | 0x56 | 0x5A | 0x5E | 0x60 => Some(Pic16ApplicationEvidence::ApplicationModeUnknown),
                 _ => None,
             };
             let observed = Pic16ApplicationEvidence::from_raw_state(raw_state);
             assert_eq!(observed, expected, "raw state 0x{raw_state:02X}");
-            if let Some(evidence) = observed {
-                let firmware = evidence.firmware();
-                assert!(matches!(
-                    (raw_state, firmware),
-                    (0x56 | 0x5A | 0x5E, PicFirmware::Stock(_))
-                        | (0x03, PicFirmware::BraiinsOs)
-                        | (0x60, PicFirmware::Unknown)
-                ));
-            }
         }
     }
 

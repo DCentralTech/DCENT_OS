@@ -84,7 +84,7 @@ export function HeaterSidebar() {
 
       <div className="basic-sidebar-eyebrow">Operations</div>
 
-      <nav className="basic-sidebar-nav" aria-label="Heater navigation">
+      <nav className="basic-sidebar-nav" aria-label="Heating navigation">
         {tabs.map(tab => {
           const isActive = activePage === tab.id;
           return (

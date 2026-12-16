@@ -1,16 +1,16 @@
 {
  "_provenance": {
-  "doc": "VNish 1.3.5 preset DB delta vs 1.2.6/1.2.7 baseline (desk extraction, strings-only)",
+  "doc": "VNish 1.3.5 preset DB changes since 1.2.6/1.2.7 baseline (desk extraction, strings-only)",
   "label": "[VNISH-proprietary]",
   "capture_date": "2026-09-13/15 (acquisition); extracted 2026-10-05",
   "source_corpora": [
-   " (vnish components)",
-   " (47 model tarballs)",
-   " (1.2.6/1.2.7 baseline hwscan binaries)"
+   "vendor-inputs/firmware-archive/acquisition-20260913/ (vnish components)",
+   "vendor-inputs/firmware-archive/acquisition-20260915/vnish-1.3.5/ (47 model tarballs)",
+   "vendor-inputs/extractions/vnish-farm/ (1.2.6/1.2.7 baseline hwscan binaries)"
   ],
   "baseline_reference_docs": [
    "",
-   "*.md"
+   "vendor-inputs/research/re-armada-2026-04-25/thermal-vnish-1.2.7-*.md"
   ],
   "method": "tar/uImage/FIT unpack -> cpio(newc) -> usr/bin/hwscan -> printable-string extraction; preset arrays split at rodata stride gaps (>24B); model attribution by adjacent-name string + row-content matching vs 1.2.7 master; no disassembly, no code copying",
   "hwscan_sha256_1_3_5_universal": "951208595a494722... (prefix; identical binary in all 47 tarballs)",

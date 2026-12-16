@@ -484,45 +484,96 @@ mod tests {
         assert_eq!(header.len(), 80);
     }
 
+    // These finite source contracts cover top-level, non-generic wrappers only.
+    // Match the complete function name and body, so a neighboring function,
+    // comment, or similarly named test cannot supply the required builder call.
+    fn header_wrapper_body_matches(src: &str, fn_name: &str, expected: &str) -> bool {
+        let signature = format!("fn {fn_name}(");
+        let mut definitions = src.match_indices(&signature).filter(|(offset, _)| {
+            let line_start = src[..*offset].rfind('\n').map_or(0, |i| i + 1);
+            matches!(src[line_start..*offset].trim(), "" | "pub(crate)")
+        });
+        let Some((offset, _)) = definitions.next() else {
+            return false;
+        };
+        if definitions.next().is_some() {
+            return false;
+        }
+        let Some((_, after_open)) = src[offset..].split_once('{') else {
+            return false;
+        };
+        let Some((body, _)) = after_open.split_once("\n}") else {
+            return false;
+        };
+        body.split_whitespace().collect::<String>() == expected.split_whitespace().collect::<String>()
+    }
+
+    fn dispatcher_header_uses_registered_ssot(dispatcher: &str, rx: &str) -> bool {
+        dispatcher.matches("#[path = \"work_dispatcher_rx.rs\"]\nmod rx;").count() == 1
+            && header_wrapper_body_matches(
+                dispatcher,
+                "dispatcher_build_header",
+                "rx::dispatcher_build_header(entry, rolled_version, nonce)",
+            )
+            && header_wrapper_body_matches(
+                rx,
+                "dispatcher_build_header",
+                r#"let nbits = u32::from_le_bytes(
+                    entry.header_tail[8..12]
+                        .try_into()
+                        .expect("header_tail nbits is 4 bytes"),
+                );
+                dcentrald_stratum::v1::job::build_block_header(
+                    rolled_version,
+                    &entry.prev_block_hash,
+                    &entry.merkle_root,
+                    entry.ntime,
+                    nbits,
+                    nonce,
+                )"#,
+            )
+    }
+
     /// G22: mining engines must thin-wrap this pure SSOT (not open-code 80-byte layout).
     /// Stock midstate path intentionally stays separate — do not force StockWorkEntry unify.
     #[test]
     fn mining_engines_consume_build_block_header_ssot() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for (rel, fn_name) in [
-            ("dcentrald/src/serial_mining.rs", "fn serial_build_header"),
-            (
-                "dcentrald/src/s19j_hybrid_mining.rs",
-                "fn hybrid_build_header",
-            ),
-            ("dcentrald/src/s19j_tap_mining.rs", "fn tap_build_header"),
-            (
-                "dcentrald/src/work_dispatcher.rs",
-                "fn dispatcher_build_header",
-            ),
+            ("dcentrald/src/serial_mining.rs", "serial_build_header"),
+            ("dcentrald/src/s19j_hybrid_mining.rs", "hybrid_build_header"),
+            ("dcentrald/src/s19j_tap_mining.rs", "tap_build_header"),
         ] {
             let src = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| {
                 panic!("read {rel}: {e}");
             });
-            let body = src
-                .split(fn_name)
-                .nth(1)
-                .unwrap_or_else(|| panic!("{rel}: missing {fn_name}"))
-                .split("fn ")
-                .next()
-                .expect("function body");
             assert!(
-                body.contains("build_block_header")
-                    || body.contains("dcentrald_stratum::v1::job::build_block_header"),
-                "{rel} {fn_name} must thin-wrap stratum build_block_header SSOT"
-            );
-            // Must not re-open-code the 80-byte field layout.
-            assert!(
-                !body.contains("header[0..4].copy_from_slice")
-                    && !body.contains("header[4..36].copy_from_slice"),
-                "{rel} {fn_name} must not open-code header field copies"
+                header_wrapper_body_matches(
+                    &src,
+                    fn_name,
+                    "dcentrald_stratum::v1::job::build_block_header(
+                        rolled_version,
+                        &entry.prev_block_hash,
+                        &entry.merkle_root,
+                        entry.ntime,
+                        entry.nbits,
+                        nonce,
+                    )",
+                ),
+                "{rel} fn {fn_name} must thin-wrap stratum build_block_header SSOT",
             );
         }
+        // The dispatcher legitimately delegates through its registered RX module.
+        // Pin both edges, including nbits decoding, rather than accepting a name
+        // anywhere in either file or asking the outer wrapper to duplicate layout.
+        let dispatcher = std::fs::read_to_string(root.join("dcentrald/src/work_dispatcher.rs"))
+            .expect("work_dispatcher");
+        let rx = std::fs::read_to_string(root.join("dcentrald/src/work_dispatcher_rx.rs"))
+            .expect("work_dispatcher_rx");
+        assert!(
+            dispatcher_header_uses_registered_ssot(&dispatcher, &rx),
+            "dispatcher must delegate through registered work_dispatcher_rx to stratum build_block_header SSOT",
+        );
         // Honesty: stock path remains separate (midstate / header_tail engine residual).
         let stock = std::fs::read_to_string(root.join("dcentrald/src/stock_mining.rs"))
             .expect("stock_mining");
@@ -531,6 +582,52 @@ mod tests {
                 || stock.contains("StockWorkEntry"),
             "stock midstate entry must stay distinct (not false-unified)"
         );
+    }
+
+    #[test]
+    fn dispatcher_header_source_contract_accepts_registered_delegation() {
+        let dispatcher = "#[path = \"work_dispatcher_rx.rs\"]\nmod rx;\n\
+            fn dispatcher_build_header(entry: &WorkEntry, rolled_version: u32, nonce: u32) -> [u8; 80] {\n\
+                rx::dispatcher_build_header(entry, rolled_version, nonce)\n}\n";
+        let rx = r#"pub(crate) fn dispatcher_build_header(entry: &WorkEntry, rolled_version: u32, nonce: u32) -> [u8; 80] {
+            let nbits = u32::from_le_bytes(
+                entry.header_tail[8..12].try_into().expect("header_tail nbits is 4 bytes"),
+            );
+            dcentrald_stratum::v1::job::build_block_header(
+                rolled_version, &entry.prev_block_hash, &entry.merkle_root, entry.ntime, nbits, nonce,
+            )
+}
+"#;
+        assert!(dispatcher_header_uses_registered_ssot(dispatcher, rx));
+        // All are real broken edges/layouts; a valid neighboring builder must
+        // not hide one, and the complete-name check must ignore prefix decoys.
+        for (bad_dispatcher, bad_rx) in [
+            (dispatcher.replace("work_dispatcher_rx.rs", "other_rx.rs"), rx.to_string()),
+            (dispatcher.replace("rolled_version, nonce)", "nonce, rolled_version)"), rx.to_string()),
+            (dispatcher.replace("rx::dispatcher_build_header(entry, rolled_version, nonce)", "[0u8; 80] // build_block_header"), rx.to_string()),
+            (dispatcher.to_string(), rx.replace("entry.header_tail[8..12]", "entry.header_tail[0..4]")),
+            (dispatcher.to_string(), rx.replace("entry.ntime, nbits, nonce,", "entry.ntime, 0, nonce,")),
+            (dispatcher.to_string(), rx.replace("dcentrald_stratum::v1::job::build_block_header(", "other::build_block_header(")),
+            (dispatcher.to_string(), format!("{}\nfn unrelated() {{ dcentrald_stratum::v1::job::build_block_header(); }}\n", rx.replace("dcentrald_stratum::v1::job::build_block_header(", "other::build_block_header("))),
+            (format!("fn dispatcher_build_header_decoy() {{ dcentrald_stratum::v1::job::build_block_header(); }}\n{}", dispatcher.replace("rx::dispatcher_build_header(entry, rolled_version, nonce)", "[0u8; 80]")), rx.to_string()),
+        ] {
+            assert!(!dispatcher_header_uses_registered_ssot(&bad_dispatcher, &bad_rx));
+        }
+    }
+
+    #[test]
+    fn header_source_contract_rejects_reimplemented_or_misleading_wrappers() {
+        let expected = "dcentrald_stratum::v1::job::build_block_header(a, b, c, d, e, f)";
+        let good = "fn serial_build_header() {\n dcentrald_stratum::v1::job::build_block_header(a, b, c, d, e, f)\n}\n";
+        assert!(header_wrapper_body_matches(good, "serial_build_header", expected));
+        for bad in [
+            "fn serial_build_header() {\n // build_block_header\n [0u8; 80]\n}\n",
+            "fn serial_build_header_decoy() {\n dcentrald_stratum::v1::job::build_block_header(a, b, c, d, e, f)\n}\nfn serial_build_header() {\n [0u8; 80]\n}\n",
+            "fn serial_build_header() {\n let mut header = [0u8; 80]; header[0..4].copy_from_slice(&a.to_le_bytes()); header\n}\n",
+            "fn serial_build_header() {\n dcentrald_stratum::v1::job::build_block_header(f, b, c, d, e, a)\n}\n",
+        ] {
+            assert!(!header_wrapper_body_matches(bad, "serial_build_header", expected));
+        }
     }
 
     #[test]

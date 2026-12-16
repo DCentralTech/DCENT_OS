@@ -31,7 +31,7 @@
 #                                Never one Amlogic pin polarity. Do not claim
 #                                VerifiedRailCut. Software SafeOff-on-stop
 #                                remains receipt=None.
-#                                  zynq am2 / am2-*: gpio907 (1=asserted).
+#                                  zynq am2 / am2-*: gpio907 (daemon recipe, raw output only).
 #                                  am3-bb*       : gpio59 (S19J_IO_BOARD_V2_0).
 #                                  am3-aml*      : gpio437 (board_target above).
 #                                  cv1835*       : /etc/dcentos/rail_gpio (TBD).
@@ -181,31 +181,28 @@ mining_autostart_disabled() {
     [ -f "$cfg" ] || return 1
 
     awk '
-        BEGIN { result = 1 }
         /^[[:space:]]*\[/ {
+            section = $0
+            sub(/#.*/, "", section)
+            gsub(/[[:space:]]/, "", section)
+        }
+        {
             line = $0
+            sub(/#.*/, "", line)
             gsub(/[[:space:]]/, "", line)
-            in_mining = (line == "[mining]")
-        }
-        in_mining {
-            line = $0
-            sub(/[[:space:]]*#.*/, "", line)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-            split(line, kv, "=")
-            key = kv[1]
-            gsub(/[[:space:]]/, "", key)
-            if (key == "enabled") {
-                value = kv[2]
-                gsub(/[[:space:]]/, "", value)
-                if (value == "false") {
-                    result = 0
-                } else {
-                    result = 1
-                }
-                exit
+            if (section == "[mining]" && line ~ /^enabled=/) {
+                n_enabled++
+                enabled = line
             }
+            if (section == "[pool]" && line ~ /^url=/) { n_url++; url = line }
+            if (section == "[pool]" && line ~ /^worker=/) { n_worker++; worker = line }
         }
-        END { exit result }
+        END {
+            paused = enabled == "enabled=false"
+            blank = enabled == "enabled=true" && n_url == 1 && url == "url=\"\"" &&
+                    n_worker == 1 && worker == "worker=\"\""
+            exit !(n_enabled == 1 && (paused || blank))
+        }
     ' "$cfg"
 }
 
@@ -251,12 +248,12 @@ am2_management_only_quiet_idle() {
 }
 
 emit_am2_management_only_skips() {
-    emit_check V6 true "AM2 management-only quiet idle: voltage-controller mining proof skipped (PWR_CONTROL de-asserted)"
+    emit_check V6 true "AM2 management-only quiet idle: voltage-controller mining proof skipped (see separate GPIO observation)"
     emit_check V7 true "AM2 management-only quiet idle: chain-yield mining proof skipped"
     emit_check V8 true "AM2 management-only quiet idle: stratum-handshake mining proof skipped"
     emit_check V9 true "AM2 management-only quiet idle: first-nonce mining proof skipped"
     emit_check V10 true "AM2 management-only quiet idle: first-share mining proof skipped"
-    emit_check V12 true "AM2 management-only quiet idle: thermal mining proof skipped; hashboards unpowered"
+    emit_check V12 true "AM2 management-only quiet idle: thermal mining proof skipped; rail state unmeasured"
     emit_check V13 true "AM2 management-only quiet idle: no-nonce-stall mining proof skipped"
 }
 
@@ -559,6 +556,23 @@ check_rail_gpio() {
         emit_check V5 false "rail GPIO unknown for platform=$PLATFORM family=$BOARD_FAMILY; PSU engagement cannot be proven"
         return
     fi
+    if [ "$PLATFORM" = am2 ]; then
+        helper=/usr/libexec/dcentos/dcentrald-am2-power-cut.sh
+        if [ -r "$helper" ] && . "$helper" &&
+            off=$(dcent_am2_off_level "$DAEMON" 2>/dev/null) &&
+            raw=$(dcent_am2_raw_output /sys/class/gpio/gpio907); then
+            if [ "$raw" != "$off" ]; then
+                emit_check V5 true "gpio907 PWR_CONTROL asserted ($raw) [platform=$PLATFORM]"
+            elif am2_management_only_quiet_idle; then
+                emit_check V5 true "gpio907 PWR_CONTROL de-asserted ($raw) for AM2 management-only quiet idle"
+            else
+                emit_check V5 false "gpio907 PWR_CONTROL de-asserted ($raw) [platform=$PLATFORM]"
+            fi
+        else
+            emit_check V5 false "gpio907 PWR_CONTROL recipe or raw output unproven [platform=$PLATFORM]"
+        fi
+        return
+    fi
     val=""
     if [ -r /sys/class/gpio/gpio${rail_gpio}/value ]; then
         val=$(cat /sys/class/gpio/gpio${rail_gpio}/value 2>/dev/null | tr -dc '01')
@@ -585,11 +599,7 @@ check_rail_gpio() {
     if [ "$val" = "1" ]; then
         emit_check V5 true "gpio${rail_gpio} PWR_CONTROL asserted (1) [platform=$PLATFORM]"
     elif [ "$val" = "0" ]; then
-        if am2_management_only_quiet_idle; then
-            emit_check V5 true "gpio${rail_gpio} PWR_CONTROL de-asserted (0) for AM2 management-only quiet idle"
-        else
-            emit_check V5 false "gpio${rail_gpio} PWR_CONTROL de-asserted (0) [platform=$PLATFORM]"
-        fi
+        emit_check V5 false "gpio${rail_gpio} PWR_CONTROL de-asserted (0) [platform=$PLATFORM]"
     else
         emit_check V5 false "gpio${rail_gpio} not exported or unreadable [platform=$PLATFORM]"
     fi

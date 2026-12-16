@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Disposable-guest half of the actual AM2 logical-boundary crash rehearsal."""
+"""Disposable-guest half of the actual AM2 logical-boundary crash rehearsal.
+
+After raw replay, verify_transaction reads BOTH raw redundant U-Boot environment
+copies from /dev/mtd4, checks per-copy CRC32 + redundant flags + active-copy
+selection against decoded fw_printenv output, and verifies protected partitions
+and selected payload readback with digests.
+"""
 from __future__ import annotations
 
 import argparse
@@ -8,11 +14,20 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
+import zlib
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 from guest_nand import guard, replay, runtime_binding
 from nandsim_snapshot import SnapshotError, regular, sha
 from trace_boundaries import trace
+
+
+ENV_COPY_BYTES = 131072
 
 
 def publish(directory: Path, name: str, value):
@@ -33,6 +48,89 @@ def hold():
     # successful receipt or flush its pending UBI/UBIFS buffers.
     time.sleep(1800)
     raise SnapshotError("host did not discard the stopped logical-boundary guest")
+
+
+def _parse_env_lines(raw_bytes: bytes, *, separator: bytes = b"\n") -> dict[str, str]:
+    rows = raw_bytes.split(separator) if separator == b"\0" else raw_bytes.decode().splitlines()
+    result: dict[str, str] = {}
+    for row in rows:
+        if isinstance(row, bytes):
+            if not row:
+                continue
+            row_str = row.decode("utf-8", errors="strict")
+        else:
+            row_str = row
+        key, sep, value = row_str.partition("=")
+        if not sep or not key or key in result:
+            raise SnapshotError("complete unique environment readback required")
+        result[key] = value
+    return result
+
+
+def verify_raw_redundant_env(
+    raw_pair: bytes,
+    decoded_current: dict[str, str],
+    *,
+    block_size: int = ENV_COPY_BYTES,
+) -> dict:
+    """Validate BOTH raw redundant U-Boot env copies (CRC32, flags, active copy).
+
+    Rejects two invalid raw CRCs even when decoded fields look plausible.
+    Admits one CRC-valid active copy paired with a torn peer, or two CRC-valid
+    copies where U-Boot's redundant flag selects the copy matching decoded_current.
+    """
+    if len(raw_pair) != 2 * block_size:
+        raise SnapshotError(f"expected {2 * block_size}-byte raw redundant env pair, got {len(raw_pair)}")
+
+    copies = []
+    for idx in (0, 1):
+        block = raw_pair[idx * block_size:(idx + 1) * block_size]
+        stored_crc = int.from_bytes(block[:4], "little")
+        computed_crc = zlib.crc32(block[5:]) & 0xFFFFFFFF
+        flag = block[4]
+        crc_valid = stored_crc == computed_crc
+        parsed = None
+        if crc_valid:
+            body, sep, _ = block[5:].partition(b"\0\0")
+            if not sep:
+                raise SnapshotError(f"CRC-valid raw env copy {idx} lacks NUL-NUL terminator")
+            parsed = _parse_env_lines(body, separator=b"\0")
+        copies.append({
+            "index": idx,
+            "flag": flag,
+            "crc_valid": crc_valid,
+            "sha256": sha(block),
+            "fields": parsed,
+        })
+
+    valid = [c for c in copies if c["crc_valid"]]
+    if not valid:
+        raise SnapshotError("both raw redundant U-Boot environment copies failed CRC")
+
+    if len(valid) == 1:
+        active = valid[0]
+    else:
+        f0, f1 = copies[0]["flag"], copies[1]["flag"]
+        if f0 == 255 and f1 == 0:
+            active = copies[1]
+        elif f1 == 255 and f0 == 0:
+            active = copies[0]
+        elif f1 > f0:
+            active = copies[1]
+        else:
+            active = copies[0]
+
+    if active["fields"] != decoded_current:
+        raise SnapshotError("active CRC-valid raw environment copy differs from decoded selection")
+
+    return {
+        "active_copy": active["index"],
+        "valid_copies": len(valid),
+        "copies": [
+            {"index": c["index"], "flag": c["flag"], "crc_valid": c["crc_valid"], "sha256": c["sha256"]}
+            for c in copies
+        ],
+    }
 
 
 def trace_install(args):
@@ -76,7 +174,7 @@ def run(*arguments, **kwargs):
 
 
 def verify_transaction(args):
-    """Check flash selection after raw replay, before declaring this cut safe."""
+    """Check flash selection, raw redundant env CRCs, and payload readback after replay."""
     guard(args.token)
     expected = json.loads(regular(args.control / "expected.json", 16384))
     retained = {}
@@ -88,25 +186,31 @@ def verify_transaction(args):
         if record != {"size": len(raw), "sha256": sha(raw)}:
             raise SnapshotError("retained transaction fixture differs")
         retained[name] = raw
+    protected_digests = {}
     for name, index in (("active", 7), ("factory", 9), ("fpga-active", 2)):
         raw = run("nanddump", "-q", "--omitoob", "--bb=padbad", f"/dev/mtd{index}")
-        if sha(raw) != expected["protected"][name]:
+        digest = sha(raw)
+        if digest != expected["protected"][name]:
             raise SnapshotError("power cut altered protected " + name)
+        protected_digests[name] = digest
+
     env_config = Path("/tmp/dcent-replay-fw-env.config")
     env_config.write_text("/dev/mtd4 0x00000 0x20000 0x20000\n/dev/mtd4 0x20000 0x20000 0x20000\n")
     environment = run("fw_printenv", "-c", str(env_config))
-    def fields(raw):
-        rows = raw.decode().splitlines()
-        result = {}
-        for row in rows:
-            key, separator, value = row.partition("=")
-            if not separator or key in result:
-                raise SnapshotError("complete unique environment readback required")
-            result[key] = value
-        return result
-    current, previous = fields(environment), fields(retained["env.before"])
+    raw_env_pair = run("nanddump", "-q", "--omitoob", "--bb=padbad", "-s", "0", "-l", str(2 * ENV_COPY_BYTES), "/dev/mtd4")
+
+    current = _parse_env_lines(environment)
+    previous = _parse_env_lines(retained["env.before"])
+    raw_env_report = verify_raw_redundant_env(raw_env_pair, current)
+
     if current == previous:
-        return {"selection": "original-complete-environment", "protected_partitions": "unchanged"}
+        return {
+            "selection": "original-complete-environment",
+            "protected_partitions": "unchanged",
+            "protected_digests": protected_digests,
+            "raw_environment": raw_env_report,
+        }
+
     # A changed selector is acceptable only if the real environment is the
     # complete intended commit and the newly selected files all read back.
     import sys
@@ -117,29 +221,45 @@ def verify_transaction(args):
     wanted.update(firmware="2", upgrade_stage="0", first_boot="yes")
     if current != wanted:
         raise SnapshotError("torn, partial or foreign persistent boot environment")
+
+    payload_digests = {}
     with Path("/dev/mtd3").open("rb", buffering=0) as stream:
-        if stream.read(len(retained["am2-fabric.itb"])) != retained["am2-fabric.itb"]:
+        fpga_raw = stream.read(len(retained["am2-fabric.itb"]))
+        if fpga_raw != retained["am2-fabric.itb"]:
             raise SnapshotError("new selector precedes complete FPGA readback")
+        payload_digests["am2-fabric.itb"] = sha(fpga_raw)
+
     run("ubiattach", "-m", "8", "-d", "1", "-O", "2048", "--max-beb-per1024=20")
     for name, index in (("kernel", 0), ("rootfs", 1)):
         with Path(f"/dev/ubi1_{index}").open("rb", buffering=0) as stream:
-            if stream.read(len(retained[name])) != retained[name]:
+            vol_raw = stream.read(len(retained[name]))
+            if vol_raw != retained[name]:
                 raise SnapshotError("new selector precedes complete " + name)
+            payload_digests[name] = sha(vol_raw)
         if Path(f"/sys/class/ubi/ubi1_{index}/corrupted").read_text().strip() != "0":
             raise SnapshotError("selected UBI update is incomplete")
+
     destination = Path("/tmp/dcent-replay-verify")
-    destination.mkdir(mode=0o700)
+    destination.mkdir(mode=0o700, exist_ok=True)
     run("mount", "-t", "ubifs", "-o", "ro", "ubi1:rootfs_data", str(destination))
     for name, relative in (("dcentrald.toml", "dcentrald.toml"), ("env.before", "vendor-first-install/env.before"),
                            ("ssh-host-ed25519", "keys/dropbear/dropbear_ed25519_host_key"),
                            ("ssh-authorized_keys", "dcent/authorized_keys")):
-        if regular(destination / relative, 4*1024**2) != retained[name]:
+        data = regular(destination / relative, 4*1024**2)
+        if data != retained[name]:
             raise SnapshotError("new selector precedes complete protected data: " + name)
+        payload_digests[name] = sha(data)
     if not (destination / "dcent/.ssh-enabled").is_file():
         raise SnapshotError("new selector precedes SSH enablement state")
     if run("tar", "-xOf", str(destination / "vendor-first-install/overlay.tar"), "./pools.conf") != retained["pools.conf"]:
         raise SnapshotError("new selector lost original vendor configuration")
-    return {"selection": "new-complete-environment-and-payload", "protected_partitions": "unchanged"}
+    return {
+        "selection": "new-complete-environment-and-payload",
+        "protected_partitions": "unchanged",
+        "protected_digests": protected_digests,
+        "raw_environment": raw_env_report,
+        "payload_digests": payload_digests,
+    }
 
 
 def replay_guest(args):

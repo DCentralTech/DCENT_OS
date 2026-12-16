@@ -521,14 +521,17 @@ accept_matrix_verdict() {
             return 1
         }
 
+    # Row vocabulary mirrors test_skus_conf_valid.sh: stm32mp15/cvitek and the
+    # none/evidence-only boot chains exist only on NOT-IMPLEMENTED
+    # evidence-only rows, which dcent-accept.sh refuses before transport.
     awk -F '|' '
         /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
         NF != 11 { bad=1; next }
         $1 !~ /^[A-Za-z0-9+_-]+$/ ||
         $2 !~ /^[A-Za-z0-9._+-]+$/ ||
         $4 !~ /^[A-Za-z0-9._+-]+$/ ||
-        $7 !~ /^(zynq|amlogic|am335x)$/ ||
-        $8 !~ /^(nand-ab|single-image|external-media)$/ ||
+        $7 !~ /^(zynq|amlogic|am335x|stm32mp15|cvitek)$/ ||
+        $8 !~ /^(nand-ab|single-image|external-media|none|evidence-only)$/ ||
         $9 !~ /^(PRODUCTION|EXPERIMENTAL|NOT-IMPLEMENTED)$/ ||
         $10 !~ /^[A-Za-z0-9._+-]+$/ { bad=1 }
         seen[$1]++ { bad=1 }

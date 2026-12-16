@@ -1,3 +1,5 @@
+import '../../../../../dcent-ui-shared/mining-status.js';
+import { useMinerStore } from '../../store/miner';
 // DCENT_OS Setup Wizard — Pool step.
 //
 // Structural recreation of the kit `PoolStep` (ui_kits/wizard/Wizard.jsx):
@@ -8,10 +10,10 @@
 // Real wiring preserved: PoolConfig type export, the real
 // api.testSetupPoolConnection call, the worker = "<wallet>.<workername>"
 // split convention, Stratum URL validation, solo-variance awareness, and
-// heater-mode recommended-pool auto-select. The kit chips are fed by the
+// explicit pool selection. The kit chips are fed by the
 // production POOL_TEMPLATES catalogue (all real pools, not the kit's 5).
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { POOL_TEMPLATES } from '../../utils/constants';
 import type { PoolTemplate } from '../../utils/constants';
 import type { OperatingMode } from '../../api/types';
@@ -30,6 +32,7 @@ interface PoolStepProps {
   minerName: string;
   onChange: (config: PoolConfig) => void;
   estimatedHashrateThs?: number;
+  passwordRequired?: boolean;
 }
 
 type Tab = 'pooled' | 'solo';
@@ -94,16 +97,17 @@ function deriveWorkerSuffix(minerName: string, fallback: string): string {
     : fallback;
 }
 
-export function PoolStep({ value, mode, minerName, onChange, estimatedHashrateThs }: PoolStepProps) {
+export function PoolStep({ value, minerName, onChange, estimatedHashrateThs, passwordRequired }: PoolStepProps) {
+  const status = useMinerStore(store => store.status);
+  const transport = useMinerStore(store => store.transport);
+  const localMode = useMinerStore(store => store.mode);
   const [activeTab, setActiveTab] = useState<Tab>('pooled');
   const [selected, setSelected] = useState<string | null>(null);
   const [testing, setTesting] = useState<'idle' | 'running' | 'ok' | 'fail'>('idle');
   const [testMsg, setTestMsg] = useState<string>('');
   const [urlBlurred, setUrlBlurred] = useState(false);
   const [soloAck, setSoloAck] = useState(false);
-  const heaterDefaultAppliedRef = useRef(false);
 
-  const isHeaterMode = mode === 'heater';
   const isSoloTab = activeTab === 'solo';
   const urlValidationError = urlBlurred ? validateStratumUrl(value.url) : null;
   const urlLooksSolo = looksLikeSoloUrl(value.url);
@@ -117,25 +121,11 @@ export function PoolStep({ value, mode, minerName, onChange, estimatedHashrateTh
     if (!showSoloVariance && soloAck) setSoloAck(false);
   }, [showSoloVariance, soloAck]);
 
-  // Heater mode: auto-select the recommended pool once.
-  useEffect(() => {
-    if (!isHeaterMode || value.url || heaterDefaultAppliedRef.current) return;
-    const recommended = POOLED_TEMPLATES.find(p => p.highlighted) || POOLED_TEMPLATES[0];
-    if (!recommended) return;
-    heaterDefaultAppliedRef.current = true;
-    setSelected(recommended.name);
-    const suffix = deriveWorkerSuffix(minerName, 'heater');
-    const wallet = value.worker.split('.')[0] || '';
-    onChange({ ...value, url: recommended.url, worker: wallet ? `${wallet}.${suffix}` : suffix });
-  }, [isHeaterMode, minerName, onChange, value]);
-
   function selectTemplate(t: PoolTemplate) {
     setSelected(t.name);
     setTesting('idle');
     setTestMsg('');
-    const suffix = deriveWorkerSuffix(minerName, 'rig1');
-    const wallet = value.worker.split('.')[0] || '';
-    onChange({ ...value, url: t.url, worker: wallet ? `${wallet}.${suffix}` : suffix });
+    onChange({ ...value, url: t.url });
   }
 
   async function testConnection() {
@@ -162,6 +152,9 @@ export function PoolStep({ value, mode, minerName, onChange, estimatedHashrateTh
   return (
     <div className="wiz-step-body wizard-step-pane">
       <h2 className="wiz-h2">Pool</h2>
+      <p role="status">{DcentMiningStatus.summary(DcentMiningStatus.describe(
+        'antminer', status, { localMode, fresh: transport !== 'stale' },
+      ))}</p>
       <p className="wiz-lede">
         Pick a pool, paste your payout address, test the connection. Pool is optional —
         you can add it (or failover pools) later. You keep the full block reward when
@@ -198,7 +191,7 @@ export function PoolStep({ value, mode, minerName, onChange, estimatedHashrateTh
             >
               <div className="wiz-pool-name">{t.name}</div>
               <div className="wiz-pool-meta">
-                <span>Stratum {t.sv2_supported ? 'V2' : 'V1'}</span>
+                <span>Stratum V1</span>
                 {t.highlighted && (<><span>·</span><span>recommended</span></>)}
               </div>
               <div className="wiz-pool-desc">{t.description}</div>
@@ -243,7 +236,7 @@ export function PoolStep({ value, mode, minerName, onChange, estimatedHashrateTh
               : minerName
                 ? `.${deriveWorkerSuffix(minerName, 'rig1')}`
                 : '';
-            onChange({ ...value, worker: e.target.value + suffixPart });
+            onChange({ ...value, worker: e.target.value.trim() ? e.target.value + suffixPart : '' });
             setTesting('idle');
           }}
           placeholder="Paste your Bitcoin address (bc1… or 1…)"
@@ -289,7 +282,7 @@ export function PoolStep({ value, mode, minerName, onChange, estimatedHashrateTh
           type="text"
           value={workerName}
           onChange={e => {
-            const worker = e.target.value ? `${wallet}.${e.target.value}` : wallet;
+            const worker = wallet && e.target.value ? `${wallet}.${e.target.value}` : wallet;
             onChange({ ...value, worker });
             setTesting('idle');
           }}
@@ -301,12 +294,32 @@ export function PoolStep({ value, mode, minerName, onChange, estimatedHashrateTh
         </small>
       </div>
 
+      <div className="wiz-fld">
+        <label htmlFor="wiz-pool-password">Pool password</label>
+        <input
+          id="wiz-pool-password"
+          className="wiz-input"
+          type="password"
+          autoComplete="off"
+          value={value.password}
+          onChange={e => {
+            onChange({ ...value, password: e.target.value });
+            setTesting('idle');
+          }}
+          aria-required={passwordRequired || undefined}
+          aria-describedby="wiz-pool-password-hint"
+        />
+        <small id="wiz-pool-password-hint" className="wiz-fld-hint">
+          {passwordRequired ? 'Re-enter the password for the saved pool, or enter x for the default.' : 'Leave blank for pools that use the default password.'}
+        </small>
+      </div>
+
       <div className="wiz-test-row">
         <button
           type="button"
           className="wiz-btn"
           onClick={testConnection}
-          disabled={testing === 'running' || !value.url || !value.worker}
+          disabled={testing === 'running' || !value.url || !value.worker || passwordRequired}
         >
           {testing === 'running' ? 'Testing…' : 'Test connection'}
         </button>

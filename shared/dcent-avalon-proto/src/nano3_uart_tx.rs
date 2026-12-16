@@ -8,7 +8,7 @@
 //   - `avalonnano_sswork_update`  0x0002a160
 //   - `data_toast_send`           0x000b58d0
 //   - `crc16`                     0x0014d6a0
-//.
+// See .
 //
 // There is intentionally no UART/file-descriptor code here.  Producing a
 // `Nano3TxFrame` is not permission to transmit it.  The explicit authority

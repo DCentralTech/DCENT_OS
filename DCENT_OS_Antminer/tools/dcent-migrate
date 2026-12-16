@@ -1,0 +1,1707 @@
+#!/bin/bash
+#
+# dcent-migrate -- host-side network installer/converter for DCENT_OS
+# D-Central Technologies, 2026 (MIT)
+#
+# The conversion-route half of the install-parity program: Braiins has
+# Toolbox, ePIC has RigRunner, VNish has its web-UI push, Luxor has
+# Commander. This tool is ours: discover the miners on an operator LAN,
+# classify what each one runs (passively), plan the honest conversion
+# route per starting firmware, and EXECUTE the one route fully in our
+# control -- the SSH-push conversion (stage to /tmp on the device,
+# verify sha256, run the capsule's own installer, readback-verify,
+# teardown).
+#
+# SAFETY PHILOSOPHY (read before changing anything):
+#   1. PASSIVE, PORT-SCOPED DISCOVERY ONLY. The scanner reads identifiers a
+#      device ALREADY broadcasts or serves without authentication: the SSH
+#      version banner (a zero-byte read), the miner web-UI page title (plain
+#      GET / on web-typical ports ONLY), and spontaneous banners on
+#      cgminer-typical ports (4028/4029 — a connect-and-listen; NO API
+#      commands are ever sent). NO login attempts, NO auth guesses, NO stock
+#      API probing, nothing that could trip an intrusion response or lock an
+#      account. Ports are scoped by role (--probe-ports; see the probe-role
+#      table) so the prober never speaks HTTP to an SSH port.
+#   2. TWIN-CLASS NETWORKING BY DEFAULT. Scans of 127.0.0.0/8 (loopback,
+#      where emulated device twins bind) run freely. ANY other range is
+#      a live-network contact and requires the exact authorization token
+#      --live-scan-authorized DCENT-LIVE-SCAN-AUTHORIZED (the
+#      dcent-chain-discover exact-token law; Live-Hardware Safety in
+#      ). Wrong spellings and env vars are refused.
+#   3. ROUTE TRUTH FROM THE MATRIX, NOT MARKETING. Conversion-route
+#      maturity comes from the committed install matrix
+#      (docs/architecture/install_matrix.tsv). Unknown stays UNKNOWN.
+#      The stock-UI-push route is NOT faked: it is a stub that points
+#      at the parallel stock-upgrade-re lane.
+#   4. SSH-PUSH STAGES TO /tmp ONLY. The device-side staging root is
+#      /tmp/dcent-migrate-stage.<pid> (the reversible bench-run law:
+#      stage to /tmp from the running firmware; persistent flash is a
+#      separate operator-authorized step). There is NO flag to stage
+#      elsewhere; the validator refuses non-/tmp paths on principle.
+#   5. VERIFY OR REFUSE. The artifact needs a <artifact>.sha256 sidecar;
+#      the hash is verified on the HOST before any contact and AGAIN on
+#      the DEVICE after staging; the capsule must carry install.sh AND
+#      a READBACK.tsv manifest, and every readback path is sha256-verified
+#      on the device after install. An install that cannot prove itself
+#      is a failure (the dcent-flash full-readback law).
+#   6. NO FLASHING FROM THIS TOOL. The only thing dcent-migrate ever
+#      executes on the device is the capsule's own install.sh. Raw dd /
+#      flash_erase / nandwrite / mtd writes are refused outright.
+#
+# USAGE:
+#   dcent-migrate --scan <cidr> [--ports 22,80] [--jobs 16] [--max-hosts N]
+#                 [--records <file>] [--json <file>]
+#                 [--live-scan-authorized DCENT-LIVE-SCAN-AUTHORIZED]
+#         Passive LAN discovery: per host, read the SSH banner and the
+#         HTTP page title, classify the firmware from the signature
+#         table, print one line per host + a summary. Writes normalized
+#         probe records (ip|field|payload) to --records and a JSON
+#         summary to --json when asked. Loopback CIDRs are twin-class;
+#         everything else needs the exact authorization token.
+#
+#   dcent-migrate --plan <ip> [--records <file>] [--ports 22,80]
+#                 [--board <board_target>] [--model <name>]
+#                 [--firmware <class>] [--live-scan-authorized TOKEN]
+#         Classify the device (from --records if given, else a direct
+#         passive probe of that one host) and print the honest
+#         conversion plan: route states + maturity words from the
+#         install matrix, the config-preservation story, and the exact
+#         next command per available route.
+#
+#   dcent-migrate --convert <ip> --artifact <capsule.tar.gz> --yes
+#                 [--ssh-user root] [--ssh-port 22] [--identity <key>]
+#                 [--ssh-password <pw>] [--ports 22,80] [--board <target>]
+#                 [--live-scan-authorized TOKEN]
+#         Execute the SSH-push conversion: classify -> admit route ->
+#         host-side sidecar verify -> device shell preflight -> stage to
+#         /tmp -> device-side sha256 verify -> run install.sh ->
+#         READBACK.tsv verification -> teardown of the staging tree.
+#
+#   dcent-migrate --convert-via-stock <ip> [...]
+#         STUB. The stock-UI-wrapper capsule route is the parallel
+#         stock-upgrade-re lane's deliverable; this subcommand exists so
+#         scripts can depend on the seam and it always explains itself.
+#
+#   dcent-migrate --list-firmware
+#         Print the signature table and the route-admission table (the
+#         data this tool classifies and decides with).
+#
+# EXIT CODES (distinct per refusal; scripts may rely on them):
+#    0  success (including honest 'unknown' classifications)
+#    1  unclassified internal failure
+#    2  usage error
+#    3  confirmation required (no --yes)
+#   10  SCAN_UNAUTHORIZED     non-loopback CIDR without the exact token
+#   11  SCAN_TOO_LARGE        more hosts than --max-hosts (default 256)
+#   20  ARTIFACT_UNREADABLE   artifact missing/not readable/empty
+#   21  SIDECAR_MISSING       no/malformed <artifact>.sha256 sidecar
+#   22  STAGING_REFUSED       staging path outside /tmp, /tmp unwritable,
+#                             or insufficient device /tmp space
+#   23  CAPSULE_SHAPE_REFUSED no install.sh or no READBACK.tsv member;
+#                             artifact not a gzip tar
+#   24  SSH_FAILED            ssh/sftp transport failure
+#   25  DEVICE_VERIFY_MISMATCH  device-side sha256 != sidecar
+#   26  INSTALL_FAILED        install.sh exited non-zero
+#   27  READBACK_MISMATCH     a READBACK.tsv path hashes differently
+#   28  ROUTE_REFUSED         firmware class not admitted to ssh-push
+#                             (stock / vnish / epic / unknown)
+#   29  STOCK_ROUTE_PENDING   --convert-via-stock seam (stub exit)
+#
+# ENVIRONMENT:
+#   DCENT_MIGRATE_INSTALL_MATRIX=<path>  override the install matrix
+#       (default <repo>/DCENT_OS_Antminer/docs/architecture/install_matrix.tsv)
+#   DCENT_MIGRATE_KNOWN_HOSTS=<path>     ssh known-hosts file
+#       (default ~/.ssh/known_hosts; TOFU accept-new policy)
+#   DCENT_MIGRATE_SSH_OPTS=<string>      EXTRA ssh -o options appended
+#       after this tool's own set (legacy-crypto additions are already
+#       built in: real miners run old dropbear/OpenSSH)
+#   DCENT_MIGRATE_ASSUME_CLASS=<class>   skip the classify probe in
+#       --convert and assume this firmware class (test/automation seam;
+#       admission still applies — a non-admitted class still refuses)
+#
+# HOST REQUIREMENTS (Linux): bash, curl, openssh (ssh + sftp), coreutils
+# (sha256sum/timeout/sort/stat), tar, python3 (matrix decode + scan JSON).
+# No root.
+#
+# This tool is shipped live-pending BY DESIGN: every conversion on real
+# miners is an operator-authorized action (the live-hardware gate in
+# ). The discovery/plan/admission cores are fixture-tested
+# (scripts/test_dcent_migrate.py) and the full conversion journey is
+# twin-proven -- no live hardware
+# is touched by this lane.
+#
+# Fund DCENT_OS development: https://d-central.tech/fund/
+#
+
+set -euo pipefail
+# Command-substitution subshells do NOT inherit -e without this
+# (bash >= 4.4) -- the pure core is consumed via $(...), so its
+# refusals must abort the subshell, not fall through.
+shopt -s inherit_errexit
+
+# =============================================================================
+# Locations + constants
+# =============================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"                      # DCENT_OS_Antminer
+WORKSPACE_ROOT="$(dirname "$(dirname "$PROJECT_DIR")")"     # repo root
+
+INSTALL_MATRIX="${DCENT_MIGRATE_INSTALL_MATRIX:-$PROJECT_DIR/docs/architecture/install_matrix.tsv}"
+
+# Refusal exit codes (single home; the header table documents them).
+EC_INTERNAL=1
+EC_USAGE=2
+EC_CONFIRM_REQUIRED=3
+EC_SCAN_UNAUTHORIZED=10
+EC_SCAN_TOO_LARGE=11
+EC_ARTIFACT_UNREADABLE=20
+EC_SIDECAR_MISSING=21
+EC_STAGING_REFUSED=22
+EC_CAPSULE_SHAPE=23
+EC_SSH_FAILED=24
+EC_DEVICE_VERIFY=25
+EC_INSTALL_FAILED=26
+EC_READBACK_MISMATCH=27
+EC_ROUTE_REFUSED=28
+EC_STOCK_PENDING=29
+
+# The one authorization token that unlocks non-loopback scans (exact
+# match, never an env var -- the dcent-chain-discover law).
+LIVE_SCAN_TOKEN="DCENT-LIVE-SCAN-AUTHORIZED"
+
+# Device-side staging (the /tmp-staging law; there is no override).
+DEVICE_STAGE_ROOT="/tmp/dcent-migrate-stage"
+DEVICE_INSTALL_TARGET="/tmp/dcent-installed"
+# Port-scoped probing (the scan-noise fix): the default probe set covers the
+# miner-typical ports first, each scoped to ONE probe role so the prober never
+# speaks HTTP to an SSH port or sends API bytes to a cgminer port.
+DEFAULT_PORTS="22,80,4028,4029"
+DEFAULT_MAX_HOSTS=256
+DEFAULT_JOBS=16
+PROBE_TIMEOUT=4   # seconds per TCP probe (banner read has its own -t too)
+
+# Colors (dcent-flash conventions)
+RED='\033[1;31m'
+GREEN='\033[1;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[1;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit "$EC_INTERNAL"; }
+usage_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit "$EC_USAGE"; }
+header() { echo -e "\n${CYAN}${BOLD}=== $* ===${NC}"; }
+
+migrate_refuse() {
+    local code="$1"; shift
+    echo -e "${RED}[REFUSE]${NC} $*" >&2
+    return "$code"
+}
+
+# =============================================================================
+# DATA TABLES (single home; --list-firmware prints them; extend HERE)
+#
+# SIGNATURE TABLE -- one row per passive identifier signature.
+#   class|field|strength|needle
+# field is one of: http_title | ssh_banner | http_server | mdns_txt
+# strength: strong rows decide the class alone (first strong match wins
+# in table order; two DIFFERENT strong matches report `conflicting`);
+# weak rows are recorded as supporting evidence only and never decide.
+# Needles are matched case-insensitively as substrings of the payload.
+# Sources: public product/install pages (clean-room, our words) -- see
+#  Titles are
+# the discriminative identifier today; ssh banners on miners are not
+# vendor-distinct (open extension point for mdns_txt etc.).
+# =============================================================================
+
+MIGRATE_SIGNATURES='stock-bitmain|http_title|strong|antminer
+braiinsos|http_title|strong|braiins
+vnish|http_title|strong|vnish
+luxos|http_title|strong|luxos
+luxos|http_title|strong|luxor
+epic|http_title|strong|umc os
+epic|http_title|strong|epic blockchain
+stock-bitmain|ssh_banner|weak|dropbear
+stock-bitmain|http_server|weak|lighttpd'
+
+# PROBE-ROLE TABLE — port-scoped probing (the passive-noise law as data).
+#   port|role
+# Roles (what the prober is allowed to DO to that port):
+#   ssh   = connect + read the version banner. ZERO bytes are ever sent.
+#   http  = plain GET / of the public web-UI page (title + Server header).
+#           The only role that sends bytes, and only to http-typical ports.
+#   api   = connect + listen briefly. ZERO bytes sent — cgminer/LuxOS-style
+#           API ports get NO commands (the no-API-probing law); a banner is
+#           recorded only if the device spontaneously sends one.
+# Ports outside the table default to `ssh` (banner read sends nothing); an
+# explicit `port:role` suffix in --probe-ports/--ports overrides any entry.
+MIGRATE_PROBE_ROLES='22|ssh
+2222|ssh
+80|http
+81|http
+443|http
+8000|http
+8080|http
+8081|http
+8443|http
+4028|api
+4029|api
+4030|api'
+
+# CONFIG-CAPTURE TABLE — capture-before-convert (the conversion comfort
+# rail). Per CURRENT-firmware class, the PUBLIC config-file surface read over
+# the convert's own operator-authorized ssh session (no new contact class, no
+# auth attempts, no writes). Rows: class|path|surface-note. Classes with no
+# rows have no documented on-disk surface — the capture says so honestly
+# instead of guessing (stock-bitmain today; ePIC pools live behind their
+# authenticated web API, so only the NetworkManager network surface is
+# captured). LuxOS rows (wave 18): their public docs publish the CGMiner-API
+# surface (port 4028, config autosave) but NO on-disk path; the on-disk
+# layout below is our own authorized live capture of our own .79 unit
+# (): conf.d drop-ins
+# overlay /config/luxminer.toml and groups.toml holds the ACTIVE pools; the
+# /config/cgminer.conf back-compat shim is deliberately NOT captured (it can
+# hold stale data the active drop-ins supersede).
+MIGRATE_CAPTURE='braiinsos|/etc/bosminer.toml|BraiinsOS bosminer config (public format: [[group.pool]] arrays)
+luxos|/config/luxminer.conf.d/groups.toml|LuxOS ACTIVE pool groups (TOML [[group]]/[[group.pool]] drop-in; conf.d overlays /config/luxminer.toml)
+luxos|/config/network.conf|hostname/dhcp network settings (Bitmain-derived key=value layout)
+vnish|/config/cgminer.conf|cgminer-style JSON pools (public VNish layout, 3 pool slots)
+vnish|/config/network.conf|hostname/dhcp/network settings (public VNish layout)
+epic|/etc/NetworkManager/system-connections/eth0.nmconnection|NetworkManager connection (ePIC static-IP carryover surface)'
+
+# ROUTE ADMISSION TABLE -- which current firmware admits the SSH-push
+# conversion route, with the honest reason per class.
+#   firmware_class|shell_class|ssh_push_state|note
+# admitted classes cite our proven /tmp-staged bench journeys; pending
+# classes have a documented shell but no proven install journey; refused
+# classes have no usable shell for this route (stock) or none known.
+MIGRATE_ADMISSION='stock-bitmain|restricted|refused|non-root miner shell; needs the stock-UI upgrade wrapper (pending stock-upgrade-re lane)
+braiinsos|root|admitted|/tmp-staged runs proven from BraiinsOS (bench journeys .109/.80)
+luxos|root|admitted|/tmp-staged journey proven from a LuxOS-class twin (2026-10-16, ); live-pending
+vnish|root|admitted|/tmp-staged journey proven from a VNish-class twin (2026-10-15, ); live-pending
+epic|root|admitted|/tmp-staged journey proven from an ePIC UMC-OS-class twin (2026-10-15, ); live-pending
+unknown|unknown|refused|device class unknown -- classify first (dcent-migrate --scan)'
+
+# MODEL TABLE -- web-title/model-string -> candidate board_target(s) in
+# the install matrix. Longest needle wins; several needles map to MORE
+# THAN ONE board class (the same SKU shipped on several control boards) --
+# that ambiguity is honest data and the plan reports every candidate.
+# RECOGNITION, NOT ADMISSION: a needle row only lets scan/plan NAME the
+# board; the plan's maturity words still come from the install matrix
+# (not_implemented/denied rows plan as pending/refused).  census
+# refresh extended this table to every competitor-supported model that
+# rides an already-registered board class (the model-longtail 54/56 union);
+# the two honest union residuals keep their board rows reachable too.
+#   needle|board_targets(comma)
+MIGRATE_MODELS='s19 pro hydro 120|am2-s19pro-hydro-120
+s19 pro+ hydro|am2-s19pro-plus-hydro
+s19 pro hydro|am2-s19pro-hydro
+s19 pro-a|am2-s19proa
+s19j pro+|am3-s19jproplus
+s19j pro-a|am3-s19jproa
+s19j xp|am3-s19jxp
+s19j classic|am2-s19j-classic
+s19j pro|am2-s19j,am3-bb-s19jpro,am3-s19jpro-aml
+s19 xp+ hydro|am2-s19xp-plus-hydro
+s19 xp+|am3-s19xp-plus
+s19 xp hydro|am2-s19xp-hydro
+s19e xp hydro|am2-s19exp-hydro
+s19 xp|am3-s19xp
+s19k pro|am3-s19kpro
+s19j+|am3-s19jplus
+s19a pro|am2-s19apro
+s19a|am2-s19a
+s19i|am2-s19i
+s19+|am2-s19plus
+s19 hydro|am2-s19-hydro
+s19 (126)|am3-s19-126
+s19 (88)|am3-s19-88
+s19 pro|am2-s19pro
+s19k|am3-s19k
+s19j|am2-s19j
+s19|am2-s19
+s21 pro+|amlogic-s21proplus
+s21 xp hydro|am2-s21xp-hydro
+s21 xp imm|amlogic-s21xpimm
+s21+ hydro|am2-s21plus-hydro
+s21e xp hydro|am2-u3s21exph,am2-s21e-xp-hydro
+s21++|amlogic-s21plusplus
+s21+|amlogic-s21plus
+s21e h|amlogic-s21ehydro
+s21 hyd|am2-s21-hydro
+s21 imm|amlogic-s21imm
+u3s21exph|am2-u3s21exph
+u3s19xp|cv1835-u3s19xph
+s21 pro|am3-s21pro
+s21 xp|am3-s21xp
+s21|am3-s21
+s17 pro|am2-s17p
+s17+|am2-s17plus
+s17e|am2-s17e
+s17|am2-s17p
+s9i|am1-s9i
+s9j|am1-s9j
+s9|am1-s9
+t19 pro hydro|am2-t19pro-hydro
+t19 hydro|am2-t19-hydro
+t21|am3-t21
+t19|am2-t19
+t17e|am2-t17e
+t17+|am2-t17plus
+t17|am2-t17
+t9|am1-t9'
+
+# Matrix vocabulary -> honest normalized maturity word (the plan grammar).
+# Every plan line also echoes the RAW matrix word so nothing is smoothed.
+MIGRATE_MATURITY_MAP='witnessed>proven
+boot_witnessed>proven
+experimental>experimental
+evidence_only>experimental
+artifact_generated>experimental
+generated>experimental
+media_written>experimental
+public_beta>proven
+lab_only>experimental
+not_implemented>pending
+denied>refused'
+
+# =============================================================================
+# PURE CORE (separately sourceable/testable; no network, no side effects)
+# =============================================================================
+
+# Expand an IPv4 CIDR to its host addresses on stdout.
+# Returns 2 on a malformed CIDR, 3 when it expands past 65536 hosts
+# (the caller decides the real cap). (Pure compute.)
+dcent_migrate_expand_cidr() {
+    local cidr="${1:?cidr required}"
+    local ip1 ip2 ip3 ip4 mask base count i total
+    [[ "$cidr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] || return 2
+    ip1="${BASH_REMATCH[1]}" ip2="${BASH_REMATCH[2]}" ip3="${BASH_REMATCH[3]}" ip4="${BASH_REMATCH[4]}"
+    mask="${BASH_REMATCH[5]}"
+    local octet
+    for octet in "$ip1" "$ip2" "$ip3" "$ip4"; do
+        (( octet <= 255 )) || return 2
+    done
+    (( mask <= 32 )) || return 2
+    base=$(( (ip1 << 24) | (ip2 << 16) | (ip3 << 8) | ip4 ))
+    if (( mask == 0 )); then
+        count=$((1 << 32))
+    else
+        count=$(( 1 << (32 - mask) ))
+    fi
+    (( count <= 65536 )) || return 3
+    total="$count"
+    for (( i = 0; i < total; i++ )); do
+        printf '%d.%d.%d.%d\n' \
+            $(( (base >> 24) & 255 )) $(( ((base + i) >> 16) & 255 )) \
+            $(( ((base + i) >> 8) & 255 )) $(( ((base + i)) & 255 ))
+    done
+    return 0
+}
+
+# Is this CIDR twin-class (loopback 127.0.0.0/8)? (Pure.)
+dcent_migrate_cidr_is_loopback() {
+    local cidr="${1:?cidr required}"
+    [[ "$cidr" =~ ^127\. ]] && return 0
+    return 1
+}
+
+# Scan-scope gate (pure policy over injected inputs). $1=cidr $2=token.
+# stdout: "twin-class" or "live-authorized". Refuses otherwise.
+dcent_migrate_scan_scope() {
+    local cidr="${1:?cidr required}"
+    local token="${2:-}"
+    if dcent_migrate_cidr_is_loopback "$cidr"; then
+        echo "twin-class"
+        return 0
+    fi
+    if [ "$token" = "$LIVE_SCAN_TOKEN" ]; then
+        echo "live-authorized"
+        return 0
+    fi
+    migrate_refuse $EC_SCAN_UNAUTHORIZED \
+        "scan of '$cidr' is a LIVE-network contact (non-loopback). Live scans need the exact operator token: --live-scan-authorized $LIVE_SCAN_TOKEN (no env-var form; wrong spellings refused). Twins bind 127.0.0.0/8 and scan freely." \
+        || return $EC_SCAN_UNAUTHORIZED
+    return $EC_SCAN_UNAUTHORIZED
+}
+
+# PROBE ROLE LOOKUP (pure). $1 = port number (or port:role spec is handled
+# by the caller). Echoes the role for known ports; unknown ports default to
+# `ssh` (the banner read sends ZERO bytes — the quiet default; speaking HTTP
+# to an unknown port is exactly the noise this table exists to prevent).
+dcent_migrate_probe_role() {
+    local port="${1:?port required}"
+    local p r
+    while IFS='|' read -r p r; do
+        [ -n "$p" ] || continue
+        if [ "$p" = "$port" ]; then
+            printf '%s' "$r"
+            return 0
+        fi
+    done <<< "$MIGRATE_PROBE_ROLES"
+    printf '%s' "ssh"
+}
+
+# PORT-LIST VALIDATION (pure). $1 = the raw --probe-ports/--ports value.
+# Accepts `port` (role from the table/default) and `port:role` overrides
+# (role in ssh|http|api). Returns 2 on any malformed entry; echoes the
+# normalized spec list (suffixes preserved for the role-scoped prober) when
+# valid. Empty input echoes the default set.
+dcent_migrate_validate_ports() {
+    local raw="${1:-}"
+    local oldifs="$IFS" out="" p spec role
+    [ -n "$raw" ] || { printf '%s' "$DEFAULT_PORTS"; return 0; }
+    IFS=','
+    for p in $raw; do
+        IFS="$oldifs"
+        [ -n "$p" ] || continue
+        spec="$p"
+        if [[ "$p" == *:* ]]; then
+            role="${p##*:}"
+            p="${p%%:*}"
+            case "$role" in ssh|http|api) ;; *) return 2 ;; esac
+        fi
+        [[ "$p" =~ ^[0-9]+$ ]] || return 2
+        (( p >= 1 && p <= 65535 )) || return 2
+        out="${out:+$out,}$spec"
+    done
+    IFS="$oldifs"
+    printf '%s' "$out"
+    return 0
+}
+
+# CAPTURE-PATH LOOKUP (pure). $1 = firmware class. Echoes one `path|note`
+# line per capture-table row for the class (empty when the class has no
+# documented on-disk surface).
+dcent_migrate_capture_paths() {
+    local fw="${1:?firmware class required}"
+    local c p note
+    while IFS='|' read -r c p note; do
+        [ -n "$c" ] || continue
+        [ "$c" = "$fw" ] && printf '%s|%s\n' "$p" "$note"
+    done <<< "$MIGRATE_CAPTURE"
+    return 0
+}
+
+# CLASSIFIER (pure over injected records). stdin: one record per line,
+#   ip|field|payload        (payload must not contain '|'; sanitize upstream)
+# stdout: one line per ip:
+#   ip|class|strength|matched_signature
+# class is one of the signature-table classes, `conflicting`, or
+# `unknown`. First strong match wins in table order; a second strong
+# match of a DIFFERENT class reports conflicting. Weak matches never
+# decide (recorded as evidence only).
+dcent_migrate_classify_records() {
+    awk -F'|' -v SIG="$MIGRATE_SIGNATURES" '
+    BEGIN {
+        n = 0
+        m = split(SIG, rows, "\n")
+        for (r = 1; r <= m; r++) {
+            if (rows[r] == "") continue
+            split(rows[r], f, "|")
+            n++
+            cls[n] = tolower(f[1]); fld[n] = tolower(f[2])
+            str[n] = tolower(f[3]); ndl[n] = tolower(f[4])
+        }
+    }
+    {
+        ip = $1; field = tolower($2); payload = tolower($3)
+        if (ip == "" || field == "") next
+        for (s = 1; s <= n; s++) {
+            if (fld[s] != field) continue
+            if (index(payload, ndl[s]) == 0) continue
+            if (str[s] == "strong") {
+                if (strong[ip] == "") { strong[ip] = cls[s]; sig[ip] = ndl[s] }
+                else if (strong[ip] != cls[s]) { strong[ip] = "conflicting"; sig[ip] = "multiple" }
+            } else {
+                weak[ip] = weak[ip] "," cls[s]
+            }
+        }
+        seen[ip] = 1
+    }
+    END {
+        for (ip in seen) {
+            if (strong[ip] == "") strong[ip] = "unknown"
+            printf "%s|%s|strong|%s\n", ip, strong[ip], (sig[ip] == "" ? "-" : sig[ip])
+        }
+    }' | sort -t'|' -k1,1V
+}
+
+# MODEL EXTRACTION (pure). $1 = free text (web title or --model arg).
+# stdout: needle<TAB>candidates (comma-joined board_targets), the
+# longest matching needle; empty output when nothing matches.
+dcent_migrate_extract_model() {
+    local text="${1:-}"
+    local lowered needle targets best_needle="" best_targets="" best_len=0
+    lowered="$(printf '%s' "$text" | tr '[:upper:]' '[:lower:]')"
+    while IFS='|' read -r needle targets; do
+        [ -n "$needle" ] || continue
+        if [[ "$lowered" == *"$needle"* ]] && [ "${#needle}" -gt "$best_len" ]; then
+            best_needle="$needle"; best_targets="$targets"; best_len="${#needle}"
+        fi
+    done <<< "$MIGRATE_MODELS"
+    if [ "$best_len" -gt 0 ]; then
+        printf '%s\t%s\n' "$best_needle" "$best_targets"
+    fi
+}
+
+# STAGING-PATH VALIDATOR (pure). $1 = directory path. The /tmp-staging
+# law as a function: ONLY a dedicated single-level tree /tmp/<name> is
+# admitted (not /tmp itself, not deeper trees, no /var, /home, /root).
+dcent_migrate_validate_stage_dir() {
+    local dir="${1:?directory required}"
+    case "$dir" in
+        /tmp/*/*)
+            migrate_refuse $EC_STAGING_REFUSED \
+                "'$dir' is deeper than one level under /tmp — the staging law is a single /tmp/<name> tree." \
+                || return $EC_STAGING_REFUSED
+            return $EC_STAGING_REFUSED ;;
+        /tmp/?*)
+            return 0 ;;
+        *)
+            migrate_refuse $EC_STAGING_REFUSED \
+                "'$dir' is not a dedicated /tmp/<name> staging tree. The /tmp-staging law is absolute: reversible conversions stage to /tmp on the device only (persistent flash is a separate, operator-authorized step). There is no override flag." \
+                || return $EC_STAGING_REFUSED
+            return $EC_STAGING_REFUSED ;;
+    esac
+}
+
+# CAPSULE-SHAPE CHECK (pure over injected member listing). $1 = the
+# `tar -tzf` output of the capsule. Requires ./install.sh AND
+# ./READBACK.tsv members (any ./ prefix tolerated).
+dcent_migrate_check_capsule_members() {
+    local listing="${1:?member listing required}"
+    local have_install=0 have_readback=0 member
+    while IFS= read -r member; do
+        case "$member" in
+            ./install.sh|install.sh) have_install=1 ;;
+            ./READBACK.tsv|READBACK.tsv) have_readback=1 ;;
+        esac
+    done <<< "$listing"
+    if [ "$have_install" -ne 1 ]; then
+        migrate_refuse $EC_CAPSULE_SHAPE \
+            "capsule has no install.sh member — dcent-migrate only executes a capsule's own install.sh (the sanctioned installer path); it never performs raw device writes itself." \
+            || return $EC_CAPSULE_SHAPE
+        return $EC_CAPSULE_SHAPE
+    fi
+    if [ "$have_readback" -ne 1 ]; then
+        migrate_refuse $EC_CAPSULE_SHAPE \
+            "capsule has no READBACK.tsv member — an install that cannot prove itself is a failure (the verify-or-refuse law). READBACK.tsv lists '<sha256>  <path>' rows verified on-device after install." \
+            || return $EC_CAPSULE_SHAPE
+        return $EC_CAPSULE_SHAPE
+    fi
+    return 0
+}
+
+# READBACK PARSE (pure). $1 = READBACK.tsv content. Validates shape:
+# every non-comment line must be '<64-hex>  <absolute path>'. stdout:
+# the same rows, normalized; returns 2 on shape errors so a malformed
+# manifest can never fake a verification.
+dcent_migrate_parse_readback() {
+    local content="${1:?readback content required}"
+    local line hash path lineno=0 ok=1
+    while IFS= read -r line; do
+        lineno=$((lineno + 1))
+        [ -n "$line" ] || continue
+        case "$line" in \#*) continue ;; esac
+        hash="$(printf '%s' "$line" | awk '{print $1}')"
+        path="$(printf '%s' "$line" | awk '{print $2}')"
+        if ! [[ "$hash" =~ ^[0-9a-fA-F]{64}$ ]] || [[ "$path" != /* ]]; then
+            echo "malformed READBACK.tsv line $lineno: '$line' (expected '<64-hex sha256>  <absolute path>')" >&2
+            ok=0
+        else
+            printf '%s  %s\n' "$hash" "$path"
+        fi
+    done <<< "$content"
+    [ "$ok" -eq 1 ] || return 2
+    return 0
+}
+
+# MATURITY NORMALIZER (pure). $1 = raw matrix word. Echoes the
+# normalized grammar word (proven|experimental|pending|refused|unknown).
+dcent_migrate_normalize_maturity() {
+    local raw="${1:-}"
+    local key norm
+    while IFS='>' read -r key norm; do
+        [ -n "$key" ] || continue
+        if [ "$raw" = "$key" ]; then
+            printf '%s' "$norm"
+            return 0
+        fi
+    done <<< "$MIGRATE_MATURITY_MAP"
+    printf '%s' "unknown"
+}
+
+# ADMISSION LOOKUP (pure). $1 = firmware class. Echoes
+# 'shell_class<TAB>state<TAB>note' from the admission table; unknown
+# classes fall through to the `unknown` row (refused).
+dcent_migrate_admission_for() {
+    local fw="${1:?firmware class required}"
+    local f_cls f_shell f_state f_note
+    while IFS='|' read -r f_cls f_shell f_state f_note; do
+        [ -n "$f_cls" ] || continue
+        if [ "$f_cls" = "$fw" ]; then
+            printf '%s\t%s\t%s\n' "$f_shell" "$f_state" "$f_note"
+            return 0
+        fi
+    done <<< "$MIGRATE_ADMISSION"
+    return 1
+}
+
+# MATRIX ROW LOOKUP (pure file read). $1 = board_target. Echoes the TSV
+# row (fields joined by tabs); nothing + rc 1 when absent.
+dcent_migrate_matrix_row() {
+    local board="${1:?board_target required}"
+    awk -F'\t' -v b="$board" 'NR > 1 && $1 == b { print; exit }' "$INSTALL_MATRIX"
+}
+
+# MATRIX FIELD DECODE (pure). $1 = row TSV. Echoes col_name=value lines.
+dcent_migrate_matrix_fields() {
+    local row="${1:?row required}"
+    python3 - "$row" <<'PYEOF'
+import sys
+row = sys.argv[1]
+header = ("board_target family storage_topology update_mechanism "
+          "update_maturity install_authorization recovery_maturity "
+          "artifact_kind artifact_maturity external_media_mode "
+          "external_media_maturity external_media_authorization "
+          "external_media_write_allowed public_beta_install "
+          "persistent_update_allowed transport").split()
+values = row.split("\t")
+for name, value in zip(header, values):
+    print(f"{name}={value}")
+PYEOF
+}
+
+# MATRIX VALUE (pure). $1 = row TSV (may be empty), $2 = column name.
+# Echoes the cell value; empty when the row is empty.
+dcent_migrate_matrix_value() {
+    local row="${1:-}" col="${2:?column required}"
+    [ -n "$row" ] || return 0
+    dcent_migrate_matrix_fields "$row" | awk -F'=' -v c="$col" '$1 == c { i = index($0, "="); print substr($0, i + 1); exit }'
+}
+
+# =============================================================================
+# PLAN RENDERER (pure; the honest grammar lives here)
+#
+# $1 firmware_class  $2 board_target (or "" when unknown/ambiguous)
+# $3 model_needle (may be empty)
+# Every ROUTE line carries `state:` and `maturity:`; maturity words are
+# from {proven, experimental, pending, refused, unknown, none} and are
+# ALWAYS accompanied by the raw source word in parentheses.
+# =============================================================================
+
+dcent_migrate_render_plan() {
+    local fw="${1:?firmware class required}"
+    local board="${2:-}"
+    local model="${3:-}"
+
+    local admission shell state note
+    admission="$(dcent_migrate_admission_for "$fw")"
+    IFS=$'\t' read -r shell state note <<< "$admission"
+
+    local row="" have_row=0
+    if [ -n "$board" ]; then
+        row="$(dcent_migrate_matrix_row "$board")"
+        [ -n "$row" ] && have_row=1
+    fi
+
+    echo "DCENT_OS conversion plan"
+    echo "  device firmware class : $fw (shell: ${shell:-unknown})"
+    [ -n "$model" ] && echo "  detected model needle : $model"
+    if [ "$have_row" -eq 1 ]; then
+        echo "  board target          : $board (install matrix row present)"
+    elif [ -n "$board" ]; then
+        echo "  board target          : $board -- NOT in the install matrix (no maturity claimed)"
+    else
+        echo "  board target          : unknown (no unique model->board mapping; pass --board)"
+    fi
+    echo ""
+
+    # --- ROUTE 1: SSH-push (executed by this tool) --------------------------
+    local mat_update auth persistent mat_norm
+    mat_update="$(dcent_migrate_matrix_value "$row" update_maturity)"
+    auth="$(dcent_migrate_matrix_value "$row" install_authorization)"
+    persistent="$(dcent_migrate_matrix_value "$row" persistent_update_allowed)"
+    mat_norm="$(dcent_migrate_normalize_maturity "${mat_update:-unknown}")"
+    if [ "$state" = "admitted" ]; then
+        echo "ROUTE ssh-push          | state: AVAILABLE (executed by 'dcent-migrate --convert')"
+        if [ "$have_row" -eq 1 ]; then
+            echo "                        | maturity: $mat_norm (matrix update_maturity=${mat_update:-unknown}, install_authorization=${auth:-unknown})"
+            echo "                        | semantics: /tmp-staged reversible install; persistent_update_allowed=${persistent:-unknown} per matrix"
+        else
+            echo "                        | maturity: unknown (no install-matrix row pinned for this device)"
+        fi
+        echo "                        | note: $note"
+    elif [ "$state" = "pending" ]; then
+        echo "ROUTE ssh-push          | state: PENDING (not admitted yet)"
+        echo "                        | maturity: pending (no proven DCENT install journey from this firmware)"
+        echo "                        | note: $note"
+    else
+        echo "ROUTE ssh-push          | state: REFUSED (firmware '$fw' not admitted)"
+        echo "                        | maturity: refused"
+        echo "                        | note: $note"
+    fi
+    echo ""
+
+    # --- ROUTE 2: stock-UI wrapper capsule (parallel lane) ------------------
+    if [ "$fw" = "stock-bitmain" ]; then
+        echo "ROUTE stock-upgrade     | state: PENDING (parallel stock-upgrade-re lane -- the stock-UI upgrade-wrapper capsule)"
+        echo "                        | maturity: pending (route not yet in this tree; 'dcent-migrate --convert-via-stock' explains the seam)"
+    else
+        echo "ROUTE stock-upgrade     | state: NONE (applies to stock-UI devices; this device runs '$fw')"
+        echo "                        | maturity: none"
+    fi
+    echo ""
+
+    # --- ROUTE 3: SD handoff (dcent-flash) -----------------------------------
+    local media media_mat media_auth media_norm
+    media="$(dcent_migrate_matrix_value "$row" external_media_mode)"
+    media_mat="$(dcent_migrate_matrix_value "$row" external_media_maturity)"
+    media_auth="$(dcent_migrate_matrix_value "$row" external_media_authorization)"
+    media_norm="$(dcent_migrate_normalize_maturity "${media_mat:-unknown}")"
+    if [ "$have_row" -eq 0 ]; then
+        echo "ROUTE sd-handoff        | state: UNKNOWN (board class not pinned -- run 'dcent-flash --list-boards' after pinning --board)"
+        echo "                        | maturity: unknown"
+    elif [ "$media" = "none" ] || [ -z "$media" ]; then
+        echo "ROUTE sd-handoff        | state: NONE (matrix external_media_mode=${media:-none} for $board)"
+        echo "                        | maturity: none"
+    else
+        echo "ROUTE sd-handoff        | state: AVAILABLE via dcent-flash (matrix external_media_mode=$media)"
+        echo "                        | maturity: $media_norm (matrix external_media_maturity=${media_mat:-unknown}, authorization=${media_auth:-unknown})"
+    fi
+    echo ""
+
+    # --- CONFIG PRESERVATION (capture-before-convert; implemented semantics) ---
+    echo "CONFIG PRESERVATION (capture-before-convert -- 'dcent-migrate --convert' runs it):"
+    echo "  pools/wallets   : captured from the current firmware's public config file"
+    echo "                    before converting (class capture table: braiinsos"
+    echo "                    /etc/bosminer.toml, luxos /config/luxminer.conf.d/"
+    echo "                    groups.toml, vnish /config/cgminer.conf); the"
+    echo "                    primary pool maps into the DCENT_OS [pool] import"
+    echo "                    artifact; extra slots + tuning fields are carried raw"
+    echo "                    and listed in UNMAPPED.txt (never dropped, never invented)."
+    echo "  epic pools      : no documented on-disk pool file (ePIC pools live"
+    echo "                    behind their authenticated web API) -- record pools"
+    echo "                    by hand first; the capture artifact says so."
+    echo "  identity        : MAC / HWID / model / hostname preserved across installs per the"
+    echo "                    dcent-toolbox installer contract (MinerIdentity); hostname"
+    echo "                    additionally maps into the [general] import section when captured."
+    echo "  network settings: captured raw (luxos/vnish /config/network.conf, ePIC"
+    echo "                    NetworkManager eth0.nmconnection). Re-provision note:"
+    echo "                    network is OS-level in DCENT_OS -- re-provision from"
+    echo "                    the capture bundle (UNMAPPED.txt lists every field)."
+    echo ""
+    echo "Next command: the executed route is"
+    echo "  dcent-migrate --convert <ip> --artifact <capsule.tar.gz> --yes"
+}
+
+# =============================================================================
+# IMPURE WRAPPERS (collectors + ssh; the pure core stays fixture-tested)
+# =============================================================================
+
+# One passive, PORT-SCOPED probe of one host. $2 = the raw port list, WITH
+# optional role suffixes (`18022:ssh,18080:http`); unsuffixed ports take
+# their role from the probe-role table (unknown -> ssh, the zero-byte read).
+# Per port, ONLY its role's probe runs — the prober never speaks HTTP to an
+# SSH port and never sends a byte to an api-class port. Emits normalized
+# records `ip|field|payload` (payload '|'-sanitized) on stdout. Used directly
+# by --plan/--convert single-target probes and (via the --probe-one
+# self-invocation) by the parallel scan fan-out.
+migrate_probe_one() {
+    local ip="${1:?ip required}"
+    local ports="${2:-$DEFAULT_PORTS}"
+    local oldifs="$IFS"
+    local p spec role banner body title server
+    IFS=','
+    for spec in $ports; do
+        IFS="$oldifs"
+        [ -n "$spec" ] || continue
+        p="$spec"
+        role=""
+        if [[ "$spec" == *:* ]]; then
+            p="${spec%%:*}"
+            role="${spec##*:}"
+        fi
+        [ -n "$role" ] || role="$(dcent_migrate_probe_role "$p")"
+        case "$role" in
+            ssh|banner)
+                # --- SSH banner (single-line read; NO bytes sent, NO auth) ---
+                banner="$(timeout "$PROBE_TIMEOUT" bash -c '
+                    exec 3<>/dev/tcp/'"$ip"'/'"$p"' 2>/dev/null || exit 1
+                    IFS= read -r -t 2 line <&3 || true
+                    printf "%s" "${line:-}"' 2>/dev/null || true)"
+                if [ -n "$banner" ]; then
+                    banner="${banner%$'\r'}"
+                    printf '%s|ssh_banner|%s\n' "$ip" "${banner//|//}"
+                fi
+                ;;
+            http)
+                # --- HTTP page title + server header (plain GET /) ---
+                if command -v curl >/dev/null 2>&1; then
+                    body="$(curl -fsSm "$PROBE_TIMEOUT" "http://$ip:$p/" 2>/dev/null || true)"
+                    if [ -n "$body" ]; then
+                        title="$(printf '%s' "$body" | tr -d '\r\n' | sed -n 's/.*<title[^>]*>\([^<]*\)<\/title>.*/\1/Ip' | head -n1)"
+                        if [ -n "$title" ]; then
+                            printf '%s|http_title|%s\n' "$ip" "${title//|//}"
+                        fi
+                    fi
+                    server="$({ curl -fsSIm "$PROBE_TIMEOUT" "http://$ip:$p/" 2>/dev/null || true; } | tr -d '\r' | awk 'tolower($1) ~ /^server:/ { sub(/^[Ss]erver: */, ""); print; exit }')"
+                    if [ -n "$server" ]; then
+                        printf '%s|http_server|%s\n' "$ip" "${server//|//}"
+                    fi
+                fi
+                ;;
+            api)
+                # --- cgminer-class API port: connect + LISTEN ONLY. Zero
+                #     bytes are sent (no API commands — the passive law); a
+                #     banner is recorded only if the device sends one first.
+                banner="$(timeout "$PROBE_TIMEOUT" bash -c '
+                    exec 3<>/dev/tcp/'"$ip"'/'"$p"' 2>/dev/null || exit 1
+                    IFS= read -r -t 1 line <&3 || true
+                    printf "%s" "${line:-}"' 2>/dev/null || true)"
+                if [ -n "$banner" ]; then
+                    banner="${banner%$'\r'}"
+                    printf '%s|api_banner|%s\n' "$ip" "${banner//|//}"
+                fi
+                ;;
+        esac
+        IFS=','
+    done
+    IFS="$oldifs"
+    return 0
+}
+
+migrate_require_matrix() {
+    [ -r "$INSTALL_MATRIX" ] || error "install matrix not readable: $INSTALL_MATRIX (set DCENT_MIGRATE_INSTALL_MATRIX=<path> to override)"
+}
+
+# CONFIG-CAPTURE RENDERER (the conversion comfort rail's mapper). $1 = capture
+# dir holding `capture-manifest.tsv` + `raw/`. Emits, in that dir:
+#   dcent-config-import.toml   the DCENT_OS config-import artifact (ONLY the
+#                              daemon's allowed sections/keys we can map
+#                              honestly: [pool] url/worker/password,
+#                              [general] hostname — the exact shape
+#                              dcentrald's POST /api/config/import takes)
+#   config-import-request.json the ready-to-POST body for that endpoint
+#   UNMAPPED.txt               every field seen but NOT mapped, with source
+#                              path + value + why (never silently dropped,
+#                              never invented; raw bytes always carried)
+# Manifest columns (TAB-separated): class, path, sha256, status, raw_file.
+dcent_migrate_render_capture() {
+    local capdir="${1:?capture dir required}"
+    python3 - "$capdir" <<'PYEOF'
+import configparser
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+capdir = Path(sys.argv[1])
+manifest = capdir / "capture-manifest.tsv"
+unmapped: list[str] = []
+pool: dict[str, str] = {}
+general: dict[str, str] = {}
+sources: list[str] = []
+
+
+def note(src: str, field: str, value: str, why: str) -> None:
+    v = value if len(value) <= 120 else value[:117] + "..."
+    unmapped.append(f"{src}\t{field}\t{v!r}\t{why}")
+
+
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    if not line.strip():
+        continue
+    cls, path, sha, status, raw_file = (line.split("\t") + [""])[:5]
+    src = f"{cls}:{path}"
+    if status != "ok":
+        unmapped.append(f"{src}\t<whole file>\tstatus={status}\t"
+                        "capture did not complete; nothing mapped or invented")
+        continue
+    raw_path = capdir / raw_file
+    text = raw_path.read_text(encoding="utf-8", errors="replace")
+    got = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    if sha and got != sha:
+        unmapped.append(f"{src}\t<whole file>\tsha mismatch {got}!={sha}\t"
+                        "raw bytes preserved; not mapped")
+        continue
+    sources.append(f"{src} sha256={got}")
+    name = path.rsplit("/", 1)[-1]
+
+    if name == "cgminer.conf":
+        # cgminer-style JSON (VNish public layout): {"pools": [{url,user,pass}...], ...}
+        try:
+            conf = json.loads(text)
+            if not isinstance(conf, dict):
+                raise ValueError("not an object")
+        except ValueError as exc:
+            note(src, "<whole file>", f"unparseable JSON ({exc})",
+                 "preserved raw for manual review; nothing mapped")
+            continue
+        pools = conf.get("pools")
+        if isinstance(pools, list) and pools:
+            for i, p in enumerate(pools):
+                if not isinstance(p, dict):
+                    continue
+                url = str(p.get("url", "") or "")
+                user = str(p.get("user", "") or "")
+                pw = str(p.get("pass", "") or "")
+                if i == 0 and url:
+                    pool = {"url": url, "worker": user, "password": pw}
+                else:
+                    why = ("failover pool slot %d carried raw; DCENT_OS [pool] "
+                           "maps the primary only" % (i + 1)) if url else \
+                          "empty pool slot carried raw"
+                    note(src, f"pools[{i}]", json.dumps(p, sort_keys=True), why)
+        else:
+            note(src, "pools", "<absent>", "no pools array in cgminer.conf")
+        for k, v in conf.items():
+            if k == "pools":
+                continue
+            note(src, k, json.dumps(v, sort_keys=True),
+                 "tuning/platform field; DCENT_OS manages its own (preserved raw)")
+    elif name == "network.conf":
+        # key=value lines (VNish/Bitmain-derived public layout).
+        kv: dict[str, str] = {}
+        for ln in text.splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith("#") or "=" not in ln:
+                continue
+            k, _, v = ln.partition("=")
+            kv[k.strip()] = v.strip()
+        if kv.get("hostname"):
+            general["hostname"] = kv["hostname"]
+        for k, v in kv.items():
+            if k == "hostname":
+                continue
+            note(src, k, v,
+                 "OS-level network setting; DCENT_OS re-provisions network at "
+                 "install (value preserved raw in this bundle)")
+    elif name in ("bosminer.toml", "groups.toml"):
+        # Braiins public format AND the LuxOS active pool drop-in (our .79
+        # live capture): TOML [[group]] + [[group.pool]] arrays with
+        # url/user/password (+ optional enabled; absent = enabled).
+        try:
+            import tomllib
+            conf = tomllib.loads(text)
+        except Exception as exc:  # noqa: BLE001 - any parse failure is honest
+            note(src, "<whole file>", f"unparseable TOML ({exc})",
+                 "preserved raw for manual review; nothing mapped")
+            continue
+        first = True
+        for g_i, group in enumerate(conf.get("group", []) or []):
+            for p_i, p in enumerate(group.get("pool", []) or []):
+                url = str(p.get("url", "") or "")
+                user = str(p.get("user", "") or "")
+                pw = str(p.get("password", "") or "")
+                if first and url and p.get("enabled", True) is not False:
+                    pool = {"url": url, "worker": user, "password": pw}
+                    first = False
+                else:
+                    note(src, f"group[{g_i}].pool[{p_i}]",
+                         json.dumps(p, sort_keys=True),
+                         "additional/disabled pool carried raw; DCENT_OS [pool] "
+                         "maps the primary only")
+        if first:
+            note(src, "group.*.pool", "<no enabled pool>",
+                 "no enabled pool found; nothing mapped")
+        for k, v in conf.items():
+            if k in ("group", "format"):
+                continue
+            note(src, k, json.dumps(v, sort_keys=True, default=str),
+                 "tuning/platform section; DCENT_OS manages its own (preserved raw)")
+    elif name.endswith(".nmconnection"):
+        # NetworkManager INI (ePIC static-IP carryover surface).
+        cp = configparser.ConfigParser()
+        try:
+            cp.read_string(text)
+        except configparser.Error as exc:
+            note(src, "<whole file>", f"unparseable INI ({exc})",
+                 "preserved raw for manual review")
+            continue
+        for section in cp.sections():
+            for k, v in cp.items(section):
+                note(src, f"[{section}] {k}", v,
+                     "NetworkManager setting; OS-level in DCENT_OS (preserved raw)")
+    else:
+        note(src, "<whole file>", "<unknown config kind>",
+             "no mapper for this file kind; preserved raw for manual review")
+
+# --- emit the DCENT_OS import artifact (allowed sections only) -----------
+lines = [
+    "# dcent-config-import.toml -- generated by dcent-migrate (capture-before-convert)",
+    "# Import surface: POST /api/config/import on the device daemon (restart",
+    "# required to apply; sections merge onto the current config).",
+    "# Sources (sha256 of raw bytes):",
+]
+lines += [f"#   {s}" for s in sources] or ["#   <none captured>"]
+if pool:
+    lines += ["", "[pool]",
+              f"url = {json.dumps(pool['url'])}",
+              f"worker = {json.dumps(pool['worker'])}",
+              f"password = {json.dumps(pool['password'])}"]
+if general:
+    lines += ["", "[general]"] + [
+        f"{k} = {json.dumps(v)}" for k, v in sorted(general.items())
+    ]
+if not pool and not general:
+    lines += ["", "# NOTHING MAPPLIED: no field could be mapped honestly.",
+              "# Importing this file is a no-op; pools/network must be",
+              "# re-provisioned from the raw capture in this bundle."]
+(capdir / "dcent-config-import.toml").write_text("\n".join(lines) + "\n",
+                                                 encoding="utf-8")
+request = {"config_toml": "\n".join(lines) + "\n"}
+(capdir / "config-import-request.json").write_text(
+    json.dumps(request, indent=2) + "\n", encoding="utf-8")
+
+un_lines = [
+    "# UNMAPPED.txt -- fields captured but NOT mapped into dcent-config-import.toml",
+    "# (law: never silently dropped, never invented; raw bytes live beside this file)",
+    "# source<TAB>field<TAB>value<TAB>why",
+] + unmapped
+(capdir / "UNMAPPED.txt").write_text("\n".join(un_lines) + "\n", encoding="utf-8")
+mapped = sorted(["[pool]" if pool else "", "[general]" if general else ""])
+print("mapped-sections=" + ",".join(m for m in mapped if m)
+      + f" unmapped-fields={len(unmapped)}")
+PYEOF
+}
+
+# Classification of one ip from a records file: emits `ip|class|strength|sig`.
+migrate_classify_ip_from_records() {
+    local ip="${1:?ip required}" records="${2:?records file required}"
+    awk -F'|' -v ip="$ip" '$1 == ip' "$records" | dcent_migrate_classify_records
+}
+
+# =============================================================================
+# SUBCOMMAND: --scan
+# =============================================================================
+
+migrate_cmd_scan() {
+    local cidr="$1" ports="$2" max_hosts="$3" jobs="$4" records_file="$5" json_file="$6" token="$7"
+
+    local scope
+    scope="$(dcent_migrate_scan_scope "$cidr" "$token")" || exit $?
+    info "scan scope: $cidr ($scope) -- passive identifiers only (ssh banner, http title/server); NO auth attempts"
+
+    local hosts expand_rc=0
+    hosts="$(dcent_migrate_expand_cidr "$cidr")" || expand_rc=$?
+    if [ "$expand_rc" -ne 0 ]; then
+        [ "$expand_rc" -eq 2 ] && usage_error "malformed IPv4 CIDR: $cidr (expected a.b.c.d/nn)"
+        [ "$expand_rc" -eq 3 ] && usage_error "CIDR $cidr expands past 65536 hosts -- split the range"
+        exit "$expand_rc"
+    fi
+    local n_hosts
+    n_hosts="$(printf '%s\n' "$hosts" | wc -l)"
+    if [ "$n_hosts" -gt "$max_hosts" ]; then
+        migrate_refuse $EC_SCAN_TOO_LARGE \
+            "scan of $cidr covers $n_hosts hosts > --max-hosts $max_hosts. Raise --max-hosts deliberately (bounded-first law) or scan a smaller CIDR." >&2
+        exit $EC_SCAN_TOO_LARGE
+    fi
+    info "$n_hosts host(s), $jobs concurrent prober(s), ports $ports"
+
+    local tmp_records
+    tmp_records="$(mktemp /tmp/dcent-migrate-scan.XXXXXX)"
+    # Bounded parallel fan-out: one self-invocation per host (keeps the
+    # collector logic in one place; xargs caps concurrency).
+    printf '%s\n' "$hosts" | xargs -P "$jobs" -I{} "$0" --probe-one {} "$ports" >> "$tmp_records" 2>/dev/null || true
+    sort -t'|' -k1,1V -o "$tmp_records" "$tmp_records"
+
+    if [ -n "$records_file" ]; then
+        cp "$tmp_records" "$records_file"
+        info "probe records written: $records_file"
+    fi
+
+    header "Discovered devices"
+    local class_lines=""
+    class_lines="$(dcent_migrate_classify_records < "$tmp_records")"
+    local n_total=0
+    if [ -n "$class_lines" ]; then
+        printf '%-16s %-14s %s\n' "address" "class" "signature"
+        local ip cls strength sig
+        while IFS='|' read -r ip cls strength sig; do
+            printf '%-16s %-14s %s\n' "$ip" "$cls" "$sig"
+        done <<< "$class_lines"
+        n_total="$(printf '%s\n' "$class_lines" | wc -l)"
+    else
+        echo "(no passive identifiers observed on any probed host)"
+    fi
+    local summary
+    summary="$(printf '%s\n' "$class_lines" | awk -F'|' 'NF >= 2 { c[$2]++ } END { for (k in c) printf "%s=%d ", k, c[k]; print "" }')"
+    echo ""
+    info "classified hosts: $n_total   by class: ${summary:-none}"
+    if [ -n "$json_file" ]; then
+        python3 - "$class_lines" "$json_file" "$cidr" "$scope" <<'PYEOF'
+import json, sys
+class_lines, out_path, cidr, scope = sys.argv[1:5]
+devices = []
+for line in filter(None, class_lines.splitlines()):
+    ip, cls, strength, sig = (line.split("|") + ["-"])[:4]
+    devices.append({"ip": ip, "class": cls, "strength": strength, "signature": sig})
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"tool": "dcent-migrate", "kind": "scan", "cidr": cidr,
+               "scope": scope, "passive_only": True, "devices": devices},
+              fh, indent=2)
+    fh.write("\n")
+PYEOF
+        info "scan summary JSON: $json_file"
+    fi
+    rm -f "$tmp_records"
+}
+
+# =============================================================================
+# SUBCOMMAND: --plan
+# =============================================================================
+
+migrate_cmd_plan() {
+    local ip="$1" ports="$2" records_file="$3" board_arg="$4" model_arg="$5" fw_arg="$6" token="$7"
+
+    local class="" probe_records=""
+    if [ -n "$fw_arg" ]; then
+        class="$fw_arg"
+        info "firmware class: $fw_arg (operator-pinned via --firmware; not probed)"
+    else
+        if [ -n "$records_file" ] && [ -s "$records_file" ]; then
+            probe_records="$(awk -F'|' -v ip="$ip" '$1 == ip' "$records_file")"
+        else
+            dcent_migrate_scan_scope "$ip/32" "$token" >/dev/null || exit $?
+            info "probing $ip directly (ports $ports, passive identifiers only)"
+            probe_records="$(migrate_probe_one "$ip" "$ports")"
+        fi
+        if [ -z "$probe_records" ]; then
+            echo "ROUTE none            | state: UNREACHABLE | maturity: unknown"
+            echo "  no passive identifiers observed at $ip (wrong ports? device offline?) -- try --scan first"
+            exit 0
+        fi
+        local line
+        line="$(printf '%s\n' "$probe_records" | dcent_migrate_classify_records)"
+        IFS='|' read -r _ class _ _ <<< "$line"
+        info "firmware class: $class"
+    fi
+
+    # Model: explicit arg beats the http_title payload from the probe.
+    local model_text="$model_arg" needle="" candidates=""
+    if [ -z "$model_text" ]; then
+        model_text="$(printf '%s\n' "$probe_records" | awk -F'|' '$2 == "http_title" { print $3; exit }')"
+    fi
+    if [ -n "$model_text" ]; then
+        local extracted
+        extracted="$(dcent_migrate_extract_model "$model_text")"
+        if [ -n "$extracted" ]; then
+            IFS=$'\t' read -r needle candidates <<< "$extracted"
+        fi
+    fi
+
+    # Board resolution: explicit > unique candidate > ambiguous (honest).
+    migrate_require_matrix
+    local board=""
+    if [ -n "$board_arg" ]; then
+        if [ -z "$(dcent_migrate_matrix_row "$board_arg")" ]; then
+            usage_error "--board '$board_arg' is not a board_target in $INSTALL_MATRIX (pick from column 1 of the matrix)"
+        fi
+        board="$board_arg"
+        info "board target: $board (operator-pinned via --board)"
+    elif [ -n "$candidates" ]; then
+        local n_cand
+        n_cand="$(printf '%s' "$candidates" | tr ',' '\n' | grep -c .)"
+        if [ "$n_cand" -eq 1 ]; then
+            board="$candidates"
+            info "board target: $board (unique model mapping for '$needle')"
+        else
+            warn "model '$needle' maps to MULTIPLE board classes: $candidates -- plan renders board-agnostic truth; re-run with --board <one-of-them> to pin"
+        fi
+    fi
+
+    echo ""
+    dcent_migrate_render_plan "$class" "$board" "$needle"
+}
+
+# =============================================================================
+# SUBCOMMAND: --convert (the executed SSH-push route)
+# =============================================================================
+
+# Build the ssh/sftp base options (shared). $1 = identity (may be empty),
+# $2 = password (may be empty; needs sshpass, and BatchMode must stay off).
+migrate_ssh_base_opts() {
+    local identity="${1:-}"
+    local password="${2:-}"
+    local known_hosts="${DCENT_MIGRATE_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+    local -a opts=(
+        -o ConnectTimeout=10
+        -o ServerAliveInterval=15
+        -o StrictHostKeyChecking=accept-new
+        -o "UserKnownHostsFile=$known_hosts"
+        # Legacy-crypto law: real miners (stock/Braiins dropbear, old
+        # OpenSSH) need these; modern servers negotiate around them.
+        -o HostKeyAlgorithms=+ssh-rsa
+        -o PubkeyAcceptedAlgorithms=+ssh-rsa
+        -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha256
+    )
+    [ -z "$password" ] && opts+=(-o BatchMode=yes)
+    [ -n "$identity" ] && opts+=(-o "IdentityFile=$identity")
+    if [ -n "${DCENT_MIGRATE_SSH_OPTS:-}" ]; then
+        # shellcheck disable=SC2206  # explicit operator extension point
+        opts+=($DCENT_MIGRATE_SSH_OPTS)
+    fi
+    printf '%s\n' "${opts[@]}"
+}
+
+migrate_cmd_convert() {
+    local ip="$1" artifact="$2" yes="$3" ssh_user="$4" ssh_port="$5" identity="$6"
+    local password="${7:-}" ports="${8:-$DEFAULT_PORTS}" board="${9:-}" token="${10:-}"
+
+    # --- confirmation gate ---------------------------------------------------
+    if [ "$yes" != "1" ]; then
+        migrate_refuse $EC_CONFIRM_REQUIRED \
+            "refusing to convert without --yes (a conversion stages and runs an installer on the target device). Read the plan first: dcent-migrate --plan $ip" >&2
+        exit $EC_CONFIRM_REQUIRED
+    fi
+
+    # --- artifact + sidecar (host-side verify-or-refuse) ---------------------
+    if [ ! -r "$artifact" ] || [ ! -s "$artifact" ]; then
+        migrate_refuse $EC_ARTIFACT_UNREADABLE "artifact not readable (or empty): $artifact" >&2
+        exit $EC_ARTIFACT_UNREADABLE
+    fi
+    local sidecar="${artifact}.sha256" expected_sha
+    if [ ! -r "$sidecar" ]; then
+        migrate_refuse $EC_SIDECAR_MISSING "no readable sidecar '$sidecar' -- the artifact's sha256 must ship beside it (verify-or-refuse law)." >&2
+        exit $EC_SIDECAR_MISSING
+    fi
+    expected_sha="$(awk 'NR==1{print $1}' "$sidecar")"
+    case "$expected_sha" in ''|*[!0-9a-fA-F]*)
+        migrate_refuse $EC_SIDECAR_MISSING "sidecar '$sidecar' malformed (first field is not a hex digest)." >&2
+        exit $EC_SIDECAR_MISSING ;; esac
+    [ "${#expected_sha}" -eq 64 ] || { migrate_refuse $EC_SIDECAR_MISSING "sidecar digest is ${#expected_sha} chars, expected 64." >&2; exit $EC_SIDECAR_MISSING; }
+    local got_sha
+    got_sha="$(sha256sum "$artifact" | awk '{print $1}')"
+    if [ "$got_sha" != "$expected_sha" ]; then
+        migrate_refuse $EC_SIDECAR_MISSING "HOST-side sha256 mismatch: artifact hashes to $got_sha, sidecar says $expected_sha. Do not ship a corrupted capsule." >&2
+        exit $EC_SIDECAR_MISSING
+    fi
+    info "artifact verified on host: $(basename -- "$artifact") sha256=$expected_sha"
+
+    # --- capsule shape (pure core over the local member listing) -------------
+    local listing
+    if ! listing="$(tar -tzf "$artifact" 2>/dev/null)"; then
+        migrate_refuse $EC_CAPSULE_SHAPE "artifact is not a readable gzip tar archive: $artifact" >&2
+        exit $EC_CAPSULE_SHAPE
+    fi
+    dcent_migrate_check_capsule_members "$listing" || exit $?
+    local readback_content=""
+    readback_content="$(tar -xzf "$artifact" -O ./READBACK.tsv 2>/dev/null || true)"
+    [ -n "$readback_content" ] || readback_content="$(tar -xzf "$artifact" -O READBACK.tsv 2>/dev/null || true)"
+    [ -n "$readback_content" ] || { migrate_refuse $EC_CAPSULE_SHAPE "could not extract READBACK.tsv from the capsule." >&2; exit $EC_CAPSULE_SHAPE; }
+    local readback_rows
+    if ! readback_rows="$(dcent_migrate_parse_readback "$readback_content")"; then
+        migrate_refuse $EC_CAPSULE_SHAPE "READBACK.tsv failed shape validation (see stderr above)." >&2
+        exit $EC_CAPSULE_SHAPE
+    fi
+    [ -n "$readback_rows" ] || { migrate_refuse $EC_CAPSULE_SHAPE "READBACK.tsv has no rows -- nothing would be verified; refusing." >&2; exit $EC_CAPSULE_SHAPE; }
+    info "capsule shape OK (install.sh + $(printf '%s\n' "$readback_rows" | wc -l) READBACK row(s))"
+
+    # --- classify + route admission ------------------------------------------
+    local class="${DCENT_MIGRATE_ASSUME_CLASS:-}"
+    if [ -z "$class" ]; then
+        dcent_migrate_scan_scope "$ip/32" "$token" >/dev/null || exit $?
+        local line
+        line="$(migrate_probe_one "$ip" "$ports" | dcent_migrate_classify_records)"
+        [ -n "$line" ] || { migrate_refuse $EC_ROUTE_REFUSED "no passive identifiers observed at $ip -- cannot classify; run --scan first." >&2; exit $EC_ROUTE_REFUSED; }
+        IFS='|' read -r _ class _ _ <<< "$line"
+    fi
+    local admission shell state note
+    admission="$(dcent_migrate_admission_for "$class")"
+    IFS=$'\t' read -r shell state note <<< "$admission"
+    if [ "$state" != "admitted" ]; then
+        migrate_refuse $EC_ROUTE_REFUSED "firmware '$class' not admitted to the SSH-push route (state: $state). $note" >&2 || true
+        if [ "$class" = "stock-bitmain" ]; then
+            echo "  the stock conversion route is the stock-UI upgrade wrapper: 'dcent-migrate --convert-via-stock' (pending stock-upgrade-re lane)." >&2
+        fi
+        exit $EC_ROUTE_REFUSED
+    fi
+    info "route admitted: firmware class '$class' (shell: $shell) -- $note"
+
+    # --- board honesty (recorded, never guessed) ------------------------------
+    if [ -n "$board" ]; then
+        migrate_require_matrix
+        if [ -z "$(dcent_migrate_matrix_row "$board")" ]; then
+            migrate_refuse $EC_ROUTE_REFUSED "--board '$board' is not a row in the install matrix -- refusing to guess maturity." >&2
+            exit $EC_ROUTE_REFUSED
+        fi
+        info "board target pinned: $board (matrix row present; maturity on record)"
+    else
+        warn "board target not pinned (--board) -- proceeding with the firmware-admission route only; per-board maturity not claimed"
+    fi
+
+    # --- ssh transport ---------------------------------------------------------
+    local -a SSH_OPTS
+    mapfile -t SSH_OPTS < <(migrate_ssh_base_opts "$identity" "$password")
+    local ssh_target="${ssh_user}@${ip}"
+    local -a ssh_cmd=(ssh "${SSH_OPTS[@]}" -p "$ssh_port")
+    local -a sftp_cmd=(sftp "${SSH_OPTS[@]}" -P "$ssh_port")
+    if [ -n "$password" ]; then
+        command -v sshpass >/dev/null 2>&1 \
+            || usage_error "--ssh-password requires sshpass on the host (not installed)"
+        ssh_cmd=(sshpass -p "$password" "${ssh_cmd[@]}")
+        sftp_cmd=(sshpass -p "$password" "${sftp_cmd[@]}")
+    fi
+
+    header "Device preflight (1/7)"
+    local probe_out probe_rc=0
+    probe_out="$("${ssh_cmd[@]}" "$ssh_target" 'echo MIGRATE-OK; id; uname -s -m; test -d /tmp && test -w /tmp && echo TMP-OK; df -k /tmp 2>/dev/null | tail -1' 2>&1)" || probe_rc=$?
+    printf '%s\n' "$probe_out" | sed 's/^/  /'
+    if [ "$probe_rc" -ne 0 ]; then
+        migrate_refuse $EC_SSH_FAILED "ssh to $ssh_target:$ssh_port failed (rc=$probe_rc; see output above)." >&2
+        exit $EC_SSH_FAILED
+    fi
+    grep -q '^MIGRATE-OK$' <<< "$probe_out" || { migrate_refuse $EC_SSH_FAILED "device did not answer the MIGRATE-OK handshake." >&2; exit $EC_SSH_FAILED; }
+    grep -q '^TMP-OK$' <<< "$probe_out" || {
+        migrate_refuse $EC_STAGING_REFUSED "device /tmp missing or not writable -- the /tmp-staging law cannot be honored." >&2
+        exit $EC_STAGING_REFUSED; }
+    local artifact_bytes free_kb
+    artifact_bytes="$(stat -c%s "$artifact")"
+    free_kb="$(printf '%s\n' "$probe_out" | awk '$NF == "/tmp" { print $4; exit }')"
+    if [ -n "$free_kb" ] && [ "$free_kb" -gt 0 ] 2>/dev/null; then
+        if [ "$(( free_kb * 1024 ))" -lt "$(( artifact_bytes * 2 ))" ]; then
+            migrate_refuse $EC_STAGING_REFUSED "device /tmp has ${free_kb} KiB free; need at least $(( (artifact_bytes * 2) / 1024 )) KiB (artifact + verify headroom)." >&2
+            exit $EC_STAGING_REFUSED
+        fi
+        info "device /tmp free: ${free_kb} KiB (artifact needs $(( artifact_bytes / 1024 )) KiB)"
+    fi
+
+    # --- CONFIG CAPTURE (2/7): capture-before-convert comfort rail ------------
+    # Read the CURRENT firmware's PUBLIC config files over this same
+    # operator-authorized ssh session (no new contact class, no auth attempts,
+    # no writes), carry the raw bytes host-side, and emit the DCENT_OS import
+    # artifact. Failures are recorded honestly and never abort the conversion
+    # (the alternative — silent config loss — is what this rail exists to end).
+    header "Config capture (2/7)"
+    local capture_dir="${artifact}.capture"
+    mkdir -p "$capture_dir/raw"
+    local cap_rows cap_path cap_note cap_sha cap_out cap_status cap_idx=0 cap_line
+    cap_rows="$(dcent_migrate_capture_paths "$class")"
+    : > "$capture_dir/capture-manifest.tsv"
+    if [ -n "$cap_rows" ]; then
+        while IFS='|' read -r cap_path cap_note; do
+            [ -n "$cap_path" ] || continue
+            cap_idx=$((cap_idx + 1))
+            cap_out="$("${ssh_cmd[@]}" "$ssh_target" \
+                "if test -r '$cap_path'; then echo '__DCENT_CAP_BEGIN__'; sha256sum '$cap_path'; cat '$cap_path'; echo; echo '__DCENT_CAP_END__'; else echo '__DCENT_CAP_MISSING__'; fi" \
+                < /dev/null 2>/dev/null)" || cap_out="__DCENT_CAP_MISSING__"
+            local cap_raw="$capture_dir/raw/$(printf '%02d' "$cap_idx")-$(basename -- "$cap_path")"
+            if [[ "$cap_out" == *__DCENT_CAP_BEGIN__*__DCENT_CAP_END__* ]]; then
+                # strip markers; first line of the body is the sha256sum line
+                local body
+                body="$(printf '%s\n' "$cap_out" | sed -e '1d' -e '$d')"
+                cap_sha="$(printf '%s\n' "$body" | head -n1 | awk '{print $1}')"
+                printf '%s\n' "$body" | tail -n +2 > "$cap_raw"
+                cap_status="ok"
+                info "captured: $cap_path ($cap_note) sha256=${cap_sha:0:16}..."
+            else
+                cap_sha="-"
+                cap_status="missing"
+                warn "not present on device: $cap_path ($cap_note) -- recorded honestly, nothing invented"
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\n' "$class" "$cap_path" "$cap_sha" "$cap_status" \
+                "raw/${cap_raw##*/}" >> "$capture_dir/capture-manifest.tsv"
+        done <<< "$cap_rows"
+    else
+        info "no documented on-disk capture surface for class '$class' -- pools/network must be recorded by hand first (the artifact says so; nothing is guessed)"
+    fi
+    local cap_summary
+    cap_summary="$(dcent_migrate_render_capture "$capture_dir")" \
+        || { cap_summary="mapped-sections= unmapped-fields=?"; warn "capture renderer failed -- raw files still carried in $capture_dir"; }
+    info "capture bundle: $capture_dir ($cap_summary)"
+    info "  import artifact: $capture_dir/dcent-config-import.toml  (+ config-import-request.json, the ready POST body)"
+    info "  unmapped review: $capture_dir/UNMAPPED.txt (never silently dropped, never invented)"
+
+    # --- staging (the /tmp law, validated as a function too) -------------------
+    header "Staging to device /tmp (3/7)"
+    local stage_dir="$DEVICE_STAGE_ROOT.$$"
+    dcent_migrate_validate_stage_dir "$stage_dir" || exit $?
+    if ! "${ssh_cmd[@]}" "$ssh_target" "mkdir -p '$stage_dir'" >/dev/null 2>&1; then
+        migrate_refuse $EC_SSH_FAILED "could not create $stage_dir on the device." >&2
+        exit $EC_SSH_FAILED
+    fi
+    local batch_file
+    batch_file="$(mktemp /tmp/dcent-migrate-sftp.XXXXXX)"
+    trap 'rm -f "${batch_file:-}"' EXIT
+    {
+        echo "put \"$artifact\" \"$stage_dir/$(basename -- "$artifact")\""
+        echo "put \"$sidecar\" \"$stage_dir/$(basename -- "$sidecar")\""
+        # the capture bundle travels WITH the capsule (raw + import artifact),
+        # so the device keeps its own pre-conversion config copy under /tmp.
+        if [ -s "$capture_dir/capture-manifest.tsv" ]; then
+            echo "-mkdir \"$stage_dir/capture\""
+            echo "put \"$capture_dir/capture-manifest.tsv\" \"$stage_dir/capture/capture-manifest.tsv\""
+            echo "put \"$capture_dir/dcent-config-import.toml\" \"$stage_dir/capture/dcent-config-import.toml\""
+            local _rawf _rawdest
+            local -a _mkdirs=()
+            while IFS=$'\t' read -r _ _ _ _ _rawf; do
+                [ -n "$_rawf" ] || continue
+                [ -f "$capture_dir/$_rawf" ] || continue
+                _rawdest="$stage_dir/capture/$_rawf"
+                # every parent dir of the destination (e.g. capture/raw) is
+                # created first; sftp batch has no mkdir -p semantics.
+                local _d="$(dirname -- "$_rawdest")"
+                local _seen=0 _m
+                for _m in "${_mkdirs[@]}"; do [ "$_m" = "$_d" ] && { _seen=1; break; }; done
+                [ "$_seen" -eq 0 ] && { _mkdirs+=("$_d"); echo "-mkdir \"$_d\""; }
+                echo "put \"$capture_dir/$_rawf\" \"$_rawdest\""
+            done < "$capture_dir/capture-manifest.tsv"
+        fi
+    } > "$batch_file"
+    if ! "${sftp_cmd[@]}" -b "$batch_file" "$ssh_target" >/dev/null 2>&1; then
+        migrate_refuse $EC_SSH_FAILED "sftp staging to $ssh_target:$stage_dir failed (check key auth / sftp subsystem)." >&2
+        exit $EC_SSH_FAILED
+    fi
+    info "staged: $(basename -- "$artifact") + sidecar + capture bundle -> $stage_dir"
+
+    header "Device-side verify (4/7)"
+    local device_sha=""
+    device_sha="$("${ssh_cmd[@]}" "$ssh_target" "sha256sum '$stage_dir/$(basename -- "$artifact")'" 2>/dev/null | awk '{print $1}')" || true
+    if [ "$device_sha" != "$expected_sha" ]; then
+        migrate_refuse $EC_DEVICE_VERIFY_MISMATCH "device-side sha256 mismatch: staged bytes hash to ${device_sha:-<none>}, sidecar says $expected_sha. Teardown follows." >&2
+        "${ssh_cmd[@]}" "$ssh_target" "rm -rf '$stage_dir'" >/dev/null 2>&1 || true
+        exit $EC_DEVICE_VERIFY_MISMATCH
+    fi
+    info "device-side sha256 matches the sidecar"
+    # capture-bundle integrity on the device (every ok row's raw bytes).
+    local _csha _cdev _crawf
+    while IFS=$'\t' read -r _ _ _csha _ _crawf; do
+        [ "$_csha" != "-" ] || continue
+        [ -n "$_crawf" ] || continue
+        _cdev="$("${ssh_cmd[@]}" "$ssh_target" "sha256sum '$stage_dir/capture/$_crawf' 2>/dev/null" < /dev/null | awk '{print $1}')" || true
+        if [ "$_cdev" != "$_csha" ]; then
+            migrate_refuse $EC_DEVICE_VERIFY_MISMATCH "capture bundle integrity failure on device: $_crawf (${_cdev:-<absent>} != $_csha). Teardown follows." >&2
+            "${ssh_cmd[@]}" "$ssh_target" "rm -rf '$stage_dir'" >/dev/null 2>&1 || true
+            exit $EC_DEVICE_VERIFY_MISMATCH
+        fi
+    done < "$capture_dir/capture-manifest.tsv"
+    info "capture bundle verified on device (raw bytes intact)"
+
+    header "Install (5/7) -- the capsule's own install.sh (no raw writes from this tool)"
+    local install_log install_rc=0
+    install_log="$("${ssh_cmd[@]}" "$ssh_target" "cd '$stage_dir' && tar -xzf '$(basename -- "$artifact")' && sh ./install.sh" 2>&1)" || install_rc=$?
+    printf '%s\n' "$install_log" | sed 's/^/  /'
+    if [ "$install_rc" -ne 0 ]; then
+        migrate_refuse $EC_INSTALL_FAILED "install.sh exited non-zero ($install_rc). Staging tree left for diagnosis at $stage_dir (remove with: ssh $ssh_target rm -rf $stage_dir)." >&2
+        exit $EC_INSTALL_FAILED
+    fi
+
+    header "Readback verification (6/7)"
+    local row expect_sha rb_path got_rb fail=0
+    while IFS= read -r row; do
+        expect_sha="$(printf '%s' "$row" | awk '{print $1}')"
+        rb_path="$(printf '%s' "$row" | awk '{print $2}')"
+        got_rb="$("${ssh_cmd[@]}" "$ssh_target" "sha256sum '$rb_path' 2>/dev/null" < /dev/null | awk '{print $1}')" || true
+        if [ "$got_rb" != "$expect_sha" ]; then
+            echo -e "${RED}[REFUSE]${NC} readback mismatch for $rb_path: device says ${got_rb:-<absent>}, manifest says $expect_sha" >&2
+            fail=1
+        else
+            info "readback OK: $rb_path (${expect_sha:0:16}...)"
+        fi
+    done <<< "$readback_rows"
+    if [ "$fail" -ne 0 ]; then
+        migrate_refuse $EC_READBACK_MISMATCH "readback verification failed -- the install did not prove itself. Staging tree left at $stage_dir." >&2
+        exit $EC_READBACK_MISMATCH
+    fi
+
+    header "Teardown (7/7)"
+    if "${ssh_cmd[@]}" "$ssh_target" "rm -rf '$stage_dir'" >/dev/null 2>&1; then
+        info "staging tree removed on device ($DEVICE_INSTALL_TARGET stays: the installed payload)"
+    else
+        warn "teardown of $stage_dir FAILED on the device -- remove manually: ssh $ssh_target rm -rf $stage_dir (/tmp is volatile on real miners)"
+    fi
+    echo ""
+    info "CONVERSION COMPLETE (ssh-push route): $class device $ip now runs the staged DCENT_OS payload."
+    info "Post-install truth: this proof covers stage+verify+install+readback. It is NOT boot, mining, or persistence proof --"
+    info "those live in the install matrix row$([ -n "$board" ] && echo " ($board)" || echo "") and the campaign evidence."
+    info "Config handoff: apply the captured config with"
+    info "  curl -X POST -H 'Content-Type: application/json' \\"
+    info "       --data @$capture_dir/config-import-request.json \\"
+    info "       http://$ip:8080/api/config/import"
+    info "(daemon restart required to apply; unmapped fields are listed in $capture_dir/UNMAPPED.txt for manual review)."
+}
+
+# =============================================================================
+# Data tables on stdout (--list-firmware)
+# =============================================================================
+
+migrate_list_firmware() {
+    echo "dcent-migrate signature table (passive identifiers; strong rows decide, weak rows support)"
+    echo ""
+    printf '%-14s %-12s %-8s %s\n' "class" "field" "strength" "needle"
+    local c f s n
+    while IFS='|' read -r c f s n; do
+        [ -n "$c" ] || continue
+        printf '%-14s %-12s %-8s %s\n' "$c" "$f" "$s" "$n"
+    done <<< "$MIGRATE_SIGNATURES"
+    echo ""
+    echo "route admission (ssh-push conversion route; state: admitted|pending|refused)"
+    echo ""
+    printf '%-14s %-11s %-9s %s\n' "firmware" "shell" "state" "note"
+    while IFS='|' read -r c sh st note; do
+        [ -n "$c" ] || continue
+        printf '%-14s %-11s %-9s %s\n' "$c" "$sh" "$st" "$note"
+    done <<< "$MIGRATE_ADMISSION"
+    echo ""
+    echo "model -> candidate board_target(s) (longest needle wins; ambiguity is honest)"
+    echo ""
+    while IFS='|' read -r needle targets; do
+        [ -n "$needle" ] || continue
+        printf '  %-10s -> %s\n' "$needle" "$targets"
+    done <<< "$MIGRATE_MODELS"
+}
+
+# =============================================================================
+# Usage + main dispatch
+# =============================================================================
+
+usage() {
+    echo "Usage: $(basename "$0") [OPTIONS]"
+    echo ""
+    echo "dcent-migrate -- discover miners on a LAN, classify their firmware"
+    echo "passively, plan the honest DCENT_OS conversion route, and execute"
+    echo "the SSH-push conversion (stage to /tmp, verify, install, readback)."
+    echo ""
+    echo "Modes:"
+    echo "  --scan <cidr>            passive discovery (ssh banner + http title;"
+    echo "                           NO auth attempts). Loopback = twin-class;"
+    echo "                           other ranges need --live-scan-authorized"
+    echo "  --plan <ip>              honest conversion plan for one device"
+    echo "  --convert <ip>           EXECUTE the ssh-push conversion (needs"
+    echo "                           --artifact <file> and --yes)"
+    echo "  --convert-via-stock <ip> stock-UI-wrapper route seam (STUB: pending"
+    echo "                           stock-upgrade-re lane; exits $EC_STOCK_PENDING)"
+    echo "  --list-firmware          print the signature + admission tables"
+    echo ""
+    echo "Options:"
+    echo "  --artifact <file>        install capsule (tar.gz with install.sh + READBACK.tsv)"
+    echo "  --yes                    non-interactive confirmation for --convert"
+    echo "  --ssh-user <user>        device ssh user (default root)"
+    echo "  --ssh-port <port>        device ssh port (default 22)"
+    echo "  --identity <keyfile>     ssh identity file (default: agent/default keys)"
+    echo "  --ssh-password <pw>      password auth (requires sshpass)"
+    echo "  --probe-ports <list>     port-scoped probe set (default $DEFAULT_PORTS;"
+    echo "                           miner-typical ports first: ssh banner on 22,"
+    echo "                           web title on 80, listen-only on 4028/4029 --"
+    echo "                           never HTTP to an SSH port, never API bytes)."
+    echo "                           Entries may carry a role: 18022:ssh,18080:http"
+    echo "                           (roles: ssh|http|api)"
+    echo "  --ports <list>           alias of --probe-ports (wave-16 spelling)"
+    echo "  --jobs <n>               scan concurrency (default $DEFAULT_JOBS)"
+    echo "  --max-hosts <n>          scan host cap (default $DEFAULT_MAX_HOSTS)"
+    echo "  --records <file>         read/write normalized probe records"
+    echo "  --json <file>            scan summary JSON output"
+    echo "  --board <board_target>   pin the install-matrix board class"
+    echo "  --model <name>           pin the device model string"
+    echo "  --firmware <class>       pin the firmware class (skips probing)"
+    echo "  --live-scan-authorized <token>"
+    echo "                           exact token '$LIVE_SCAN_TOKEN' for non-loopback"
+    echo "  --help, -h               this help"
+    echo ""
+    echo "Refusal exit codes: 10 scan-unauthorized, 11 scan-too-large, 20 artifact,"
+    echo "21 sidecar, 22 staging, 23 capsule-shape, 24 ssh, 25 device-verify, 26 install,"
+    echo "27 readback, 28 route-refused, 29 stock-route-pending (2 usage, 3 confirm)."
+    echo ""
+    echo "Fund DCENT_OS development: https://d-central.tech/fund/"
+}
+
+dcent_migrate_main() {
+    local MODE="" TARGET="" ARTIFACT="" YES=0 SSH_USER="root" SSH_PORT="22" IDENTITY=""
+    local PASSWORD="" PORTS="$DEFAULT_PORTS" JOBS="$DEFAULT_JOBS" MAX_HOSTS="$DEFAULT_MAX_HOSTS"
+    local RECORDS="" JSON="" BOARD="" MODEL="" FIRMWARE="" TOKEN=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --scan)               [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  MODE="scan"; TARGET="$2"; shift ;;
+            --plan)               [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  MODE="plan"; TARGET="$2"; shift ;;
+            --convert)            [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  MODE="convert"; TARGET="$2"; shift ;;
+            --convert-via-stock)  [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  MODE="stock"; TARGET="$2"; shift ;;
+            --probe-one)          [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  migrate_probe_one "$2" "${3:-$DEFAULT_PORTS}"
+                                  exit 0 ;;
+            --list-firmware)      MODE="list" ;;
+            --artifact)           [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  ARTIFACT="$2"; shift ;;
+            --yes)                YES=1 ;;
+            --ssh-user)           [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  SSH_USER="$2"; shift ;;
+            --ssh-port)           [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  SSH_PORT="$2"; shift ;;
+            --identity)           [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  IDENTITY="$2"; shift ;;
+            --ssh-password)       [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  PASSWORD="$2"; shift ;;
+            --ports)              [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  PORTS="$2"; shift ;;
+            --probe-ports)        [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  PORTS="$2"; shift ;;
+            --jobs)               [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  JOBS="$2"; shift ;;
+            --max-hosts)          [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  MAX_HOSTS="$2"; shift ;;
+            --records)            [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  RECORDS="$2"; shift ;;
+            --json)               [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  JSON="$2"; shift ;;
+            --board)              [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  BOARD="$2"; shift ;;
+            --model)              [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  MODEL="$2"; shift ;;
+            --firmware)           [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  FIRMWARE="$2"; shift ;;
+            --live-scan-authorized)
+                                  [ $# -ge 2 ] || usage_error "missing argument for $1"
+                                  TOKEN="$2"; shift ;;
+            --help|-h)            usage; exit 0 ;;
+            *)                    usage_error "unknown option: $1 (see --help)" ;;
+        esac
+        shift
+    done
+
+    case "$MODE" in
+        list)  migrate_list_firmware; exit 0 ;;
+        scan)  [ -n "$TARGET" ] || usage_error "--scan needs a CIDR"
+               PORTS="$(dcent_migrate_validate_ports "$PORTS")" \
+                   || usage_error "malformed port list (expected 22,80 or 18022:ssh,18080:http)"
+               migrate_cmd_scan "$TARGET" "$PORTS" "$MAX_HOSTS" "$JOBS" "$RECORDS" "$JSON" "$TOKEN" ;;
+        plan)  [ -n "$TARGET" ] || usage_error "--plan needs an ip"
+               PORTS="$(dcent_migrate_validate_ports "$PORTS")" \
+                   || usage_error "malformed port list (expected 22,80 or 18022:ssh,18080:http)"
+               migrate_cmd_plan "$TARGET" "$PORTS" "$RECORDS" "$BOARD" "$MODEL" "$FIRMWARE" "$TOKEN" ;;
+        convert)
+               [ -n "$TARGET" ] || usage_error "--convert needs an ip"
+               [ -n "$ARTIFACT" ] || usage_error "--convert needs --artifact <capsule.tar.gz>"
+               PORTS="$(dcent_migrate_validate_ports "$PORTS")" \
+                   || usage_error "malformed port list (expected 22,80 or 18022:ssh,18080:http)"
+               migrate_cmd_convert "$TARGET" "$ARTIFACT" "$YES" "$SSH_USER" "$SSH_PORT" \
+                    "$IDENTITY" "$PASSWORD" "$PORTS" "$BOARD" "$TOKEN" ;;
+        stock)
+               echo "dcent-migrate: the stock-UI-wrapper conversion route is NOT in this tree yet." >&2
+               echo "It is the parallel stock-upgrade-re lane's deliverable: a DCENT_OS capsule" >&2
+               echo "wrapped so the STOCK web-UI upgrade page can push it (stock firmware gives no" >&2
+               echo "usable shell for the ssh-push route). Until that lane lands:" >&2
+               echo "  - stock devices: use the SD handoff route (dcent-flash) where the install" >&2
+               echo "    matrix admits external media for the board class," >&2
+               echo "  - watch for 'dcent-migrate --convert-via-stock' in a later drop." >&2
+               exit "$EC_STOCK_PENDING" ;;
+        "")    usage >&2
+               usage_error "nothing to do: pass --scan, --plan, --convert, or --list-firmware" ;;
+        *)     usage_error "internal: unknown mode $MODE" ;;
+    esac
+}
+
+# Sourceable core: defining the functions above is side-effect-free; the
+# CLI dispatch only runs when the file is EXECUTED (tests source this
+# file; the scan fan-out re-executes it via --probe-one).
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    dcent_migrate_main "$@"
+fi

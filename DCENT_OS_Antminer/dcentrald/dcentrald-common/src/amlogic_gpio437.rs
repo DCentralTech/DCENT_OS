@@ -61,8 +61,8 @@ pub enum PolarityRefusal {
 }
 
 /// Validated raw levels, immutable and bound to the exact requested target.
-/// Only this module can construct one. `active_low` must be normalized to zero
-/// by the hardware owner before using these raw sysfs values.
+/// Only this module can construct one. Sysfs direction high/low is raw.
+/// Normalize `active_low` to zero before using the logical value attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gpio437DriveRecipe {
     board_target: &'static str,
@@ -433,6 +433,48 @@ mod tests {
         assert_eq!(
             resolve_boot_policy(target),
             Ok(BootGpio437Policy::QualifiedOff(recipe))
+        );
+    }
+
+    #[test]
+    fn t21_is_two_vendor_qualified_with_matching_raw_levels() {
+        // ghidra-quad 2026-10-12: the contract now carries TWO complete
+        // vendor traces for BHB68701/03 — the Braiins r13 trace (name table
+        // 0x198c050 -> constructor 0x6f98ac -> the already-cited AM3 power
+        // path) and the VNish T21 1.2.7 cgminer semantic dispatch chain
+        // (binder 0xe8334 case arm 0xe878c/0xe87a0 -> ON/OFF globals
+        // 0x5c7c28/0x5c7c2c -> wrappers 0xeaaec/0xeaafc -> raw callbacks
+        // 0x10add8/0x10ae70 writing GPIO437 raw 0/1 via sysfs writer
+        // 0x1131f4 with %d(raw!=0) normalization). Both vendors agree
+        // raw0=ON/raw1=OFF, so the profile qualifies; BHB68705 remains
+        // an unknown hashboard and boot keeps the qualified-OFF posture.
+        assert_eq!(
+            resolve_drive_recipe("am3-t21"),
+            Ok(Gpio437DriveRecipe {
+                board_target: "am3-t21",
+                on_raw: 0,
+                off_raw: 1,
+            })
+        );
+        assert_eq!(
+            resolve_identity_recipe("am3-t21", "BHB68701"),
+            Ok(Gpio437DriveRecipe {
+                board_target: "am3-t21",
+                on_raw: 0,
+                off_raw: 1,
+            })
+        );
+        assert_eq!(
+            resolve_identity_recipe("am3-t21", "BHB68705"),
+            Err(PolarityRefusal::UnknownHashboard)
+        );
+        assert_eq!(
+            resolve_boot_policy("am3-t21"),
+            Ok(BootGpio437Policy::QualifiedOff(Gpio437DriveRecipe {
+                board_target: "am3-t21",
+                on_raw: 0,
+                off_raw: 1,
+            }))
         );
     }
 

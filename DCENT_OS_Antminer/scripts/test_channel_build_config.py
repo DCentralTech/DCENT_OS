@@ -61,7 +61,8 @@ class ChannelBuildConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             runner = Path(temporary) / "preflight.sh"
             runner.write_text(prefix + '\nprintf "selected=%s\\n" "${DCENT_UPDATE_FEED_BASE_URL-ABSENT}"\n')
-            for arguments, expected in (([], "ABSENT"), (["--feed-base-url",BASE],BASE)):
+            default_feed = "https://github.com/DCentralTech/DCENT_OS/releases/download"
+            for arguments, expected in (([], default_feed), (["--feed-base-url",BASE],BASE)):
                 result = subprocess.run([shutil.which("bash"),str(runner),*arguments],
                     env={**os.environ,"DCENT_UPDATE_FEED_BASE_URL":BASE + "/ambient"},
                     capture_output=True,text=True,timeout=10,check=True)

@@ -225,24 +225,43 @@ fn reconcile_observation(
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             })
     };
-    if observation.get("schema").and_then(|v| v.as_str())
-        != Some("dcentos.am2-native-boot-commit-observation.v1")
-        || observation
+    let (Some(firmware @ (1 | 2)), outcome_schema, committed) = (
+        observation.get("firmware").and_then(|v| v.as_u64()),
+        observation.get("schema").and_then(|v| v.as_str()),
+        observation
             .get("boot_environment_committed")
-            .and_then(|v| v.as_bool())
-            != Some(true)
-        || observation
-            .get("physical_hashing_verified")
-            .and_then(|v| v.as_bool())
-            != Some(false)
+            .and_then(|v| v.as_bool()),
+    ) else {
+        return;
+    };
+    let other_destination = observation
+        .get("destination_firmware")
+        .and_then(|v| v.as_u64())
+        == Some(3 - firmware);
+    let (state, detail, boot_verified) = match (outcome_schema, committed) {
+        (Some("dcentos.am2-native-boot-commit-observation.v1"), Some(true)) => (
+            "boot_committed",
+            "The device booted into this update and committed its boot environment.",
+            true,
+        ),
+        (Some("dcentos.am2-native-boot-fallback-observation.v1"), Some(false))
+            if other_destination => {
+            (
+                "boot_rolled_back",
+                "The device returned to its previous firmware slot after this update.",
+                false,
+            )
+        }
+        _ => return,
+    };
+    if observation
+        .get("physical_hashing_verified")
+        .and_then(|v| v.as_bool())
+        != Some(false)
         || observed != current
         || !valid_digest("native_transaction")
         || !valid_digest("receipt_sha256")
         || !valid_digest("package_sha256")
-        || !matches!(
-            observation.get("firmware").and_then(|v| v.as_u64()),
-            Some(1 | 2)
-        )
         || !["job_id", "package_sha256", "source_boot_id"]
             .iter()
             .all(|key| {
@@ -253,13 +272,12 @@ fn reconcile_observation(
     {
         return;
     }
-    record["state"] = "boot_committed".into();
-    record["boot_verified"] = true.into();
+    record["state"] = state.into();
+    record["boot_verified"] = boot_verified.into();
     record["physical_hashing_verified"] = false.into();
     record["worker_running"] = false.into();
     record["boot_observation"] = observation.clone();
-    record["status_detail"] =
-        "The device booted into this update and committed its boot environment.".into();
+    record["status_detail"] = detail.into();
 }
 
 fn read_boot_observation(path: &Path) -> Option<serde_json::Value> {
@@ -484,6 +502,80 @@ print(json.dumps(record),flush=True)
         assert!(!invoked.exists());
     }
 
+    /// E5 design §2.2, end-to-end replay negative (desk-only): a CORRECTLY
+    /// SIGNED channel feed whose release is OLDER than the installed runtime
+    /// image is refused at selection with the exact replay message. The chain
+    /// runs the real fixture HTTPS server, real Ed25519 verification and the
+    /// same real-worker helper the happy-path test drives; selection precedes
+    /// stage creation and any worker launch in channel_update::fetch_selected,
+    /// so a refused replay must leave no download stage and never invoke the
+    /// launcher. The exact detail asserted here is what the check/fetch
+    /// handlers return inside their `channel_update_refused` envelope.
+    #[tokio::test]
+    async fn replayed_signed_older_feed_is_refused_before_any_stage_or_worker() {
+        use crate::{channel_download as download, channel_feed, ota_signature};
+        use dcent_schema::update::UpdateChannel;
+        use ed25519_dalek::{Signer, SigningKey};
+        let fixture = download::tests::HttpsFixture::new();
+        let (package_bytes, public) =
+            ota_signature::tests::channel_package_fixture("am1-s9", "1.2.3");
+        std::fs::write(fixture.root.join("package.tar"), &package_bytes).unwrap();
+        let public_path = fixture.root.join("trusted-public.raw");
+        std::fs::write(&public_path, public).unwrap();
+        // Fixture target offers am1-s9 1.2.3 (floor 0.9.0); the installed
+        // current below is NEWER, so the feed is a signature-valid replay.
+        let target = fixture.target("/package.tar");
+        let payload = serde_json::to_string(&serde_json::json!({"schema":1,"product":"DCENT_OS",
+            "release_channel":"beta","source_commit":"a".repeat(40),"targets":[target]}))
+        .unwrap();
+        let key = SigningKey::from_bytes(&[17; 32]);
+        let signature: String = key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let raw = serde_json::to_vec(
+            &serde_json::json!({"profile":dcent_schema::update::CHANNEL_FEED_PROFILE,
+            "payload":payload,"signature":signature}),
+        )
+        .unwrap();
+        std::fs::write(fixture.root.join("feed.json"), &raw).unwrap();
+        // The real HTTPS fetch and the real signature verification both pass...
+        let raw = download::feed(&fixture.client, &format!("{}/feed.json", fixture.url))
+            .await
+            .unwrap();
+        let verified = channel_feed::test_verify(&raw, UpdateChannel::Beta, &public).unwrap();
+        // ...yet the replayed older offer cannot even be selected.
+        match verified.select_update("am1-s9", "1.2.4", "board-default") {
+            Ok(offered) => unreachable!("replayed older feed must not be selectable: {offered:?}"),
+            Err(detail) => assert_eq!(
+                detail,
+                "This signed release is older than the installed version; a replayed channel cannot downgrade. Use first-install media to change versions deliberately."
+            ),
+        }
+        // Equal installed version stays the ordinary no-op refusal.
+        assert_eq!(
+            verified
+                .select_update("am1-s9", "1.2.3", "board-default")
+                .unwrap_err(),
+            "No newer release is available for this board."
+        );
+        // No download stage was created for this feed, and the real worker
+        // launcher helper (same import path as the happy-path test) was never
+        // executed: nothing wrote its invocation marker.
+        let data_root = fixture.root.join("data-stages");
+        assert!(download::stored(&data_root).unwrap().is_empty());
+        let helper = fixture.root.join("launch.py");
+        let invoked = fixture.root.join("launcher-ran");
+        std::fs::write(&helper, format!("import pathlib\npathlib.Path({}).write_text('started')\n",
+            serde_json::to_string(&invoked).unwrap())).unwrap();
+        assert!(
+            !invoked.exists(),
+            "a refused replay must never spawn a worker launcher"
+        );
+    }
+
     #[test]
     fn launch_receipt_must_bind_the_reserved_package_to_this_job_and_boot() {
         let package = "d".repeat(64);
@@ -535,6 +627,45 @@ print(json.dumps(record),flush=True)
         assert_eq!(record["boot_verified"], true);
         assert_eq!(record["physical_hashing_verified"], false);
         assert_eq!(record["worker_running"], false);
+    }
+
+    #[test]
+    fn exact_fallback_resolves_the_job_without_claiming_new_firmware_booted() {
+        let (mut record, mut observation) = observed_fixture();
+        observation["schema"] = "dcentos.am2-native-boot-fallback-observation.v1".into();
+        observation["boot_environment_committed"] = false.into();
+        observation["firmware"] = 1.into();
+        observation["destination_firmware"] = 2.into();
+        reconcile_boot(&mut record, Some(AFTER));
+        reconcile_observation(&mut record, &observation, Some(AFTER));
+        assert_eq!(record["state"], "boot_rolled_back");
+        assert_eq!(record["boot_verified"], false);
+        assert_eq!(record["physical_hashing_verified"], false);
+        assert_eq!(record["worker_running"], false);
+        assert_eq!(record["boot_observation"], observation);
+    }
+
+    #[test]
+    fn same_slot_or_conflicting_fallback_observation_leaves_the_job_unconfirmed() {
+        let (record, mut observation) = observed_fixture();
+        observation["schema"] = "dcentos.am2-native-boot-fallback-observation.v1".into();
+        observation["boot_environment_committed"] = false.into();
+        observation["destination_firmware"] = 1.into();
+        for (field, value) in [
+            ("destination_firmware", 2.into()),
+            ("boot_environment_committed", true.into()),
+            ("observed_boot_id", BEFORE.into()),
+        ] {
+            let mut received = observation.clone();
+            received[field] = value;
+            let mut candidate = record.clone();
+            reconcile_boot(&mut candidate, Some(AFTER));
+            reconcile_observation(&mut candidate, &received, Some(AFTER));
+            assert_eq!(
+                candidate["state"], "previous_boot_result_unconfirmed",
+                "{field}"
+            );
+        }
     }
 
     #[test]

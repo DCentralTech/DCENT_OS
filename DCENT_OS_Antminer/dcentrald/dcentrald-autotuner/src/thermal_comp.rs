@@ -15,6 +15,244 @@
 //!   - Emergency temperature triggers immediate throttle to minimum frequency
 
 use dcentrald_asic::drivers::{bm1387, MinerProfile};
+use dcentrald_common::cooling_medium::CoolingMedium;
+
+/// Per-cooling-medium tuner dynamics (window, soak, ramp, and cooldown scaling).
+///
+/// Liquid cooling loops (`Hydro`, `Immersion`) have substantially higher thermal
+/// mass and transport lag than forced-air heatsinks, so autotuner sampling,
+/// thermal soak, and frequency ramp steps must scale with the declared medium
+/// to avoid thermal overshoot and limit-cycling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediumTunerDynamics {
+    /// Declared cooling medium these dynamics apply to.
+    pub medium: CoolingMedium,
+    /// Telemetry averaging window before evaluating a tuning step (seconds).
+    pub sample_window_secs: u64,
+    /// Post-step thermal equilibrium soak duration (seconds).
+    pub soak_secs: u64,
+    /// Maximum frequency increment per ramp step (MHz).
+    pub ramp_step_mhz: u16,
+    /// Minimum dwell time between consecutive ramp steps (seconds).
+    pub ramp_interval_secs: u64,
+    /// Maximum cooldown wait before retrying/re-evaluating (seconds).
+    /// Capped at 120s for hydro/immersion loops.
+    pub cooldown_cap_secs: u64,
+    /// Conservative derating threshold offset relative to forced-air baseline (°C).
+    /// Hydro stays 0.0°C (never blindly raises chip ceiling); immersion grants a
+    /// bounded +10.0°C derating offset while preserving hard thermal cuts.
+    pub derating_threshold_offset_c: f32,
+    /// Restore hysteresis deadband below derating threshold (°C).
+    pub hysteresis_band_c: f32,
+    /// Minimum positive temperature slope (°C/min) that triggers predictive
+    /// thermal pre-compensation.
+    pub slope_trigger_c_per_min: f32,
+}
+
+impl MediumTunerDynamics {
+    /// Canonical tuner dynamics for an explicitly declared cooling medium.
+    pub const fn for_medium(medium: CoolingMedium) -> Self {
+        match medium {
+            CoolingMedium::Air => Self {
+                medium: CoolingMedium::Air,
+                sample_window_secs: 30,
+                soak_secs: 120,
+                ramp_step_mhz: 25,
+                ramp_interval_secs: 15,
+                cooldown_cap_secs: 180,
+                derating_threshold_offset_c: 0.0,
+                hysteresis_band_c: 3.0,
+                slope_trigger_c_per_min: 0.5,
+            },
+            CoolingMedium::Hydro => Self {
+                medium: CoolingMedium::Hydro,
+                sample_window_secs: 60,
+                soak_secs: 180,
+                ramp_step_mhz: 15,
+                ramp_interval_secs: 30,
+                cooldown_cap_secs: 120,
+                derating_threshold_offset_c: 0.0,
+                hysteresis_band_c: 4.0,
+                slope_trigger_c_per_min: 0.35,
+            },
+            CoolingMedium::Immersion => Self {
+                medium: CoolingMedium::Immersion,
+                sample_window_secs: 90,
+                soak_secs: 300,
+                ramp_step_mhz: 10,
+                ramp_interval_secs: 45,
+                cooldown_cap_secs: 120,
+                derating_threshold_offset_c: 10.0,
+                hysteresis_band_c: 5.0,
+                slope_trigger_c_per_min: 0.25,
+            },
+        }
+    }
+
+    /// Fail-closed constructor for `Option<CoolingMedium>`: undeclared (`None`)
+    /// defaults to forced-air dynamics so no unverified board inherits liquid
+    /// headroom.
+    pub const fn for_declared_medium(medium: Option<CoolingMedium>) -> Self {
+        match medium {
+            Some(m) => Self::for_medium(m),
+            None => Self::for_medium(CoolingMedium::Air),
+        }
+    }
+
+    /// Scale a base soak duration (seconds) proportionally to this medium's
+    /// thermal inertia ratio relative to forced air (1.0x Air, 1.5x Hydro, 2.5x Immersion).
+    pub const fn scale_soak_secs(self, air_base_soak_secs: u64) -> u64 {
+        match self.medium {
+            CoolingMedium::Air => air_base_soak_secs,
+            CoolingMedium::Hydro => air_base_soak_secs.saturating_mul(3) / 2,
+            CoolingMedium::Immersion => air_base_soak_secs.saturating_mul(5) / 2,
+        }
+    }
+}
+
+/// PSU pre-start maximum allowable temperature (°C) before hashboard energize.
+pub const PSU_PRESTART_MAX_TEMP_C: f32 = 65.0;
+/// Continuous seconds PSU must remain below [`PSU_PRESTART_MAX_TEMP_C`] before start.
+pub const PSU_PRESTART_HOLD_SECS: u64 = 10;
+/// PSU overheat threshold (°C) that latches a perpetual target derate.
+pub const PSU_DERATE_TRIGGER_TEMP_C: f32 = 100.0;
+/// Default power/frequency target multiplier step applied on PSU overheat latch (10% cut).
+pub const PSU_DERATE_STEP_FACTOR: f32 = 0.90;
+/// Safety floor for latched PSU target multiplier (never below 50%).
+pub const PSU_DERATE_FLOOR_FACTOR: f32 = 0.50;
+
+/// Result of evaluating the PSU pre-start thermal gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsuStartGateStatus {
+    /// PSU has stayed strictly below 65°C for at least 10 continuous seconds.
+    Ready,
+    /// PSU is below 65°C, waiting for the remaining continuous hold seconds.
+    Waiting { remaining_secs: u64 },
+    /// PSU is at/above 65°C or telemetry is missing/non-finite; timer reset.
+    BlockedOvertempOrMissing,
+}
+
+/// Action required when checking ASIC die-temperature sensor presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DieTempPresenceAction {
+    /// Finite die-temperature telemetry is present; normal operation allowed.
+    Continue,
+    /// Missing or non-finite die-temperature telemetry — halt hashing immediately
+    /// (never run blind on high-density hydro/immersion boards).
+    ImmediateHalt,
+}
+
+/// Fail-closed check for missing or non-finite ASIC die-temperature telemetry.
+pub fn evaluate_die_temp_presence(die_temp_c: Option<f32>) -> DieTempPresenceAction {
+    match die_temp_c {
+        Some(t) if t.is_finite() => DieTempPresenceAction::Continue,
+        _ => DieTempPresenceAction::ImmediateHalt,
+    }
+}
+
+/// Compute a gradual frequency ramp-down schedule for controlled shutdown.
+///
+/// Stepping clock down monotonically avoids sudden 3–5 kW load-dump voltage
+/// spikes on APW11/APW11A/APW17 PSUs. Returns an empty schedule if
+/// `current_mhz <= floor_mhz`; otherwise returns each intermediate target
+/// ending cleanly at `floor_mhz`.
+pub fn gradual_shutdown_ramp(current_mhz: u16, floor_mhz: u16, step_mhz: u16) -> Vec<u16> {
+    if current_mhz <= floor_mhz {
+        return Vec::new();
+    }
+    let step = step_mhz.max(1);
+    let mut schedule = Vec::new();
+    let mut freq = current_mhz;
+    while freq > floor_mhz {
+        let next = freq.saturating_sub(step).max(floor_mhz);
+        schedule.push(next);
+        freq = next;
+    }
+    schedule
+}
+
+/// Stateful PSU thermal guard enforcing:
+/// 1. Continuous 10s `< 65°C` pre-start gate before energize;
+/// 2. Latched target derate on `>= 100°C` PSU overheat that is **retained after
+///    cooling** until an explicit [`Self::operator_reset`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsuThermalGuard {
+    cool_hold_secs: u64,
+    latched_target_factor: f32,
+    overheat_latched: bool,
+}
+
+impl PsuThermalGuard {
+    /// Construct a fresh PSU thermal guard (pre-start hold at 0s, factor 1.0).
+    pub const fn new() -> Self {
+        Self {
+            cool_hold_secs: 0,
+            latched_target_factor: 1.0,
+            overheat_latched: false,
+        }
+    }
+
+    /// Advance the pre-start thermal gate by `dt_secs` with current PSU temp.
+    ///
+    /// Missing/non-finite telemetry or `temp >= 65.0°C` resets the continuous
+    /// hold timer to zero and returns [`PsuStartGateStatus::BlockedOvertempOrMissing`].
+    pub fn tick_prestart(&mut self, psu_temp_c: Option<f32>, dt_secs: u64) -> PsuStartGateStatus {
+        match psu_temp_c {
+            Some(t) if t.is_finite() && t < PSU_PRESTART_MAX_TEMP_C => {
+                self.cool_hold_secs = self.cool_hold_secs.saturating_add(dt_secs);
+                if self.cool_hold_secs >= PSU_PRESTART_HOLD_SECS {
+                    PsuStartGateStatus::Ready
+                } else {
+                    PsuStartGateStatus::Waiting {
+                        remaining_secs: PSU_PRESTART_HOLD_SECS - self.cool_hold_secs,
+                    }
+                }
+            }
+            _ => {
+                self.cool_hold_secs = 0;
+                PsuStartGateStatus::BlockedOvertempOrMissing
+            }
+        }
+    }
+
+    /// Observe runtime PSU temperature. When `temp >= 100.0°C`, latches a
+    /// perpetual target derate (clamped at [`PSU_DERATE_FLOOR_FACTOR`]) that
+    /// persists even after the PSU cools down.
+    pub fn observe_runtime_temp(&mut self, psu_temp_c: f32) -> f32 {
+        if !self.overheat_latched
+            && psu_temp_c.is_finite()
+            && psu_temp_c >= PSU_DERATE_TRIGGER_TEMP_C
+        {
+            self.overheat_latched = true;
+            self.latched_target_factor =
+                (self.latched_target_factor * PSU_DERATE_STEP_FACTOR).max(PSU_DERATE_FLOOR_FACTOR);
+        }
+        self.latched_target_factor
+    }
+
+    /// Current effective target multiplier (`<= 1.0`). Retained across cooling
+    /// once an overheat event has latched.
+    pub const fn target_factor(&self) -> f32 {
+        self.latched_target_factor
+    }
+
+    /// `true` if a `>= 100°C` PSU overheat derate is currently latched.
+    pub const fn is_overheat_latched(&self) -> bool {
+        self.overheat_latched
+    }
+
+    /// Explicit operator reset clearing the latched overheat derate back to 1.0.
+    pub fn operator_reset(&mut self) {
+        self.overheat_latched = false;
+        self.latched_target_factor = 1.0;
+    }
+}
+
+impl Default for PsuThermalGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Temperature-compensated frequency derating model.
 ///
@@ -121,6 +359,39 @@ impl ThermalCompensator {
     pub fn with_hysteresis(mut self, band_c: f32) -> Self {
         self.hysteresis_band_c = band_c;
         self
+    }
+
+    /// Construct a thermal compensator configured with the per-medium
+    /// derating threshold offset and hysteresis deadband from
+    /// [`MediumTunerDynamics::for_medium`].
+    pub fn for_cooling_medium(medium: CoolingMedium) -> Self {
+        let dyn_cfg = MediumTunerDynamics::for_medium(medium);
+        Self::new()
+            .with_immersion_offset(dyn_cfg.derating_threshold_offset_c)
+            .with_hysteresis(dyn_cfg.hysteresis_band_c)
+    }
+
+    /// Predictive thermal pre-compensation using medium-specific slope sensitivity.
+    ///
+    /// Liquid loops (`Hydro`, `Immersion`) have higher thermal inertia, so a
+    /// smaller positive temperature slope triggers pre-compensation earlier
+    /// than on forced-air boards.
+    pub fn predict_temperature_for_medium(
+        &self,
+        current_temp_c: f32,
+        slope_c_per_min: f32,
+        medium: CoolingMedium,
+    ) -> Option<f32> {
+        let dyn_cfg = MediumTunerDynamics::for_medium(medium);
+        if slope_c_per_min <= dyn_cfg.slope_trigger_c_per_min {
+            return None;
+        }
+        let predicted = current_temp_c + slope_c_per_min * 1.0;
+        if predicted > self.derating_threshold_c {
+            Some(predicted)
+        } else {
+            None
+        }
     }
 
     /// Compute derated frequency for a chip given current temperature.
@@ -483,5 +754,117 @@ mod tests {
         let derated = c.derate_freq(500, 70.0);
         // Must land on a real BM1362 PLL entry when table is present
         assert!(MinerProfile::pll_frequencies_for_chip(0x1362).contains(&derated));
+    }
+
+    #[test]
+    fn medium_tuner_dynamics_scale_window_soak_ramp_and_cooldown() {
+        let air = MediumTunerDynamics::for_medium(CoolingMedium::Air);
+        let hydro = MediumTunerDynamics::for_medium(CoolingMedium::Hydro);
+        let imm = MediumTunerDynamics::for_medium(CoolingMedium::Immersion);
+
+        assert!(air.sample_window_secs < hydro.sample_window_secs);
+        assert!(hydro.sample_window_secs < imm.sample_window_secs);
+        assert!(air.soak_secs < hydro.soak_secs);
+        assert!(hydro.soak_secs < imm.soak_secs);
+        assert!(air.ramp_step_mhz > hydro.ramp_step_mhz);
+        assert!(hydro.ramp_step_mhz > imm.ramp_step_mhz);
+        assert_eq!(hydro.cooldown_cap_secs, 120);
+        assert_eq!(imm.cooldown_cap_secs, 120);
+        assert_eq!(hydro.derating_threshold_offset_c, 0.0);
+        assert_eq!(imm.derating_threshold_offset_c, 10.0);
+
+        // Undeclared medium fails closed to forced-air dynamics.
+        assert_eq!(MediumTunerDynamics::for_declared_medium(None), air);
+        assert_eq!(
+            MediumTunerDynamics::for_declared_medium(Some(CoolingMedium::Hydro)),
+            hydro
+        );
+
+        assert_eq!(air.scale_soak_secs(120), 120);
+        assert_eq!(hydro.scale_soak_secs(120), 180);
+        assert_eq!(imm.scale_soak_secs(120), 300);
+
+        // ThermalCompensator::for_cooling_medium wires thresholds + hysteresis.
+        let comp_hydro = ThermalCompensator::for_cooling_medium(CoolingMedium::Hydro);
+        assert_eq!(comp_hydro.derating_threshold_c(), 60.0);
+        assert!(!comp_hydro.should_restore(56.5)); // 4C hysteresis -> restore < 56C
+        assert!(comp_hydro.should_restore(55.5));
+        // Hydro predictive trigger activates at slope 0.4 C/min (above 0.35 trigger),
+        // where Air (0.5 trigger) would not yet fire.
+        assert!(comp_hydro
+            .predict_temperature_for_medium(59.8, 0.4, CoolingMedium::Hydro)
+            .is_some());
+        assert!(ThermalCompensator::new()
+            .predict_temperature_for_medium(59.8, 0.4, CoolingMedium::Air)
+            .is_none());
+
+        let comp_imm = ThermalCompensator::for_cooling_medium(CoolingMedium::Immersion);
+        assert_eq!(comp_imm.derating_threshold_c(), 70.0);
+        assert!(!comp_imm.needs_derating(68.0));
+        assert!(comp_imm.needs_derating(70.5));
+    }
+
+    #[test]
+    fn psu_thermal_guard_prestart_gate_and_perpetual_overheat_derate() {
+        let mut guard = PsuThermalGuard::new();
+        // Missing telemetry blocks and stays at 0.
+        assert_eq!(
+            guard.tick_prestart(None, 5),
+            PsuStartGateStatus::BlockedOvertempOrMissing
+        );
+        // 6s below 65C -> still waiting 4s.
+        assert_eq!(
+            guard.tick_prestart(Some(58.0), 6),
+            PsuStartGateStatus::Waiting { remaining_secs: 4 }
+        );
+        // Spike to 65.0C resets the hold timer!
+        assert_eq!(
+            guard.tick_prestart(Some(65.0), 2),
+            PsuStartGateStatus::BlockedOvertempOrMissing
+        );
+        // Full 10s continuous < 65C passes.
+        assert_eq!(
+            guard.tick_prestart(Some(64.9), 5),
+            PsuStartGateStatus::Waiting { remaining_secs: 5 }
+        );
+        assert_eq!(guard.tick_prestart(Some(62.0), 5), PsuStartGateStatus::Ready);
+
+        // Runtime >= 100C latches 0.90 target factor and retains it after cooling.
+        assert_eq!(guard.observe_runtime_temp(95.0), 1.0);
+        assert!(!guard.is_overheat_latched());
+        assert!((guard.observe_runtime_temp(100.0) - 0.90).abs() < 1e-6);
+        assert!(guard.is_overheat_latched());
+        assert!((guard.observe_runtime_temp(55.0) - 0.90).abs() < 1e-6);
+        assert!(guard.is_overheat_latched());
+
+        // Only explicit operator_reset clears the latch.
+        guard.operator_reset();
+        assert!(!guard.is_overheat_latched());
+        assert_eq!(guard.target_factor(), 1.0);
+    }
+
+    #[test]
+    fn die_temp_missing_triggers_immediate_halt_and_gradual_shutdown_ramps_monotonically() {
+        assert_eq!(
+            evaluate_die_temp_presence(None),
+            DieTempPresenceAction::ImmediateHalt
+        );
+        assert_eq!(
+            evaluate_die_temp_presence(Some(f32::NAN)),
+            DieTempPresenceAction::ImmediateHalt
+        );
+        assert_eq!(
+            evaluate_die_temp_presence(Some(f32::INFINITY)),
+            DieTempPresenceAction::ImmediateHalt
+        );
+        assert_eq!(
+            evaluate_die_temp_presence(Some(52.5)),
+            DieTempPresenceAction::Continue
+        );
+
+        assert_eq!(gradual_shutdown_ramp(500, 300, 50), vec![450, 400, 350, 300]);
+        assert_eq!(gradual_shutdown_ramp(510, 300, 100), vec![410, 310, 300]);
+        assert!(gradual_shutdown_ramp(300, 300, 50).is_empty());
+        assert!(gradual_shutdown_ramp(250, 300, 50).is_empty());
     }
 }

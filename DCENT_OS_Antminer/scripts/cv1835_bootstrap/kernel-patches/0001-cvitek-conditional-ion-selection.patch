@@ -1,0 +1,19 @@
+Subject: [PATCH] arm64: cvitek: respect the ION dependency of ION_CVITEK
+
+ION_CVITEK depends on ION. Selecting it unconditionally from ARCH_CVITEK
+leaves an unmet dependency when an operator configures a diagnostic kernel
+without the Android allocator, and still builds the vendor child without
+its allocator core. Select the child when ION is enabled. The normal
+ION-enabled supplier configuration retains its existing selection.
+
+diff --git a/arch/arm64/Kconfig.platforms b/arch/arm64/Kconfig.platforms
+--- a/arch/arm64/Kconfig.platforms
++++ b/arch/arm64/Kconfig.platforms
+@@ -329,6 +329,6 @@
+ config ARCH_CVITEK
+     bool "Cvitek SoC Family"
+-    select ION_CVITEK
++    select ION_CVITEK if ION
+     select SCHED_CVIOPTIMIZE
+     help
+       This enables support for Cvitek SoC family.

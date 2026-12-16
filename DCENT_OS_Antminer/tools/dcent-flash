@@ -1,0 +1,739 @@
+#!/bin/bash
+#
+# dcent-flash -- operator-side SD-card flashing tool for DCENT_OS images
+# D-Central Technologies, 2026 (MIT)
+#
+# The "effortless install" half of the SD-image product: the builder side
+# (scripts/build_sd_image.sh) is deterministic and soak-proven; THIS tool is
+# what a non-expert operator runs on their Linux machine to put an image on
+# an SD card WITHOUT being able to hurt themselves (or the family NAS disk).
+#
+# SAFETY PHILOSOPHY (read before changing anything):
+#   1. REFUSE BY DEFAULT. The only device this tool will ever write is a
+#      whole, removable, writable, unmounted block device that is at least
+#      as large as the image. Everything else — non-removable disks, mounted
+#      partitions, read-only media, partitions instead of whole devices,
+#      unknown/ambiguous names — is refused with a distinct exit code and a
+#      plain-language reason. Loop devices (lab/QEMU-twin use) are refused
+#      unless --allow-loop is given explicitly.
+#   2. VERIFY OR REFUSE. The image must carry a <image>.sha256 sidecar
+#      (emitted by build_sd_image.sh next to every successful build) unless
+#      the operator explicitly passes --no-verify. After the write, the FULL
+#      image length is read back from the device and its sha256 is compared
+#      against the sidecar — a flash that cannot prove itself is a failure.
+#   3. NO SILENT DESTRUCTION. The write never happens without a confirmation
+#      step that shows device model/size + image name/size: either --yes on
+#      the command line, or an interactive y/N prompt when stdin is a TTY.
+#   4. BOARD DATA HAS ONE HOME. Board classes, SD-boot support and boot
+#      selection come from the bootloader atlas
+#. This tool contains
+#      ZERO board data — only presentation.
+#
+# USAGE:
+#   dcent-flash --list-boards
+#         List the control-board classes from the atlas with their SD-boot
+#         support and install rails.
+#
+#   dcent-flash --image <file> --device <blockdev> [--yes] [--no-verify]
+#               [--allow-loop] [--board <board_id|sku>]
+#         Full safety pipeline: eligibility check -> sidecar hash ->
+#         confirmation -> dd write (with progress) -> FULL-image sha256
+#         readback verify -> sync -> atlas next-steps for the board class.
+#         Requires root for the write phase (re-run with sudo); the checks
+#         and --list-boards need no privileges.
+#
+#   dcent-flash --check-device --image <file> --device <blockdev> [--allow-loop]
+#         Run ONLY the eligibility check (a scriptable preflight; exits with
+#         the verdict code below).
+#
+# EXIT CODES (distinct per refusal; scripts may rely on them):
+#    0  success / device eligible
+#    1  unclassified internal failure
+#    2  usage error (bad/missing/conflicting arguments, unreadable image)
+#    3  confirmation required (no --yes and no TTY, or operator answered no)
+#    4  write phase requires root (re-run with sudo)
+#   10  DEVICE_NOT_FOUND       the device is not in the lsblk tree
+#   11  DEVICE_IS_PARTITION    target is a partition / not a whole raw device
+#   12  DEVICE_NOT_REMOVABLE   non-removable (loop devices: only with --allow-loop)
+#   13  DEVICE_MOUNTED         a partition of the device (or the device) is mounted
+#   14  DEVICE_READ_ONLY       the device reports read-only
+#   15  DEVICE_TOO_SMALL       device smaller than the image
+#   16  DEVICE_AMBIGUOUS       multiple lsblk entries match the device
+#   20  SIDECAR_MISSING        no readable <image>.sha256 sidecar (or malformed)
+#   21  READBACK_MISMATCH      post-write readback sha256 != sidecar sha256
+#   22  WRITE_FAILED           dd write or readback I/O error
+#
+# ENVIRONMENT:
+#   DCENT_FLASH_ATLAS=<path>          override the atlas.json location
+#                                     (default: <repo>/)
+#   DCENT_FLASH_INSTALL_GUIDE=<path>  override the install-guide pointer
+#                                     (default: <repo>/docs/runbooks/INSTALL-GUIDE.md)
+#
+# HOST REQUIREMENTS (Linux): lsblk (util-linux with -J and MOUNTPOINTS),
+# python3, coreutils dd/sha256sum/sync/stat. Windows and macOS are NOT
+# supported in v1 —
+#
+# This tool is shipped untested-against-real-hardware BY DESIGN: writing an
+# SD card for a miner is an operator-authorized action (the live-hardware
+# gate in ). The safety core is covered by fixture tests
+# (scripts/test_flash_tool.py) that never touch a real block device.
+#
+# Fund DCENT_OS development: https://d-central.tech/fund/
+#
+
+set -euo pipefail
+# Command-substitution subshells do NOT inherit -e without this (bash >= 4.4)
+# — the pure core is consumed via $(...) in the write pipeline, so its
+# refusals must abort the subshell, not fall through to the ALLOW line.
+shopt -s inherit_errexit
+
+# =============================================================================
+# Locations + constants
+# =============================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"                      # DCENT_OS_Antminer
+WORKSPACE_ROOT="$(dirname "$(dirname "$PROJECT_DIR")")"     # repo root
+
+ATLAS_JSON="${DCENT_FLASH_ATLAS:-$WORKSPACE_ROOT/}"
+INSTALL_GUIDE="${DCENT_FLASH_INSTALL_GUIDE:-$WORKSPACE_ROOT/docs/runbooks/INSTALL-GUIDE.md}"
+
+# Refusal exit codes (single home; the header table documents them).
+EC_INTERNAL=1
+EC_USAGE=2
+EC_CONFIRM_REQUIRED=3
+EC_NOT_ROOT=4
+EC_DEV_NOT_FOUND=10
+EC_DEV_IS_PARTITION=11
+EC_DEV_NOT_REMOVABLE=12
+EC_DEV_MOUNTED=13
+EC_DEV_READ_ONLY=14
+EC_DEV_TOO_SMALL=15
+EC_DEV_AMBIGUOUS=16
+EC_SIDECAR_MISSING=20
+EC_READBACK_MISMATCH=21
+EC_WRITE_FAILED=22
+
+# Colors (mirror build_sd_image.sh conventions)
+RED='\033[1;31m'
+GREEN='\033[1;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[1;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+info()    { echo -e "${GREEN}[INFO]${NC} $*"; }
+warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; exit "$EC_INTERNAL"; }
+usage_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit "$EC_USAGE"; }
+header()  { echo -e "\n${CYAN}${BOLD}=== $* ===${NC}"; }
+
+# Refuse: print the reason loudly and return the distinct exit code. Under
+# `set -e` a top-level (or command-substitution) caller then aborts with the
+# same code, so the refusal code IS the process exit code.
+flash_refuse() {
+    local code="$1"; shift
+    echo -e "${RED}[REFUSE]${NC} $*" >&2
+    return "$code"
+}
+
+# =============================================================================
+# PURE SAFETY CORE (separately sourceable/testable; no side effects)
+#
+# dcent_flash_device_eligibility <device> <image_bytes> <allow_loop:0|1>
+#   stdin : `lsblk -J -o NAME,TYPE,SIZE,MODEL,RM,MOUNTPOINTS,RO` output
+#   stdout: "ALLOW|<name>|<size_bytes>|<model>" on success
+#   stderr: refusal reason
+#   return: 0 on allow, else the distinct refusal code above
+#
+# Policy order (most fundamental first):
+#   not-found -> ambiguous -> partition/not-whole-disk -> non-removable
+#   -> read-only -> mounted -> too-small
+# =============================================================================
+
+# Decode lsblk -J JSON on stdin into flat TSV rows (one per node, children
+# included): name|type|size_bytes|model|rm|ro|mountpoints_csv|parent
+# Unknown sizes decode to 0 bytes (conservative: the too-small check then
+# refuses rather than guessing). python3 is the JSON decoder only — policy
+# lives in bash below.
+flash_lsblk_decode() {
+    # The JSON arrives on stdin; buffer it first — the python program itself
+    # is fed via a heredoc on `python3 -`, which consumes stdin for the
+    # program text, so the data must ride along as argv instead.
+    local payload
+    payload="$(cat)"
+    python3 - "$payload" <<'PYEOF'
+import json
+import sys
+
+UNITS = {
+    "B": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3,
+    "T": 1024 ** 4, "P": 1024 ** 5, "E": 1024 ** 6,
+    "Z": 1024 ** 7, "Y": 1024 ** 8,
+}
+
+def size_to_bytes(value):
+    if value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip().replace(",", ".")
+    if not text:
+        return 0
+    unit = ""
+    # lsblk human sizes: "7.5G"; also tolerate "7.5GiB"/"512B".
+    if text[-1].upper() == "B" and len(text) >= 2 and text[-2].upper() in UNITS:
+        unit = text[-2].upper()
+        text = text[:-2]
+    elif text[-1].upper() in UNITS:
+        unit = text[-1].upper()
+        text = text[:-1]
+    try:
+        number = float(text)
+    except ValueError:
+        return 0
+    return int(number * UNITS.get(unit, 1))  # floor: conservative
+
+def flag(value):
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return "1" if str(value).strip().lower() in ("1", "true") else "0"
+
+def walk(devices, parent):
+    for dev in devices or []:
+        mounts = [m for m in (dev.get("mountpoints") or []) if m]
+        if not mounts and dev.get("mountpoint"):
+            mounts = [dev["mountpoint"]]
+        fields = [
+            str(dev.get("name") or ""),
+            str(dev.get("type") or ""),
+            str(size_to_bytes(dev.get("size"))),
+            str(dev.get("model") or ""),
+            flag(dev.get("rm")),
+            flag(dev.get("ro")),
+            ",".join(mounts),
+            parent,
+        ]
+        sys.stdout.write("|".join(fields) + "\n")
+        walk(dev.get("children"), str(dev.get("name") or ""))
+
+try:
+    document = json.loads(sys.argv[1])
+except (json.JSONDecodeError, IndexError) as exc:
+    sys.stderr.write("lsblk JSON decode error: %s\n" % exc)
+    sys.exit(1)
+walk(document.get("blockdevices"), "")
+PYEOF
+}
+
+dcent_flash_device_eligibility() {
+    local device="${1:?device path required}"
+    local image_bytes="${2:?image size in bytes required}"
+    local allow_loop="${3:-0}"
+
+    local target name type size model rm ro mounts parent
+    local matches=0 row_type row_size row_model row_rm row_ro
+    local mounted=""
+
+    # Accept /dev/sdb, /dev/disk/by-id/... already resolved by the caller,
+    # or a bare kernel name.
+    target="$(basename -- "$device")"
+
+    local rows row
+    rows="$(flash_lsblk_decode)" || flash_refuse $EC_INTERNAL "failed to decode the lsblk JSON" || return $EC_INTERNAL
+
+    local -a match_fields=()
+    while IFS='|' read -r name type size model rm ro mounts parent; do
+        [ "$name" = "$target" ] || continue
+        matches=$((matches + 1))
+        match_fields=("$name" "$type" "$size" "$model" "$rm" "$ro")
+    done <<< "$rows"
+
+    if [ "$matches" -eq 0 ]; then
+        flash_refuse $EC_DEV_NOT_FOUND "device '$device' not found in the lsblk block-device tree. Plug the SD card in (or check the device path; USB readers can take a few seconds to appear). Run 'lsblk' to see the names the kernel gave your disks." || return $EC_DEV_NOT_FOUND
+    fi
+    if [ "$matches" -gt 1 ]; then
+        flash_refuse $EC_DEV_AMBIGUOUS "$matches lsblk entries match '$target' — the device name is ambiguous. Use the unambiguous whole-device path (e.g. /dev/sdb, not a name that matches several nodes)." || return $EC_DEV_AMBIGUOUS
+    fi
+
+    row_type="${match_fields[1]}"
+    row_size="${match_fields[2]}"
+    row_model="${match_fields[3]}"
+    row_rm="${match_fields[4]}"
+    row_ro="${match_fields[5]}"
+
+    # Whole-device gate: partitions and other non-disk nodes are refused.
+    # (loop is a whole virtual device — handled by the removable gate below.)
+    if [ "$row_type" = "part" ]; then
+        flash_refuse $EC_DEV_IS_PARTITION "'$device' is a PARTITION (type=part), not a whole device. Writing an SD image needs the WHOLE device — e.g. /dev/sdb, not /dev/sdb1. Re-run with the parent device path." || return $EC_DEV_IS_PARTITION
+    fi
+    if [ "$row_type" != "disk" ] && [ "$row_type" != "loop" ]; then
+        flash_refuse $EC_DEV_IS_PARTITION "'$device' is not a whole raw device (lsblk type='$row_type'; expected 'disk'). Refusing to write to stacked/virtual nodes." || return $EC_DEV_IS_PARTITION
+    fi
+
+    # Removability gate: the operator's disk is not a flash target. Loop
+    # devices are the lab/QEMU-twin exception and need an explicit opt-in.
+    if [ "$row_type" = "loop" ]; then
+        if [ "$allow_loop" != "1" ]; then
+            flash_refuse $EC_DEV_NOT_REMOVABLE "'$device' is a loop device (lab/twin media). Loop devices are refused by default; pass --allow-loop ONLY for deliberate lab/QEMU-twin use." || return $EC_DEV_NOT_REMOVABLE
+        fi
+    elif [ "$row_rm" != "1" ]; then
+        flash_refuse $EC_DEV_NOT_REMOVABLE "'$device' is NOT a removable device (RM=0)${row_model:+ — model '$row_model'}. This is how the tool refuses to overwrite a built-in disk. Use an SD card in a USB reader (removable), or pass --allow-loop for a lab loop device." || return $EC_DEV_NOT_REMOVABLE
+    fi
+
+    if [ "$row_ro" = "1" ]; then
+        flash_refuse $EC_DEV_READ_ONLY "'$device' reports READ-ONLY (RO=1). The card is locked (slide switch) or the reader is read-only; the write cannot succeed." || return $EC_DEV_READ_ONLY
+    fi
+
+    # Mounted gate: any non-empty mountpoint on the device itself or on any
+    # of its partitions (children carry the device as their parent).
+    while IFS='|' read -r name type size model rm ro mounts parent; do
+        if { [ "$name" = "$target" ] || [ "$parent" = "$target" ]; } && [ -n "$mounts" ]; then
+            mounted="$mounted $name:$mounts"
+        fi
+    done <<< "$rows"
+    if [ -n "$mounted" ]; then
+        flash_refuse $EC_DEV_MOUNTED "'$device' (or one of its partitions) is MOUNTED:$mounted. Unmount it first (e.g. 'sudo umount /dev/sdb1' for each mounted partition), then re-run. Never write to a mounted device." || return $EC_DEV_MOUNTED
+    fi
+
+    if [ "$row_size" -lt "$image_bytes" ]; then
+        flash_refuse $EC_DEV_TOO_SMALL "'$device' is TOO SMALL: $row_size bytes available, image needs $image_bytes bytes. Use a larger SD card (a DCENT OS am2 SD image is 209 MiB; leave headroom — 1 GB+ cards are fine)." || return $EC_DEV_TOO_SMALL
+    fi
+
+    echo "ALLOW|$target|$row_size|$row_model"
+    return 0
+}
+
+# =============================================================================
+# Sidecar + readback (pure-ish helpers; fixture-testable without block devs)
+# =============================================================================
+
+# Print the sha256 from <image>.sha256 (sha256sum -c compatible sidecar as
+# emitted by build_sd_image.sh). Refuses with EC_SIDECAR_MISSING when absent
+# or malformed.
+flash_load_sidecar_hash() {
+    local image="${1:?image path required}"
+    local sidecar="${image}.sha256" hash
+    if [ ! -r "$sidecar" ]; then
+        flash_refuse $EC_SIDECAR_MISSING "no readable sidecar hash for '$image' (expected '$sidecar'). Rebuild the image (build_sd_image.sh emits the sidecar next to it) or copy the sidecar along with the image. To flash WITHOUT verification, pass --no-verify (not recommended — an unverified card can brick the install)." || return $EC_SIDECAR_MISSING
+    fi
+    hash="$(awk 'NR==1{print $1}' "$sidecar")"
+    case "$hash" in
+        ''|*[!0-9a-fA-F]*)
+            flash_refuse $EC_SIDECAR_MISSING "sidecar '$sidecar' is malformed (first field is not a hex digest)." || return $EC_SIDECAR_MISSING
+            ;;
+    esac
+    if [ "${#hash}" -ne 64 ]; then
+        flash_refuse $EC_SIDECAR_MISSING "sidecar '$sidecar' digest is ${#hash} characters, expected 64 (sha256)." || return $EC_SIDECAR_MISSING
+    fi
+    printf '%s\n' "$hash"
+}
+
+# Read back EXACTLY the image length from the device and compare its sha256
+# to the sidecar value. Works against any readable source (a regular file in
+# tests, a block device in real use) — the full-image readback law mirrors
+# build_sd_image.sh Phase A6 discipline: a verify step that cannot fail loud
+# is not a verify step.
+flash_verify_readback() {
+    local device="${1:?device required}"
+    local image_bytes="${2:?image bytes required}"
+    local expected_sha="${3:?expected sha256 required}"
+    local got_sha
+    if ! got_sha="$(dd if="$device" bs=4M iflag=count_bytes count="$image_bytes" status=none 2>/dev/null | sha256sum | awk '{print $1}')"; then
+        flash_refuse $EC_WRITE_FAILED "readback dd/sha256sum failed on '$device' (I/O error while reading back the written bytes)" || return $EC_WRITE_FAILED
+    fi
+    if [ "$got_sha" != "$expected_sha" ]; then
+        echo -e "${RED}[REFUSE]${NC} readback sha256 MISMATCH on '$device': wrote-then-read '$got_sha', sidecar says '$expected_sha'." >&2
+        echo "The card does not hold the image bytes (bad card/reader/adapter or a dying card). Do NOT boot from it; re-run with another card." >&2
+        return "$EC_READBACK_MISMATCH"
+    fi
+    return 0
+}
+
+# =============================================================================
+# Confirmation gate
+# =============================================================================
+
+flash_confirm_proceed() {
+    local yes_flag="${1:-0}"
+    local answer
+    if [ "$yes_flag" = "1" ]; then
+        info "--yes given — proceeding without the interactive prompt"
+        return 0
+    fi
+    if [ -t 0 ]; then
+        printf 'Proceed with the destructive write? [y/N] '
+        read -r answer || true
+        case "$answer" in
+            y|Y|yes|YES)
+                return 0
+                ;;
+            *)
+                flash_refuse $EC_CONFIRM_REQUIRED "aborted at the confirmation prompt — nothing was written" || return $EC_CONFIRM_REQUIRED
+                ;;
+        esac
+    fi
+    flash_refuse $EC_CONFIRM_REQUIRED "refusing to write without confirmation: stdin is not a TTY and --yes was not given. Read the summary above, then re-run with --yes (or from an interactive terminal)." || return $EC_CONFIRM_REQUIRED
+}
+
+# =============================================================================
+# Atlas rendering (board data lives ONLY in atlas.json)
+# =============================================================================
+
+flash_require_atlas() {
+    if [ ! -r "$ATLAS_JSON" ]; then
+        error "atlas not readable: $ATLAS_JSON (set DCENT_FLASH_ATLAS=<path> to override)"
+    fi
+}
+
+flash_list_boards() {
+    flash_require_atlas
+    python3 - "$ATLAS_JSON" <<'PYEOF'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    atlas = json.load(handle)
+
+rows = []
+for board in atlas.get("boards", []):
+    sd_entries = [b for b in board.get("boot_order", []) if b.get("medium") == "sd-card"]
+    if sd_entries:
+        selection = "+".join(sorted({e.get("selection", "?") for e in sd_entries}))
+        sd = "yes"
+    else:
+        selection = "-"
+        sd = "NO"
+    rows.append((
+        board.get("board_id", "?"),
+        board.get("evidence_tier", "?"),
+        sd,
+        selection,
+        len(board.get("serves", [])),
+        ", ".join(board.get("install_rails", [])) or "none",
+    ))
+
+print("DCENT_OS control-board classes (source: bootloader atlas, single source of truth)")
+print()
+print("%-27s %-12s %-7s  %-22s %-7s %s" % (
+    "board class", "tier", "SD boot", "SD selection", "serves", "install rails"))
+for row in rows:
+    print("%-27s %-12s %-7s  %-22s %-7d %s" % row)
+print()
+print("SD boot = the class boot_order contains an sd-card medium ('selection' shown;")
+print("'vendor-sdc-burn' is the vendor channel, not a DCENT SD-boot card). Board data")
+print("comes only from the atlas JSON; this tool holds none of it.")
+PYEOF
+}
+
+# Resolve the board class for an image: an explicit --board argument must
+# match a board_id or a serves[] sku; otherwise infer from the image name
+# (am2 image -> the am2 Zynq carrier; dcentos-sd.img / am1/s9 names -> the
+# am1 Zynq class). Prints the board_id, prints nothing when unknown, and
+# exits 5 when an EXPLICIT argument matched nothing (caller refuses usage).
+flash_resolve_board() {
+    local image_basename="$1"
+    local board_arg="$2"
+    python3 - "$ATLAS_JSON" "$image_basename" "$board_arg" <<'PYEOF'
+import json
+import sys
+
+atlas_path, image_name, board_arg = sys.argv[1:4]
+with open(atlas_path, encoding="utf-8") as handle:
+    boards = json.load(handle).get("boards", [])
+
+if board_arg:
+    for board in boards:
+        if board_arg == board.get("board_id") or board_arg in board.get("serves", []):
+            print(board["board_id"])
+            sys.exit(0)
+    sys.exit(5)  # explicit but unknown
+
+def infer_by_sku_prefix(prefix):
+    # The atlas row serving skus with this platform-generation prefix; on a
+    # tie the row serving the most (the platform's primary carrier). The
+    # tool names IMAGE-NAMING conventions only — every board fact stays in
+    # the atlas (no board_id is hardcoded here).
+    best = None
+    best_count = 0
+    for board in boards:
+        count = sum(
+            1 for sku in board.get("serves", []) if str(sku).startswith(prefix)
+        )
+        if count > best_count:
+            best, best_count = board, count
+    return best
+
+stem = image_name.lower()
+if "am2" in stem:
+    board = infer_by_sku_prefix("am2-")
+elif "am1" in stem or "s9" in stem or stem == "dcentos-sd":
+    board = infer_by_sku_prefix("am1-")
+else:
+    board = None
+if board:
+    print(board["board_id"])
+sys.exit(0)
+PYEOF
+}
+
+# Post-flash next steps, rendered from the atlas row (selection-specific
+# presentation text only — no board data here).
+flash_print_next_steps() {
+    local image_basename="$1"
+    local board_id="$2"
+    if [ -n "$board_id" ]; then
+        python3 - "$ATLAS_JSON" "$image_basename" "$board_id" <<'PYEOF'
+import json
+import sys
+import textwrap
+
+atlas_path, image_name, board_id = sys.argv[1:4]
+with open(atlas_path, encoding="utf-8") as handle:
+    boards = json.load(handle).get("boards", [])
+board = next((b for b in boards if b.get("board_id") == board_id), None)
+if board is None:
+    sys.stderr.write("board_id '%s' not found in the atlas\n" % board_id)
+    sys.exit(1)
+
+SELECTION_STEPS = {
+    "jumper": "Set the controller's boot-selection JUMPER to SD before power-on. On the S9-class Zynq control board that is JP4 moved to the SD/LEFT position — the strapped-NAND-with-card fallback does NOT work (stock nandboot never reads the SD).",
+    "uboot-gpio": "This class selects SD through a U-Boot boot-mode GPIO. The exact physical selector position is NOT established in the atlas — follow the controller's own documented boot procedure and keep serial access at hand.",
+    "insert-and-reset": "Power the unit off, insert the card, then power on / press reset — the board boots from SD whenever a card is present at reset.",
+    "vendor-sdc-burn": "The SD entry on this class is the VENDOR sdc-burn channel (behind the Amlogic OTP-AES wall). A DCENT OS SD-boot image is NOT installable here by SD; do not attempt it.",
+    "board-strap": "SD boot is selected by board strap on this class — set the strap to SD before power-on.",
+}
+
+print()
+print("=== Next steps for this board class (from the atlas) ===")
+print("Board class:    %s (tier %s, serves %d sku(s))" % (
+    board.get("board_id"), board.get("evidence_tier"), len(board.get("serves", []))))
+for entry in board.get("boot_order", []):
+    if entry.get("medium") != "sd-card":
+        continue
+    selection = entry.get("selection", "?")
+    step = SELECTION_STEPS.get(
+        selection, "SD selection mechanism is '%s' (not established in the atlas) — treat as unverified." % selection)
+    print("SD selection:   %s" % selection)
+    print(textwrap.fill(step, width=88, initial_indent="  ", subsequent_indent="  "))
+rails = board.get("install_rails", [])
+print("Install rails:  %s" % (", ".join(rails) if rails else "none registered"))
+recovery = [r.get("kind", "?") for r in board.get("recovery", [])]
+print("Recovery paths: %s" % (", ".join(recovery) if recovery else "none registered"))
+print()
+print("1. KEEP the SD card inserted while using DCENT_OS (it is the boot medium).")
+print("2. Power the miner OFF before inserting or removing the card.")
+print("3. Revert to the stock firmware: power off, remove the card, restore the")
+print("   boot selection to its original position.")
+PYEOF
+    else
+        echo ""
+        echo "=== Next steps ==="
+        echo "Could not infer the board class from the image name '$image_basename'."
+        echo "Run 'dcent-flash --list-boards' and pass --board <board_id|sku> for"
+        echo "class-specific steps."
+    fi
+    echo ""
+    if [ -r "$INSTALL_GUIDE" ]; then
+        echo "Full walk-through: $INSTALL_GUIDE"
+    else
+        echo "Full walk-through: docs/runbooks/INSTALL-GUIDE.md (written by the install-guide"
+        echo "lane; if it is absent, your tree predates it — follow the atlas row instead:"
+        echo "$ATLAS_JSON)."
+    fi
+}
+
+# =============================================================================
+# Pipeline stages (impure wrappers around the pure core)
+# =============================================================================
+
+# Run the real lsblk and feed the pure eligibility function. The pipeline's
+# status is the refusal code (pipefail); the ALLOW line goes to stdout.
+flash_run_eligibility() {
+    local device="$1" image_bytes="$2" allow_loop="$3"
+    lsblk -J -o NAME,TYPE,SIZE,MODEL,RM,MOUNTPOINTS,RO 2>/dev/null \
+        | dcent_flash_device_eligibility "$device" "$image_bytes" "$allow_loop"
+}
+
+flash_human_bytes() {
+    awk -v b="$1" 'BEGIN {
+        if (b >= 1024*1024*1024) printf "%.1fG", b/1024/1024/1024;
+        else if (b >= 1024*1024) printf "%.1fM", b/1024/1024;
+        else if (b >= 1024) printf "%.1fK", b/1024;
+        else printf "%dB", b;
+    }'
+}
+
+# =============================================================================
+# Usage + main dispatch
+# =============================================================================
+
+usage() {
+    echo "Usage: $(basename "$0") [OPTIONS]"
+    echo ""
+    echo "Flash a DCENT_OS SD image to an SD card — safely (Linux host)."
+    echo ""
+    echo "Options:"
+    echo "  --list-boards            List control-board classes + SD-boot support"
+    echo "                           (from the bootloader atlas)"
+    echo "  --image <file>           SD image to flash (e.g. dcentos-am2-sd.img)"
+    echo "  --device <blockdev>      whole device to write (e.g. /dev/sdb — NEVER"
+    echo "                           a partition like /dev/sdb1)"
+    echo "  --check-device           run ONLY the eligibility check, then exit"
+    echo "  --yes                    non-interactive confirmation (CI/scripts)"
+    echo "  --no-verify              skip the sidecar hash + readback verify"
+    echo "                           (NOT recommended)"
+    echo "  --allow-loop             allow loop devices (lab/QEMU-twin use only)"
+    echo "  --board <id|sku>         board class for the post-flash next steps"
+    echo "                           (default: inferred from the image name)"
+    echo "  --help, -h               this help"
+    echo ""
+    echo "Refusal exit codes: 10 not-found, 11 is-partition, 12 non-removable,"
+    echo "13 mounted, 14 read-only, 15 too-small, 16 ambiguous, 20 no sidecar,"
+    echo "21 readback mismatch, 22 write failed (2 usage, 3 confirm, 4 not-root)."
+    echo ""
+    echo "Examples:"
+    echo "  $(basename "$0") --list-boards"
+    echo "  $(basename "$0") --check-device --image dcentos-am2-sd.img --device /dev/sdb"
+    echo "  sudo $(basename "$0") --image dcentos-am2-sd.img --device /dev/sdb"
+    echo ""
+    echo "Fund DCENT_OS development: https://d-central.tech/fund/"
+}
+
+dcent_flash_main() {
+    local MODE="" IMAGE="" DEVICE="" YES=0 NO_VERIFY=0 ALLOW_LOOP=0 BOARD_ARG=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --list-boards)  MODE="list" ;;
+            --check-device) MODE="check" ;;
+            --image)        [ $# -ge 2 ] || { usage_error "missing argument for $1"; }
+                            IMAGE="$2"; shift ;;
+            --device)       [ $# -ge 2 ] || { usage_error "missing argument for $1"; }
+                            DEVICE="$2"; shift ;;
+            --board)        [ $# -ge 2 ] || { usage_error "missing argument for $1"; }
+                            BOARD_ARG="$2"; shift ;;
+            --yes)          YES=1 ;;
+            --no-verify)    NO_VERIFY=1 ;;
+            --allow-loop)   ALLOW_LOOP=1 ;;
+            --help|-h)      usage; exit 0 ;;
+            *)              usage_error "unknown option: $1 (see --help)" ;;
+        esac
+        shift
+    done
+
+    # --- mode/argument consistency ------------------------------------------
+    if [ "$MODE" = "list" ]; then
+        if [ -n "$IMAGE" ] || [ -n "$DEVICE" ] || [ "$YES" = "1" ] || [ "$NO_VERIFY" = "1" ] || [ "$BOARD_ARG" != "" ]; then
+            usage_error "--list-boards takes no other options (got a conflicting flag)"
+        fi
+        flash_list_boards
+        exit 0
+    fi
+
+    if [ -z "$IMAGE" ] && [ -z "$DEVICE" ]; then
+        usage >&2
+        usage_error "nothing to do: pass --list-boards, or --image <file> --device <blockdev>"
+    fi
+    if [ -z "$IMAGE" ] || [ -z "$DEVICE" ]; then
+        usage_error "--image and --device must be given together (got image='${IMAGE:-}' device='${DEVICE:-}')"
+    fi
+    if [ "$MODE" = "check" ]; then
+        if [ "$YES" = "1" ] || [ "$NO_VERIFY" = "1" ]; then
+            usage_error "--yes/--no-verify apply to the WRITE mode, not --check-device"
+        fi
+    fi
+
+    # --- inputs ---------------------------------------------------------------
+    for tool in lsblk python3 dd sha256sum sync stat; do
+        command -v "$tool" >/dev/null 2>&1 \
+            || usage_error "required host tool missing: $tool (Linux host with util-linux/python3/coreutils)"
+    done
+
+    if [ ! -r "$IMAGE" ]; then
+        usage_error "image not readable: $IMAGE"
+    fi
+    local IMAGE_BYTES
+    IMAGE_BYTES="$(stat -c%s "$IMAGE" 2>/dev/null || stat -f%z "$IMAGE")"
+    [ "$IMAGE_BYTES" -gt 0 ] || error "image is empty: $IMAGE"
+
+    # Resolve symlinks (/dev/disk/by-id/...) to the plain /dev node so the
+    # pure core matches the kernel name.
+    local RESOLVED_DEVICE="$DEVICE"
+    if [ -e "$DEVICE" ]; then
+        RESOLVED_DEVICE="$(readlink -f "$DEVICE" 2>/dev/null || printf '%s' "$DEVICE")"
+    fi
+
+    # --- board-class resolution (fail fast on an explicit unknown) -----------
+    flash_require_atlas
+    local BOARD_ID
+    if ! BOARD_ID="$(flash_resolve_board "$(basename -- "$IMAGE")" "$BOARD_ARG")"; then
+        usage_error "--board '$BOARD_ARG' matches no atlas board_id or served sku (see dcent-flash --list-boards)"
+    elif [ "$BOARD_ARG" != "" ] && [ -z "$BOARD_ID" ]; then
+        usage_error "--board '$BOARD_ARG' matches no atlas board_id or served sku (see dcent-flash --list-boards)"
+    fi
+
+    # --- eligibility (pure core over the real lsblk) --------------------------
+    header "Device eligibility check"
+    info "image:  $(basename -- "$IMAGE") ($IMAGE_BYTES bytes)"
+    info "device: $RESOLVED_DEVICE"
+    local ALLOW_LINE
+    ALLOW_LINE="$(flash_run_eligibility "$RESOLVED_DEVICE" "$IMAGE_BYTES" "$ALLOW_LOOP")"
+    local DEV_NAME DEV_SIZE DEV_MODEL
+    IFS='|' read -r _ DEV_NAME DEV_SIZE DEV_MODEL <<< "$ALLOW_LINE"
+    info "ALLOW: $DEV_NAME — ${DEV_MODEL:-unknown model}, $(flash_human_bytes "$DEV_SIZE"), removable, unmounted, large enough"
+
+    if [ "$MODE" = "check" ]; then
+        info "eligibility check only (--check-device): device is a valid flash target"
+        exit 0
+    fi
+
+    # --- sidecar ---------------------------------------------------------------
+    local EXPECTED_SHA=""
+    if [ "$NO_VERIFY" = "1" ]; then
+        warn "--no-verify given: skipping the sidecar hash AND the post-write readback verify. An unverified card can waste hours of debugging — prefer rebuilding the image with its sidecar."
+    else
+        EXPECTED_SHA="$(flash_load_sidecar_hash "$IMAGE")"
+        info "sidecar sha256: $EXPECTED_SHA"
+    fi
+
+    # --- write phase needs root -------------------------------------------------
+    if [ "$(id -u)" -ne 0 ]; then
+        echo -e "${RED}[REFUSE]${NC} the write phase needs root (opening $RESOLVED_DEVICE for writing)." >&2
+        echo "The checks above ran unprivileged; re-run the SAME command with sudo:" >&2
+        echo "  sudo $0 --image '$IMAGE' --device '$DEVICE'$( [ "$YES" = "1" ] && echo ' --yes')$( [ "$NO_VERIFY" = "1" ] && echo ' --no-verify')$( [ "$ALLOW_LOOP" = "1" ] && echo ' --allow-loop')" >&2
+        exit "$EC_NOT_ROOT"
+    fi
+
+    # --- confirmation ------------------------------------------------------------
+    echo ""
+    echo -e "${BOLD}About to OVERWRITE THE ENTIRE DEVICE — all data on it will be destroyed:${NC}"
+    echo "  Device: $DEVICE${DEV_MODEL:+ — $DEV_MODEL} ($(flash_human_bytes "$DEV_SIZE"))"
+    echo "  Image:  $(basename -- "$IMAGE") ($(flash_human_bytes "$IMAGE_BYTES"))"
+    [ -n "$EXPECTED_SHA" ] && echo "  Verify: full-image sha256 readback against $(basename -- "$IMAGE").sha256"
+    flash_confirm_proceed "$YES"
+
+    # --- write + verify + sync -----------------------------------------------------
+    header "Writing (dd, 4 MiB blocks, fsync)"
+    if ! dd if="$IMAGE" of="$RESOLVED_DEVICE" bs=4M conv=fsync status=progress; then
+        flash_refuse $EC_WRITE_FAILED "dd failed while writing '$IMAGE' to '$RESOLVED_DEVICE'" || return $EC_WRITE_FAILED
+    fi
+    if [ -n "$EXPECTED_SHA" ]; then
+        header "Readback verification (full image length)"
+        flash_verify_readback "$RESOLVED_DEVICE" "$IMAGE_BYTES" "$EXPECTED_SHA"
+        info "readback sha256 matches the sidecar — the card holds the image bytes"
+    fi
+    sync
+    info "sync complete — it is now safe to remove the card"
+
+    # --- post-flash next steps -------------------------------------------------------
+    flash_print_next_steps "$(basename -- "$IMAGE")" "$BOARD_ID"
+    echo ""
+    info "Done. Power the miner off before inserting the card."
+}
+
+# Sourceable core: defining the functions above is side-effect-free; the CLI
+# dispatch only runs when the file is EXECUTED (tests source this file).
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    dcent_flash_main "$@"
+fi

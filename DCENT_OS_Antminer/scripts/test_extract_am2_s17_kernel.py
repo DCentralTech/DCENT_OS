@@ -20,7 +20,7 @@ SPEC.loader.exec_module(subject)
 
 
 WORKSPACE = Path(__file__).resolve().parents[3]
-DONOR = WORKSPACE / ""
+DONOR = WORKSPACE / "vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img"
 
 
 def _build_fit(root: Path, kernel: bytes, dtb: bytes) -> Path:

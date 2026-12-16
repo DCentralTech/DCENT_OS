@@ -248,6 +248,12 @@ impl<'d> I2cBus<'d> {
     /// * `addr` - 7-bit I2C device address
     /// * `data` - Bytes to write (typically register address + value)
     pub fn write(&mut self, addr: u8, data: &[u8]) -> Result<(), I2cError> {
+        if !crate::ds4432u_rail::write_address_allowed(addr) {
+            return Err(I2cError::WriteFailed {
+                addr,
+                detail: format!("I2C address 0x{addr:02x} is in the protected EEPROM deny range"),
+            });
+        }
         // XPSAFE-2 guard: refuse protected-register writes once enforcing. The
         // register code is the first payload byte (`[reg, value..]`); an empty
         // payload (bare-address probe) has no register and is never protected.
@@ -339,6 +345,12 @@ impl<'d> I2cBus<'d> {
         write_data: &[u8],
         read_len: usize,
     ) -> Result<Vec<u8>, I2cError> {
+        if !crate::ds4432u_rail::write_address_allowed(addr) {
+            return Err(I2cError::WriteReadFailed {
+                addr,
+                detail: format!("I2C address 0x{addr:02x} is in the protected EEPROM deny range"),
+            });
+        }
         let mut buf = vec![0u8; read_len];
         match self
             .driver
@@ -419,6 +431,9 @@ impl<'d> I2cBus<'d> {
     /// Sends just the address byte with write bit. If the device ACKs,
     /// it is present on the bus.
     pub fn probe(&mut self, addr: u8) -> bool {
+        if !crate::ds4432u_rail::write_address_allowed(addr) {
+            return false;
+        }
         // Write zero bytes — just the address to see if device ACKs
         self.driver.write(addr, &[], I2C_TIMEOUT_MS).is_ok()
     }

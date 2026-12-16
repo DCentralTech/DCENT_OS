@@ -35,7 +35,7 @@ pub struct BridgeConfig {
     pub telemetry_poll_idle_s: u64,
 
     /// Whether a usable external temperature is fed into the thermal PID via
-    /// the shared `room_temp_c10` atomic. Default `true`.
+    /// the shared ambient observation. Default `true`.
     #[serde(default = "default_feed_thermal")]
     pub feed_thermal: bool,
 }

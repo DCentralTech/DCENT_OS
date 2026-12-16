@@ -1,5 +1,7 @@
 {
   "statusBody": {
+    "mining_capable": true,
+    "mining_operation": { "consent": "covered", "interlock": "clear", "pool_configured": true, "hashing": true },
     "hashrate_ghs": 12000,
     "hashrate_5s_ghs": 12000,
     "accepted": 12,

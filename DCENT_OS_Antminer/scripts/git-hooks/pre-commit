@@ -17,6 +17,19 @@ if [ ! -f "$DCENTOS_DIR/scripts/ci_offline_gates.sh" ]; then
     exit 1
 fi
 
+# Heavy lock scoping (2026-10-11): the battery and the bounded api compile
+# honesty check serialize per CHECKOUT, not across the whole desk. The gate
+# run, its signing fixtures and this checkout's Cargo target dir all belong
+# to one tree, so mutual exclusion is keyed on the checkout's absolute path —
+# /tmp/dcent-heavy.<first 16 hex of sha256(checkout-root)>.lock — and every
+# consumer of the same checkout derives the identical path. Parallel lane
+# worktrees therefore hold disjoint locks and certify concurrently, while
+# two commits racing inside ONE checkout still exclude each other.
+# DCENT_HEAVY_LOCK overrides the derivation (diagnostics, operator pinning)
+# and is exported so the root delegation wrapper follows the same lock.
+DCENT_HEAVY_LOCK="${DCENT_HEAVY_LOCK:-/tmp/dcent-heavy.$(printf '%s' "$REPO_ROOT" | sha256sum | cut -c1-16).lock}"
+export DCENT_HEAVY_LOCK
+
 reject_staged_repo_hygiene_violations() {
     if [ -z "$STAGED_FILES" ]; then
         return 0
@@ -53,11 +66,30 @@ run_blocking_gates() {
                     repo_win="$REPO_ROOT"
                 fi
                 repo_wsl="$(MSYS_NO_PATHCONV=1 wsl.exe wslpath -a "$repo_win" | tr -d '\r')"
-                MSYS_NO_PATHCONV=1 wsl.exe -e bash -lc 'cd "$1" && flock --close /tmp/dcent-heavy.lock bash DCENT_OS_Antminer/scripts/ci_offline_gates.sh --blocking' _ "$repo_wsl"
+                MSYS_NO_PATHCONV=1 wsl.exe -e bash -lc 'cd "$1" && flock --close "/tmp/dcent-heavy.$(printf %s "$PWD" | sha256sum | cut -c1-16).lock" bash DCENT_OS_Antminer/scripts/ci_offline_gates.sh --blocking' _ "$repo_wsl"
                 return
             fi
             ;;
     esac
+
+    # Ubuntu desk host (since 2026-10-10): the blocking tier asserts
+    # root-owned fixtures and drops privileges to prove unprivileged
+    # refusals; it was only ever exercised as root (WSL era). An
+    # unprivileged committer delegates the gate run to the host wrapper,
+    # which elevates just that run (sudo -n), reuses the developer's
+    # toolchain and cargo cache, and hands root-created files back
+    # afterwards. DCENT_REPO pins the wrapper to THIS checkout so the
+    # delegation can never gate a different tree; the exported
+    # DCENT_HEAVY_LOCK carries the per-checkout lock across the boundary.
+    if [ "$(id -u)" -ne 0 ]; then
+        if [ -x "${HOME:-}/bin/dcent-gates-as-root" ]; then
+            echo "pre-commit: delegating blocking gates to ~/bin/dcent-gates-as-root (root run via sudo -n; heavy lock $DCENT_HEAVY_LOCK)." >&2
+            DCENT_REPO="$REPO_ROOT" "${HOME:-}/bin/dcent-gates-as-root" --blocking
+            return
+        fi
+        echo "pre-commit: NOTE - ~/bin/dcent-gates-as-root not found; running the blocking tier unprivileged." >&2
+        echo "pre-commit: NOTE - suites that assert root-owned fixtures will fail for privilege reasons alone on such a host." >&2
+    fi
 
     (
     while IFS= read -r name; do
@@ -66,12 +98,39 @@ run_blocking_gates() {
 $GIT_LOCAL_ENV
 EOF
     # Signing fixtures compile tiny production ELF images. Serialize them with
-    # the workspace's heavier Cargo jobs; children never acquire this lock.
-    flock --close /tmp/dcent-heavy.lock bash "$DCENTOS_DIR/scripts/ci_offline_gates.sh" --blocking
+    # this checkout's heavier Cargo jobs; children never acquire this lock.
+    flock --close "$DCENT_HEAVY_LOCK" bash "$DCENTOS_DIR/scripts/ci_offline_gates.sh" --blocking
     )
+}
+
+run_api_compile_honesty() {
+    #  / J2R blind-spot binding: the blocking tier deliberately runs no
+    # workspace build and the exact-cargo contracts execute only in the
+    # offline WORKFLOW — nothing local compiled dcentrald-api, and 53cc9e035
+    # shipped 7 compile errors through six green blocking runs. One bounded
+    # crate check (the api lib is an unconditional dep of every shipped
+    # daemon binary) closes the class at the ONLY layer that sees the real
+    # workspace: this hook. Default target dir; cold cache pays once.
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if command -v wsl.exe >/dev/null 2>&1; then
+                if command -v cygpath >/dev/null 2>&1; then
+                    repo_win="$(cygpath -w "$REPO_ROOT")"
+                else
+                    repo_win="$REPO_ROOT"
+                fi
+                repo_wsl="$(MSYS_NO_PATHCONV=1 wsl.exe wslpath -a "$repo_win" | tr -d '\r')"
+                MSYS_NO_PATHCONV=1 wsl.exe -e bash -lc 'cd "$1/DCENT_OS_Antminer/dcentrald" && cargo check --locked -p dcentrald-api --offline >/dev/null' _ "$repo_wsl"
+                return
+            fi
+            ;;
+    esac
+    (cd "$DCENTOS_DIR/dcentrald" && flock --close "$DCENT_HEAVY_LOCK" cargo check --locked -p dcentrald-api --offline >/dev/null)
 }
 
 echo "pre-commit: running DCENT_OS blocking offline gates..." >&2
 run_blocking_gates
+echo "pre-commit: dcentrald-api compile honesty..." >&2
+run_api_compile_honesty
 
 echo "pre-commit: fast gates passed." >&2

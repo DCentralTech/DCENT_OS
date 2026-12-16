@@ -11,6 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "DCENT_OS_Antminer/scripts"))
 assets = importlib.import_module("native_zynq_sd.assets")
+current_release = importlib.import_module("native_zynq_sd.current_release")
 TARGETS = importlib.import_module("native_zynq_sd.profiles").TARGETS
 
 HELPER = ROOT / (assets.OWN + "usr/libexec/dcentos/native-zynq-sd-storage.py")
@@ -27,7 +28,7 @@ def test_actual_source_plan_and_independent_storage_parser(target):
     ) == storage.expected_profile(target)
     assert plan["etc/dcentos/board_target"].content == (target + "\n").encode()
     config = assets.tomllib.loads(plan["etc/dcentrald.toml"].content.decode())
-    assert config["mining"]["enabled"] is False and config["pool"]["url"] == ""
+    assert config["mining"]["enabled"] is True and config["pool"]["url"] == ""
     assert config["api"]["http_port"] == 8080
     assert config["api"]["cgminer_bind_lan"] is True
     assert config["api"]["cgminer_lan_writes"] is False
@@ -73,6 +74,16 @@ def test_actual_source_plan_and_independent_storage_parser(target):
     }
 
 
+@pytest.mark.parametrize("target", ["am2-s17p", "am2-s17plus", "am2-t17", "am2-t17plus"])
+def test_compact_source_binds_exact_data_start_and_retains_board_uuid(target):
+    layout = current_release.compact_profile(target)
+    assert layout["image_bytes"] == 127_926_272
+    assert layout["partitions"] == ((2048, 67584, 0x0C), (69632, 49152, 0x83), (118784, 131072, 0x83))
+    observed = current_release.source_assets(ROOT, target, compact_128mb=True)
+    compact = storage.profile_from_bytes(observed["etc/dcentos/native-zynq-sd.json"].content)
+    assert compact == {**storage.expected_profile(target), "data_start_sector": 118784}
+
+
 @pytest.mark.parametrize(
     "mutation", ["mining_enabled", "pool", "model", "chip_count", "api", "cgminer", "lan_writes", "missing_writes"]
 )
@@ -80,7 +91,7 @@ def test_qualified_default_mutations_refuse(tmp_path, mutation):
     name = assets.CONFIGS + "dcentrald_s17pro_am2_baked_default.toml"
     text = (ROOT / name).read_text()
     old, new = {
-        "mining_enabled": ("[mining]\nenabled = false", "[mining]\nenabled = true"),
+        "mining_enabled": ("[mining]\nenabled = true", "[mining]\nenabled = false"),
         "pool": ('url = ""', 'url = "stratum+tcp://changed.example:3333"'),
         "model": ('model = "s17pro"', 'model = "t17"'),
         "chip_count": ("serial_chip_count = 48", "serial_chip_count = 65"),

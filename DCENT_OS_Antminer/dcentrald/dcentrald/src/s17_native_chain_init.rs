@@ -31,8 +31,9 @@ pub(super) async fn initialize_cold_chain(
     profile: &S17RuntimeProfile,
     chain: &mut ChainProfile,
     work_time: u32,
+    census_only: bool,
     shutdown: &CancellationToken,
-) -> Result<()> {
+) -> Result<u16> {
     let chips = s17_chips_per_chain(&profile.board_target).context("S17 chip count")?;
     let stride = s17_addr_interval(&profile.board_target).context("S17 address stride")?;
     let driver = Bm1397Driver::new();
@@ -60,13 +61,39 @@ pub(super) async fn initialize_cold_chain(
         let id = register_read(io, chip * stride, 0).await?;
         ensure!(id >> 16 == 0x1397, "S17 address verification failed");
     }
+    // Census law (first introduced by c4a32ef30, restored 2026-10-13 by the
+    // s17-journey lane after the R05 cold-chain move dropped it — the
+    // release-image binary therefore cannot publish the S17 firstlight
+    // census): fresh discovery and
+    // per-address ID verification are enough for census. Never send
+    // PLL/open-core/dummy work in this mode. The caller binds
+    // `census_only` to `firstlight_census::requested()`.
+    if census_only {
+        initialize_sensors(
+            io,
+            &mut chain.sensors,
+            matches!(profile.board_target.as_str(), "am2-s17plus" | "am2-t17plus"),
+        )
+        .await?;
+        ensure!(!shutdown.is_cancelled(), "S17 bringup cancelled");
+        return Ok(u16::from(chips));
+    }
     // Keep the positively observed ASIC/host baud. Clock and core
     // initialization do not rely on the unresolved fast-UART divider.
     register_write(io, None, 0x80, 0);
     register_write(io, None, 0x84, 0);
     register_write(io, None, 0x20, 1);
     register_write(io, None, 0x3c, 0x8000_8074);
-    register_write(io, None, 0x14, driver.ticket_mask(256));
+    // FIX-M01: engine default difficulty 256, adaptive-policy-resolvable
+    // (default OFF = byte-identical). s17_wire's WorkLedger ticket gate
+    // resolves the same env, so the wire mask and the software ticket
+    // validation target stay equal within a run.
+    register_write(
+        io,
+        None,
+        0x14,
+        driver.ticket_mask(s17_ticket_difficulty()),
+    );
     for mhz in
         dcentrald_common::bm1397_s17_bhb07601::pll_slow_ramp_mhz(u32::from(profile.frequency_mhz))
     {
@@ -118,5 +145,5 @@ pub(super) async fn initialize_cold_chain(
     )
     .await?;
     ensure!(!shutdown.is_cancelled(), "S17 bringup cancelled");
-    Ok(())
+    Ok(u16::from(chips))
 }

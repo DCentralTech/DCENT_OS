@@ -18,8 +18,9 @@ impl ChainResetIo for Reset {
     fn assert_all(&self) {
         self.0.set(self.0.get() & !7);
     }
-    fn release_slot(&self, slot: u8) {
+    fn release_slot(&self, slot: u8) -> Result<()> {
         self.0.set(self.0.get() | (1 << slot));
+        Ok(())
     }
 }
 
@@ -274,6 +275,7 @@ async fn prove_board(target: &str, chips: u8, stride: u8) {
             &profile,
             &mut chain_profile,
             1_887_436,
+            false,
             &CancellationToken::new(),
         )
         .await
@@ -324,6 +326,58 @@ async fn s17_native_t17plus_three_chains_init_and_independent_pool() {
 }
 
 #[tokio::test]
+async fn s17_native_census_mode_verifies_addresses_skips_pll_and_open_core() {
+    // The restored c4a32ef30 census law (re-dropped-since regression, pinned
+    // 2026-10-13 by the s17-journey lane): in census mode the cold chain
+    // stops after fresh discovery + per-address ID verification + sensor
+    // identity, returns the exact chip count for the census rows, and never
+    // sends PLL ramp, ticket mask, open-core register streams or dummy work.
+    let profile = S17RuntimeProfile::builtin("am2-s17p").unwrap();
+    let reset = Reset(Cell::new(0xa5a5_0010));
+    assert_chain_resets(&reset).unwrap();
+    let mut chain_profile = profile.chains[0].clone();
+    let mut io = Chain::new(48, 5, &chain_profile.sensors);
+    let measured = initialize_cold_chain(
+        &mut io,
+        &reset,
+        &profile,
+        &mut chain_profile,
+        1_887_436,
+        true,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(measured, 48, "census rows carry the fresh verified count");
+    assert_eq!(
+        io.assigned,
+        (0..48u8).map(|chip| chip * 5).collect::<Vec<_>>()
+    );
+    // sensor identity/init ran (the census keeps thermal observability)
+    for sensor in &chain_profile.sensors {
+        assert_eq!(sensor.model, 2);
+        assert_eq!(io.sensors[&(sensor.chip_address, 3)], 4);
+    }
+    // NO energizing-class writes in census mode
+    assert!(io.writes.is_empty(), "no dummy work in census mode");
+    assert!(
+        io.commands
+            .iter()
+            .all(|bytes| bytes[..2] != [0x51, 9] || bytes[3] != 0x3c),
+        "no open-core register stream in census mode"
+    );
+    for forbidden in [0x08u8, 0x14, 0x20, 0x70, 0x3c, 0x80, 0x84] {
+        assert!(
+            !io.commands
+                .iter()
+                .any(|bytes| bytes[..2] == [0x51, 9] && bytes[3] == forbidden),
+            "broadcast register 0x{forbidden:02x} programmed in census mode"
+        );
+    }
+    assert_eq!(io.work_time, 0, "work-time is a mining-mode concern");
+}
+
+#[tokio::test]
 async fn s17_native_cold_chain_refuses_fifo_and_pll_faults_before_work() {
     let profile = S17RuntimeProfile::builtin("am2-s17p").unwrap();
     for bad_fifo in [true, false] {
@@ -338,6 +392,7 @@ async fn s17_native_cold_chain_refuses_fifo_and_pll_faults_before_work() {
             &profile,
             &mut chain_profile,
             1_887_436,
+            false,
             &CancellationToken::new(),
         )
         .await

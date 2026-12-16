@@ -1,15 +1,19 @@
-//!  (2026-05-22) — QA §10 CI for `psu_hardware_variant` serde shape.
+//!  (2026-05-22) — QA §10 CI for `psu_hardware_variant` serde shape;
+//! LOKI-L1 (2026-11-05) — re-pinned for the TYPED variant.
 //!
-//! Source-parse pin for the new `Option<String>` field on
+//! Source-parse pin for the `Option<PsuHardwareVariant>` field on
 //! `config::PsuOverride`. Behavioral round-trip + skip-serializing-if-none
-//! contract is tested inline in `config.rs::tests` (see
-//! `psu_override_psu_hardware_variant_round_trip_loki` +
-//! `psu_override_none_fields_skip_serialization_byte_identical`); this
-//! file pins the source-text declaration so a regression that removes
-//! the `#[serde(default, skip_serializing_if = "Option::is_none")]`
-//! attribute is caught.
+//! contracts are tested inline in `config.rs::tests` (see
+//! `psu_override_psu_hardware_variant_round_trip_loki`,
+//! `psu_override_psu_hardware_variant_round_trip_stock_apw12`, the
+//! case-insensitive re-canonicalization pin, the unknown-string refusal, and
+//! the LOKI-L1 interlock refusal matrix); this file pins the source-text
+//! declaration so a regression that removes the
+//! `#[serde(default, skip_serializing_if = "Option::is_none")]`
+//! attribute or the typed enum is caught.
 //!
-//! Per QA §10.
+//! Per QA §10; LOKI-L1 (
+//! LOKI-SOFTWARE-MODE-AUDIT.md §5 Wave L1).
 
 const CONFIG_RS: &str = include_str!("../src/config.rs");
 
@@ -30,18 +34,33 @@ fn assert_serde_attr_precedes_field(field_decl: &str, expected_attr_fragment: &s
 
 #[test]
 fn psu_hardware_variant_field_declaration_is_correct() {
-    // The field must be `pub psu_hardware_variant: Option<String>` and
-    // carry the `skip_serializing_if = "Option::is_none"` attribute so
-    // existing units' TOML stays byte-identical when the operator never
-    // sets it.
+    // LOKI-L1: the field must be the TYPED `Option<PsuHardwareVariant>` (a
+    // chassis fact, not a display string) and still carry the
+    // `skip_serializing_if = "Option::is_none"` attribute so existing
+    // units' TOML stays byte-identical when the operator never sets it.
     assert!(
-        CONFIG_RS.contains("pub psu_hardware_variant: Option<String>"),
-        "psu_hardware_variant must be Option<String> (operator metadata only)"
+        CONFIG_RS.contains("pub psu_hardware_variant: Option<PsuHardwareVariant>"),
+        "psu_hardware_variant must be Option<PsuHardwareVariant> (LOKI-L1 typed chassis fact)"
     );
     assert_serde_attr_precedes_field(
-        "pub psu_hardware_variant: Option<String>",
+        "pub psu_hardware_variant: Option<PsuHardwareVariant>",
         "skip_serializing_if = \"Option::is_none\"",
     );
+}
+
+#[test]
+fn psu_hardware_variant_enum_declares_the_canonical_wire_strings() {
+    // The typed enum's serde renames MUST be the exact legacy wire strings
+    // (what the  wizard wrote and what lives in
+    // /etc/dcentos/psu_hardware_variant) — byte-identical TOML/JSON round
+    // trips for existing Loki-IN units.
+    for canonical in ["loki", "bare-apw3", "stock-apw12"] {
+        let rename_attr = format!("#[serde(rename = \"{canonical}\")]");
+        assert!(
+            CONFIG_RS.contains(&rename_attr),
+            "PsuHardwareVariant must keep the serde rename {canonical}"
+        );
+    }
 }
 
 #[test]
@@ -59,7 +78,7 @@ fn no_smbus_peer_field_declaration_is_correct() {
 
 #[test]
 fn psu_override_struct_documents_wave23_fields() {
-    // The new fields' doc-comments must cite EE-LOKI-001 /  so a
+    // The fields' doc-comments must cite EE-LOKI-001 /  so a
     // future reader can find the review trail.
     assert!(
         CONFIG_RS.contains("EE-LOKI-001"),

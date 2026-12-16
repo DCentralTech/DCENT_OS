@@ -1,0 +1,17 @@
+[pool]
+url = "stratum+tcp://pool.example.invalid:3333"
+worker = "fixture.s19j"
+
+[mining]
+enabled = true
+
+[power.psu_override]
+enabled = true
+model = "APW3"
+voltage_v = 12.0
+psu_hardware_variant = "loki"
+
+[mqtt]
+enabled = true
+broker = "mqtt://broker.example.invalid:1883"
+topic_prefix = "fixture/loki"

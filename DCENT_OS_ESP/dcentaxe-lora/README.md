@@ -1,5 +1,7 @@
 # dcentaxe-lora
 
+[Support DCENT_OS](https://d-central.tech/fund/)
+
 SX1262 LoRa driver + the lightweight **DCENT mesh** stack for the DCENT_axe board
 line. Every DCENT_axe board (BM1397 single → 6× Hex) carries an onboard SX1262 on
 its **own dedicated SPI bus** — never the BAP/J4 header — so a UART-mode BAP

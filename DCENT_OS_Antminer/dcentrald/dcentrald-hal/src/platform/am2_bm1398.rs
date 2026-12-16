@@ -54,6 +54,340 @@ pub trait Am2Bm1398Custody: Send + Sync + 'static {
     fn stop(&self) -> impl Future<Output = Result<(), String>> + Send;
 }
 
+// ---------------------------------------------------------------------------
+// HP-01 (2026-11-03, adversarial round 2, lane FIX-HP): graded health ladder
+//
+// Pre-HP-01 law: the 1 Hz health watcher latched `health_fault` and executed
+// `terminal_power_off` on the FIRST failed observation (one I2C NACK, one
+// flapping tach sample, one PIC heartbeat miss powered the unit OFF), and
+// `poll_nonce` ran the same fatal check before every FIFO read. Stock
+// evidence (the `Bitmain_SOC` engine in the exact S19 binaries,
+// ):
+// - its temp/fan protection loop runs at 1 Hz (`sleep(1)`, :7601) and only
+//   cuts hash power after the SAME protection condition holds for THREE
+//   consecutive iterations (`fatal_error_counter >= 3`, :7486-7513), the
+//   counter resetting the moment the condition clears;
+// - its softest fatal condition (no pool job) is only logged fatal after
+//   `diff.tv_sec > 120` (:7456-7466);
+// - sensor transport errors are retried forever, never fatal.
+//
+// SAFETY LAW (unchanged by this ladder): a MEASURED thermal cutoff cuts on
+// the first observation — stricter than stock's own three-strike counter for
+// the identical condition. Only transport/telemetry uncertainty and
+// single-observation cooling drift become non-fatal, and only until the
+// sustained window below elapses without a successful observation from that check.
+// ---------------------------------------------------------------------------
+
+/// Grading of one failed BM1398 health observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bm1398HealthFailureClass {
+    /// A decoded temperature at or above the configured cutoff, or an
+    /// already-terminal power fence. A real measurement of danger, not
+    /// transport uncertainty: cut on the FIRST observation (stock parity
+    /// would allow three; the pre-HP-01 behavior is retained here).
+    Immediate,
+    /// Cooling/custody drift: fan tach stopped, PWM readback changed,
+    /// board-control mode changed, fabric clock changed. Danger class —
+    /// cut after the stock three-consecutive-observation ladder
+    /// (`BM1398_HEALTH_DANGER_WINDOW` = 2 s from the first failure at the
+    /// 1 Hz watcher cadence, `fatal_error_counter >= 3` parity).
+    CoolingCustodyDrift,
+    /// Transport/telemetry uncertainty: I2C NACK, PIC heartbeat miss,
+    /// temperature decode or lock failures. No single observation proves
+    /// danger; stock never cuts on sensor transport errors at all. Our
+    /// fail-safe posture still cuts once the failure is SUSTAINED
+    /// (`BM1398_HEALTH_UNCERTAINTY_WINDOW` = 20 s: the same-platform
+    /// AM2 BM1362 heartbeat law of twenty consecutive 1 Hz terminal
+    /// failures, `AM2_BM1362_PIC_HEARTBEAT_MAX_FAILURES`, and 6x stricter
+    /// than stock's 120 s no-job fatal bar).
+    TelemetryUncertainty,
+}
+
+impl Bm1398HealthFailureClass {
+    /// Fail-safe class merge across a failure streak: the class with the
+    /// shortest window dominates, so a streak that began as uncertainty and
+    /// later observes cooling drift escalates immediately.
+    fn merge(self, other: Self) -> Self {
+        use Bm1398HealthFailureClass as C;
+        match (self, other) {
+            (C::Immediate, _) | (_, C::Immediate) => C::Immediate,
+            (C::CoolingCustodyDrift, _) | (_, C::CoolingCustodyDrift) => C::CoolingCustodyDrift,
+            (C::TelemetryUncertainty, C::TelemetryUncertainty) => C::TelemetryUncertainty,
+        }
+    }
+    fn sustained_window(self) -> Option<Duration> {
+        match self {
+            Self::Immediate => None,
+            Self::CoolingCustodyDrift => Some(BM1398_HEALTH_DANGER_WINDOW),
+            Self::TelemetryUncertainty => Some(BM1398_HEALTH_UNCERTAINTY_WINDOW),
+        }
+    }
+}
+
+/// Stock three-strike parity for the danger ladder: the third consecutive
+/// failing 1 Hz observation (`fatal_error_counter >= 3`,
+/// driver-btm-soc.c:7492) lands 2 s after the first.
+pub const BM1398_HEALTH_DANGER_WINDOW: Duration = Duration::from_secs(2);
+/// Sustained-failure window for telemetry uncertainty. Same-platform family
+/// law: twenty consecutive 1 Hz PIC-heartbeat failures are terminal
+/// (`AM2_BM1362_PIC_HEARTBEAT_MAX_FAILURES` = 20, serial_mining.rs); stock's
+/// softest fatal bar is 120 s (`driver-btm-soc.c:7456-7466`) — 20 s is 6x
+/// stricter. A single NACK, heartbeat miss or decode failure NEVER reaches
+/// this window (a success from the same check resets the streak).
+pub const BM1398_HEALTH_UNCERTAINTY_WINDOW: Duration = Duration::from_secs(20);
+/// A streak requires a confirming second observation before any sustained
+/// window may fire, so one stale observation followed by checker silence
+/// cannot cut alone (a hung checker is the safety watchdog's failure to
+/// own, not the health ladder's).
+pub const BM1398_HEALTH_MIN_CONFIRMING_STRIKES: u32 = 2;
+/// Inline supervision budget on the nonce/work hot path: full custody
+/// samples run at most every 250 ms from `poll_nonce` and the runtime work
+/// actions (the 1 Hz watcher remains the primary supervisor; the
+/// latched-fault fast path still runs on every call). The pre-HP-01 code
+/// re-ran the full custody check before every FIFO read — up to ~64,000x/s
+/// in drain bursts (HP-01 evidence, s19_bm1398_native_mining.rs:1715-1718).
+pub const BM1398_HEALTH_INLINE_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Classify a BM1398 health error message against its producer's stable
+/// needle. The producers live in `s19_bm1398_native_mining.rs`
+/// (`Custody::sample_health` ensure!/map_err strings) and this file's
+/// watcher (`"periodic PIC heartbeat failed"`); the mapping is pinned by
+/// unit test on both sides.
+pub fn classify_bm1398_health_error(message: &str) -> Bm1398HealthFailureClass {
+    // "thermal cutoff" — Custody: "{label} slot {slot} thermal cutoff: ..."
+    // "terminal" — Custody: "{label} terminal power cut" (the fence is
+    // already asserted; power is already off and checks must keep failing).
+    if message.contains("thermal cutoff") || message.contains("terminal") {
+        Bm1398HealthFailureClass::Immediate
+    } else if message.contains("fan stopped")
+        || message.contains("PWM readback")
+        || message.contains("board mode")
+        || message.contains("FCLK0")
+    {
+        Bm1398HealthFailureClass::CoolingCustodyDrift
+    } else {
+        Bm1398HealthFailureClass::TelemetryUncertainty
+    }
+}
+
+/// Verdict of one ladder observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bm1398HealthVerdict {
+    /// Healthy (or streak just reset by a success).
+    Healthy,
+    /// Failure streak active, still inside the sustained window: log +
+    /// count, never cut (HP-01: single transients are non-fatal).
+    Sustaining,
+    /// Sustained (or immediate-class) failure: cut power.
+    Cut,
+}
+
+/// Pure, clock-injected consecutive-failure state machine (HP-01). The
+/// ladder is wall-clock window based, NOT strike-count based, so it is
+/// frequency-independent. Observations of one health check feed its own
+/// streak without accelerating the cut by observing faster. A successful
+/// observation of that check clears the streak. A `Cut` verdict is terminal
+/// for the owning run regardless of which check reached it.
+#[derive(Debug, Default)]
+pub struct Bm1398HealthLadder {
+    strikes: u32,
+    first_failure: Option<Instant>,
+    class: Option<Bm1398HealthFailureClass>,
+}
+
+impl Bm1398HealthLadder {
+    pub const fn new() -> Self {
+        Self {
+            strikes: 0,
+            first_failure: None,
+            class: None,
+        }
+    }
+
+    pub fn strikes(&self) -> u32 {
+        self.strikes
+    }
+
+    /// Hysteresis: one successful observation dissolves the whole streak.
+    pub fn observe_success(&mut self) {
+        self.strikes = 0;
+        self.first_failure = None;
+        self.class = None;
+    }
+
+    pub fn observe_failure(
+        &mut self,
+        class: Bm1398HealthFailureClass,
+        now: Instant,
+    ) -> Bm1398HealthVerdict {
+        self.class = Some(match self.class {
+            Some(existing) => existing.merge(class),
+            None => class,
+        });
+        if self.first_failure.is_none() {
+            self.first_failure = Some(now);
+        }
+        self.strikes = self.strikes.saturating_add(1);
+        self.verdict(now)
+    }
+
+    /// Current verdict for the recorded streak at `now` (windows are
+    /// evaluated against the streak's first failure, so elapsed wall time
+    /// with no successful observation counts even if observations pause).
+    pub fn verdict(&self, now: Instant) -> Bm1398HealthVerdict {
+        let Some(class) = self.class else {
+            return Bm1398HealthVerdict::Healthy;
+        };
+        let Some(first) = self.first_failure else {
+            return Bm1398HealthVerdict::Healthy;
+        };
+        match class {
+            Bm1398HealthFailureClass::Immediate => Bm1398HealthVerdict::Cut,
+            _ => {
+                if self.strikes < BM1398_HEALTH_MIN_CONFIRMING_STRIKES {
+                    return Bm1398HealthVerdict::Sustaining;
+                }
+                match now.saturating_duration_since(first) >= class.sustained_window().expect(
+                    "only the Immediate class has no sustained window and it returns early",
+                ) {
+                    true => Bm1398HealthVerdict::Cut,
+                    false => Bm1398HealthVerdict::Sustaining,
+                }
+            }
+        }
+    }
+}
+
+/// Record a failure in its check's ladder and latch the first terminal fault.
+fn bm1398_health_record_failure(
+    ladder: &Mutex<Bm1398HealthLadder>,
+    fault: &Mutex<Option<String>>,
+    error: &str,
+    now: Instant,
+) -> Bm1398HealthVerdict {
+    let mut ladder = ladder.lock().unwrap_or_else(|e| e.into_inner());
+    let class = classify_bm1398_health_error(error);
+    let verdict = ladder.observe_failure(class, now);
+    let strikes = ladder.strikes();
+    match verdict {
+        Bm1398HealthVerdict::Cut => {
+            let mut fault = fault.lock().unwrap_or_else(|e| e.into_inner());
+            if fault.is_none() {
+                *fault = Some(error.to_owned());
+            }
+            tracing::error!(
+                %error, ?class, strikes,
+                "BM1398 health ladder CUT: sustained failure (or immediate-class danger) executes the checked terminal power cut"
+            );
+        }
+        Bm1398HealthVerdict::Sustaining => {
+            if strikes <= 1 {
+                tracing::warn!(
+                    %error, ?class,
+                    "BM1398 health observation failed; graded transient — logged and counted, NOT cut (HP-01 ladder)"
+                );
+            } else {
+                tracing::debug!(
+                    %error, ?class, strikes,
+                    "BM1398 health failure streak sustaining inside its window"
+                );
+            }
+        }
+        Bm1398HealthVerdict::Healthy => {}
+    }
+    verdict
+}
+
+/// Record one successful health observation (hysteresis reset).
+fn bm1398_health_record_success(ladder: &Mutex<Bm1398HealthLadder>) {
+    ladder
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe_success();
+}
+
+#[derive(Clone, Copy)]
+enum Bm1398HealthCheck {
+    Custody,
+    PeriodicPic,
+}
+
+#[derive(Default)]
+struct Bm1398HealthLadders {
+    custody: Mutex<Bm1398HealthLadder>,
+    periodic_pic: Mutex<Bm1398HealthLadder>,
+}
+
+impl Bm1398HealthLadders {
+    fn observe(
+        &self,
+        check: Bm1398HealthCheck,
+        fault: &Mutex<Option<String>>,
+        result: &Result<(), String>,
+        now: Instant,
+    ) -> Bm1398HealthVerdict {
+        let ladder = match check {
+            Bm1398HealthCheck::Custody => &self.custody,
+            Bm1398HealthCheck::PeriodicPic => &self.periodic_pic,
+        };
+        match result {
+            Ok(()) => {
+                bm1398_health_record_success(ladder);
+                Bm1398HealthVerdict::Healthy
+            }
+            Err(error) => bm1398_health_record_failure(ladder, fault, error, now),
+        }
+    }
+}
+
+/// Claim one inline full-custody sample slot for the nonce/work hot path;
+/// false while the last claim is younger than
+/// [`BM1398_HEALTH_INLINE_MIN_INTERVAL`].
+fn bm1398_claim_inline_health_sample(last_sample: &Mutex<Option<Instant>>) -> bool {
+    let mut last = last_sample.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if last.is_some_and(|at| now.duration_since(at) < BM1398_HEALTH_INLINE_MIN_INTERVAL) {
+        false
+    } else {
+        *last = Some(now);
+        true
+    }
+}
+
+/// One framed PIC heartbeat per registered chain in the 1 Hz watcher.
+async fn bm1398_watcher_heartbeat_tick(
+    i2c: &I2cServiceHandle,
+    pic: &Nbp1901PicService,
+    chains: &[u8],
+) -> std::result::Result<(), String> {
+    for chain in chains {
+        let reply = execute_framed(
+            i2c,
+            pic,
+            &Bm1398FramedExchange {
+                endpoint: Bm1398FramedEndpoint::Pic { chain: *chain },
+                request: vec![0x55, 0xaa, 4, 0x16, 0, 0x1a],
+                response_bytes: 6,
+            },
+        )
+        .await?;
+        if reply[1] != 0x16 || reply[2] != 1 {
+            return Err("periodic PIC heartbeat failed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Custody-sample half of the watcher tick (HP-01 test seam: drivable in
+/// default-feature unit tests without the framed-PIC sim fixtures; the
+/// daemon's sim-hal adapter-pool suite exercises the full tick including
+/// the per-chain heartbeats).
+async fn bm1398_watcher_custody_tick<C: Am2Bm1398Custody>(
+    custody: &C,
+) -> std::result::Result<(), String> {
+    custody.check_health().await
+}
+
 pub struct Am2Bm1398ChainIo {
     pub commands: Arc<dyn Bm1397PlusChainBackend>,
     /// Must be the existing owner's handle opened for the observed fabric ABI.
@@ -72,6 +406,7 @@ pub enum Am2Bm1398BoardKind {
     Nbt1903,
     Bhb28611,
     Bhb28701,
+    Bhb28501,
 }
 
 impl Am2Bm1398BoardKind {
@@ -82,6 +417,7 @@ impl Am2Bm1398BoardKind {
             "am2-t19" => Ok(Self::Nbt1903),
             "am2-s19a" => Ok(Self::Bhb28611),
             "am2-s19plus" => Ok(Self::Bhb28701),
+            "am2-s19apro" => Ok(Self::Bhb28501),
             other => Err(format!(
                 "board target {other:?} has no BM1398 native family carrier"
             )),
@@ -95,6 +431,7 @@ impl Am2Bm1398BoardKind {
             Self::Nbt1903 => "am2-t19",
             Self::Bhb28611 => "am2-s19a",
             Self::Bhb28701 => "am2-s19plus",
+            Self::Bhb28501 => "am2-s19apro",
         }
     }
 
@@ -105,6 +442,7 @@ impl Am2Bm1398BoardKind {
             Self::Nbt1903 => "NBT1903",
             Self::Bhb28611 => "BHB28611",
             Self::Bhb28701 => "BHB28701",
+            Self::Bhb28501 => "BHB28501",
         }
     }
 
@@ -114,6 +452,7 @@ impl Am2Bm1398BoardKind {
             Self::Nbs1902 | Self::Nbt1903 => 76,
             Self::Bhb28611 => 72,
             Self::Bhb28701 => 80,
+            Self::Bhb28501 => 100,
         }
     }
 }
@@ -260,6 +599,12 @@ pub struct Am2Bm1398Io<C: Am2Bm1398Custody> {
     board: Am2Bm1398BoardKind,
     heartbeat_chains: Arc<Mutex<Vec<u8>>>,
     health_fault: Arc<Mutex<Option<String>>>,
+    /// Custody samples share one ladder. Periodic PIC keeps its own streak
+    /// because inline custody never checks the heartbeat acknowledgment.
+    health_ladders: Arc<Bm1398HealthLadders>,
+    /// HP-01: timestamp of the last full inline custody sample claimed by
+    /// the nonce/work hot path (`BM1398_HEALTH_INLINE_MIN_INTERVAL`).
+    health_last_sample: Arc<Mutex<Option<Instant>>>,
     cancel: CancellationToken,
     watcher: Option<JoinHandle<Result<(), String>>>,
     configured: BTreeMap<u8, usize>,
@@ -330,6 +675,8 @@ impl<C: Am2Bm1398Custody> Am2Bm1398Io<C> {
             board,
             heartbeat_chains: Arc::new(Mutex::new(vec![])),
             health_fault: Arc::new(Mutex::new(None)),
+            health_ladders: Arc::new(Bm1398HealthLadders::default()),
+            health_last_sample: Arc::new(Mutex::new(None)),
             cancel: CancellationToken::new(),
             watcher: None,
             configured: BTreeMap::new(),
@@ -343,16 +690,54 @@ impl<C: Am2Bm1398Custody> Am2Bm1398Io<C> {
             .ok_or_else(|| format!("chain slot {chain} is not owned"))
     }
 
+    /// HP-01 graded health gate. Latched terminal faults re-throw immediately
+    /// (fast path, every call). A full custody sample runs at most every
+    /// [`BM1398_HEALTH_INLINE_MIN_INTERVAL`] on this path; between samples
+    /// the last graded verdict stands. A failing sample feeds the shared custody
+    /// ladder: single/short transient observations log + count and return
+    /// `Ok(())` (never fatal — HP-01), while a ladder `Cut` (immediate-class
+    /// danger, or failure sustained past its window) returns `Err` so the
+    /// caller's existing law (executor `cut_power_and_stop`, mining-loop
+    /// teardown with the checked terminal power cut) fires unchanged.
     async fn check_health(&self) -> Result<(), String> {
+        self.graded_health_sample(false).await
+    }
+
+    /// Unthrottled graded health observation for the 2 s publish tick
+    /// (HP-01): same ladder, no inline budget.
+    pub async fn supervised_health_check(&self) -> Result<(), String> {
+        self.graded_health_sample(true).await
+    }
+
+    async fn graded_health_sample(&self, fresh: bool) -> Result<(), String> {
+        // Latched terminal fault: re-throw unchanged (fast path, every call).
         if let Some(fault) = self
             .health_fault
             .lock()
-            .map_err(|_| "health lock poisoned")?
+            .map_err(|_| "health lock poisoned".to_string())?
             .clone()
         {
             return Err(fault);
         }
-        self.custody.check_health().await
+        if !fresh && !self.claim_inline_health_sample() {
+            return Ok(());
+        }
+        let result = self.custody.check_health().await;
+        match self.health_ladders.observe(
+            Bm1398HealthCheck::Custody,
+            &self.health_fault,
+            &result,
+            Instant::now(),
+        ) {
+            Bm1398HealthVerdict::Cut => result,
+            _ => Ok(()),
+        }
+    }
+
+    /// Claim one inline full-custody sample slot; false when the last
+    /// inline sample is younger than [`BM1398_HEALTH_INLINE_MIN_INTERVAL`].
+    fn claim_inline_health_sample(&self) -> bool {
+        bm1398_claim_inline_health_sample(&self.health_last_sample)
     }
 
     fn start_watcher(&mut self) {
@@ -361,41 +746,49 @@ impl<C: Am2Bm1398Custody> Am2Bm1398Io<C> {
         let custody = self.custody.clone();
         let chains = self.heartbeat_chains.clone();
         let fault = self.health_fault.clone();
+        let ladders = self.health_ladders.clone();
         let cancel = self.cancel.clone();
         self.watcher = Some(tokio::spawn(async move {
+            // Each check uses its own consecutive-failure window. Either
+            // terminal verdict reaches the checked power cut below.
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                 }
-                let result = async {
-                    custody.check_health().await?;
-                    let current = chains
-                        .lock()
-                        .map_err(|_| "PIC schedule lock poisoned")?
-                        .clone();
-                    for chain in current {
-                        let reply = execute_framed(
-                            &i2c,
-                            &pic,
-                            &Bm1398FramedExchange {
-                                endpoint: Bm1398FramedEndpoint::Pic { chain },
-                                request: vec![0x55, 0xaa, 4, 0x16, 0, 0x1a],
-                                response_bytes: 6,
-                            },
-                        )
-                        .await?;
-                        if reply[1] != 0x16 || reply[2] != 1 {
-                            return Err("periodic PIC heartbeat failed".into());
+                let current = match chains.lock() {
+                    Ok(current) => current.clone(),
+                    Err(_) => {
+                        if ladders.observe(
+                            Bm1398HealthCheck::PeriodicPic,
+                            &fault,
+                            &Err("PIC schedule lock poisoned".into()),
+                            Instant::now(),
+                        ) == Bm1398HealthVerdict::Cut
+                        {
+                            break;
                         }
+                        continue;
                     }
-                    Ok::<(), String>(())
+                };
+                let custody_sample = bm1398_watcher_custody_tick(custody.as_ref()).await;
+                match ladders.observe(
+                    Bm1398HealthCheck::Custody,
+                    &fault,
+                    &custody_sample,
+                    Instant::now(),
+                ) {
+                    Bm1398HealthVerdict::Cut => break,
+                    Bm1398HealthVerdict::Sustaining | Bm1398HealthVerdict::Healthy => {}
                 }
-                .await;
-                if let Err(error) = result {
-                    if let Ok(mut state) = fault.lock() {
-                        *state = Some(error);
-                    }
+                let heartbeat = bm1398_watcher_heartbeat_tick(&i2c, &pic, &current).await;
+                if ladders.observe(
+                    Bm1398HealthCheck::PeriodicPic,
+                    &fault,
+                    &heartbeat,
+                    Instant::now(),
+                ) == Bm1398HealthVerdict::Cut
+                {
                     break;
                 }
             }
@@ -408,6 +801,10 @@ impl<C: Am2Bm1398Custody> Am2Bm1398Io<C> {
 
     /// Poll the very same owned WORK_RX FIFO used for dispatch. The caller's
     /// BM1398 dispatcher validates work-id/midstate attribution and shares.
+    /// HP-01: the pre-read health gate is graded and throttled to
+    /// [`BM1398_HEALTH_INLINE_MIN_INTERVAL`] — one transient observation no
+    /// longer kills the loop, and the hot path no longer re-samples custody
+    /// before every read; only a latched or ladder-Cut fault errors.
     pub async fn poll_nonce(&self, chain: u8) -> Result<Option<(u32, u32)>, String> {
         if !self.configured.contains_key(&chain) {
             return Err("chain work codec is not configured".into());
@@ -982,5 +1379,472 @@ mod tests {
             assert!(assigned_chip_address(&body).is_err());
         }
         assert!(assigned_chip_address(&[0x13, 0x97, 0x18, 0, 0, 0, 6]).is_err());
+    }
+
+    // -----------------------------------------------------------------
+    // HP-01 (2026-11-03): graded health ladder policy + wiring pins.
+    // -----------------------------------------------------------------
+
+    fn hz_failures(
+        ladder: &mut Bm1398HealthLadder,
+        class: Bm1398HealthFailureClass,
+        seconds: u64,
+    ) -> Vec<Bm1398HealthVerdict> {
+        let start = Instant::now();
+        (0..seconds)
+            .map(|tick| {
+                ladder.observe_failure(class, start + Duration::from_secs(tick))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hp01_ladder_single_transient_and_alternating_failures_never_cut() {
+        // One failed observation of every graded class is non-fatal, and a
+        // failure interleaved with successes can never accumulate a streak.
+        let mut ladder = Bm1398HealthLadder::new();
+        let now = Instant::now();
+        for class in [
+            Bm1398HealthFailureClass::CoolingCustodyDrift,
+            Bm1398HealthFailureClass::TelemetryUncertainty,
+        ] {
+            assert_eq!(
+                ladder.observe_failure(class, now),
+                Bm1398HealthVerdict::Sustaining
+            );
+            ladder.observe_success();
+            assert_eq!(ladder.strikes(), 0);
+        }
+        for _ in 0..120 {
+            assert_eq!(
+                ladder.observe_failure(Bm1398HealthFailureClass::TelemetryUncertainty, now),
+                Bm1398HealthVerdict::Sustaining
+            );
+            ladder.observe_success();
+        }
+        assert_eq!(ladder.verdict(now), Bm1398HealthVerdict::Healthy);
+    }
+
+    #[test]
+    fn hp01_ladder_measured_danger_cuts_on_first_observation() {
+        // SAFETY LAW: a measured thermal cutoff (and an already-asserted
+        // terminal power fence) keeps the pre-HP-01 single-strike cut.
+        let mut ladder = Bm1398HealthLadder::new();
+        assert_eq!(
+            ladder.observe_failure(Bm1398HealthFailureClass::Immediate, Instant::now()),
+            Bm1398HealthVerdict::Cut
+        );
+    }
+
+    #[test]
+    fn hp01_ladder_cooling_drift_cuts_at_stock_three_strike_parity() {
+        // Stock evidence: fatal_error_counter >= 3 in the 1 Hz protection
+        // loop (driver-btm-soc.c:7486-7513, sleep(1) at :7601) — the third
+        // consecutive failing observation cuts, 2 s after the first.
+        let mut ladder = Bm1398HealthLadder::new();
+        let verdicts =
+            hz_failures(&mut ladder, Bm1398HealthFailureClass::CoolingCustodyDrift, 3);
+        assert_eq!(
+            verdicts,
+            vec![
+                Bm1398HealthVerdict::Sustaining,
+                Bm1398HealthVerdict::Sustaining,
+                Bm1398HealthVerdict::Cut,
+            ]
+        );
+    }
+
+    #[test]
+    fn hp01_ladder_uncertainty_cuts_only_after_the_sustained_window() {
+        // 1 Hz telemetry failures (I2C NACK / heartbeat miss class): no cut
+        // through 19 s of sustained failure; the observation whose streak
+        // age reaches BM1398_HEALTH_UNCERTAINTY_WINDOW (20 s) cuts.
+        let mut ladder = Bm1398HealthLadder::new();
+        let verdicts =
+            hz_failures(&mut ladder, Bm1398HealthFailureClass::TelemetryUncertainty, 21);
+        assert!(verdicts[..20].iter().all(|v| *v == Bm1398HealthVerdict::Sustaining));
+        assert_eq!(verdicts[20], Bm1398HealthVerdict::Cut);
+    }
+
+    #[test]
+    fn hp01_ladder_is_wall_clock_not_strike_count() {
+        // Frequency independence + fail-safe elapsed-time semantics: two
+        // observations 25 s apart with no success between them already
+        // prove 25 s of unsupervised operation — the second observation
+        // cuts. Conversely a fast feeder cannot outrun the window.
+        let mut ladder = Bm1398HealthLadder::new();
+        let start = Instant::now();
+        assert_eq!(
+            ladder.observe_failure(Bm1398HealthFailureClass::TelemetryUncertainty, start),
+            Bm1398HealthVerdict::Sustaining
+        );
+        for millis in [50, 100, 150, 200, 250] {
+            assert_eq!(
+                ladder.observe_failure(
+                    Bm1398HealthFailureClass::TelemetryUncertainty,
+                    start + Duration::from_millis(millis)
+                ),
+                Bm1398HealthVerdict::Sustaining,
+                "a 250 ms inline feeder must not accelerate the 20 s window"
+            );
+        }
+        assert_eq!(
+            ladder.observe_failure(
+                Bm1398HealthFailureClass::TelemetryUncertainty,
+                start + Duration::from_secs(25)
+            ),
+            Bm1398HealthVerdict::Cut
+        );
+    }
+
+    #[test]
+    fn hp01_ladder_escalates_when_a_streak_drifts_to_a_severer_class() {
+        // A streak graded as uncertainty that later observes cooling drift
+        // escalates immediately under the drift's shorter (stock 3-strike)
+        // window — the severest class of the streak dominates.
+        let mut ladder = Bm1398HealthLadder::new();
+        let start = Instant::now();
+        for tick in 0..4 {
+            ladder.observe_failure(
+                Bm1398HealthFailureClass::TelemetryUncertainty,
+                start + Duration::from_secs(tick),
+            );
+        }
+        assert_eq!(
+            ladder.observe_failure(
+                Bm1398HealthFailureClass::CoolingCustodyDrift,
+                start + Duration::from_secs(4) + Duration::from_millis(500)
+            ),
+            Bm1398HealthVerdict::Cut
+        );
+    }
+
+    #[test]
+    fn hp01_classifier_maps_every_custody_producer_message() {
+        use Bm1398HealthFailureClass as C;
+        // Exact producer strings from Custody::sample_health
+        // (s19_bm1398_native_mining.rs) and this file's watcher.
+        let immediate = [
+            "NBP1901 slot 2 thermal cutoff: 91.5 C",
+            "NBP1901 terminal power cut",
+            "outer fixture terminal",
+        ];
+        let cooling = [
+            "NBP1901 fan stopped",
+            "NBP1901 PWM readback changed",
+            "NBP1901 stock board mode or two-PWM fan selection changed",
+            "BM1398 FCLK0 changed during custody",
+        ];
+        let uncertainty = [
+            "injected PIC NACK",
+            "periodic PIC heartbeat failed",
+            "fabric observation lock poisoned",
+            "power lock poisoned",
+            "NBP1901 shutdown requested",
+        ];
+        for message in immediate {
+            assert_eq!(classify_bm1398_health_error(message), C::Immediate, "{message}");
+        }
+        for message in cooling {
+            assert_eq!(
+                classify_bm1398_health_error(message),
+                C::CoolingCustodyDrift,
+                "{message}"
+            );
+        }
+        for message in uncertainty {
+            assert_eq!(
+                classify_bm1398_health_error(message),
+                C::TelemetryUncertainty,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn hp01_inline_sample_budget_throttles_the_hot_path() {
+        let last_sample = Mutex::new(None);
+        assert!(bm1398_claim_inline_health_sample(&last_sample));
+        for _ in 0..64 {
+            // The nonce/work hot path re-checks at most every
+            // BM1398_HEALTH_INLINE_MIN_INTERVAL; bursts inside the budget
+            // reuse the last graded verdict.
+            assert!(!bm1398_claim_inline_health_sample(&last_sample));
+        }
+        // Expire the budget by back-dating the last claim.
+        *last_sample.lock().unwrap() = Instant::now()
+            .checked_sub(BM1398_HEALTH_INLINE_MIN_INTERVAL + Duration::from_millis(1))
+            .or_else(|| Instant::now().checked_sub(Duration::from_secs(1)));
+        assert!(bm1398_claim_inline_health_sample(&last_sample));
+    }
+
+    /// Programmable custody fixture for watcher-tick drives: fails exactly
+    /// once (the HP-01 single transient) at observation `fail_once_at`
+    /// (1-based), healthy on every other observation.
+    struct WatcherCustodyFixture {
+        observations: std::sync::atomic::AtomicUsize,
+        fail_once_at: usize,
+        error: String,
+    }
+    impl WatcherCustodyFixture {
+        fn failing_once_at(observation: usize, error: &str) -> Self {
+            Self {
+                observations: std::sync::atomic::AtomicUsize::new(0),
+                fail_once_at: observation,
+                error: error.to_owned(),
+            }
+        }
+    }
+    impl Am2Bm1398Custody for WatcherCustodyFixture {
+        async fn start(&self, _: &[u8]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        async fn check_health(&self) -> std::result::Result<(), String> {
+            let seen = self
+                .observations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if seen == self.fail_once_at {
+                Err(self.error.clone())
+            } else {
+                Ok(())
+            }
+        }
+        async fn hash_power(&self, _: bool) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        async fn terminal_power_off(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        async fn chain_reset(&self, _: u8, _: bool) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn hp01_watcher_tick_single_transient_never_latches_or_cuts() {
+        // One failed observation (the exact HP-01 transient: a single I2C
+        // NACK inside the 12-sensor temperature round) is logged + counted
+        // and dissolved by the next success: no latch, no power cut.
+        let custody = WatcherCustodyFixture::failing_once_at(1, "injected PIC NACK");
+        let ladder = Mutex::new(Bm1398HealthLadder::new());
+        let fault = Mutex::new(None);
+        let tick = bm1398_watcher_custody_tick(&custody).await;
+        assert!(tick.is_err(), "the failing observation is still an error");
+        assert_eq!(
+            bm1398_health_record_failure(&ladder, &fault, "injected PIC NACK", Instant::now()),
+            Bm1398HealthVerdict::Sustaining
+        );
+        assert!(fault.lock().unwrap().is_none(), "no latch on a transient");
+        // Next tick is healthy (fixture fails only once): streak resets.
+        bm1398_watcher_custody_tick(&custody).await.unwrap();
+        bm1398_health_record_success(&ladder);
+        assert_eq!(ladder.lock().unwrap().strikes(), 0);
+    }
+
+    #[tokio::test]
+    async fn hp01_watcher_tick_sustained_failure_latches_and_cuts() {
+        // Pre-seeded 25 s uncertainty streak (the in-family
+        // twenty-consecutive-failure law): the next failed observation
+        // latches the fault and returns Cut — the watcher then executes the
+        // unchanged terminal_power_off path.
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(25))
+            .expect("monotonic clock is older than 25 s");
+        let mut seeded = Bm1398HealthLadder::new();
+        for tick in 0..25 {
+            seeded.observe_failure(Bm1398HealthFailureClass::TelemetryUncertainty, old + Duration::from_secs(tick));
+        }
+        let ladder = Mutex::new(seeded);
+        let fault = Mutex::new(None);
+        assert_eq!(
+            bm1398_health_record_failure(&ladder, &fault, "injected PIC NACK", Instant::now()),
+            Bm1398HealthVerdict::Cut
+        );
+        assert_eq!(
+            fault.lock().unwrap().as_deref(),
+            Some("injected PIC NACK"),
+            "the ladder cut latches the triggering error for every checker"
+        );
+        // A latched fault then re-throws through the record path forever.
+        assert_eq!(
+            bm1398_health_record_failure(&ladder, &fault, "injected PIC NACK", Instant::now()),
+            Bm1398HealthVerdict::Cut
+        );
+    }
+
+    #[tokio::test]
+    async fn hp01_watcher_tick_sustained_cooling_drift_cuts_at_stock_parity() {
+        // Pre-seeded 3 s cooling-drift streak (fan stopped): cuts — the
+        // stock fatal_error_counter >= 3 ladder is not weakened.
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(3))
+            .expect("monotonic clock is older than 3 s");
+        let mut seeded = Bm1398HealthLadder::new();
+        seeded.observe_failure(Bm1398HealthFailureClass::CoolingCustodyDrift, old);
+        seeded.observe_failure(Bm1398HealthFailureClass::CoolingCustodyDrift, old + Duration::from_secs(1));
+        let ladder = Mutex::new(seeded);
+        let fault = Mutex::new(None);
+        assert_eq!(
+            bm1398_health_record_failure(&ladder, &fault, "NBP1901 fan stopped", Instant::now()),
+            Bm1398HealthVerdict::Cut
+        );
+    }
+
+    #[tokio::test]
+    async fn hp01_watcher_tick_measured_thermal_cutoff_cuts_immediately() {
+        let ladder = Mutex::new(Bm1398HealthLadder::new());
+        let fault = Mutex::new(None);
+        assert_eq!(
+            bm1398_health_record_failure(
+                &ladder,
+                &fault,
+                "NBP1901 slot 0 thermal cutoff: 95 C",
+                Instant::now(),
+            ),
+            Bm1398HealthVerdict::Cut
+        );
+        assert!(fault.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn sustained_periodic_pic_failure_survives_healthy_inline_custody() {
+        let started = Instant::now();
+        let ladders = Bm1398HealthLadders::default();
+        let fault = Mutex::new(None);
+        let missing = Err("periodic PIC heartbeat failed".into());
+        for elapsed in 0..20 {
+            let tick = started + Duration::from_secs(elapsed);
+            assert_eq!(
+                ladders.observe(Bm1398HealthCheck::PeriodicPic, &fault, &missing, tick),
+                Bm1398HealthVerdict::Sustaining,
+            );
+            for quarter in 1..=3 {
+                assert_eq!(
+                    ladders.observe(
+                        Bm1398HealthCheck::Custody,
+                        &fault,
+                        &Ok(()),
+                        tick + Duration::from_millis(quarter * 250),
+                    ),
+                    Bm1398HealthVerdict::Healthy,
+                );
+            }
+            assert!(fault.lock().unwrap().is_none());
+        }
+        assert_eq!(
+            ladders.observe(
+                Bm1398HealthCheck::PeriodicPic,
+                &fault,
+                &missing,
+                started + Duration::from_secs(20),
+            ),
+            Bm1398HealthVerdict::Cut,
+        );
+        assert_eq!(
+            fault.lock().unwrap().as_deref(),
+            Some("periodic PIC heartbeat failed"),
+        );
+    }
+
+    #[test]
+    fn recovery_resets_only_the_check_that_recovered() {
+        let started = Instant::now();
+        let ladders = Bm1398HealthLadders::default();
+        let fault = Mutex::new(None);
+        let missing = Err("periodic PIC heartbeat failed".into());
+        let fan_stopped = Err("NBP1901 fan stopped".into());
+        for (check, sample) in [
+            (Bm1398HealthCheck::PeriodicPic, &missing),
+            (Bm1398HealthCheck::Custody, &fan_stopped),
+        ] {
+            assert_eq!(
+                ladders.observe(check, &fault, sample, started),
+                Bm1398HealthVerdict::Sustaining,
+            );
+        }
+        assert_eq!(
+            ladders.observe(
+                Bm1398HealthCheck::PeriodicPic,
+                &fault,
+                &Ok(()),
+                started + Duration::from_secs(1),
+            ),
+            Bm1398HealthVerdict::Healthy,
+        );
+        assert_eq!(
+            ladders.observe(
+                Bm1398HealthCheck::PeriodicPic,
+                &fault,
+                &missing,
+                started + Duration::from_secs(20),
+            ),
+            Bm1398HealthVerdict::Sustaining,
+        );
+        assert_eq!(
+            ladders.observe(
+                Bm1398HealthCheck::Custody,
+                &fault,
+                &fan_stopped,
+                started + Duration::from_secs(20),
+            ),
+            Bm1398HealthVerdict::Cut,
+        );
+        assert_eq!(
+            fault.lock().unwrap().as_deref(),
+            Some("NBP1901 fan stopped"),
+        );
+    }
+
+    #[test]
+    fn hp01_source_contract_graded_watcher_replaces_single_strike_latch() {
+        // Source-contract pin (wave-11 self-match law: needles are
+        // concatenated at runtime so this test's own literals can never
+        // satisfy the include_str! scan).
+        let source = include_str!("am2_bm1398.rs");
+        let inline_start = ["async fn graded_health_sample", "("].concat();
+        let watcher_start = ["fn start_watcher", "(&mut self)"].concat();
+        let (_, tracker) = source.split_once(&inline_start).unwrap();
+        let (inline, watcher) = tracker.split_once(&watcher_start).unwrap();
+        let watcher = watcher.split_once("pub async fn poll_nonce").unwrap().0;
+        assert!(inline.contains("Bm1398HealthCheck::Custody"));
+        assert!(!inline.contains("Bm1398HealthCheck::PeriodicPic"));
+        assert!(
+            watcher.contains("bm1398_watcher_custody_tick")
+                && watcher.contains("bm1398_watcher_heartbeat_tick")
+                && watcher.contains("Bm1398HealthCheck::Custody")
+                && watcher.contains("Bm1398HealthCheck::PeriodicPic"),
+            "the 1 Hz watcher must grade both actual health checks"
+        );
+        assert!(
+            watcher.contains("Bm1398HealthVerdict::Cut")
+                && watcher.contains("custody.terminal_power_off().await?"),
+            "a terminal watcher verdict must reach the checked power cut"
+        );
+        let graded_inline = ["Bm1398HealthVerdict::Cut => ", "result"].concat();
+        assert!(
+            inline.contains(&graded_inline),
+            "the inline graded sample must propagate only ladder-Cut failures"
+        );
+        // Negative pin: the pre-HP-01 single-strike watcher latched the
+        // fault lock directly inside its result-Err arm (any indentation).
+        // The only sanctioned latch left is the ladder-Cut path inside
+        // `bm1398_health_record_failure`.
+        let single_strike = ["if let Ok(mut state) = fault.lock", "() {"].concat();
+        assert!(
+            !source.contains(&single_strike),
+            "the single-strike health_fault latch is back"
+        );
+        assert!(
+            source.contains("BM1398_HEALTH_UNCERTAINTY_WINDOW: Duration = Duration::from_secs(20)"),
+            "the uncertainty window constant must stay pinned with its justification"
+        );
+        assert!(
+            source.contains("BM1398_HEALTH_DANGER_WINDOW: Duration = Duration::from_secs(2)"),
+            "the stock three-strike danger window constant must stay pinned"
+        );
     }
 }

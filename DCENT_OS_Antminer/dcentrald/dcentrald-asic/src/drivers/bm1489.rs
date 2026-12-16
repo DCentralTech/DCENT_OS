@@ -280,7 +280,7 @@ pub mod regs {
     /// Drive Strength register. NEW BM1489 register
     /// (libbitmain typo: `DRIVER_STRENGHT` per l7-1.2.7-xil:26579).
     /// Per-chip I/O drive strength — `io_drive_strength` field exists in
-    /// hwscan struct ( §9.2). Address `[GAP]`.
+    /// hwscan struct (per  §9.2). Address `[GAP]`.
     /// Was 0x58 in W7-F guess — BM1485 doesn't have anything at 0x58.
     /// **Reset to GAP.**
     #[deprecated(note = "W27 placeholder; see master plan")]

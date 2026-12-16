@@ -18,7 +18,7 @@
 #   - Kernel, FPGA bitstream, and DTB are a matched, proven set
 #   - No bitmain_axi.ko or fpga_mem_driver.ko needed
 #
-# Two modes:
+# Two modes (am1 route):
 #   Default: standalone SD boot -- current primary S9 tester/development path
 #     Files: BOOT.BIN, uEnv.txt, system.bit, uImage, devicetree.dtb, uramdisk.image.gz (FAT32 SD card)
 #     Requires: JP4 jumper moved to SD boot position
@@ -27,12 +27,79 @@
 #     Files: uEnv.txt, system.bit, uImage, devicetree.dtb, uramdisk.image.gz (FAT32 SD card)
 #     Enable: ssh root@<ip> 'fw_setenv sd_boot yes'
 #
+# AM2 ROUTE (wave-13 sd-zynq lane, 2026-10-15) — the X17/X19 Zynq SD install
+# rail. Selected with DCENTOS_AM2_BOARD_TARGET=am2-s17p|am2-s19|am2-t19
+# (see "Phase A0" below). Product: the am2 three-partition native SD geometry
+# proven by emu-twin/qemu/make_boot_{s17,s19,am2}.sh and shipped as
+# DCENTOS_XIL2_S17/XIL3_S19 (209 MiB: p1 96 MiB FAT32 boot @1 MiB with the
+# ten pinned donor boot files, p2 RAW squashfs root @97 MiB, p3 ext4 /data
+# @145 MiB) — the same layout the control-board atlas registers for the
+# xilinx-zynq-7007s-am2 carrier (BootMedia::NandWithSd, SD-swap channel).
+# The am2 route REQUIRES --disk-image (the raw-squashfs p2 cannot be staged
+# file-by-file onto a FAT card by hand).
+#
+# AM2 MODES (wave-14 sd-piggyback-swap lane, 2026-10-15) — the S9
+# standalone/piggyback pair generalized to am2. Exact admitted boot inputs
+# receive the current target-scoped uEnv policy. Modes share both entry keys
+# (resident execution remains vintage dependent) and differ in the
+# FAT file set, the manifest target/mode and the signer policy — exactly
+# the S9 law where piggyback omits only BOOT.BIN:
+#   default / --standalone  (target am2-<t>-sd): the wave-13 product
+#     unchanged — all ten pinned files, both uEnv entries.
+#   --sd-swap  (target am2-<t>-sd-swap): the atlas sd-swap channel product
+#     (BootRailDesc xilinx-zynq-7007s-am2: boot order SD-card-via-jumper
+#     first). All ten pinned files incl. boot.bin + u-boot.img: the card is
+#     self-sufficient (own SPL chain via sd_uenvcmd) AND the uenvcmd
+#     stock-chain entry stays live on the same card. Swap = boot selection
+#     to SD; card out + selection back = stock.
+#   --piggyback  (target am2-<t>-sd-piggyback): the stock-NAND-coexistence
+#     card. NINE files — boot.bin is NOT written (on a NAND-strapped unit
+#     the BootROM never reads it; the stock NAND u-boot provides SPL+U-Boot
+#     and chain-loads the card via the pinned uenvcmd: load u-boot.img &&
+#     go 0x4000000 — ZERO NAND writes, not even the S9 piggyback's
+#     fw_setenv env flip). Requires an intact stock/BraiinsOS u-boot on
+#     NAND; revert = power off, pull the card.
+#
 # Usage:
-#   ./build_sd_image.sh                # standalone SD boot (default)
-#   ./build_sd_image.sh --piggyback    # BraiinsOS compatibility mode
-#   ./build_sd_image.sh --standalone   # explicit standalone mode
+#   ./build_sd_image.sh                # standalone SD boot (default, am1)
+#   ./build_sd_image.sh --piggyback    # BraiinsOS compatibility mode (am1)
+#   ./build_sd_image.sh --standalone   # explicit standalone mode (am1)
+#   ./build_sd_image.sh --sd-swap      # am2 sd-swap channel mode (am2 only)
 #   ./build_sd_image.sh --disk-image   # Also create .img file with partition table
 #   ./build_sd_image.sh --help
+#
+# Environment:
+#   SOURCE_DATE_EPOCH=<unix-seconds>   Deterministic mode (see the determinism
+#                                      contract below). Unset = historical
+#                                      build-clock behavior (default).
+#
+# DETERMINISM CONTRACT (SOURCE_DATE_EPOCH, added 2026-10-13):
+#   Set SOURCE_DATE_EPOCH=<unix-seconds> in the environment for byte-
+#   reproducible artifacts (two builds from identical inputs -> identical
+#   bytes). When set:
+#     - uImage / uramdisk.image.gz: mkimage honors SOURCE_DATE_EPOCH natively
+#       (verified on host u-boot-tools 2025.10 AND the pinned
+#       toolchain-cache u-boot 2026.04 mkimage) -> ih_time == the epoch, so
+#       the 64-byte headers (time + dependent header CRC) are stable.
+#     - dcentos-sd.img: the MBR disk id is pinned via sfdisk `label-id:` and
+#       the FAT32 volume id via `mkfs.vfat -i` (both = epoch mod 2^32, hex);
+#       FAT directory-entry times are stamped by mcopy from
+#       SOURCE_DATE_EPOCH with TZ=UTC (mtools converts in local time
+#       otherwise); the mkfs.vfat volume-label entry is pinned by
+#       --invariant (fixed dosfstools sentinel 2015-03-14 09:26:52 -- NOT
+#       epoch-derived, only constant). The root/loop assembly path is
+#       bypassed in this mode (mount+cp embeds the kernel wall clock in FAT
+#       entries and cannot be pinned with tool options); the portable mtools
+#       path is used instead, so root and non-root builds agree byte-for-byte.
+#     - manifest.json created_utc and BUILD_INFO.txt build date derive from
+#       the epoch (the metadata then matches the bytes embedded in the image).
+#   What it does NOT cover: the manifest remains the per-build custody record
+#   (it binds image_sha256); content hashes are the inputs' hashes; gzip is
+#   already `-n` (no name/timestamp) in BOTH modes; BOOT.BIN / system.bit /
+#   devicetree.dtb are pure copies of pinned inputs in both modes.
+#   Unset (default): exactly the historical behavior -- build-clock
+#   timestamps and per-run random MBR/FAT ids. (faketime is NOT used; every
+#   pin is a stock tool option or a documented derived value.)
 #
 # Prerequisites:
 #   - Extracted BraiinsOS boot components in extractions/s9/
@@ -40,6 +107,31 @@
 #   - Built DCENTos rootfs (run: make in firmware/)
 #   - Host tools: mkimage, dumpimage (from u-boot-tools), gzip
 #   - For --disk-image: mkfs.vfat, sfdisk (from dosfstools, util-linux)
+#   - For --disk-image + SOURCE_DATE_EPOCH: dosfstools >= 4.2 (mkfs.vfat
+#     --invariant) and mtools (mcopy), regardless of uid
+#
+#   AM2 route additionally:
+#   - DCENTOS_AM2_BOOT_INPUTS=<dir>: the ten staged am2 boot files (the
+#     stage_am2_sd_artifacts.py / prepare_release_am2_boot.py output set),
+#     donor-pin verified (see Phase A1) with an explicit lab escape
+#   - DCENTOS_AM2_ROOTFS=<squashfs> (or firmware/buildroot/output/images/
+#     rootfs.squashfs from an am2 defconfig build): the COMPLETE am2 rootfs
+#     (squashfs IS p2; the builder never mutates it)
+#   - Host tools: mkfs.vfat, sfdisk, mcopy, mke2fs, e2fsck
+#
+# AM2 DETERMINISM (extends the SOURCE_DATE_EPOCH contract above to the new
+# image class): the ten boot inputs are pinned copies (uImage embeds the
+# fixed KERNEL_TIMESTAMP 1788821087 — no mkimage run), so the only
+# time-derived bytes are the FAT (volume id + directory times), the ext4
+# /data (superblock times) and the MBR disk id. In SOURCE_DATE_EPOCH mode:
+#   - FAT: mkfs.vfat -i <epoch-id> + --invariant, mcopy under SDE + TZ=UTC
+#     (the am1 law, unchanged)
+#   - ext4 /data: E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH (plus the native
+#     SDE support of e2fsprogs >= 1.47), UUID + hash_seed pinned per target
+#     (the release_native_sd.py data-partition recipe)
+#   - MBR disk id: sfdisk label-id = epoch low-32 (the am1 law)
+#   - manifest created_utc derives from the epoch
+#   Unset: exactly the historical build-clock behavior.
 #
 
 set -euo pipefail
@@ -58,7 +150,7 @@ SD_OUTPUT_DIR="${DCENTOS_SD_OUTPUT_DIR:-$BUILDROOT_OUTPUT/sd_card}"
 S9_BOARD_TARGET="${DCENTOS_S9_BOARD_TARGET:-am1-s9}"
 
 # Fallback extraction location used by this workspace today
-KB_EXTRACTIONS_DIR="$WORKSPACE_ROOT/knowledge-base/extractions/s9"
+KB_EXTRACTIONS_DIR="$WORKSPACE_ROOT/vendor-inputs/extractions/s9"
 
 # FIT image input files (extracted from BraiinsOS recovery FIT)
 RECOVERY_FIT="$EXTRACTIONS_DIR/mtd6_recovery.bin"
@@ -76,7 +168,7 @@ KB_SD_RECOVERY_BOOTBIN="$KB_EXTRACTIONS_DIR/sd_recovery_BOOT.BIN"
 FSBL_IMAGE="$EXTRACTIONS_DIR/mtd0_boot.bin"
 UBOOT_IMAGE="$EXTRACTIONS_DIR/mtd1_uboot.bin"
 
-# Rootfs candidates (prefer Buildroot ext2 if present, otherwise use squashfs artifacts)
+# Rootfs candidates (Buildroot names ext2/ext3/ext4 output rootfs.ext2).
 ROOTFS_EXT2_GZ="$BUILDROOT_OUTPUT/rootfs.ext2.gz"
 ROOTFS_SQUASHFS="$BUILDROOT_OUTPUT/rootfs.squashfs"
 ROOTFS_FALLBACK_SQUASHFS="$FIRMWARE_DIR/dcentos_rootfs.squashfs"
@@ -108,10 +200,6 @@ ZIMAGE_MAGIC_OFFSET=36       # 0x24
 ZIMAGE_MAGIC_RAW="18286f01"
 ZIMAGE_MAGIC_VALUE="016f2818"
 
-# FIT kernel@1 extraction fallback (from docs/research/architecture/SD_CARD_IMAGE_BUILD.md)
-FIT_KERNEL_DATA_OFFSET=228
-FIT_KERNEL_DATA_SIZE=2826928
-
 # SD card disk image size (only if --disk-image)
 DISK_IMAGE_SIZE_MB=64
 
@@ -128,25 +216,74 @@ warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
 header()  { echo -e "\n${CYAN}${BOLD}=== $* ===${NC}"; }
 
+# Sidecar emission (wave-15 flash-tool lane, 2026-10-15): after a successful
+# image build, emit the operator-verifiable `<image>.sha256` sidecar NEXT TO
+# the output image. The manifest already binds image_sha256 (determinism +
+# custody contract); the sidecar FILE is the operator-side verify contract
+# consumed by tools/dcent-flash (sha256sum -c compatible: "<hash>  <name>").
+# Pure addition: no existing output byte changes.
+emit_sha256_sidecar() {
+    # $1 = image file (must exist — callers run this only after a verified build)
+    local img="$1"
+    [ -f "$img" ] || error "sidecar emission: image not found: $img"
+    sha256sum "$img" > "${img}.sha256"
+    info "  sidecar: $(basename "${img}.sha256") (operator verify contract for dcent-flash)"
+}
+
 # =============================================================================
 # Parse Arguments
 # =============================================================================
 
 STANDALONE=true
 DISK_IMAGE=false
+SD_SWAP=false
 
 usage() {
     echo "Usage: $(basename "$0") [OPTIONS]"
     echo ""
-    echo "Build a bootable SD card image for DCENTos on Antminer S9."
+    echo "Build a bootable SD card image for DCENTos on Antminer S9 (am1 route)"
+    echo "or for the AM2 X17/X19 Zynq family (am2 route)."
     echo ""
     echo "Options:"
-    echo "  --standalone    Explicitly select standalone SD boot (default)"
+    echo "  --standalone    Explicitly select standalone SD boot (default; am1)"
     echo "  --piggyback     Select legacy BraiinsOS compatibility mode"
-    echo "                  (requires BraiinsOS already on NAND)"
-    echo "  --disk-image    Also create a raw .img file with FAT32 partition table"
-    echo "                  (can be flashed with dd, balenaEtcher, or Rufus)"
+    echo "                  (am1: requires BraiinsOS on NAND; am2: the"
+    echo "                  stock-NAND-coexistence card without boot.bin)"
+    echo "  --sd-swap       Select the am2 sd-swap channel mode (am2 only:"
+    echo "                  the atlas BootRailDesc xilinx-zynq-7007s-am2 boot"
+    echo "                  order — SD-card-via-jumper; all ten pinned files,"
+    echo "                  the card's own SPL chain + the stock chain entry)"
+    echo "  --disk-image    Also create a raw .img file with partition table"
+    echo "                  (can be flashed with dd, balenaEtcher, or Rufus)."
+    echo "                  REQUIRED for the am2 route (raw-squashfs p2)."
     echo "  --help          Show this help message"
+    echo ""
+    echo "Environment (am1 route):"
+    echo "  DCENTOS_S9_BOARD_TARGET=am1-s9|am1-s9i|am1-s9j"
+    echo "  SOURCE_DATE_EPOCH=<unix-seconds>"
+    echo "                  Deterministic mode: byte-reproducible artifacts"
+    echo "                  (fixed uImage/uramdisk/FAT timestamps + fixed MBR/FAT"
+    echo "                  ids). Unset (default) = build-clock timestamps."
+    echo ""
+    echo "Environment (am2 route — the X17/X19 Zynq SD install rail):"
+    echo "  DCENTOS_AM2_BOARD_TARGET=am2-s17p|am2-s19|am2-t19"
+    echo "                  Select the am2 route for this exact board target."
+    echo "  DCENTOS_AM2_BOOT_INPUTS=<dir>"
+    echo "                  The ten staged am2 boot files (donor-pin verified;"
+    echo "                  DCENT_AM2_ALLOW_NONDONOR_BOOT_INPUTS=1 is the explicit"
+    echo "                  lab escape)."
+    echo "  DCENTOS_AM2_ROOTFS=<rootfs.squashfs>"
+    echo "                  Complete am2 rootfs (squashfs IS partition 2)."
+    echo "                  Default: Buildroot rootfs.squashfs."
+    echo "  SOURCE_DATE_EPOCH applies to this route too (see header contract)."
+    echo ""
+    echo "am2 modes (all three share the donor-pinned uEnv; the difference is"
+    echo "the FAT file set + the manifest/signer target):"
+    echo "  default --standalone  -> am2-<t>-sd        (wave-13 product)"
+    echo "  --sd-swap             -> am2-<t>-sd-swap   (all ten files)"
+    echo "  --piggyback           -> am2-<t>-sd-piggyback (nine files, no"
+    echo "                          boot.bin; stock NAND u-boot chain-loads the"
+    echo "                          card via uenvcmd — zero NAND writes)"
     echo ""
     echo "Output: $SD_OUTPUT_DIR/"
     echo ""
@@ -168,14 +305,588 @@ for arg in "$@"; do
     case "$arg" in
         --standalone)  STANDALONE=true ;;
         --piggyback)   STANDALONE=false ;;
+        --sd-swap)     SD_SWAP=true ;;
         --disk-image)  DISK_IMAGE=true ;;
         --help|-h)     usage; exit 0 ;;
         *)             echo "Unknown option: $arg"; usage; exit 1 ;;
     esac
 done
 
+# =============================================================================
+# Deterministic-build environment (SOURCE_DATE_EPOCH)
+# =============================================================================
+#
+# Determinism comes from the ENVIRONMENT only (fixed timestamps + derived
+# ids), never from tool changes: mkimage (uImage/uramdisk headers) and mcopy
+# (FAT directory-entry times) both read SOURCE_DATE_EPOCH natively, sfdisk
+# and mkfs.vfat get explicit ids. Validated fail-loud BEFORE any output is
+# written so a typo can never produce a silently-nondeterministic build.
+# Unset = exact historical behavior (see the determinism contract in the
+# header comment).
+
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-}"
+DETERMINISTIC_DISK_ID=""
+if [ -n "$SOURCE_DATE_EPOCH" ]; then
+    case "$SOURCE_DATE_EPOCH" in
+        *[!0-9]*|????????????????????*)
+            error "SOURCE_DATE_EPOCH must be a non-negative integer (unix seconds), got: '$SOURCE_DATE_EPOCH'"
+            ;;
+    esac
+    # One derived value pins BOTH the MBR disk id (sfdisk label-id) and the
+    # FAT32 volume id (mkfs.vfat -i): the low 32 bits of the epoch, hex.
+    # Readable (date -u -d @<epoch> explains it) and stable per epoch.
+    DETERMINISTIC_DISK_ID=$(printf '%08x' "$((SOURCE_DATE_EPOCH & 0xFFFFFFFF))")
+    # Re-export so the dependency is explicit (and survives a caller that set
+    # the variable without exporting it): mkimage + mtools read it natively.
+    export SOURCE_DATE_EPOCH
+    # mtools stamps FAT times converting through LOCAL time; pin the zone so
+    # root/non-root and host/TZ variants agree byte-for-byte.
+    export TZ=UTC
+    info "Deterministic mode: SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH (disk/fat id 0x$DETERMINISTIC_DISK_ID, TZ=UTC)"
+fi
+
+# =============================================================================
+# AM2 ROUTE — the X17/X19 Zynq SD install rail (wave-13 sd-zynq lane)
+# =============================================================================
+#
+# Board reality (verified per target against the control-board atlas,
+# dcentrald-common/src/control_board_desc.rs): am2-s17p / am2-s19 / am2-t19
+# are all served by `xilinx-zynq-7007s-am2` (Zynq-7007S, BootMedia::NandWithSd,
+# SD-swap install channel). The partition/boot layout is the one proven by
+# emu-twin/qemu/make_boot_s17.sh + make_boot_s19.sh (FAT boot partition at
+# 1 MiB carrying uImage/devicetree.dtb/uEnv.txt/system.bit.gz; squashfs root
+# as raw p2; 209 MiB image == the shipped XIL2_S17/XIL3_S19 geometry) and by
+# make_boot_am2.sh (the am2 capsule DTB/boot-input law). Per-target profiles
+# (chips, data UUID, partitions) mirror native_zynq_sd/current_release.py —
+# a unit test pins the bash tables to the python source of truth.
+#
+# The card's BraiinsOS SPL runs sd_uenvcmd. Stock-NAND entry depends on the
+# resident loader: some older vintages run uenvcmd, while held .139/2016.03
+# requires its existing sd_boot gate and runs only sd_uenvcmd. This
+# builder ASSEMBLES deterministic media; it grants neither NAND writes nor
+# physical qualification (manifest says so, same as the release composer).
+
+AM2_BOARD_TARGET="${DCENTOS_AM2_BOARD_TARGET:-}"
+
+if [ -n "$AM2_BOARD_TARGET" ]; then
+    # ---- Phase A0: target + mode resolution -------------------------------
+    case "$AM2_BOARD_TARGET" in
+        am2-s17p)
+            AM2_MODEL_NAME="S17 / S17 Pro"
+            AM2_CHIP_CLASS="BM1397 (S17Hybrid runtime)"
+            AM2_DATA_UUID="8b894379-3478-5f80-b4e8-3358aaf53076"
+            ;;
+        am2-s19)
+            AM2_MODEL_NAME="S19 (classic)"
+            AM2_CHIP_CLASS="BM1398 (Serial native runtime)"
+            AM2_DATA_UUID="55c9d40f-7bac-5346-8046-57a8f661ac61"
+            ;;
+        am2-t19)
+            AM2_MODEL_NAME="T19"
+            AM2_CHIP_CLASS="BM1398 (Serial native runtime)"
+            AM2_DATA_UUID="32fa8733-adf1-5be8-b507-308647b63073"
+            ;;
+        *)
+            error "Unsupported AM2 SD board target: $AM2_BOARD_TARGET (supported: am2-s17p, am2-s19, am2-t19 — each verified against the control-board atlas xilinx-zynq-7007s-am2 row)"
+            ;;
+    esac
+    if [ -n "${DCENTOS_S9_BOARD_TARGET:-}" ] && [ "$S9_BOARD_TARGET" != "am1-s9" ]; then
+        error "Ambiguous board targets: DCENTOS_S9_BOARD_TARGET=$S9_BOARD_TARGET and DCENTOS_AM2_BOARD_TARGET=$AM2_BOARD_TARGET are both set. Pick one route."
+    fi
+    # ---- am2 mode resolution (wave-14 sd-piggyback-swap) ------------------
+    # Modes admit exact legacy/current uEnv input bytes and render the current
+    # target-scoped SD recovery policy; they differ in the FAT file set,
+    # the manifest target/mode and the signer policy — the S9 BOOT.BIN law.
+    if $SD_SWAP && ! $STANDALONE; then
+        error "Contradictory am2 mode flags: --sd-swap and --piggyback select different products (sd-swap = the full self-sufficient card incl. boot.bin; piggyback = the stock-NAND-coexistence card without it). Pick one."
+    fi
+    if $SD_SWAP; then
+        AM2_MODE="sd-swap"
+        AM2_MODE_TARGET_SUFFIX="-sd-swap"
+        AM2_OMIT_BOOTBIN=false
+    elif ! $STANDALONE; then
+        AM2_MODE="piggyback"
+        AM2_MODE_TARGET_SUFFIX="-sd-piggyback"
+        AM2_OMIT_BOOTBIN=true
+    else
+        # The wave-13 default product (byte-law back-compat; target <t>-sd).
+        AM2_MODE="standalone"
+        AM2_MODE_TARGET_SUFFIX="-sd"
+        AM2_OMIT_BOOTBIN=false
+    fi
+    $DISK_IMAGE || error "The am2 route REQUIRES --disk-image: partition 2 is the RAW squashfs root, which cannot be staged file-by-file onto a FAT card by hand."
+
+    # Fixed geometry (current_release.py law; pinned by unit test):
+    #   209 MiB total; p1 FAT32 LBA 96 MiB @1 MiB (bootable), p2 Linux 48 MiB
+    #   @97 MiB, p3 Linux (ext4 /data) 64 MiB @145 MiB.
+    AM2_IMAGE_BYTES=219152384
+    AM2_P1_START_SECT=2048
+    AM2_P1_COUNT_SECT=196608
+    AM2_P2_START_SECT=198656
+    AM2_P2_COUNT_SECT=98304
+    AM2_P3_START_SECT=296960
+    AM2_P3_COUNT_SECT=131072
+    AM2_BOOT_MB=96
+    AM2_ROOT_MB=48
+    AM2_DATA_MB=64
+
+    # The ten exact donor boot pins (native_zynq_sd/boot_assets.py
+    # AM2_BOOT_PINS — byte-identical table; pinned by unit test). Format:
+    # name|bytes|sha256.
+    AM2_BOOT_PIN_TABLE='
+    am2-fabric.itb|2084351|21268da09d64ea193d492eef216cc81fb4de746bb13823918356c70f370afe98
+    boot.bin|78039|60a60746f4c92d5493bfb6af36c02e3ac9574c46d5718bcb70106563b8e6c654
+    devicetree.dtb|16454|51f4d224271b0e2bd4c1bf4f62f88373f50caaa5f184571817f32fa30841ff3b
+    miner.btm|2048|a5443fbfebd548332e31e23576bdd62e5c6607724ed344d9b36d76a0e0a017ce
+    miner.btm.sig|256|4e81c666b82a0096fff729b32e0bb93a47efc3d21cbc3bf6e3162ecd313d0533
+    system.bit.gz|259234|7102a9f204a4be3edfbf2096f68e6a9b24b1a2845c8257e29563ce459a597c8b
+    system_bm.bit.gz|365657|e2454a146c196b15bd59b59a1321a289109afefc80f7e7e587ef0e6c96ff5897
+    u-boot.img|572780|af8a04e7b108f545eb029f97fb810296e05257425dae93657e5c9d6fa5868f6d
+    uEnv.txt|3593|49af2524bee63171a56a11613ded71ff5780bfecc8f1dc0e2c85f9c8f98805f8
+    uImage|2827808|1e33ef5177c93e62d50c965dd69552906c81ccc99e8a6e2ef489e59093d28b60
+    '
+    # Deterministic copy order (C-collation of the ten names; the FAT
+    # directory-entry order is part of the reproducible-bytes contract —
+    # the release composer sorts the same way).
+    AM2_BOOT_FILES="am2-fabric.itb boot.bin devicetree.dtb miner.btm miner.btm.sig system.bit.gz system_bm.bit.gz u-boot.img uEnv.txt uImage"
+    # Piggyback copies the same donor-parity set MINUS boot.bin (the S9
+    # piggyback law): on a NAND-strapped unit the Zynq BootROM never reads
+    # the card's boot.bin — the stock NAND u-boot provides SPL+U-Boot and
+    # chain-loads the card via the pinned uenvcmd — so its absence is both
+    # honest (the card cannot boot standalone) and the coexistence marker.
+    # Same deterministic C-collation order of the reduced set.
+    AM2_BOOT_FILES_PIGGYBACK="am2-fabric.itb devicetree.dtb miner.btm miner.btm.sig system.bit.gz system_bm.bit.gz u-boot.img uEnv.txt uImage"
+    if [ "$AM2_MODE" = "piggyback" ]; then
+        AM2_BOOT_FILES_IN_IMAGE="$AM2_BOOT_FILES_PIGGYBACK"
+    else
+        AM2_BOOT_FILES_IN_IMAGE="$AM2_BOOT_FILES"
+    fi
+
+    header "DCENTos AM2 SD Card Image Builder ($AM2_BOARD_TARGET)"
+    echo "Board target:   $AM2_BOARD_TARGET ($AM2_MODEL_NAME, $AM2_CHIP_CLASS)"
+    echo "Control board:  xilinx-zynq-7007s-am2 (atlas: nand+sd, sd-swap channel)"
+    echo "Mode:           $AM2_MODE (target ${AM2_BOARD_TARGET}${AM2_MODE_TARGET_SUFFIX}; boot files: $(echo $AM2_BOOT_FILES_IN_IMAGE | wc -w) of the ten pinned)"
+    echo "Disk image:     Yes (required — raw-squashfs p2)"
+    echo "Deterministic:  $(if [ -n "$SOURCE_DATE_EPOCH" ]; then echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"; else echo "no (build clock)"; fi)"
+    echo ""
+
+    # ---- Phase A1: boot inputs (staged set + donor-pin custody) -----------
+    AM2_BOOT_INPUTS="${DCENTOS_AM2_BOOT_INPUTS:-}"
+    [ -n "$AM2_BOOT_INPUTS" ] || error "DCENTOS_AM2_BOOT_INPUTS is required for the am2 route: the ten staged am2 boot files (stage via scripts/stage_am2_sd_artifacts.py or reproduce via scripts/prepare_release_am2_boot.py from the admitted donor)."
+    [ -d "$AM2_BOOT_INPUTS" ] || error "AM2 boot-inputs directory not found: $AM2_BOOT_INPUTS"
+
+    MISSING_TOOLS=()
+    for tool in mkfs.vfat sfdisk mcopy mke2fs e2fsck sha256sum dd cmp od; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            # mke2fs commonly lives in /usr/sbin outside a login PATH.
+            if [ "$tool" = "mke2fs" ] && [ -x /usr/sbin/mke2fs ]; then
+                continue
+            fi
+            MISSING_TOOLS+=("$tool")
+        fi
+    done
+    [ ${#MISSING_TOOLS[@]} -eq 0 ] || error "Missing required tools for the am2 route:\n$(printf '  - %s\n' "${MISSING_TOOLS[@]}")\n\nInstall with:\n  sudo apt install dosfstools mtools e2fsprogs util-linux coreutils"
+
+    info "Phase A1: verifying the ten staged AM2 boot inputs..."
+    AM2_BOOT_INPUTS_DONOR_PINNED=true
+    AM2_PIN_MISMATCHES=""
+    while IFS='|' read -r pin_name pin_bytes pin_sha; do
+        pin_name="${pin_name#"${pin_name%%[![:space:]]*}"}"   # ltrim
+        pin_name="${pin_name%"${pin_name##*[![:space:]]}"}"   # rtrim
+        [ -n "$pin_name" ] || continue
+        pin_file="$AM2_BOOT_INPUTS/$pin_name"
+        if [ ! -f "$pin_file" ]; then
+            error "AM2 boot input missing: $pin_file\nThe am2 route requires the exact ten-file staged set (see scripts/stage_am2_sd_artifacts.py)."
+        fi
+        got_sha=$(sha256sum "$pin_file" | awk '{print $1}')
+        got_bytes=$(stat -c%s "$pin_file" 2>/dev/null || stat -f%z "$pin_file")
+        # Published predecessor media stays immutable. Its exact admitted uEnv
+        # can seed a NEW image, which receives the current recovery policy.
+        if [ "$pin_name" = "uEnv.txt" ] && [ "$got_bytes" = 4375 ] && \
+            [ "$got_sha" = c88bd40cdb0bab27f68f927aa9a2a2e51c2c749321f1d98b15ed94ebd053f335 ]; then
+            continue
+        fi
+        # RESCUE-PHASE-1 moved the S17 current pin (panic=5 in bm_set_bootargs:
+        # 3584/a89bcf68… → 3592/2fb91625…); both the historical and the
+        # current S17 predecessor outputs remain admissible seeds — the pure
+        # render below recomputes recovery eligibility either way.
+        if [ "$pin_name" = "uEnv.txt" ] && [ "$got_bytes" = 3584 ] && \
+            [ "$got_sha" = a89bcf68421a2010c3e1c4a2737b3b892da797f30e110431de1a0e483e130a3a ]; then
+            # The pure render below recomputes recovery eligibility from the
+            # current image target; a prior S17 output cannot authorize S19.
+            continue
+        fi
+        if [ "$pin_name" = "uEnv.txt" ] && [ "$got_bytes" = 3592 ] && \
+            [ "$got_sha" = 2fb916257881546bb12142693451e48c3e1a5362171ffd4fdf305eeba3a9c1bf ]; then
+            continue
+        fi
+        if [ "$got_bytes" != "$pin_bytes" ] || [ "$got_sha" != "$pin_sha" ]; then
+            AM2_BOOT_INPUTS_DONOR_PINNED=false
+            AM2_PIN_MISMATCHES="$AM2_PIN_MISMATCHES $pin_name"
+        fi
+    done <<< "$AM2_BOOT_PIN_TABLE"
+
+    if [ "$AM2_BOOT_INPUTS_DONOR_PINNED" = "false" ]; then
+        if [ "${DCENT_AM2_ALLOW_NONDONOR_BOOT_INPUTS:-0}" != "1" ]; then
+            error "AM2 boot inputs do NOT match the pinned donor set (mismatched:$AM2_PIN_MISMATCHES).\nThe am2 SD install rail is built on the ten exact admitted donor components\n(native_zynq_sd/boot_assets.py AM2_BOOT_PINS). For a deliberate lab/experimental\nboot-input set ONLY, re-run with DCENT_AM2_ALLOW_NONDONOR_BOOT_INPUTS=1 (the\nmanifest then records boot_inputs_donor_pinned=false)."
+        fi
+        warn "LAB ESCAPE ACTIVE (DCENT_AM2_ALLOW_NONDONOR_BOOT_INPUTS=1): boot inputs do not match the donor pins (mismatched:$AM2_PIN_MISMATCHES). The image manifest records boot_inputs_donor_pinned=false — this is NOT a donor-custody-clean release-class card."
+    else
+        info "  all ten boot inputs match the pinned AM2 donor set (AM2_BOOT_PINS)"
+    fi
+
+    # Structural magic checks (independent of the pin outcome — even a lab
+    # set must be structurally bootable).
+    am2_expect_magic() {
+        # $1 file, $2 expected first-bytes hex, $3 label
+        got=$(od -An -tx1 -N $(( ${#2} / 2 )) "$1" 2>/dev/null | tr -d ' \n')
+        [ "$got" = "$2" ] || error "AM2 boot input $3 has wrong magic: $1 (expected 0x$2, got 0x$got)"
+    }
+    am2_expect_magic "$AM2_BOOT_INPUTS/uImage"        "27051956" "uImage (legacy U-Boot header)"
+    am2_expect_magic "$AM2_BOOT_INPUTS/devicetree.dtb" "d00dfeed" "devicetree.dtb (FDT magic)"
+    am2_expect_magic "$AM2_BOOT_INPUTS/am2-fabric.itb" "d00dfeed" "am2-fabric.itb (FIT magic)"
+    am2_expect_magic "$AM2_BOOT_INPUTS/system.bit.gz"  "1f8b"     "system.bit.gz (gzip)"
+    am2_expect_magic "$AM2_BOOT_INPUTS/system_bm.bit.gz" "1f8b"   "system_bm.bit.gz (gzip)"
+    info "  structural magic checks OK (uImage/FDT/FIT/gzip)"
+
+    # ---- Phase A2: rootfs input (squashfs IS partition 2) ------------------
+    info "Phase A2: resolving the AM2 rootfs (squashfs IS p2)..."
+    AM2_ROOTFS="${DCENTOS_AM2_ROOTFS:-$BUILDROOT_OUTPUT/rootfs.squashfs}"
+    if [ ! -f "$AM2_ROOTFS" ]; then
+        error "No AM2 rootfs input found: $AM2_ROOTFS\nThe am2 route requires a COMPLETE am2 squashfs root (with /etc/dcentos/platform=zynq-bm3-am2 and\nthe exact board_target stamped — the builder never mutates the rootfs).\nBuild an am2 defconfig rootfs (Buildroot make) or pass DCENTOS_AM2_ROOTFS=<squashfs>.\n(The stale in-tree dcentos_rootfs.squashfs fallback is am1-era and is deliberately\nnot accepted here; the am1 ALLOW_STALE_ROOTFS escape stays am1-only.)"
+    fi
+    AM2_ROOTFS_MAGIC=$(od -An -tx1 -N 4 "$AM2_ROOTFS" 2>/dev/null | tr -d ' \n')
+    [ "$AM2_ROOTFS_MAGIC" = "68737173" ] || error "AM2 rootfs input is not a squashfs (magic 'hsqs'): $AM2_ROOTFS"
+    AM2_ROOTFS_BYTES=$(stat -c%s "$AM2_ROOTFS" 2>/dev/null || stat -f%z "$AM2_ROOTFS")
+    AM2_ROOT_PART_BYTES=$((AM2_ROOT_MB * 1024 * 1024))
+    [ "$AM2_ROOTFS_BYTES" -le "$AM2_ROOT_PART_BYTES" ] || error "AM2 rootfs ($AM2_ROOTFS_BYTES bytes) exceeds the ${AM2_ROOT_MB} MiB p2 partition ($AM2_ROOT_PART_BYTES bytes — the current_release.py layout law; the release composer enforces the same ceiling class)."
+    info "  rootfs: $AM2_ROOTFS ($AM2_ROOTFS_BYTES bytes, raw p2 payload)"
+
+    # ---- Phase A3: p1 FAT32 boot partition --------------------------------
+    info "Phase A3: building the p1 FAT32 boot partition (${AM2_BOOT_MB} MiB)..."
+    mkdir -p "$SD_OUTPUT_DIR"
+    AM2_UENV_OUTPUT="$SD_OUTPUT_DIR/.am2-uEnv-current.txt"
+    if [ "$AM2_BOOT_INPUTS_DONOR_PINNED" = true ]; then
+        python3 - "$SCRIPT_DIR" "$AM2_BOOT_INPUTS/uEnv.txt" "$AM2_UENV_OUTPUT" "$AM2_BOARD_TARGET" <<'AM2_ENV_PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from prepare_am2_fabric_boot import compose_environment
+Path(sys.argv[3]).write_bytes(compose_environment(Path(sys.argv[2]).read_bytes(), sys.argv[4]))
+AM2_ENV_PY
+    else
+        cp "$AM2_BOOT_INPUTS/uEnv.txt" "$AM2_UENV_OUTPUT"
+    fi
+    AM2_BOOTPART="$SD_OUTPUT_DIR/.am2-bootpart.fat"
+    rm -f "$AM2_BOOTPART"
+    dd if=/dev/zero of="$AM2_BOOTPART" bs=1M count="$AM2_BOOT_MB" 2>/dev/null
+    if [ -n "$SOURCE_DATE_EPOCH" ]; then
+        mkfs.vfat -F 32 -s 1 -n DCENTOS --invariant -i "$DETERMINISTIC_DISK_ID" "$AM2_BOOTPART" >/dev/null 2>&1
+    else
+        mkfs.vfat -F 32 -s 1 -n DCENTOS "$AM2_BOOTPART" >/dev/null 2>&1
+    fi
+    # Copy in the fixed deterministic order (the mode's file set; see
+    # AM2_BOOT_FILES_IN_IMAGE). No `-m`: in SOURCE_DATE_EPOCH mode mcopy
+    # stamps the FAT directory times from the exported epoch (with TZ=UTC —
+    # the am1 law, verified by the wave-10 determinism lane); `-m` would
+    # preserve the varying source mtimes instead.
+    export MTOOLS_SKIP_CHECK=1
+    for f in $AM2_BOOT_FILES_IN_IMAGE; do
+        if [ "$f" = uEnv.txt ]; then
+            mcopy -i "$AM2_BOOTPART" "$AM2_UENV_OUTPUT" "::$f"
+        else
+            mcopy -i "$AM2_BOOTPART" "$AM2_BOOT_INPUTS/$f" "::$f"
+        fi
+    done
+    info "  copied the mode's pinned boot files in fixed order ($AM2_MODE: $(echo $AM2_BOOT_FILES_IN_IMAGE | wc -w) files)"
+    if [ "$AM2_MODE" = "piggyback" ]; then
+        # Fail-loud custody: boot.bin must NOT be in the FAT (the coexistence
+        # marker). mdir exit status is checked; a stale/misnamed copy aborts.
+        if mdir -i "$AM2_BOOTPART" :: 2>/dev/null | grep -q -i 'boot[.]bin'; then
+            error "AM2 piggyback custody violation: boot.bin is present in the FAT (expected the nine-file set without the card SPL — the stock-NAND-coexistence law)."
+        fi
+        info "  piggyback law verified: no boot.bin on the card (resident NAND loader must already permit SD entry)"
+    fi
+
+    # ---- Phase A4: p3 ext4 /data partition --------------------------------
+    info "Phase A4: building the p3 ext4 /data partition (${AM2_DATA_MB} MiB, uuid $AM2_DATA_UUID)..."
+    AM2_DATAPART="$SD_OUTPUT_DIR/.am2-datapart.ext4"
+    rm -f "$AM2_DATAPART"
+    dd if=/dev/zero of="$AM2_DATAPART" bs=1M count="$AM2_DATA_MB" 2>/dev/null
+    # mke2fs config mirroring native_zynq_sd/prepare_data.py MKFS_CONFIG (a unit
+    # test pins the two equal): host mke2fs.conf differences must not leak into
+    # the bytes. Feature/option set = the release_native_sd.py data recipe.
+    AM2_MKE2FS_CONF="$SD_OUTPUT_DIR/.am2-mke2fs.conf"
+    cat > "$AM2_MKE2FS_CONF" << 'MKE2FS_EOF'
+[defaults]
+    default_mntopts = acl,user_xattr
+    enable_periodic_fsck = 0
+    blocksize = 4096
+    inode_size = 256
+    inode_ratio = 16384
+[fs_types]
+    ext4 = {
+        features = has_journal,extent,filetype,sparse_super,large_file,extra_isize
+    }
+    small = {
+        inode_ratio = 4096
+    }
+MKE2FS_EOF
+    AM2_MKE2FS_BIN="$(command -v mke2fs || echo /usr/sbin/mke2fs)"
+    if [ -n "$SOURCE_DATE_EPOCH" ]; then
+        # Both env names: e2fsprogs >= 1.47 gives SOURCE_DATE_EPOCH precedence,
+        # E2FSPROGS_FAKE_TIME covers older trees (the release composer pins both).
+        MKE2FS_CONFIG="$AM2_MKE2FS_CONF" E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" \
+            "$AM2_MKE2FS_BIN" -q -F -t ext4 -b 4096 -I 256 -N 4096 -m 0 \
+            -U "$AM2_DATA_UUID" -L DCENT_SD_DATA \
+            -O none,has_journal,extent,filetype,sparse_super,large_file,extra_isize \
+            -E "lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0,nodiscard,hash_seed=$AM2_DATA_UUID" \
+            "$AM2_DATAPART"
+    else
+        MKE2FS_CONFIG="$AM2_MKE2FS_CONF" \
+            "$AM2_MKE2FS_BIN" -q -F -t ext4 -b 4096 -I 256 -N 4096 -m 0 \
+            -U "$AM2_DATA_UUID" -L DCENT_SD_DATA \
+            -O none,has_journal,extent,filetype,sparse_super,large_file,extra_isize \
+            -E "lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0,nodiscard,hash_seed=$AM2_DATA_UUID" \
+            "$AM2_DATAPART"
+    fi
+    e2fsck -f -n "$AM2_DATAPART" >/dev/null 2>&1 || error "e2fsck -f -n failed on the freshly built /data partition (see $AM2_DATAPART)"
+    info "  /data filesystem clean (e2fsck -f -n)"
+
+    # ---- Phase A5: assemble the three-partition image ---------------------
+    info "Phase A5: assembling dcentos-am2-sd.img (${AM2_IMAGE_BYTES} bytes, p1 FAT32 + p2 squashfs + p3 ext4)..."
+    AM2_IMG="$SD_OUTPUT_DIR/dcentos-am2-sd.img"
+    rm -f "$AM2_IMG"
+    dd if=/dev/zero of="$AM2_IMG" bs=1M count=$((AM2_IMAGE_BYTES / 1048576)) 2>/dev/null
+    if [ -n "$SOURCE_DATE_EPOCH" ]; then
+        printf 'label: dos\nunit: sectors\nlabel-id: 0x%s\n\nstart=%s, size=%s, type=0c, bootable\nstart=%s, size=%s, type=83\nstart=%s, size=%s, type=83\n' \
+            "$DETERMINISTIC_DISK_ID" \
+            "$AM2_P1_START_SECT" "$AM2_P1_COUNT_SECT" \
+            "$AM2_P2_START_SECT" "$AM2_P2_COUNT_SECT" \
+            "$AM2_P3_START_SECT" "$AM2_P3_COUNT_SECT" | sfdisk "$AM2_IMG" >/dev/null 2>&1
+    else
+        sfdisk "$AM2_IMG" >/dev/null 2>&1 << SFDISK_EOF
+label: dos
+unit: sectors
+
+start=$AM2_P1_START_SECT, size=$AM2_P1_COUNT_SECT, type=0c, bootable
+start=$AM2_P2_START_SECT, size=$AM2_P2_COUNT_SECT, type=83
+start=$AM2_P3_START_SECT, size=$AM2_P3_COUNT_SECT, type=83
+SFDISK_EOF
+    fi
+    # dd each partition in at its MiB offset (p1@1MiB, p2@97MiB, p3@145MiB).
+    dd if="$AM2_BOOTPART" of="$AM2_IMG" bs=1M seek=1 conv=notrunc 2>/dev/null
+    # p2: the RAW squashfs root (magic-verified above) — never staged inside a
+    # filesystem (the "No init found" boot-loop defect law, sd_common).
+    dd if="$AM2_ROOTFS" of="$AM2_IMG" bs=1M seek=97 conv=notrunc 2>/dev/null
+    dd if="$AM2_DATAPART" of="$AM2_IMG" bs=1M seek=145 conv=notrunc 2>/dev/null
+
+    # ---- Phase A6: integrity verification (readback) ----------------------
+    info "Phase A6: verifying the assembled image (full partition readback)..."
+    am2_readback_cmp() {
+        # $1 start-sector, $2 count-sectors, $3 expected-bytes file, $4 label
+        # fail-loud readback: an I/O error (e.g. ENOSPC on the output
+        # medium) must surface as THIS build's error, never die silently
+        # under set -e (2026-10-15 union bug: tmpfs-full kills dd with
+        # stderr silenced and the suite saw a message-less exit 1).
+        if ! dd if="$AM2_IMG" of="$SD_OUTPUT_DIR/.am2-rb.bin" bs=512 skip="$1" count="$2" 2>>"$SD_OUTPUT_DIR/.am2-rb.err"; then
+            error "AM2 readback dd failed for $4: $(cat "$SD_OUTPUT_DIR/.am2-rb.err" 2>/dev/null || echo 'no stderr captured')"
+        fi
+        rm -f "$SD_OUTPUT_DIR/.am2-rb.err"
+        cmp -s "$SD_OUTPUT_DIR/.am2-rb.bin" "$3" || error "AM2 image readback differs for $4 (assembled bytes != staged partition)"
+    }
+    am2_readback_cmp "$AM2_P1_START_SECT" "$AM2_P1_COUNT_SECT" "$AM2_BOOTPART" "p1 (FAT32 boot)"
+    # p2 expected = squashfs payload zero-padded to the full partition size.
+    AM2_P2_PADDED="$SD_OUTPUT_DIR/.am2-p2-padded.bin"
+    cp "$AM2_ROOTFS" "$AM2_P2_PADDED"
+    truncate -s "$AM2_ROOT_PART_BYTES" "$AM2_P2_PADDED"
+    am2_readback_cmp "$AM2_P2_START_SECT" "$AM2_P2_COUNT_SECT" "$AM2_P2_PADDED" "p2 (squashfs root)"
+    am2_readback_cmp "$AM2_P3_START_SECT" "$AM2_P3_COUNT_SECT" "$AM2_DATAPART" "p3 (ext4 /data)"
+    rm -f "$SD_OUTPUT_DIR/.am2-rb.bin" "$AM2_P2_PADDED"
+    AM2_MBR_SIG=$(od -An -tx1 -j 510 -N 2 "$AM2_IMG" 2>/dev/null | tr -d ' \n')
+    [ "$AM2_MBR_SIG" = "55aa" ] || error "AM2 image MBR signature missing (expected 55aa)"
+    AM2_IMG_GOT_BYTES=$(stat -c%s "$AM2_IMG" 2>/dev/null || stat -f%z "$AM2_IMG")
+    [ "$AM2_IMG_GOT_BYTES" = "$AM2_IMAGE_BYTES" ] || error "AM2 image size $AM2_IMG_GOT_BYTES != the pinned $AM2_IMAGE_BYTES (XIL2/XIL3 geometry law)"
+    info "  p1 + p2 + p3 readback exact; MBR 55aa; size $AM2_IMAGE_BYTES bytes"
+
+    # ---- Phase A7: manifest + BUILD_INFO + signature admission -------------
+    info "Phase A7: manifest + build info + signer admission..."
+    if [ -n "$SOURCE_DATE_EPOCH" ]; then
+        BUILD_DATE=$(date -u -d "@$SOURCE_DATE_EPOCH" +"%Y-%m-%d %H:%M:%S UTC")
+    else
+        BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
+    fi
+    AM2_IMG_SHA256=$(sha256sum "$AM2_IMG" | awk '{print $1}')
+    AM2_ROOTFS_SHA256=$(sha256sum "$AM2_ROOTFS" | awk '{print $1}')
+    AM2_DATA_SHA256=$(sha256sum "$AM2_DATAPART" | awk '{print $1}')
+    AM2_BOOTFAT_SHA256=$(sha256sum "$AM2_BOOTPART" | awk '{print $1}')
+
+    # artifacts: the signer's required boolean names (COMMON_ZYNQ_ARTIFACTS —
+    # BOOT.bin/uImage/devicetree.dtb/uEnv.txt/bitstream/rootfs) plus the am2
+    # extras; pins: the exact custody record for every consumed input. The
+    # BOOT.bin boolean is HONEST per mode (false for piggyback — the file is
+    # verified as a donor input but not shipped; the piggyback signer policy
+    # drops it, S9 parity).
+    AM2_ARTIFACT_BOOTBIN=true
+    if [ "$AM2_MODE" = "piggyback" ]; then AM2_ARTIFACT_BOOTBIN=false; fi
+    AM2_BOOT_FILES_JSON=""
+    for f in $AM2_BOOT_FILES_IN_IMAGE; do
+        if [ -n "$AM2_BOOT_FILES_JSON" ]; then AM2_BOOT_FILES_JSON="$AM2_BOOT_FILES_JSON, "; fi
+        AM2_BOOT_FILES_JSON="$AM2_BOOT_FILES_JSON\"$f\""
+    done
+    am2_pin_line() { printf '    "%s": {"bytes": %s, "sha256": "%s"}' "$1" "$2" "$3"; }
+    {
+        echo '{'
+        echo '  "schema": "dcentos.am2_sd_image_manifest.v1",'
+        echo "  \"target\": \"${AM2_BOARD_TARGET}${AM2_MODE_TARGET_SUFFIX}\","
+        echo "  \"board_target\": \"$AM2_BOARD_TARGET\","
+        echo "  \"mode\": \"$AM2_MODE\","
+        echo '  "control_board_family": "zynq-bm3-am2",'
+        echo '  "image": "dcentos-am2-sd.img",'
+        echo "  \"image_size_bytes\": $AM2_IMG_GOT_BYTES,"
+        echo "  \"image_sha256\": \"$AM2_IMG_SHA256\","
+        echo "  \"created_utc\": \"$BUILD_DATE\","
+        echo '  "boot_artifacts_complete": true,'
+        echo "  \"boot_inputs_donor_pinned\": $AM2_BOOT_INPUTS_DONOR_PINNED,"
+        echo "  \"boot_files_in_image\": [$AM2_BOOT_FILES_JSON],"
+        echo "  \"partitions\": [[$AM2_P1_START_SECT, $AM2_P1_COUNT_SECT, 12], [$AM2_P2_START_SECT, $AM2_P2_COUNT_SECT, 131], [$AM2_P3_START_SECT, $AM2_P3_COUNT_SECT, 131]],"
+        echo "  \"data_uuid\": \"$AM2_DATA_UUID\","
+        echo '  "requires_sd_present": true,'
+        echo '  "nand_writes": false,'
+        echo '  "physical_qualification": "pending",'
+        echo '  "artifacts": {'
+        echo "    \"BOOT.bin\": $AM2_ARTIFACT_BOOTBIN, \"uImage\": true, \"devicetree.dtb\": true, \"uEnv.txt\": true,"
+        echo '    "bitstream": true, "rootfs": true, "am2-fabric.itb": true, "u-boot.img": true,'
+        echo '    "system_bm.bit.gz": true, "miner.btm": true, "miner.btm.sig": true'
+        echo '  },'
+        echo '  "pins": {'
+        FIRST=true
+        while IFS='|' read -r pin_name pin_bytes _pin_sha; do
+            pin_name="${pin_name#"${pin_name%%[![:space:]]*}"}"
+            pin_name="${pin_name%"${pin_name##*[![:space:]]}"}"
+            [ -n "$pin_name" ] || continue
+            pin_output="$AM2_BOOT_INPUTS/$pin_name"
+            [ "$pin_name" != uEnv.txt ] || pin_output="$AM2_UENV_OUTPUT"
+            f_sha=$(sha256sum "$pin_output" | awk '{print $1}')
+            f_bytes=$(stat -c%s "$pin_output" 2>/dev/null || stat -f%z "$pin_output")
+            $FIRST || echo ','
+            FIRST=false
+            printf '    "%s": {"bytes": %s, "sha256": "%s"}' "$pin_name" "$f_bytes" "$f_sha"
+        done <<< "$AM2_BOOT_PIN_TABLE"
+        echo ','
+        printf '    "rootfs.squashfs": {"bytes": %s, "sha256": "%s"}' "$AM2_ROOTFS_BYTES" "$AM2_ROOTFS_SHA256"
+        echo ','
+        printf '    "data.ext4": {"bytes": %s, "sha256": "%s"}' "$((AM2_DATA_MB * 1024 * 1024))" "$AM2_DATA_SHA256"
+        echo ','
+        printf '    "boot.vfat": {"bytes": %s, "sha256": "%s"}' "$((AM2_BOOT_MB * 1024 * 1024))" "$AM2_BOOTFAT_SHA256"
+        echo ''
+        echo '  }'
+        echo '}'
+    } > "$AM2_IMG.manifest.json"
+    info "  manifest: $AM2_IMG.manifest.json (schema dcentos.am2_sd_image_manifest.v1, target ${AM2_BOARD_TARGET}${AM2_MODE_TARGET_SUFFIX}, mode=$AM2_MODE, donor-pinned=$AM2_BOOT_INPUTS_DONOR_PINNED)"
+
+    rm -f "$AM2_BOOTPART" "$AM2_DATAPART" "$AM2_MKE2FS_CONF" "$AM2_UENV_OUTPUT"
+
+    cat > "$SD_OUTPUT_DIR/BUILD_INFO.txt" << EOF
+=== DCENT_OS AM2 $AM2_MODEL_NAME SD Card Boot (three-partition native SD) ===
+Board target:     $AM2_BOARD_TARGET ($AM2_CHIP_CLASS)
+Mode:             $AM2_MODE (manifest target ${AM2_BOARD_TARGET}${AM2_MODE_TARGET_SUFFIX})
+Control board:    xilinx-zynq-7007s-am2 (atlas: nand+sd, sd-swap)
+Build date:       $BUILD_DATE
+Deterministic:    $(if [ -n "$SOURCE_DATE_EPOCH" ]; then echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"; else echo "no (build clock)"; fi)
+Boot inputs:      $AM2_BOOT_INPUTS (donor-pinned: $AM2_BOOT_INPUTS_DONOR_PINNED)
+Rootfs:           $AM2_ROOTFS ($AM2_ROOTFS_BYTES bytes squashfs, raw p2)
+
+=== Geometry (209 MiB, the XIL2/XIL3 layout) ===
+p1  FAT32 boot   ${AM2_BOOT_MB} MiB @ 1 MiB   ($AM2_MODE: $(echo $AM2_BOOT_FILES_IN_IMAGE | wc -w) pinned donor boot files)
+p2  squashfs     ${AM2_ROOT_MB} MiB @ 97 MiB  (RAW root partition, ro)
+p3  ext4 /data   ${AM2_DATA_MB} MiB @ 145 MiB (uuid $AM2_DATA_UUID)
+
+=== Boot model ($AM2_MODE) ===
+$(if [ "$AM2_MODE" = "piggyback" ]; then
+    echo "Stock-NAND piggyback (the S9 piggyback pattern on am2)."
+    echo "The card carries NO boot.bin: the stock NAND u-boot (untouched — the"
+    echo "boot selection stays NAND) must already permit SD entry. Older loaders"
+    echo "may run uenvcmd; held .139/2016.03 instead runs sd_uenvcmd behind its"
+    echo "existing sd_boot gate. A disabled gate needs a separately authorized"
+    echo "environment change; this image performs no NAND writes."
+    echo "Requires: a compatible resident loader and confirmed SD entry path."
+    echo "Revert: power off, pull the card — the unit boots stock from NAND."
+else
+    echo "Full ten-file card (the card is self-sufficient)."
+    echo "SD boot selected (atlas boot order: SD-card via the controller's boot"
+    echo "selection): the card's own BraiinsOS SPL chain runs sd_uenvcmd."
+    echo "Stock-NAND entry is loader-vintage/gate dependent; uenvcmd is not"
+    echo "executed by the held .139/2016.03 loader. Root is mmcblk0p2 squashfs ro."
+    echo "boot_stock requests the held S17 legacy stock layout on S17-family"
+    echo "images only; incompatible layouts stop without booting DCENT."
+    echo "Revert: power off, pull the card, restore the boot selection to NAND."
+fi)
+
+=== Checksums ===
+dcentos-am2-sd.img SHA256: $AM2_IMG_SHA256
+rootfs.squashfs SHA256: $AM2_ROOTFS_SHA256
+
+This image is SD-boot only; it grants no NAND install or firmware-write
+capability (nand_writes=false, physical_qualification=pending).
+Fund DCENT_OS development: https://d-central.tech/fund/
+EOF
+
+    # Ed25519 admission (same closure as the S9 route: sign with a release
+    # key, or record an explicit unsigned-lab state; never silently skip).
+    SIGN_SD="$SCRIPT_DIR/sign_sd_image.sh"
+    if [ ! -x "$SIGN_SD" ]; then
+        error "sign_sd_image.sh not executable at $SIGN_SD"
+    elif [ -n "${DCENT_RELEASE_SIGNING_KEY:-}" ]; then
+        info "Signing dcentos-am2-sd.img (Ed25519, release key)"
+        bash "$SIGN_SD" "$AM2_IMG" || error "SD .img signing failed (see sign_sd_image.sh output)"
+    else
+        info "Recording explicit unsigned-lab SD .img state"
+        bash "$SIGN_SD" "$AM2_IMG" --allow-unsigned-lab || error "unsigned-lab SD .img admission failed"
+    fi
+
+    # Operator-side verify sidecar (see emit_sha256_sidecar): emitted only
+    # after the full build + sign admission succeeded.
+    emit_sha256_sidecar "$AM2_IMG"
+
+    echo ""
+    echo -e "${BOLD}AM2 SD image ready:${NC} $AM2_IMG"
+    echo -e "  Mode:   $AM2_MODE (target ${AM2_BOARD_TARGET}${AM2_MODE_TARGET_SUFFIX})"
+    echo -e "  Size: $AM2_IMG_GOT_BYTES bytes ($((AM2_IMG_GOT_BYTES / 1024 / 1024)) MB)"
+    echo -e "  SHA256: $AM2_IMG_SHA256"
+    echo ""
+    echo "  Write to SD card: dd if=dcentos-am2-sd.img of=/dev/sdX bs=4M status=progress"
+    echo "  (or balenaEtcher / Rufus in raw-DD mode)"
+    echo ""
+    if [ "$AM2_MODE" = "piggyback" ]; then
+        echo -e "${BOLD}Boot mode: AM2 stock-NAND piggyback (zero NAND writes)${NC}"
+        echo "  1. Flash dcentos-am2-sd.img to the SD card (dd/balenaEtcher raw-DD)"
+        echo "  2. Power off the $AM2_MODEL_NAME, insert the SD card"
+        echo "     (leave the boot selection on NAND — the card carries no SPL)"
+        echo "  3. Power on with an already confirmed resident-loader SD entry"
+        echo "     (uenvcmd on some older loaders; sd_boot/sd_uenvcmd on .139)"
+        echo "  4. Requires a compatible intact resident stock/BraiinsOS loader"
+        echo "  5. Keep the SD card inserted while using DCENT_OS"
+        echo "     Revert: power off, remove the SD card — stock boots from NAND"
+    else
+        echo -e "${BOLD}Boot mode: AM2 $AM2_MODE (atlas sd-swap channel; all ten files)${NC}"
+        echo "  1. Flash dcentos-am2-sd.img to the SD card (dd/balenaEtcher raw-DD)"
+        echo "  2. Power off the $AM2_MODEL_NAME, select SD boot using the exact"
+        echo "     controller's boot procedure (quickstart-s17-family-sd-trial.md),"
+        echo "     insert the SD card, power on"
+        echo "  3. The card's own SPL chain (boot.bin -> u-boot.img -> sd_uenvcmd)"
+        echo "     boots DCENT_OS; stock-NAND entry is vintage/gate dependent"
+        echo "     and this card does not change the persistent environment"
+        echo "  4. Keep the SD card inserted while using DCENT_OS"
+        echo "     Revert: power off, remove the card, restore boot selection"
+    fi
+    echo ""
+    exit 0
+fi
+
 # Exact sibling builders stage a separate rootfs and select only their own
 # identity. Existing S9 invocations retain their original input/output paths.
+$SD_SWAP && error "--sd-swap selects the am2 sd-swap channel mode (DCENTOS_AM2_BOARD_TARGET route). The am1/S9 route uses --standalone / --piggyback."
 case "$S9_BOARD_TARGET" in
     am1-s9) S9_MODEL_NAME=S9 ;;
     am1-s9i|am1-s9j)
@@ -199,13 +910,14 @@ echo ""
 info "Checking host tools..."
 MISSING_TOOLS=()
 
-for tool in mkimage dumpimage gzip; do
+for tool in mkimage dumpimage gzip cmp mktemp; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        if [ "$tool" = "gzip" ]; then
-            MISSING_TOOLS+=("gzip")
-        else
-            MISSING_TOOLS+=("$tool (from u-boot-tools)")
-        fi
+        case "$tool" in
+            mkimage|dumpimage) MISSING_TOOLS+=("$tool (from u-boot-tools)") ;;
+            cmp) MISSING_TOOLS+=("cmp (from diffutils)") ;;
+            mktemp) MISSING_TOOLS+=("mktemp (from coreutils)") ;;
+            *) MISSING_TOOLS+=("$tool") ;;
+        esac
     fi
 done
 
@@ -215,7 +927,9 @@ if $DISK_IMAGE; then
             MISSING_TOOLS+=("$tool (from dosfstools/util-linux)")
         fi
     done
-    if [ "$(id -u)" != "0" ] && ! command -v mcopy >/dev/null 2>&1; then
+    # mcopy is needed by non-root builds AND by SOURCE_DATE_EPOCH builds
+    # (deterministic mode always assembles the FAT via mtools).
+    if { [ "$(id -u)" != "0" ] || [ -n "$SOURCE_DATE_EPOCH" ]; } && ! command -v mcopy >/dev/null 2>&1; then
         MISSING_TOOLS+=("mcopy (from mtools)")
     fi
 fi
@@ -227,7 +941,7 @@ fi
 # Check extracted boot components
 info "Checking extracted boot components..."
 if [ ! -d "$EXTRACTIONS_DIR" ] && [ -d "$KB_EXTRACTIONS_DIR" ]; then
-    warn "Using knowledge-base extraction fallback: $KB_EXTRACTIONS_DIR"
+    warn "Using vendor-inputs extraction fallback: $KB_EXTRACTIONS_DIR"
     EXTRACTIONS_DIR="$KB_EXTRACTIONS_DIR"
     RECOVERY_FIT="$EXTRACTIONS_DIR/mtd6_recovery.bin"
     FPGA_BITSTREAM="$EXTRACTIONS_DIR/mtd2_fpga1.bin"
@@ -251,7 +965,7 @@ if $STANDALONE; then
         RESOLVED_SD_BOOTBIN="$SD_RECOVERY_BOOTBIN"
     elif [ -f "$KB_SD_RECOVERY_BOOTBIN" ]; then
         RESOLVED_SD_BOOTBIN="$KB_SD_RECOVERY_BOOTBIN"
-        warn "Using knowledge-base SD recovery BOOT.BIN: $KB_SD_RECOVERY_BOOTBIN"
+        warn "Using vendor-inputs SD recovery BOOT.BIN: $KB_SD_RECOVERY_BOOTBIN"
     fi
 
     if [ -z "$RESOLVED_SD_BOOTBIN" ]; then
@@ -263,9 +977,9 @@ fi
 if [ -f "$ROOTFS_EXT2_GZ" ]; then
     ROOTFS_INPUT="$ROOTFS_EXT2_GZ"
     ROOTFS_STAGE_NAME="rootfs.ext2.gz"
-    ROOTFS_BOOTARGS_MODE="rw rootfstype=ext2"
+    ROOTFS_BOOTARGS_MODE="detect-ext-family"
     ROOTFS_FIT_COMPRESSION="gzip"
-    ROOTFS_DESCRIPTION="DCENTos ext2 rootfs"
+    ROOTFS_DESCRIPTION="DCENTos ext-family rootfs (probe pending)"
 else
     # Also check for uncompressed rootfs that post-image-ramdisk.sh may have consumed
     if [ -f "$BUILDROOT_OUTPUT/rootfs.ext2" ]; then
@@ -273,9 +987,9 @@ else
         gzip -9 -k "$BUILDROOT_OUTPUT/rootfs.ext2"
         ROOTFS_INPUT="$ROOTFS_EXT2_GZ"
         ROOTFS_STAGE_NAME="rootfs.ext2.gz"
-        ROOTFS_BOOTARGS_MODE="rw rootfstype=ext2"
+        ROOTFS_BOOTARGS_MODE="detect-ext-family"
         ROOTFS_FIT_COMPRESSION="gzip"
-        ROOTFS_DESCRIPTION="DCENTos ext2 rootfs"
+        ROOTFS_DESCRIPTION="DCENTos ext-family rootfs (probe pending)"
     elif [ -f "$ROOTFS_SQUASHFS" ]; then
         ROOTFS_INPUT="$ROOTFS_SQUASHFS"
         ROOTFS_STAGE_NAME="rootfs.squashfs"
@@ -296,10 +1010,19 @@ else
         ROOTFS_FIT_COMPRESSION="none"
         ROOTFS_DESCRIPTION="DCENTos squashfs rootfs (STALE/lab-only)"
     elif [ -f "$ROOTFS_FALLBACK_SQUASHFS" ]; then
-        error "REFUSING to ship the stale fallback rootfs $ROOTFS_FALLBACK_SQUASHFS (pass-3 NEW-1 safety gate).\n  It is the Mar-2026 v0.8.0 base: its dcentrald has NO management-only gate and its baked\n  /etc/dcentrald.toml has a REAL pool (solo.ckpool) + fan_max_pwm=127 -> a fresh SD boot would\n  AUTO-MINE + FAN-BLAST on an unconfigured unit (forbidden by the PWM-30 home rule + config.rs:1430).\n  Build a FRESH rootfs (Buildroot make) so the card carries the current gated daemon + a safe config\n  (url=\"\" / [mining] enabled=false / fan_max_pwm=30), then re-run.\n  For a deliberate lab/diagnostic card ONLY, re-run with ALLOW_STALE_ROOTFS=1."
+        error "REFUSING to ship the stale fallback rootfs $ROOTFS_FALLBACK_SQUASHFS (pass-3 NEW-1 safety gate).\n  It is the Mar-2026 v0.8.0 base: its dcentrald has NO management-only gate and its baked\n  /etc/dcentrald.toml has a REAL pool (solo.ckpool) + fan_max_pwm=127 -> a fresh SD boot would\n  AUTO-MINE + FAN-BLAST on an unconfigured unit (forbidden by the PWM-30 home rule + config.rs:1430).\n  Build a FRESH rootfs (Buildroot make) so the card carries the current gated daemon + a safe config\n  (url=\"\" / [mining] enabled=true / fan_max_pwm=30), then re-run.\n  For a deliberate lab/diagnostic card ONLY, re-run with ALLOW_STALE_ROOTFS=1."
     else
         error "No usable rootfs input found. Checked:\n  - $ROOTFS_EXT2_GZ\n  - $BUILDROOT_OUTPUT/rootfs.ext2\n  - $ROOTFS_SQUASHFS\n  - $ROOTFS_FALLBACK_SQUASHFS\n\nBuild the firmware first or provide an existing squashfs artifact."
     fi
+fi
+
+# The .ext2 basename is not a filesystem-type contract: Buildroot also uses
+# it for ext3/ext4. Probe the exact staged gzip payload below, before mkimage.
+if [ "$ROOTFS_BOOTARGS_MODE" = "detect-ext-family" ]; then
+    for tool in python3 blkid; do
+        command -v "$tool" >/dev/null 2>&1 || error "Missing required ext-family rootfs probe tool: $tool"
+    done
+    [ -r "$SCRIPT_DIR/sd_ext_rootfs_type.py" ] || error "Missing SD rootfs type detector."
 fi
 
 info "All prerequisites satisfied."
@@ -323,42 +1046,58 @@ info "  Boot mode:  $ROOTFS_BOOTARGS_MODE"
 
 header "Phase 2: Extract Kernel"
 
-if [ -f "$EXTRACTED_KERNEL" ]; then
-    info "Kernel already extracted (cached): $EXTRACTED_KERNEL"
-    KERNEL_SIZE=$(stat -c%s "$EXTRACTED_KERNEL" 2>/dev/null || stat -f%z "$EXTRACTED_KERNEL")
-    info "  Size: $KERNEL_SIZE bytes ($((KERNEL_SIZE / 1024)) KB)"
-else
-    info "Extracting kernel from recovery FIT image..."
-    info "  Source: $RECOVERY_FIT"
-    info "  Using dumpimage to extract position 0 (kernel@1)"
+# A filename, zImage prefix and FIT-listed size do not bind a cached kernel:
+# an equally sized kernel from another FIT passes those checks. Always extract
+# position 0 privately, validate it, then compare the complete cache bytes.
+# Only a verified replacement is renamed over a missing/stale cache. A failed
+# extraction leaves the old cache untouched and never reaches image wrapping.
+_kernel_file_ok() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    local magic size
+    magic=$(od -An -tx1 -j "$ZIMAGE_MAGIC_OFFSET" -N 4 "$1" 2>/dev/null | tr -d ' \n') || return 1
+    [ "$magic" = "$ZIMAGE_MAGIC_RAW" ] || return 1
+    size=$(stat -c%s "$1" 2>/dev/null || stat -f%z "$1") || return 1
+    [ "$size" -eq "$2" ] || return 1
+}
 
-    if dumpimage -T flat_dt -p 0 -o "$EXTRACTED_KERNEL" "$RECOVERY_FIT"; then
-        info "  Kernel extracted via dumpimage"
-    else
-        warn "  dumpimage extraction failed — using documented dd fallback"
-        dd if="$RECOVERY_FIT" of="$EXTRACTED_KERNEL" \
-            bs=64K iflag=skip_bytes,count_bytes \
-            skip="$FIT_KERNEL_DATA_OFFSET" count="$FIT_KERNEL_DATA_SIZE" 2>/dev/null
+_prepare_kernel_cache() (
+    # Keep the private reference outside the input directory so a correct,
+    # read-only cache can still be verified without altering donor inputs.
+    _fit_work=$(mktemp -d) || return 1
+    _fit_reference="$_fit_work/kernel.from-fit"
+    _fit_replacement=
+    trap 'rm -f -- "$_fit_reference"; [ -z "$_fit_replacement" ] || rm -f -- "$_fit_replacement"; rmdir -- "$_fit_work" 2>/dev/null || true' EXIT
+    _fit_listing=$(dumpimage -l "$RECOVERY_FIT" 2>/dev/null) || return 1
+    _fit_size=$(printf '%s\n' "$_fit_listing" | awk '!seen && /Data Size:/ {print $3; seen=1}') || return 1
+    case "$_fit_size" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    if ! dumpimage -T flat_dt -p 0 -o "$_fit_reference" "$RECOVERY_FIT"; then
+        echo "Error: could not extract actual FIT position 0; existing kernel cache preserved." >&2
+        return 1
     fi
+    if ! _kernel_file_ok "$_fit_reference" "$_fit_size"; then
+        echo "Error: fresh FIT kernel has invalid zImage magic or differs from its listed size; cache preserved." >&2
+        return 1
+    fi
+    if _kernel_file_ok "$EXTRACTED_KERNEL" "$_fit_size" && cmp -s "$EXTRACTED_KERNEL" "$_fit_reference"; then
+        info "Kernel cache matches complete FIT position 0: $EXTRACTED_KERNEL"
+    else
+        info "Replacing missing or mismatched kernel cache from verified FIT position 0..."
+        _fit_replacement=$(mktemp "${EXTRACTED_KERNEL}.tmp.XXXXXX") || return 1
+        cp "$_fit_reference" "$_fit_replacement" && chmod 0644 "$_fit_replacement" &&
+            cmp -s "$_fit_reference" "$_fit_replacement" &&
+            mv -fT -- "$_fit_replacement" "$EXTRACTED_KERNEL" || return 1
+        _fit_replacement=
+    fi
+    # This closeout covers BOTH missing-cache first extraction and repair.
+    _kernel_file_ok "$EXTRACTED_KERNEL" "$_fit_size" &&
+        cmp -s "$EXTRACTED_KERNEL" "$_fit_reference"
+)
 
-    KERNEL_SIZE=$(stat -c%s "$EXTRACTED_KERNEL" 2>/dev/null || stat -f%z "$EXTRACTED_KERNEL")
-    info "  Extracted: $KERNEL_SIZE bytes ($((KERNEL_SIZE / 1024)) KB)"
-fi
-
-# Verify ARM zImage magic at offset +0x24
-# The ARM zImage format has a magic number 0x016F2818 at byte offset 36
-# which identifies it as a valid ARM Linux boot executable.
-info "Verifying ARM zImage magic..."
-# Use `od` (coreutils, always present) not `xxd` (vim-common, absent on minimal/CI
-# build hosts). With `set -euo pipefail` an undeclared `xxd` here aborts the WHOLE
-# build at exit 127 right after this line — silent "no SD image" failure.
-MAGIC=$(od -An -tx1 -j "$ZIMAGE_MAGIC_OFFSET" -N 4 "$EXTRACTED_KERNEL" 2>/dev/null | tr -d ' \n')
-if [ "$MAGIC" = "$ZIMAGE_MAGIC_RAW" ]; then
-    info "  ARM zImage magic verified: raw bytes 0x$MAGIC (value 0x$ZIMAGE_MAGIC_VALUE) at offset +0x$( printf '%X' $ZIMAGE_MAGIC_OFFSET )"
-else
-    warn "  Expected ARM zImage magic raw bytes 0x$ZIMAGE_MAGIC_RAW (value 0x$ZIMAGE_MAGIC_VALUE) at offset +0x$( printf '%X' $ZIMAGE_MAGIC_OFFSET ), found: 0x$MAGIC"
-    warn "  The kernel may not be a valid ARM zImage. Continuing anyway..."
-fi
+_prepare_kernel_cache || error "Kernel custody failed: a complete FIT-position-0 zImage is required before SD image wrapping."
+KERNEL_SIZE=$(stat -c%s "$EXTRACTED_KERNEL" 2>/dev/null || stat -f%z "$EXTRACTED_KERNEL")
+info "  Verified kernel: $KERNEL_SIZE bytes ($((KERNEL_SIZE / 1024)) KB)"
 
 # Also try to extract kernel description from FIT metadata
 info "Checking FIT image metadata..."
@@ -399,6 +1138,8 @@ mkdir -p "$SD_OUTPUT_DIR"
 # `unzip` -> "Unknown command" -> U-Boot prompt -> card does nothing.
 
 # Kernel as a legacy uImage (load/entry 0x8000)
+# Determinism: mkimage reads SOURCE_DATE_EPOCH from the (re-exported)
+# environment and stamps ih_time with it; unset, it uses the build clock.
 info "Wrapping kernel as legacy uImage..."
 mkimage -A arm -O linux -T kernel -C none -a 0x00008000 -e 0x00008000 \
     -n "DCENT_OS Linux 4.4.92" -d "$EXTRACTED_KERNEL" "$SD_OUTPUT_DIR/uImage" >/dev/null
@@ -406,6 +1147,8 @@ info "  uImage: $(stat -c%s "$SD_OUTPUT_DIR/uImage") bytes"
 
 # Rootfs as a legacy U-Boot ramdisk (uramdisk.image.gz). bootm decompresses this
 # gzip ramdisk ONCE into /dev/ram0; the kernel then mounts it ($ROOTFS_BOOTARGS_MODE).
+# Determinism: gzip uses -n (no name/timestamp) in BOTH modes; the mkimage
+# header time follows SOURCE_DATE_EPOCH when set (see kernel wrap above).
 # CRITICAL (pass-2 regression fix 2026-06-10, P2-1): the ramdisk payload must be a
 # SINGLE gzip layer. The rootfs resolver can hand us an ALREADY-gzipped input
 # (`rootfs.ext2.gz`, the defconfig default) OR a raw squashfs. Gzipping the former
@@ -419,6 +1162,17 @@ if [ "$INPUT_MAGIC" = "1f8b" ]; then
 else
     info "  rootfs input is uncompressed — gzipping once for the -C gzip ramdisk"
     gzip -n -c "$ROOTFS_INPUT" > "$SD_OUTPUT_DIR/rootfs.payload.gz"
+fi
+if [ "$ROOTFS_BOOTARGS_MODE" = "detect-ext-family" ]; then
+    ROOTFS_DETECTED_TYPE=$(python3 "$SCRIPT_DIR/sd_ext_rootfs_type.py" "$SD_OUTPUT_DIR/rootfs.payload.gz") ||
+        error "Staged rootfs filesystem type could not be determined; no boot arguments emitted."
+    case "$ROOTFS_DETECTED_TYPE" in
+        ext2|ext3|ext4) ;;
+        *) error "Unexpected SD rootfs type detector result: $ROOTFS_DETECTED_TYPE" ;;
+    esac
+    ROOTFS_BOOTARGS_MODE="rw rootfstype=$ROOTFS_DETECTED_TYPE"
+    ROOTFS_DESCRIPTION="DCENTos $ROOTFS_DETECTED_TYPE rootfs"
+    info "  decoded staged rootfs: $ROOTFS_DETECTED_TYPE"
 fi
 mkimage -A arm -O linux -T ramdisk -C gzip -a 0 -e 0 \
     -n "DCENT_OS rootfs" -d "$SD_OUTPUT_DIR/rootfs.payload.gz" "$SD_OUTPUT_DIR/uramdisk.image.gz" >/dev/null
@@ -455,10 +1209,12 @@ info "  devicetree.dtb: $(stat -c%s "$SD_OUTPUT_DIR/devicetree.dtb") bytes"
 
 header "Phase 4: FPGA Bitstream"
 
-# The proven legacy flow uses RAW system.bit + `fpga load` (NOT system.bit.gz +
-# `unzip` + `fpga loadb` — that needs the `unzip` command absent from the 2014.01
-# BOOT.BIN). Decompress the NAND-extracted gzip member to a clean raw .bit.
-info "Decompressing FPGA bitstream to raw system.bit..."
+# The proven legacy flow uses uncompressed Xilinx .bit container `system.bit` +
+# `fpga loadb 0` (NOT `fpga load 0` — Xilinx `.bit` files carry a header that
+# `fpga loadb` parses, while `fpga load` expects a headerless `.bin`; and we
+# avoid `system.bit.gz` + `unzip` because `unzip` is absent from the 2014.01
+# BOOT.BIN). Decompress the NAND-extracted gzip member to `system.bit`.
+info "Decompressing FPGA bitstream to Xilinx .bit system.bit..."
 # The NAND-extracted member has trailing pad after the valid gzip stream, so
 # `gzip -cd` decompresses the real bitstream then exits non-zero ("trailing
 # garbage"). That is expected -> `|| true`; the size check below catches a real
@@ -470,7 +1226,7 @@ if [ ! -s "$SD_OUTPUT_DIR/system.bit" ]; then
 fi
 
 FPGA_SIZE=$(stat -c%s "$SD_OUTPUT_DIR/system.bit" 2>/dev/null || stat -f%z "$SD_OUTPUT_DIR/system.bit")
-info "  system.bit: $((FPGA_SIZE / 1024)) KB ($FPGA_SIZE bytes, raw — for 'fpga load')"
+info "  system.bit: $((FPGA_SIZE / 1024)) KB ($FPGA_SIZE bytes, Xilinx .bit — for 'fpga loadb 0')"
 if [ "$FPGA_SIZE" -lt 1000000 ]; then
     warn "  system.bit is only $FPGA_SIZE bytes — expected ~2 MB for the S9 Zynq-7010 bitstream."
 fi
@@ -480,7 +1236,7 @@ fi
 # =============================================================================
 #
 # Braiins sdboot sequence (annotated in
-#  "The sdboot Command"):
+# vendor-inputs/research/architecture/SD_CARD_IMAGE_BUILD.md "The sdboot Command"):
 #
 #   run uenv_load;                          # import uEnv.txt as env vars
 #   test -n ${bootargs} || setenv bootargs  # only set defaults if NOT already set
@@ -496,7 +1252,7 @@ fi
 # the FIT ramdisk and rd_load_image fails -> no root -> boot failure. Setting
 # ramdisk_size in bootargs is the BraiinsOS-proven idiom (their own NAND boot
 # uses "ramdisk_size=33554432 root=/dev/ram", see
-# :35), and the
+# vendor-inputs/research/s19/S19J_PRO_BOOT_CHAIN_FIRMWARE.md:35), and the
 # DISTRIBUTED 2026-04-15 S9  card's uEnv.txt carried exactly this
 # bootargs line.
 # This restores byte-parity with that proven artifact. NOTE: setting bootargs in
@@ -515,7 +1271,8 @@ header "Phase 5: U-Boot Environment"
 # CRITICAL (adversarial-pass fix 2026-06-10): reproduce the PROVEN distributed-beta
 # legacy uEnv exactly.
 # The shipped 2014.01 BOOT.BIN has NO `unzip` command and boots LEGACY images, so:
-#   - RAW system.bit via `fpga load` (size = the real raw .bit, NOT system.bit.gz/unzip/loadb)
+#   - Uncompressed Xilinx .bit `system.bit` via `fpga loadb 0` (NOT `fpga load 0`,
+#     which requires a headerless `.bin`, and NOT `system.bit.gz` + `unzip`)
 #   - legacy `bootm <uImage> <uramdisk.image.gz> <devicetree.dtb>` (separate images, NOT a FIT)
 # uenvcmd  -> run by the 2014.01 standalone BOOT.BIN (the default JP4 card).
 # sd_uenvcmd -> run by a BraiinsOS-2016.03 NAND `sdboot` (the piggyback `fw_setenv sd_boot yes` path).
@@ -528,12 +1285,12 @@ BOOT_SEQ="dcache off && run fpgacmd && fatload mmc 0 0x2000000 uImage && fatload
 
 cat > "$SD_OUTPUT_DIR/uEnv.txt" << EOF
 bootargs=$ROOTFS_BOOTARGS_LINE
-fpgacmd=fatload mmc 0 0x2000000 system.bit $SYSTEM_BIT_HEX && fpga load 0 0x2000000 $SYSTEM_BIT_HEX
+fpgacmd=fatload mmc 0 0x2000000 system.bit $SYSTEM_BIT_HEX && fpga loadb 0 0x2000000 $SYSTEM_BIT_HEX
 uenvcmd=$BOOT_SEQ
 sd_uenvcmd=$BOOT_SEQ
 EOF
 
-info "  uEnv.txt created (legacy flow; raw system.bit $SYSTEM_BIT_HEX bytes via 'fpga load', bootm K R D)"
+info "  uEnv.txt created (legacy flow; Xilinx .bit system.bit $SYSTEM_BIT_HEX bytes via 'fpga loadb 0', bootm K R D)"
 info "  bootargs: ramdisk_size=64MiB + root=/dev/ram0 $ROOTFS_BOOTARGS_MODE (byte-parity with the distributed beta)"
 info "  uenvcmd (2014.01 standalone) + sd_uenvcmd (2016.03 piggyback) — both the legacy no-unzip flow"
 
@@ -626,13 +1383,21 @@ if $DISK_IMAGE; then
     # Create MBR partition table with a single FAT32 partition
     # Type 0x0B = Win95 FAT32, bootable flag set
     # Start at sector 2048 (1MB aligned, standard for modern SD cards)
+    # Determinism: sfdisk generates a fresh random disk id per run; in
+    # SOURCE_DATE_EPOCH mode we pin it with an explicit label-id (derived
+    # from the epoch) so byte 440-443 of the MBR is stable.
     info "  Writing partition table..."
-    sfdisk "$IMG_FILE" << 'SFDISK_EOF' 2>/dev/null
+    if [ -n "$SOURCE_DATE_EPOCH" ]; then
+        printf 'label: dos\nunit: sectors\nlabel-id: 0x%s\n\nstart=2048, type=0b, bootable\n' \
+            "$DETERMINISTIC_DISK_ID" | sfdisk "$IMG_FILE" >/dev/null 2>&1
+    else
+        sfdisk "$IMG_FILE" << 'SFDISK_EOF' 2>/dev/null
 label: dos
 unit: sectors
 
 start=2048, type=0b, bootable
 SFDISK_EOF
+    fi
 
     # Set up loop device for the partition
     # We calculate the partition offset manually: sector 2048 * 512 bytes = 1048576
@@ -648,9 +1413,17 @@ SFDISK_EOF
     # actually attachable. Plain Docker/CI containers run as root but have NO loop
     # devices -> `losetup` fails -> with `set -e` the WHOLE build aborts here. Detect
     # that up front and fall back to the portable mtools method (no root, no loops).
+    # SOURCE_DATE_EPOCH mode ALWAYS uses the mtools method: mount+cp embeds the
+    # kernel wall clock into FAT directory entries (create times) which no stock
+    # tool option can pin, so the loop path is not byte-reproducible. Forcing the
+    # mtools path also makes root and non-root deterministic builds agree
+    # byte-for-byte. (Default mode keeps the historical root-loop behavior.)
     USE_LOOP=false
-    if [ "$(id -u)" = "0" ] && losetup -f >/dev/null 2>&1; then
+    if [ -z "$SOURCE_DATE_EPOCH" ] && [ "$(id -u)" = "0" ] && losetup -f >/dev/null 2>&1; then
         USE_LOOP=true
+    fi
+    if [ -n "$SOURCE_DATE_EPOCH" ] && [ "$(id -u)" = "0" ]; then
+        info "  Deterministic mode: using mtools assembly (loop/mount path embeds wall-clock FAT times)"
     fi
 
     if $USE_LOOP; then
@@ -678,12 +1451,25 @@ SFDISK_EOF
         # Portable fallback: mtools (works as root or non-root, no loop devices --
         # the only method that works in Docker/CI). MTOOLS_SKIP_CHECK=1 bypasses
         # geometry warnings.
+        # Determinism (SOURCE_DATE_EPOCH mode):
+        #   - mkfs.vfat gets `-i <epoch-derived id>`: the FAT32 volume id in
+        #     BOTH the primary and backup VBR is time-derived otherwise.
+        #   - mkfs.vfat gets `--invariant`: the volume-label root-dir entry
+        #     carries a creation time; --invariant pins it to dosfstools'
+        #     constant sentinel (2015-03-14 09:26:52) instead of the clock.
+        #   - mcopy natively honors SOURCE_DATE_EPOCH (exported above, with
+        #     TZ=UTC -- mtools converts through local time) for the FAT
+        #     create/write times of every copied file.
         info "  Formatting FAT32 partition (mtools method)..."
         PART_TMP=$(mktemp)
         # bs=1M, NOT bs=1: the partition offset (1 MiB) and size are whole-MB aligned,
         # so block copy is exact. bs=1 copies ~63 MB byte-by-byte and takes minutes.
         dd if="$IMG_FILE" of="$PART_TMP" bs=1M skip=$((PART_OFFSET / 1048576)) count=$((PART_SIZE / 1048576)) 2>/dev/null
-        mkfs.vfat -F 32 -n "DCENTOS" "$PART_TMP" >/dev/null 2>&1
+        if [ -n "$SOURCE_DATE_EPOCH" ]; then
+            mkfs.vfat -F 32 -n "DCENTOS" --invariant -i "$DETERMINISTIC_DISK_ID" "$PART_TMP" >/dev/null 2>&1
+        else
+            mkfs.vfat -F 32 -n "DCENTOS" "$PART_TMP" >/dev/null 2>&1
+        fi
 
         export MTOOLS_SKIP_CHECK=1
         for f in BOOT.BIN uEnv.txt system.bit uImage devicetree.dtb uramdisk.image.gz; do
@@ -711,7 +1497,15 @@ fi
 header "Build Summary"
 
 # Generate machine-readable build info
-BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
+# Determinism: in SOURCE_DATE_EPOCH mode the recorded build date derives from
+# the epoch (so the manifest/BUILD_INFO metadata matches the timestamps
+# embedded in the image bytes); unset, it is the actual build clock (GNU date
+# -d @epoch; this builder already requires Linux coreutils).
+if [ -n "$SOURCE_DATE_EPOCH" ]; then
+    BUILD_DATE=$(date -u -d "@$SOURCE_DATE_EPOCH" +"%Y-%m-%d %H:%M:%S UTC")
+else
+    BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
+fi
 ROOTFS_SHA256=$(sha256sum "$ROOTFS_INPUT" | awk '{print $1}')
 URAMDISK_SHA256=$(sha256sum "$SD_OUTPUT_DIR/uramdisk.image.gz" | awk '{print $1}')
 
@@ -864,6 +1658,9 @@ if [ -f "$SD_OUTPUT_DIR/dcentos-sd.img" ]; then
         bash "$SIGN_SD" "$SD_OUTPUT_DIR/dcentos-sd.img" --allow-unsigned-lab \
             || error "unsigned-lab SD .img admission failed"
     fi
+    # Operator-side verify sidecar (see emit_sha256_sidecar): emitted only
+    # after the disk image + sign admission succeeded.
+    emit_sha256_sidecar "$SD_OUTPUT_DIR/dcentos-sd.img"
 fi
 
 echo ""

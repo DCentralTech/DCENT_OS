@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline acceptance for L17's CV1835 deletion and retained research inputs.
+"""Offline acceptance for CV1835 brick-vector retirement and clean kernel-ABI overlays.
 
 No compiler, firmware build, hardware endpoint, or historical campaign document
 is opened. The old desktop refusal wrappers are deliberately outside shipped
@@ -23,23 +23,50 @@ REPO = PROJECT.parents[1]
 EXTERNAL = PROJECT / "br2_external_dcentos"
 HAL = PROJECT / "dcentrald/dcentrald-hal/src"
 STOCK = EXTERNAL / "board/cvitek/r16-stock-evidence"
+COMMON = EXTERNAL / "board/cvitek/cv1835-common"
 RETIRED_MODULES = ("cvitek", "cvitek_cold_boot", "cvitek_pinmux")
+EXPECTED_CV1835_DEFCONFIGS = frozenset({
+    "dcentos_cv1835_s19jpro_defconfig",
+    "dcentos_cv1835_s19kpro_defconfig",
+    "dcentos_cv1835_s19xp_defconfig",
+    "dcentos_cv1835_s19jxp_defconfig",
+    "dcentos_cv1835_t21_defconfig",
+    "dcentos_cv1835_s21plus_hydro_defconfig",
+})
 
 
 class Cv1835RetirementTests(unittest.TestCase):
-    def test_no_cv_product_directory_or_defconfig_remains(self) -> None:
+    def test_retired_cv_brick_paths_absent_and_clean_kernel_abi_targets_exact(self) -> None:
         self.assertEqual(
             {p.name for p in (EXTERNAL / "board/cvitek").iterdir()},
-            {"r16-stock-evidence"},
+            {"r16-stock-evidence", "cv1835-common"},
         )
-        self.assertFalse(list((EXTERNAL / "configs").glob("*cv1835*defconfig")))
+        self.assertFalse((EXTERNAL / "board/cvitek/cv1835-s19jpro").exists())
+        defconfigs = {p.name for p in (EXTERNAL / "configs").glob("*cv1835*defconfig")}
+        self.assertEqual(defconfigs, EXPECTED_CV1835_DEFCONFIGS)
         for name in RETIRED_MODULES:
             self.assertFalse((HAL / "platform" / f"{name}.rs").exists(), name)
+        # Clean CV1835 defconfigs are userspace-only: never build kernel or bootloader.
+        for name in sorted(EXPECTED_CV1835_DEFCONFIGS):
+            text = (EXTERNAL / "configs" / name).read_text(encoding="utf-8")
+            with self.subTest(defconfig=name):
+                self.assertNotIn("BR2_LINUX_KERNEL=y", text)
+                self.assertNotIn("BR2_TARGET_UBOOT=y", text)
+                self.assertNotIn("fw_env.config", text)
+                self.assertIn("board/cvitek/cv1835-common/rootfs-overlay", text)
+                self.assertIn("board/cvitek/cv1835-common/post-build.sh", text)
+                self.assertIn("board/cvitek/cv1835-common/post-image.sh", text)
+        # Clean overlay ships mining.enabled = true and Home PWM-30 cap (fan_min_pwm >= 10).
+        toml = (COMMON / "rootfs-overlay/etc/dcentrald-default.toml").read_text(encoding="utf-8")
+        self.assertIn("enabled = true", toml)
+        self.assertIn("fan_min_pwm = 10", toml)
+        self.assertIn("fan_max_pwm = 30", toml)
+        self.assertFalse((COMMON / "rootfs-overlay/etc/fw_env.config").exists())
 
     def test_no_cv_exit_78_wrapper_is_shipped_or_staged(self) -> None:
         retired = re.compile(
             r"safe_sysupgrade_cv_emmc|revert_to_stock_cv1835|"
-            r"build_cv1835_s19jpro|cv1835_overlay_plan|board/cvitek/"
+            r"build_cv1835_s19jpro|cv1835_overlay_plan|board/cvitek/cv1835-s19jpro"
         )
         paths = list((EXTERNAL / "configs").glob("*defconfig"))
         paths += list((EXTERNAL / "board").rglob("post-*.sh"))
@@ -64,10 +91,12 @@ class Cv1835RetirementTests(unittest.TestCase):
             ["git", "ls-files", "-z", "--", "DCENT_OS_Antminer/dcentrald/*/src/*.rs"],
             cwd=REPO, capture_output=True, check=True,
         )
-        paths = [REPO / path for path in result.stdout.decode("utf-8").split("\0") if path]
+        paths = {REPO / path for path in result.stdout.decode("utf-8").split("\0") if path}
+        # Include untracked  kernel-ABI CV1835 HAL files as well.
+        paths.update((HAL / "platform/cv1835_mining").glob("*.rs"))
         self.assertGreater(len(paths), 100)
         retired = re.compile(r"\b(?:cvitek|cvitek_cold_boot|cvitek_pinmux)::")
-        for path in paths:
+        for path in sorted(paths):
             for line in path.read_text(encoding="utf-8").splitlines():
                 # Historical comments are retained RE context, not imports.
                 if not line.lstrip().startswith("//"):
@@ -104,14 +133,16 @@ class Cv1835RetirementTests(unittest.TestCase):
         self.assertIn(decision, defconfig_docs.AUTHORITATIVE_DOCS)
         for path in defconfig_docs.AUTHORITATIVE_DOCS:
             self.assertTrue(path.is_file(), str(path))
-        self.assertEqual(defconfig_docs.collect_claims(decision.read_text(encoding="utf-8")), [])
+        claimed = {token for _, token in defconfig_docs.collect_claims(decision.read_text(encoding="utf-8"))}
+        self.assertEqual(claimed, EXPECTED_CV1835_DEFCONFIGS)
+        for token in claimed:
+            self.assertTrue((EXTERNAL / "configs" / token).is_file(), token)
 
     def test_current_decision_links_resolve_without_opening_history(self) -> None:
         decision = PROJECT / "docs/CV1835_STATUS.md"
         for target in re.findall(r"\]\(([^)]+)\)", decision.read_text(encoding="utf-8")):
             self.assertTrue((decision.parent / target).is_file(), target)
         matrix = (REPO / "SUPPORT_MATRIX.md").read_text(encoding="utf-8")
-        self.assertIn("L17 selected removal", matrix)
         self.assertIn("DCENT_OS_Antminer/docs/CV1835_STATUS.md", matrix)
 
 

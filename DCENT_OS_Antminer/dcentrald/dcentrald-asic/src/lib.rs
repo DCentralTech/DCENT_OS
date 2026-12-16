@@ -45,6 +45,13 @@ pub mod serial_chip_address;
 pub mod uart_trans;
 /// Thin VoltageRail adapters over PIC16 / dsPIC (P1-2 I/O edge).
 pub mod voltage_rail_adapters;
+///  vf-actuation lane (2026-10-15): per-chip frequency +
+/// chain-rail voltage actuation PLANNER — envelope-fenced, slew-limited,
+/// ordered (V-before-F up / F-before-V down, RE-SEARCH-PENDING), with a
+/// bounded audit trail and the default-on conservative profile. Pure
+/// decision core; the dispatcher translation table lives in the module
+/// docs (live wiring is operator-gated bench work, not done in-lane).
+pub mod vf_actuation;
 /// Typed WORK_TX length + kind. Packing admits or errors; no FIFO write.
 pub mod work_tx;
 

@@ -40,21 +40,26 @@
 //!    correctly and no reading has to be discarded to hide an arithmetic bug.
 
 /// TI TMP1075 Device ID register value (`REG_DEVICE_ID` / 0x0F).
-pub const TMP1075_DEVICE_ID: u16 = 0x0075;
+///
+/// Per TI TMP1075 datasheet Table 7-11 (DIEID register, pointer 0x0F):
+/// MSB = 0x75, LSB = 0x00, so a big-endian 16-bit read (`read_reg_u16_be`)
+/// returns `0x7500` (NOT `0x0075`). Note that the pin-compatible TMP1075N
+/// omits register 0x0F and NACKs reads to it.
+pub const TMP1075_DEVICE_ID: u16 = 0x7500;
 
 /// A TI digital temperature sensor that shares the TMP75/TMP1075 register map
 /// for temperature (0x00) but is told apart by Device ID (0x0F).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TiTempPart {
-    /// TMP1075 — Device ID 0x0075 at register 0x0F.
+    /// TMP1075 — Device ID 0x7500 (MSB 0x75, LSB 0x00) at register 0x0F.
     Tmp1075,
-    /// TMP75 / TMP175 / TMP275 family — no Device ID register (0x0F NACKs).
+    /// TMP75 / TMP175 / TMP275 / TMP1075N family — no Device ID register (0x0F NACKs).
     Tmp75Family,
 }
 
 /// Classify a TI digital temp sensor from an optional Device ID read.
 ///
-/// `None` means register 0x0F NACKed (TMP75 family). `Some(0x0075)` is a
+/// `None` means register 0x0F NACKed (TMP75/TMP1075N family). `Some(0x7500)` is a
 /// TMP1075. Any other ID is unknown — do **not** treat it as a Hammer
 /// decode, and do **not** bind `TempSensorKind` from this alone.
 pub fn classify_ti_temp_part(device_id: Option<u16>) -> Option<TiTempPart> {
@@ -274,9 +279,15 @@ mod tests {
 
     #[test]
     fn device_id_distinguishes_tmp1075_from_tmp75_family() {
+        assert_eq!(TMP1075_DEVICE_ID, 0x7500);
         assert_eq!(
             classify_ti_temp_part(Some(TMP1075_DEVICE_ID)),
             Some(TiTempPart::Tmp1075)
+        );
+        assert_eq!(
+            classify_ti_temp_part(Some(0x0075)),
+            None,
+            "byte-swapped 0x0075 must not match TI TMP1075 big-endian DIEID 0x7500"
         );
         assert_eq!(classify_ti_temp_part(None), Some(TiTempPart::Tmp75Family));
         assert_eq!(

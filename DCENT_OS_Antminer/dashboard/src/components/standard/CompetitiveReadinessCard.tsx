@@ -86,7 +86,7 @@ export function CompetitiveReadinessCard({ compact = false }: { compact?: boolea
       } catch (err) {
         if (cancelled) return;
         setReadiness(null);
-        setError(err instanceof Error ? err.message : 'Competitive readiness unavailable.');
+        setError(err instanceof Error ? err.message : 'Firmware readiness unavailable.');
       } finally {
         if (!cancelled) {
           setLoading(false);
@@ -120,7 +120,7 @@ export function CompetitiveReadinessCard({ compact = false }: { compact?: boolea
   return (
     <section
       className="page-surface mining-pipeline-manifest-card"
-      aria-label="Competitive firmware readiness and decentralization gate"
+      aria-label="Firmware readiness and decentralization gate"
       data-competitive-schema={readiness?.schema ?? 'dcentos.competitive.readiness.v1'}
       data-competitive-read-only={String(readiness?.read_only ?? true)}
       data-competitive-control-actions={String(readiness?.control_actions ?? false)}
@@ -139,10 +139,9 @@ export function CompetitiveReadinessCard({ compact = false }: { compact?: boolea
     >
       <div className="page-surface-header mining-pipeline-manifest-header">
         <div>
-          <div className="page-surface-title">Competitive Firmware Readiness</div>
+          <div className="page-surface-title">Firmware Readiness</div>
           <div className="page-surface-copy">
-            Read-only RALPH contract for competitor parity and decentralization gates.
-            Blocked rows are not controls and do not imply live support.
+            Each feature lists its evidence and what still needs verification.
           </div>
         </div>
         <div className="mining-pipeline-manifest-pills">
@@ -259,7 +258,7 @@ export function CompetitiveReadinessCard({ compact = false }: { compact?: boolea
       </div>
 
       <div className="mining-pipeline-manifest-section">
-        <div className="mining-pipeline-manifest-section-title">Competitive Gaps</div>
+        <div className="mining-pipeline-manifest-section-title">Feature Readiness</div>
         <div className="mining-pipeline-manifest-list">
           {visibleFeatures.map(feature => (
             <FeatureRow key={feature.id} feature={feature} />

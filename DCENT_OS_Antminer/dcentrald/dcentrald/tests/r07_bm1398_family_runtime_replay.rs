@@ -222,7 +222,7 @@ fn config(model: Bm1398HybridModel, frequency_mhz: u16, voltage_cv: u16) -> Bm13
             Bm1398HybridDeskPlan::s19_classic(policy(), Bm1398FpgaMidstateMode::Four)
         }
         Bm1398HybridModel::T19 => Bm1398HybridDeskPlan::t19(policy(), Bm1398FpgaMidstateMode::Four),
-        Bm1398HybridModel::S19a | Bm1398HybridModel::S19Plus => {
+        Bm1398HybridModel::S19a | Bm1398HybridModel::S19Plus | Bm1398HybridModel::S19aPro => {
             Bm1398HybridDeskPlan::for_model(model, policy(), Bm1398FpgaMidstateMode::Four)
         }
     };
@@ -680,4 +680,55 @@ fn work_failure_permanently_faults_and_cuts_power_first() {
         .position(|a| matches!(a, Bm1398RuntimeAction::Work { .. }))
         .unwrap();
     assert_eq!(trace[work + 1], Bm1398RuntimeAction::TerminalPowerOff);
+}
+
+/// WP-22: Native BM1398 executor startup must program register `0x14` with the
+/// bit-reversed profile default ticket mask (`0x0000_00ff` for difficulty 256)
+/// on every selected chain before admitting the first work frame.
+#[test]
+fn bm1398_programs_profile_ticket_mask_before_work() {
+    for (target, model, board_name, chips, interval, freq, voltage_cv) in [
+        ("am2-s19pro", Bm1398HybridModel::S19Pro, "NBP1901", 114, 2, 500, 1280),
+        ("am2-s19", Bm1398HybridModel::S19Classic, "NBS1902", 76, 3, 650, 1380),
+        ("am2-t19", Bm1398HybridModel::T19, "NBT1903", 76, 3, 550, 1420),
+        ("am2-s19apro", Bm1398HybridModel::S19aPro, "BHB28501", 100, 2, 575, 1340),
+    ] {
+        let io = FamilyFixtureIo::new(board_name, chips, interval);
+        let events = io.events.clone();
+        let cfg = config(model, freq, voltage_cv);
+        let mut runtime = Bm1398Runtime::new(target, cfg, io).unwrap();
+        ready(runtime.start()).unwrap();
+        let mut words = [0x1234_u32 << 2; 36];
+        words[1] = GENESIS_NBITS;
+        words[2] = GENESIS_NTIME;
+        ready(runtime.submit_work(0, &words)).unwrap();
+        ready(runtime.shutdown()).unwrap();
+
+        let trace = events.lock().unwrap();
+        let ticket_write_pos = trace
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    Bm1398RuntimeAction::Asic {
+                        chain: 0,
+                        operation: TransportOp::SendWriteRegBroadcastBm1397Plus {
+                            reg: 0x14,
+                            value: 0x0000_00ff,
+                        },
+                    }
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!("{target} ({board_name}) did not program 0x14 = 0xff before work")
+            });
+        let first_work_pos = trace
+            .iter()
+            .position(|action| matches!(action, Bm1398RuntimeAction::Work { chain: 0, .. }))
+            .expect("first work frame emitted");
+        assert!(
+            ticket_write_pos < first_work_pos,
+            "{target}: register 0x14 = 0xff must precede first work ({ticket_write_pos} < {first_work_pos})"
+        );
+    }
 }

@@ -1,0 +1,119 @@
+/* ═════════════════════════════════════════════════════════════════════════
+   mode-shared.css — J5 (wave 8, conditional-skins mechanism)
+   ─────────────────────────────────────────────────────────────────────
+   Rule families that are defined in a MODE-EXCLUSIVE stylesheet but are
+   rendered by components OUTSIDE that mode's tree. They live here — in the
+   always-shipped shared layer — so a build selected with
+   DCENT_DASHBOARD_MODE_SET can prune the mode-exclusive files
+   (basic.css / handoff-skin-heater.css for heater, advanced.css /
+   handoff-skin-hacker.css for hacker) without unstyling these shared
+   surfaces. Relocation is provably cascade-inert: every selector below is
+   defined in exactly ONE stylesheet (verified by grep across src/styles —
+   no competing rule anywhere, earlier or later), so source order does not
+   participate in their computed style.
+
+   Moved here, with their original provenance comments:
+     1. .circuit-warning family — from basic.css (line ~2289). The
+        CircuitWarning component is shared with StandardDashboard
+        (KitDashboardPage + StandardDashboard import it), so heater-only
+        scoping was already explicitly rejected when it was class-ified.
+        Load-bearing safety surface: do NOT soften beyond a11y contrast.
+     2. .adv-msg family — from advanced.css (line ~2222). Emitted by
+        restore-to-stock/Confirm.tsx, reachable from StandardDashboard's
+        RestoreToStockModal.
+     3. .dp-table family — from advanced.css (line ~3783). Emitted by
+        standard/WeakChipAdvisoryPanel.tsx (the die-per-chip table reused
+        from the hacker tooling).
+   ═════════════════════════════════════════════════════════════════════════ */
+
+/* ── CircuitWarning — class-ified, UNSCOPED so it renders identically in
+ * Standard mode too (the component is shared with StandardDashboard; its
+ * prop/markup API is frozen — only the chrome moved off inline styles).
+ * Load-bearing safety surface: do NOT soften beyond a11y contrast. */
+.circuit-warning {
+  background: linear-gradient(180deg, rgba(239, 68, 68, 0.18) 0%, rgba(239, 68, 68, 0.08) 100%);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-left: 4px solid #EF4444;
+  border-radius: 12px;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+.circuit-warning__icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: rgba(239, 68, 68, 0.2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #FCA5A5;
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-family: var(--font-heading);
+}
+.circuit-warning__content {
+  flex: 1;
+  min-width: 0;
+}
+.circuit-warning__title {
+  font-family: var(--font-heading);
+  font-weight: 700;
+  font-size: 1rem;
+  color: #FCA5A5;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 4px;
+}
+.circuit-warning__body {
+  font-family: 'Inter', sans-serif;
+  color: #FECACA;
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+.circuit-warning__action {
+  margin-top: 10px;
+  background: rgba(239, 68, 68, 0.18);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-radius: 8px;
+  padding: 8px 14px;
+  color: #FECACA;
+  font-family: var(--font-heading);
+  font-weight: 600;
+  font-size: 0.85rem;
+  cursor: pointer;
+  transition: background 0.15s var(--ease-standard);
+}
+@media (hover: hover) {
+  .circuit-warning__action:hover {
+    background: rgba(239, 68, 68, 0.28);
+  }
+}
+
+/* ── Status message lines (was color:var(--red/green/yellow) + fontSize) ── */
+.adv-msg { font-size: 0.8rem; margin-bottom: 8px; }
+.adv-msg.is-error { color: var(--red); }
+.adv-msg.is-success { color: var(--accent, #00FF41); }
+.adv-msg.is-warn { color: var(--yellow); }
+.adv-msg.is-sm { font-size: 0.75rem; }
+.adv-msg.is-mt { margin-top: 8px; }
+
+/* ── Die-per-chip table (WeakChipAdvisoryPanel in Standard reuses it) ── */
+.dp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  font-family: 'JetBrains Mono', monospace;
+}
+.dp-table thead tr,
+.dp-table tbody tr { border-bottom: 1px solid var(--border); }
+.dp-table th { padding: 6px 10px; color: var(--text-dim); }
+.dp-table th.is-l { text-align: left; }
+.dp-table th.is-r { text-align: right; }
+.dp-table td { padding: 6px 10px; }
+.dp-table td.is-r { text-align: right; }
+.dp-table td.is-chain { color: var(--accent); }

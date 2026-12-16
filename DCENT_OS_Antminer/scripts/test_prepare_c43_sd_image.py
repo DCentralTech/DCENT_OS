@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from test_removable_media_tools import install_writer_fixture, peer_custody
 
 SPEC = importlib.util.spec_from_file_location("c43_image", Path(__file__).with_name("prepare_c43_sd_image.py"))
 IMAGE = importlib.util.module_from_spec(SPEC)
@@ -70,14 +71,20 @@ class C43ImageTests(unittest.TestCase):
         for target in IMAGE.TARGETS:
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
                 root, binaries = self.fixture(Path(temp))
+                read_peer = install_writer_fixture(root)
                 IMAGE.prepare_root(root, target, binaries, ROOT_UUID, IMAGE.DATA_UUIDS[target])
+                self.assertFalse((root / "usr/bin/fw_setenv").is_symlink())
+                self.assertEqual(peer_custody(root / "usr/bin/fw_printenv"), read_peer)
                 self.assertEqual((root / "etc/dcentos/board_target").read_text().strip(), target)
                 self.assertEqual((root / "etc/dcentos/c43-data-uuid").read_text().strip(), IMAGE.DATA_UUIDS[target])
                 config = (root / "etc/dcentrald.toml").read_text()
                 self.assertIn("frequency_mhz = 100", config)
                 self.assertIn("voltage_mv = 8500", config)
                 self.assertIn("enabled = false", config)
-                self.assertIn("0x1393", (root / "etc/dcentrald-experimental.toml").read_text())
+                # 26213c6be removed the editable experimental-risk acknowledgment
+                # staging (configs/beta ships baked defaults only): the staged
+                # root must NOT carry an experimental override anymore.
+                self.assertFalse((root / "etc/dcentrald-experimental.toml").exists())
                 for name in ("S10modules", "S15pic_boot", "S37board_setup", "S99upgrade", "S99verify"):
                     self.assertFalse((root / "etc/init.d" / name).exists())
                 text = (root / "etc/init.d/S82dcentrald").read_text(encoding="utf-8")
@@ -218,6 +225,32 @@ class C43ImageTests(unittest.TestCase):
             files[4].write_text("0\n")
             self.assertNotEqual(subprocess.run(command, check=False).returncode, 0)
             self.assertFalse(receipt.exists())
+
+    def test_assemble_records_inspected_filesystem_identities(self):
+        """SD-ADV-L1/L2: the manifest carries the actual root UUID, pinned
+        data UUID and boot FAT VBR serial read from the partition bytes, so
+        the independent reader can claim-check every one of them."""
+        import uuid as uuid_module
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            root_uuid = "d362a466-39dc-4208-b7fd-203de7d7ad4a"
+            boot = bytearray(67108864)
+            boot[71:82] = b"DCENT_C43  "
+            boot[67:71] = struct.pack("<I", 0xA970508D)
+            rootfs = bytearray(134217728)
+            rootfs[1128:1144] = uuid_module.UUID(root_uuid).bytes
+            data = bytearray(67108864)
+            for name in ("BOOT.BIN", "uImage", "devicetree.dtb",
+                         "c43-system.bin", "c43-fabric.itb", "uEnv.txt"):
+                (output / name).write_bytes(b"synthetic " + name.encode())
+            (output / "boot.vfat").write_bytes(bytes(boot))
+            (output / "rootfs.ext2").write_bytes(bytes(rootfs))
+            (output / "data.ext4").write_bytes(bytes(data))
+            image = IMAGE.assemble(output, "am1-s9se")
+            manifest = json.loads(Path(str(image) + ".manifest.json").read_text())
+            self.assertEqual(manifest["root_uuid"], root_uuid)
+            self.assertEqual(manifest["data_uuid"], DATA_UUID)
+            self.assertEqual(manifest["boot_fat_serial"], "0xa970508d")
 
 
 if __name__ == "__main__":

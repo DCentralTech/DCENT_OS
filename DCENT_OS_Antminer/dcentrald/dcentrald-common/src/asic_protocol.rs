@@ -195,12 +195,14 @@ pub fn admit_protocol_over_transport(
             | ChainTransportKind::Serial
             | ChainTransportKind::UartTrans,
         ) => true,
-        // Amlogic / serial BM1366/68/70
+        // Amlogic / serial / Zynq-hydro BM1366/68/70
         (
             AsicProtocolIdentity::Bm1366
             | AsicProtocolIdentity::Bm1368
             | AsicProtocolIdentity::Bm1370,
-            ChainTransportKind::Serial | ChainTransportKind::UartTrans,
+            ChainTransportKind::ZynqHybrid
+            | ChainTransportKind::Serial
+            | ChainTransportKind::UartTrans,
         ) => true,
         _ => false,
     };

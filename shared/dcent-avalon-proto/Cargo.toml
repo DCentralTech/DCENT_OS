@@ -16,12 +16,20 @@ csv = { version = "=1.4.0", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+sha2 = "0.10"
+
 [features]
 default = []
 serde = ["dep:serde"]
 # Pure held-binary TX serialization research only. This feature adds no I/O
 # and leaves the Nano 3 profile's native transmit/mining authority false.
 nano3-native-tx-research = ["dep:sha2"]
+# Pure K230 install/coexistence planning: evidence-pinned model NAND maps,
+# stock OTA/Udisk package parsing with SHA-256 verification, CGMiner version
+# detection preflight, and a non-authoritative AUP->model write-plan adapter.
+# Design-stage (lane C11): no I/O, no USB, no flash capability.
+k230-capsule = ["dep:sha2"]
 # File-only conversion of operator-exported Saleae UART analyzer CSVs. The CLI
 # rejects device/symlink paths and contains no serial, USB, network, or TX code.
 nano3-capture-cli = ["nano3-native-tx-research", "dep:csv"]

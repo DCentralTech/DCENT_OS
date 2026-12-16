@@ -16,9 +16,17 @@ struct MockControls {
     psu_failed: AtomicBool,
     configure_gate: Mutex<Option<Gate>>,
     heartbeat_gate: Mutex<Option<Gate>>,
+    fan_gate: Mutex<Option<Gate>>,
     heartbeat_delay: Mutex<Duration>,
 }
 impl MockControls {
+    fn block_fans_once(&self) -> (tokio::sync::oneshot::Receiver<()>, mpsc::SyncSender<()>) {
+        let (started, seen) = tokio::sync::oneshot::channel();
+        let (release, wait) = mpsc::sync_channel(1);
+        *self.fan_gate.lock().unwrap() = Some(Gate { started, release: wait });
+        (seen, release)
+    }
+
     fn event(&self, event: &'static str) -> Result<()> {
         if self.terminal.load(Ordering::SeqCst) {
             return Err(error("mock controls terminal"));
@@ -84,8 +92,19 @@ impl Controls for MockControls {
         }
         Ok(())
     }
-    fn fans(&self, _: Instant) -> Result<Vec<(u8, u32)>> {
+    fn prepare_fan_sample(&self, _: Instant) -> Result<()> {
+        self.event("prepare-fans")
+    }
+    fn sample_fans(&self, _: Instant) -> Result<Vec<(u8, u32)>> {
         self.event("fans")?;
+        let gate = self.fan_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.started.send(());
+            gate.release.recv_timeout(Duration::from_secs(3)).unwrap();
+            if self.terminal.load(Ordering::SeqCst) {
+                return Err(error("mock fan worker fenced while sampling"));
+            }
+        }
         Ok(vec![
             (0, 2000),
             (1, 2000),
@@ -192,6 +211,95 @@ async fn actual_pic_worker_and_power_orchestrator_cover_every_selected_populatio
 }
 
 #[tokio::test]
+async fn board_and_tach_reads_overlap_and_work_waits_for_both() {
+    let (pic_owner, pic, controls) = fixture([true, false, false]).await;
+    let owner = Arc::new(ClassicAmlPowerOwner::test_with(pic_owner, controls.clone()));
+    owner
+        .start_at(13.4, 1800, Instant::now() + Duration::from_secs(20))
+        .await
+        .unwrap();
+    let previous_frames = pic.trace.lock().unwrap().frames.len();
+    let (pic_seen, release_pic) = pic.block_once();
+    let (fans_seen, release_fans) = controls.block_fans_once();
+    let refresh_owner = owner.clone();
+    let refresh = tokio::spawn(async move { refresh_owner.health_at(deadline()).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        pic_seen.await.unwrap();
+        fans_seen.await.unwrap();
+    })
+    .await
+    .expect("the fan read must start while the first PIC transaction is held");
+    let events = controls.state.lock().unwrap().events.clone();
+    assert_eq!(&events[events.len() - 3..], &["psu-heartbeat", "prepare-fans", "fans"]);
+    let work_owner = owner.clone();
+    let mut work = tokio::spawn(async move { work_owner.require_work_health_at(deadline()).await });
+    release_pic.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let recorded_adc = pic.trace.lock().unwrap().frames[previous_frames..]
+                .iter()
+                .any(|(_, frame)| frame[3] == 0x3a);
+            if recorded_adc {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the PIC voltage read must advance while all fan tach data is still held");
+    assert!(!refresh.is_finished());
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut work).await.is_err());
+    release_fans.send(()).unwrap();
+    let health = refresh.await.unwrap().unwrap();
+    assert_eq!(health.temperatures.len(), 4);
+    assert_eq!(health.voltages.len(), 1);
+    assert_eq!(health.fans.len(), 4);
+    assert_eq!(work.await.unwrap().unwrap(), health.observed_from);
+    assert!(owner.close_at(deadline()).await.software_cleanup_complete());
+}
+
+#[tokio::test]
+async fn pic_failure_fences_while_tach_worker_stays_owned_for_close() {
+    let (pic_owner, pic, controls) = fixture([true, false, false]).await;
+    let owner = Arc::new(ClassicAmlPowerOwner::test_with(pic_owner, controls.clone()));
+    owner
+        .start_at(13.4, 1800, Instant::now() + Duration::from_secs(20))
+        .await
+        .unwrap();
+    let (pic_seen, release_pic) = pic.block_once();
+    let (fans_seen, release_fans) = controls.block_fans_once();
+    let refresh_owner = owner.clone();
+    let refresh = tokio::spawn(async move { refresh_owner.health_at(deadline()).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        pic_seen.await.unwrap();
+        fans_seen.await.unwrap();
+    })
+    .await
+    .expect("both physical reads must be pending");
+    pic.bad_heartbeat.store(0x20, Ordering::SeqCst);
+    release_pic.send(()).unwrap();
+    let health = tokio::time::timeout(Duration::from_secs(1), refresh)
+        .await
+        .expect("failed PIC health must return before the fan sample is released")
+        .unwrap();
+    assert!(health.is_err());
+    assert!(owner.require_work_health_at(deadline()).await.is_err());
+    let close = owner.close_at(Instant::now() + Duration::from_millis(400)).await;
+    assert!(!close.software_cleanup_complete());
+    assert!(close.errors().iter().any(|error| error.contains("workers did not quiesce")));
+    assert!(!controls.state.lock().unwrap().rail);
+    release_fans.send(()).unwrap();
+    let retired = owner.close_at(deadline()).await;
+    assert!(retired.same_owner(&owner));
+    assert!(retired.errors().iter().all(|error| !error.contains("workers did not quiesce")), "{retired:?}");
+    // Retirement of the fan worker allows PSU close. It cannot establish
+    // that a deliberately failed PIC transaction has a clean parser receipt.
+    let state = controls.state.lock().unwrap();
+    assert!(state.events.contains(&"close"));
+    assert!(!state.rail);
+}
+
+#[tokio::test]
 async fn source_paced_three_board_refresh_returns_its_own_fresh_timestamp_to_waiting_work() {
     let (pic, _, controls) = fixture([true, true, true]).await;
     // PIC simulation uses the actual production 50/100/50ms LM75 delays and
@@ -283,14 +391,32 @@ async fn each_control_failure_closes_work_and_still_attempts_all_pic_cuts() {
 
 #[tokio::test]
 async fn live_fan_failure_fences_composition_and_independent_cut_precedes_owner_release() {
-    let (pic_owner, _, controls) = fixture([true, true, true]).await;
-    let owner = ClassicAmlPowerOwner::test_with(pic_owner, controls.clone());
+    let (pic_owner, pic, controls) = fixture([true, true, true]).await;
+    let owner = Arc::new(ClassicAmlPowerOwner::test_with(pic_owner, controls.clone()));
     owner
         .start_at(13.4, 1800, Instant::now() + Duration::from_secs(20))
         .await
         .unwrap();
     controls.stopped_fan.store(true, Ordering::SeqCst);
-    assert!(owner.health_at(deadline()).await.is_err());
+    let (pic_started, release_pic) = pic.block_once();
+    let (fans_started, release_fans) = controls.block_fans_once();
+    let reading = owner.clone();
+    let refresh = tokio::spawn(async move { reading.health_at(deadline()).await });
+    pic_started.await.unwrap();
+    fans_started.await.unwrap();
+    release_fans.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while controls.state.lock().unwrap().rail {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fan failure must cut the rail before the held PIC read completes");
+    assert!(controls.terminal.load(Ordering::SeqCst));
+    assert!(owner.is_fenced());
+    assert!(!refresh.is_finished());
+    release_pic.send(()).unwrap();
+    assert!(refresh.await.unwrap().is_err());
     assert!(owner.require_work_health_at(deadline()).await.is_err());
     let closed = owner.close_at(deadline()).await;
     assert!(closed.software_cleanup_complete());

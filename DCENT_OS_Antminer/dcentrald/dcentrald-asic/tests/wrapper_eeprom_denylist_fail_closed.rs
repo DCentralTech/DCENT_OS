@@ -91,7 +91,7 @@ fn prelude_is_address_independent_predicate_is_load_bearing() {
 
 #[test]
 fn eeprom_address_range_documented_constants_are_stable() {
-    // Pin the PRODUCTION predicate, not a literal copy of it. If a future agent
+    // Pin the PRODUCTION predicate, not a literal copy of it. If a future maintainer
     // narrows `is_eeprom_denylist_addr` (e.g. to 0x50..=0x53), the .74 hb2 EEPROM-
     // corruption protection regresses for hashboards 4-7 and THIS test fails —
     // which the previous tautological `(0x50..=0x57).contains(addr)` checked

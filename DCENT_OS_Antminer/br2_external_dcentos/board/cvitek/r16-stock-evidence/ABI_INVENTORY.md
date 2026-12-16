@@ -54,7 +54,7 @@ them).
 | /dev/ttyS3 | chain 2 UART (DTB serial@04170000, alias serial3) | uart_trans.ko literal + fdt 5b62a37d |
 | /dev/ttyS4 | chain 3 UART (DTB serial@041C0000, alias serial4) | uart_trans.ko literal + fdt 5b62a37d |
 | /dev/uart_trans | uart_trans.ko chrdev ('register uart_trans chrdev success'); BM1362 wire transport | fixtures/uart_trans.ko 48ebbbc3 |
-| /dev/mem | busybox devmem pinmux replay path (S37/cvidaemon writes) | S37 devmem lines b09fcd17/5ef8441d + cvidaemon 8638900f |
+| /dev/mem | busybox devmem S37 initialization path; cvidaemon reboot use is separate | S37 devmem lines b09fcd17/5ef8441d; cvidaemon run_reboot 8638900f |
 | /dev/mmcblk0p1 | GPT kernel partition (updateporc write law) | updateporc.sh 7d71a778 blkdiscard+dd |
 | /dev/mmcblk0p3 | GPT minerfs partition (updateporc write law) | updateporc.sh 7d71a778 blkdiscard+dd |
 | /dev/mmcblk0p4 | GPT sig partition (updateporc write law) | updateporc.sh 7d71a778 blkdiscard+dd |
@@ -103,10 +103,21 @@ them).
 | /etc/subtype | CVCtrl_BHB42XXX (20221226 BMU + s19pro) / CVCtrl_BHB56XXX (s19kpro/s19xp/s19jxp) / CVCtrl_BHB6870X (t21); contract classifier binds BHB42XXX -> Pic1704 only | subtype fixtures 5b8d906a/3ef605ca/5a90581d |
 | /etc/fw-info | JSON identity {miner, model, platform=cv, fw_version, install_type=nand} | toolbox cv1835_bcb100_variant_evidence overlay pins |
 | updateporc.sh BMU law | BMU split -> openssl sha256 verify chain (/etc/bitmain[.release].pub) -> p1,p4,p3 blkdiscard+dd -> sleep 3 -> sync; no backup, no readback, no env seam | fixtures/updateporc.sh 7d71a778 (identical 20221226 + 5/5 bundles) |
-| cvidaemon clock-gate unlock | devmem 0x03005D00 32 0x4D474E35 ('5NGM') + dynamic 0x03005D04 template write | fixtures/cvidaemon.bin 8638900f (identical 5/5) |
+| cvidaemon UDP-triggered reboot path | run_reboot: get_ip_uint -> devmem 0x03005D00 32 0x4D474E35 + dynamic 0x03005D04 -> sync -> reboot -f; not S37 initialization or watchdog feeding | fixtures/cvidaemon.bin 8638900f; REA Ghidra12.1.4 run_reboot@0x401568, caller handle_udp_msg@0x401758 |
 | S37bitmainer_setup + S70cgminer | pinmux/GPIO/PWM init + lsmod-guarded module loads (two S37 builds: b09fcd17, 5ef8441d; one S70 build: 617dbd58) | fixtures/s37_*.sh, fixtures/s70_cgminer_variant_617dbd58.sh |
 | busybox devmem + aarch64 userspace | pinmux replay executor; /lib/ld-linux-aarch64.so.1 loader | updateporc/cvidaemon string census |
 | kernel 4.9.38 aarch64 ABI family | all five held module vermages are 4.9.38 variants (SMP preempt mod_unload aarch64); a built candidate's kernel must be this ABI or the out-of-tree modules must stay absent | module fixture vermagic strings |
+
+2026-10-18 context correction: actual REA Ghidra 12.1.4 decompilation and
+instruction evidence place both cvidaemon `devmem` strings in `run_reboot`
+(`0x401568..0x4015eb`), reached from the UDP `CVI_REBOOT` handler. Their
+presence alone did not support the earlier "clock-gate unlock" initialization
+label. The initialization table now contains only the 23 S37 pinmux writes
+(plus its separately listed four Schmitt writes); the literal reboot marker
+is retained separately and the initialization classifier rejects both reboot
+addresses. This establishes call context, not undocumented register semantics,
+successful reboot on a board, or a watchdog lifecycle. Full Evidence and IDs:
+the retained CVitek analysis report.
 
 ## Stop-where-bytes-end (evidence-blocked, not desk-closable)
 

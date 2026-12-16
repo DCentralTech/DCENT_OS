@@ -1,0 +1,31 @@
+# CPU model only. Exact physical controller and 108-chip chain operation remain outside this profile.
+[general]
+hostname = "dcentos-s19jplus-model"
+log_level = "info"
+
+[mining]
+enabled = false
+model = "s19jplus"
+passthrough = false
+
+[platform]
+target = "am3-aml-s19jplus"
+board_target = "am3-s19jplus"
+
+[pool]
+url = ""
+
+[api]
+http_port = 8080
+http_bind = "127.0.0.1"
+cgminer_bind_lan = false
+cgminer_lan_writes = false
+
+[watchdog]
+enabled = false
+
+[donation]
+enabled = false
+
+[hash_on_disconnect]
+enabled = false

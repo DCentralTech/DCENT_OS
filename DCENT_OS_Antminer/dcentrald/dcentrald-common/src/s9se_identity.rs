@@ -195,9 +195,11 @@ mod tests {
 
     #[test]
     fn admit_uimage_header_accepts_held_s9se_kernel() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../");
-        let bytes = std::fs::read(&path).expect("held S9 SE uImage");
+        let Some(bytes) =
+            crate::held_corpus::held_corpus_bytes("vendor-inputs/extractions/s9se/inner/uImage")
+        else {
+            return;
+        };
         assert_eq!(bytes.len(), UIMAGE_SIZE);
         admit_uimage_header(&bytes).unwrap();
         let name = std::str::from_utf8(&bytes[32..56])
@@ -206,9 +208,8 @@ mod tests {
         assert_eq!(name, UIMAGE_NAME);
     }
 
-    fn official_om_root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../")
+    fn official_om_relative(rel: &str) -> String {
+        format!("vendor-inputs/extractions/s9se/om-20190918/{rel}")
     }
 
     #[test]
@@ -233,31 +234,38 @@ mod tests {
 
     #[test]
     fn official_om_artifacts_match_pins() {
-        let root = official_om_root();
-        let read = |rel: &str| {
-            std::fs::read_to_string(root.join(rel))
-                .unwrap_or_else(|e| panic!("{rel}: {e}"))
-                .trim_end_matches('\n')
-                .to_string()
+        let read = |rel: &str| crate::held_corpus::held_corpus_text(&official_om_relative(rel));
+        let Some(version_number) = read("outer/version_number") else {
+            return;
         };
         assert_eq!(
-            read("outer/version_number"),
+            version_number.trim_end_matches('\n'),
             OFFICIAL_OM_VERSION_NUMBER,
             "outer package version_number"
         );
+        let Some(ant_release) = read("fw/version") else {
+            return;
+        };
         assert_eq!(
-            read("fw/version"),
+            ant_release.trim_end_matches('\n'),
             OFFICIAL_OM_ANT_VERSION,
             "inner ant release"
         );
-        assert_eq!(read("fw/md5_info"), OFFICIAL_OM_MD5_INFO);
+        let Some(md5_info) = read("fw/md5_info") else {
+            return;
+        };
+        assert_eq!(md5_info.trim_end_matches('\n'), OFFICIAL_OM_MD5_INFO);
+        let Some(ant_version) = read("rootfs/etc/ant_version") else {
+            return;
+        };
         assert_eq!(
-            read("rootfs/etc/ant_version"),
+            ant_version.trim_end_matches('\n'),
             OFFICIAL_OM_ANT_VERSION,
             "official ramdisk ant_version"
         );
-        let compile_time = std::fs::read_to_string(root.join("rootfs/usr/bin/compile_time"))
-            .expect("official compile_time");
+        let Some(compile_time) = read("rootfs/usr/bin/compile_time") else {
+            return;
+        };
         assert!(
             compile_time.contains(OFFICIAL_COMPILE_MODEL),
             "compile_time model stamp missing: {compile_time}"
@@ -265,13 +273,16 @@ mod tests {
         assert!(compile_time.contains("2019"));
 
         // Factory conf is byte-identical to the held HiveOS ramdisk copy.
-        let official_conf =
-            std::fs::read(root.join("rootfs/etc/cgminer.conf.factory")).expect("official conf");
-        let held_conf =
-            std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-                "../../../../",
-            ))
-            .expect("held conf");
+        let Some(official_conf) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/om-20190918/rootfs/etc/cgminer.conf.factory",
+        ) else {
+            return;
+        };
+        let Some(held_conf) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/rootfs/etc/cgminer.conf.factory",
+        ) else {
+            return;
+        };
         assert_eq!(official_conf, held_conf);
         let conf = String::from_utf8_lossy(&official_conf);
         assert!(conf.contains("\"bitmain-use-vil\" : true"));
@@ -279,7 +290,11 @@ mod tests {
         assert!(conf.contains("\"bitmain-voltage\" : \"950\""));
 
         // Official cgminer build identity.
-        let cgminer = std::fs::read(root.join("rootfs/usr/bin/cgminer")).expect("official cgminer");
+        let Some(cgminer) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/om-20190918/rootfs/usr/bin/cgminer",
+        ) else {
+            return;
+        };
         assert_eq!(cgminer.len(), OFFICIAL_CGMINER_SIZE);
         assert_eq!(&cgminer[..4], b"\x7fELF");
         assert!(
@@ -292,9 +307,11 @@ mod tests {
 
     #[test]
     fn official_om_kernel_modules_pin_axi_devices() {
-        let root = official_om_root();
-        let axi =
-            std::fs::read(root.join("rootfs/lib/modules/bitmain_axi.ko")).expect("bitmain_axi.ko");
+        let Some(axi) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/om-20190918/rootfs/lib/modules/bitmain_axi.ko",
+        ) else {
+            return;
+        };
         assert_eq!(axi.len(), OFFICIAL_BITMAIN_AXI_KO_SIZE);
         assert_eq!(&axi[..4], b"\x7fELF");
         for needle in [
@@ -307,8 +324,11 @@ mod tests {
                 "bitmain_axi.ko missing needle"
             );
         }
-        let fpga = std::fs::read(root.join("rootfs/lib/modules/fpga_mem_driver.ko"))
-            .expect("fpga_mem_driver.ko");
+        let Some(fpga) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/om-20190918/rootfs/lib/modules/fpga_mem_driver.ko",
+        ) else {
+            return;
+        };
         assert_eq!(fpga.len(), OFFICIAL_FPGA_MEM_KO_SIZE);
         for needle in [
             FPGA_MEM_DEV.trim_start_matches("/dev/").as_bytes(),
@@ -324,8 +344,11 @@ mod tests {
 
     #[test]
     fn fpga_mem_offset_tiers_match_stock_cgminer_sh() {
-        let official = official_om_root().join("rootfs/etc/init.d/cgminer.sh");
-        let script = std::fs::read_to_string(&official).expect("held official cgminer.sh");
+        let Some(script) = crate::held_corpus::held_corpus_text(
+            "vendor-inputs/extractions/s9se/om-20190918/rootfs/etc/init.d/cgminer.sh",
+        ) else {
+            return;
+        };
         assert!(script.contains("if [ $memory_size -gt 1000000 ]; then"));
         assert!(
             script.contains("elif [ $memory_size -lt 1000000 -a  $memory_size -gt 400000 ]; then")

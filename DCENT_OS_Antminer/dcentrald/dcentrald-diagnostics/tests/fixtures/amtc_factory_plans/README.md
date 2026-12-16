@@ -15,3 +15,5 @@ Hashes and semantic provenance for the original eight profiles are recorded in
 The T9+ fixture is the exact 2,172-byte content of
 +`, SHA-256
 `2c336abff413e5918cd09e28c2d89d4f228cf4a10350630cd8c4bc350d78ba66`.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

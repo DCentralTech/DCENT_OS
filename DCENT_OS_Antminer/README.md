@@ -11,7 +11,6 @@ leading Bitcoin mining technology company since 2016.
 [Website](https://d-central.tech/dcent-os/) ·
 [Quick start](#-quick-start) ·
 [Platforms](#-supported-hardware) ·
-[How it compares](#-how-it-compares) ·
 [FAQ](#-faq) ·
 [Governance](GOVERNANCE.md)
 
@@ -72,18 +71,10 @@ it, build on it.
 
 ## Why DCENT_OS exists
 
-Stock Antminer firmware and the major aftermarket firmwares are built for people who run hundreds
-of miners in a warehouse. For **home miners**, they all fall short in the same ways — and DCENT_OS
-fixes each one:
-
-| The home-miner problem | DCENT_OS |
-| --- | --- |
-| **Mandatory dev fees** — 1.5–2.8% of your hashrate skimmed forever, no opt-out | **No mandatory fee — 0% by default.** The optional donation is off until you turn it on (1–5%), fully visible, and one tap off. |
-| **Loud by default** — fans pinned at 100% from boot | **Quiet by design.** Low-PWM boot, PID thermal control, and a policy that cuts hash before raising noise. |
-| **PSU whitelists** — refuses unrecognized or "non-smart" PSUs | **PSU bypass.** No Loki board or smart-PSU requirement on proven lanes; PSU paths stay per-platform/live-gated. |
-| **Closed firmware** — no source, no audit trail, no way to fix a bug | **Open source (GPL-3.0).** Read every line, build it yourself, fork it. |
-| **One firmware per chip** — locked to a single board generation | **Universal hash boards.** One firmware, five chip families, ChipID auto-detection. Mix generations on one control board. |
-| **Vendor lock-in** — the vendor goes dark, your upgrade path goes dark | **Yours forever.** Original open code, no license server, no phone-home, no remote backdoor. |
+DCENT_OS gives home miners a local dashboard for heat output, fan feedback and
+pool settings. The cooling policy cuts hash before increasing fan noise. Donation
+is off (0%) by default. Owners can choose a rate from 1% to 5% and turn it off
+again in settings.
 
 DCENT_OS is **original code** — a clean rewrite, not a fork of BraiinsOS or VNish. It is informed
 by public reverse-engineering work (BraiinsOS, ESP-Miner, Mujina), but every line of `dcentrald`
@@ -93,8 +84,8 @@ is D-Central's own, under GPL-3.0.
 
 ## ✨ Key features
 
-- **Auto-tuner** — per-chain frequency/voltage curves found at runtime, with hard voltage and
-  fan-safety clamps. Efficiency-first (J/TH) by default.
+- **Autotuning** ships off by default. S9 owners can opt into Experimental per-chip frequency
+  tuning within the board's safety limits.
 - **Universal hash-board compatibility** — ChipID auto-detection across **BM1387, BM1397, BM1398,
   BM1362, BM1368/BM1366**. The validated/lab path can use an inexpensive S9 control board to
   drive supported later-generation hash boards while DCENT_OS loads the right driver. This is a
@@ -108,7 +99,7 @@ is D-Central's own, under GPL-3.0.
   failover soak remain open.
 - **A/B sysupgrade OTA** — inactive-slot writes, atomic U-Boot env flip, and signed update bundles.
   Failed-boot recovery is platform/runbook-gated; keep a serial or SD recovery path.
-- **Three-mode dashboard** — Space Heater / Mining / Hacker, local-first (no cloud, no telemetry,
+- **Three-mode dashboard** — Heating / Standard / Advanced, local-first (no cloud, no telemetry,
   no Google Fonts, no CDN calls).
 - **Safety-first firmware** — EEPROM write-protection at the hardware-abstraction layer, thermal
   supervision with graded throttling, and a teardown that cuts hash power before fan noise.
@@ -126,11 +117,9 @@ is D-Central's own, under GPL-3.0.
 DCENT_OS ships a local React/TypeScript dashboard served straight off the miner — **no account, no
 cloud, no phone-home.** It has three skins for three kinds of operator:
 
-- **🔥 Space Heater** — quiet-first, BTU/h headline, thermostat-style control. For "I want a warm
-  room that happens to earn sats."
-- **⛏️ Mining** — hashrate-first, classic miner UX, efficiency and pool telemetry front and center.
-- **💻 Hacker** — every register, every probe, every diagnostic surfaced. For people who want to
-  see the FPGA.
+- **🔥 Heating** — Heat first, sats second. Set a heat target and monitor BTU/h.
+- **⛏️ Standard** — Maximize hashrate and efficiency. Monitor shares and manage pools.
+- **💻 Advanced** — Build, break and fix miners. Inspect diagnostics and tools for your platform.
 
 ### 🐾 Your companion — chat with your miner
 
@@ -144,10 +133,9 @@ never leaves the browser.
 
 ### 🎚️ Honest tuning — "Tune by Priority"
 
-Tell DCENT_OS what matters — a wall-watt budget, a hashrate target, a fan-noise cap, a heat target,
-max hashrate, or best efficiency — and the autotuner converges per-chain frequency/voltage to that
-envelope. Every before→after number is labelled a **predicted estimate from your setpoints, not
-measured telemetry** — DCENT_OS never shows you a number it didn't actually measure.
+Choose a tuning priority to preview its setpoints. Power and before-and-after predictions are
+**modeled estimates**. Check the source label when comparing a prediction with telemetry.
+Autotuning ships off by default. On S9, Experimental per-chip tuning adjusts frequency only.
 
 ![DCENT_OS autotuner — Tune by Priority with an honest before→after predicted estimate](docs/media/autotuner-tune-by-priority.png)
 
@@ -200,8 +188,8 @@ whatever power you have. DCENT_OS leans all the way into that — the off-grid a
 - **Direct-to-DC / flexible PSU paths** — PSU bypass means **no smart-PSU requirement and no Loki
   board** on proven lanes. APW/generic/DC-source coverage is per-platform and remains live-gated
   where the matrix says so.
-- **Watt-anchored power targeting** — set a wall-watt budget and the miner holds it, converging
-  frequency/voltage to fit the power you actually have.
+- **Power targets** — save a watt budget and check whether the runtime adopted it. Compare
+  the target with source-labelled telemetry. A modeled power reading estimates consumption.
 - **Curtailment** — drop to ~25 W in seconds and wake back up in under a minute, so the miner can
   **follow the sun** (or a battery, or a price signal) without a hard stop.
 - **Time-of-use + demand response** — schedule mining around cheap/free power and respond to grid signals.
@@ -226,7 +214,7 @@ your control, fully open source.
                                     v
                 +------------------------------------------+
                 |  Web dashboard (React/TypeScript)        |
-                |  3 modes: Space Heater / Mining / Hacker |
+                |  3 modes: Heating / Standard / Advanced |
                 +------------------------------------------+
 ```
 
@@ -254,29 +242,31 @@ host-tested, with live validation called out where it exists.
 
 | Family | Hardware | ASIC | Mining / driver evidence | Public install readiness |
 | --- | --- | --- | --- | --- |
-| Industrial Antminer | **Antminer S9** | BM1387 | **Mining achieved** — sustained standalone cold-boot mining with accepted pool shares | Public-gated route: Toolbox route exists, public artifact + witnessed live-install capstone still required |
-| Industrial Antminer | **Antminer S9 SE** | BM1393 | Exact Ctrl_C43/BM1393 identity and detect-only evidence exist; no callable mining runtime | Blocked in this release; not the classic S9 install path |
-| Industrial Antminer | **Antminer S19 Pro** | BM1398 | Historical `a lab unit` cold-boot produced 146K nonces at 3x114, but no pool-accepted share was proven; the new desk-runtime contract remains electrically fail-closed | Blocked in this release; no callable current hardware runtime; no customer write route |
+| Industrial Antminer | **Antminer S9** | BM1387 | **Mining achieved** — sustained standalone cold-boot mining with accepted pool shares | Public-gated route. Signed Stock95 updates require the exact DCENT_OS source and device attestation. A public artifact and witnessed live-install capstone are still required. |
+| Industrial Antminer | **Antminer S9 SE** | BM1393 | Dedicated Ctrl_C43 runtime with host-tested work handling and signed idle SD boot in the ARM model | Dedicated C43 SD qualification. Physical boot, mining and cutoff tests are pending. Persistent install is denied. |
+| Industrial Antminer | **Antminer S19 Pro** | BM1398 | Historical `a lab unit` cold-boot produced 146K nonces at 3x114, but no pool-accepted share was proven; the new desk-runtime contract remains electrically fail-closed | Current candidate lacks a callable hardware runtime and a customer write route. |
 | Industrial Antminer | **Antminer S19j Pro** (Zynq) | BM1362 | **Mining achieved** — standalone cold-boot mining with accepted pool shares | Guarded DCENT_OS-source self-update only; vendor-source first install is evidence-gap |
-| Industrial Antminer | **Antminer S19j Pro** (BeagleBone) | BM1362 | Historical accepted-share proof; current retained-GPIO59/watchdog lifecycle is **EXPERIMENTAL**, host-validated, and not bench-revalidated | Installed default is management-only (`watchdog.enabled=false`); authorized temporary-config SD/runtime validation required, with no general NAND/sysupgrade production install |
+| Industrial Antminer | **Antminer S19j Pro** (BeagleBone) | BM1362 | Historical accepted-share proof; current retained-GPIO59/watchdog lifecycle is **EXPERIMENTAL**, host-validated, and not bench-revalidated | The tested image used `watchdog.enabled=false`. SD runtime validation and a general persistent-install receipt are pending. |
 | Industrial Antminer | **Antminer S21** | BM1368 | **Mining achieved** — sustained hashing with accepted pool shares (runtime path); untested on latest binaries | Lab-gated route: runtime evidence exists; stock AMLCtrl in-place install remains blocked |
-| Industrial Antminer | **Antminer S21 XP** | BM1370 | Exact 3×91 A3HB70501/02/03 topology and package-format evidence exist; management-only runtime | Package-only; install/update/recovery writes blocked |
-| Industrial Antminer | **Antminer S17 / S17 Pro** | BM1397 | Package/driver evidence exists; current BoardDesc is management-only and cannot construct a mining runtime | Blocked in this release; bootlog diagnosis only |
-| Industrial Antminer | **Antminer T17** | BM1397 | Identity and driver evidence exists; current BoardDesc is management-only | Blocked in this release; bootlog diagnosis only |
-| Industrial Antminer | **Antminer S19** | BM1398 | Package/identity evidence exists; current BoardDesc is management-only | Blocked in this release; bootlog diagnosis only |
-| Industrial Antminer | **Antminer T19** (CVITEK) | BM1398 | Explicit model evidence exists; chip geometry remains unresolved and runtime admission is management-only | Blocked in this release; bootlog diagnosis only |
-| Industrial Antminer | **Antminer S19 XP / S19j XP** | BM1366 | Exact packages and identities exist; TD-003 intercepts both targets before mining-runtime dispatch | Blocked in this release; bootlog diagnosis only |
-| Industrial Antminer | **Antminer S19j Pro+ (Amlogic)** | BM1362 | Exact identity/package evidence exists; TD-003 intercepts the target before mining-runtime dispatch | Blocked in this release; no install route |
+| Industrial Antminer | **Antminer S21 XP** | BM1370 | Exact 3×91 A3HB70501/02/03 topology and package format are documented. Mining qualification is pending. | Package-only; install/update/recovery writes blocked |
+| Industrial Antminer | **Antminer S17 / S17 Pro** | BM1397 | Package and driver evidence exists. The current descriptor lacks a mining runtime. | Gated lab registration (wave-20): DCENT_OS-to-DCENT_OS sysupdate route registered, no live unit, no public install |
+| Industrial Antminer | **Antminer S17+** | BM1397 | Package and driver evidence exists. Mining qualification is pending. | Gated lab registration (wave-19): DCENT_OS-to-DCENT_OS sysupdate route registered, no live unit, no public install |
+| Industrial Antminer | **Antminer T17** | BM1397 | Identity and driver evidence exists. Mining qualification is pending. | Gated lab registration (wave-19): DCENT_OS-to-DCENT_OS sysupdate route registered, no live unit, no public install |
+| Industrial Antminer | **Antminer T17+** | BM1397 | Identity and driver evidence exists. Mining qualification is pending. | Gated lab registration (wave-19): DCENT_OS-to-DCENT_OS sysupdate route registered, no live unit, no public install |
+| Industrial Antminer | **Antminer S19** | BM1398 | Package and identity evidence exists. Mining qualification is pending. | Boot logs support diagnosis. Mining and install qualification are pending. |
+| Industrial Antminer | **Antminer T19** (CVITEK) | BM1398 | Model identity is documented. Chip geometry and mining qualification are pending. | Boot logs support diagnosis. Mining and install qualification are pending. |
+| Industrial Antminer | **Antminer S19 XP / S19j XP** | BM1366 | Exact packages and identities exist; TD-003 intercepts both targets before mining-runtime dispatch | Boot logs support diagnosis. Mining and install qualification are pending. |
+| Industrial Antminer | **Antminer S19j Pro+ (Amlogic)** | BM1362 | Exact identity/package evidence exists; TD-003 intercepts the target before mining-runtime dispatch | Mining qualification and an install route are pending. |
 | Industrial Antminer | **Antminer T21** | BM1368 | Exact 3×108 desk geometry and package-format evidence exist; controller/PIC/PSU/runtime remain unvalidated | Package-only; install/update/recovery writes blocked |
-| Industrial Antminer | **Antminer S19k Pro** | BM1366 | Track-1 `/tmp` gauntlet mining-proven to the bounded 2-of-2 UART work proof (COMPLETE 2026-08-29: pool-accepted share, terminal SafeOff, wrapper exit 0); native non-passthrough still has no live mining transport (cold-start owner stays default-off pending its own campaign phases) | Gated and not implemented by default; shipped configs are mining-disabled and passthrough-false, with no public promotion; endurance, recovery, install, and cold-boot acceptance pending (`FLASH NOT_YET`) |
-| ESP32 / Bitaxe-class | **Bitaxe Max** | BM1397 | Host-tested driver path | ESP release-gated route: factory/OTA/live-share proof pending |
-| ESP32 / Bitaxe-class | **Bitaxe Ultra** | BM1366 | Host-tested driver path | ESP release-gated route: factory/OTA/live-share proof pending |
-| ESP32 / Bitaxe-class | **Bitaxe Supra** | BM1368 | Host-tested driver path | ESP release-gated route: factory/OTA/live-share proof pending |
+| Industrial Antminer | **Antminer S19k Pro** | BM1366 | Track-1 `/tmp` proved accepted shares on both tested UARTs and checked SafeOff. The separate `am3-s19kpro` NoPic image reached idle NAND startup in one supervised experiment. | Track-1 is lab-only. The NoPic result covers startup. Sustained standalone mining and public persistent install remain pending. |
+| ESP32 / Bitaxe-class | **Bitaxe Max** | BM1397 | Experimental, host-tested driver path | ESP packaging awaits in-image verification of revision-specific consent. |
+| ESP32 / Bitaxe-class | **Bitaxe Ultra** | BM1366 | Experimental, host-tested driver path | ESP packaging awaits in-image verification of revision-specific consent. |
+| ESP32 / Bitaxe-class | **Bitaxe Supra** | BM1368 | Experimental, host-tested driver path | ESP packaging awaits in-image verification of revision-specific consent. |
 | ESP32 / Bitaxe-class | **Bitaxe Gamma** | BM1370 | Host-tested driver path; Gamma live-verified; legacy BM1370 lab evidence remains internal context | ESP release-gated route: install/reboot/soak proof still required |
 | ESP32 / Bitaxe-class | **Hex Ultra / Hex Supra** | 6× BM1366 / BM1368 | **Hex Ultra: EXPERIMENTAL** — host-tested only, zero live proof on the 6× BM1366 topology; Hex Supra dispatcher/job-id path documented with internal 3.7 TH/s lab evidence | ESP release-gated route: Hex Ultra soak pending; Hex Supra install/soak proof still required |
 | ESP32 / Bitaxe-class | **DCENT_axe BM1397 / Quad / Hex** | BM1397 | Open-hardware boards that run DCENT_OS for ESP; first-article bring-up pending | Hardware first-article gated |
-| Future DCENT_OS | **AvalonMiner (Canaan)** | — | In development — see [`dcentos-avalon`](https://github.com/DCentralTech) | Not public-install-ready |
-| Future DCENT_OS | **WhatsMiner (M-series)** | — | In development — see [`dcentos-whatsminer`](https://github.com/DCentralTech) | Not public-install-ready |
+| 0.11.0 mining qualification | **Avalon Nano 3S (Canaan)** | — | In development — see [`dcentos-avalon`](https://github.com/DCentralTech) | Not public-install-ready |
+| 0.11.0 mining qualification | **WhatsMiner (M-series)** | — | In development — see [`dcentos-whatsminer`](https://github.com/DCentralTech) | Not public-install-ready |
 
 > **Mining achieved** means DCENT_OS has produced accepted pool shares on that hardware on our
 > bench; cold-boot or nonce evidence alone does not earn that label. Rows marked *untested on latest
@@ -319,10 +309,12 @@ dcent install <MINER_IP> -f <signed-package> --dry-run
 # Commit only from a model-specific runbook after the route gates pass.
 ```
 
-Building the dashboard:
+Building the dashboard on Linux requires Node/npm and Zopfli-enabled `pigz`
+(tested with 2.8; see [dashboard build instructions](dashboard/README.md)):
 
 ```bash
-cd dashboard && npm install && npm run build
+sudo apt-get install pigz
+cd dashboard && npm ci && npm run build
 ```
 
 For source checkouts, install the local commit/push gates once:
@@ -338,9 +330,25 @@ The legacy direct `build_in_docker.sh` and `make dev` image lanes cannot satisfy
 the current receipt contract and are intentionally fail closed. See
 [`docs/RC_BUILD_RUNBOOK.md`](docs/RC_BUILD_RUNBOOK.md).
 
-DCENT_OS boots **management-only** on a fresh install (SSH + dashboard + API up, hash power off)
-until you explicitly configure and enable mining — so a fresh flash can't surprise-start a loud
-miner.
+For 0.11.0, every published image must mine once its owner configures a pool.
+The hardware table records the evidence available today. Publication waits for
+the required mining receipts.
+
+A crash-cut gap can leave a board powered after a daemon crash. The BM1397
+targets `am2-s17p`, `am2-s17plus`, `am2-t17` and `am2-t17plus` and the BM1398
+targets `am2-s19pro`, `am2-s19`, `am2-t19`, `am2-s19a` and `am2-s19plus`
+require `--accept-crash-cut-gap` while the gap exists.
+
+On DS4432U ESP boards, the voltage shown is the commanded setpoint. Actual
+core voltage and physical cutoff are unverified. Max 2.2 and 102, Ultra 0.11
+and 201–205, Supra 400 and 401, and NerdAxe 4004 require
+`--accept-ds4432u-risk` before energizing. Ultra 207, Supra 402/403 and Hex
+use TPS546 controls. ESP binaries ship on a separate release line. The 0.11.0
+assets contain no ESP binaries.
+
+For either flag, the owner sees the risk first and confirms it for that device,
+revision, route and image. Changing any of the four requires fresh consent.
+Setting a pool, a generic acknowledgement or a fleet default cannot grant it.
 
 ---
 
@@ -359,26 +367,6 @@ any pool you like; DCENT_OS has zero lock-in. DCENT_Pool is simply the home team
 
 ---
 
-## 📊 How it compares
-
-| | **DCENT_OS** | Braiins OS+ | LuxOS | VNish |
-| --- | --- | --- | --- | --- |
-| Open source | ✅ GPL-3.0 | ⚠️ partial | ❌ closed | ❌ closed |
-| Mandatory dev/pool fee | ✅ **0% by default** (opt-in donation, 1–5%) | ⚠️ 2–2.5% or paid 0% license | ⚠️ ~2.8% hidden | ⚠️ 2–2.8% mandatory |
-| License server / lock-in | ✅ none | ⚠️ | ⚠️ | ⚠️ |
-| Hash-board auto-detect (ChipID) | ✅ **lab-validated for mixed rigs** | ❌ | ❌ | ❌ |
-| PSU bypass | ✅ 3 modes, per-platform live-gated | ⚠️ limited | ❌ | ❌ |
-| Home / space-heater UX | ✅ first-class | ⚠️ | ❌ | ❌ |
-| Memory-safe (Rust) daemon | ✅ | ✅ | — | — |
-| Local-first dashboard (no cloud) | ✅ | ⚠️ optional cloud | ⚠️ | ⚠️ |
-| Stratum V2 | ⚠️ implemented/default-off; submit/accept soak pending | ✅ | ✅ | ✅ |
-
-We name competitors honestly because we respect them — Braiins, LuxOS, and VNish are good
-firmware. DCENT_OS simply makes different choices: **open, fee-free, home-first, and yours.**
-For a deeper feature-by-feature breakdown see [`docs/COMPARISON.md`](docs/COMPARISON.md).
-
----
-
 ## ❓ FAQ
 
 **Is DCENT_OS really free, with no dev fee?**
@@ -387,10 +375,6 @@ license server. Nothing is taken from your hashrate unless you opt in to the *op
 fully-visible donation (1–5%). D-Central earns its living repairing and selling mining
 hardware — not by skimming your hashrate.
 
-**How is it different from Braiins / LuxOS / VNish?**
-It's fully open source (GPL-3.0), has no mandatory fee, avoids smart-PSU lock-in on supported lanes,
-auto-detects supported hash boards, and is designed home-first as a space heater. See
-[How it compares](#-how-it-compares).
 
 **Why Rust?**
 Your miner is critical infrastructure sitting in your home. A memory-safety bug in firmware can
@@ -433,7 +417,7 @@ DCENT_OS/
 ├── br2_external_dcentos/  Buildroot external tree (defconfigs, overlay, init)
 ├── dashboard/             React/TypeScript local web dashboard
 ├── scripts/               Build, deploy, flash, and image tooling
-└── docs/                  Architecture, install guides, platforms, comparison, FAQ
+└── docs/                  Architecture, install guides, platforms, FAQ
 ```
 
 Highlights:
@@ -441,7 +425,6 @@ Highlights:
 [`docs/PLATFORMS.md`](docs/PLATFORMS.md) ·
 [`docs/INSTALL/`](docs/INSTALL/) ·
 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) ·
-[`docs/COMPARISON.md`](docs/COMPARISON.md) ·
 [`docs/FAQ.md`](docs/FAQ.md) ·
 [`docs/security/AMLCTRL_BOUNDARY.md`](docs/security/AMLCTRL_BOUNDARY.md) (compliance boundary).
 

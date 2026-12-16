@@ -7,6 +7,7 @@ export type ApiClientRouteOwner =
   | 'core-client'
   | 'debug'
   | 'diagnostics'
+  | 'chain-tags'
   | 'donation'
   | 'evidence-page'
   | 'fleet-discovery'
@@ -17,12 +18,14 @@ export type ApiClientRouteOwner =
   | 'offgrid'
   | 'pools'
   | 'restore-to-stock'
+  | 'rollback'
   | 'setup'
   | 'solar'
   | 'stats-history'
   | 'support-bundle'
   | 'sv2-jd'
-  | 'system-upgrade';
+  | 'system-upgrade'
+  | 'telemetry';
 
 export type ApiClientRouteManifestEntry = {
   readonly method: ApiClientRouteMethod;
@@ -48,6 +51,9 @@ export const API_CLIENT_ROUTE_MANIFEST = [
   { method: 'POST', path: '/api/config/donation', owner: 'config' },
   // W9.5: public donation pool disclosure (read-only, unauthenticated).
   { method: 'GET', path: '/api/donation/info', owner: 'donation' },
+  // Chain-observability lane (wave 12): §9.6 chain-tag ledger readout
+  // (read-only, unauthenticated; pure counters, never share verdicts).
+  { method: 'GET', path: '/api/chains/info', owner: 'chain-tags' },
   { method: 'GET', path: '/api/config/backup/manifest', owner: 'config' },
   { method: 'GET', path: '/api/config/export', owner: 'config' },
   { method: 'POST', path: '/api/config/import', owner: 'config' },
@@ -88,7 +94,10 @@ export const API_CLIENT_ROUTE_MANIFEST = [
 
   { method: 'GET', path: '/api/stats', owner: 'stats-history' },
   { method: 'GET', path: '/api/metrics/rolling', owner: 'stats-history' },
+  //  H5: per-hashboard telemetry history (polled, Standard+Hacker).
+  { method: 'GET', path: '/api/metrics/chain-history', owner: 'stats-history' },
   { method: 'GET', path: '/api/thermal/posture', owner: 'stats-history' },
+  { method: 'GET', path: '/api/tou/schedule', owner: 'stats-history' },
   { method: 'POST', path: '/api/tou/schedule', owner: 'stats-history' },
   { method: 'GET', path: '/api/history', owner: 'stats-history' },
   { method: 'GET', path: '/api/history/shares', owner: 'stats-history' },
@@ -112,6 +121,7 @@ export const API_CLIENT_ROUTE_MANIFEST = [
   { method: 'POST', path: '/api/home/target', owner: 'home' },
   { method: 'GET', path: '/api/home/presets', owner: 'home' },
   { method: 'POST', path: '/api/home/room-temp', owner: 'home' },
+  { method: 'POST', path: '/api/home/room-target', owner: 'home' },
   { method: 'GET', path: '/api/home/night-mode', owner: 'home' },
   { method: 'POST', path: '/api/home/night-mode', owner: 'home' },
   { method: 'GET', path: '/api/home/history', owner: 'home' },
@@ -217,6 +227,10 @@ export const API_CLIENT_ROUTE_MANIFEST = [
   { method: 'POST', path: '/api/system/upgrade', owner: 'system-upgrade' },
   { method: 'GET', path: '/api/system/upgrade/status', owner: 'system-upgrade' },
 
+  // Target discovery is read-only. POST handles planning and confirmation.
+  { method: 'GET', path: '/api/system/rollback/targets', owner: 'rollback' },
+  { method: 'POST', path: '/api/system/rollback', owner: 'rollback' },
+  { method: 'GET', path: '/api/system/rollback/status', owner: 'rollback' },
   { method: 'POST', path: '/api/system/restore-to-stock/preflight', owner: 'restore-to-stock' },
   { method: 'POST', path: '/api/system/restore-to-stock', owner: 'restore-to-stock' },
   { method: 'GET', path: '/api/system/restore-to-stock/status', owner: 'restore-to-stock' },
@@ -241,6 +255,11 @@ export const API_CLIENT_ROUTE_MANIFEST = [
   { method: 'POST', path: '/api/setup/skip-password', owner: 'setup' },
   { method: 'POST', path: '/api/setup/skip-safety', owner: 'setup' },
   { method: 'POST', path: '/api/setup/step-economics', owner: 'setup' },
+
+  // W9-D2 G7: the qualification-receipts consent pane's read-only state
+  // probe (always answers on a feature-carrying image; verified present
+  // in the daemon router — routes/telemetry_receipts.rs).
+  { method: 'GET', path: '/api/telemetry/consent', owner: 'telemetry' },
 ] as const satisfies readonly ApiClientRouteManifestEntry[];
 
 export function apiClientRouteKey(route: Pick<ApiClientRouteManifestEntry, 'method' | 'path'>): string {

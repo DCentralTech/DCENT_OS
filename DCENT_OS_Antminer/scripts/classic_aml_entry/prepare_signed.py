@@ -35,6 +35,8 @@ sys.path.insert(0, str(HERE.parent))
 from classic_aml_entry import prepare as layout  # noqa: E402
 
 TARGET = 'am3-s19jpro-aml'
+# The release builder records this exact model's Buildroot defconfig by default.
+BUILD_TARGETS = (TARGET, 'dcentos_am3_s19jpro_aml_defconfig')
 PREFIX = f'sysupgrade-{TARGET}/'
 MAX_PACKAGE = 64 * 1024 * 1024
 MAX_INITRD = 32 * 1024 * 1024
@@ -131,7 +133,7 @@ def authenticated_package(raw, caller_public_key, target):
     require(isinstance(manifest.get('version'), str) and manifest['version'].strip(),
             'package version required')
     provenance = manifest.get('provenance')
-    require(isinstance(provenance, dict) and provenance.get('build_target') == TARGET,
+    require(isinstance(provenance, dict) and provenance.get('build_target') in BUILD_TARGETS,
             'exact source build target required')
     require(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', str(provenance.get('source_commit', '')))
             and provenance.get('source_tree_state') in ('clean', 'exact_git_object_snapshot'),

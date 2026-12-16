@@ -69,7 +69,7 @@
 
 7. **Async Rust on Tokio.** The mining pipeline is inherently concurrent: Stratum network I/O, work dispatch to multiple chains, nonce collection, thermal monitoring, API serving. Tokio with `mpsc` channels provides the right concurrency model.
 
-8. **Mode-first design.** One firmware adapts to three user types. Space Heater mode for the home miner who wants quiet heat and sats. Standard mode for the regular miner with a full dashboard. Hacker mode for the repair tech or researcher who needs raw register access and overclocking. Same binary, same flash, three completely different experiences.
+8. **Mode-first design.** One firmware adapts to three user types. Heating mode for the home miner who wants quiet heat and sats. Standard mode for the regular miner with a full dashboard. Advanced mode for the repair tech or researcher who needs raw register access and overclocking. Same binary, same flash, three completely different experiences.
 
 ### What dcentrald Is NOT
 
@@ -146,7 +146,7 @@ dcentrald/
       fan.rs                       # Fan speed manager, noise/CFM estimation (IMPLEMENTED)
       profiles.rs                  # ATM thermal profiles + S9 power presets (IMPLEMENTED)
       curtailment.rs               # Sleep/wake state machine (IMPLEMENTED)
-      heater.rs                    # Space Heater PID power targeting + night mode (IMPLEMENTED)
+      heater.rs                    # Heating PID power targeting + night mode (IMPLEMENTED)
   dcentrald-diagnostics/            # Diagnostic test orchestration and report generation
     Cargo.toml
     src/
@@ -253,13 +253,13 @@ trait ChipDriver: Send + Sync {
     fn max_baud(&self) -> u32;
 
     /// Run the full chip initialization sequence on a chain
-    fn init_chain(&self, chain: &mut FpgaChain, chip_count: u8) -> Result<()>;
+    fn init_chain(&self, chain: &mut FpgaChain, chip_count: u8) -> Result<>;
 
     /// Set PLL frequency for a specific chip (or broadcast)
-    fn set_frequency(&self, chain: &mut FpgaChain, chip_addr: u8, freq_mhz: u16) -> Result<()>;
+    fn set_frequency(&self, chain: &mut FpgaChain, chip_addr: u8, freq_mhz: u16) -> Result<>;
 
     /// Set core voltage via PIC (chain-level, not per-chip)
-    fn set_voltage(&self, pic: &mut PicController, voltage_mv: u16) -> Result<()>;
+    fn set_voltage(&self, pic: &mut PicController, voltage_mv: u16) -> Result<>;
 
     /// Submit a mining job to the chain
     fn send_work(&self, chain: &mut FpgaChain, work: &MiningWork) -> Result<u8>;
@@ -324,7 +324,7 @@ trait ChipDriver: Send + Sync {
                        |
                        v
             +---------------------+
-            | Call driver.init()  |
+            | Call driver.init  |
             | with detected       |
             | chip count          |
             +---------------------+
@@ -338,19 +338,19 @@ struct ChipRegistry {
 }
 
 impl ChipRegistry {
-    fn new() -> Self {
-        let mut registry = Self { drivers: HashMap::new() };
-        registry.register(Box::new(Bm1387Driver::new()));
-        registry.register(Box::new(Bm1397Driver::new()));
-        registry.register(Box::new(Bm1366Driver::new()));
-        registry.register(Box::new(Bm1368Driver::new()));
-        registry.register(Box::new(Bm1370Driver::new()));
-        registry.register(Box::new(Bm1362Driver::new()));
+    fn new -> Self {
+        let mut registry = Self { drivers: HashMap::new };
+        registry.register(Box::new(Bm1387Driver::new));
+        registry.register(Box::new(Bm1397Driver::new));
+        registry.register(Box::new(Bm1366Driver::new));
+        registry.register(Box::new(Bm1368Driver::new));
+        registry.register(Box::new(Bm1370Driver::new));
+        registry.register(Box::new(Bm1362Driver::new));
         registry
     }
 
     fn detect(&self, chip_id: u16) -> Option<&dyn ChipDriver> {
-        self.drivers.get(&chip_id).map(|d| d.as_ref())
+        self.drivers.get(&chip_id).map(|d| d.as_ref)
     }
 }
 ```
@@ -394,7 +394,7 @@ impl UioDevice {
     fn read_reg(&self, offset: u32) -> u32;
     fn write_reg(&self, offset: u32, value: u32);
     fn wait_irq(&self) -> Result<u32>;      // Blocking read on fd
-    fn enable_irq(&self) -> Result<()>;      // Write 1 to fd
+    fn enable_irq(&self) -> Result<>;      // Write 1 to fd
 }
 ```
 
@@ -464,10 +464,10 @@ struct I2cBus {
 
 impl I2cBus {
     fn open(bus: u8) -> Result<Self>;
-    fn set_slave(&self, addr: u8) -> Result<()>;   // ioctl(I2C_SLAVE)
+    fn set_slave(&self, addr: u8) -> Result<>;   // ioctl(I2C_SLAVE)
     fn write(&self, data: &[u8]) -> Result<usize>;
     fn read(&self, buf: &mut [u8]) -> Result<usize>;
-    fn write_read(&self, write: &[u8], read: &mut [u8]) -> Result<()>;
+    fn write_read(&self, write: &[u8], read: &mut [u8]) -> Result<>;
 }
 ```
 
@@ -544,13 +544,19 @@ impl FanController {
 **Calibration Curve (measured on live S9):**
 
 ```
-PWM   0 -> ~900 RPM   (hardware minimum, fans never fully stop)
+PWM   0 -> ~900 RPM   (S9 bench hardware floor — fans observed still spinning)
 PWM  20 -> ~2340 RPM
 PWM  50 -> ~4500 RPM
 PWM  64 -> ~5000 RPM  (50% duty)
 PWM 100 -> ~5940 RPM  (maximum, saturated above this)
 PWM 127 -> ~5940 RPM
 ```
+
+T4 (competitor-diff 2026-11-01): the PWM-0 floor is PROVEN only on the S9
+(am1 — the `chain.rs` live calibration above). It is UNMEASURED on am2/am3,
+where commanded PWM is never treated as acoustic/thermal proof without
+tach/RPM readback (the 2026-05-18 XIL truth-contract) — assume fans CAN
+stop at PWM 0 there; every shipped config floors fan duty at 10.
 
 ### Watchdog
 
@@ -561,10 +567,10 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn open() -> Result<Self>;
+    fn open -> Result<Self>;
     fn set_timeout(&self, seconds: u32) -> Result<u32>;
-    fn kick(&self) -> Result<()>;     // Write one zero byte
-    fn close_magic(self) -> Result<()>; // Write exactly one "V", then drop
+    fn kick(&self) -> Result<>;     // Write one zero byte
+    fn close_magic(self) -> Result<>; // Write exactly one "V", then drop
 }
 ```
 
@@ -795,7 +801,7 @@ Reconnect with exponential backoff:
   attempt 1: wait 1s
   attempt 2: wait 2s
   attempt 3: wait 4s
-  ...
+...
   max wait: 60s
   Add jitter: +/- 25% randomization
   Reset backoff on successful connection
@@ -807,12 +813,12 @@ dcentrald supports up to 3 Stratum V1 pool URLs in priority order. Repeated conn
 
 ### Donation System
 
-dcentrald has no mandatory fee and no license server. The current shipped default is a transparent 2% donation that users can set from 0.0 to 5.0 or disable entirely. The donation routes to DCENT_Pool — D-Central's Solo/Guild pool, a trustless MMORPG-style take on solo mining where miners can join guilds and share the block reward. During donation time, dcentrald uses clean time-based pool switching; if the primary D-Central donation endpoint is unavailable, it may try the visible Braiins Pool backup worker `DungeonMaster`. Donation fallback is never part of user-pool failover and never extends the configured donation percentage.
+dcentrald has no mandatory fee and no license server. Donation ships disabled at 0%. Operators can opt in and set the percentage from 0.0 to 5.0. The donation routes to DCENT_Pool — D-Central's Solo/Guild pool, a trustless MMORPG-style take on solo mining where miners can join guilds and share the block reward. During donation time, dcentrald uses clean time-based pool switching; if the primary D-Central donation endpoint is unavailable, it may try the visible Braiins Pool backup worker `DungeonMaster`. Donation fallback is never part of user-pool failover and never extends the configured donation percentage.
 
 ```
 [donation]
-enabled = true
-percent = 2.0                    # 0.0 to 5.0, fully disableable
+enabled = false
+percent = 0.0                    # 0.0 to 5.0
 pool_url = "stratum+tcp://pool.d-central.tech:3333"
 worker = "DungeonMaster"
 fallback_enabled = true
@@ -860,9 +866,14 @@ fallback_worker = "DungeonMaster"
 struct ThermalProfile {
     target_temp_c: u8,        // Normal operating target (default: 55)
     hot_temp_c: u8,           // Start throttling (default: 65)
-    dangerous_temp_c: u8,     // Emergency shutdown (default: 75)
-    fan_min_pwm: u8,          // Minimum fan speed (default: 0, ~900 RPM)
-    fan_max_pwm: u8,          // Maximum fan speed (default: 100, ~5940 RPM)
+    dangerous_temp_c: u8,     // Emergency shutdown (default: 70 = supervisor
+                              // board-panic authority, X1; upper bound on
+                              // supervisor-enabled units — effective cut is
+                              // min(this, [thermal.supervisor].board_panic_c))
+    fan_min_pwm: u8,          // Minimum fan speed (daemon omitted-key default:
+                              // 10; struct default 51 reconciles to min(floor,
+                              // cap); S9-only bench floor ~900 RPM at PWM 0)
+    fan_max_pwm: u8,          // Maximum fan speed (default: 30 home quiet cap)
     ramp_delay_s: u16,        // Post-ramp stabilization delay (default: 300)
     hysteresis_c: u8,         // Temperature hysteresis band (default: 3)
 }
@@ -898,9 +909,9 @@ struct ThermalProfile {
                    (restart init sequence)
 ```
 
-### Space Heater Thermal Control
+### Heating Thermal Control
 
-Space Heater mode adds a second PID control layer on top of the existing chip thermal loop. The existing loop (Layer 1) manages chip temperature via fan speed and frequency throttling. The heater loop (Layer 2) manages **heat output** by adjusting the power target.
+Heating mode adds a second PID control layer on top of the existing chip thermal loop. The existing loop (Layer 1) manages chip temperature via fan speed and frequency throttling. The heater loop (Layer 2) manages **heat output** by adjusting the power target.
 
 ```
 Layer 1 (existing):  chip_temp → PID → fan_speed + freq_throttle
@@ -960,7 +971,7 @@ Mining Metrics:
   frequency → watts:      Derived from voltage * current (PIC readback or lookup table)
 ```
 
-#### Power Presets (Space Heater Mode)
+#### Power Presets (Heating Mode)
 
 ```
 Preset      Watts   BTU/h    Noise Est.   Hashrate Est. (S9)
@@ -1118,7 +1129,7 @@ GET  /
   Serves the embedded web dashboard (static HTML/JS/CSS)
 ```
 
-### Heater Endpoints (Space Heater Mode)
+### Heater Endpoints (Heating Mode)
 
 ```
 GET  /api/heater/status
@@ -1151,9 +1162,9 @@ POST /api/heater/night-mode
   Returns: updated night mode config
 ```
 
-### Hacker Debug Endpoints (Hacker Mode Only)
+### Advanced Debug Endpoints (Advanced Mode Only)
 
-These endpoints are blocked in Heater and Standard modes. Accessing them requires Hacker mode active and, for write operations, explicit confirmation.
+These endpoints are blocked in Heating and Standard modes. Accessing them requires Advanced mode active and, for write operations, explicit confirmation.
 
 ```
 GET  /api/debug/registers
@@ -1196,7 +1207,7 @@ POST /api/debug/chip/voltage
   REQUIRES: { "confirm": true }
 ```
 
-### Diagnostic Endpoints (Standard + Hacker Modes)
+### Diagnostic Endpoints (Standard + Advanced Modes)
 
 ```
 POST /api/diagnostics/hashreport/start
@@ -1316,7 +1327,7 @@ In addition to the `stats` message type, the WebSocket pushes diagnostic progres
 
 #### Heater Status (WebSocket)
 
-In Space Heater mode, the WebSocket includes heater-specific fields:
+In Heating mode, the WebSocket includes heater-specific fields:
 
 ```
 {
@@ -1369,11 +1380,11 @@ To ensure dcentrald works with pyasic (and therefore hass-miner / Home Assistant
 |  |                   OWNS all Chain objects (sole FPGA consumer)  |       |
 |  |                                                                |       |
 |  |  tokio::select! {                                              |       |
-|  |    job_rx.recv()          => Store JobTemplate, reset if clean  |       |
-|  |    dispatch_timer.tick()  => Generate work, write WORK_TX_FIFO |       |
-|  |    nonce_poll_timer.tick()=> Read WORK_RX_FIFO, decode, submit |       |
-|  |    hashrate_timer.tick()  => Compute EMA hashrate, update state|       |
-|  |    shutdown.cancelled()   => Break                             |       |
+|  |    job_rx.recv          => Store JobTemplate, reset if clean  |       |
+|  |    dispatch_timer.tick  => Generate work, write WORK_TX_FIFO |       |
+|  |    nonce_poll_timer.tick=> Read WORK_RX_FIFO, decode, submit |       |
+|  |    hashrate_timer.tick  => Compute EMA hashrate, update state|       |
+|  |    shutdown.cancelled   => Break                             |       |
 |  |  }                                                             |       |
 |  |                                                                |       |
 |  |  +----------+  +----------+  +----------+                     |       |
@@ -1413,7 +1424,7 @@ To ensure dcentrald works with pyasic (and therefore hass-miner / Home Assistant
 |  | - Read fan PWM/RPM from FanController        |                          |
 |  | - Update uptime_s in MinerState              |                          |
 |  | - Broadcast WebSocket stats message           |                          |
-|  | - API reads state_rx via watch::borrow()      |                          |
+|  | - API reads state_rx via watch::borrow      |                          |
 |  +--------------------------------------------+                          |
 |                                                                           |
 |  +--------------------------------------------+                          |
@@ -1454,10 +1465,10 @@ The WorkDispatcher polls WORK_RX_FIFO at 100 Hz (10 ms interval) for all chains 
 ```
 Nonce Poll Loop (10ms interval, inside tokio::select!):
   For each active chain:
-    1. Check WORK_RX_STAT: work_rx_has_data()?
+    1. Check WORK_RX_STAT: work_rx_has_data?
     2. While has data (up to 100 nonces per poll):
          Read WORK_RX_FIFO → (word0, word1)
-         Decode nonce via ChipDriver::decode_nonce()
+         Decode nonce via ChipDriver::decode_nonce
          Look up WorkEntry by work_id in work_table[256]
          If found: create ValidShare, send via share_tx
          Record nonce in HashrateTracker (per-chain)
@@ -1484,7 +1495,7 @@ Work Dispatch Loop (chip-specific interval, inside tokio::select!):
   3. Convert StratumWork → AsicWork (version, nbits, ntime, merkle4, midstates)
   4. Store WorkEntry in work_table[work_id] for nonce matching
   5. For each active chain:
-     - Check WORK_TX_STAT: work_tx_full()? → skip if full
+     - Check WORK_TX_STAT: work_tx_full? → skip if full
      - Write work via ChipDriver::send_work(&mut fpga, &asic_work)
   6. Increment work_id (wraps at 256)
 ```
@@ -1512,7 +1523,7 @@ When the Stratum connection drops, dcentrald does NOT stop mining. Instead:
 3. On reconnect, submit buffered shares if still valid
 4. If ntime has advanced too far (>7200s), stop mining and wait for reconnect
 
-This prevents thermal shock (sudden stop in cold weather) and maintains heat output for space heater mode.
+This prevents thermal shock (sudden stop in cold weather) and maintains heat output for Heating mode.
 
 ---
 
@@ -1566,8 +1577,11 @@ max_watts = 1500                       # Absolute maximum (safety limit)
 [thermal]
 target_temp_c = 55                     # Normal operating temperature target
 hot_temp_c = 65                        # Begin frequency throttling
-dangerous_temp_c = 75                  # Emergency shutdown threshold
-fan_min_pwm = 0                        # Minimum fan duty (0 = hardware min ~900 RPM)
+dangerous_temp_c = 70                  # Emergency shutdown; default = the supervisor
+                                       # board-panic authority (X1): on supervisor-enabled
+                                       # units the effective cut is min(this, board_panic_c)
+fan_min_pwm = 10                       # Minimum fan duty (nonzero floor; the PWM-0
+                                       # ~900 RPM floor is S9-bench-only, unmeasured am2/am3)
 fan_max_pwm = 30                       # Quiet default ceiling for home-oriented images
 
 [thermal.night_mode]
@@ -1629,22 +1643,19 @@ entity_id = ""                         # e.g., "sensor.living_room_temperature"
 enabled = false
 start_hour = 22
 end_hour = 7
-max_fan_pwm = 40
+max_fan_pwm = 30                       # Heating fan ceiling
 power_reduction_pct = 40
 
-[mode.home.pool]
-url = "stratum+tcp://solo.ckpool.org:3333"   # Default: solo mine for pleb cred
-worker = "dcentos-heater"
-password = "x"
+# Heating mode uses the wallet or worker configured in [pool].
 
 [mode.hacker]
 enable_raw_registers = true            # Allow /api/debug/registers
 enable_i2c_access = true               # Allow /api/debug/i2c
 enable_asic_commands = true            # Allow /api/debug/asic-command
 enable_pid_override = true             # Allow /api/debug/pid-params
-max_frequency_mhz = 900               # Hacker mode frequency ceiling
+max_frequency_mhz = 900               # Advanced mode frequency ceiling
 max_voltage_pic = 50                   # Minimum PIC value (= maximum voltage ~9.1V)
-dangerous_temp_override = 85           # Hacker mode thermal limit (absolute max)
+dangerous_temp_override = 85           # Advanced mode thermal limit (absolute max)
 ```
 
 Additional optional sections in the current schema include `[sv2]`, `[job_declaration]`, `[webhook]`, `[power.psu_override]`, `[power.offgrid]`, and `[power.solar]`.
@@ -1655,21 +1666,21 @@ Additional optional sections in the current schema include `[sv2]`, `[job_declar
 
 ### OperatingMode
 
-dcentrald supports three operating modes, selectable at runtime via configuration, API, or dashboard. Each mode tailors the firmware's behavior, safety limits, exposed API surface, and dashboard layout to a different user type.
+dcentrald supports three operating modes, selectable via configuration, API, or dashboard. Each mode tailors the firmware's behavior, safety limits, exposed API surface, and dashboard layout to a different user type.
 
 ```
 enum OperatingMode {
-    /// Space Heater mode: noise-optimized, thermostat-like, minimal UI.
+    /// Heating mode: noise-optimized, thermostat-like, minimal UI.
     /// Target user: home miner who wants quiet heat and sats.
     /// Dashboard: warm colors, Nest-thermostat style, BTU display.
-    Heater,
+    Home,
 
     /// Standard mining mode: full dashboard, normal safety limits.
     /// Target user: regular miner who wants to monitor and configure.
     /// Dashboard: professional dark theme, charts, per-chip data.
     Standard,
 
-    /// Mining Hacker mode: raw register access, relaxed limits, terminal aesthetic.
+    /// Advanced mode: raw register access, relaxed limits, terminal aesthetic.
     /// Target user: repair tech, researcher, overclocker.
     /// Dashboard: green-on-black terminal style, register dumps, PID graphs.
     Hacker,
@@ -1692,18 +1703,18 @@ struct SafetyEnvelope {
 }
 
 enum FanMode {
-    /// Heater: PID targets lower RPM, prioritizes quiet operation.
+    /// Heating: PID targets lower RPM, prioritizes quiet operation.
     /// Dashboard shows estimated dB and CFM for current fan speed.
     NoiseOptimized,
 
-    /// Standard/Hacker: PID uses full PWM range for maximum cooling.
+    /// Standard/Advanced: louder operation remains subject to the selected fan ceiling.
     FullRange,
 }
 ```
 
 **Mode-Dependent Limits:**
 
-| Parameter | Heater | Standard | Hacker |
+| Parameter | Heating | Standard | Advanced |
 |---|---|---|---|
 | `dangerous_temp_c` | 70 | 75 | 85 (user override) |
 | `max_frequency_mhz` | model default | model max | up to 900 MHz |
@@ -1712,6 +1723,13 @@ enum FanMode {
 | `fan_behavior` | NoiseOptimized | FullRange | FullRange |
 | `min_fan_pwm` | 10 (~1,260 RPM) | 0 (~900 RPM) | 0 (~900 RPM) |
 | `max_power_watts` | 900 | model TDP | 2500 |
+
+RPM figures come from the live-S9 calibration curve; the PWM-0 "~900 RPM"
+floor is an S9 bench observation only — on am2/am3 a 0 floor is unmeasured
+and fans may stop (T4, competitor-diff 2026-11-01). The mode-middleware
+`dangerous_temp_c` values above sit ABOVE the supervisor's 70 °C
+board-panic authority and are upper bounds on supervisor-enabled units
+(X1): power cuts at min(mode value, `board_panic_c`).
 
 ### Derived Metrics Philosophy
 
@@ -1734,7 +1752,7 @@ This applies to all UI surfaces: dashboard sliders show BTU/dB/cost in real-time
 API middleware checks the active `OperatingMode` before serving requests:
 
 ```
-Heater Mode:
+Heating Mode:
   ✓ /api/status, /api/pools, /api/config, /api/system/info
   ✓ /api/heater/* (all heater-specific endpoints)
   ✓ /api/action/sleep, /api/action/wake
@@ -1747,7 +1765,7 @@ Standard Mode:
   ✓ /api/diagnostics/* (all diagnostic tests)
   ✗ /api/debug/* (blocked — returns 403 with mode explanation)
 
-Hacker Mode:
+Advanced Mode:
   ✓ All standard endpoints
   ✓ /api/debug/* (raw register access, PID tuning, ASIC commands)
   ✓ Write operations require { "confirm": true } field
@@ -1755,17 +1773,14 @@ Hacker Mode:
 
 ### Mode Switching
 
-Mode can be changed via three interfaces:
+The dashboard selects a local view and saves the requested operating mode through
+`POST /api/config`, for example `{ "mode": { "active": "hacker" } }`. The daemon
+also reads `[mode] active` from its TOML configuration. Use `home`, `standard`, or
+`hacker` for Heating, Standard, or Advanced respectively.
 
-1. **TOML config**: `[mode] active = "heater"` in `/data/dcentrald.toml` (applied on restart)
-2. **REST API**: `POST /api/config { "mode": { "active": "hacker" } }` (applied immediately)
-3. **Dashboard**: Mode selector in settings panel (applied immediately)
-
-Mode switching behavior:
-- **API access changes immediately.** No restart needed for endpoint filtering.
-- **Thermal profile ramps over 30 seconds.** Fan speed and power targets transition smoothly to avoid thermal shock.
-- **Switching TO Hacker mode requires confirmation.** API: `{ "confirm": true }` field. Dashboard: "Here Be Dragons" acknowledgment dialog explaining that relaxed limits can damage hardware.
-- **Switching FROM Hacker mode is instant.** Tighter limits apply immediately for safety.
+A successful save changes the dashboard view. Restart the daemon to apply the
+saved configuration. `GET /api/config` reports the running mode. Debug writes in
+Advanced mode still require explicit confirmation (`"confirm": true`).
 
 ---
 
@@ -1838,7 +1853,7 @@ Phase 6: Hash Board Reset and Chip Detection
   32. Look up ChipDriver in registry based on ChipID
 
 Phase 7: Chip Configuration
-  33. Call driver.init_chain() with detected chip count:
+  33. Call driver.init_chain with detected chip count:
         - Chain Inactive broadcast
         - Address assignment (addr = i * 256/chip_count)
         - Set PLL frequency (ramp from 100 MHz to target)
@@ -1925,7 +1940,9 @@ Failure:   If heartbeat I2C write fails 3 consecutive times,
 ### Thermal Shutdown
 
 ```
-Trigger:   Any chain temperature >= dangerous_temp_c (default 75)
+Trigger:   Any chain temperature >= dangerous_temp_c (default 70 = the
+           supervisor board-panic authority, X1; on supervisor-enabled
+           units the effective cut is min(dangerous_temp_c, board_panic_c))
 Action:    1. Disable voltage on ALL chains (PIC ENABLE_VOLTAGE = 0)
            2. Command fans within min(profile fan_max_pwm, PWM_SAFETY_MAX)
            3. Log CRITICAL: "Thermal shutdown triggered"
@@ -1974,13 +1991,13 @@ converged on this sequence, so a generic clean-shutdown claim is not valid yet.
 The SafetyEnvelope (Section 12) modifies safety behavior per operating mode:
 
 ```
-Heater Mode Safety:
+Heating Mode Safety:
   - Tighter thermal limits (dangerous = 70C vs 75C standard)
   - Aggressive auto-shutdown: disable boards immediately at dangerous temp
   - No user override of thermal limits
   - Fan failure: shutdown + alert (no manual intervention option)
   - Power cap enforced at 900W (prevents accidental high-power operation)
-  - If temp sensor fails: immediate shutdown, fans to max
+  - If a temperature sensor fails: cut hash power and keep the Heating fan cap at PWM 30
 
 Standard Mode Safety:
   - Default thermal limits (dangerous = 75C)
@@ -1988,7 +2005,7 @@ Standard Mode Safety:
   - User can adjust thermal profile within standard ranges
   - All safety systems active with normal thresholds
 
-Hacker Mode Safety:
+Advanced Mode Safety:
   - Relaxed thermal limits (dangerous = 85C, user-overridable via config)
   - SOFT limits: frequency ceiling, voltage floor — can be overridden
     with explicit confirmation ("Here Be Dragons" acknowledgment)
@@ -1998,8 +2015,7 @@ Hacker Mode Safety:
     ✗ Fan failure detection (0 RPM = boards disabled)
     ✗ Watchdog timeout (30s = system reboot)
     ✗ AXI fault protection (unmapped FPGA access = process crash)
-  - Hacker mode logs a WARNING on every startup:
-    "Hacker mode active — relaxed safety limits. Hardware damage is possible."
+  - The startup log identifies the configured mode ID and its operator-facing description.
 ```
 
 ### AXI Fault Protection
@@ -2100,12 +2116,12 @@ enum BoardType {
 
 ```
 trait ChainAccess: Send + Sync {
-    fn send_command(&self, data: &[u8]) -> Result<()>;
+    fn send_command(&self, data: &[u8]) -> Result<>;
     fn read_response(&self, buf: &mut [u8]) -> Result<usize>;
-    fn send_work(&self, data: &[u8]) -> Result<()>;
+    fn send_work(&self, data: &[u8]) -> Result<>;
     fn read_nonce(&self, buf: &mut [u8]) -> Result<usize>;
-    fn set_baud(&self, baud: u32) -> Result<()>;
-    fn wait_for_nonce(&self) -> Result<()>;  // Blocking wait (IRQ or poll)
+    fn set_baud(&self, baud: u32) -> Result<>;
+    fn wait_for_nonce(&self) -> Result<>;  // Blocking wait (IRQ or poll)
 }
 ```
 
@@ -2540,7 +2556,7 @@ dcentrald replaces the current Python web dashboard + MCP server. It is launched
 ```
 # /etc/init.d/S80dcentrald
 
-start() {
+start {
     # Mount persistent storage
     mount -t ubifs ubi0:rootfs_data /data 2>/dev/null
 
@@ -2548,7 +2564,7 @@ start() {
     /usr/bin/dcentrald --config /data/dcentrald.toml &
 }
 
-stop() {
+stop {
     killall -TERM dcentrald
     sleep 5
 }
@@ -2592,7 +2608,7 @@ Dashboard Serving:
 The dashboard renders a different layout and visual theme based on the active `OperatingMode`. All three layouts share the same React component library but compose them differently.
 
 ```
-Heater Layout:
+Heating Layout:
   Theme: warm colors (amber/orange gradient), large text, minimal controls
   Inspired by: Nest thermostat, Sense energy monitor
   Primary view:
@@ -2627,7 +2643,7 @@ Standard Layout:
     - Pool settings, frequency, voltage, thermal profile
     - Mode selector in settings
 
-Hacker Layout:
+Advanced Layout:
   Theme: terminal green-on-black, monospace font, raw data
   Inspired by: htop, terminal UIs, hacker aesthetic
   Primary view:
@@ -2665,7 +2681,7 @@ Shared Components:
   SatsCounter      Rolling counter of daily sats earned
   DiagnosticHub    Entry point for all diagnostic tests
   NotificationBar  Alerts, warnings, mode-switch prompts
-  ModeSelector     Heater/Standard/Hacker toggle
+  ModeSelector     Heating/Standard/Advanced toggle
 ```
 
 ### Diagnostics Hub
@@ -2755,7 +2771,7 @@ Stock firmware also requires all hash board slots populated. DCENT_OS accepts 1-
 
 ```
 // At boot, check PLUGO GPIO for each connector
-let boards_present = gpio.read_plug_detect();
+let boards_present = gpio.read_plug_detect;
 // [true, false, false] = 1 board on J6 — perfectly fine
 // Only initialize chains where boards are detected
 ```
@@ -2791,11 +2807,11 @@ The Loki board costs $29-$46 per miner. On routes where DCENT_OS has proven the 
 
 The following features were previously listed as future considerations but are now part of the core architecture:
 
-- **Space Heater Mode**: Three-mode system with Heater/Standard/Hacker (Section 12)
+- **Heating Mode**: Three-mode system with Heating/Standard/Advanced (Section 12)
 - **Night Mode**: Integrated into HeaterController with configurable schedule (Section 8)
 - **React Web Dashboard**: Three-layout dashboard architecture (Section 20)
 - **Diagnostic Subsystem**: HashReport, ChipHealth, BoardHealth, troubleshooting tools (Section 18)
-- **Power Targeting**: PID-based power control is the foundation of Space Heater mode (Section 8)
+- **Power Targeting**: PID-based power control is the foundation of Heating mode (Section 8)
 
 ### Phase 2 Features (After Basic Mining Works)
 
@@ -2984,7 +3000,7 @@ yet replaced every legacy engine helper.
 | Actions | POST /api/action/restart, /reboot, /sleep, /wake | All modes |
 | Statistics | GET /api/stats, /api/history, /api/profiles, POST /api/profiles | Standard+ |
 | Heater | GET/POST /api/heater/status, /target, /presets, /room-temp, /history, /night-mode | All modes |
-| Debug | GET/POST /api/debug/registers, /i2c, /asic-command, /pid-state, /pid-params, /chip/frequency, /chip/voltage | Hacker only |
+| Debug | GET/POST /api/debug/registers, /i2c, /asic-command, /pid-state, /pid-params, /chip/frequency, /chip/voltage | Advanced only |
 | Diagnostics | POST /api/diagnostics/{hashreport,chip-health,board-health}/start, GET .../status, .../result, .../report | All modes |
 | Troubleshoot | GET /api/diagnostics/troubleshoot/{network,psu,fpga,asic-comm,i2c-scan} | All modes |
 
@@ -3002,7 +3018,7 @@ Register 0x0C values derived from bmminer-mix source. Example entries: 600 MHz =
 FPGA CMD_TX_FIFO needs 2 words for full 32-bit register writes: Word 0 = [header, length, reg, value_byte0], Word 1 = [value_byte1, value_byte2, value_byte3, 0x00]. Functions: `fifo_cmd_write_reg_bcast_full`, `fifo_cmd_write_reg_full`.
 
 **Mode-dependent Safety Envelope:**
-| Parameter | Heater | Standard | Hacker |
+| Parameter | Heating | Standard | Advanced |
 |-----------|--------|----------|--------|
 | dangerous_temp_c | 70 | 75 | 85 |
 | max_frequency_mhz | 650 | 700 | 900 |
@@ -3044,6 +3060,6 @@ Chains are created during `Daemon::init` phases 5-7, then moved to `WorkDispatch
 
 ---
 
-*This document defines the architecture for dcentrald, the mining daemon at the heart of DCENT_OS. It is based on verified hardware data from live probes of an Antminer S9 running DCENT_OS Hacker Shell v0.2.7, cross-referenced with ESP-Miner ASIC driver analysis, Mujina architecture patterns, and 85 reverse-engineered VNish firmware packages. All register addresses, timing values, and protocol details have been confirmed on real hardware unless otherwise noted. The three-mode architecture (Heater/Standard/Hacker), diagnostic subsystem, and dashboard architecture were designed from competitive analysis of LuxOS healthchipget, VNish chip map visualization, and market research across 20+ requested features.*
+*This document defines the architecture for dcentrald, the mining daemon at the heart of DCENT_OS. It is based on verified hardware data from live probes of an Antminer S9 running DCENT_OS Hacker Shell v0.2.7, cross-referenced with ESP-Miner ASIC driver analysis, Mujina architecture patterns, and 85 reverse-engineered VNish firmware packages. All register addresses, timing values, and protocol details have been confirmed on real hardware unless otherwise noted. The three-mode architecture (Heating/Standard/Advanced), diagnostic subsystem, and dashboard architecture were designed from competitive analysis of LuxOS healthchipget, VNish chip map visualization, and market research across 20+ requested features.*
 
 *D-Central Technologies -- Mining Hackers since 2016*

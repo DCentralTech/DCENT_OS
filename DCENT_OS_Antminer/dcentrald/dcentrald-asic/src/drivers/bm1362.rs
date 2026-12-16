@@ -18,7 +18,7 @@
 //! value, ~69 TH/s sustained, 0 HW errors) — see
 //! .
 //! The authoritative am2 constant lives in
-//! `dcentrald_hal::fpga_chain::ctrl_am2::BM1362_DEFAULT` (Phase 4A Agent β).
+//! `dcentrald_hal::fpga_chain::ctrl_am2::BM1362_DEFAULT` (Phase 4A).
 //! S9 (am1) uses a completely different layout — see the `ctrl_reg_value`
 //! impl below for the S9-only convention and do NOT conflate the two.
 //!
@@ -42,7 +42,10 @@
 //!     4 sibling blocks per chain (common/cmd-rx/work-rx/work-tx, 4 KiB each).
 //!   - 126 chips/chain (log: `Discovered 126 chips (expected 126 chips)`), address
 //!     stride 0x02 (126 × 2 = 252 < 256).
-//!   - 4 big cores/chip (BM1362 small-die, 504 cores/chain total).
+//!   - 65 big cores/chip, 514 small cores/chip, 8 small per big core (stock
+//!     `topol.conf` census, E15 stock evidence 2026-10-12 — see
+//!     [`BM1362_BIG_CORES`]; the probe-era "4 big cores, 504/chain" note
+//!     was the ChipAddress-readback mis-parse, retired 2026-10-12).
 //!   - Rated 545 MHz @ 13.7 V shared-rail, up to 15.2 V max.
 //!   - UART 115200 → 3,125,000 baud after MiscCtrl triple-write
 //!     (log: `Set baud rate @ requested: 3125000, actual: 3125000`).
@@ -102,12 +105,51 @@ pub const CHIP_ID: u16 = 0x1362;
 /// (bosminer log: `Discovered 126 chips (expected 126 chips)`).
 pub const DEFAULT_CHIPS_PER_CHAIN: u8 = 126;
 
-/// Number of big cores per BM1362 chip (small-die variant — 4 per chip).
+/// Big (hashing) cores per BM1362 chip — **65** (stock first-party
+/// `asic_core_num`).
 ///
-/// Source:
-/// (Agent 5). Cross-check: 126 × 4 × ~826 MH/s ≈ 104 TH/s @ 545 MHz, matches
-/// the rated hashrate from `bosminer_model.json`.
-pub const BM1362_BIG_CORES: u32 = 4;
+/// **2026-10-12 re-derivation (E15 stock evidence, lane
+/// `prod-ready/bm1362-cores-20261012`)**: the previous value `4`
+/// ("small-die variant") traced to the live `a lab unit` ChipAddress readback
+/// byte `0x03` being read as `core_count - 1` — but `0x03 ≠ 65 − 1 = 0x40`,
+/// so that register field does not encode the big-core census (see
+/// `crate::bm1362::assigned_address::BM1362_CORE_COUNT_ENCODING` for the
+/// reinterpretation; the byte stays a wire discrimination invariant). The
+/// first-party S19j/S19j Pro `topol.conf` (sha256
+/// `61a6404ba73cbd81a178656f3677ecd111283984c8ce88d46e83614396d0ffe8`)
+/// declares `asic_core_num: 65`, `asic_small_core_num: 514`,
+/// `core_small_core_num: 8` — evidence:
+///
+/// §3 and
+///
+/// §2/§5.1. Family context (same table): BM1366 112/894/8, BM1368
+/// 80/1276/16, BM1370 128/2040/16.
+///
+/// Hashrate cross-check that RETIRES the old (never-valid) one: the old
+/// comment claimed `126 × 4 × ~826 MH/s ≈ 104 TH/s`, which actually
+/// computes to ≈ 0.42 TH/s (504 cores × 0.826 GH/s — E15 crosscheck §3
+/// flagged the arithmetic). The stock-consistent math is per-machine:
+/// 378 chips × 514 small cores × 545 MHz ≈ 105.9 TH/s ≈ the rated 104 TH/s
+/// (`ghs_per_mhz` 0.550 implies 0.514 hashes/Hz/small-core ≈ 1 — the
+/// physical small-core model).
+///
+/// Cross-pinned against `dcentrald_silicon_profiles::bm1362::chip::
+/// CORES_PER_DIE` and `…::s19_family_stock_topol::BM1362_BIG_CORES`
+/// (same-crate tests + `tests` module below).
+pub const BM1362_BIG_CORES: u32 = 65;
+
+/// Small cores per BM1362 chip (die total) — **514**, stock first-party
+/// `asic_small_core_num` (same evidence as [`BM1362_BIG_CORES`]). This is
+/// the nonce-attribution slot count used by hashrate / expected-NPS
+/// prediction (the SG-1 rank-24 corrected value, now stock-proven — see
+/// `drivers::mod` §"SG-1 corrected slot counts").
+pub const BM1362_SMALL_CORES: u32 = 514;
+
+/// Small cores per big core — **8**, stock first-party
+/// `core_small_core_num` (same evidence as [`BM1362_BIG_CORES`]). Pins the
+/// serial RESULT-byte small-core lane width (3 bits, `& 0x07`) — see
+/// `crate::bm1362::uart_transport` (E15 §5.2).
+pub const BM1362_SMALL_CORES_PER_BIG_CORE: u32 = 8;
 
 /// Address stride for default S19j Pro population — pure SSOT `floor(256/126)=2`.
 /// Matches bosminer `SET_ADDRESS (0x00, 0x02, 0x04, ... 0xFC)` in the am2
@@ -353,7 +395,7 @@ pub const PLL_LOCK_BIT: u32 = 0x8000_0000;
 /// from low → high. The caller is responsible for the inter-step settle delay
 /// and the lock-check.
 ///
-/// Why this exists (cross-reference  BM1368-vs-BM1362 comparison agent):
+/// Why this exists (cross-reference  BM1368-vs-BM1362 comparison):
 ///
 /// BM1368 — proven on `a lab unit` — ramps PLL `200 → 525 MHz` in `25 MHz` steps with
 /// `100 ms` settle (`serial_mining.rs::init_bm1368_chain` Step 7). BM1362 on
@@ -500,8 +542,26 @@ const CORE_REG_FAMILY: u32 = BM1362_INIT_PLAN.core_reg_family;
 /// Analog Mux — temperature diode enable (0x03 matches BM1366).
 const ANALOG_MUX_VALUE: u32 = BM1362_INIT_PLAN.analog_mux_value;
 
-/// Fast UART config (reg 0x28) — BM1362-specific baud encoding (vs 0x00003001
-/// on BM1366). Programmed alongside MiscCtrl during the baud upgrade stage.
+/// Fast UART config (reg 0x28) — `0x0000_3011`, the Bitmain-stock /
+/// LuxOS / Braiins-exact word for the 3.125 Mbaud class, live-proven on the
+/// `a lab unit` (wire `55 AA 51 09 00 28 00 00 30 11`, canonical
+/// `mining-bible-v1/_canonical/baud-switching-analysis.md`).
+///
+/// S1 (competitor-diff 2026-11-01, follow-up 4): the OLD cross-reference
+/// here — "(vs 0x00003001 on BM1366)" — was wrong on both ends. (a) Stock
+/// BM1366 uses the SAME `0x0000_3011` word as BM1362 at the 3.125 Mbaud
+/// class (Braiins static reconstruction
+/// `S19K_PRO_BOSMINER_INIT_RE.md:212-221`: "The same numeric ASIC word is
+/// used by stock BM1362"; its `0x00003001` public-bible predecessor is
+/// explicitly refuted for that binary). `0x0000_3001` survives in-tree only
+/// as the S21/BM1368 serial-engine constant. (b) OUR BM1366 driver lane
+/// instead compiles ESP-Miner's `0x1130_0200` @ ~1 Mbps — see the bitfield
+/// decode and per-family ownership note on
+/// `drivers/bm1366.rs`'s `init_values::FAST_UART_1MBPS` (BT8D divider:
+/// 25 MHz / ((BT8D + 1) × 8); `0x1130_0200` → BT8D 2 → 1,041,667 bps;
+/// the `00 00 30 xx` stock form is field-proven at 3.125 M only as the
+/// byte-mirrored `0x1130_0000` = [`FAST_UART_VALUE_RE018`]). Programmed
+/// alongside MiscCtrl during the baud upgrade stage.
 const FAST_UART_VALUE: u32 = BM1362_INIT_PLAN.fast_uart_value;
 
 /// PERF-003: env-override name for the BM1362 FastUART (reg 0x28) value.
@@ -729,16 +789,19 @@ impl ChipDriver for Bm1362Driver {
     }
 
     fn cores_per_chip(&self) -> u32 {
-        // BM1362 has 4 big cores per chip (small-die BM1397+ variant). Each
-        // big core SHA-256 engine pushes ~826 MH/s @ 545 MHz, matching the
-        // rated 104 TH/s / 378 chips = 275 GH/chip / 4 cores on S19j Pro.
+        // BM1362 has 65 big (hashing) cores per chip, 514 small cores
+        // total, 8 small per big core — first-party stock topol.conf
+        // (asic_core_num/asic_small_core_num/core_small_core_num, sha
+        // 61a6404b…; E15 stock evidence 2026-10-12, see the
+        // BM1362_BIG_CORES const docs). The old "4 big engines, ~826
+        // MH/s each" story traced to a ChipAddress readback
+        // misinterpretation and its hashrate cross-check arithmetic never
+        // held (126 × 4 × 826 MH/s ≈ 0.42 TH/s, not 104 TH/s).
         //
-        // This differs from BM1366/BM1368/BM1370 (894–1280 "small cores")
-        // because BraiinsOS reports cores as "big SHA256 engines", not the
-        // nonce-space partitioning. Hashrate math stays consistent with the
-        // MinerProfile `ghs_per_mhz = 0.529`.
-        //
-        // Source: live probe SUMMARY.md + 05-chip-identity.md (Agent 5).
+        // Hashrate / expected-NPS math must use the small-core (nonce
+        // slot) count 514 (MinerProfile::nonce_attribution_cores), not
+        // this big-core count — 378 chips × 514 × 545 MHz ≈ 105.9 TH/s ≈
+        // the rated 104 TH/s.
         BM1362_BIG_CORES
     }
 
@@ -861,15 +924,23 @@ impl ChipDriver for Bm1362Driver {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
 
-        // === Step 8: Ticket Mask (difficulty).
-        let mask = self.ticket_mask(256);
+        // === Step 8: Ticket Mask — engine default difficulty 256
+        // (MinerProfile SSOT), resolvable by the adaptive share-difficulty
+        // policy (M-01; default OFF = difficulty 256 byte-identical).
+        let ticket_difficulty = dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+            &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+            MinerProfile::for_chip(CHIP_ID)
+                .map(|profile| profile.hardware_difficulty)
+                .unwrap_or(256),
+        );
+        let mask = self.ticket_mask(ticket_difficulty);
         Self::write_reg_broadcast(chain, regs::TICKET_MASK, mask);
         std::thread::sleep(std::time::Duration::from_millis(10));
         tracing::info!(
             chain_id = chain.chain_id,
-            "Step 8: TicketMask = 0x{:08X} (diff {})",
+            "Step 8: TicketMask = 0x{:08X} (diff {}, adaptive-policy resolved)",
             mask,
-            mask.wrapping_add(1),
+            ticket_difficulty,
         );
 
         // === Step 9: IO driver strength (reg 0x58).
@@ -959,7 +1030,7 @@ impl ChipDriver for Bm1362Driver {
 
         // === FPGA WORK_TIME.
         //
-        // TODO: Phase 2 Agent G will verify the exact FPGA WORK_TIME register
+        // TODO: Phase engineering review G will verify the exact FPGA WORK_TIME register
         // offset inside the am2 chain*-work-tx UIO region (SUMMARY.md lists
         // `likely chain*-work-tx +0x14`). Until then we use the existing
         // `fpga_chain::REG_WORK_TIME` which lands on the common/cmd region —
@@ -1128,14 +1199,28 @@ impl ChipDriver for Bm1362Driver {
         let solution_id = (w1 & 0xFF) as u8;
         let hw_work_id = ((w1 >> 8) & 0xFFFF) as u16;
 
-        // Chip address encoded in nonce bits [24:17] (BM1397+ style).
+        // Chip address encoded in nonce bits [24:17] (S19-generation family
+        // law shared with BM1366/1368/1370 — NOT the S17-era BM1396/97
+        // `[21:14]` or BM1398 `[23:16]` layouts) — the S19-generation
+        // nonce-space division law, E6 §4.4 (2026-10-11,
+        // ).
+        // SSOT: the same division helper the serial path
+        // (`bm1362::uart_transport::parse_bm1362_serial_nonce`) uses.
+        //
+        // Interval plumbing (E6 §6.3 + E15 §5.3, fixed 2026-10-12 in lane
+        // `prod-ready/bm1362-cores-20261012`): this returns the RAW 8-bit
+        // wire address, deferring the division to the caller that holds
+        // the runtime chain geometry — the SAME convention the BM1366 and
+        // BM1368 drivers use. `work_dispatcher::
+        // normalize_tracker_chip_index` divides via the retained
+        // `LinearAddressPlan::dense_index` (interval =
+        // `floor(256/chip_count)`, built from the OBSERVED population),
+        // so interval-1 hydro populations (stock `asic_addr_interval: 1`,
+        // 160–216 chips/chain) and the 88-chip 2-domain S19j Pro
+        // population decode with the stride they were enumerated with,
+        // not the 126-chip family default 2. Dividing here with the fixed
+        // DEFAULT interval was wrong for every non-126 population.
         let chip_addr = ((nonce >> 17) & 0xFF) as u8;
-        let addr_interval = dcentrald_common::bm1397plus_addr_interval(DEFAULT_CHIPS_PER_CHAIN);
-        let chip_index = if addr_interval > 0 {
-            chip_addr / addr_interval
-        } else {
-            0
-        };
 
         let midstate_mask = (1u16 << MIDSTATE_CNT_LOG2) - 1;
         let midstate_idx = (hw_work_id & midstate_mask) as u8;
@@ -1143,7 +1228,10 @@ impl ChipDriver for Bm1362Driver {
 
         Ok(NonceResult {
             nonce,
-            chip_index,
+            // RAW wire address (see the comment above): the caller with
+            // runtime chain geometry divides via LinearAddressPlan::
+            // dense_index. Same contract as the BM1366/BM1368 drivers.
+            chip_index: chip_addr,
             work_id,
             solution_id,
             midstate_idx,
@@ -1163,7 +1251,7 @@ impl ChipDriver for Bm1362Driver {
         // This value is NOT valid on am2 (S19/S19j Pro native). am2 uses a
         // COMPLETELY DIFFERENT CTRL layout — see
         // `dcentrald_hal::fpga_chain::ctrl_am2::BM1362_DEFAULT` (`0x00901002`,
-        // Phase 4A Agent β) and the module-level doc block at the top of
+        // Phase 4A) and the module-level doc block at the top of
         // this file. Call sites that run on am2 must NOT use this function;
         // they should write `ctrl_am2::BM1362_DEFAULT` directly.
         //
@@ -1185,6 +1273,13 @@ impl ChipDriver for Bm1362Driver {
             dcentrald_common::TicketMaskEncoding::PlainDiffMinusOne,
             difficulty.max(1),
         )
+    }
+
+    fn write_runtime_ticket_mask(&self, chain: &mut FpgaChain, mask: u32) -> Result<()> {
+        // M-01 adaptive policy hook: same broadcast write class init_chain's
+        // Step 8 uses (CMD FIFO).
+        Self::write_reg_broadcast(chain, regs::TICKET_MASK, mask);
+        Ok(())
     }
 
     fn pll_params(&self, freq_mhz: u16) -> PllConfig {
@@ -1230,7 +1325,8 @@ impl ChipDriver for Bm1362Driver {
 //
 //   [0]       job_id            (1 B, full byte)
 //   [1]       num_midstates     (1 B, 0x01)
-//   [2..6]    starting_nonce    (4 B, zeros)
+//   [2..6]    starting_nonce    (4 B; all zeros, or the chain-tag fill of
+//                                build_serial_work_payload_with_chain_tag)
 //   [6..10]   nbits             (4 B LE)
 //   [10..14]  ntime             (4 B LE)
 //   [14..46]  merkle_root       (32 B, 32-bit-word reversed from internal byte order)
@@ -1246,11 +1342,20 @@ impl ChipDriver for Bm1362Driver {
 /// `asic_job_id` is the wire-level job ID (0..127) that gets embedded as
 /// payload[0]. Callers are responsible for ring-buffer accounting; this
 /// function performs no validation beyond the byte-layout itself.
-pub fn build_serial_work_payload(work: &MiningWork, asic_job_id: u8) -> [u8; 82] {
+///
+/// The starting nonce is the historical all-zero fill — identical to
+/// [`build_serial_work_payload_with_chain_tag`] with chain slot 0. Use the
+/// `_with_chain_tag` variant when dispatching across chains so the §9.6
+/// chain-tag law holds on the wire.
+fn build_serial_work_payload_with_start_nonce(
+    work: &MiningWork,
+    asic_job_id: u8,
+    start_nonce_be: [u8; 4],
+) -> [u8; 82] {
     let mut payload = [0u8; 82];
     payload[0] = asic_job_id;
     payload[1] = 0x01; // num_midstates — BM1362 chip computes its own
-                       // payload[2..6] = starting_nonce = 0 (already zero)
+    payload[2..6].copy_from_slice(&start_nonce_be);
     payload[6..10].copy_from_slice(&work.nbits.to_le_bytes());
     payload[10..14].copy_from_slice(&work.ntime.to_le_bytes());
     let mr = reverse_32bit_words(&work.merkle_root);
@@ -1261,10 +1366,71 @@ pub fn build_serial_work_payload(work: &MiningWork, asic_job_id: u8) -> [u8; 82]
     payload
 }
 
+pub fn build_serial_work_payload(work: &MiningWork, asic_job_id: u8) -> [u8; 82] {
+    build_serial_work_payload_with_start_nonce(work, asic_job_id, [0u8; 4])
+}
+
+/// Build the 82-byte BM1362 serial-work payload with the §9.6 chain tag in
+/// the starting nonce (producer side of the stock `nonce[3:0] = chain` law).
+///
+/// `chain_slot` is the PHYSICAL hashboard slot (0..=3) this work frame is
+/// being dispatched to. The 4 starting-nonce bytes (payload[2..6]) receive
+/// `dcentrald_common::chain_nonce_space::ChainNonceSpace::start_nonce_bytes_be`
+/// — the BE serialization whose low nibble of the last byte is the tag a
+/// returned nonce's attribution word carries (E15 §9.6; see the
+/// `chain_nonce_space` module docs for the evidence chain and the
+/// division-law word view). Every other payload byte is byte-identical to
+/// [`build_serial_work_payload`]; for slot 0 the fill is the historical
+/// all-zeros, so single-chain-slot-0 traffic (the proven accepted-share
+/// path) is unchanged byte-for-byte.
+///
+/// Returns `Err` for `chain_slot >= 4` (impossible chain — the stock
+/// `runtime_chain[4]` bound) so a mis-wired dispatch slot fails closed at
+/// build time instead of mislabeling the nonce space.
+pub fn build_serial_work_payload_with_chain_tag(
+    work: &MiningWork,
+    asic_job_id: u8,
+    chain_slot: u8,
+) -> Result<[u8; 82]> {
+    let space = dcentrald_common::chain_nonce_space::ChainNonceSpace::new(chain_slot)
+        .ok_or(crate::AsicError::InvalidParameter(format!(
+            "chain slot {chain_slot} is outside the runtime_chain[4] bound (E15 §9.6)"
+        )))?;
+    Ok(build_serial_work_payload_with_start_nonce(
+        work,
+        asic_job_id,
+        space.start_nonce_bytes_be(),
+    ))
+}
+
 /// Build the full 88-byte BM1362 serial-work wire frame including preamble
 /// and CRC16. Suitable for `transport.write_all(&frame)`.
+///
+/// Historical form: all-zero starting nonce (chain slot 0's tag). Use
+/// [`build_serial_work_frame_with_chain_tag`] when dispatching across
+/// chains.
 pub fn build_serial_work_frame(work: &MiningWork, asic_job_id: u8) -> [u8; 88] {
     let payload = build_serial_work_payload(work, asic_job_id);
+    frame_from_payload(payload)
+}
+
+/// Build the full 88-byte BM1362 serial-work wire frame including preamble,
+/// CRC16, and the §9.6 chain tag in the starting nonce. The multi-chain
+/// dispatch form: every chain whose slot is passed here receives a nonce
+/// space whose nonces decode back to that slot (see
+/// [`build_serial_work_payload_with_chain_tag`] and the
+/// `dcentrald_common::chain_nonce_space` module docs). Fails closed on an
+/// impossible slot (>= 4).
+pub fn build_serial_work_frame_with_chain_tag(
+    work: &MiningWork,
+    asic_job_id: u8,
+    chain_slot: u8,
+) -> Result<[u8; 88]> {
+    let payload = build_serial_work_payload_with_chain_tag(work, asic_job_id, chain_slot)?;
+    Ok(frame_from_payload(payload))
+}
+
+fn frame_from_payload(payload: [u8; 82]) -> [u8; 88] {
     let mut frame = [0u8; 88];
     frame[0] = 0x55;
     frame[1] = 0xAA;
@@ -1323,6 +1489,30 @@ impl Bm1362Driver {
             .map_err(|e| crate::AsicError::Hal(dcentrald_hal::HalError::Io(e)))?;
         Ok(asic_job_id)
     }
+
+    /// Encode register `0xA4` for a pool's live BIP-320 version mask.
+    #[inline]
+    pub const fn version_mask_reg_for_job(job_version_mask: u32) -> u32 {
+        dcentrald_common::version_rolling_reg_value(
+            job_version_mask & bm139x::BIP320_VERSION_MASK,
+        )
+    }
+
+    /// Broadcast a dynamic `0xA4` rewrite when the pool's BIP-320 version mask
+    /// changes or disables mid-session.
+    pub fn rewrite_version_mask_if_changed(
+        tracker: &mut bm139x::VersionMaskTracker,
+        chain: &mut FpgaChain,
+        job_version_mask: u32,
+    ) -> Option<u32> {
+        tracker.apply_to_chain(chain, job_version_mask)
+    }
+
+    /// Dynamic `HashCountingNumber` (`0x10`) for live BM1362 chain geometry.
+    #[inline]
+    pub const fn dynamic_hash_counting_number(chip_count: u8, target_pll_mhz: u16) -> u32 {
+        bm139x::hash_counting_number(chip_count, BM1362_SMALL_CORES, 25, target_pll_mhz)
+    }
 }
 
 #[cfg(test)]
@@ -1341,16 +1531,97 @@ mod tests {
         }
     }
 
+    /// E6 §4.4 / E15 §5.3 pin: `decode_nonce` returns the RAW 8-bit wire
+    /// address from nonce bits [24:17] — the division to a dense index is
+    /// the caller's job via the runtime `LinearAddressPlan` (interval =
+    /// floor(256/N) of the OBSERVED population: 126→2, 88→2, hydro
+    /// 160/180/204/216→1). The old decode divided by the fixed
+    /// DEFAULT-population interval here, which mis-attributed every
+    /// non-126 FPGA population.
+    #[test]
+    fn decode_nonce_returns_raw_chip_address() {
+        let drv = Bm1362Driver::new();
+        // Lane-true vector (E6 §5 T1 form): N = (core << 25) | (addr << 17) | k.
+        for (core, addr, k) in [(0u32, 0x42u32, 0u32), (64, 0xFC, 0x1FFFF), (3, 0x00, 0x1234)] {
+            let nonce = (core << 25) | (addr << 17) | k;
+            let nr = drv.decode_nonce(&[nonce, 0x0000_0000]).unwrap();
+            assert_eq!(nr.chip_index as u32, addr, "chip_index must be the RAW wire address");
+        }
+        // Per-population division law the caller applies (pinned via the
+        // SSOT so the driver + dispatcher cannot drift):
+        for (chips, addr, dense) in [
+            (126u8, 0x42u8, 33u8),  // floor(256/126)=2 — S19j Pro 3-domain (0x42/2=33)
+            (88u8, 0x42u8, 33u8),   // floor(256/88)=2 — S19j Pro 2-domain
+            (88u8, 0x2Au8, 21u8),
+            (180u8, 0x2Au8, 42u8),  // floor(256/180)=1 — S19 Pro Hydro BM1362
+            (216u8, 0xB7u8, 183u8), // floor(256/216)=1 — S21 Hyd-class stride
+        ] {
+            let interval = dcentrald_common::bm1397plus_addr_interval(chips);
+            assert_eq!(
+                crate::bm1362::bm1362_chip_index_for_interval(addr, interval),
+                Some(dense),
+                "chips={chips} interval={interval} addr=0x{addr:02X}"
+            );
+        }
+    }
+
     #[test]
     fn chip_identity() {
         let drv = Bm1362Driver::new();
         assert_eq!(drv.chip_id(), 0x1362);
         assert_eq!(drv.chip_name(), "BM1362");
-        assert_eq!(drv.cores_per_chip(), 4);
+        // Stock census (E15, 2026-10-12): 65 big / 514 small / 8 per core.
+        assert_eq!(drv.cores_per_chip(), 65);
         assert_eq!(drv.response_length(), 11);
         assert_eq!(drv.max_baud(), 3_125_000);
         assert_eq!(DEFAULT_CHIPS_PER_CHAIN, 126);
         assert_eq!(ADDRESS_INTERVAL, 2);
+    }
+
+    /// Constant-regression pin for the stock core census (E15 stock
+    /// evidence, 2026-10-12): S19j/S19j Pro `topol.conf` (sha256
+    /// `61a6404ba73cbd81a178656f3677ecd111283984c8ce88d46e83614396d0ffe8`)
+    /// declares `asic_core_num: 65`, `asic_small_core_num: 514`,
+    /// `core_small_core_num: 8` — cross-checked against the
+    /// `dcentrald-silicon-profiles` stock-topol transcription so the two
+    /// crates cannot drift apart. Also pins the retired mis-derivations
+    /// ("4 big cores"; "514 small per core") so they cannot silently
+    /// return.
+    #[test]
+    fn bm1362_stock_core_census_pins() {
+        assert_eq!(BM1362_BIG_CORES, 65);
+        assert_eq!(BM1362_SMALL_CORES, 514);
+        assert_eq!(BM1362_SMALL_CORES_PER_BIG_CORE, 8);
+        // Cross-crate SSOT agreement.
+        assert_eq!(
+            BM1362_BIG_CORES,
+            dcentrald_silicon_profiles::bm1362::chip::CORES_PER_DIE as u32
+        );
+        assert_eq!(
+            BM1362_SMALL_CORES,
+            dcentrald_silicon_profiles::bm1362::chip::SMALL_CORES_PER_DIE as u32
+        );
+        assert_eq!(
+            BM1362_SMALL_CORES_PER_BIG_CORE,
+            u32::from(dcentrald_silicon_profiles::bm1362::chip::SMALL_CORES_PER_CORE)
+        );
+        assert_eq!(
+            BM1362_BIG_CORES,
+            dcentrald_silicon_profiles::s19_family_stock_topol::BM1362_BIG_CORES
+        );
+        assert_eq!(
+            BM1362_SMALL_CORES,
+            dcentrald_silicon_profiles::s19_family_stock_topol::BM1362_SMALL_CORES
+        );
+        // The retired values, pinned out.
+        assert_ne!(BM1362_BIG_CORES, 4);
+        assert_ne!(BM1362_SMALL_CORES_PER_BIG_CORE, 514);
+        // 65 × 8 = 520 ≈ 514 (stock's own off-by-a-few; never recompute).
+        assert_eq!(BM1362_BIG_CORES * BM1362_SMALL_CORES_PER_BIG_CORE, 520);
+        // Hashrate cross-check: 378 chips × 514 small × 545 MHz ≈ rated
+        // 104 TH/s (the old 126 × 4 × 826 MH/s math computed to 0.42 TH/s).
+        let ths = 378.0_f64 * BM1362_SMALL_CORES as f64 * 545.0e6 / 1.0e12;
+        assert!((ths - 104.0).abs() < 6.0, "expected ≈104 TH/s, got {ths}");
     }
 
     #[test]
@@ -1620,6 +1891,161 @@ mod tests {
         assert_eq!(frame_crc, expected_crc, "CRC16 BE-encoded at frame[86..88]");
     }
 
+    // ------------------------------------------------------------------
+    // §9.6 chain-tag law on the wire (producer-chain lane, 2026-10-13).
+    // The starting nonce carries the dispatching hashboard slot in the
+    // nibble a returned nonce decodes its chain from — E15 §9.6 + the
+    // dcentrald_common::chain_nonce_space module docs.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn chain_tag_slot_zero_is_byte_identical_to_the_legacy_frame() {
+        // The proven accepted-share path has always sent starting_nonce = 0;
+        // slot 0's tag degenerates to exactly those bytes, full frame.
+        let work = fixture_work();
+        for job_id in [0u8, 0x07, 0x7F] {
+            assert_eq!(
+                build_serial_work_frame_with_chain_tag(&work, job_id, 0).unwrap(),
+                build_serial_work_frame(&work, job_id),
+                "slot-0 tagged frame must be byte-identical for job {job_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_tag_lands_in_the_start_nonce_tag_position() {
+        // payload[2..6] = BE serialization of the tag word → the tag is the
+        // low nibble of the LAST byte (the byte that forms bits [7:0] of the
+        // division-law word) — the position
+        // chain_nonce_space::chain_tag_from_nonce_word decodes.
+        let work = fixture_work();
+        for slot in 0u8..4 {
+            let payload = build_serial_work_payload_with_chain_tag(&work, 0x07, slot).unwrap();
+            assert_eq!(&payload[2..6], &[0, 0, 0, slot]);
+            let word = u32::from_be_bytes([
+                payload[2], payload[3], payload[4], payload[5],
+            ]);
+            assert_eq!(
+                dcentrald_common::chain_nonce_space::chain_tag_from_nonce_word(word),
+                slot
+            );
+            // Every other payload byte is untouched vs the legacy fill.
+            let legacy = build_serial_work_payload(&work, 0x07);
+            assert_eq!(&payload[0..2], &legacy[0..2]);
+            assert_eq!(&payload[6..], &legacy[6..]);
+        }
+    }
+
+    #[test]
+    fn chain_tag_changes_only_start_nonce_and_crc() {
+        let work = fixture_work();
+        let legacy = build_serial_work_frame(&work, 0x18);
+        let tagged = build_serial_work_frame_with_chain_tag(&work, 0x18, 2).unwrap();
+        // payload[2..6] lives at frame[6..10].
+        assert_eq!(&tagged[6..10], &[0, 0, 0, 2]);
+        assert_eq!(&tagged[..6], &legacy[..6]);
+        assert_eq!(&tagged[10..86], &legacy[10..86]);
+        // CRC differs (it covers the tagged byte) and is correct.
+        assert_ne!(&tagged[86..], &legacy[86..]);
+        assert_eq!(
+            u16::from_be_bytes([tagged[86], tagged[87]]),
+            protocol::crc16(&tagged[2..86])
+        );
+    }
+
+    #[test]
+    fn chain_tag_impossible_slots_fail_closed() {
+        // runtime_chain[4] bound: slots 4..15 are impossible chains.
+        let work = fixture_work();
+        for slot in 4u8..=15 {
+            assert!(
+                build_serial_work_payload_with_chain_tag(&work, 0x07, slot).is_err(),
+                "payload builder must refuse slot {slot}"
+            );
+            assert!(
+                build_serial_work_frame_with_chain_tag(&work, 0x07, slot).is_err(),
+                "frame builder must refuse slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_tag_generation_table_cross_pins_the_live_driver_constants() {
+        // The dcentrald_common::chain_nonce_space generation table is the
+        // §9.6 SSOT; pin it to the live driver constants so the two can
+        // never drift apart silently.
+        use dcentrald_common::chain_nonce_space::SerialChainGeneration as Gen;
+        assert_eq!(Gen::Bm1362.chip_id(), crate::drivers::bm1362::CHIP_ID);
+        assert_eq!(Gen::Bm1366.chip_id(), crate::drivers::bm1366::CHIP_ID);
+        assert_eq!(Gen::Bm1368.chip_id(), crate::drivers::bm1368::CHIP_ID);
+        assert_eq!(Gen::Bm1370.chip_id(), crate::drivers::bm1370::CHIP_ID);
+        assert_eq!(Gen::Bm1362.default_chips_per_chain(), DEFAULT_CHIPS_PER_CHAIN);
+        assert_eq!(
+            Gen::Bm1366.default_chips_per_chain(),
+            crate::drivers::bm1366::DEFAULT_CHIPS_PER_CHAIN_S19XP
+        );
+        assert_eq!(
+            Gen::Bm1368.default_chips_per_chain(),
+            crate::drivers::bm1368::CHIPS_PER_CHAIN_S21
+        );
+        assert_eq!(
+            Gen::Bm1370.default_chips_per_chain(),
+            crate::drivers::bm1370::DEFAULT_CHIPS_PER_CHAIN
+        );
+        // Stride law agrees with the shared division-law helper.
+        assert_eq!(
+            Gen::Bm1362.addr_interval_for_chips(DEFAULT_CHIPS_PER_CHAIN),
+            u8::from(crate::drivers::bm1362::ADDRESS_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn chain_tag_round_trips_dispatch_to_result_decode() {
+        // The closed loop, wire-level: build a dispatched frame for chain N,
+        // let a (chip, core) lane of chain N find a nonce inside N's space,
+        // frame it as an 11-byte RESULT, and decode — the attribution word's
+        // nibble must name N, and the chip/core fields must survive intact
+        // (E6 §4.4 law untouched by the tag).
+        use dcentrald_common::chain_nonce_space::{
+            chain_tag_from_nonce_word, ChainNonceSpace, SerialChainGeneration as Gen,
+        };
+
+        let work = fixture_work();
+        for slot in 0u8..4 {
+            let frame = build_serial_work_frame_with_chain_tag(&work, 0x18, slot).unwrap();
+            // Producer side: the start nonce's division-law word tags the slot.
+            let start_word = u32::from_be_bytes([frame[6], frame[7], frame[8], frame[9]]);
+            assert_eq!(chain_tag_from_nonce_word(start_word), slot);
+
+            // Chip lane draws a nonce from the same space (stride-2 ladder,
+            // chip 87 = address 0xAE; core 5; free bits 0x123).
+            let space = ChainNonceSpace::new(slot).unwrap();
+            let found = space.sample_nonce_word(87 * ADDRESS_INTERVAL, 5, 0x123);
+            let b = found.to_be_bytes();
+            let result_frame = [
+                0xAA, 0x55, b[0], b[1], b[2], b[3], 0x00, (0x18 << 1) & 0xF0, 0x00, 0x00, 0x80,
+            ];
+            let nr = crate::bm1362::parse_bm1362_serial_nonce(&result_frame)
+                .expect("synthesized RESULT frame parses");
+            // Consumer side: §9.6 decode names the dispatching chain.
+            assert_eq!(
+                chain_tag_from_nonce_word(nr.attribution_word()),
+                slot,
+                "RESULT nibble must decode to the dispatching slot"
+            );
+            // E6 §4.4 chip/core decode is unchanged by the tag.
+            assert_eq!(nr.chip_addr, 87 * ADDRESS_INTERVAL);
+            assert_eq!(nr.big_core, 5);
+            // Cross-pin: the driver's raw address field equals the SSOT
+            // generation-table extraction for the family word.
+            assert_eq!(
+                nr.chip_addr,
+                Gen::chip_addr_field(nr.attribution_word()),
+                "driver decode and generation table must agree"
+            );
+        }
+    }
+
     #[test]
     fn factory_job_capture_replays_payload_without_changing_proven_local_length() {
         // Independent S19j Pro factory capture: Mujina 019d1b0916457bb7,
@@ -1777,5 +2203,15 @@ mod tests {
         // Never zero (the back-compat 1-arg form delegates here).
         assert!(Bm1362Driver::calculate_work_time(100) >= 1);
         assert!(wt_126 >= 1);
+    }
+
+    #[test]
+    fn dynamic_version_mask_and_hash_counting_helpers_work() {
+        assert_eq!(Bm1362Driver::version_mask_reg_for_job(0x1FFF_E000), 0x9000_FFFF);
+        assert_eq!(Bm1362Driver::version_mask_reg_for_job(0x00FF_E000), 0x9000_07FF);
+        assert_eq!(Bm1362Driver::version_mask_reg_for_job(0), 0x9000_0000);
+        let full = Bm1362Driver::dynamic_hash_counting_number(DEFAULT_CHIPS_PER_CHAIN, 545);
+        let short = Bm1362Driver::dynamic_hash_counting_number(63, 545);
+        assert!(full > short && short >= 1);
     }
 }

@@ -1,0 +1,7 @@
+config BR2_PACKAGE_S9_NAND_WINDOW
+	bool "S9 bounded FPGA window and stock95 OTA tools"
+	depends on BR2_arm
+	select BR2_PACKAGE_PYTHON3
+	help
+	  Exact S9 partition admission, bounded logical FPGA verification and
+	  inactive-only FPGA provisioning for stock95 first OTA.

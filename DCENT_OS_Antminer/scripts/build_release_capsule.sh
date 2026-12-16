@@ -13,6 +13,11 @@ umask 077
 export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Drop 2 has an explicit keyless packaging boundary and a single offline finish.
+# Default capsule admission below still requires its invocation-owned authority.
+case "${1:-}" in
+    --prepare|--finish) exec bash "$SCRIPT_DIR/build_in_docker.sh" "$@" ;;
+esac
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 LIVE_REPO_ROOT="$(cd "$PROJECT_DIR/../.." && pwd)"
 OUTPUT_ROOT_OVERRIDE=""
@@ -72,11 +77,15 @@ from release_channel_feed import feed
 feed.https_url(sys.argv[2])
 PYFEEDURL
     export DCENT_UPDATE_FEED_BASE_URL="$CHANNEL_FEED_BASE"
+else
+    # Default release channel feed base URL (baked into release builds unless
+    # overridden via --feed-base-url).
+    export DCENT_UPDATE_FEED_BASE_URL="https://github.com/DCentralTech/DCENT_OS/releases/download"
 fi
 
 case "$RELEASE_CHANNEL" in
-    beta|stable) ;;
-    *) echo "ERROR: release capsule channel must be beta or stable" >&2; exit 2 ;;
+    beta|stable|experimental|lab-preview) ;;
+    *) echo "ERROR: release capsule channel must be beta, stable, experimental or lab-preview" >&2; exit 2 ;;
 esac
 
 [ -n "$RELEASE_PRODUCER" ] && [ -n "$PRODUCER_RESULT_JSON" ] || {
@@ -154,6 +163,68 @@ require_release_environment() {
     fi
 }
 require_release_environment
+
+# ADV-S20-07 (2026-11-07): the `a lab unit` unit-identity stamp key pin. The
+# grandfather arm's daemon verifier (wave55a_recipe_guard.rs option_env!)
+# compiles KEYLESS unless DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX rides
+# the cargo build, and a keyless `a lab unit`-fleet image silently flips the real
+# grandfathered unit to the declared-variant refusal after the next
+# upgrade. Default/dev builds stay keyless by design — but a release
+# capsule whose cohort includes the am2-s19j board (the `a lab unit` fleet's
+# image identity: the XIL3 S19jPro self-update tar) REFUSES to build
+# without the pin. No override: the capsule posture is strict everywhere
+# else (it already refuses unsigned/lab overrides above), and a
+# deliberately keyless `a lab unit`-fleet image is exactly the silent fail-closed
+# this gate exists to surface at build time.
+# Exported-but-EMPTY is likewise a typo or broken derivation, never a
+# posture choice — it would otherwise pass the -z fleet check below as
+# "keyless" while signalling operator intent to pin.
+if [ -n "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX+set}" ] \
+    && [ -z "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}" ]; then
+    echo "ERROR: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX is exported but EMPTY —" >&2
+    echo "       a typo or broken derivation, not a build posture. Export the printed" >&2
+    echo "       PUBLIC hex (<hex64[,hex64]>) or unset the variable." >&2
+    exit 1
+fi
+if [ -n "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" ] \
+    && ! printf '%s' "$DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX" \
+        | grep -qE '^[0-9a-f]{64}(,[0-9a-f]{64})?$'; then
+    echo "ERROR: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX must be one or two" >&2
+    echo "       comma-separated 64-lowercase-hex Ed25519 public keys" >&2
+    echo "       (current[,previous] rotation list)." >&2
+    echo "       Got: ${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}" >&2
+    exit 1
+fi
+COHORT_XIL25_BOARD_SEEN=0
+COHORT_XIL25_LOKI_REQUIRED=0
+for dcent_producer in "${RELEASE_PRODUCERS[@]}"; do
+    if [ "$(python3 "$SCRIPT_DIR/release_producer.py" query "$dcent_producer" board_target)" = "am2-s19j" ]; then
+        COHORT_XIL25_BOARD_SEEN=1
+        if [ "$(python3 "$SCRIPT_DIR/release_producer.py" query "$dcent_producer" hardware_recipe)" = "am2-s19j-xil25-loki" ] \
+            || [ "${DCENT_AM2_S19JPRO_LOKI_LAB:-0}" = "1" ] \
+            || [ "${DCENT_RELEASE_HARDWARE_RECIPE:-}" = "am2-s19j-xil25-loki" ]; then
+            COHORT_XIL25_LOKI_REQUIRED=1
+        fi
+    fi
+done
+if [ "$COHORT_XIL25_LOKI_REQUIRED" = 1 ] && [ -z "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" ]; then
+    echo "" >&2
+    echo "ERROR: this release cohort includes the am2-s19j (.25-fleet) image (Loki lab opt-in)," >&2
+    echo "       but DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX is not exported." >&2
+    echo "" >&2
+    echo "  Mint the fleet operator key offline and export the PUBLIC half:" >&2
+    echo "      dcent xil25-stamp keygen --output-private-key <operator-held path>" >&2
+    echo "      export DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX=<printed public hex>" >&2
+    echo "  (one key, or current,previous for rotation; the private half NEVER ships)" >&2
+    exit 1
+fi
+if [ "$COHORT_XIL25_LOKI_REQUIRED" = 1 ]; then
+    echo "xil25 unit-identity stamp pin: cohort carries opt-in am2-s19j Loki lab recipe — pinned operator key(s): ${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}"
+elif [ "$COHORT_XIL25_BOARD_SEEN" = 1 ]; then
+    echo "xil25 unit-identity stamp pin: ${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-KEYLESS (clean public retail APW12 am2-s19j release; .25 Loki grandfather disabled)}"
+else
+    echo "xil25 unit-identity stamp pin: ${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-KEYLESS (no am2-s19j producer in this cohort; the .25 grandfather refuses all units in these images)}"
+fi
 
 # The active Git installation supplies both native and MSYS OpenSSL. Select
 # its MSYS build for the long authenticated paths throughout this process tree.
@@ -574,10 +645,30 @@ python3 "$SCRIPT_DIR/release_signing_authority.py" verify \
     --invocation-stage "$INVOCATION_STAGE" "$SIGNING_AUTHORITY_STAGE" >/dev/null
 # The cryptographic/key-format admission remains a separate explicit proof;
 # the snapshot helper intentionally makes no OpenSSL or trust-policy claim.
+# BEGIN source-owned release registry admission
+# Derive both values from the authenticated source before any keypair proof.
+# Never inherit a caller-provided registry selection.
+unset RELEASE_REGISTRY_CURRENT_HEX RELEASE_REGISTRY_TRY_LIST
+DCENT_KEY_REGISTRY_JSON="$(python3 - "$SCRIPT_DIR" <<'PYREG'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "lib"))
+from release_key_registry import load_registry_document, current_hex, device_anchor_hexes
+doc = load_registry_document(Path(sys.argv[1]) / "release_key_registry.json")
+print(current_hex(doc) + "\t" + ",".join(device_anchor_hexes(doc)))
+PYREG
+)"
+RELEASE_REGISTRY_CURRENT_HEX="${DCENT_KEY_REGISTRY_JSON%%$'\t'*}"
+RELEASE_REGISTRY_TRY_LIST="${DCENT_KEY_REGISTRY_JSON#*$'\t'}"
+# END source-owned release registry admission
+# A2: the verifier receives the CURRENT hex (the pair must match the
+# signing authority) and the FULL try-list for the three-site agreement
+# proof (every listed key parses; current == the pair).
 bash "$SCRIPT_DIR/verify_release_keypair.sh" \
     "$DCENT_RELEASE_SIGNING_KEY" \
     "$DCENT_RELEASE_PUBKEY_FILE" \
-    "$DCENT_MANIFEST_PUBLIC_KEY_HEX" >/dev/null
+    "$RELEASE_REGISTRY_CURRENT_HEX" \
+    "$RELEASE_REGISTRY_TRY_LIST" >/dev/null
 
 CARGO_INPUT_CREATE_RESULT="$(python3 "$SCRIPT_DIR/build_input_snapshot.py" create \
     --repo-root "$EXTERNAL_INPUT_ROOT" \
@@ -613,7 +704,15 @@ export DCENT_ALLOW_UNSIGNED_SYSUPGRADE=0
 export DCENT_RELEASE_CHANNEL="$RELEASE_CHANNEL"
 export DCENT_RELEASE_PRODUCER="$RELEASE_PRODUCER"
 export DCENT_RELEASE_HARDWARE_RECIPE="$HARDWARE_RECIPE"
-export DCENT_OTA_PUBLIC_KEY_HEX="$(python3 - "$SCRIPT_DIR" "$DCENT_RELEASE_PUBKEY_FILE" <<'PYKEY'
+# A2 commit 2 (round-5 v2 revision): BOTH key envs derive from the ONE
+# registry (scripts/release_key_registry.json via the loader). The OTA pin
+# is the FULL ordered try-list (current[,previous]) — the device-side
+# try-list verify landed in eda263701; a single-key registry is
+# byte-identical to the previous single-hex derivation. The supplied
+# signing pubkey must be the registry's CURRENT key (the keypair verifier
+# proves the three-site agreement next).
+
+RELEASE_PUBKEY_HEX="$(python3 - "$SCRIPT_DIR" "$DCENT_RELEASE_PUBKEY_FILE" <<'PYKEY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -621,6 +720,50 @@ from runtime_image_manifest import public_key_bytes
 print(public_key_bytes(Path(sys.argv[2])).hex())
 PYKEY
 )"
+if [ "$RELEASE_PUBKEY_HEX" != "$RELEASE_REGISTRY_CURRENT_HEX" ]; then
+    echo "ERROR: the supplied signing pubkey is not the registry's CURRENT key" >&2
+    echo "  registry current: $RELEASE_REGISTRY_CURRENT_HEX" >&2
+    echo "  supplied pubkey : $RELEASE_PUBKEY_HEX" >&2
+    echo "  (rotate the registry or supply the matching key — never hand-edit envs)" >&2
+    exit 1
+fi
+export DCENT_OTA_PUBLIC_KEY_HEX="$RELEASE_REGISTRY_TRY_LIST"
+DCENT_MANIFEST_PUBLIC_KEY_HEX="$RELEASE_REGISTRY_TRY_LIST"
+[ -n "$DCENT_MANIFEST_PUBLIC_KEY_HEX" ] || {
+    echo "ERROR: registry-derived DCENT_MANIFEST_PUBLIC_KEY_HEX is empty" >&2
+    exit 1
+}
+export DCENT_MANIFEST_PUBLIC_KEY_HEX
+# S22-1 (ADV-OTA-1 producer close, wave-23): name the registry for the
+# downstream producer chain. build-dcentrald.sh re-derives the OTA pin from
+# this registry (try-list passthrough + current-key cross-check) instead of
+# collapsing DCENT_OTA_PUBLIC_KEY_HEX back down to the single pubkey file —
+# the first rotation release stays buildable end to end.
+export DCENT_RELEASE_KEY_REGISTRY="$SCRIPT_DIR/release_key_registry.json"
+
+# A2: the on-disk anchor /etc/dcentos/release_ed25519.pub becomes the
+# registry-derived MULTI-BLOCK PEM (one SubjectPublicKeyInfo block per
+# listed key, current first). Post-build scripts prefer
+# DCENT_RELEASE_ANCHOR_FILE when set; the single-key registry composes
+# exactly the same bytes as the previous single-file copy.
+RELEASE_ANCHOR_FILE="$WORK_PARENT/release-ed25519-anchor.pub"
+python3 - "$SCRIPT_DIR" "$RELEASE_ANCHOR_FILE" "$RELEASE_REGISTRY_TRY_LIST" <<'PYANCHOR'
+import base64, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+anchor, try_list = Path(sys.argv[2]), sys.argv[3]
+# Raw 32-byte Ed25519 public key -> SubjectPublicKeyInfo DER (RFC 8410):
+# 302a300506032b6570032100 || raw, then PEM-wrap.
+PREFIX = bytes.fromhex("302a300506032b6570032100")
+blocks = []
+for hex_key in try_list.split(","):
+    der = PREFIX + bytes.fromhex(hex_key)
+    b64 = base64.b64encode(der).decode()
+    lines = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+    blocks.append("-----BEGIN PUBLIC KEY-----\n" + lines + "\n-----END PUBLIC KEY-----\n")
+anchor.write_text("".join(blocks), encoding="utf-8")
+PYANCHOR
+export DCENT_RELEASE_ANCHOR_FILE
 export DCENT_RELEASE_CAPSULE_MODE=1
 export DCENT_CAPSULE_GIT_OBJECT_REPO="$GIT_OBJECT_REPO"
 export DCENT_CAPSULE_SOURCE_SNAPSHOT="$SOURCE_SNAPSHOT"
@@ -680,9 +823,62 @@ if [ ! -f "$RELEASE_SET_STAGE/$PRIMARY_ARTIFACT.sig" ]; then
         --key "$DCENT_RELEASE_SIGNING_KEY" --pubkey "$DCENT_RELEASE_PUBKEY_FILE" \
         --staged-output >/dev/null
 fi
+# A3a (round-5 v2 revision): the packaged artifact's TYPED install mode —
+# extracted from the sealed package itself (the S9's own mode varies per
+# build with the rootfs-window fit; a static table value would lie).
+# sysupgrade tars: the toolbox PackageManifest reader. native-sd images:
+# the external-media-boot contract (install_scope=external_media_boot,
+# requires_sd_present — current_native_release) is truthfully
+# first_install_only: the artifact cannot self-update.
+RELEASE_ARTIFACT_KIND="$(python3 "$SCRIPT_DIR/release_producer.py" query "$RELEASE_PRODUCER" artifact_kind)"
+if [ "$RELEASE_ARTIFACT_KIND" = "sysupgrade-tar" ]; then
+    RELEASE_INSTALL_MODE="$(python3 - "$SCRIPT_DIR" "$RELEASE_SET_STAGE/$PRIMARY_ARTIFACT" <<'PYMODE'
+import sys
+from pathlib import Path
+scripts, artifact = sys.argv[1], Path(sys.argv[2])
+sys.path.insert(0, str(Path(scripts).parents[1] / "dcent-toolbox" / "src"))
+from dcent_toolbox.core.install_package import InstallPackage
+mode = InstallPackage.load(artifact).manifest.toolbox_install_mode
+if not mode:
+    raise SystemExit("sealed package carries no toolbox.install_mode")
+print(mode)
+PYMODE
+)" || { echo "ERROR: install-mode extraction failed for $RELEASE_PRODUCER" >&2; exit 1; }
+else
+    RELEASE_INSTALL_MODE="first_install_only"
+fi
 producer_result_args=(--producer "$RELEASE_PRODUCER" --source-commit "$SOURCE_COMMIT"
     --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL"
-    --hardware-recipe "$HARDWARE_RECIPE" --pubkey "$DCENT_RELEASE_PUBKEY_FILE")
+    --hardware-recipe "$HARDWARE_RECIPE" --pubkey "$DCENT_RELEASE_PUBKEY_FILE"
+    --install-mode "$RELEASE_INSTALL_MODE")
+# WP-35: Optionally stage reviewed per-primary source lineage and per-family
+# legal-info/source assets before ancillary enumeration and producer-result signing.
+if [ -n "${DCENT_COMPLIANCE_DIR:-}" ]; then
+    [ -d "$DCENT_COMPLIANCE_DIR" ] && [ ! -L "$DCENT_COMPLIANCE_DIR" ] || {
+        echo "ERROR: DCENT_COMPLIANCE_DIR must be an existing regular directory" >&2; exit 1;
+    }
+    for comp_file in "$DCENT_COMPLIANCE_DIR"/*; do
+        [ -e "$comp_file" ] || continue
+        [ -f "$comp_file" ] && [ ! -L "$comp_file" ] || {
+            echo "ERROR: compliance stage refuses non-regular or symlink entry: $comp_file" >&2; exit 1;
+        }
+        comp_base=$(basename "$comp_file")
+        case "$comp_base" in
+            "${PRIMARY_ARTIFACT}.source-lineage.json"|SOURCES-*.tar.gz|legal-info-*.tar.gz|WRITTEN-OFFER.txt)
+                cp -- "$comp_file" "$RELEASE_SET_STAGE/$comp_base"
+                ;;
+            *)
+                echo "ERROR: unapproved or foreign member in DCENT_COMPLIANCE_DIR: $comp_base" >&2; exit 1;
+                ;;
+        esac
+    done
+fi
+if [ -n "${DCENT_SOURCE_LINEAGE_JSON:-}" ]; then
+    [ -f "$DCENT_SOURCE_LINEAGE_JSON" ] && [ ! -L "$DCENT_SOURCE_LINEAGE_JSON" ] || {
+        echo "ERROR: DCENT_SOURCE_LINEAGE_JSON must be a regular file" >&2; exit 1;
+    }
+    cp -- "$DCENT_SOURCE_LINEAGE_JSON" "$RELEASE_SET_STAGE/${PRIMARY_ARTIFACT}.source-lineage.json"
+fi
 ancillary_names=()
 for dcent_file in "$RELEASE_SET_STAGE"/*; do
     [ -f "$dcent_file" ] && [ ! -L "$dcent_file" ] || {

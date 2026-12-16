@@ -334,6 +334,7 @@ mod host_doc_tests {
     fn solo_job_prefix_is_stable_contract() {
         // Pin the client.rs intercept string so a rename breaks the gate.
         assert!(dcentaxe_stratum::types::ShareSubmission {
+            v1_work_epoch: None,
             job_id: "solo-regtest-1".into(),
             extranonce2: "00".into(),
             ntime: "00".into(),

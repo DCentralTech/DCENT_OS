@@ -123,7 +123,7 @@ export function AboutPage() {
           reverse-engineering); DCENT_OS ships 0% — the optional donation is
           off by default, 0-5% when opted in, clearly labelled as a donation,
           and fully disableable. Every claim here is verifiable from public
-          RE docs and the donation route
+          RE docs (vendor-inputs/research/vnish/) and the donation route
           contract (/api/donation/info). */}
       <AboutCard title="Coming from VNish?">
         <div style={{ fontSize: '0.85rem', color: 'var(--text, #E8E8E8)', lineHeight: 1.7 }}>

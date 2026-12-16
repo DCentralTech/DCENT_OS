@@ -54,9 +54,11 @@
 //!
 //! - `gpio437` (Amlogic PSU enable): polarity is **board_target-scoped**,
 //!   not one Amlogic fact. am3-s19k / Braiins S19k Pro is active-LOW
-//!   (`0=ON`, `1=OFF`; software+log CLOSED, DMM rail still EXPERIMENTAL).
-//!   S21-class NoPic SafeOff remains `0`. This resolver must not encode
-//!   either opinion — see `s19k_am3_gpio437`.
+//!   (`0=ON`, `1=OFF`; software+log CLOSED, DMM rail still EXPERIMENTAL),
+//!   and the two-vendor reconciliation (commit `da26d87a0`) settles the
+//!   exact S21 boards at the same `0=ON`/`1=OFF` — the pre-R13 "S21-class
+//!   NoPic SafeOff remains `0`" reading is retired. This resolver must not
+//!   encode either opinion — see `s19k_am3_gpio437`.
 //! - `gpio907` (AM2 Zynq PWR_CONTROL): live-proven ACTIVE-LOW on both S17
 //!   Pro and S19 Pro jigs, yet the shipped `ACTIVE_HIGH` constant is
 //!   **deliberately kept** (removing it once made safe-off inoperative; flip

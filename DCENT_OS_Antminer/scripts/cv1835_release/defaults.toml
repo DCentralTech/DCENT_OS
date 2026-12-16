@@ -1,0 +1,24 @@
+[pool]
+url = ""
+protocol = "sv1"
+
+[mining]
+enabled = true
+
+[autotuner]
+enabled = false
+
+[thermal]
+fan_max_pwm = 30
+
+[mode]
+active = "home"
+
+[watchdog]
+enabled = true
+
+[hash_on_disconnect]
+enabled = false
+
+[donation]
+enabled = false

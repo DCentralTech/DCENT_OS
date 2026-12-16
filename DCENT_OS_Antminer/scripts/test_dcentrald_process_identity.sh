@@ -37,6 +37,131 @@ fi
 # shellcheck source=/dev/null
 . "$IDENTITY_HELPER"
 
+# A local clock and signal recorder exercise the public stop entry with the
+# same arguments as shipped callers, without sleeping for production minutes.
+# Exact-identity and real signal/death coverage follows below.
+managed_stop_budget_case() (
+    scenario=$1
+    base="$TEST_ROOT/$scenario"
+    mkdir -p "$base/acks" || exit 1
+    DCENT_NATIVE_SD_IDLE_STOP_DIRECTORY=$base/acks
+    printf '77 88 token boot\n' > "$base/child"
+    ticks=0
+    live=1
+    term_at=-1
+    kill_at=-1
+    wrapper_probes=0
+    dcent_stop_clock() {
+        [ "$scenario" != clock-failure ] || return 1
+        if [ -e "$base/terminal-complete" ]; then ticks=5100; fi
+        DCENT_STOP_NOW=$ticks
+    }
+    dcent_child_identity_matches() {
+        if [ "$scenario" = remaining-grace ] && [ "$ticks" -eq 0 ]; then
+            ticks=200
+        fi
+        # The final identity read begins after the full 35 second grace.
+        # Return the correct identity after the global allocation expired.
+        if [ "$scenario" = late-kill-probe ] && [ "$ticks" -eq 3500 ]; then
+            ticks=5100
+        fi
+        return 0
+    }
+    dcent_child_identity_is_live() { [ "$live" -eq 1 ]; }
+    dcent_dcentrald_may_execute() { return 1; }
+    dcent_wrapper_may_execute() {
+        wrapper_probes=$((wrapper_probes + 1))
+        [ "$scenario" = native-receipt ]
+    }
+    kill() {
+        [ "$2" = 77 ] || exit 31
+        case "$1" in
+            -TERM)
+                term_at=$ticks
+                [ "$scenario" != native-receipt ] || live=0
+                ;;
+            -9) kill_at=$ticks; live=0 ;;
+            *) exit 32 ;;
+        esac
+    }
+    sleep() {
+        [ "$1" = 1 ] || exit 33
+        ticks=$((ticks + 100))
+        if [ "$scenario" = native-receipt ] && [ "$ticks" -eq 200 ]; then
+            : > "$base/acks/boot.77.88.token"
+            rm "$base/child"
+        fi
+    }
+    # Simulate a partially spent PID 1 budget or a complete operator stop.
+    unset DCENTOS_STOP_DEADLINE_CS
+    case "$scenario" in
+        remaining-grace) DCENTOS_STOP_BUDGET_SECONDS=6; set -- 30 5 30 ;;
+        dispatch-delay)
+            ticks=4000
+            DCENTOS_STOP_BUDGET_SECONDS=50
+            DCENTOS_STOP_DEADLINE_CS=4200
+            set -- 35 5 5 ;;
+        clock-failure) DCENTOS_STOP_BUDGET_SECONDS=50; set -- 35 5 5 ;;
+        grace-floor) DCENTOS_STOP_BUDGET_SECONDS=50; set -- 30 5 30 ;;
+        late-kill-probe) DCENTOS_STOP_BUDGET_SECONDS=50; set -- 35 5 5 ;;
+        native-receipt) DCENTOS_STOP_BUDGET_SECONDS=50; set -- 35 5 5 ;;
+        late-terminal) DCENTOS_STOP_BUDGET_SECONDS=50; live=0; set -- 35 5 5 ;;
+        unrecorded-term)
+            DCENTOS_STOP_BUDGET_SECONDS=0
+            mkdir "$base/expected" || exit 1
+            set -- 35 5 5 ;;
+    esac
+    safety=/bin/true
+    if [ "$scenario" = late-terminal ]; then
+        safety=$base/safety
+        printf '%s\n' '#!/bin/sh' ': > "${0%/*}/terminal-complete"' > "$safety"
+        chmod 700 "$safety" || exit 1
+    fi
+    result=0
+    dcent_stop_managed_session "$base/child" "$base/expected" /bin/false \
+        "$base/wrapper" "$base/latch" "$safety" "$base/log" "$@" || result=$?
+    case "$scenario" in
+        remaining-grace)
+            [ "$term_at" -eq 200 ] && [ "$result" -ne 0 ] && [ "$ticks" -eq 600 ] && [ "$live" -eq 1 ] \
+                && [ "$kill_at" -eq -1 ] && grep -Fxq '77 requested-stop' "$base/expected" ;;
+        dispatch-delay)
+            [ "$term_at" -eq 4000 ] && [ "$ticks" -eq 4200 ] && [ "$result" -ne 0 ] \
+                && [ "$kill_at" -eq -1 ] && [ -e "$base/child" ] ;;
+        clock-failure)
+            [ "$term_at" -eq 0 ] && [ "$ticks" -eq 0 ] && [ "$result" -ne 0 ] \
+                && [ "$kill_at" -eq -1 ] && [ -e "$base/child" ] ;;
+        grace-floor)
+            [ "$term_at" -eq 0 ] && [ "$result" -eq 0 ] && [ "$kill_at" -ge 3200 ] && [ "$ticks" -le 5000 ] ;;
+        late-kill-probe)
+            [ "$term_at" -eq 0 ] && [ "$ticks" -eq 5100 ] && [ "$result" -ne 0 ] \
+                && [ "$kill_at" -eq -1 ] && [ "$live" -eq 1 ] && [ -e "$base/child" ] ;;
+        native-receipt)
+            [ "$term_at" -eq 0 ] && [ "$result" -ne 0 ] && [ ! -e "$base/child" ] && [ "$wrapper_probes" -ge 2 ] \
+                && [ "$ticks" -eq 500 ] && [ -e "$base/acks/boot.77.88.token" ] ;;
+        late-terminal)
+            [ "$term_at" -eq 0 ] && [ "$result" -ne 0 ] && [ -e "$base/terminal-complete" ] \
+                && [ -e "$base/child" ] && [ -e "$base/expected" ] ;;
+        unrecorded-term)
+            [ "$result" -ne 0 ] && [ "$term_at" -eq 0 ] && [ "$kill_at" -eq -1 ] \
+                && [ -e "$base/child" ] ;;
+    esac
+)
+
+for scenario in remaining-grace dispatch-delay clock-failure grace-floor late-kill-probe \
+    native-receipt late-terminal unrecorded-term; do
+    CHECKED=$((CHECKED + 1))
+    if managed_stop_budget_case "$scenario"; then
+        pass "managed-stop budget $scenario"
+    else
+        fail "managed-stop budget $scenario"
+    fi
+done
+if [ "${1:-}" = --budget-only ]; then
+    [ "$FAILURES" -eq 0 ] || exit 1
+    echo PASS
+    exit 0
+fi
+
 # The injected pidof command is a fixture capability, not an operator setting.
 # Both flags without the supervisor-issued internal authority must fall through
 # to production pidof; an explicitly authorized fixture must remain usable.
@@ -240,3 +365,4 @@ if [ "$FAILURES" -ne 0 ]; then
     exit 1
 fi
 printf 'dcentrald process-identity contract passed across %s behavioral cases.\n' "$CHECKED"
+echo PASS

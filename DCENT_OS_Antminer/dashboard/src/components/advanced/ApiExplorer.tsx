@@ -32,7 +32,7 @@ const ENDPOINTS: Endpoint[] = [
   { method: 'POST', path: '/api/profiles', category: 'Profiles', description: 'Save tuning profile', sampleBody: '{"name": "efficient", "frequency_mhz": 550, "voltage_mv": 8500}' },
 
   // Heater
-  { method: 'GET', path: '/api/home/status', category: 'Home', description: 'Heater mode status (BTU, noise, sats)' },
+  { method: 'GET', path: '/api/home/status', category: 'Home', description: 'Heating mode status (BTU, noise, sats)' },
   { method: 'POST', path: '/api/home/target', category: 'Home', description: 'Set heater power target', sampleBody: '{"preset": "medium"}' },
   { method: 'GET', path: '/api/home/presets', category: 'Home', description: 'Available heater presets' },
   { method: 'POST', path: '/api/home/room-temp', category: 'Home', description: 'Set room temperature', sampleBody: '{"temp_c": 22.5}' },

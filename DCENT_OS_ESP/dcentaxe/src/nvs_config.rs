@@ -124,16 +124,37 @@ pub fn load_config(
             // Try migrating from stock AxeOS NVS keys (different namespace: "main")
             info!("NVS: no DCENT_axe config — attempting AxeOS migration");
             let migrated = migrate_axeos_config(&nvs_backup);
-            if let Some(config) = migrated {
-                let mut config = config;
+            if let Some(mut config) = migrated {
                 config.canonicalize_identity();
+                if let Some(ref reason) = config.migration_setup_reason {
+                    warn!(
+                        "NVS: AxeOS import requires owner setup before mining (model={}): {}",
+                        config.board_model, reason
+                    );
+                    // Preserve stock NVS intact and return setup context without
+                    // persisting an unusable or factory-payout config blob.
+                    return (Some(config), nvs);
+                }
                 info!(
-                    "NVS: migrated AxeOS config — model={}, pool={}:{}",
-                    config.board_model, config.stratum.url, config.stratum.port
+                    "NVS: migrated AxeOS config — model={}, has_fallback={}",
+                    config.board_model,
+                    config.fallback_pool.is_some()
                 );
                 let mut nvs_mut = nvs;
-                let _ = save_config(&mut nvs_mut, &config);
-                (Some(config), nvs_mut)
+                match save_config(&mut nvs_mut, &config) {
+                    Ok(()) => (Some(config), nvs_mut),
+                    Err(e) => {
+                        error!(
+                            "NVS: migrated AxeOS config save/verify failed ({}); refusing RAM-only boot and preserving stock NVS",
+                            e
+                        );
+                        config.migration_setup_reason = Some(
+                            "Migrated AxeOS configuration could not be verified in flash; retry or complete setup"
+                                .to_string(),
+                        );
+                        (Some(config), nvs_mut)
+                    }
+                }
             } else {
                 info!("NVS: no config available after migration attempt");
                 (None, nvs)
@@ -173,13 +194,14 @@ pub fn save_best_diff(nvs: &mut esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDe
     }
 }
 
-/// NVS keys for the task-watchdog safe-mode recovery flow.
-/// `wdt_count` — number of task-WDT-triggered resets inside the current window.
-/// `wdt_since` — uptime epoch (ms since UNIX epoch) that the window started.
+/// NVS keys for the safe-mode recovery flow (WP-28 + legacy WDT compatibility).
 const NVS_KEY_WDT_COUNT: &str = "wdt_count";
 const NVS_KEY_WDT_SINCE: &str = "wdt_since";
+const NVS_KEY_FAULT_WINDOW: &str = "fault_window1";
+const NVS_KEY_CRASH_RECORD: &str = "crash_rec1";
+const NVS_KEY_OTA_INTENT: &str = "ota_intent";
 
-/// Load WDT reset counters. Returns `(count, window_start_ms)`.
+/// Load legacy WDT reset counters. Returns `(count, window_start_ms)`.
 pub fn load_wdt_counters(
     nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
 ) -> (u8, u64) {
@@ -194,15 +216,167 @@ pub fn load_wdt_counters(
     (count, since)
 }
 
-/// Save WDT reset counters.
+/// Save legacy WDT reset counters (kept for backward compatibility; prefer
+/// `store_fault_window` / `save_crash_record` / `clear_safe_mode_durable`).
 pub fn save_wdt_counters(
-    nvs: &mut esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
+    nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
     count: u8,
     since_ms: u64,
 ) {
     let _ = nvs.set_u8(NVS_KEY_WDT_COUNT, count);
     let bytes = since_ms.to_le_bytes();
     let _ = nvs.set_blob(NVS_KEY_WDT_SINCE, &bytes);
+}
+
+/// Read the persistent rolling crash window from NVS (`fault_window1`).
+/// Falls back conservatively to legacy `wdt_count` when `fault_window1` is
+/// absent, and returns `Err` on a corrupt/truncated stored blob.
+pub fn read_fault_window(
+    nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
+) -> Result<crate::boot_recovery::FaultWindow, String> {
+    let mut buf = [0u8; 256];
+    match nvs
+        .get_blob(NVS_KEY_FAULT_WINDOW, &mut buf)
+        .map_err(|e| format!("NVS read fault_window failed: {:?}", e))?
+    {
+        Some(data) => serde_json::from_slice(data)
+            .map_err(|e| format!("corrupt fault_window1 record: {}", e)),
+        None => {
+            let legacy_count = nvs
+                .get_u8(NVS_KEY_WDT_COUNT)
+                .map_err(|e| format!("NVS read legacy wdt_count failed: {:?}", e))?
+                .unwrap_or(0);
+            if legacy_count > 0 {
+                Ok(crate::boot_recovery::FaultWindow::legacy(legacy_count))
+            } else {
+                Ok(crate::boot_recovery::FaultWindow::default())
+            }
+        }
+    }
+}
+
+/// Durably store and read-back-verify the rolling crash window in NVS.
+pub fn store_fault_window(
+    nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
+    window: crate::boot_recovery::FaultWindow,
+) -> Result<(), String> {
+    let bytes =
+        serde_json::to_vec(&window).map_err(|e| format!("fault_window serialize failed: {}", e))?;
+    nvs.set_blob(NVS_KEY_FAULT_WINDOW, &bytes)
+        .map_err(|e| format!("NVS write fault_window failed: {:?}", e))?;
+    let mut verify = [0u8; 256];
+    match nvs
+        .get_blob(NVS_KEY_FAULT_WINDOW, &mut verify)
+        .map_err(|e| format!("NVS verify fault_window failed: {:?}", e))?
+    {
+        Some(read_back) if read_back == bytes.as_slice() => Ok(()),
+        _ => Err("NVS fault_window read-back mismatch".to_string()),
+    }
+}
+
+/// Load the versioned CRC-checked crash record, importing legacy `wdt_count`
+/// or `fault_window1` conservatively if `crash_rec1` is absent.
+pub fn load_crash_record(
+    nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
+) -> Result<crate::boot_recovery::VersionedCrashRecord, String> {
+    let mut buf = [0u8; 384];
+    match nvs
+        .get_blob(NVS_KEY_CRASH_RECORD, &mut buf)
+        .map_err(|e| format!("NVS read crash_rec1 failed: {:?}", e))?
+    {
+        Some(data) => {
+            let rec: crate::boot_recovery::VersionedCrashRecord = serde_json::from_slice(data)
+                .map_err(|e| format!("corrupt crash_rec1 JSON: {}", e))?;
+            if !rec.verify() {
+                return Err("crash_rec1 CRC32/version verification failed".to_string());
+            }
+            Ok(rec)
+        }
+        None => {
+            let window = read_fault_window(nvs)?;
+            let cause = (window.count > 0).then_some(crate::boot_recovery::ResetCause::TaskWdt);
+            Ok(crate::boot_recovery::VersionedCrashRecord::new(
+                window, cause, false,
+            ))
+        }
+    }
+}
+
+/// Durably save and read-back-verify the versioned crash record + `fault_window1`
+/// + legacy `wdt_count` mirror.
+pub fn save_crash_record(
+    nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
+    record: &crate::boot_recovery::VersionedCrashRecord,
+) -> Result<(), String> {
+    store_fault_window(nvs, record.window)?;
+    let bytes =
+        serde_json::to_vec(record).map_err(|e| format!("crash_rec1 serialize failed: {}", e))?;
+    nvs.set_blob(NVS_KEY_CRASH_RECORD, &bytes)
+        .map_err(|e| format!("NVS write crash_rec1 failed: {:?}", e))?;
+    let mut verify = [0u8; 384];
+    match nvs
+        .get_blob(NVS_KEY_CRASH_RECORD, &mut verify)
+        .map_err(|e| format!("NVS verify crash_rec1 failed: {:?}", e))?
+    {
+        Some(read_back) if read_back == bytes.as_slice() => {
+            save_wdt_counters(nvs, record.window.count, 0);
+            Ok(())
+        }
+        _ => Err("NVS crash_rec1 read-back mismatch".to_string()),
+    }
+}
+
+/// Durably clear safe-mode crash counters and verify clean read-back before
+/// returning `Ok(())`. Callers MUST refuse to reboot/report 200 on `Err`.
+pub fn clear_safe_mode_durable(
+    nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
+) -> Result<(), String> {
+    let mut clean = crate::boot_recovery::VersionedCrashRecord::new(
+        crate::boot_recovery::FaultWindow::default(),
+        None,
+        false,
+    );
+    clean.clear();
+    save_crash_record(nvs, &clean)?;
+    let verified = load_crash_record(nvs)?;
+    if verified.is_safe_mode() || verified.window.count != 0 {
+        return Err("NVS safe-mode clear verification failed".to_string());
+    }
+    Ok(())
+}
+
+/// Durably revoke a persisted DS4432U rail consent grant. Verifies erasure; if
+/// `remove()` fails or is dropped, writes a `"revoked"` tombstone and verifies
+/// read-back. Returns `true` only when the revocation is durably observable.
+#[allow(dead_code)]
+pub fn revoke_rail_grant(
+    nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
+    key: &str,
+) -> bool {
+    let mut buf = [0u8; 256];
+    let removed = nvs.remove(key).is_ok()
+        && matches!(nvs.get_str(key, &mut buf), Ok(None));
+    if removed {
+        return true;
+    }
+    if nvs.set_str(key, "revoked").is_err() {
+        return false;
+    }
+    matches!(nvs.get_str(key, &mut buf), Ok(Some("revoked")))
+}
+
+/// Retire owner-confirmed pool status durably without mutating in-memory config
+/// if the NVS write/verify fails.
+#[allow(dead_code)]
+pub fn retire_owner_pool(
+    nvs: &mut EspNvs<NvsDefault>,
+    config: &mut DcentAxeConfig,
+) -> Result<(), String> {
+    let mut updated = config.clone();
+    updated.owner_pool_saved = false;
+    save_config(nvs, &updated)?;
+    config.owner_pool_saved = false;
+    Ok(())
 }
 
 /// NVS key for the last-seen pool difficulty. Used to prime the ASIC TicketMask at boot.
@@ -469,30 +643,105 @@ pub fn save_last_known_good(nvs: &mut EspNvs<NvsDefault>, point: &LastKnownGoodP
     }
 }
 
-pub fn load_ota_floor(nvs: &EspNvs<NvsDefault>) -> Option<String> {
+pub fn read_ota_floor(nvs: &EspNvs<NvsDefault>) -> Result<Option<String>, String> {
     let mut buf = [0u8; 64];
-    match nvs.get_str(NVS_KEY_OTA_FLOOR, &mut buf) {
-        Ok(Some(value)) => Some(value.trim_end_matches('\0').to_string()),
-        _ => None,
+    match nvs
+        .get_str(NVS_KEY_OTA_FLOOR, &mut buf)
+        .map_err(|e| format!("NVS read ota_floor failed: {:?}", e))?
+    {
+        Some(value) => {
+            let trimmed = value.trim_end_matches('\0');
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        None => Ok(None),
     }
 }
 
-pub fn save_ota_floor(nvs: &mut EspNvs<NvsDefault>, version: &str) -> Result<(), String> {
+pub fn load_ota_floor(nvs: &EspNvs<NvsDefault>) -> Option<String> {
+    read_ota_floor(nvs).ok().flatten()
+}
+
+pub fn save_ota_floor(nvs: &EspNvs<NvsDefault>, version: &str) -> Result<(), String> {
     nvs.set_str(NVS_KEY_OTA_FLOOR, version)
-        .map_err(|e| format!("NVS write failed: {:?}", e))
+        .map_err(|e| format!("NVS write failed: {:?}", e))?;
+    match read_ota_floor(nvs)? {
+        Some(read_back) if read_back == version => Ok(()),
+        _ => Err("NVS ota_floor read-back verification failed".to_string()),
+    }
 }
 
 pub fn update_ota_floor_if_newer(
-    nvs: &mut EspNvs<NvsDefault>,
+    nvs: &EspNvs<NvsDefault>,
     version: &str,
 ) -> Result<String, String> {
-    let current = load_ota_floor(nvs).unwrap_or_default();
+    let current = read_ota_floor(nvs)?.unwrap_or_default();
     if current.is_empty() || crate::ota_signature::version_is_newer(version, &current) {
         save_ota_floor(nvs, version)?;
         Ok(version.to_string())
     } else {
         Ok(current)
     }
+}
+
+#[allow(dead_code)]
+fn read_ota_intent(nvs: &EspNvs<NvsDefault>) -> Result<Option<String>, String> {
+    let mut buf = [0u8; 256];
+    match nvs
+        .get_str(NVS_KEY_OTA_INTENT, &mut buf)
+        .map_err(|e| format!("NVS read ota_intent failed: {:?}", e))?
+    {
+        Some(value) if !value.is_empty() => Ok(Some(value.to_string())),
+        _ => Ok(None),
+    }
+}
+
+#[allow(dead_code)]
+fn save_ota_intent(nvs: &EspNvs<NvsDefault>, intent: &str) -> Result<(), String> {
+    nvs.set_str(NVS_KEY_OTA_INTENT, intent)
+        .map_err(|e| format!("NVS write ota_intent failed: {:?}", e))?;
+    match read_ota_intent(nvs)? {
+        Some(read_back) if read_back == intent => Ok(()),
+        _ => Err("NVS ota_intent read-back verification failed".to_string()),
+    }
+}
+
+/// Atomically revoke outgoing rail consent (when present), reserve a signed
+/// trial intent/floor when requested, and invoke the boot-slot selector only if
+/// every prerequisite persisted cleanly.
+#[allow(dead_code)]
+pub fn activate_verified_trial(
+    nvs: Option<&EspNvs<NvsDefault>>,
+    consent_key: Option<&str>,
+    signed_floor: Option<(&str, &str, &str)>,
+    select_slot: impl FnOnce() -> i32,
+) -> Result<i32, &'static str> {
+    if let Some(key) = consent_key {
+        let store = nvs.ok_or("NVS unavailable for consent revocation")?;
+        if store.remove(key).is_err() || store.str_len(key).ok().flatten().is_some() {
+            return Err("failed to erase outgoing rail consent");
+        }
+    }
+    if let Some((running, candidate, intent)) = signed_floor {
+        let store = nvs.ok_or("NVS unavailable for OTA floor reservation")?;
+        let previous_intent = read_ota_intent(store).map_err(|_| "failed to read OTA intent")?;
+        let reserved = crate::boot_recovery::reserve_floor(
+            running,
+            candidate,
+            intent,
+            read_ota_floor(store),
+            previous_intent.as_deref(),
+            |val| save_ota_intent(store, val).is_ok(),
+            |ver| save_ota_floor(store, ver).is_ok(),
+        );
+        if !reserved {
+            return Err("OTA floor/intent reservation refused");
+        }
+    }
+    Ok(select_slot())
 }
 
 /// Get evolution stage name based on lifetime shares.
@@ -516,7 +765,7 @@ pub fn evolution_stage(lifetime_shares: u32) -> (&'static str, &'static str) {
 /// `EVIDENCE_LEDGER.md` `P1-O4-r1`, LOW). It stays a real, non-`#[cfg]`
 /// function — only the warning is silenced on headless builds — so a future
 /// headless caller costs nothing to add.
-#[cfg_attr(not(feature = "display-ssd1306"), allow(dead_code))]
+#[cfg_attr(not(feature = "display-panel"), allow(dead_code))]
 pub fn creature_name(mac_byte: u8) -> &'static str {
     const NAMES: &[&str] = &[
         "Sparky", "Nugget", "Bolt", "Pixel", "Chip", "Wattson", "Ohm", "Nonce", "Blocky", "Hashy",
@@ -568,17 +817,182 @@ fn migrate_axeos_config(nvs_partition: &EspDefaultNvsPartition) -> Option<DcentA
     let miner_model = read_str("minermodel");
     let asic_model = read_str("asicmodel");
     let hostname = read_str("hostname");
-    let stratum_url = read_str("stratumurl");
-    let stratum_port = read_u16("stratumport");
-    let stratum_user = read_str("stratumuser");
-    let stratum_pass = read_str("stratumpass");
+    use crate::config::axeos_pools::{
+        parse_stock_pool_slot_json, resolve_axeos_stock_pools, AxeosPoolSlot, AxeosStockPools,
+        NvsField, MAX_STOCK_POOL_SLOTS,
+    };
+
+    let read_opt_str_field = |key: &str| -> NvsField<String> {
+        let mut buf = [0u8; 512];
+        match nvs.get_str(key, &mut buf) {
+            Ok(Some(s)) => NvsField::Present(s.trim_end_matches('\0').to_string()),
+            Ok(None) => NvsField::Absent,
+            Err(e) if e.code() == sys::ESP_ERR_NVS_NOT_FOUND => NvsField::Absent,
+            Err(e) if e.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => NvsField::Malformed,
+            Err(_) => NvsField::Unreadable,
+        }
+    };
+    let read_selector_u16 = |key: &str| -> NvsField<u16> {
+        match nvs.get_u16(key) {
+            Ok(Some(v)) => NvsField::Present(v),
+            Ok(None) => match nvs.get_u8(key) {
+                Ok(Some(v)) => NvsField::Present(u16::from(v)),
+                Ok(None) => NvsField::Absent,
+                Err(e) if e.code() == sys::ESP_ERR_NVS_NOT_FOUND => NvsField::Absent,
+                Err(e) if e.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => NvsField::Malformed,
+                Err(_) => NvsField::Unreadable,
+            },
+            Err(e) if e.code() == sys::ESP_ERR_NVS_NOT_FOUND => NvsField::Absent,
+            Err(e) if e.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => match nvs.get_u8(key) {
+                Ok(Some(v)) => NvsField::Present(u16::from(v)),
+                Ok(None) => NvsField::Malformed,
+                Err(e2) if e2.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => NvsField::Malformed,
+                Err(_) => NvsField::Unreadable,
+            },
+            Err(_) => NvsField::Unreadable,
+        }
+    };
+    let read_opt_u16_field = |key: &str| -> NvsField<u16> {
+        match nvs.get_u16(key) {
+            Ok(Some(v)) => NvsField::Present(v),
+            Ok(None) => NvsField::Absent,
+            Err(e) if e.code() == sys::ESP_ERR_NVS_NOT_FOUND => NvsField::Absent,
+            Err(e) if e.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => NvsField::Malformed,
+            Err(_) => NvsField::Unreadable,
+        }
+    };
+    let read_opt_bool_field = |key: &str| -> NvsField<bool> {
+        match nvs.get_u8(key) {
+            Ok(Some(v)) => NvsField::Present(v != 0),
+            Ok(None) => match nvs.get_u16(key) {
+                Ok(Some(v)) => NvsField::Present(v != 0),
+                Ok(None) => NvsField::Absent,
+                Err(e) if e.code() == sys::ESP_ERR_NVS_NOT_FOUND => NvsField::Absent,
+                Err(e) if e.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => NvsField::Malformed,
+                Err(_) => NvsField::Unreadable,
+            },
+            Err(e) if e.code() == sys::ESP_ERR_NVS_NOT_FOUND => NvsField::Absent,
+            Err(e) if e.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => match nvs.get_u16(key) {
+                Ok(Some(v)) => NvsField::Present(v != 0),
+                Ok(None) => NvsField::Malformed,
+                Err(e2) if e2.code() == sys::ESP_ERR_NVS_TYPE_MISMATCH => NvsField::Malformed,
+                Err(_) => NvsField::Unreadable,
+            },
+            Err(_) => NvsField::Unreadable,
+        }
+    };
+
+    let read_legacy_pool_group = |url_k: &str,
+                                  port_k: &str,
+                                  user_k: &str,
+                                  pass_k: &str,
+                                  diff_k: &str,
+                                  tls_k: &str|
+     -> NvsField<AxeosPoolSlot> {
+        let url_f = read_opt_str_field(url_k);
+        let port_f = read_opt_u16_field(port_k);
+        let user_f = read_opt_str_field(user_k);
+        let pass_f = read_opt_str_field(pass_k);
+        let diff_f = read_opt_u16_field(diff_k);
+        let tls_f = read_opt_bool_field(tls_k);
+
+        let any_unreadable = matches!(url_f, NvsField::Unreadable)
+            || matches!(port_f, NvsField::Unreadable)
+            || matches!(user_f, NvsField::Unreadable)
+            || matches!(pass_f, NvsField::Unreadable)
+            || matches!(diff_f, NvsField::Unreadable)
+            || matches!(tls_f, NvsField::Unreadable);
+        if any_unreadable {
+            return NvsField::Unreadable;
+        }
+        let any_malformed = matches!(url_f, NvsField::Malformed)
+            || matches!(port_f, NvsField::Malformed)
+            || matches!(user_f, NvsField::Malformed)
+            || matches!(pass_f, NvsField::Malformed)
+            || matches!(diff_f, NvsField::Malformed)
+            || matches!(tls_f, NvsField::Malformed);
+        if any_malformed {
+            return NvsField::Malformed;
+        }
+        let all_absent = matches!(url_f, NvsField::Absent)
+            && matches!(port_f, NvsField::Absent)
+            && matches!(user_f, NvsField::Absent)
+            && matches!(pass_f, NvsField::Absent)
+            && matches!(diff_f, NvsField::Absent)
+            && matches!(tls_f, NvsField::Absent);
+        if all_absent {
+            return NvsField::Absent;
+        }
+        NvsField::Present(AxeosPoolSlot {
+            url: match url_f {
+                NvsField::Present(v) => v,
+                _ => String::new(),
+            },
+            port: match port_f {
+                NvsField::Present(v) => v,
+                _ => 0,
+            },
+            user: match user_f {
+                NvsField::Present(v) => v,
+                _ => String::new(),
+            },
+            password: match pass_f {
+                NvsField::Present(v) => v,
+                _ => String::new(),
+            },
+            suggest_difficulty: match diff_f {
+                NvsField::Present(v) => u32::from(v),
+                _ => 0,
+            },
+            tls: match tls_f {
+                NvsField::Present(v) => v,
+                _ => false,
+            },
+        })
+    };
+
+    let mut stock_pools = AxeosStockPools {
+        primary_pool_index: read_selector_u16("primary_pool"),
+        secondary_pool_index: read_selector_u16("secondary_pool"),
+        slots: Vec::new(),
+        legacy_primary: read_legacy_pool_group(
+            "stratumurl",
+            "stratumport",
+            "stratumuser",
+            "stratumpass",
+            "stratumdiff",
+            "stratumtls",
+        ),
+        legacy_fallback: read_legacy_pool_group(
+            "fallbackstratumurl",
+            "fallbackstratumport",
+            "fallbackstratumuser",
+            "fallbackstratumpass",
+            "fallbackstratumdiff",
+            "fallbackstratumtls",
+        ),
+    };
+    for slot_idx in 1..=MAX_STOCK_POOL_SLOTS {
+        let key = format!("pool_{}", slot_idx);
+        let parsed = match read_opt_str_field(&key) {
+            NvsField::Absent => NvsField::Absent,
+            NvsField::Present(raw) => parse_stock_pool_slot_json(&raw),
+            NvsField::Malformed => NvsField::Malformed,
+            NvsField::Unreadable => NvsField::Unreadable,
+        };
+        if !matches!(parsed, NvsField::Absent) {
+            stock_pools.slots.push((slot_idx, parsed));
+        }
+    }
+
     let frequency = read_u16("asicfrequency");
     let voltage = read_u16("asicvoltage");
     let fan_speed = read_u16("fanspeed");
 
     info!(
-        "NVS migration: AxeOS model={}, pool={}:{}",
-        device_model, stratum_url, stratum_port
+        "NVS migration: AxeOS model={}, modern_slots={}",
+        device_model,
+        stock_pools.slots.len()
     );
 
     // ── Lucky-enablement SPEC §3: resolve identity on the WHOLE tuple
@@ -702,38 +1116,41 @@ fn migrate_axeos_config(nvs_partition: &EspDefaultNvsPartition) -> Option<DcentA
         asic_model.clone()
     };
 
+    let version_rolling = crate::config::chip_rolls_versions(&final_asic_model);
+    let pool_outcome = resolve_axeos_stock_pools(&stock_pools, version_rolling);
+    if let Some(ref fb_warn) = pool_outcome.fallback_warning {
+        warn!("NVS migration: {}", fb_warn);
+    }
+    let primary_stratum = pool_outcome.primary.unwrap_or_else(|| {
+        dcentaxe_stratum::StratumConfig {
+            url: String::new(),
+            port: 21496,
+            worker_name: String::new(),
+            password: "x".into(),
+            suggest_difficulty: 0,
+            version_rolling,
+        }
+    });
+
     Some(DcentAxeConfig {
-        // XPSAFE-8: fan population is per-unit physical truth that no
-        // migration source or setup form knows. Default to the reference
-        // both-headers build; the operator declares otherwise via
-        // `fansPopulated` on /api/system.
-        fans_populated: dcentaxe_hal::board::FanPopulation::Both,
+        // XPSAFE-8 / #9: default fan population follows the resolved board row
+        // (Fan1Only on stock multi-phase Nerd boards, Both on BitAxe Hex/Lucky).
+        fans_populated: resolved_profile.default_fan_population(),
+        owner_pool_saved: pool_outcome.setup_required_reason.is_none(),
+        confirmed_revision: if board_version.is_empty() {
+            None
+        } else {
+            Some(board_version.clone())
+        },
+        legacy_xor_pools: Vec::new(),
+        fuse_rated_amps: 0,
+        aio_headroom_w: 0.0,
+        nerdqx_tmp451_verified: false,
+        nerdqaxe_pp_rev7: resolved_profile.board_version == "502",
+        migration_setup_reason: pool_outcome.setup_required_reason,
         wifi_ssid,
         wifi_password: read_str("wifipass"),
-        stratum: dcentaxe_stratum::StratumConfig {
-            url: if stratum_url.is_empty() {
-                "public-pool.io".into()
-            } else {
-                stratum_url
-            },
-            port: if stratum_port == 0 {
-                21496
-            } else {
-                stratum_port
-            },
-            worker_name: stratum_user
-                .trim()
-                .trim_start_matches(',')
-                .trim()
-                .to_string(),
-            password: if stratum_pass.is_empty() {
-                "x".into()
-            } else {
-                stratum_pass
-            },
-            suggest_difficulty: read_u16("stratumdiff") as u32,
-            version_rolling: crate::config::chip_rolls_versions(&final_asic_model),
-        },
+        stratum: primary_stratum,
         mining_mode: crate::config::MiningMode::Pool,
         board_model: if identity_correction {
             // Canonical model key for a tuple-corrected (Lucky) identity.
@@ -805,7 +1222,7 @@ fn migrate_axeos_config(nvs_partition: &EspDefaultNvsPartition) -> Option<DcentA
         overclock_enabled: false,
         display_inverted: false,
         fan_target_temp_c: crate::config::DEFAULT_FAN_TARGET_TEMP_C, // CFG-7
-        fallback_pool: None,
+        fallback_pool: pool_outcome.fallback,
         sv2_own_templates: crate::config::Sv2OwnTemplateConfig::default(),
         sv2_authority_pubkey: None,
         split_pool: None,

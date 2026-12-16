@@ -32,8 +32,8 @@ SOC = "STM32MP157CAB3"
 MAX_DECLARATION_BYTES = 32 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024 * 1024
 
-BOS_BUILD = Path("")
-BCB100 = Path("")
+BOS_BUILD = Path("vendor-inputs/repos/bos-build")
+BCB100 = Path("vendor-inputs/repos/BCB100")
 OUTPUT_DIRECTORY = BOS_BUILD / "build/openwrt/bin/targets/stm32mp15/ii1"
 
 DEPENDENCIES = {
@@ -406,7 +406,7 @@ def _git_head_without_vcs(repository: Path) -> str | None:
 def _dependency_ledger(root: Path) -> list[dict[str, Any]]:
     ledger = []
     for name, role in DEPENDENCIES.items():
-        relative = Path("") / name
+        relative = Path("vendor-inputs/repos") / name
         candidate = root / relative
         try:
             identity = os.lstat(candidate)

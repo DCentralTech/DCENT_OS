@@ -1,0 +1,6 @@
+{
+   "blockdevices": [
+      {"name": "sdb", "type": "disk", "size": "7.5G", "model": "Reader A", "rm": "1", "ro": "0", "mountpoints": null},
+      {"name": "sdb", "type": "disk", "size": "8G", "model": "Reader B", "rm": "1", "ro": "0", "mountpoints": null}
+   ]
+}

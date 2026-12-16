@@ -7,11 +7,13 @@ import { TaskHandoffBanner } from '../common/TaskHandoffBanner';
 import { StatusPill, type StatusState } from '../common/StatusPill';
 import { EmptyState } from '../common/EmptyState';
 import { NoPoolIllustration } from '../common/illustrations';
-import type { HashrateSplitState, PoolFailoverStatus, PoolInfo } from '../../api/types';
+import type { HashrateSplitState, PoolFailoverStatus, PoolInfo, Sv2MiningDialect } from '../../api/types';
 import { POOL_TEMPLATES } from '../../utils/constants';
 import { glossaryText } from '../../utils/glossary';
 import { InfoDot } from '../common/Tooltip';
 import { PoolLatencyBadge } from './PoolLatencyBadge';
+import { Sv2StatusCard } from './Sv2StatusCard';
+import { JobDeclarationPanel } from '../advanced/JobDeclarationPanel';
 // COMP-POOLCARD §6 PoolState→StatusState projection — now lifted into the shared
 // utils/poolState.ts so PoolConfig (live predicates, below) and the thin
 // common/PoolStatus card consume ONE projection. The pure rung→state switch is
@@ -29,17 +31,45 @@ interface PoolEntry {
   priority: number;
   protocol?: string;
   sv2_url?: string;
+  sv2_mining_dialect?: Sv2MiningDialect;
+  inherit_sv2_mining_dialect?: boolean;
+}
+
+function dialectFields(pool: PoolEntry) {
+  return pool.inherit_sv2_mining_dialect
+    ? { inherit_sv2_mining_dialect: true }
+    : { sv2_mining_dialect: pool.sv2_mining_dialect };
 }
 
 const MAX_POOLS = 3;
+
+const SOVEREIGN_POOL_PRESETS = [
+  {
+    id: 'datum-gateway',
+    name: 'DATUM Gateway',
+    badge: 'OWN BLOCK TEMPLATES',
+    url: 'stratum+tcp://127.0.0.1:23335',
+    description: 'Connect to your local DATUM Gateway + bitcoind node to construct your own coinbase and block templates with 0% dev fee.',
+    opensJobDeclaration: false,
+  },
+  {
+    id: 'local-bitcoind-sv2-jdc',
+    name: 'Local bitcoind + SV2 JDC',
+    badge: 'JOB DECLARATION',
+    url: 'stratum+tcp://127.0.0.1:3333',
+    description: 'Pair your own Bitcoin Core node with a local Stratum V2 Job Declarator Client (JDC) for full transaction selection sovereignty.',
+    opensJobDeclaration: true,
+  },
+] as const;
 
 const emptyPool = (): PoolEntry => ({
   url: '',
   worker: '',
   password: '',
   priority: 0,
-  protocol: 'auto',
+  protocol: 'sv1',
   sv2_url: '',
+  inherit_sv2_mining_dialect: true,
 });
 
 const normalizePools = (entries: PoolEntry[]): PoolEntry[] => {
@@ -52,6 +82,7 @@ const normalizePools = (entries: PoolEntry[]): PoolEntry[] => {
       priority: index,
       protocol: pool.protocol ?? 'auto',
       sv2_url: pool.sv2_url ?? '',
+      sv2_mining_dialect: pool.sv2_mining_dialect ?? 'legacy_braiins',
     }));
 
   return sorted.length > 0 ? sorted : [emptyPool()];
@@ -142,6 +173,7 @@ function poolLivenessStatusState(p: PoolInfo): StatusState {
 }
 
 export function PoolConfig() {
+  const nano3s = useMinerStore(s => s.systemInfo?.board === 'avalon-nano3s');
   const addAlert = useMinerStore(s => s.addAlert);
   const addToast = useMinerStore(s => s.addToast);
   const [pools, setPools] = useState<PoolEntry[]>([emptyPool()]);
@@ -152,9 +184,11 @@ export function PoolConfig() {
   const [splitSecondaryPct, setSplitSecondaryPct] = useState(20);
   const [splitCycleMinutes, setSplitCycleMinutes] = useState(30);
   const [testing, setTesting] = useState<number | null>(null);
+  const [showJobDeclaration, setShowJobDeclaration] = useState(false);
   const [testResults, setTestResults] = useState<Record<number, 'ok' | 'fail'>>({});
   const [loadingPools, setLoadingPools] = useState(true);
   const [poolLoadError, setPoolLoadError] = useState('');
+  const [experimentalSv2, setExperimentalSv2] = useState(false);
   //  truth contract: don't claim "Pool switched" until the new pool is
   // connected, authorized, and the first job arrived. We surface a tri-state
   // pendingSave: 'idle' (no pending action), 'applying' (POST in flight),
@@ -171,6 +205,7 @@ export function PoolConfig() {
   useEffect(() => {
     api.getPools().then(res => {
       setPoolLoadError('');
+      setExperimentalSv2(res.experimental_sv2_ack === true);
       setLivePools(res.pools);
       setFailoverState(res.failover ?? null);
       const split = res.hashrate_split ?? res.failover?.hashrate_split ?? null;
@@ -189,6 +224,8 @@ export function PoolConfig() {
           priority: p.priority,
           protocol: p.protocol ?? 'auto',
           sv2_url: p.sv2_url ?? '',
+          sv2_mining_dialect: p.sv2_mining_dialect ?? 'legacy_braiins',
+          inherit_sv2_mining_dialect: p.inherit_sv2_mining_dialect === true,
         }));
         setPools(normalizePools(loadedPools));
       }
@@ -242,6 +279,7 @@ export function PoolConfig() {
         worker: pools[index].worker,
         password: pools[index].password || 'x',
         priority: pools[index].priority,
+        ...dialectFields(pools[index]),
         ...(pools[index].protocol && pools[index].protocol !== 'auto' ? { protocol: pools[index].protocol } : {}),
         ...(pools[index].sv2_url ? { sv2_url: pools[index].sv2_url } : {}),
       });
@@ -264,6 +302,7 @@ export function PoolConfig() {
         worker: pool.worker,
         password: pool.password || 'x',
         priority,
+        ...dialectFields(pool),
         ...(pool.protocol && pool.protocol !== 'auto' ? { protocol: pool.protocol } : {}),
         ...(pool.sv2_url?.trim() ? { sv2_url: pool.sv2_url.trim() } : {}),
       }));
@@ -420,7 +459,9 @@ export function PoolConfig() {
           <div className="page-hero-substat">
             {activeLivePool
               ? `Active priority ${activeLivePool.priority ?? 0} · ${activeLivePool.status ?? 'unknown'}`
-              : 'Save a pool below to begin submitting shares.'}
+              : nano3s
+                ? 'Save a pool to request work. Hashboard startup requires a confirmed power cutoff.'
+                : 'Save a pool below to begin submitting shares.'}
           </div>
         </div>
         <div className="hero-kpi-strip">
@@ -465,6 +506,13 @@ export function PoolConfig() {
           >
             {heroBadgeLabel}
           </span>
+          <span
+            className="small-tag ok"
+            style={{ marginLeft: 8 }}
+            title="DCENT_OS ships with 0% default dev fee — voluntary donation is strictly opt-in."
+          >
+            0% DEV FEE
+          </span>
         </div>
         <div className="page-toolbar-actions" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           {pendingSave !== 'idle' && (
@@ -495,8 +543,8 @@ export function PoolConfig() {
 
       <TaskHandoffBanner
         expectedMode="standard"
-        title="Pool task opened from Heater mode"
-        copy="Finish pool commissioning here, then jump straight back to the simpler heat view when you are done."
+        title="Pool task opened from Heating mode"
+        copy="Finish pool commissioning here, then jump straight back to the Heating view when you are done."
       />
 
       {loadingPools && (
@@ -929,7 +977,7 @@ export function PoolConfig() {
             <div>
               <div className="page-surface-title">Pool #{i + 1}</div>
               <div className="page-surface-copy">
-                Configure the worker address, protocol preference, and optional SV2 transport details.
+                Configure the pool endpoint and worker.
               </div>
             </div>
             <div className="page-surface-actions">
@@ -981,15 +1029,17 @@ export function PoolConfig() {
                 style={{ width: 'auto', fontSize: '0.85rem' }}
                 aria-label={`Pool ${i + 1} protocol`}
               >
-                <option value="auto">Auto (prefer SV2)</option>
+                <option value="auto">Auto (Stratum V1)</option>
                 <option value="sv1">Stratum V1 only</option>
-                <option value="sv2">Stratum V2 only</option>
+                {(experimentalSv2 || pool.protocol === 'sv2' || pool.protocol === 'v2') && (
+                  <option value={pool.protocol === 'v2' ? 'v2' : 'sv2'}>Stratum V2 only</option>
+                )}
               </select>
             </div>
-            {(pool.protocol === 'sv2' || pool.protocol === 'auto') && (
+            {(pool.protocol === 'sv2' || pool.protocol === 'v2') && (
               <div>
                 <label className="field-label">
-                  SV2 URL <span style={{ opacity: 0.5 }}>(optional — auto-discovered if blank)</span>
+                  SV2 URL <span style={{ opacity: 0.5 }}>(optional if the primary URL is an SV2 endpoint)</span>
                 </label>
                 <input
                   type="text"
@@ -1080,6 +1130,67 @@ export function PoolConfig() {
         )}
       </div>
 
+      {/* Sovereign Protocol Status & Job Declaration (DATUM / SV2 JDC) */}
+      <div className="page-surface" style={{ marginBottom: 20 }}>
+        <div className="page-surface-header">
+          <div>
+            <div className="page-surface-title">Sovereign Block Templates (DATUM &amp; Local bitcoind + SV2 JDC)</div>
+            <div className="page-surface-copy">
+              Build your own Bitcoin block templates locally with zero mandatory dev fee. Experimental Stratum V2 remains explicitly gated; presets initialize on V1 until acknowledged.
+            </div>
+          </div>
+          {typeof api.getJdStatus === 'function' && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setShowJobDeclaration(prev => !prev)}
+            >
+              {showJobDeclaration ? 'Hide Job Declaration' : 'Configure Job Declaration'}
+            </button>
+          )}
+        </div>
+        <div className="template-grid" style={{ marginBottom: 14 }}>
+          {SOVEREIGN_POOL_PRESETS.map(preset => (
+            <button
+              type="button"
+              key={preset.id}
+              onClick={() => {
+                const emptyIdx = pools.findIndex(p => !p.url);
+                if (emptyIdx >= 0) {
+                  updatePool(emptyIdx, 'url', preset.url);
+                  updatePool(emptyIdx, 'protocol', 'sv1');
+                  updatePool(emptyIdx, 'sv2_url', '');
+                } else if (pools.length < MAX_POOLS) {
+                  setPools(prev => [...prev, {
+                    ...emptyPool(), url: preset.url, priority: prev.length, protocol: 'sv1',
+                  }]);
+                }
+                if (preset.opensJobDeclaration && typeof api.getJdStatus === 'function') {
+                  setShowJobDeclaration(true);
+                }
+              }}
+              className="template-card highlighted"
+            >
+              <div className="template-card-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>{preset.name}</span>
+                <span className="small-tag ok">{preset.badge}</span>
+              </div>
+              <div className="template-card-copy">
+                {preset.description}
+              </div>
+            </button>
+          ))}
+        </div>
+        <div style={{ marginTop: 12 }}>
+          <Sv2StatusCard />
+        </div>
+        {showJobDeclaration && typeof api.getJdStatus === 'function' && (
+          <div style={{ marginTop: 14 }}>
+            <JobDeclarationPanel />
+          </div>
+        )}
+      </div>
+
       {/* Quick pool templates */}
       <div className="page-surface">
         <div className="page-surface-header">
@@ -1098,15 +1209,11 @@ export function PoolConfig() {
               const emptyIdx = pools.findIndex(p => !p.url);
               if (emptyIdx >= 0) {
                 updatePool(emptyIdx, 'url', tpl.url);
-                if (tpl.sv2_supported && tpl.sv2_url) {
-                  updatePool(emptyIdx, 'sv2_url', tpl.sv2_url);
-                  updatePool(emptyIdx, 'protocol', 'auto');
-                }
+                updatePool(emptyIdx, 'protocol', 'sv1');
+                updatePool(emptyIdx, 'sv2_url', '');
               } else if (pools.length < MAX_POOLS) {
                 setPools(prev => [...prev, {
-                  url: tpl.url, worker: '', password: '', priority: prev.length,
-                  protocol: tpl.sv2_supported ? 'auto' : 'sv1',
-                  sv2_url: tpl.sv2_url ?? '',
+                  ...emptyPool(), url: tpl.url, priority: prev.length, protocol: 'sv1',
                 }]);
               }
             }}
@@ -1114,11 +1221,6 @@ export function PoolConfig() {
           >
             <div className="template-card-title">
               {tpl.name}
-              {tpl.sv2_supported && (
-                <span className="protocol-badge sv2">
-                  SV2
-                </span>
-              )}
             </div>
             <div className="template-card-copy">
               {tpl.description}

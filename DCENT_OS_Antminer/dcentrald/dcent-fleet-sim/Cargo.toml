@@ -1,0 +1,37 @@
+[package]
+name = "dcent-fleet-sim"
+version.workspace = true  # Single source: dcentrald/Cargo.toml [workspace.package]
+edition = "2021"
+description = "DCENT no-cloud fleet simulator: N virtual miners on localhost (REST status/metrics, signed config-apply, UDP announce) for dcent-fleet-controller development"
+license = "GPL-3.0"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+# Workspace-lock reuse (dcentrald/Cargo.lock, dcentrald-api precedent):
+# verify-only feature set in src/; SigningKey is exercised by #[cfg(test)]
+# signers that craft negative-test envelopes. No new crates.io dependency —
+# ed25519-dalek 2.2.0 is already locked.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+# Fleet Phase B ( / E4): the device-side pairing window reuses the
+# bridge HMAC-SHA256 precedent (hmac 0.12 already locked); base64 0.22
+# (locked transitively) is for PEM chain bodies only. Zero new packages.
+hmac.workspace = true
+base64.workspace = true
+
+[features]
+# Real-shape mDNS announcer (src/mdns_announcer.rs) —  / R3 §1.6.
+# DEFAULT OFF: the loopback unicast JSON announce stays the CI default
+# fleet path; the controller's dev-dep enables this for its feature-gated
+# mDNS e2e. std-only (the emitter needs no socket2 — no SO_REUSEADDR on
+# an ephemeral source port), so no dependency changes at all.
+mdns = []
+
+[lints]
+# Inherit the workspace panic-discipline lints (dcentrald/Cargo.toml
+# [workspace.lints.clippy]). This crate is new code: src/ is unwrap/expect/
+# panic-free (`?` propagation only); unwraps are confined to #[cfg(test)].
+workspace = true

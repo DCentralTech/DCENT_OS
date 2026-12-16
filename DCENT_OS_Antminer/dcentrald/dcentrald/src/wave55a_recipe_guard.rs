@@ -65,7 +65,7 @@
 //!  and the
 //! load-bearing memory rule
 //!  so a future
-//! agent / operator can find the canonical recipe.
+//! maintainer / operator can find the canonical recipe.
 //!
 //! ## Exit code
 //!
@@ -346,6 +346,297 @@ pub fn am2_zynq_bm1362_class_matches(
     board_target_is_bm1362 || chip_hint_is_bm1362.unwrap_or(false)
 }
 
+/// ADV-S18-02 (2026-11-05 round-5 armada red-team, HIGH) — durable per-unit
+/// identity stamp for the `a lab unit` grandfather arm of the ADV-S17-01
+/// variant-omission interlock. ADV-S19-07 (2026-11-05, same armada, HIGH)
+/// closed the self-mint hole in the original ceremony: see
+/// [`XIL_25_UNIT_IDENTITY_STAMP_FORMAT`] below.
+///
+/// The `a lab unit` fingerprint (recipe profile in production, platform stamps in
+/// lab) is **config/image identity, not unit identity**: the recipe resolves
+/// from the signed runtime image's `board_target` + profile, and the stamp
+/// files are plain filesystem state — a full image+config clone of the
+/// live-proven `a lab unit` onto any identical-model S19j Pro Zynq unit (the routine
+/// fleet-provisioning act) satisfies all of it on the clone. This file pins
+/// facts a rootfs/config clone cannot satisfy by itself: the clone's LIVE
+/// hardware MAC differs from the pinned MAC recorded at the ceremony, AND the
+/// pinned MAC is carried under an operator signature the clone cannot mint.
+///
+/// ADV-S19-07 (2026-11-05, HIGH) — the original stamp was a bare MAC line,
+/// mintable by any root shell with one
+/// `printf '%s\n' "$(cat /sys/class/net/eth0/address)" \
+///   > /etc/dcentos/xil25_unit_identity`
+/// on ANY unit: a sibling printing its OWN MAC satisfied the grandfather and
+/// silently skipped the LOKI-L4 ladder adjudication — cheaper and quieter
+/// than the disclosed clone residuals (no duplicate-MAC anomaly, no NAND
+/// clone). The stamp is now an OPERATOR-SIGNED line (Ed25519 over
+/// MAC ‖ "xil" — see [`XIL_25_UNIT_IDENTITY_STAMP_FORMAT`]); the daemon
+/// carries only the PUBLIC half of the operator key
+/// ([`compiled_xil25_unit_identity_public_key_hexes`], the same
+/// `option_env!` key-registry convention the OTA/manifest pins use), so a
+/// root shell on any unit — including the live-proven `a lab unit` itself — can
+/// read the key but can never MINT with it. The minting ceremony is the
+/// toolbox CLI `dcent xil-stamp keygen|mint|verify` (operator-held private
+/// key, offline); the daemon only ever READS and VERIFIES the stamp.
+///
+/// Why Ed25519 and not the HMAC the finding's fix ladder named first: HMAC
+/// verification requires the minting key itself, and the signed runtime image
+/// is identical across every unit of the fleet — a symmetric key shipped for
+/// verification would be readable by exactly the adversary the stamp exists
+/// to refuse (any root shell on a sibling), re-opening the self-mint. Only
+/// the public half of an asymmetric pair can live in the image honestly.
+///
+/// Why MAC ‖ "xil" and not MAC ‖ board serial: the only board serial this
+/// stack can read is the hashboard EEPROM at I²C 0x51
+/// (`runtime::hardware_info::read_miner_serial`), which requires I²C wire
+/// bytes and the single-owner bus service — the unit-identity check is
+/// contractually silent (no logs, no wire bytes; see the grandfather arm),
+/// and no `/sys` board serial exists on zynq-bm3. The signature binds the
+/// MAC under the operator key instead; the domain tag prevents cross-protocol
+/// signature reuse.
+///
+/// File-mode convention (convention-hardening, NOT enforcement — root can
+/// chmod): the stamp must be root-owned with an owner-only mode of 0400 or
+/// 0600 ([`xil25_unit_identity_stamp_metadata_is_lawful`]); anything else —
+/// non-root owner, group/other bits, a world-writable stamp — refuses.
+/// ADV-S20-12: read-only 0400 is the SAFER convention and is accepted
+/// (the old exact-0600 equality refused a stricter stamp and the mint CLI
+/// then advised `chmod 600` — a widening of the owner-write bit). The
+/// mint CLI's install hint writes 0400; this only raises the bar against
+/// sloppy provisioning scripts, it cannot bind against root itself.
+///
+/// Residual, disclosed: (1) an attacker who obtains the OPERATOR PRIVATE KEY
+/// can mint a valid stamp for any MAC — the key is the mint authority and
+/// must live offline, never on a unit; (2) an attacker who clones the U-Boot
+/// env (bit-exact whole-NAND dd) or spoofs the interface MAC on the genuine
+/// unit's MAC still reproduces the pin — on this hardware there is no secure
+/// element or eFuse reader in the stack, so a software-only check cannot bind
+/// harder than the MAC; that residual is an operational anomaly (duplicate
+/// MAC on the LAN), not a silent config clone. (3) A build compiled without
+/// `DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX` verifies NOTHING: the `a lab unit`
+/// grandfather half fails closed (a keyless image grandfathers no one) —
+/// refuse, don't silently fall back to the self-mintable bare-MAC shape.
+pub const XIL_25_UNIT_IDENTITY_STAMP_FILE: &str = "/etc/dcentos/xil25_unit_identity";
+
+/// ADV-S19-07 — the stamp line format the daemon accepts (one line, the
+/// operator pastes exactly what `dcent xil-stamp mint` prints):
+///
+/// ```text
+/// xil-unit-identity-v1 <mac> <signature-hex>
+/// ```
+///
+/// - `<mac>`: the pinned MAC, any of the shapes
+///   `AA:BB:CC:DD:EE:FF` / `aa-bb-cc-dd-ee-ff` / `aabbccddeeff` — both the
+///   mint CLI and the daemon normalize to bare lowercase hex BEFORE
+///   signing/verifying, so separator shapes never change the signed bytes.
+/// - `<signature-hex>`: 64-byte Ed25519 signature, 128 hex chars, over the
+///   message `b"xil-unit-identity-v1\x00" + <normalized mac ascii>`.
+///
+/// Every other shape — a bare MAC line (the old printf ceremony), a missing
+/// tag, wrong field count, non-hex or wrong-length signature — fails closed
+/// in [`xil25_unit_identity_stamp_verifies`].
+pub const XIL_25_UNIT_IDENTITY_STAMP_FORMAT: &str =
+    "xil-unit-identity-v1 <mac> <signature-hex>";
+
+/// Build-env name of the compile-time-pinned operator public key list for
+/// the `a lab unit` unit-identity stamp (comma-separated 64-hex-char Ed25519 public
+/// keys, `current,previous` — the same bounded rotation-list shape as
+/// `DCENT_MANIFEST_PUBLIC_KEY_HEX`). The private half NEVER ships: it lives
+/// offline with the operator and mints stamps via
+/// `dcent xil-stamp mint`.
+pub const XIL_25_UNIT_IDENTITY_PUBLIC_KEY_HEX_ENV: &str =
+    "DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX";
+
+/// Compile-time-pinned operator public key(s) for stamp verification, or
+/// `None` when the build pinned no key (verification then fails closed —
+/// see [`xil25_unit_identity_stamp_verifies`]). Mirrors
+/// `dcentrald_api::ota_signature::compiled_manifest_public_key_hexes`:
+/// bounded ordered list of at most 2, every entry must be non-empty,
+/// anything malformed returns `None` (fail closed on shape drift).
+pub fn compiled_xil25_unit_identity_public_key_hexes() -> Option<Vec<&'static str>> {
+    let raw = option_env!("DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX")?;
+    let entries: Vec<&'static str> = raw.split(',').map(str::trim).collect();
+    if entries.is_empty() || entries.len() > 2 {
+        return None;
+    }
+    if entries.iter().any(|entry| entry.is_empty()) {
+        return None;
+    }
+    Some(entries)
+}
+
+/// True only when the pinned MAC matches the live unit's MAC exactly — the
+/// MAC half of the ADV-S18-02/ADV-S19-07 stamp check (ADV-S17-01 arm).
+///
+/// Pure host-testable comparator: both sides are normalized to bare lowercase
+/// hex (`AA:BB:CC:DD:EE:FF`, `aa-bb-cc-dd-ee-ff` and `aabbccddeeff` all
+/// compare equal), and the comparison FAILS CLOSED on every degenerate shape:
+/// absent/empty pins, non-hex garbage, values that are not exactly 12 hex
+/// digits, and the all-zero / all-FF non-addresses (an unprogrammed or
+/// broadcast "MAC" never identifies a unit). A mismatching or absent stamp
+/// must read as "this unit is NOT the grandfathered `a lab unit`" — the caller
+/// then applies the ADV-S17-01 refusal, which names the ceremony.
+///
+/// ADV-S19-07: this comparator alone is NOT the stamp check anymore — a
+/// bare matching MAC line is exactly the one-printf self-mint the finding
+/// refused. The grandfather consults
+/// [`xil25_unit_identity_stamp_verifies`], which requires the operator
+/// signature over this same MAC pin in addition to the match.
+pub fn xil25_unit_identity_stamp_matches(pinned: &str, live_mac: &str) -> bool {
+    let (Some(pinned), Some(live)) = (
+        normalize_mac_for_unit_identity(pinned),
+        normalize_mac_for_unit_identity(live_mac),
+    ) else {
+        return false;
+    };
+    pinned == live
+}
+
+/// True only when the stamp file's ownership/mode satisfy the ADV-S19-07
+/// convention: root-owned (`uid == 0`) and an owner-only mode of exactly
+/// `0400` or `0600` (no group, no other, no setuid/setgid/sticky bits).
+/// `mode` is the raw `st_mode` (file-type bits are masked off internally),
+/// `uid` the raw owner id.
+///
+/// ADV-S20-12: read-only `0400` — the stricter convention — is accepted.
+/// The old exact-`0600` equality refused it, and the toolbox mint CLI then
+/// told the operator to `chmod 600` the stamp, i.e. to ADD the owner-write
+/// bit to a read-only authority file. Owner-only readable (0400) or
+/// owner-read-write (0600) are both lawful; the degenerate owner modes
+/// (`0000` unreadable, `0200` write-only) fail closed like everything
+/// looser.
+///
+/// This is convention-hardening, NOT enforcement: root can chmod anything,
+/// and the signature check — not this — is the actual ADV-S19-07 fix. It
+/// exists so a sloppy non-root provisioning script or a world-writable
+/// leftover cannot even reach the signature check, and so the ceremony's
+/// mode bar is pinned in code rather than folklore.
+pub fn xil25_unit_identity_stamp_metadata_is_lawful(uid: u32, mode: u32) -> bool {
+    let perm = mode & 0o7777;
+    uid == 0 && (perm == 0o400 || perm == 0o600)
+}
+
+/// ADV-S19-07 — full stamp verification: the line parses per
+/// [`XIL_25_UNIT_IDENTITY_STAMP_FORMAT`], the pinned MAC matches the LIVE
+/// MAC ([`xil25_unit_identity_stamp_matches`]), and the Ed25519 signature
+/// over `b"xil-unit-identity-v1\x00" + <normalized mac>` verifies under at
+/// least one of the compile-time-pinned operator public keys.
+///
+/// FAILS CLOSED on: no pinned keys in this build (a keyless image
+/// grandfathers no one — no silent fallback to the self-mintable bare-MAC
+/// shape), malformed pinned keys, any malformed stamp shape (including the
+/// old one-printf bare-MAC ceremony), MAC mismatch, and every signature
+/// failure. Pure w.r.t. the stamp inputs; the file mode/ownership check is
+/// the caller's (it needs stat metadata, see
+/// [`xil25_unit_identity_stamp_metadata_is_lawful`]).
+pub fn xil25_unit_identity_stamp_verifies(stamp: &str, live_mac: &str) -> bool {
+    let Some(keys) = compiled_xil25_unit_identity_public_key_hexes() else {
+        return false;
+    };
+    let decoded: Vec<Vec<u8>> = keys
+        .iter()
+        .map(|hex| hex::decode(hex))
+        .collect::<Result<_, _>>()
+        .unwrap_or_default();
+    let refs: Vec<&[u8]> = decoded.iter().map(|key| key.as_slice()).collect();
+    xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(stamp, live_mac, &refs)
+}
+
+/// Test/explicit-key form of [`xil25_unit_identity_stamp_verifies`] — same
+/// parsing, MAC comparison and signature verification, but against caller-
+/// supplied Ed25519 public keys (each exactly 32 raw bytes) so host tests
+/// need no build-time env var. Empty key list fails closed, matching the
+/// keyless-build behavior.
+pub fn xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+    stamp: &str,
+    live_mac: &str,
+    public_keys: &[&[u8]],
+) -> bool {
+    let Some((pinned_mac, signature)) = xil25_unit_identity_stamp_parse(stamp) else {
+        return false;
+    };
+    // MAC half (ADV-S18-02): the pin must describe THIS unit's live MAC.
+    if !xil25_unit_identity_stamp_matches(&pinned_mac, live_mac) {
+        return false;
+    }
+    // Signature half (ADV-S19-07): the pin must carry the operator's
+    // signature over the normalized MAC under a pinned public key.
+    let message = xil25_unit_identity_stamp_signed_message(&pinned_mac);
+    public_keys.iter().any(|key| {
+        let Ok(key) = <[u8; 32]>::try_from(*key) else {
+            return false;
+        };
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&key) else {
+            return false;
+        };
+        let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
+            return false;
+        };
+        key.verify_strict(&message, &signature).is_ok()
+    })
+}
+
+/// Parse a stamp line into `(pinned MAC in normalized form, signature
+/// bytes)`. Accepts exactly three whitespace-separated fields — the
+/// `xil-unit-identity-v1` tag, a MAC-shaped pin, and 128 hex chars of
+/// Ed25519 signature. Everything else is `None` (fail closed), most
+/// importantly the old bare-MAC one-printf ceremony line.
+fn xil25_unit_identity_stamp_parse(stamp: &str) -> Option<(String, [u8; 64])> {
+    let mut fields = stamp.trim().split_whitespace();
+    if fields.next()? != XIL_25_UNIT_IDENTITY_STAMP_TAG {
+        return None;
+    }
+    let pinned_mac = fields.next()?;
+    let signature_hex = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let pinned_mac = normalize_mac_for_unit_identity(pinned_mac)?;
+    if signature_hex.len() != 128 || !signature_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut signature = [0u8; 64];
+    for (slot, pair) in signature_hex.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        signature[slot] = ((hi << 4) | lo) as u8;
+    }
+    Some((pinned_mac, signature))
+}
+
+/// The `xil-unit-identity-v1` leading tag of a lawful stamp line.
+const XIL_25_UNIT_IDENTITY_STAMP_TAG: &str = "xil-unit-identity-v1";
+
+/// The exact bytes the operator signature covers:
+/// `b"xil-unit-identity-v1\x00" + <normalized mac ascii>` (domain
+/// separation — the same tag is pinned in the toolbox mint CLI, which must
+/// build the identical message).
+fn xil25_unit_identity_stamp_signed_message(normalized_mac: &str) -> Vec<u8> {
+    let mut message = XIL_25_UNIT_IDENTITY_STAMP_TAG.as_bytes().to_vec();
+    message.push(0);
+    message.extend_from_slice(normalized_mac.as_bytes());
+    message
+}
+
+/// Normalize one MAC-shaped value to bare lowercase hex, or `None` when it is
+/// not a usable unit-identity address (not 12 hex digits after separator
+/// stripping, or the all-zero / all-FF non-addresses).
+fn normalize_mac_for_unit_identity(value: &str) -> Option<String> {
+    let stripped: String = value
+        .trim()
+        .chars()
+        .filter(|c| *c != ':' && *c != '-')
+        .collect();
+    if stripped.len() != 12 || !stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lowered = stripped.to_ascii_lowercase();
+    if lowered == "000000000000" || lowered == "ffffffffffff" {
+        return None;
+    }
+    Some(lowered)
+}
+
 /// True only when the AM2-Zynq/BM1362 class matches and the caller supplied an
 /// explicit `a lab unit` proof env. This keeps `a lab unit` reachability default-off. The
 /// env is an external per-unit proof supplied by a launcher/runbook after
@@ -545,7 +836,7 @@ fn runtime_guard_environment(name: &str) -> Option<String> {
 ///
 /// On `Refuse`, logs a full `tracing::error!` with the offending env
 /// vars, the fingerprint, the runbook path, and the load-bearing
-/// memory rule name — so a future agent / operator can find the
+/// memory rule name — so a future maintainer / operator can find the
 /// canonical recipe without needing to read this source file.
 ///
 /// On `Bypass`, logs a `tracing::warn!` that the lab-override is
@@ -873,6 +1164,309 @@ mod inline_tests {
             }
             other => panic!("expected Bypass, got {other:?}"),
         }
+    }
+
+    // ----- ADV-S18-02: the .25 unit-identity stamp comparator -----
+
+    #[test]
+    fn xil25_unit_identity_stamp_matches_on_exact_mac() {
+        // The exact live shape /sys/class/net/eth0/address produces.
+        assert!(xil25_unit_identity_stamp_matches(
+            "7a:c9:2e:11:22:33",
+            "7a:c9:2e:11:22:33"
+        ));
+        // Separator and case shapes from a hand-run mint ceremony compare
+        // equal after normalization.
+        assert!(xil25_unit_identity_stamp_matches(
+            "7A:C9:2E:11:22:33",
+            "7a:c9:2e:11:22:33\n"
+        ));
+        assert!(xil25_unit_identity_stamp_matches(
+            "7a-c9-2e-11-22-33",
+            "7ac92e112233"
+        ));
+        // Surrounding whitespace is trimmed on both sides.
+        assert!(xil25_unit_identity_stamp_matches(
+            " 7a:c9:2e:11:22:33 ",
+            "7a:c9:2e:11:22:33"
+        ));
+    }
+
+    #[test]
+    fn xil25_unit_identity_stamp_fails_closed_on_mismatch() {
+        // A clone of the stamp onto a different unit: the pin no longer
+        // describes the live hardware — refuse (ADV-S18-02 attack shape).
+        assert!(!xil25_unit_identity_stamp_matches(
+            "7a:c9:2e:11:22:33",
+            "7a:c9:2e:44:55:66"
+        ));
+    }
+
+    #[test]
+    fn xil25_unit_identity_stamp_fails_closed_on_degenerate_shapes() {
+        // Absent / empty / whitespace-only pin or live value.
+        for (pinned, live) in [
+            ("", "7a:c9:2e:11:22:33"),
+            ("   ", "7a:c9:2e:11:22:33"),
+            ("7a:c9:2e:11:22:33", ""),
+            ("7a:c9:2e:11:22:33", "not-a-mac"),
+        ] {
+            assert!(
+                !xil25_unit_identity_stamp_matches(pinned, live),
+                "({pinned:?}, {live:?}) must fail closed"
+            );
+        }
+        // Not 12 hex digits (short / long / non-hex).
+        for value in ["7ac92e11223", "7ac92e1122334", "7ac92e11223g"] {
+            assert!(
+                !xil25_unit_identity_stamp_matches(value, "7a:c9:2e:11:22:33"),
+                "{value:?} is not a MAC"
+            );
+        }
+        // The all-zero (unprogrammed) and all-FF (broadcast) non-addresses
+        // never identify a unit.
+        for value in ["00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"] {
+            assert!(
+                !xil25_unit_identity_stamp_matches(value, value),
+                "{value} must never satisfy unit identity"
+            );
+        }
+    }
+
+    #[test]
+    fn xil25_unit_identity_stamp_file_is_pinned_to_etc_dcentos() {
+        // The ceremony path stays inside the /etc/dcentos stamp family the
+        // fingerprint readers already use (platform / board_target /
+        // psu_hardware_variant).
+        assert_eq!(
+            XIL_25_UNIT_IDENTITY_STAMP_FILE,
+            "/etc/dcentos/xil25_unit_identity"
+        );
+    }
+
+    // ----- ADV-S19-07: the operator-signed stamp verify -----
+
+    /// Deterministic test mint: the exact bytes `dcent xil-stamp mint`
+    /// produces (same message construction, same normalization).
+    fn mint_test_stamp(seed: &[u8; 32], mac: &str) -> (String, Vec<u8>) {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(seed);
+        let public = key.verifying_key().as_bytes().to_vec();
+        let normalized = normalize_mac_for_unit_identity(mac).unwrap();
+        let message = xil25_unit_identity_stamp_signed_message(&normalized);
+        let signature = key.sign(&message);
+        (
+            format!(
+                "{XIL_25_UNIT_IDENTITY_STAMP_TAG} {} {}",
+                normalized,
+                hex::encode(signature.to_bytes())
+            ),
+            public,
+        )
+    }
+
+    #[test]
+    fn xil25_stamp_round_trips_under_the_minting_key() {
+        let (stamp, public) = mint_test_stamp(&[7u8; 32], "7a:c9:2e:11:22:33");
+        // Cross-language golden vector: the toolbox minter
+        // (`dcent xil-stamp mint`, python `cryptography` Ed25519) with the
+        // same seed + MAC produces BYTE-IDENTICAL output (Ed25519 is
+        // deterministic) — pinned in tests/test_xil25_unit_stamp.py with
+        // the same constant. Python-minted stamps verify in Rust.
+        assert_eq!(
+            stamp,
+            "xil-unit-identity-v1 7ac92e112233 dcbfdf8cb153ef468f6039018e457bd8\
+             efc0a17b759b6b09fb2407fe7745e9fb2748d732a083e9fb7f45f9ce7a5d244f82e4e\
+             56f51c611f5a3865776eb1ed00d"
+        );
+        let keys: [&[u8]; 1] = [&public];
+        // The minted line verifies against the live MAC of the same unit…
+        assert!(xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "7a:c9:2e:11:22:33",
+            &keys
+        ));
+        // …and MAC shape never matters (both sides normalize before verify).
+        assert!(xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "7AC92E112233\n",
+            &keys
+        ));
+    }
+
+    #[test]
+    fn xil25_stamp_refuses_wrong_key() {
+        // A stamp minted under key A must NOT verify under key B — the
+        // sibling's root shell knows A's PUBLIC half only and cannot mint.
+        let (stamp, _public) = mint_test_stamp(&[7u8; 32], "7a:c9:2e:11:22:33");
+        let (_, other_public) = mint_test_stamp(&[9u8; 32], "00:00:00:00:00:01");
+        let keys: [&[u8]; 1] = [&other_public];
+        assert!(!xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "7a:c9:2e:11:22:33",
+            &keys
+        ));
+        // Rotation shape: the (current, previous) list still accepts the
+        // stamp minted under either pinned half.
+        let (_, previous_public) = mint_test_stamp(&[7u8; 32], "00:00:00:00:00:02");
+        let rotation: [&[u8]; 2] = [&other_public, &previous_public];
+        assert!(xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "7a:c9:2e:11:22:33",
+            &rotation
+        ));
+    }
+
+    #[test]
+    fn xil25_stamp_refuses_wrong_and_stale_macs() {
+        // Wrong live MAC: the stamp pin describes a different unit.
+        let (stamp, public) = mint_test_stamp(&[7u8; 32], "7a:c9:2e:11:22:33");
+        let keys: [&[u8]; 1] = [&public];
+        assert!(!xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "7a:c9:2e:44:55:66",
+            &keys
+        ));
+        // THE ADV-S19-07 clone case: a sibling carrying the ORIGINAL unit's
+        // stamp (stale pin, valid signature) REFUSES — the pin is the
+        // original's MAC, the sibling's live MAC differs, and the sibling
+        // cannot mint a fresh stamp because it holds only the public key.
+        assert!(!xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "aa:bb:cc:dd:ee:01",
+            &keys
+        ));
+    }
+
+    #[test]
+    fn xil25_stamp_refuses_the_one_printf_self_mint() {
+        // THE ADV-S19-07 pin: the old ceremony — any root shell printing the
+        // unit's OWN live MAC into the stamp file — must no longer satisfy
+        // the grandfather, even though the MAC "matches" perfectly. Only the
+        // operator-signed line does.
+        let (_, public) = mint_test_stamp(&[7u8; 32], "7a:c9:2e:11:22:33");
+        let keys: [&[u8]; 1] = [&public];
+        for self_minted in [
+            "7a:c9:2e:11:22:33",
+            "7ac92e112233",
+            "7A:C9:2E:11:22:33\n",
+            " 7a:c9:2e:11:22:33 ",
+        ] {
+            assert!(
+                !xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+                    self_minted,
+                    "7a:c9:2e:11:22:33",
+                    &keys
+                ),
+                "the bare-MAC printf shape {self_minted:?} must NOT verify — \
+                 that is the ADV-S19-07 self-mint"
+            );
+        }
+    }
+
+    #[test]
+    fn xil25_stamp_refuses_tampered_and_malformed_lines() {
+        let (stamp, public) = mint_test_stamp(&[7u8; 32], "7a:c9:2e:11:22:33");
+        let keys: [&[u8]; 1] = [&public];
+        // Flip one signature nibble.
+        let tampered = {
+            let mut line: Vec<char> = stamp.chars().collect();
+            let last = line.len() - 1;
+            line[last] = if line[last] == '0' { '1' } else { '0' };
+            line.into_iter().collect::<String>()
+        };
+        assert!(!xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &tampered,
+            "7a:c9:2e:11:22:33",
+            &keys
+        ));
+        // Truncated / extended signature, wrong tag, extra field, empty.
+        let truncated = format!(
+            "{XIL_25_UNIT_IDENTITY_STAMP_TAG} 7ac92e112233 {}",
+            &stamp[stamp.len() - 120..]
+        );
+        for malformed in [
+            truncated.as_str(),
+            &format!("xil-unit-identity-v2 {}", &stamp[27..]),
+            &format!("{stamp} extra"),
+            "",
+            "not a stamp at all",
+        ] {
+            assert!(
+                !xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+                    malformed,
+                    "7a:c9:2e:11:22:33",
+                    &keys
+                ),
+                "{malformed:?} must fail closed"
+            );
+        }
+        // Empty/short public-key list fails closed too (keyless-build law).
+        assert!(!xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "7a:c9:2e:11:22:33",
+            &[]
+        ));
+        assert!(!xil25_unit_identity_stamp_verifies_with_explicit_pubkeys(
+            &stamp,
+            "7a:c9:2e:11:22:33",
+            &[&[0u8; 31][..]]
+        ));
+    }
+
+    #[test]
+    fn xil25_stamp_fails_closed_when_no_key_is_compiled_into_the_build() {
+        // A keyless build verifies NOTHING — no silent fallback to the
+        // self-mintable bare-MAC shape. (The test host never sets
+        // DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX; when a build DOES pin
+        // keys, this still pins that the compiled-key entry point exists and
+        // stays the only production path.)
+        let (stamp, _public) = mint_test_stamp(&[7u8; 32], "7a:c9:2e:11:22:33");
+        if compiled_xil25_unit_identity_public_key_hexes().is_none() {
+            assert!(!xil25_unit_identity_stamp_verifies(&stamp, "7a:c9:2e:11:22:33"));
+        }
+        // The env-var name stays pinned so the build surface (hermetic env
+        // threading, release scripts) greps cleanly.
+        assert_eq!(
+            XIL_25_UNIT_IDENTITY_PUBLIC_KEY_HEX_ENV,
+            "DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX"
+        );
+    }
+
+    #[test]
+    fn xil25_stamp_mode_check_accepts_only_root_owned_0400_or_0600() {
+        // The ADV-S19-07 convention-hardening bar: root-owned + an
+        // owner-only mode (raw st_mode — file-type bits are masked
+        // internally). ADV-S20-12: read-only 0400 — the stricter
+        // convention — is lawful; exact-0600 equality used to refuse it
+        // and the mint CLI then advised chmod-up (widening the write bit).
+        assert!(xil25_unit_identity_stamp_metadata_is_lawful(0, 0o600));
+        assert!(xil25_unit_identity_stamp_metadata_is_lawful(0, 0o400));
+        assert!(xil25_unit_identity_stamp_metadata_is_lawful(
+            0,
+            0o100600
+        ));
+        assert!(xil25_unit_identity_stamp_metadata_is_lawful(
+            0,
+            0o100400
+        ));
+        // Non-root owner refuses…
+        assert!(!xil25_unit_identity_stamp_metadata_is_lawful(1000, 0o600));
+        assert!(!xil25_unit_identity_stamp_metadata_is_lawful(1000, 0o400));
+        // …any group/other bit refuses (covers world-writable 0666/0644),
+        // and the degenerate owner modes (unreadable 0000, write-only
+        // 0200) fail closed too — only the READABLE owner-only modes pass…
+        for mode in [0o644, 0o640, 0o604, 0o666, 0o777, 0o000, 0o200, 0o300, 0o500, 0o700] {
+            assert!(
+                !xil25_unit_identity_stamp_metadata_is_lawful(0, mode),
+                "mode {mode:o} must refuse"
+            );
+        }
+        // …and setuid/setgid/sticky refuse even on an otherwise-lawful file.
+        assert!(!xil25_unit_identity_stamp_metadata_is_lawful(0, 0o4600));
+        assert!(!xil25_unit_identity_stamp_metadata_is_lawful(0, 0o2600));
+        assert!(!xil25_unit_identity_stamp_metadata_is_lawful(0, 0o1600));
+        assert!(!xil25_unit_identity_stamp_metadata_is_lawful(0, 0o4400));
     }
 
     #[test]

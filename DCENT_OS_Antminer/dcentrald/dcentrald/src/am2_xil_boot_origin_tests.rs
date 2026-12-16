@@ -148,14 +148,22 @@ fn fresh_xil_config_reaches_the_shipped_work_gate_after_explicit_start() {
         "../../configs/dcentrald_s19jpro_xil_baked_default.toml"
     ))
     .unwrap();
+    assert!(
+        configured.mining.enabled,
+        "A7 ships mining.enabled = true while blank pool keeps the image idle"
+    );
+    assert!(!configured.has_configured_pool());
     assert!(!configured.mining_start_enabled());
+    let mut paused = configured.clone();
+    paused.mining.enabled = false;
+    paused.pool.url = "stratum+tcp://127.0.0.1:3333".into();
+    paused.pool.worker = "operator-worker".into();
+    assert!(
+        !paused.mining_start_enabled(),
+        "pool settings cannot energize a paused image"
+    );
     configured.pool.url = "stratum+tcp://127.0.0.1:3333".into();
     configured.pool.worker = "operator-worker".into();
-    assert!(
-        !configured.mining_start_enabled(),
-        "pool settings cannot energize an idle image"
-    );
-    configured.mining.enabled = true;
     configured.validate().unwrap();
     assert!(configured.mining_start_enabled());
     super::am2_boot_origin_runtime_preflight(&configured).unwrap();

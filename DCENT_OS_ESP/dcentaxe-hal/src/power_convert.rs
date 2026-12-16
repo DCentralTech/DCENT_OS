@@ -109,7 +109,7 @@ pub fn f32_to_pmbus_ulinear16(value: f32, exponent: i8) -> u16 {
 
 /// DS4432U full-scale current sink coefficient.
 /// The actual voltage change depends on the feedback resistor network.
-/// These values are calibrated for the BitAxe board design.
+/// Legacy Rust model. Board calibration and measured VCORE are outstanding.
 // DS4432U Transfer function constants for BitAxe board (from ESP-Miner)
 const DS4432U_VREF: f32 = 0.6; // TPS40305 feedback reference voltage
 const DS4432U_R_FB_TOP: f32 = 4700.0; // Top feedback resistor RA (ohms)
@@ -189,6 +189,154 @@ pub fn ds4432u_dac_code(voltage_mv: u16, ceiling_mv: u16) -> Option<u8> {
         reg |= 0x80;
     }
 
+    Some(reg)
+}
+
+// ===========================================================================
+// WP-26b: Revision-bound schematic DS4432U transfer model & upstream reference
+// ===========================================================================
+
+/// Verified physical feedback-resistor network around a TPS40305 + DS4432U+.
+///
+/// KCL at the feedback junction (U9.FB / U10.OUT0):
+///   `Vout = Vfb * (1 + RA / RB) - Iout * RA`,
+///   where `Iout = +steps * Vrfs / (16 * Rfs)` when bit 7 (`0x80`) is set
+///   (sourcing into FB -> lowers `Vout < Vnom`), and negative when bit 7 is clear
+///   (sinking from FB -> raises `Vout > Vnom`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ds4432uNetwork {
+    /// Upper feedback resistor R14 (ohms).
+    pub r_fb_top_ohm: u32,
+    /// Lower feedback resistor R15 (ohms).
+    pub r_fb_bot_ohm: u32,
+    /// Full-scale current-setting resistor R16 (ohms).
+    pub r_fs_ohm: u32,
+    /// TPS40305 feedback reference voltage (mV, nominally 600 mV).
+    pub vfb_mv: u16,
+    /// DS4432U internal RFS reference voltage (mV, nominally 997 mV).
+    pub vrfs_mv: u16,
+}
+
+/// Bitaxe Max rev 2 KiCad schematic (`power.kicad_sch`: R14=4.99k, R15=3.32k, R16=80k).
+pub const DS4432U_NET_MAX_REV2: Ds4432uNetwork = Ds4432uNetwork {
+    r_fb_top_ohm: 4_990,
+    r_fb_bot_ohm: 3_320,
+    r_fs_ohm: 80_000,
+    vfb_mv: 600,
+    vrfs_mv: 997,
+};
+
+/// Bitaxe Ultra rev 205 KiCad schematic (`power.kicad_sch`: R14=4.99k, R15=3.32k, R16=80.6k).
+pub const DS4432U_NET_ULTRA_205: Ds4432uNetwork = Ds4432uNetwork {
+    r_fb_top_ohm: 4_990,
+    r_fb_bot_ohm: 3_320,
+    r_fs_ohm: 80_600,
+    vfb_mv: 600,
+    vrfs_mv: 997,
+};
+
+/// Upstream ESP-Miner `DS4432U.c` software reference network (RA=4750, RB=3320, RFS=80000).
+pub const DS4432U_NET_UPSTREAM_REF: Ds4432uNetwork = Ds4432uNetwork {
+    r_fb_top_ohm: 4_750,
+    r_fb_bot_ohm: 3_320,
+    r_fs_ohm: 80_000,
+    vfb_mv: 600,
+    vrfs_mv: 997,
+};
+
+/// Maximum permitted model reconstruction error in microvolts (±20 mV per WP-26b).
+pub const DS4432U_MODEL_TOLERANCE_UV: u32 = 20_000;
+
+/// Predict the nominal core rail voltage in microvolts for a given DS4432U OUT0 byte.
+///
+/// Both `0x00` and `0x80` encode zero DAC current and therefore predict `Vnom`.
+pub fn ds4432u_predict_uv(network: Ds4432uNetwork, code: u8) -> u32 {
+    let ra = i64::from(network.r_fb_top_ohm);
+    let rb = i64::from(network.r_fb_bot_ohm);
+    let rfs = i64::from(network.r_fs_ohm);
+    let vfb = i64::from(network.vfb_mv);
+    let vrfs = i64::from(network.vrfs_mv);
+
+    let mag = i64::from(code & 0x7F);
+    let signed_steps = if code & 0x80 != 0 { -mag } else { mag };
+    let den = rb * 16 * rfs;
+    let num = 1_000 * (vfb * (rb + ra) * 16 * rfs + signed_steps * vrfs * ra * rb);
+    if num <= 0 {
+        return 0;
+    }
+    ((num + den / 2) / den) as u32
+}
+
+/// Checked revision-bound DS4432U OUT0 encoder (WP-26b).
+///
+/// Uses exact integer rational arithmetic with zero narrowing before checking
+/// `0..=127`, sets bit `0x80` iff `Vout < Vnom`, rejects zero/over-ceiling
+/// requests and unrepresentable setpoints, and verifies that the reconstructed
+/// rail sits within ±20 mV of `voltage_mv` and `<= ceiling_mv`.
+pub fn ds4432u_dac_code_checked(
+    network: Ds4432uNetwork,
+    voltage_mv: u16,
+    ceiling_mv: u16,
+) -> Option<u8> {
+    if voltage_mv == 0 || voltage_mv > ceiling_mv {
+        return None;
+    }
+    let ra = i64::from(network.r_fb_top_ohm);
+    let rb = i64::from(network.r_fb_bot_ohm);
+    let rfs = i64::from(network.r_fs_ohm);
+    let vfb = i64::from(network.vfb_mv);
+    let vrfs = i64::from(network.vrfs_mv);
+    if ra <= 0 || rb <= 0 || rfs <= 0 || vfb <= 0 || vrfs <= 0 {
+        return None;
+    }
+
+    // error = (Vnom - Vout) * RB  in units of (mV * ohm).
+    // Positive error => requested Vout < Vnom => DAC must SOURCE into FB (bit 0x80 set).
+    let error = vfb * (rb + ra) - i64::from(voltage_mv) * rb;
+    let numerator = error.abs() * 16 * rfs;
+    let denominator = vrfs * ra * rb;
+    let steps = (numerator + denominator / 2) / denominator;
+    if steps > 127 {
+        return None;
+    }
+
+    let code = (steps as u8) | if error > 0 { 0x80 } else { 0x00 };
+    let predicted_uv = ds4432u_predict_uv(network, code);
+    if predicted_uv > u32::from(ceiling_mv) * 1_000 {
+        return None;
+    }
+    if predicted_uv.abs_diff(u32::from(voltage_mv) * 1_000) > DS4432U_MODEL_TOLERANCE_UV {
+        return None;
+    }
+    Some(code)
+}
+
+/// Exact upstream ESP-Miner `DS4432U.c` reference transfer function
+/// (`RA=4750, RB=3320, IFS=0.000098921, VNOM=1.451 V`, bit `0x80` iff `Vout < VNOM`),
+/// hardened with ceiling and 7-bit magnitude overflow checks before narrowing.
+pub fn ds4432u_dac_code_upstream_ref(voltage_mv: u16, ceiling_mv: u16) -> Option<u8> {
+    const UPSTREAM_RA: f32 = 4750.0;
+    const UPSTREAM_RB: f32 = 3320.0;
+    const UPSTREAM_VNOM: f32 = 1.451;
+    if voltage_mv < 46 || voltage_mv > ceiling_mv {
+        return None;
+    }
+    let vout = f32::from(voltage_mv) / 1000.0;
+    let change = (((DS4432U_VREF / UPSTREAM_RB) - ((vout - DS4432U_VREF) / UPSTREAM_RA))
+        / DS4432U_IFS
+        * 127.0)
+        .abs();
+    if !change.is_finite() {
+        return None;
+    }
+    let rounded = change.ceil();
+    if rounded >= 128.0 {
+        return None;
+    }
+    let mut reg = rounded as u8;
+    if vout < UPSTREAM_VNOM {
+        reg |= 0x80;
+    }
     Some(reg)
 }
 
@@ -299,7 +447,7 @@ mod tests {
 
     /// Pins the EXISTING Rust DS4432U transfer function (RA=RB=4700, VREF=0.6,
     /// IFS=0.000098921, source bit when `Vout > VREF`). Extraction is
-    /// byte-identical, so these are exactly the codes `power.rs` already writes.
+    /// byte-identical. These disputed legacy codes are software vectors, not metered voltages.
     ///
     /// DIVERGENCE FROM ESP-Miner reference `main/power/DS4432U.c` (RA=4750,
     /// RB=3320, VNOM=1.451, MSB set when `Vout < VNOM`) — same input voltages
@@ -455,5 +603,51 @@ mod tests {
                 "mining setpoint at {mv} mV must set the source bit"
             );
         }
+    }
+
+    // ─── WP-26b checked revision-bound encoder & upstream reference ──────────
+
+    #[test]
+    fn ds4432u_checked_encoder_matches_schematic_vectors_within_20mv() {
+        // Max rev 2 (4.99k / 3.32k / 80k)
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1100, CEIL), Some(0xE7));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1200, CEIL), Some(0xCE));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1300, CEIL), Some(0xB4));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1400, CEIL), Some(0x9A));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1501, CEIL), Some(0x80));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1502, CEIL), Some(0x00));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1550, CEIL), Some(0x0C));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_MAX_REV2, 1600, CEIL), Some(0x19));
+        // Ultra 205 (4.99k / 3.32k / 80.6k) distinguishes 1100 mV (0xE8 vs 0xE7)
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_ULTRA_205, 1100, CEIL), Some(0xE8));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_ULTRA_205, 1200, CEIL), Some(0xCE));
+        assert_eq!(ds4432u_dac_code_checked(DS4432U_NET_ULTRA_205, 1550, CEIL), Some(0x0C));
+        // Unreachable low requests & above-ceiling requests fail closed
+        for net in [DS4432U_NET_MAX_REV2, DS4432U_NET_ULTRA_205] {
+            for refused in [0u16, 850, 1000, 1601, 2000] {
+                assert_eq!(ds4432u_dac_code_checked(net, refused, CEIL), None);
+            }
+            for mv in (1100u16..=1600).step_by(10) {
+                let code = ds4432u_dac_code_checked(net, mv, CEIL).unwrap();
+                let pred_uv = ds4432u_predict_uv(net, code);
+                assert!(pred_uv.abs_diff(u32::from(mv) * 1_000) <= DS4432U_MODEL_TOLERANCE_UV);
+            }
+        }
+    }
+
+    #[test]
+    fn ds4432u_upstream_reference_matches_esp_miner_vectors() {
+        // Exact ESP-Miner DS4432U.c vectors (RA=4750, RB=3320, Vnom=1.451V):
+        // bit 0x80 set iff Vout < 1.451 V.
+        assert_eq!(ds4432u_dac_code_upstream_ref(1000, CEIL), Some(0xFC));
+        assert_eq!(ds4432u_dac_code_upstream_ref(1200, CEIL), Some(0xC6));
+        assert_eq!(ds4432u_dac_code_upstream_ref(1550, CEIL), Some(0x19));
+        // Direction bit flips cleanly around VNOM=1.451 V
+        assert_ne!(ds4432u_dac_code_upstream_ref(1450, CEIL).unwrap() & 0x80, 0);
+        assert_eq!(ds4432u_dac_code_upstream_ref(1451, CEIL).unwrap() & 0x80, 0);
+        // Ceiling and magnitude-overflow fail closed
+        assert_eq!(ds4432u_dac_code_upstream_ref(0, CEIL), None);
+        assert_eq!(ds4432u_dac_code_upstream_ref(850, CEIL), None);
+        assert_eq!(ds4432u_dac_code_upstream_ref(1601, CEIL), None);
     }
 }

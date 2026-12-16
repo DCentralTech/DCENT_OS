@@ -15,7 +15,7 @@
 //!    held sd2nand bundles and the held 2022-12-26 stock CVCtrl BMU
 //!    extraction prove the constructor-contract behaviors against real stock
 //!    bytes (clock/reset/PWM/UART/mmap declarations in the stock DTB, the
-//!    S37 pinmux/GPIO/PWM init, the cvidaemon clock-gate unlock, the
+//!    S37 pinmux/GPIO/PWM init, the separate cvidaemon reboot path, the
 //!    updateporc eMMC write law, the uart_trans/cv183x kernel modules).
 //! 2. **Executor adapter** — a classification-only surface between the
 //!    constructor contract and any would-be executor. It answers
@@ -96,7 +96,7 @@ const S70_CGMINER: &[u8] = include_bytes!(
     "../../../../br2_external_dcentos/board/cvitek/r16-stock-evidence/fixtures/s70_cgminer_variant_617dbd58.sh"
 );
 /// Stock `usr/bin/cvidaemon`, identical in all five held sd2nand bundles —
-/// carries the `0x03005D00 = 0x4D474E35` clock-gate unlock write.
+/// carries the `0x03005D00 = 0x4D474E35` write in `run_reboot`, not S37 init.
 const CVIDAEMON: &[u8] = include_bytes!(
     "../../../../br2_external_dcentos/board/cvitek/r16-stock-evidence/fixtures/cvidaemon.bin"
 );
@@ -615,7 +615,8 @@ pub fn printable_strings(blob: &[u8], min: usize) -> Vec<String> {
 }
 
 /// `devmem` writes embedded in a stock binary (cvidaemon carries the
-/// clock-gate unlock as a shell-out string), in byte order.
+/// reboot marker as a shell-out string), in byte order. String presence alone
+/// does not establish initialization context or authorize an executor action.
 pub fn parse_embedded_devmem(blob: &[u8]) -> Vec<DevmemWrite> {
     let mut out = Vec::new();
     for s in printable_strings(blob, 12) {
@@ -868,9 +869,9 @@ pub mod contract {
     pub const PIC1704: (u8, u8) = (0x20, 0);
     /// `CV1835_STOCK_MODULE_LOAD_ORDER`.
     pub const MODULE_LOAD_ORDER: [&str; 3] = ["cv183x_pwm.ko", "cv183x_base.ko", "uart_trans.ko"];
-    /// `CV1835_STOCK_PINMUX_REPLAY` — 23 S37 script writes + the cvidaemon
-    /// clock-gate unlock as the 24th entry.
-    pub const PINMUX_REPLAY_24: [(u32, u32); 24] = [
+    /// The 23 S37 script initialization writes. The historical prototype's
+    /// 24th entry came from cvidaemon's reboot path and is excluded here.
+    pub const PINMUX_REPLAY_23: [(u32, u32); 23] = [
         (0x0300_118C, 0x03),
         (0x0300_1198, 0x03),
         (0x0300_11B0, 0x03),
@@ -894,8 +895,10 @@ pub mod contract {
         (0x0300_10AC, 0x02),
         (0x0300_10B0, 0x02),
         (0x0300_10B4, 0x02),
-        (0x0300_5D00, 0x4D47_4E35),
     ];
+    /// Literal shell-out in stock `run_reboot` at 0x401568. This records a
+    /// reboot-path observation, not a clock-gate interpretation or init law.
+    pub const CVIDAEMON_REBOOT_MARKER_WRITE: (u32, u32) = (0x0300_5D00, 0x4D47_4E35);
     /// `CV1835_SOC_PERIPH_BASE` / `_SIZE` (cv183x_base.ko `__ioremap`).
     pub const SOC_PERIPH_BASE: u32 = 0x0300_0000;
     pub const SOC_PERIPH_SIZE: u32 = 0x0001_0000;
@@ -925,7 +928,7 @@ pub mod contract {
 /// A hardware action a would-be CV1835 executor might propose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Proposal {
-    /// `/dev/mem`-class pinmux/SoC-register write (S37/cvidaemon shape).
+    /// `/dev/mem`-class initialization write from the held S37 scripts.
     PinmuxWrite { addr: u32, value: u32 },
     /// sysfs GPIO export.
     GpioExport { gpio: u32 },
@@ -997,9 +1000,6 @@ fn tables() -> &'static StockTables {
                 pwm.insert((p.chip, p.channel, p.period_ns));
             }
         }
-        for w in parse_embedded_devmem(CVIDAEMON) {
-            devmem.insert((w.addr, w.value));
-        }
         // Stock chain-UART nodes: the DTB aliases serial1..4 (status okay)
         // cross-checked against the literal node names inside uart_trans.ko.
         let chain_uart_nodes: HashSet<String> = contract::CHAIN_UARTS
@@ -1033,18 +1033,26 @@ pub fn adjudicate(proposal: &Proposal) -> Decision {
     let t = tables();
     match proposal {
         Proposal::PinmuxWrite { addr, value } => {
+            if *addr == contract::CVIDAEMON_REBOOT_MARKER_WRITE.0 || *addr == 0x0300_5D04 {
+                return Decision::NotStockDefined {
+                    reason: "held cvidaemon uses this address in run_reboot (0x401568), \
+                             reached from its UDP CVI_REBOOT handler; this is not an S37 \
+                             initialization write and does not define a pinmux action"
+                        .into(),
+                };
+            }
             if t.devmem.contains(&(*addr, *value)) {
                 Decision::StockDefined {
                     citation: format!(
-                        "S37bitmainer_setup b09fcd17/5ef8441d devmem table or cvidaemon \
-                         8638900f unlock: 0x{addr:08X}=0x{value:08X}"
+                        "S37bitmainer_setup b09fcd17/5ef8441d devmem table: \
+                         0x{addr:08X}=0x{value:08X}"
                     ),
                 }
             } else if *addr & 0xFFFF_0000 == contract::SOC_PERIPH_BASE {
                 Decision::NotStockDefined {
                     reason: format!(
                         "no held stock byte defines the write 0x{addr:08X}=0x{value:08X} \
-                         (S37/cvidaemon pinmux sets do not contain it; the Phase-6 \
+                         (S37 initialization sets do not contain it; the Phase-6 \
                          'FPGA' register family is contradicted — CV1835 has no FPGA)"
                     ),
                 }
@@ -1052,7 +1060,7 @@ pub fn adjudicate(proposal: &Proposal) -> Decision {
                 Decision::NotStockDefined {
                     reason: format!(
                         "address 0x{addr:08X} is outside every held CV1835 stock \
-                         declaration (DTB reg windows, S37 devmem, cvidaemon unlock; \
+                         declaration (DTB reg windows, S37 initialization devmem; \
                          the dev-kit 0x0500D000 chain-UART mmap base and the \
                          0x43C0xxxx 'FPGA' window appear in no held sd2nand byte)"
                     ),
@@ -1308,8 +1316,8 @@ pub const REQUIRED_ABI_INVENTORY: &[AbiEntry] = &[
     AbiEntry {
         class: AbiClass::DeviceNode,
         name: "/dev/mem",
-        detail: "busybox devmem pinmux replay path (S37/cvidaemon writes)",
-        held_proof: "S37 devmem lines b09fcd17/5ef8441d + cvidaemon 8638900f",
+        detail: "busybox devmem S37 initialization path; cvidaemon reboot use is separate",
+        held_proof: "S37 devmem lines b09fcd17/5ef8441d; cvidaemon run_reboot 8638900f",
     },
     AbiEntry {
         class: AbiClass::DeviceNode,
@@ -1485,9 +1493,9 @@ pub const REQUIRED_ABI_INVENTORY: &[AbiEntry] = &[
     },
     AbiEntry {
         class: AbiClass::UserspaceContract,
-        name: "cvidaemon clock-gate unlock",
-        detail: "devmem 0x03005D00 32 0x4D474E35 ('5NGM') + dynamic 0x03005D04 template write",
-        held_proof: "fixtures/cvidaemon.bin 8638900f (identical 5/5)",
+        name: "cvidaemon UDP-triggered reboot path",
+        detail: "run_reboot: get_ip_uint -> devmem 0x03005D00 32 0x4D474E35 + dynamic 0x03005D04 -> sync -> reboot -f; not S37 initialization or watchdog feeding",
+        held_proof: "fixtures/cvidaemon.bin 8638900f; REA Ghidra12.1.4 run_reboot@0x401568, caller handle_udp_msg@0x401758",
     },
     AbiEntry {
         class: AbiClass::UserspaceContract,
@@ -1877,7 +1885,7 @@ mod tests {
             let writes = parse_devmem_lines(&text);
             // 23 pinmux writes + 4 Schmitt writes = 27 devmem lines.
             assert_eq!(writes.len(), 27, "S37 devmem count changed");
-            for (i, expected) in contract::PINMUX_REPLAY_24[..23].iter().enumerate() {
+            for (i, expected) in contract::PINMUX_REPLAY_23.iter().enumerate() {
                 assert_eq!(
                     (writes[i].addr, writes[i].value),
                     *expected,
@@ -1899,10 +1907,9 @@ mod tests {
         }
     }
 
-    /// The 24th replay entry (clock-gate unlock "5NGM") is defined by the
-    /// stock cvidaemon, not by S37 — pinned from the held binary.
+    /// REA establishes these literal strings in a reboot function, not init.
     #[test]
-    fn cvidaemon_supplies_the_clock_gate_unlock_write() {
+    fn cvidaemon_reboot_write_is_separate_from_s37_initialization() {
         let writes = parse_embedded_devmem(CVIDAEMON);
         assert!(writes.contains(&DevmemWrite {
             addr: 0x0300_5D00,
@@ -1919,11 +1926,66 @@ mod tests {
                 !parse_devmem_lines(&text)
                     .iter()
                     .any(|w| w.addr == 0x0300_5D00),
-                "S37 must not carry the cvidaemon unlock"
+                "S37 must not carry the cvidaemon reboot marker"
             );
         }
-        // Contract cross-check: replay[23] == the unlock.
-        assert_eq!(contract::PINMUX_REPLAY_24[23], (0x0300_5D00, 0x4D47_4E35));
+        assert_eq!(
+            contract::CVIDAEMON_REBOOT_MARKER_WRITE,
+            (0x0300_5D00, 0x4D47_4E35)
+        );
+        assert!(!contract::PINMUX_REPLAY_23
+            .iter()
+            .any(|(addr, _)| matches!(*addr, 0x0300_5D00 | 0x0300_5D04)));
+    }
+
+    /// Recheck the actual ARM64 bytes behind the REA function relationship,
+    /// independently of the decompiler text. Source addresses map to file
+    /// offsets by the held ELF's 0x400000 load base; fixture SHA is pinned above.
+    #[test]
+    fn cvidaemon_machine_code_links_reboot_commands_to_udp_handler() {
+        fn word(address: u32) -> u32 {
+            let offset = (address - 0x400000) as usize;
+            u32::from_le_bytes(CVIDAEMON[offset..offset + 4].try_into().unwrap())
+        }
+        fn branch_target(address: u32) -> u32 {
+            let instruction = word(address);
+            assert_eq!(instruction & 0xfc00_0000, 0x9400_0000, "AArch64 BL");
+            let displacement = ((instruction << 6) as i32 >> 4) as i64;
+            (i64::from(address) + displacement).try_into().unwrap()
+        }
+        fn literal_address(adrp_address: u32) -> u32 {
+            let adrp = word(adrp_address);
+            let add = word(adrp_address + 4);
+            assert_eq!(adrp & 0x9f00_0000, 0x9000_0000, "AArch64 ADRP");
+            assert_eq!(add & 0xffc0_0000, 0x9100_0000, "unshifted ADD immediate");
+            assert_eq!(adrp & 31, (add >> 5) & 31, "ADRP result feeds ADD");
+            let immediate = ((adrp >> 5) & 0x7ffff) << 2 | ((adrp >> 29) & 3);
+            let page_delta = ((immediate << 11) as i32 >> 11) as i64 * 4096;
+            (i64::from(adrp_address & !0xfff) + page_delta + i64::from((add >> 10) & 0xfff))
+                .try_into()
+                .unwrap()
+        }
+        fn literal(address: u32, expected: &[u8]) {
+            let offset = (address - 0x400000) as usize;
+            assert_eq!(&CVIDAEMON[offset..offset + expected.len()], expected);
+        }
+
+        // REA ev_149d66d9...: the CVI_REBOOT comparison reaches run_reboot.
+        literal(literal_address(0x4016f4), b"CVI_REBOOT\0");
+        assert_eq!(branch_target(0x401758), 0x401568);
+        // REA ev_fb58736d...: run_reboot obtains its dynamic argument, then
+        // emits both devmem commands, sync, and reboot -f through system PLT.
+        assert_eq!(branch_target(0x401578), 0x4014b0); // get_ip_uint
+        literal(
+            literal_address(0x401584),
+            b"devmem 0x03005D00 32 0x4D474E35\0",
+        );
+        literal(literal_address(0x4015a4), b"devmem 0x03005D04 32 0x%08x\0");
+        literal(literal_address(0x4015c8), b"sync\0");
+        literal(literal_address(0x4015d4), b"reboot -f\0");
+        for call in [0x4015bc, 0x4015c4, 0x4015d0, 0x4015dc] {
+            assert_eq!(branch_target(call), 0x400f30); // system PLT
+        }
     }
 
     #[test]
@@ -2174,18 +2236,19 @@ mod tests {
     }
 
     #[test]
-    fn adapter_follows_stock_defined_pinmux_and_unlock() {
+    fn adapter_follows_s37_init_and_rejects_cvidaemon_reboot_context() {
         // From the S37 pinmux table.
         let citation = stock_defined(&Proposal::PinmuxWrite {
             addr: 0x0300_11B0,
             value: 0x03,
         });
         assert!(citation.contains("030011B0"));
-        // From the cvidaemon unlock.
-        stock_defined(&Proposal::PinmuxWrite {
+        // A literal stock reboot write must not become an initialization law.
+        let reason = not_stock_defined(&Proposal::PinmuxWrite {
             addr: 0x0300_5D00,
             value: 0x4D47_4E35,
         });
+        assert!(reason.contains("run_reboot") && reason.contains("not an S37"));
         // A Schmitt write is also stock-defined.
         stock_defined(&Proposal::PinmuxWrite {
             addr: 0x0300_1910,
@@ -2258,12 +2321,12 @@ mod tests {
             value: 0x03,
         });
         assert!(r.contains("outside every held") && r.contains("0x0500D000"));
-        // The dynamic 0x03005D04 template has no pinned value.
+        // The dynamic 0x03005D04 template belongs to the reboot path.
         let r = not_stock_defined(&Proposal::PinmuxWrite {
             addr: 0x0300_5D04,
             value: 0x1234,
         });
-        assert!(r.contains("no held stock byte defines the write"));
+        assert!(r.contains("run_reboot") && r.contains("not an S37"));
         // GPIO outside the S37 export set (e.g. the AM2 PWR_CONTROL line 907).
         let r = not_stock_defined(&Proposal::GpioValueWrite {
             gpio: 907,

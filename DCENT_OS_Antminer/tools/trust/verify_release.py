@@ -3,7 +3,7 @@
 published Ed25519 release key: drop manifest signature, every per-artifact
 signature, every file digest, and the signed beta channel feed.
 
-Campaign:  wave1, agent A6.
+Campaign:  wave1.
 Prototype for the "verify a DCENT release in 3 commands" public flow:
 
   1. download the drop (manifest + .sig + artifacts + public key),
@@ -45,15 +45,17 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 FUND_URL = "https://d-central.tech/fund/"
 
-# SHA-256 fingerprint of the Ed25519 PUBLIC key's DER encoding, as published
-# over HTTPS by the operator (dev key for the beta; production ceremony pending
-# — see docs/KEY_CEREMONY_TEMPLATE.md). NEVER a secret; pinning it is the point.
+# SHA-256 fingerprint of the Ed25519 PUBLIC key's DER encoding (generated &
+# checked against DCENT_OS_Antminer/scripts/release_key_registry.json by
+# generate_release_trust.py --check; RK-BETA-1 131d0f08 under D1).
 EXPECTED_PUBKEY_SHA256 = (
     "2bf0da8301d883f05d6964435feb720b8bda97021eeac0146ba3fdba09743336"
 )
@@ -136,30 +138,90 @@ def verify_manifest(args, checks: list) -> dict:
     return manifest
 
 
+def confined_file(root, rel, *, flat=False):
+    if (not isinstance(rel, str) or not rel.isascii() or "\\" in rel
+            or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", part) for part in rel.split("/"))
+            or flat and "/" in rel):
+        raise VerifyError("invalid release member path")
+    path = Path(root)
+    for part in rel.split("/"):
+        path = path / part
+        if path.is_symlink():
+            raise VerifyError(f"linked release member: {rel}")
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise VerifyError(f"missing or aliased release member: {rel}")
+    return path
+
+
+def verify_checksums(root, args):
+    names = set(os.listdir(root))
+    sums = confined_file(root, "SHA256SUMS")
+    sig = confined_file(root, "SHA256SUMS.sig")
+    openssl_verify(args.pubkey, str(sums), str(sig))
+    expected = "".join(f"{sha256_file(str(confined_file(root, name, flat=True)))}  {name}\n"
+                       for name in sorted(names - {sums.name, sig.name}))
+    if sums.read_bytes() != expected.encode():
+        raise VerifyError("signed SHA256SUMS does not cover the exact downloaded directory")
+
+
 def verify_manifest_files(manifest: dict, root: str, args, checks: list) -> None:
     targets = manifest.get("targets", [])
     if not targets:
         raise VerifyError("manifest lists no targets")
+    flat = manifest.get("manifest_profile") == "dcentos-offline-release/v1"
+    if flat:
+        if manifest.get("version") != "0.11.0" or manifest.get("drop") != 2:
+            raise VerifyError("invalid offline manifest identity")
+        if (Path(args.manifest).resolve() != confined_file(root, "MANIFEST_0.11.0.json").resolve()
+                or Path(args.pubkey).resolve() != confined_file(root, "DCENTOS_BETA_RELEASE_ED25519.pub.pem").resolve()):
+            raise VerifyError("offline manifest and public key must be part of the flat download")
+    elif Path(getattr(args, "manifest", "")).name == "MANIFEST_0.11.0.json":
+        raise VerifyError("unexpected 0.11.0 manifest profile")
     n_files = n_sigs = 0
+    seen = set()
     for target in targets:
-        for entry in target.get("files", []):
+        files = {}
+        for entry in target["files"]:
             rel = entry["path"]
-            path = os.path.join(root, rel.replace("/", os.sep))
-            if not os.path.isfile(path):
-                raise VerifyError(f"missing file: {rel}")
-            size = os.path.getsize(path)
-            if size != entry.get("size"):
-                raise VerifyError(f"size mismatch {rel}: {size} != {entry['size']}")
-            digest = sha256_file(path)
-            if digest != entry.get("sha256"):
-                raise VerifyError(f"sha256 mismatch {rel}: {digest}")
+            path = confined_file(root, rel, flat=flat)
+            if rel.casefold() in seen:
+                raise VerifyError(f"duplicate release member: {rel}")
+            seen.add(rel.casefold())
+            if flat and entry["url"] != "https://github.com/DCentralTech/DCENT_OS/releases/download/v0.11.0/" + rel:
+                raise VerifyError(f"incorrect tagged asset URL: {rel}")
+            if path.stat().st_size != entry.get("size") or sha256_file(str(path)) != entry.get("sha256"):
+                raise VerifyError(f"size or sha256 mismatch: {rel}")
+            files[rel] = path
             n_files += 1
-            if rel.endswith(".sig"):
-                data_rel = rel[:-4]
-                data_path = os.path.join(root, data_rel.replace("/", os.sep))
-                if os.path.isfile(data_path):
-                    openssl_verify(args.pubkey, data_path, path)
-                    n_sigs += 1
+        if flat:
+            result = target["producer"] + "--producer-result.json"
+            if result not in files or result + ".sig" not in files:
+                raise VerifyError("missing signed producer result")
+        firmware = [name for name in files if name.endswith((".tar", ".img"))]
+        if not firmware:
+            raise VerifyError("empty firmware release row")
+        for name in firmware:
+            for suffix in (".sig", ".runtime-image.json", ".runtime-image.sig"):
+                if name + suffix not in files:
+                    raise VerifyError(f"missing firmware companion: {name}{suffix}")
+            if flat:
+                for fmt in ("spdx", "cyclonedx"):
+                    sbom = name + ".sbom." + fmt + ".json"
+                    if sbom not in files or sbom + ".sig" not in files:
+                        raise VerifyError("missing signed SBOM: " + sbom)
+        for name, signature in files.items():
+            if name.endswith(".sig"):
+                subject = name[:-4] + ".json" if name.endswith(".runtime-image.sig") else name[:-4]
+                if subject not in files:
+                    raise VerifyError("signature lacks listed subject: " + name)
+                openssl_verify(args.pubkey, str(files[subject]), str(signature))
+                n_sigs += 1
+    if flat:
+        primary = {name for name in os.listdir(root) if name.lower().endswith((".tar", ".img"))}
+        if any(name.casefold() not in seen for name in primary):
+            raise VerifyError("firmware in download is missing from signed manifest")
+        verify_checksums(root, args)
+        checks.append(("signed SHA256SUMS covers exact download", "PASS"))
     checks.append((f"{n_files} manifest files: presence+size+sha256", "PASS"))
     checks.append((f"{n_sigs} per-artifact Ed25519 signatures", "PASS"))
 
@@ -188,12 +250,39 @@ def verify_feed(args, manifest: dict, checks: list) -> None:
     checks.append(("channel feed signature (Ed25519 over payload bytes)", "PASS"))
 
     payload = json.loads(payload_raw)
+    revoked_keys = payload.get("revoked_key_ids", [])
+    if revoked_keys:
+        if not isinstance(revoked_keys, list) or any(not isinstance(k, str) for k in revoked_keys):
+            raise VerifyError("malformed revoked_key_ids in signed feed")
+        pub_der = _pem_to_der(args.pubkey)
+        pub_der_fp = hashlib.sha256(pub_der).hexdigest()
+        pub_raw_hex = pub_der[-32:].hex() if len(pub_der) >= 32 else ""
+        if pub_der_fp in revoked_keys or pub_raw_hex in revoked_keys:
+            raise VerifyError("signing key is revoked in signed feed CRL (revoked_key_ids)")
+    revoked_rels = payload.get("revoked_releases", [])
+    if revoked_rels:
+        if not isinstance(revoked_rels, list) or any(not isinstance(r, str) for r in revoked_rels):
+            raise VerifyError("malformed revoked_releases in signed feed")
+        m_ver = manifest.get("version")
+        if isinstance(m_ver, str) and m_ver in revoked_rels:
+            raise VerifyError(f"manifest release {m_ver!r} is revoked in signed feed CRL")
     by_url = {}
     for target in manifest.get("targets", []):
         for entry in target.get("files", []):
             by_url[entry.get("url")] = entry
     matched = 0
     for t in payload.get("targets", []):
+        if t.get("version") in revoked_rels:
+            raise VerifyError(
+                f"feed target {t.get('board_target')} version {t.get('version')!r} is revoked"
+            )
+        yanked = t.get("yanked", False)
+        if type(yanked) is not bool:
+            raise VerifyError(f"feed target {t.get('board_target')} has non-boolean yanked field")
+        if yanked and not getattr(args, "allow_yanked", False):
+            raise VerifyError(
+                f"feed target {t.get('board_target')} version {t.get('version')!r} is YANKED"
+            )
         entry = by_url.get(t.get("url"))
         if entry is None:
             raise VerifyError(f"feed target not in manifest: {t.get('url')}")
@@ -224,6 +313,8 @@ def main(argv=None) -> int:
     ap.add_argument("--report", help="optional JSON report output path")
     ap.add_argument("--allow-any-key", action="store_true",
                     help="LAB ONLY: skip the published-fingerprint pin")
+    ap.add_argument("--allow-yanked", action="store_true",
+                    help="Allow verifying feed targets marked yanked=true")
     args = ap.parse_args(argv)
 
     checks: list[tuple[str, str]] = []
@@ -233,7 +324,7 @@ def main(argv=None) -> int:
         verify_manifest_files(manifest, os.path.abspath(args.root), args, checks)
         if args.feed:
             verify_feed(args, manifest, checks)
-    except VerifyError as exc:
+    except (VerifyError, ValueError, OSError, KeyError, TypeError) as exc:
         checks.append((str(exc), "FAIL"))
         print("\nDCENT_OS release verification: FAIL (fail-closed)")
         print(f"  fund/support: {FUND_URL}")

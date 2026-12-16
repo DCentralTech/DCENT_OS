@@ -958,6 +958,8 @@ pub fn clear_mutation_disposition(
 
 /// A software terminal closeout is deliberately separate from a rail-cut
 /// receipt. It never resolves or removes a mutation journal.
+pub mod native_sd_idle;
+
 pub const SOFTWARE_CLOSEOUT_PATH: &str = "/data/dcent/dcentrald-software-closeout-v1";
 const SOFTWARE_CLOSEOUT_JOURNAL: &str = "/data/dcent/dcentrald-mutation-disposition-v1";
 const SOFTWARE_CLOSEOUT_SESSION: &str = "/data/dcent/dcentrald-hardware-session.unresolved";
@@ -995,6 +997,13 @@ fn process_start_ticks(stat: &str) -> Result<u64, String> {
         .ok_or_else(|| "invalid process start-time identity".into())
 }
 
+/// Use the target ABI's flags: ARM32 O_NOFOLLOW is not the x86_64 value.
+/// This is shared by existing V1 reads and the new native child record opens.
+#[cfg(target_os = "linux")]
+fn closeout_open_flags() -> i32 {
+    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+}
+
 fn checked_closeout_read(path: &Path, private: bool, owner_uid: u32) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let before = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
@@ -1014,7 +1023,7 @@ fn checked_closeout_read(path: &Path, private: bool, owner_uid: u32) -> Result<V
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x20000 | 0x800); // O_NOFOLLOW | O_NONBLOCK
+        options.custom_flags(closeout_open_flags());
     }
     let file = options.open(path).map_err(|error| error.to_string())?;
     let opened = file.metadata().map_err(|error| error.to_string())?;
@@ -1248,6 +1257,23 @@ pub fn capture_software_closeout_run(board_target: &str) -> Result<SoftwareClose
     Ok(run)
 }
 
+/// Confirm that S82 published this exact child before the generic S9 initial
+/// idle process can exec into mining. The PID file may appear after the child
+/// starts. A later activation attempt rechecks the protected session and file.
+pub fn verify_s9_initial_idle_child() -> Result<(), String> {
+    let run = capture_software_closeout_run("am1-s9")?;
+    let child = checked_closeout_read(Path::new("/var/run/dcentrald-child.pid"), true, 0)?;
+    verify_s9_child_record(&run, &child)
+}
+
+fn verify_s9_child_record(run: &SoftwareCloseoutRun, child: &[u8]) -> Result<(), String> {
+    let expected = format!("{} {} {} {}\n", run.pid, run.start_ticks, run.session, run.boot);
+    if child != expected.as_bytes() {
+        return Err("generic S9 cold activation requires its exact supervised child".into());
+    }
+    Ok(())
+}
+
 /// Called only after the owner's typed terminal closeout and watchdog join.
 /// An empty unresolved roster is required; no Mutated/Quarantined fabric is
 /// resolved by this unit-wide software evidence. The journal is never written.
@@ -1301,6 +1327,34 @@ fn validate_software_closeout_at(
     Ok(())
 }
 
+fn expected_software_closeout_request(pid: u32, start_ticks: u64, boot: &str, session: &str) -> Result<SoftwareCloseoutRun, String> {
+    let mut expected = SoftwareCloseoutRun::current()?;
+    if expected.boot != boot || expected.session != session {
+        return Err("foreign supervisor closeout request".into());
+    }
+    expected.pid = pid;
+    expected.start_ticks = start_ticks;
+    Ok(expected)
+}
+
+/// Native activated-owner retirement requires the actual ordinary V1 receipt;
+/// it cannot be requested by supplying a child identity alone. Caller already
+/// verified the signed native profile/current media and holds the supervisor
+/// lock after its existing successful emergency SafeOff boundary.
+pub fn consume_orderly_software_closeout_for_native_sd(
+    pid: u32, start_ticks: u64, boot: &str, session: &str,
+    profile_sha256: &str, custody_sha256: &str,
+) -> Result<(), String> {
+    let expected = expected_software_closeout_request(pid, start_ticks, boot, session)?;
+    validate_software_closeout_at(
+        Path::new(SOFTWARE_CLOSEOUT_PATH), Path::new(SOFTWARE_CLOSEOUT_JOURNAL), &expected,
+        std::fs::read_to_string(format!("/proc/{pid}/stat")), 0,
+    )?;
+    native_sd_idle::retire_after_validated_v1(&expected, profile_sha256, custody_sha256)?;
+    remove_file(SOFTWARE_CLOSEOUT_PATH).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Pure no-hardware CLI consumer. All paths and installed board/image/slot
 /// identity are fixed internally; argv cannot nominate another receipt/journal.
 /// The caller must hold the supervisor session lock and have observed an
@@ -1311,12 +1365,7 @@ pub fn consume_orderly_software_closeout(
     boot: &str,
     session: &str,
 ) -> Result<(), String> {
-    let mut expected = SoftwareCloseoutRun::current()?;
-    if expected.boot != boot || expected.session != session {
-        return Err("foreign supervisor closeout request".into());
-    }
-    expected.pid = pid;
-    expected.start_ticks = start_ticks;
+    let expected = expected_software_closeout_request(pid, start_ticks, boot, session)?;
     validate_software_closeout_at(
         Path::new(SOFTWARE_CLOSEOUT_PATH),
         Path::new(SOFTWARE_CLOSEOUT_JOURNAL),
@@ -1411,6 +1460,16 @@ mod software_closeout_tests {
     #[test]
     fn every_foreign_run_board_image_slot_and_session_is_refused() {
         let fixture = Fixture::new();
+        assert!(verify_s9_child_record(&run(), b"123 456 boot-a.789 boot-a\n").is_ok());
+        for child in [
+            &b"124 456 boot-a.789 boot-a\n"[..],
+            b"123 457 boot-a.789 boot-a\n",
+            b"123 456 other-session boot-a\n",
+            b"123 456 boot-a.789 other-boot\n",
+            b"123 456 boot-a.789 boot-a\n123 456 boot-a.789 boot-a\n",
+        ] {
+            assert!(verify_s9_child_record(&run(), child).is_err());
+        }
         for field in 0..8 {
             let mut other = run();
             match field {
@@ -2011,8 +2070,13 @@ mod tests {
             ("emergency", &daemon[emergency_start..fan_start]),
             ("fan-failure", &daemon[fan_start..restart_start]),
         ] {
+            // The REA campaign moved the bounded persist behind
+            // orchestrate_terminal_thermal_generation, which awaits the
+            // spawn_blocking worker started by this arm-level entry point
+            // before returning; the journal still follows the awaited
+            // persist at the same watchdog-feed-closed terminal point.
             let thermal_persist = arm
-                .find("persist_terminal_thermal_generation_bounded")
+                .find("start_terminal_thermal_persistence(")
                 .expect("bounded thermal persistence");
             let journal = arm
                 .find("persist_unresolved_mutation_dispositions_with_reason(")

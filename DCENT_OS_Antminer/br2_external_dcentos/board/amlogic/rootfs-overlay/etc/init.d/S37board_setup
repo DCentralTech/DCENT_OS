@@ -184,7 +184,11 @@ force_psu_safe_low() {
     # Resolve before any GPIO mutation; an unknown target supplies no level.
     read_psu_recipe || return 1
     export_gpio_checked "$PWR_GPIO" || return 1
-    if [ "$PSU_CLASS" = undriven ] || [ "$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/active_low")" != 0 ]; then
+    if [ "$PSU_CLASS" = qualified-software ]; then
+        # The pinned A113D kernel sets the raw output level here, including
+        # when active_low=1. Keep it driven while changing the value convention.
+        set_gpio_direction_checked "$PWR_GPIO" "$PWR_OFF_DIRECTION" out || return 1
+    else
         set_gpio_direction_checked "$PWR_GPIO" in in || return 1
     fi
     ACTIVE_LOW_PATH=$GPIO_ROOT/gpio$PWR_GPIO/active_low
@@ -197,9 +201,9 @@ force_psu_safe_low() {
         return 1
     }
     if [ "$PSU_CLASS" = qualified-software ]; then
-        # Kernel direction high/low establishes output without an out/value glitch.
-        set_gpio_direction_checked "$PWR_GPIO" "$PWR_OFF_DIRECTION" out || return 1
         set_gpio_value_checked "$PWR_GPIO" "$PWR_OFF_VALUE" || return 1
+        [ "$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/direction")" = out ] || return 1
+        [ "$(read_trimmed "$ACTIVE_LOW_PATH")" = 0 ] || return 1
     else
         log_error "GPIO$PWR_GPIO left undriven for board_target='$BOARD_TARGET': exact revision coverage is incomplete; no OFF level is claimed"
     fi
@@ -343,6 +347,26 @@ dcentrald_may_execute() {
     return 1
 }
 
+verify_psu_safe_readback() {
+    DIRECTION=$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/direction") || return 1
+    VALUE=$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/value") || return 1
+    ACTIVE_LOW=$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/active_low") || return 1
+    if [ -n "$PWR_OFF_VALUE" ]; then
+        [ "$DIRECTION" = out ] && [ "$VALUE" = "$PWR_OFF_VALUE" ] && [ "$ACTIVE_LOW" = 0 ] || {
+            log_error "GPIO$PWR_GPIO revalidation failed direction=$DIRECTION value=$VALUE want=$PWR_OFF_VALUE active_low=$ACTIVE_LOW"
+            return 1
+        }
+    else
+        # Unqualified target: the invariant is that nothing has started
+        # driving the pin behind our back, not that it sits at a level we
+        # cannot justify calling safe.
+        [ "$DIRECTION" = in ] && [ "$ACTIVE_LOW" = 0 ] || {
+            log_error "GPIO$PWR_GPIO revalidation failed: expected an undriven pin for unqualified board_target='$BOARD_TARGET' but found direction=$DIRECTION value=$VALUE active_low=$ACTIVE_LOW"
+            return 1
+        }
+    fi
+}
+
 write_receipt() {
     STATE=$1
     read_psu_recipe || return 1
@@ -350,6 +374,7 @@ write_receipt() {
         log_error 'undriven GPIO437 cannot establish terminal SafeOff'
         return 1
     fi
+    verify_psu_safe_readback || return 1
     verify_hashboards_reset_low || {
         log_error 'refusing safe-state receipt without all three checked reset-low legs'
         return 1
@@ -444,13 +469,11 @@ verify_safe_receipt() {
             receipt_field_is gpio_direction out || return 1
             receipt_field_is commanded_value "$PWR_OFF_VALUE" || return 1
             receipt_field_is readback_value "$PWR_OFF_VALUE" || return 1
-            SAFE_OFF_VALUE=$PWR_OFF_VALUE
             ;;
         undriven)
             receipt_field_is gpio_direction in || return 1
             receipt_field_is commanded_value undriven || return 1
             # Input readback may follow the external pull; it is not an OFF proof.
-            SAFE_OFF_VALUE=
             ;;
         *) return 1 ;;
     esac
@@ -477,23 +500,7 @@ verify_safe_receipt() {
         || receipt_field_is state terminal-safe \
         || return 1
 
-    DIRECTION=$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/direction") || return 1
-    VALUE=$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/value") || return 1
-    ACTIVE_LOW=$(read_trimmed "$GPIO_ROOT/gpio$PWR_GPIO/active_low") || return 1
-    if [ -n "$SAFE_OFF_VALUE" ]; then
-        [ "$DIRECTION" = out ] && [ "$VALUE" = "$SAFE_OFF_VALUE" ] && [ "$ACTIVE_LOW" = 0 ] || {
-            log_error "GPIO$PWR_GPIO revalidation failed direction=$DIRECTION value=$VALUE want=$SAFE_OFF_VALUE active_low=$ACTIVE_LOW"
-            return 1
-        }
-    else
-        # Unqualified target: the invariant is that nothing has started
-        # driving the pin behind our back, not that it sits at a level we
-        # cannot justify calling safe.
-        [ "$DIRECTION" = in ] && [ "$ACTIVE_LOW" = 0 ] || {
-            log_error "GPIO$PWR_GPIO revalidation failed: expected an undriven pin for unqualified board_target='$BOARD_TARGET' but found direction=$DIRECTION value=$VALUE active_low=$ACTIVE_LOW"
-            return 1
-        }
-    fi
+    verify_psu_safe_readback || return 1
     for CHANNEL in 0 1; do
         PWM_DIR=$PWM_ROOT/pwm$CHANNEL
         DUTY=$(read_trimmed "$PWM_DIR/duty_cycle") || return 1

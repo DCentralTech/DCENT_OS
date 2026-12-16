@@ -1,7 +1,7 @@
 //! 6: PIC heartbeat matrix — single source of truth for heartbeat
 //! timing per `(Platform, PicFw)` tuple.
 //!
-//! for the
+//! See  for the
 //! human-readable table, the 7 PIC heartbeat rules, the MSSP parser flush
 //! requirement, the deferred-voltage stability gate, the MiscCtrl
 //! triple-write rule on S9, and NoPic implications.
@@ -111,9 +111,9 @@ pub struct HeartbeatConfig {
     /// dashboard display and refusal of voltage commands on `false`.
     pub telemetry_capable: bool,
 
-    /// Number of zero bytes to flush to the controller after ANY NACK
-    /// or short read. 16 for PIC16F1704 / dsPIC33EP MSSP parser
-    /// recovery. 0 for NoPic platforms (no parser to flush).
+    /// Historical parser flush length for this protocol. The S9 rows
+    /// describe a 16-byte sequence. Only the serialized HAL worker owns
+    /// S9 recovery after an ambiguous transfer (WP-14).
     pub flush_after_nack_bytes: u8,
 
     /// Number of consecutive successful heartbeat ticks required before

@@ -36,7 +36,7 @@ pub mod asics;
 /// Round-17 B3 (2026-08-08): first-party Bitmain maintenance-guide thermal
 /// corpus — per-model sensor topology, stated expected counts, placement,
 /// limits and fan counts, every fact cited to guide txt + PDF page
-///. FIRST-PARTY desk
+/// (). FIRST-PARTY desk
 /// provenance, independent of the ePIC jig registry and the VNish matrix;
 /// refusals stay `None` and are test-pinned. Data only — no thermal control
 /// behaviour lives here.
@@ -186,6 +186,11 @@ pub mod psus;
 /// Owns the disk-backed profile catalog at `/etc/dcentrald/profiles.d/`.
 /// See `plans/wave4-profile-import-infrastructure.md` §B for the spec.
 pub mod registry;
+///  nopic-capsule lane (2026-10-17): the noPIC SKU voltage-control
+/// variant profiles (G-016) — the five Braiins noPIC SKUs resolve through
+/// base model keys and REFUSE every PIC/dsPIC voltage actuation with one
+/// named error; management surface enumerated; capsule marker cross-proof.
+pub mod nopic_voltage_profile;
 /// S19k Pro / BM1366 Amlogic NoPic profile admission (BETA offline gates).
 /// Fabric identity + LM75-before-probe + Has_Pic:false refuse; mining stays
 /// NOT IMPLEMENTED.
@@ -256,6 +261,14 @@ pub mod t21_stock_topol;
 /// Data + accounting only — no thermal control behaviour lives here.
 pub mod vnish_thermal;
 
+///  vf-actuation lane (2026-10-15): per-chip-family V/f actuation
+/// envelopes derived from the baked `SiliconTable` ladders above — the
+/// fail-closed safety-bounds surface consumed by the chain-driver planner
+/// in `dcentrald-asic/src/vf_actuation.rs`. Families without in-repo
+/// sourced, live-confirmed ladders get a typed refusal, never an invented
+/// envelope.
+pub mod vf_envelope;
+
 pub use registry::{
     global, ProfileBundle, ProfileLoadError, ProfileMetadata, ProfileRegistry,
     ProfileSourceMetadata, ReloadStats,
@@ -263,6 +276,10 @@ pub use registry::{
 
 pub use pic_heartbeat::{
     pic_heartbeat_config, HeartbeatConfig, PicFw, Platform as PicHeartbeatPlatform,
+};
+
+pub use dcentrald_api_types::power_profile_preset::{
+    EvidenceClass, MeasuredEvidenceReceipt,
 };
 
 pub use operating_points::{
@@ -423,7 +440,13 @@ impl ProfileSource {
 /// exposes freq + voltage) can land cleanly without faking watt/hashrate
 /// numbers. Per W5-D round-trip blocker: vendor JSONs serialize these as
 /// `null`, baked profiles serialize them as `{watts}` / `{hashrate}`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// **WP-38**: Serialized wire form includes a conservatively derived
+/// `evidence_class` field without altering legacy input JSON shape or
+/// requiring per-chip table literal changes. Any untrusted `evidence_class`
+/// or digest supplied in imported JSON is ignored on deserialization so a
+/// vendor bundle can never self-promote to `dcentos_measured`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Profile {
     /// Discrete index along the silicon characterization curve.
     /// Higher = more freq + more voltage + more watts + more hashrate.
@@ -453,7 +476,62 @@ pub struct Profile {
     pub source: ProfileSource,
 }
 
+/// Wire projection of a [`Profile`] row including derived conservative
+/// [`EvidenceClass`] provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ProfileWireProjection {
+    pub step: i32,
+    pub freq_mhz: u32,
+    pub voltage_v: f32,
+    pub wall_watts: Option<u32>,
+    pub hashrate_ths: Option<f32>,
+    pub source: ProfileSource,
+    pub evidence_class: EvidenceClass,
+}
+
+impl Serialize for Profile {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.wire_projection().serialize(serializer)
+    }
+}
+
 impl Profile {
+    /// Conservatively derived evidence class for this silicon table row.
+    ///
+    /// Static silicon tables (including verbatim LuxOS/VNish captures) never
+    /// mint `EvidenceClass::DcentosMeasured`: rows lacking power and hashrate
+    /// data classify as `UnknownGap`, vendor/live-captured third-party rows as
+    /// `VendorObserved`, and extrapolated/datasheet rows as
+    /// `ModeledReconstructed`.
+    pub const fn evidence_class(&self) -> EvidenceClass {
+        if self.wall_watts.is_none() && self.hashrate_ths.is_none() {
+            return EvidenceClass::UnknownGap;
+        }
+        match self.source {
+            ProfileSource::LiveConfirmed
+            | ProfileSource::OperatorConfirmed
+            | ProfileSource::VendorExtracted => EvidenceClass::VendorObserved,
+            ProfileSource::Reconstructed | ProfileSource::Datasheet => {
+                EvidenceClass::ModeledReconstructed
+            }
+        }
+    }
+
+    /// Build the wire projection carrying `evidence_class`.
+    pub const fn wire_projection(&self) -> ProfileWireProjection {
+        ProfileWireProjection {
+            step: self.step,
+            freq_mhz: self.freq_mhz,
+            voltage_v: self.voltage_v,
+            wall_watts: self.wall_watts,
+            hashrate_ths: self.hashrate_ths,
+            source: self.source,
+            evidence_class: self.evidence_class(),
+        }
+    }
     /// Wall efficiency in J/TH (lower = more efficient).
     ///
     /// Returns `None` for zero/unknown hashrate or unknown wall watts
@@ -630,5 +708,47 @@ mod tests {
         };
         assert!(p.heat_btu_per_hour().is_none());
         assert!(p.watts_per_ths().is_none());
+        assert_eq!(p.evidence_class(), EvidenceClass::UnknownGap);
+    }
+
+    #[test]
+    fn wp38_profile_wire_evidence_class_cannot_self_promote() {
+        let vendor = sample_profile(-9, 1714, 62.1);
+        assert_eq!(vendor.evidence_class(), EvidenceClass::VendorObserved);
+        let serialized = serde_json::to_value(vendor).unwrap();
+        assert_eq!(serialized["evidence_class"], "vendor_observed");
+        assert_eq!(serialized["source"], "live_confirmed");
+
+        let reconstructed = Profile {
+            source: ProfileSource::Reconstructed,
+            ..vendor
+        };
+        assert_eq!(
+            reconstructed.evidence_class(),
+            EvidenceClass::ModeledReconstructed
+        );
+        assert_eq!(
+            serde_json::to_value(reconstructed).unwrap()["evidence_class"],
+            "modeled_reconstructed"
+        );
+
+        // Legacy vendor JSON without evidence_class still parses, and forged
+        // dcentos_measured metadata in imported JSON cannot promote a vendor row.
+        let forged = r#"{
+            "step": -9,
+            "freq_mhz": 320,
+            "voltage_v": 12.45,
+            "wall_watts": 1714,
+            "hashrate_ths": 62.1,
+            "source": "live_confirmed",
+            "evidence_class": "dcentos_measured",
+            "receipt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }"#;
+        let parsed: Profile = serde_json::from_str(forged).unwrap();
+        assert_eq!(parsed.evidence_class(), EvidenceClass::VendorObserved);
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["evidence_class"],
+            "vendor_observed"
+        );
     }
 }

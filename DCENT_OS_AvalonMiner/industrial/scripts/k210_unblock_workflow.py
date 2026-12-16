@@ -1,9 +1,9 @@
 """Dynamic K210 unlock workflow orchestrator (host-only).
 
 Reads the K210 gauntlet state plus the persisted lane-completion ledger and
-emits the next expert-agent wave: which desk lanes are READY to dispatch,
+emits the next desk-lane wave: which desk lanes are READY to dispatch,
 which are BLOCKED on other lanes, and which operator nodes are AWAITING the
-operator's hands. Desk lanes are executed by expert agents; operator nodes
+operator's hands. Desk lanes are executed as parallel desk tracks; operator nodes
 pause the workflow until the coordinator records an operator confirmation.
 
 This tool has no network, serial, USB, GPIO, flash, programmer, JTAG, ISP, or
@@ -2407,7 +2407,7 @@ def emit_wave(
     lines: List[str] = [
         "# K210 unlock workflow — current wave",
         "",
-        "Host-only dispatch state. Desk lanes are executed by expert agents under the",
+        "Host-only dispatch state. Desk lanes are executed as parallel desk tracks under the",
         "coordinating session; operator nodes pause the workflow until the operator",
         "confirms the runbook step. Nothing here qualifies gauntlet gates by itself.",
         "",
@@ -2555,7 +2555,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.cmd == "complete":
         with StateLock(args.state):
-            # Reload only after acquiring the lock. Multiple expert agents may
+            # Reload only after acquiring the lock. Multiple concurrent runs may
             # complete independent ready lanes concurrently; a pre-lock read
             # would let the last writer silently discard the other completion.
             state = load_state(args.state, registry=None)

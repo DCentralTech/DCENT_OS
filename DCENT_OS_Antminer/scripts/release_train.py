@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DCENTOS_DIR = os.path.dirname(SCRIPT_DIR)
+sys.path.insert(0, SCRIPT_DIR)
 
 # ---------------------------------------------------------------------------
 # Target table
@@ -66,13 +67,19 @@ class TrainTarget:
     producer: Optional[str] = None
 
 
+def cv_service_candidates() -> list[dict]:
+    """Collect preview-only packaging entries independently of admitted train drops."""
+    from release_producer import cv_service_candidates as registered_candidates
+    return registered_candidates()
+
+
 def _producer_targets() -> List[TrainTarget]:
     from release_producer import list_producers, MISSING_PRODUCERS
     # Presentation names retain Toolbox guide compatibility. All build facts
     # and exact board identities come from the canonical producer table.
     names = {"am2-s17p": "s17-s17pro", "am2-s17plus": "s17plus",
              "am2-t17": "t17", "am2-t17plus": "t17plus"}
-    names.update({"am1-" + model: model for model in ("s9i", "s9j", "s9se", "s9k", "s15", "t15")})
+    names.update({"am1-" + model: model for model in ("s9i", "s9j", "s9se", "s9k", "t9plus", "s15", "t15")})
     def _producer_notes(row) -> str:
         if row.install_route == ROUTE_OPERATOR_STAGED:
             return ("Signed runtime package only; no supported persistent or media installation route.")
@@ -105,14 +112,6 @@ def _producer_targets() -> List[TrainTarget]:
         lane_kind="missing_producer", lane_command=(), expected_artifact="",
         install_route=ROUTE_PENDING, reproducible=False, blocked_reason=reason,
     ) for board, reason in MISSING_PRODUCERS.items())
-    # Retain the distinct historical row for catalog compatibility. It is
-    # explicitly excluded from Beta drops and cannot mint a producer result.
-    targets.append(TrainTarget(
-        name="am3-s19kpro", drops=(), board_target="am3-s19kpro",
-        policy_target="am3-s19kpro", lane_kind="unsupported", lane_command=(),
-        expected_artifact="", install_route=ROUTE_OPERATOR_STAGED, reproducible=False,
-        blocked_reason="registered board is Unsupported and has no admitted work engine.",
-    ))
     return targets
 
 
@@ -127,7 +126,11 @@ BOARD_DESC_RELPATH = os.path.join(
 )
 
 _CONSTRUCTOR_RE = re.compile(
-    r"pub const fn (\w+)\(\) -> Self \{\s*Self \{(.*?)\n        \}\n    \}", re.S
+    r"pub const fn (\w+)\(\) -> Self \{\s*Self \{(.*?)\n[ \t]*\}\n[ \t]*\}", re.S
+)
+_HYDRO_PROMOTED_RE = re.compile(
+    r'pub const fn (\w+)\(\) -> Self \{\s*Self::am2_zynq_hydro_promoted\(\s*"([^"]+)"',
+    re.S,
 )
 _BOARD_TARGET_RE = re.compile(r'board_target:\s*"([^"]+)"')
 _ADMISSION_RE = re.compile(r"release_channel:\s*ReleaseChannel::(\w+)")
@@ -154,6 +157,11 @@ def parse_install_admissions(source: str) -> Dict[str, str]:
             if board.group(1) in table:
                 raise TrainError(f"duplicate board target {board.group(1)}")
             table[board.group(1)] = admission.group(1)
+    for match in _HYDRO_PROMOTED_RE.finditer(source):
+        board_name = match.group(2)
+        if board_name in table:
+            raise TrainError(f"duplicate board target {board_name}")
+        table[board_name] = "Beta"
     if not table:
         raise TrainError("no BoardDesc constructors parsed from board_desc.rs")
     return table
@@ -172,6 +180,20 @@ def canonical_board_target(spelling: str, aliases: Dict[str, str]) -> str:
 
 
 def load_admissions(dcentos_dir: str = DCENTOS_DIR) -> Dict[str, str]:
+    policy_path = os.path.join(dcentos_dir, "docs/architecture/board_runtime_policy.json")
+    if os.path.isfile(policy_path):
+        try:
+            from provision_runtime_policy import load_policy
+        except ImportError:
+            load_policy = None
+        if load_policy is not None:
+            labels = {"beta": "Beta", "stable": "Stable", "unsupported": "Unsupported",
+                      "experimental": "Experimental", "lab-preview": "LabPreview"}
+            try:
+                rows = load_policy(Path(policy_path))
+            except (OSError, ValueError) as error:
+                raise TrainError("invalid resolved BoardDesc policy: " + str(error)) from error
+            return {board: labels[row["release_channel"]] for board, row in rows.items()}
     path = os.path.join(dcentos_dir, BOARD_DESC_RELPATH)
     with open(path, "r", encoding="utf-8") as handle:
         return parse_install_admissions(handle.read())
@@ -185,11 +207,15 @@ def load_aliases(dcentos_dir: str = DCENTOS_DIR) -> Dict[str, str]:
 
 def first_install_supported(board_target: str) -> bool:
     with open(os.path.join(DCENTOS_DIR, BOARD_DESC_RELPATH), encoding="utf-8") as handle:
-        for constructor in _CONSTRUCTOR_RE.finditer(handle.read()):
-            body = constructor.group(2)
-            board = _BOARD_TARGET_RE.search(body)
-            if board and board.group(1) == board_target:
-                return bool(re.search(r"first_install_supported:\s*true\b", body))
+        text = handle.read()
+    for constructor in _CONSTRUCTOR_RE.finditer(text):
+        body = constructor.group(2)
+        board = _BOARD_TARGET_RE.search(body)
+        if board and board.group(1) == board_target:
+            return bool(re.search(r"first_install_supported:\s*true\b", body))
+    for hydro in _HYDRO_PROMOTED_RE.finditer(text):
+        if hydro.group(2) == board_target:
+            return True
     return False
 
 
@@ -206,7 +232,6 @@ def workspace_version() -> str:
 # Historical capsule naming (current build facts are in release_producer.py)
 # ---------------------------------------------------------------------------
 
-sys.path.insert(0, SCRIPT_DIR)
 import release_capsule_target_policy as capsule_policy  # noqa: E402
 
 
@@ -249,7 +274,7 @@ class PlannedTarget:
         return bool(self.issues)
 
 
-def plan_target(target: TrainTarget, admissions: Dict[str, str]) -> PlannedTarget:
+def plan_target(target: TrainTarget, admissions: Dict[str, str], *, engineering: bool = False) -> PlannedTarget:
     ring = admissions.get(target.board_target)
     issues: List[str] = []
     if ring is None:
@@ -259,7 +284,8 @@ def plan_target(target: TrainTarget, admissions: Dict[str, str]) -> PlannedTarge
         ring = "Unknown"
 
     if target.install_route in (ROUTE_FIRST_INSTALL, ROUTE_SD_TRIAL, ROUTE_SELF_UPDATE):
-        if ring not in PUBLISHABLE_RINGS:
+        trial_sd = target.install_route == ROUTE_SD_TRIAL and ring in ("Experimental", "LabPreview")
+        if not engineering and ring not in PUBLISHABLE_RINGS and not trial_sd:
             issues.append(f"publish route requires Beta/Stable release channel, found {ring}")
         if target.install_route == ROUTE_FIRST_INSTALL and not first_install_supported(target.board_target):
             issues.append("first-install route requires BoardDesc.first_install_supported")
@@ -443,7 +469,7 @@ def run_lane(
         "board_target": target.board_target,
         "ring": planned.ring,
         "install_route": target.install_route,
-        "channel": planned.ring.lower(),
+        "channel": ("lab-preview" if planned.ring == "LabPreview" else planned.ring.lower()),
         "version": workspace_version(),
         "blocked_reason": target.blocked_reason,
         "status": None,
@@ -1126,14 +1152,34 @@ def scan_result_fund_link(document: Dict, root: str) -> Tuple[bool, str]:
     return False, "not found in authenticated result members"
 
 
-def stage_publish(result: Dict, publish_root: str, staging_root: str) -> Dict:
-    """Stage verified bytes under an immutable content-addressed directory."""
-    del staging_root
+def stage_publish(result: Dict, publish_root: str, staging_root: str, sbom: bool = False,
+                  require_compliance: bool = False) -> Dict:
+    """Stage verified bytes under an immutable content-addressed directory.
+
+    With ``sbom=True`` the SBOM lane (release_sbom.stage_sbom_pair) derives and
+    signs two SBOM formats + signatures for the primary artifact AFTER the
+    publication and fund-link gates and BEFORE the ``set_digest`` computation:
+    they become ordinary members, the content address names the complete set,
+    and ``_staged_bytes_match`` treats them exactly like capsule members. The
+    lane is re-derived by every endgame pass — no segment state, no seal
+    change, deterministic bytes (E5 design §1).
+
+    For v0.11.0+ releases (or ``require_compliance=True``), RG-26 compliance is
+    mandatory: ``sbom=False`` and inventory-only producer output without
+    corresponding source or an approved written offer are refused fail-closed.
+    """
     if result["status"] != "built" or not result.get("artifact"):
         return {"staged": False, "reason": result["status"]}
     source = os.path.join(DCENTOS_DIR, result["artifact"]["path"])
+    enforce_rg26 = require_compliance or str(result.get("version", "")).startswith("0.11.")
     try:
-        verify_publication(result, source)
+        verify_publication(result, source, require_compliance=enforce_rg26)
+        if enforce_rg26 and not sbom:
+            primary_name = Path(result["producer_result"]["files"]["primary"]["path"]).name
+            raise TrainError(
+                f"RG-26[{primary_name}]: signed SPDX and CycloneDX SBOMs are mandatory "
+                "for 0.11.0 publication (--sbom off refused)"
+            )
         # BM1391 evidence-gate lanes: run_lane recorded the full native-media
         # validation for this same in-process result, and every native lane is
         # independently re-verified by verify_result/verify_publication — so
@@ -1151,55 +1197,72 @@ def stage_publish(result: Dict, publish_root: str, staging_root: str) -> Dict:
         fund_ok, _ = scan_result_fund_link(document, result["producer_output_root"])
         if not fund_ok:
             raise TrainError("fund-link gate failed")
-        members = sorted(({"name": Path(record["path"]).name, "size": record["size"], "sha256": record["sha256"]}
-                          for record in [*document["files"].values(), *document["ancillary"]]), key=lambda record: record["name"])
-        set_digest = hashlib.sha256(json.dumps(members, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        destination = Path(publish_root) / result["channel"] / result["board_target"] / set_digest
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        records = [*document["files"].values(), *document["ancillary"]]
-        copied_names = set()
-        for record in records:
-            name = Path(record["path"]).name
-            if name.casefold() in copied_names:
-                raise TrainError("publication basename collision")
-            copied_names.add(name.casefold())
-        if destination.is_dir():
-            # A previous segment (or an interrupted endgame or staging copy)
-            # already staged this content address. The address is derived
-            # from the verified member set, so a complete directory is
-            # re-verified in place and reused; anything else (partial copy
-            # from a crash, tampered or unexpected members) is discarded and
-            # regenerated from the still-verified capsule originals — the
-            # staged tree is derived output, never evidence.
-            def _staged_bytes_match() -> bool:
-                staged_names = {entry for entry in os.listdir(destination)}
-                if staged_names != {Path(record["path"]).name for record in records}:
-                    return False
-                return all((destination / Path(record["path"]).name).is_file()
-                           and (destination / Path(record["path"]).name).stat().st_size == record["size"]
-                           and sha256_file(str(destination / Path(record["path"]).name)) == record["sha256"]
-                           for record in records)
-            if not _staged_bytes_match():
-                shutil.rmtree(destination)
-        if not destination.exists():
-            destination.mkdir()  # no replacement of a verified content address
+        sbom_records: List[Dict] = []
+        sbom_sources: Dict[str, str] = {}
+        sbom_work = ""
+        if sbom:
+            key = os.environ.get("DCENT_RELEASE_SIGNING_KEY")
+            pubkey = os.environ.get("DCENT_RELEASE_PUBKEY_FILE")
+            if not key or not pubkey:
+                raise TrainError("the SBOM lane rides the release signing lane")
+            import release_sbom
+            sbom_records, sbom_sources, sbom_work = release_sbom.stage_sbom_pair(
+                result, key, pubkey, staging_root)
+        try:
+            members = sorted(({"name": Path(record["path"]).name, "size": record["size"], "sha256": record["sha256"]}
+                              for record in [*document["files"].values(), *document["ancillary"], *sbom_records]),
+                             key=lambda record: record["name"])
+            set_digest = hashlib.sha256(json.dumps(members, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            destination = Path(publish_root) / result["channel"] / result["board_target"] / set_digest
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            records = [*document["files"].values(), *document["ancillary"], *sbom_records]
+            copied_names = set()
             for record in records:
                 name = Path(record["path"]).name
-                original = Path(result["producer_output_root"]).joinpath(*record["path"].split("/"))
-                copied = destination / name
-                with original.open("rb") as incoming, copied.open("xb") as outgoing:
-                    shutil.copyfileobj(incoming, outgoing, 1024**2)
-                if copied.stat().st_size != record["size"] or sha256_file(str(copied)) != record["sha256"]:
-                    raise TrainError("publication copy differs from verified result")
-        primary = destination / Path(source).name
-        return {"staged": True, "path": os.path.relpath(primary, DCENTOS_DIR),
-                "files": [{**record, "path": os.path.relpath(destination / Path(record["path"]).name, publish_root).replace(os.sep, "/")}
-                          for record in records]}
+                if name.casefold() in copied_names:
+                    raise TrainError("publication basename collision")
+                copied_names.add(name.casefold())
+            if destination.is_dir():
+                # A previous segment (or an interrupted endgame or staging copy)
+                # already staged this content address. The address is derived
+                # from the verified member set, so a complete directory is
+                # re-verified in place and reused; anything else (partial copy
+                # from a crash, tampered or unexpected members) is discarded and
+                # regenerated from the still-verified capsule originals — the
+                # staged tree is derived output, never evidence.
+                def _staged_bytes_match() -> bool:
+                    staged_names = {entry for entry in os.listdir(destination)}
+                    if staged_names != {Path(record["path"]).name for record in records}:
+                        return False
+                    return all((destination / Path(record["path"]).name).is_file()
+                               and (destination / Path(record["path"]).name).stat().st_size == record["size"]
+                               and sha256_file(str(destination / Path(record["path"]).name)) == record["sha256"]
+                               for record in records)
+                if not _staged_bytes_match():
+                    shutil.rmtree(destination)
+            if not destination.exists():
+                destination.mkdir()  # no replacement of a verified content address
+                for record in records:
+                    name = Path(record["path"]).name
+                    original = (Path(sbom_sources[name]) if name in sbom_sources
+                                else Path(result["producer_output_root"]).joinpath(*record["path"].split("/")))
+                    copied = destination / name
+                    with original.open("rb") as incoming, copied.open("xb") as outgoing:
+                        shutil.copyfileobj(incoming, outgoing, 1024**2)
+                    if copied.stat().st_size != record["size"] or sha256_file(str(copied)) != record["sha256"]:
+                        raise TrainError("publication copy differs from verified result")
+            primary = destination / Path(source).name
+            return {"staged": True, "path": os.path.relpath(primary, DCENTOS_DIR),
+                    "files": [{**record, "path": os.path.relpath(destination / Path(record["path"]).name, publish_root).replace(os.sep, "/")}
+                              for record in records]}
+        finally:
+            if sbom_work:
+                shutil.rmtree(sbom_work, ignore_errors=True)
     except (ValueError, OSError, TrainError) as error:
         return {"staged": False, "reason": "signed publication gate: " + str(error)}
 
 
-def verify_publication(result: Dict, source: str) -> None:
+def verify_publication(result: Dict, source: str, *, require_compliance: bool = False) -> None:
     from release_producer import get_producer, verify_result
     document = result.get("producer_result")
     if not isinstance(document, dict):
@@ -1212,7 +1275,7 @@ def verify_publication(result: Dict, source: str) -> None:
         raise ValueError("trusted release public key is required")
     verify_result(document, Path(result["producer_output_root"]), row,
                   result["source_commit"], result["version"], result["channel"],
-                  Path(key), result["hardware_recipe"])
+                  Path(key), result["hardware_recipe"], require_compliance=require_compliance)
     primary = document["files"]["primary"]
     expected_path = Path(result["producer_output_root"]).joinpath(*primary["path"].split("/"))
     if os.path.abspath(source) != os.path.abspath(expected_path) or result["artifact"] != {
@@ -1299,11 +1362,56 @@ def complete_selected_beta(targets: List[TrainTarget], results: List[Dict], *, r
     return True
 
 
+def _verify_required_publish_members(result: Dict, *, require_sbom: bool) -> None:
+    """Refuse manifest signing if any producer or compliance member was omitted."""
+    document = result["producer_result"]
+    primary_name = Path(document["files"]["primary"]["path"]).name
+    published_by_name = {Path(rec["path"]).name: rec for rec in result["publish"]["files"]}
+    if len(published_by_name) != len(result["publish"]["files"]):
+        raise TrainError(f"{primary_name}: duplicate staged publish record basename")
+    required_producer = [*document["files"].values(), *document["ancillary"]]
+    for rec in required_producer:
+        name = Path(rec["path"]).name
+        staged = published_by_name.get(name)
+        if staged is None:
+            raise TrainError(f"RG-26[{primary_name}]: required producer/compliance member omitted from publish.files: {name}")
+        if staged["size"] != rec["size"] or staged["sha256"] != rec["sha256"]:
+            raise TrainError(f"RG-26[{primary_name}]: staged member differs from authenticated producer record: {name}")
+    sbom_names = {
+        primary_name + ".sbom.cyclonedx.json",
+        primary_name + ".sbom.cyclonedx.json.sig",
+        primary_name + ".sbom.spdx.json",
+        primary_name + ".sbom.spdx.json.sig",
+    }
+    has_any_sbom = any(name in published_by_name for name in sbom_names)
+    if require_sbom or has_any_sbom:
+        missing_sbom = sorted(sbom_names - set(published_by_name))
+        if missing_sbom:
+            raise TrainError(
+                f"RG-26[{primary_name}]: required SBOM compliance member(s) omitted from publish.files: "
+                + ", ".join(missing_sbom)
+            )
+
+
 def write_manifest(manifest_path: str, drop: int, results: List[Dict], git_head: str,
                    *, targets: List[TrainTarget], base_url: str, publish_root: str) -> str:
     from urllib.parse import urlsplit, quote
     import runtime_image_manifest as runtime
     from release_producer import file_record
+    if drop == 2:
+        from release_drop2 import write_candidate
+        if any(not isinstance(r.get("producer_result"), dict) or r.get("profile") == "dcentos-unsigned-prepare/v1"
+               for r in results):
+            raise TrainError("unsigned prepare output cannot enter manifest signing")
+        expected = {t.name: (t.board_target, t.producer) for t in targets}
+        actual = {r["name"]: (r["board_target"], r["producer_result"]["producer"]) for r in results}
+        if not expected or expected != actual or len(actual) != len(results) or any(
+                r["status"] != "built" or r["publish"].get("staged") is not True
+                or r["fund_link"].get("ok") is not True for r in results):
+            raise TrainError("Drop-2 requires a complete, reproducible staged producer selection")
+        for r in results:
+            _verify_required_publish_members(r, require_sbom=True)
+        return write_candidate(Path(manifest_path), results, git_head, base_url, Path(publish_root))
     if not complete_selected_beta(targets, results):
         raise TrainError("cannot sign an incomplete selected Beta drop")
     expected_beta = {board for board, channel in load_admissions().items() if channel == "Beta"}
@@ -1323,16 +1431,26 @@ def write_manifest(manifest_path: str, drop: int, results: List[Dict], git_head:
     for result in results:
         if result["source_commit"] != git_head:
             raise TrainError("drop results do not share the selected source commit")
-        verify_publication(result, os.path.join(DCENTOS_DIR, result["artifact"]["path"]))
+        enforce_rg26 = str(result.get("version", "")).startswith("0.11.")
+        verify_publication(result, os.path.join(DCENTOS_DIR, result["artifact"]["path"]),
+                           require_compliance=enforce_rg26)
+        _verify_required_publish_members(result, require_sbom=enforce_rg26)
         files = []
         for record in result["publish"]["files"]:
             if file_record(Path(publish_root), record["path"]) != record:
                 raise TrainError("staged file changed before drop signing")
             files.append({**record, "url": base_url.rstrip("/") + "/" + quote(record["path"], safe="/")})
+        packaged_mode = result["producer_result"].get("install_mode")
+        if not packaged_mode:
+            raise TrainError(
+                f"{result['board_target']}: producer result predates the install_mode "
+                "identity (A3a) — rebuild the package with the current capsule driver"
+            )
         rows.append({"producer": result["producer_result"]["producer"],
                      "board_target": result["board_target"], "release_channel": result["channel"],
                      "version": result["version"], "source_commit": result["source_commit"],
                      "hardware_recipe": result["hardware_recipe"], "install_route": result["install_route"],
+                     "install_mode": packaged_mode,
                      "reproducibility": result["reproducibility"], "files": files})
     manifest = {"manifest_profile": "dcentos-release-train-drop-manifest/v2",
                 "drop": drop, "source_commit": git_head, "release_channel": "beta",
@@ -1372,7 +1490,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     hard = 0
     blocked = 0
     for target in targets:
-        planned = plan_target(target, admissions)
+        planned = plan_target(target, admissions, engineering=args.drop == 2)
         state = "OK"
         if planned.hard_violation:
             state = "VIOLATION"
@@ -1395,18 +1513,124 @@ def cmd_plan(args: argparse.Namespace) -> int:
             except capsule_policy.TargetPolicyError as error:
                 print(f"      !! capsule name invalid: {error}")
                 hard += 1
-    eligible = [target for target in targets if admissions.get(target.board_target) in PUBLISHABLE_RINGS]
+    eligible = (targets if args.drop == 2 else
+                [target for target in targets if admissions.get(target.board_target) in PUBLISHABLE_RINGS])
     producers = [target for target in eligible if target.lane_command and not target.blocked_reason]
+    # Advisory (C9-F2): show what the pre-sign endgame gate would refuse.
+    # Plan stays non-fatal on divergence — the endgame is the authoritative
+    # enforcement point, and open divergences are operator adjudications.
+    import check_feed_matrix_divergence
+    findings = check_feed_matrix_divergence.divergences(
+        [{"board_target": target.board_target, "install_route": target.install_route}
+         for target in eligible],
+        load_toolbox_policy())
+    for finding in findings:
+        print(f"      divergence: {finding.line()}")
+    if findings:
+        boards = sorted({finding.board_target for finding in findings})
+        print(f"WARNING: {len(boards)} board(s) advertise routes the canonical "
+              f"enablement matrix refutes; the endgame pre-sign gate will "
+              f"refuse this drop until they are adjudicated: {', '.join(boards)}")
+    if args.drop == 2:
+        print(f"Engineering inventory: {len(targets)} rows, {len(producers)} declared producers, {hard} hard violations.")
+        print("Qualified Beta tuples: 0 in this source-only plan. Each origin, route and SHA needs its own capstone.")
+        print("WP-33 builds twice at F. WP-33s signs the authenticated outputs. Updates use Toolbox offline.")
+        print("A7: every image mines once a pool is set. Crash-cut gaps require device, revision, route and image consent.")
+        print("F moves until the mandatory A7 and B-stream mining receipts are present.")
+        return 1 if hard else 0
     print(f"plan: {len(targets)} targets, {blocked} blocked, {hard} hard violations; "
           f"{len(eligible)} publishable channel rows, {len(producers)} declared producers")
     return 1 if hard else 0
 
 
+def cmd_drop2(args: argparse.Namespace) -> int:
+    from release_drop2 import DOWNLOAD, VERSION, drop1_key, signing_key, match_signer, verify_ota
+    from release_producer import get_producer, regular_path
+    if (args.debug_subset or args.skip or args.target or args.stop_after_lanes is not None
+            or args.minimum_version or args.channel_base_url or args.sbom == "off"
+            or args.base_url not in (None, DOWNLOAD)):
+        raise TrainError("Drop-2 requires the complete offline selection and signed SBOMs")
+    if not args.sign:
+        print("BLOCKED: W1-D22 requires an explicit --prepare with a frozen WP-33 selection.", file=sys.stderr)
+        return 77
+    if not args.resume or not args.freeze or args.freeze != _git_head() or workspace_version() != VERSION:
+        raise TrainError("signing requires a sealed run and the exact 0.11.0 freeze checkout")
+    if subprocess.check_output(["git", "status", "--porcelain", "-uall"], cwd=DCENTOS_DIR).strip():
+        raise TrainError("signing requires a clean freeze checkout")
+    if any(os.environ.get(k, "0") != "0" for k in ("DCENT_ALLOW_UNSIGNED_SYSUPGRADE", "DCENT_DEV_IMAGE")):
+        raise TrainError("release signing refuses unsigned/lab overrides")
+    from release_preparation import private_dir
+    run = private_dir(Path(args.resume).absolute())
+    key = signing_key(run)
+    pubkey = Path(os.environ.get("DCENT_RELEASE_PUBKEY_FILE", ""))
+    drop1_key(pubkey, os.environ.get("DROP1_PEM"), run)
+    match_signer(key, pubkey)
+    state = load_segment_state(str(run))
+    if (state.get("drop") != 2 or state.get("debug") is not False or state.get("git_head") != args.freeze
+            or not re.fullmatch(r"[0-9]{8}", str(state.get("drop_date")))):
+        raise TrainError("sealed run identity differs from Drop-2 freeze")
+    targets = drop_targets(2)
+    names = [t.name for t in targets]
+    sealed = load_segment_results(str(run))
+    if set(sealed) != set(names) or any(r["version"] != VERSION or r["source_commit"] != args.freeze
+                                        for r in sealed.values()):
+        raise TrainError("sealed inventory does not match the selected freeze")
+    results = [sealed[name] for name in names]
+    # The historical verifier still checks any declared signed pass-2 evidence.
+    # New sealed results omit that claim and carry the signed RG-07 finish proof.
+    verify_sealed_segment_results(sealed, str(run), None, names)
+    import check_feed_matrix_divergence
+    check_feed_matrix_divergence.assert_reconciled(results, load_toolbox_policy(), context="Drop-2 candidate")
+    # stage_publish signs SBOMs. Refuse a wrong inner policy before entering that session.
+    for result in results:
+        document = result["producer_result"]
+        producer = get_producer(document["producer"])
+        if producer.artifact_kind != "native-sd-image":
+            artifact = regular_path(Path(result["producer_output_root"]), document["files"]["primary"]["path"])
+            verify_ota(artifact, producer.board_target, document["install_mode"], args.freeze, pubkey,
+                       sd_payload=producer.artifact_kind == "sd-payload-tar")
+    if not all((args.selection, args.approvals, args.build_a, args.build_b)):
+        print("BLOCKED: the two retained unsigned builds and independent WP-33 selection and approval are required",
+              file=sys.stderr)
+        return 77
+    from release_preparation import bind_builds
+    from release_drop2 import finish_projection, signed_document
+    for result in results:
+        document = result["producer_result"]
+        name = document["producer"]
+        selection, _, _, binding = bind_builds(args.selection, args.approvals, args.freeze, name,
+                                               args.build_a / name, args.build_b / name)
+        record = next((r for r in document["ancillary"] if Path(r["path"]).name == "RG-07.json"), None)
+        if not record:
+            raise TrainError("signed producer result lacks RG-07")
+        proof = signed_document(regular_path(Path(result["producer_output_root"]), record["path"]), pubkey)
+        projected = finish_projection(proof, document, pubkey)
+        if projected["unsigned_prepare_sha256"] != binding or projected["builder_id"] != selection["builder_id"]:
+            raise TrainError("finish differs from the independent unsigned build selection")
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix=".verified-", dir=run) as staging:
+        for result in results:
+            result["publish"] = stage_publish(result, staging, staging, sbom=True)
+        receipt = run / f"MANIFEST_DROP2_{state['drop_date']}.json"
+        write_manifest(str(receipt), 2, results, args.freeze, targets=targets,
+                       base_url=DOWNLOAD, publish_root=staging)
+    print(f"Signed candidate assets in {run / 'assets'}")
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.drop == 2:
+        return cmd_drop2(args)
     import tempfile
     from release_host_tools import prepare_openssl_environment
     admissions = load_admissions()
     debug = getattr(args, "debug_subset", False)
+    # SBOM lane posture: explicit flag wins; otherwise default-ON for numbered
+    # drops and OFF for --debug-subset (debug lanes may carry incomplete
+    # ancillary evidence and must not fail on missing evidence pairs). Either
+    # way the lane is re-derived inside stage_publish — never sealed state —
+    # so a resumed endgame reproduces identical bytes (E5 design §1).
+    sbom_enabled = (getattr(args, "sbom", None) or ("off" if debug else "on")) == "on"
     resume_name = getattr(args, "resume", None)
     stop_after = getattr(args, "stop_after_lanes", None)
     if (resume_name or stop_after is not None) and debug:
@@ -1569,7 +1793,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     results = [outcomes[name] for name in planned_names if name in outcomes]
     deferred = [name for name in planned_names if name not in outcomes]
     for result in results:
-        result["publish"] = stage_publish(result, publish_root, scratch_root)
+        result["publish"] = stage_publish(result, publish_root, scratch_root, sbom=sbom_enabled)
         print(f"{result['name']}: status={result['status']} publish={result['publish'].get('staged', False)}")
     complete = complete_selected_beta(targets, results, require_repro=not debug or args.repro)
     # Diagnostic state is never presented or signed as a successful MANIFEST.
@@ -1603,6 +1827,18 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("ENDGAME_GATE_INCOMPLETE staged-failed: " + "; ".join(unstaged), file=sys.stderr)
         return 1
     if not debug:
+        # C9-F2 pre-sign gate: the routes this drop advertises must be
+        # admitted by the canonical enablement policy before any signing key
+        # is applied to the manifest or the channel feed. The adjudication
+        # authority is board_desc.rs (via the canonical matrix); the routes
+        # come from the producer table. A divergence here fails the endgame.
+        import check_feed_matrix_divergence
+        check_feed_matrix_divergence.assert_reconciled(
+            [{"board_target": result["board_target"],
+              "install_route": result["install_route"]} for result in results],
+            toolbox_policy,
+            context=f"drop {args.drop} endgame (pre-signing)",
+        )
         manifest_path = os.path.join(scratch_root, f"MANIFEST_DROP{args.drop}_{date}.json")
         write_manifest(manifest_path, args.drop, results, _git_head(), targets=targets,
                        base_url=base_url, publish_root=publish_root)
@@ -1639,6 +1875,7 @@ def cmd_admission(_args: argparse.Namespace) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--emit-toolbox-pins", action="store_true", help="emit authenticated 0.11.0 artifact pins")
     mode.add_argument("--plan", action="store_true", help="validate composition, build nothing")
     mode.add_argument("--run", action="store_true", help="execute the drop")
     mode.add_argument("--admission", action="store_true", help="dump parsed rings")
@@ -1660,17 +1897,52 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--base-url", help="HTTPS immutable release file base URL; defaults to DCENT_RELEASE_BASE_URL")
     parser.add_argument("--minimum-version", help="explicit oldest installed version eligible for this signed cumulative feed")
     parser.add_argument("--channel-base-url", help="explicit HTTPS base to compile for beta.json/stable.json; no ambient fallback")
+    parser.add_argument("--sbom", choices=("on", "off"), default=None,
+                        help="signed SBOM lane inside stage_publish: derive, sign and publish "
+                             "*.sbom.cyclonedx.json + *.sbom.spdx.json (+ .sig) as ordinary "
+                             "manifest members before the set_digest (default: on for numbered "
+                             "drops, off for --debug-subset)")
+    parser.add_argument("--sign", action="store_true", help="finish an authenticated Drop-2 run")
+    for name in ("selection", "approvals", "build-a", "build-b"):
+        parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--freeze", help="expected full binary commit F")
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--assets", type=Path)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.sign and not (args.run and args.drop == 2):
+            raise TrainError("--sign belongs to --run --drop 2")
+        if args.emit_toolbox_pins:
+            from release_drop2 import PUBLIC_KEY, json_bytes, load_pins
+            if not (args.manifest and args.assets and args.output):
+                raise TrainError("pin generation requires --manifest, --assets and --output")
+            freeze = args.freeze
+            if not freeze:
+                ml = os.environ.get("ML")
+                freeze = (Path(ml) / "FREEZE").read_text().strip() if ml else _git_head()
+            pins = load_pins(args.manifest, args.assets, args.assets / PUBLIC_KEY, freeze)
+            destination = args.output.resolve()
+            if destination.is_relative_to(args.assets.resolve()) or destination in (
+                    args.manifest.resolve(), Path(str(args.manifest) + ".sig").resolve()):
+                raise TrainError("pin output must be separate from signed inputs")
+            import tempfile
+            with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
+                temp = Path(scratch) / "pins.json"
+                temp.write_bytes(json_bytes(pins))
+                os.replace(temp, args.output)
+            return 0
         if args.plan:
             return cmd_plan(args)
         if args.run:
             return cmd_run(args)
         return cmd_admission(args)
-    except (TrainError, ValueError, OSError, subprocess.SubprocessError) as error:
+    except (TrainError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         print(f"ERROR: release train: {error}", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
+    # Drop helpers and producer readers import this module during a CLI run.
+    sys.modules.setdefault("release_train", sys.modules[__name__])
     raise SystemExit(main())

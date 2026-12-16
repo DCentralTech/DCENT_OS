@@ -2,15 +2,16 @@
 # Desk analog of the A126/Plus120 NoPic image configs. Hardware envelope values
 # mirror the reviewed am3-s19k runtime overlay; the admission identity is the
 # distinct S19k Pro NoPic image pair (am3-s19kpro / am3-aml-s19kpro).
-# Voltage is TAS5782M kernel-managed (NoPic) - no voltage_mv is claimed here.
+# Voltage is APW12/GPIO437-managed (NoPic; default 13900 mV envelope).
 [general]
 hostname = "dcentos-s19kpro"
 log_level = "info"
 
 [mining]
-enabled = false
+enabled = true
 model = "s19kpro"
 frequency_mhz = 670
+voltage_mv = 13900
 version_rolling = true
 passthrough = false
 suggest_difficulty = 8192

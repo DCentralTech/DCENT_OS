@@ -1,0 +1,39 @@
+--- a/pools.html
++++ b/pools.html
+@@ -322,12 +322,12 @@
+                 <div class="header-name">Avalon Device</div>
+                 <div class="header-separator"></div>
+                 <div class="header-status"></div>
+-                <div class="header-status-text">Normal</div>
++                <div class="header-status-text">Waiting for telemetry</div>
+             </div>
+             <div class="header-right">
+                 <div class="header-load-icon" onclick="updateDashboard()"></div>
+                 <div class="header-load-text">Latest reloaded</div>
+-                <div class="header-load-time">2024/08/21 23:55:55</div>
++                <div class="header-load-time">—</div>
+                 <div class="header-logout" onclick="logout()">
+                     <div class="header-logout-icon"></div>
+                     <div class="header-logout-text">Log Out</div>
+@@ -367,7 +367,10 @@
+                                 autocomplete="new-password" placeholder="password">
+                         </div>
+                     </div>
++                    <p role="status" id="pool-result" aria-live="polite"></p>
+                 </form>
++                <p>Nano 3S release testing uses offline simulation. Physical boot, mining and stock restoration remain unverified. Mining requires a usable pool job and confirmation that the safety checks have passed.</p>
++                <a href="https://d-central.tech/fund/">D-Central Fund</a>
+                 <button class="toggle-button" onclick="togglePools()">Expand</button>
+             </div>
+             <div class="pool-wraper-right">
+@@ -660,8 +663,8 @@
+                     .then(j => alert(j && j.reason ? j.reason : "Saving the pool configuration failed"))
+                     .catch(() => alert("Saving the pool configuration failed"));
+             }
+-            if (confirm("The pool configuration is saved. Restart the device now for the changes to take effect?"))
+-                reboot();
++            document.getElementById("pool-result").textContent =
++                "Pool settings saved. Waiting for usable work and confirmation from the safety controller.";
+         }).catch(() => alert("Saving the pool configuration failed"));
+         }
+     function updateDashboard() {

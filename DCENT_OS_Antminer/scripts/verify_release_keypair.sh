@@ -29,6 +29,11 @@ PUB="${2:?usage: verify_release_keypair.sh <priv.pem> <pub.pem> [expected_firmwa
 # proves the keypair MATCHES the shipped firmware — a mismatch means the firmware
 # cannot verify OTA updates signed with this key.
 EXPECT_HEX="${3:-}"
+# A2 (round-5 v2 revision): the optional full registry try-list
+# (current[,previous]) for the three-site agreement proof. Every listed
+# key must parse as 64 lowercase hex; the CURRENT (first) entry must equal
+# the keypair hex — the OTA-PUBLISH-DESIGN-V2 §2 law.
+EXPECT_TRY_LIST="${4:-}"
 
 command -v openssl >/dev/null 2>&1 || { echo "openssl is required" >&2; exit 2; }
 command -v od >/dev/null 2>&1 || { echo "od is required" >&2; exit 2; }
@@ -139,6 +144,24 @@ if openssl pkeyutl -verify -pubin -inkey "$PUB" -rawin -in "$TMP/tampered.bin" -
 fi
 
 # Optional: prove the keypair matches the hex ALREADY baked into a firmware build.
+if [ -n "$EXPECT_TRY_LIST" ]; then
+    # Every try-list entry must be exactly 64 lowercase hex chars; the
+    # list is bounded at 2; the FIRST entry (current) must be the keypair.
+    _list_count=$(printf '%s' "$EXPECT_TRY_LIST" | tr ',' '\n' | wc -l | tr -d ' ')
+    [ "$_list_count" -le 2 ] || fail "try list is bounded at 2 keys (found $_list_count)"
+    _first=1
+    for _entry in $(printf '%s' "$EXPECT_TRY_LIST" | tr ',' ' '); do
+        printf '%s' "$_entry" | grep -Eq '^[0-9a-f]{64}$' \
+            || fail "try-list entry is not 64 lowercase hex chars: $_entry"
+        if [ "$_first" = 1 ] && [ "$_entry" != "$GIVEN" ]; then
+            fail "try-list CURRENT key ($_entry) does not match the keypair hex ($GIVEN) — the firmware would reject updates signed by this key"
+        fi
+        _first=0
+    done
+    echo "CEREMONY PASS: three-site key agreement — the keypair is the registry's"
+    echo "               CURRENT key and every try-list entry parses:"
+    echo "  $EXPECT_TRY_LIST"
+fi
 if [ -n "$EXPECT_HEX" ]; then
     _exp=$(printf '%s' "$EXPECT_HEX" | tr 'A-Z' 'a-z' | tr -d ' \n')
     if [ "$_exp" != "$GIVEN" ]; then

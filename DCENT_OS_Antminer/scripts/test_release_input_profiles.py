@@ -13,7 +13,7 @@ import source_closure
 class InputProfilesTests(unittest.TestCase):
     def test_every_current_producer_has_an_explicit_complete_recipe(self):
         project = Path(__file__).resolve().parents[3]
-        for row in release_producer.list_producers():
+        for row in release_producer.list_producers(include_media=True):
             with self.subTest(producer=row.producer):
                 self.assertEqual(row.input_profile, row.build_target)
                 self.assertIn(row.build_target, source_closure.TARGET_BUILD_INPUTS)
@@ -93,10 +93,10 @@ class InputProfilesTests(unittest.TestCase):
                     held_assets.held_root(root, value)
 
     def test_input_mapping_cannot_escape_explicit_asset_root(self):
-        for path in ("../outside", "", "/outside", "", "D:/x"):
+        for path in ("../outside", "vendor-inputs/../outside", "/outside", "vendor-inputs//x", "D:/x"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 held_assets.input_location(Path("repo"), path, Path("held"))
-        self.assertEqual(held_assets.input_location(Path("repo"), "", Path("held")),
+        self.assertEqual(held_assets.input_location(Path("repo"), "vendor-inputs/extractions/x", Path("held")),
                          (Path("held"), "extractions/x"))
 
 

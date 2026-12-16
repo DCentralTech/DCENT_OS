@@ -152,17 +152,38 @@ class BlockingSourceGuards(unittest.TestCase):
     def test_cold_idle_proof_is_confined_to_cancelled_initial_owner(self):
         rust = PROJECT / "dcentrald/dcentrald/src"
         cold = (rust / "runtime/cold_activation.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
-        self.assertEqual(cold.count("Ok(ColdIdleCloseout { run })"), 1)
-        issuer = cold.split("async fn close_initial_idle(", 1)[1].split("pub(crate) fn eligible(", 1)[0]
+        # The API-retirement proof is move-only and has exactly one issuer.
+        # Both ordinary and native-media closeout consume it after shutdown;
+        # neither an exec failure nor a returned task can recreate authority.
+        self.assertEqual(cold.count("Ok(RetiredInitialIdleApi { _private: () })"), 1)
+        self.assertEqual(len(re.findall(r"\bRetiredInitialIdleApi\s*\{", cold)), 2)
+        self.assertEqual(cold.count("ColdIdleCloseout { run }"), 1)
+        self.assertIn("#[derive(Debug)]\npub(crate) struct RetiredInitialIdleApi", cold)
+        self.assertIn("pub(crate) struct RetiredInitialIdleApi {\n    _private: (),", cold)
+        issuer = cold.split("async fn retire_initial_idle_api(", 1)[1].split("fn close_initial_idle(", 1)[0]
         self.assertLess(issuer.index("shutdown.is_cancelled()"), issuer.index("api.0.abort()"))
         self.assertLess(issuer.index("api.1.abort()"), issuer.index("timeout_at(deadline, task)"))
-        self.assertLess(issuer.index("timeout_at(deadline, task)"), issuer.index("Ok(ColdIdleCloseout { run })"))
-        run = cold.split("pub(crate) async fn run(", 1)[1]
+        self.assertLess(issuer.index("timeout_at(deadline, task)"), issuer.index("Ok(RetiredInitialIdleApi { _private: () })"))
+        closeout = cold.split("fn close_initial_idle(", 1)[1].split("pub(crate) fn eligible(", 1)[0]
+        self.assertIn("_retired: RetiredInitialIdleApi", closeout)
+        run, owner = cold.split("pub(crate) async fn run(", 1)[1].split("pub(crate) async fn run_initial_idle_owner(", 1)
         self.assertEqual(run.count("capture_software_closeout_run("), 1)
-        self.assertEqual(run.count("close_initial_idle("), 2)
-        exec_failure = run.split("let error = replace_current_process(&arguments);", 1)[1]
+        self.assertIn("run_initial_idle_owner(config, board_target, shutdown, None).await?", run)
+        self.assertIn("Ok(close_initial_idle(software_closeout_run, retired))", run)
+        self.assertEqual(owner.count("retire_initial_idle_api("), 2)
+        self.assertNotIn("close_initial_idle(", owner)
+        self.assertLess(owner.index("context.before_activation().await?"), owner.index("attempt_under_config_fence("))
+        self.assertLess(owner.index("attempt_under_config_fence("), owner.index("context.cancel_unexecuted_activation().await?"))
+        exec_failure = owner.split("ActivationOutcome::ExecRefused(error) => error,", 1)[1]
         self.assertNotIn("close_initial_idle(", exec_failure)
+        self.assertNotIn("retire_initial_idle_api(", exec_failure)
         self.assertNotIn("publish_", exec_failure)
+        native = (rust / "runtime/native_s19j_sd_idle.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+        self.assertIn("_retired: super::cold_activation::RetiredInitialIdleApi", native)
+        self.assertIn('"activation handoff cannot publish child-never-started closeout"', native)
+        self.assertNotIn("RetiredInitialIdleApi {", native)
+        native_run = native.split("pub(crate) async fn run(", 1)[1].split("pub(crate) async fn consumer_context(", 1)[0]
+        self.assertLess(native_run.index("run_initial_idle_owner("), native_run.index("admission.publish(retired).await"))
         main = (rust / "main.rs").read_text(encoding="utf-8")
         parking = main.split("async fn enter_management_only_idle(", 1)[1].split("/// F1", 1)[0]
         self.assertNotIn("publish_", parking)

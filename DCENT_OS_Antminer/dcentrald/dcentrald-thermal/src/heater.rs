@@ -42,6 +42,41 @@ pub enum TempSource {
     /// User manually sets a room temp value via API/dashboard.
     /// Useful when no sensor is available but user knows approximate room temp.
     UserInput,
+
+    /// Zero-external-sensor fallback for Amlogic/C78 units: estimates ambient
+    /// room temperature from `coldest_hashboard_sensor + calibrated_offset_c`.
+    /// Always explicitly labeled as an estimated fallback so operators never
+    /// confuse it with a calibrated external XPack/HA probe.
+    HashboardFallback {
+        calibrated_offset_c: f32,
+        platform_label: String,
+    },
+}
+
+/// Clear provenance label for zero-external-sensor hashboard room fallback.
+pub const HASHBOARD_FALLBACK_SOURCE_LABEL: &str =
+    "estimated_hashboard_fallback:coldest_hashboard_sensor+calibrated_offset";
+/// Bounded calibration offset magnitude (°C) for hashboard fallback estimation.
+pub const HASHBOARD_FALLBACK_OFFSET_LIMIT_C: f32 = 25.0;
+
+/// Room-temperature observation with explicit provenance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeaterRoomTempReading {
+    pub temp_c: f32,
+    pub estimated: bool,
+    pub source_label: &'static str,
+}
+
+/// True for Amlogic and C78 (BeagleBone) targets where zero-external-sensor
+/// room heater fallback (`coldest_hashboard_sensor + calibrated_offset`) is
+/// enabled when no external probe is paired.
+pub fn supports_hashboard_room_fallback(platform_target: &str) -> bool {
+    let target = platform_target.trim().to_ascii_lowercase();
+    target.starts_with("am3-")
+        || target.contains("amlogic")
+        || target.contains("aml")
+        || target.contains("c78")
+        || target.contains("beaglebone")
 }
 
 /// Night mode configuration for space heater mode.
@@ -138,6 +173,51 @@ impl HeaterController {
     /// Update room temperature from sensor/user input.
     pub fn update_room_temp(&mut self, temp_c: f32) {
         self.room_temp_c = temp_c.is_finite().then_some(temp_c);
+    }
+
+    /// Zero-external-sensor room heater fallback for Amlogic/C78 platforms:
+    /// computes `coldest_hashboard_sensor + calibrated_offset` (clamped to
+    /// `±25°C`), clearly labeled as an estimated fallback. Never overrides an
+    /// active external `TempSource::Sensor` or `TempSource::HomeAssistant`
+    /// pairing.
+    pub fn update_room_temp_from_hashboard_fallback(
+        &mut self,
+        board_temps_c: &[f32],
+        calibrated_offset_c: f32,
+        platform_target: &str,
+    ) -> Option<HeaterRoomTempReading> {
+        if matches!(
+            self.temp_source,
+            TempSource::Sensor { .. } | TempSource::HomeAssistant { .. }
+        ) {
+            return None;
+        }
+        if !supports_hashboard_room_fallback(platform_target) || !calibrated_offset_c.is_finite() {
+            return None;
+        }
+        let coldest = board_temps_c
+            .iter()
+            .copied()
+            .filter(|t| t.is_finite() && (-40.0..=125.0).contains(t))
+            .fold(None::<f32>, |acc, t| Some(acc.map_or(t, |cur| cur.min(t))))?;
+        let offset = calibrated_offset_c.clamp(
+            -HASHBOARD_FALLBACK_OFFSET_LIMIT_C,
+            HASHBOARD_FALLBACK_OFFSET_LIMIT_C,
+        );
+        let estimated_c = coldest + offset;
+        if !estimated_c.is_finite() {
+            return None;
+        }
+        self.temp_source = TempSource::HashboardFallback {
+            calibrated_offset_c: offset,
+            platform_label: platform_target.trim().to_string(),
+        };
+        self.room_temp_c = Some(estimated_c);
+        Some(HeaterRoomTempReading {
+            temp_c: estimated_c,
+            estimated: true,
+            source_label: HASHBOARD_FALLBACK_SOURCE_LABEL,
+        })
     }
 
     /// Update measured power consumption.
@@ -331,5 +411,33 @@ mod tests {
             HeaterController::night_adjusted_watts(1_000, true, 40),
             dcentrald_common::night_power::night_adjusted_watts(1_000, true, 40)
         );
+    }
+
+    #[test]
+    fn hashboard_fallback_unlocks_amlogic_and_c78_with_clear_estimated_label() {
+        let mut heater = HeaterController::new(900);
+        let reading = heater
+            .update_room_temp_from_hashboard_fallback(&[42.0, 36.5, 48.0], -14.5, "am3-s19jpro-aml")
+            .expect("Amlogic target should admit zero-sensor fallback");
+        assert!(reading.estimated);
+        assert_eq!(reading.source_label, HASHBOARD_FALLBACK_SOURCE_LABEL);
+        assert!((reading.temp_c - 22.0).abs() < 1e-4);
+        assert_eq!(heater.room_temp_c, Some(22.0));
+
+        // C78 BeagleBone target is also admitted.
+        let mut c78 = HeaterController::new(900);
+        let c78_reading = c78
+            .update_room_temp_from_hashboard_fallback(&[39.0, 41.0], -16.0, "am3-bb-s19jpro")
+            .expect("C78 target should admit zero-sensor fallback");
+        assert!((c78_reading.temp_c - 23.0).abs() < 1e-4);
+
+        // External sensor pairing is never overridden by fallback.
+        let mut paired = HeaterController::new(900);
+        paired.temp_source = TempSource::HomeAssistant {
+            entity_id: "sensor.living_room_temp".to_string(),
+        };
+        assert!(paired
+            .update_room_temp_from_hashboard_fallback(&[35.0], -10.0, "am3-s19jpro-aml")
+            .is_none());
     }
 }

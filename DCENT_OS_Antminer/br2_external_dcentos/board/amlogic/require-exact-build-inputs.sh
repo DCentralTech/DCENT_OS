@@ -117,6 +117,19 @@ dcent_require_exact_amlogic_build_inputs() {
     dcent_amlogic_require_regular_file \
         "${DCENT_AM3_AML_FW_INFO:-}" "Amlogic fw-info identity input" || return 1
 
+    # Issue #7: this public NAND identity uses the same boot pair as the
+    # internal S19j Pro donor. Its own exact fw-info pin applies to this one
+    # target. A same-length edited or cross-model identity still fails below.
+    if [ "$dcent_build_target" = am3-s19jpro-aml ]; then
+        dcent_fw_info_size=$(stat -c%s "$DCENT_AM3_AML_FW_INFO") || return 1
+        if [ "$dcent_fw_info_size" = 299 ]; then
+            dcent_expected_fw_info_sha256=2fe5f1330c4da9f7a0dde7d76376f08944b085fdaed0af9ae89bcb6301bbf30f
+            dcent_expected_fw_info_size=299
+            dcent_expected_build_name=vnishgroup
+            dcent_expected_fw_version=1.2.6
+        fi
+    fi
+
     dcent_amlogic_require_digest \
         "$DCENT_AM3_AML_KERNEL" 14960648 \
         d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6 \
@@ -134,7 +147,7 @@ dcent_require_exact_amlogic_build_inputs() {
     : "${dcent_expected_build_name:=vnishfarm}"
     : "${dcent_expected_fw_version:=1.2.6-rc5}"
     python3 - "$DCENT_AM3_AML_FW_INFO" "$dcent_expected_model" \
-        "$dcent_expected_build_name" "$dcent_expected_fw_version" <<'PY'
+        "$dcent_expected_build_name" "$dcent_expected_fw_version" <<'PY' || return 1
 import json
 import pathlib
 import sys

@@ -206,8 +206,7 @@ export function Sv2StatusCard() {
           lineHeight: 1.5,
           marginTop: 6,
         }}>
-          Stratum V1 only. Connect to an SV2-capable pool to
-          enable encrypted, low-latency mining with job negotiation.
+          The current pool session uses Stratum V1.
         </div>
       )}
     </div>

@@ -58,7 +58,7 @@
       "id": "s19k-pro-78-bos-model-context-20260429",
       "location": {
         "root": "workspace",
-        "path": ""
+        "path": "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/03-bosminer/bosminer_model.json"
       },
       "presence_policy": "local_optional",
       "kind": "context_record",
@@ -81,7 +81,7 @@
       "id": "s19k-pro-78-bos-nand-env-20260429",
       "location": {
         "root": "workspace",
-        "path": ""
+        "path": "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/nand_env.bin"
       },
       "presence_policy": "local_optional",
       "kind": "uboot_env_crc32_le",
@@ -139,7 +139,7 @@
       "id": "s19k-pro-78-bos-s37-20260429",
       "location": {
         "root": "workspace",
-        "path": ""
+        "path": "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/etc/init.d/S37board_setup"
       },
       "presence_policy": "local_optional",
       "kind": "script_text",
@@ -266,7 +266,7 @@
       "id": "s21-path-declared-s37-knowledge-alias",
       "location": {
         "root": "workspace",
-        "path": ""
+        "path": "vendor-inputs/extractions/s21/S37board_setup.sh"
       },
       "presence_policy": "local_optional",
       "kind": "script_text",

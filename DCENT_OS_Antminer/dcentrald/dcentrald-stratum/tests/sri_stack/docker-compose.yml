@@ -1,0 +1,104 @@
+# =============================================================================
+# SRI reference stack for DCENT_OS <-> SRI interop (wave 12, 2026-10-14)
+#
+# All four counterparty processes are SRI software, pinned:
+#   * dcent-sri-bitcoind:31.0  — Bitcoin Core 31.0 official binaries in a
+#     pinned debian:bookworm-slim (bitcoind.Dockerfile), regtest,
+#     multiprocess `bitcoin -m node` with IPC node.sock at
+#     /bitcoin/regtest/node.sock and RPC on 127.0.0.1:18443 (host).
+#   * dcent-sri-sv2-tp:1.1.2    — SRI sv2-tp Template Provider (C++,
+#     sv2-tp.Dockerfile), IPC client of the node above, serving the
+#     Template Distribution Protocol over TCP+Noise on 127.0.0.1:18447
+#     (host). This is the endpoint our JdClient's TP side talks to.
+#   * stratumv2/pool_sv2@sha256:679e08...  — SRI pool + embedded Job
+#     Declaration Server, templates via bitcoind IPC. SV2 mining on
+#     127.0.0.1:3333 (host), JDS on 127.0.0.1:3334 (host).
+#   * stratumv2/translator_sv2@sha256:a6b738... — SRI SV1<->SV2 Translator
+#     Proxy, upstream = the pool above; SV1 listener on 127.0.0.1:34255.
+#
+# Laws honored:
+#   * every published port is bound to 127.0.0.1 only (no LAN exposure);
+#   * no persistent state outside the harness worktree: /bitcoin and
+#     /tpdata are bind mounts of the runtime dir the launcher creates
+#     under the worktree and deletes on teardown (docker's own image
+#     layers in /var/lib/docker are the sanctioned exception, same as
+#     any pull);
+#   * bounded lifetime: the launcher (tests/run_sri_interop.sh) runs this
+#     compose under `timeout` and always `docker compose down`s it.
+#
+# The 172.31.201.0/24 subnet is fixed so bitcoind's -rpcallowip in the
+# Dockerfile matches the docker network exactly (the userland port proxy
+# reaches the container from the network gateway).
+#
+# NOTE on socket mounts: unix-socket CONNECT requires write access to the
+# socket file, so the /bitcoin bind is deliberately NOT :ro — a read-only
+# mount would break sv2-tp's and the pool's IPC connections.
+# =============================================================================
+name: dcent-sri-interop
+
+networks:
+  sri:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.201.0/24
+
+services:
+  bitcoind:
+    build:
+      context: .
+      dockerfile: bitcoind.Dockerfile
+    image: dcent-sri-bitcoind:31.0
+    container_name: dcent-sri-bitcoind
+    volumes:
+      - ${SRI_RUNTIME_DIR:?launcher must set SRI_RUNTIME_DIR}:/bitcoin
+    ports:
+      - "127.0.0.1:18443:18443"
+    restart: "no"
+    stop_grace_period: 30s
+    networks: [sri]
+
+  sv2_tp:
+    build:
+      context: .
+      dockerfile: sv2-tp.Dockerfile
+    image: dcent-sri-sv2-tp:1.1.2
+    container_name: dcent-sri-sv2tp
+    depends_on: [bitcoind]
+    volumes:
+      - ${SRI_RUNTIME_DIR:?launcher must set SRI_RUNTIME_DIR}:/bitcoin
+      - ${SRI_RUNTIME_DIR:?launcher must set SRI_RUNTIME_DIR}/tpdata:/tpdata
+    ports:
+      - "127.0.0.1:18447:18447"
+    restart: "no"
+    stop_grace_period: 20s
+    networks: [sri]
+
+  pool_sv2:
+    image: stratumv2/pool_sv2@sha256:679e08ae5dd99bac01394b0c592c97f45982d0d9d24e03f460ccd1c2592d3a00
+    container_name: dcent-sri-pool
+    depends_on: [bitcoind]
+    env_file:
+      - ${SRI_ENV_FILE:?launcher must set SRI_ENV_FILE}
+    volumes:
+      - ${SRI_RUNTIME_DIR:?launcher must set SRI_RUNTIME_DIR}:/bitcoin
+    ports:
+      - "127.0.0.1:3333:3333"
+      - "127.0.0.1:3334:3334"
+    restart: "no"
+    stop_grace_period: 30s
+    networks: [sri]
+
+  tproxy_sv2:
+    image: stratumv2/translator_sv2@sha256:a6b7380999fb6048caa269766afc64541880849cec6c34594e48133ca4d454ef
+    container_name: dcent-sri-tproxy
+    depends_on: [pool_sv2]
+    env_file:
+      - ${SRI_ENV_FILE:?launcher must set SRI_ENV_FILE}
+    ports:
+      - "127.0.0.1:34255:34255"
+    # The translator exits if it connects to the pool before the pool's
+    # first template lands; bounded self-heal instead of a startup race.
+    restart: "on-failure:5"
+    stop_grace_period: 20s
+    networks: [sri]

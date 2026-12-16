@@ -10,6 +10,9 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from hardware_evidence import load_evidence_index, production_claim_errors
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +35,7 @@ REQUIRED_FIELDS = {
     "flash_layout",
     "blockers",
 }
-OPTIONAL_FIELDS = {"promotion_receipt_id"}
+OPTIONAL_FIELDS = {"promotion_receipt_id", "ds4432u"}
 
 
 class MatrixError(ValueError):
@@ -98,6 +101,105 @@ def _config_feature_map(source: str) -> dict[str, str]:
     for feature, variant in pattern.findall(block):
         result[feature] = variant
     return result
+
+
+def validate_ds4432u_profiles(targets, board_source, root):
+    """Compare the release projection with the individual HAL rows and stock fixture."""
+    _, found, table = board_source.partition("pub const ALL: [BoardVersionProfile;")
+    if not found:
+        raise MatrixError("missing HAL BoardVersionProfile table")
+    profile_table = table.split("];", 1)[0]
+    profiles = {}
+    for row in re.findall(r"Self \{([^{}]+)\}", profile_table):
+        revision = re.search(r'board_version: "([^"]+)"', row)
+        model = re.search(r"model: BitAxeModel::(\w+)", row)
+        controller = re.search(r"power_controller: PowerControllerKind::(\w+)", row)
+        if not (revision and model and controller):
+            raise MatrixError("cannot read a HAL board profile")
+        profiles.setdefault(model[1], {})[revision[1]] = controller[1]
+
+    errors = []
+    bitaxe_ds = set()
+    for target in targets:
+        revisions = profiles.get(target["model_variant"], {})
+        affected = [rev for rev, controller in revisions.items() if controller == "Ds4432u"]
+        expected = None
+        if affected:
+            expected = {"revisions": affected, "install_policy": "lab-only", "evidence_level": "host",
+                        "support_tier": "experimental", "blocker": "unverified-ds4432u-vcore",
+                        "all_revisions": len(affected) == len(revisions)}
+            if target["board_target"].startswith("bitaxe-"):
+                bitaxe_ds.update(affected)
+        if affected and (target.get("support_tier") != "experimental"
+                         or not isinstance(target.get("blockers"), list)
+                         or not {"unverified-ds4432u-vcore", "unverified-physical-rail-cut"}.issubset(target["blockers"])):
+            errors.append(f"{target['board_target']}: missing DS4432U experimental disclosures")
+        if target.get("ds4432u") != expected:
+            errors.append(f"{target['board_target']}: DS4432U revision policy differs from HAL")
+    affected_models = {model for model, rows in profiles.items() if "Ds4432u" in rows.values()}
+    registry_models = [row["model_variant"] for row in targets if row.get("ds4432u")]
+    if sorted(affected_models) != sorted(registry_models):
+        errors.append("DS4432U registry model set differs from HAL")
+    fixture = root / "knowledge-base" / "upstream" / "esp-miner" / "device_config.h"
+    stock = set(re.findall(r'\.board_version = "([^"]+)"[^\n]*\.DS4432U = true', fixture.read_text()))
+    if not stock or stock != bitaxe_ds:
+        errors.append("DS4432U Bitaxe revisions differ from stock device_config.h")
+    return errors
+
+
+def _hal_profiles_by_model(root: Path = ROOT) -> dict[str, dict[str, str]]:
+    """Parse BoardVersionProfile::ALL from HAL board.rs -> {model_variant: {rev: controller}}."""
+    board_source = (root / "dcentaxe-hal" / "src" / "board.rs").read_text(encoding="utf-8")
+    _, found, table = board_source.partition("pub const ALL: [BoardVersionProfile;")
+    if not found:
+        raise MatrixError("missing HAL BoardVersionProfile table")
+    profile_table = table.split("];", 1)[0]
+    profiles: dict[str, dict[str, str]] = {}
+    for row in re.findall(r"Self \{([^{}]+)\}", profile_table):
+        revision = re.search(r'board_version: "([^"]+)"', row)
+        model = re.search(r"model: BitAxeModel::(\w+)", row)
+        controller = re.search(r"power_controller: PowerControllerKind::(\w+)", row)
+        if not (revision and model and controller):
+            raise MatrixError("cannot read a HAL board profile")
+        profiles.setdefault(model[1], {})[revision[1]] = controller[1]
+    return profiles
+
+
+def package_eligible(target: dict[str, Any], revision: str | None = None, root: Path = ROOT) -> bool:
+    """Return True if target (or a specific TPS546 PCB revision) is eligible for public packaging.
+
+    Blanket family packaging (`revision is None`) remains refused for any target
+    carrying DS4432U revisions until physical DMM verification completes. When an
+    explicit PCB revision is provided on a mixed family (e.g. `bitaxe-ultra` rev
+    `207` or `bitaxe-supra` rev `402`/`403`), allow packaging ONLY when the HAL
+    table confirms that exact revision uses `PowerControllerKind::Tps546` and is
+    not in `ds4432u.revisions`.
+    """
+    ds = target.get("ds4432u")
+    if not ds:
+        return True
+    if not revision or ds.get("all_revisions"):
+        return False
+    rev = revision.strip()
+    if rev in (ds.get("revisions") or []):
+        return False
+    profiles = _hal_profiles_by_model(root).get(target["model_variant"], {})
+    return profiles.get(rev) == "Tps546"
+
+
+def check_package_image(
+    target: dict[str, Any],
+    image: bytes,
+    revision: str | None = None,
+    root: Path = ROOT,
+) -> None:
+    marker = b"DCENTAXE-RAIL-V1["
+    expected = marker + target["board_target"].encode("ascii") + b"|default]"
+    if not package_eligible(target, revision=revision, root=root):
+        suffix = f" revision {revision!r}" if revision else ""
+        raise MatrixError(f"{target['board_target']}{suffix}: DS4432U package ineligible")
+    if image.count(marker) != 1 or expected not in image:
+        raise MatrixError("missing, ambiguous, restricted or wrong-board DS4432U policy stamp")
 
 
 def validate_manifest(
@@ -203,6 +305,7 @@ def validate_manifest(
                 )
 
         board_source = (root / "dcentaxe-hal" / "src" / "board.rs").read_text(encoding="utf-8")
+        errors.extend(validate_ds4432u_profiles(targets, board_source, root))
         canonical_map = _rust_match_map(board_source, "canonical_key")
         board_target_map = _rust_match_map(board_source, "board_target")
         for target in targets:
@@ -256,7 +359,8 @@ def render_targets(targets: list[dict[str, Any]], output_format: str) -> str:
                 "device_model": target["device_model"],
                 "flash_layout": target["flash_layout"],
                 "package_policy": target["package_policy"],
-                "publish": target["package_policy"] == "public",
+                "publish": target["package_policy"] == "public" and package_eligible(target),
+                "package_eligible": package_eligible(target),
             }
             for target in targets
         ]
@@ -282,6 +386,9 @@ def render_readiness(targets: list[dict[str, Any]]) -> str:
     for target in targets:
         values = dict(target)
         values["blockers"] = ", ".join(target["blockers"]) or "none"
+        if rail := target.get("ds4432u"):
+            revisions = ", ".join(rail["revisions"])
+            values["install_policy"] += f" (DS4432U {revisions}: {rail['install_policy']})"
         lines.append(
             "| `{board_target}` | {hardware_family} | {chip_count}x {asic} | {support_tier} | "
             "{evidence_level} | {runtime_mode} | {install_policy} | {blockers} |".format(**values)
@@ -294,11 +401,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("ds4432u-targets", help="List target IDs with lab-only DS4432U revisions")
+    preflight = sub.add_parser("check-package", help="Check target and optional compiled policy stamp")
+    preflight.add_argument("board_target")
+    preflight.add_argument("image", nargs="?", type=Path)
+    preflight.add_argument("--board-revision", default=None, help="Explicit PCB revision for mixed DS4432U/TPS546 families (e.g. 207, 402, 403)")
     sub.add_parser("validate", help="Validate schema and every Rust/build/package binding")
 
     list_parser = sub.add_parser("list", help="Render a dynamic target list")
     list_parser.add_argument("--scope", choices=("public", "internal", "all"), default="all")
     list_parser.add_argument("--format", choices=("json", "github", "lines", "tsv"), default="json")
+    list_parser.add_argument("--package-eligible", action="store_true")
     list_parser.add_argument("--package-policy", choices=("public", "lab", "diagnostic"))
 
     lookup = sub.add_parser("lookup", help="Read one target field")
@@ -318,8 +431,19 @@ def main(argv: list[str] | None = None) -> int:
         require_valid(data)
         if args.command == "validate":
             print(f"ESP target matrix valid: {len(data['targets'])} targets")
+        elif args.command == "ds4432u-targets":
+            print("\n".join(sorted(t["board_target"] for t in data["targets"] if t.get("ds4432u"))))
+        elif args.command == "check-package":
+            target = find_target(data, args.board_target)
+            if not package_eligible(target, revision=args.board_revision):
+                suffix = f" revision {args.board_revision!r}" if args.board_revision else ""
+                raise MatrixError(f"{args.board_target}{suffix}: DS4432U package ineligible")
+            if args.image is not None:
+                check_package_image(target, args.image.read_bytes(), revision=args.board_revision)
         elif args.command == "list":
             selected = targets_for_scope(data, args.scope)
+            if args.package_eligible:
+                selected = [t for t in selected if package_eligible(t)]
             if args.package_policy:
                 selected = [t for t in selected if t["package_policy"] == args.package_policy]
             print(render_targets(selected, args.format))

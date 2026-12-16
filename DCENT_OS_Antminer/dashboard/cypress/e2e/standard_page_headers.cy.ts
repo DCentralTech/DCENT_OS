@@ -22,6 +22,7 @@ function stubPagePayloads() {
     limitations: [],
   });
   cy.intercept('GET', '/api/history/audit*', { events: [] });
+  cy.intercept('GET', '/api/diagnostics/logs/manifest', { statusCode: 404, body: {} });
   cy.intercept('GET', '/api/system/boot_timeline', { canonical: [], observed: [] });
   cy.intercept('GET', '/api/diagnostics/failure_modes', { count: 0, modes: [] });
   cy.intercept('GET', '/api/diagnostics/shares/local_rejects*', { rejects: [] });
@@ -55,6 +56,45 @@ const routes: Array<[route: string, title: string]> = [
 ];
 
 describe('Standard page headers', () => {
+  it('keeps thermals visible when a daemon returns partial chain history', () => {
+    cy.intercept('GET', '/api/metrics/chain-history?window=*', {
+      profile: 'dcentos.chain-history/v1',
+      chains: [],
+    }).as('partialChainHistory');
+    cy.intercept('GET', '/api/mining/chain/presence', { body: {} }).as('partialChainPresence');
+    cy.visit('/#/temperature', { onBeforeLoad: seedStandard });
+    cy.wait('@partialChainHistory');
+    cy.wait('@partialChainPresence');
+    cy.get('.standard-page-header h1').should('be.visible').and('have.text', 'Thermals And Cooling');
+    cy.contains('The dashboard hit a snag').should('not.exist');
+  });
+
+  it('refreshes the dashboard using the miner status endpoint', () => {
+    cy.visit('/#/dashboard', { onBeforeLoad: seedStandard });
+    cy.get('.topbar .chip[title="Mining"]').should('be.visible');
+
+    cy.intercept('GET', '/api/status', {
+      delay: 400,
+      body: {
+        hashrate_ghs: 0,
+        hashrate_5s_ghs: 0,
+        accepted: 1,
+        rejected: 0,
+        uptime_s: 123,
+        chains: [],
+        fans: { pwm: 0, rpm: 0 },
+        pool: { status: 'disconnected' },
+      },
+    }).as('manualStatusRefresh');
+
+    const refresh = 'button[aria-label="Refresh miner status now"]';
+    cy.get(refresh).click();
+    cy.get(refresh).should('be.disabled').and('have.attr', 'aria-busy', 'true');
+    cy.wait('@manualStatusRefresh');
+    cy.get(refresh).should('be.enabled');
+    cy.get('.topbar .chip[title="Standby"]').should('be.visible');
+  });
+
   routes.forEach(([route, title]) => {
     it(`renders one semantic header on #/${route}`, () => {
       stubPagePayloads();

@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 D-Central Technologies <dev@d-central.tech>
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""dcent-eraa-precheck -- operator precheck for the DCENT_OS am1-s9 era-A
+stock web-UI upgrade route (wave 17 lane ``eraa-journey``).
+
+Reads the device's ``system_filesystem_version`` (the stock Bitmain web UI's
+own firmware-date string) and gates the one stock-web-UI route that is open
+without Bitmain-held signing keys: the S9 XIL era-A window
+(``am1-s9-xil-era-a``). Everything dated 2019-07-31 or later carries the
+era-B device-key wall and is REFUSED with the authorized-media alternative.
+
+Pure-function core over fixture version strings (``classify_era``); the CLI
+wraps it for a literal string, a device endpoint, or a fixture file. No
+auth attempts are made against anything but the operator-supplied endpoint;
+loopback twins are the intended target (the no-live-hardware law — any
+non-loopback endpoint is refused without the exact authorization token).
+
+Evidence base (all in-repo):
+*  sections 1, 3.1, 3.3, 4
+  (acceptance matrix; era-A law; era-B wall; qemu-measured exit-code law).
+*  (live-proven era-A install on
+  stock dated ``Mon Jul 1 11:19:33 CST 2019``, unit .82, 2026-03-18).
+* Era-B wall corpus fact: the 2019-07-31 rootfs carries
+  ``/etc/bitmain-pub.pem`` + the 19-md5 ``/etc/blacklist`` and its handler
+  fails closed on every unsigned case.
+
+Exit codes (distinct per verdict; scripts may rely on them):
+    0  ERA-A-OPEN-LIVE-PROVEN   firmware dated on/before 2026-03-18's
+                                live-proven boundary (2019-07-01)
+    0  ERA-A-OPEN-CHARACTERIZED firmware dated 2019-07-02 .. 2019-07-30
+                                (era-A per corpus RE; not live-proven)
+    3  ERA-B-WALLED             firmware dated 2019-07-31+ (refused; the
+                                SD/SSH alternative route is printed)
+    4  UNKNOWN-VERSION          the string could not be parsed; the gate
+                                refuses to guess (operator must confirm)
+    2  usage error
+
+License: GPL-3.0-only (DCENT_OS tooling).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import date
+
+# ---------------------------------------------------------------------------
+# The era law (clean-room constants from the wave-16 acceptance matrix)
+# ---------------------------------------------------------------------------
+
+#: Last stock date the era-A route was LIVE-proven on (2026-03-18, unit .82,
+#: procedure ).
+ERA_A_LIVE_PROVEN_THROUGH = date(2019, 7, 1)
+
+#: First stock date carrying the era-B device-key wall (the 2019-07-31
+#: rootfs: /etc/bitmain-pub.pem + /etc/blacklist + signed runme.sh law).
+ERA_B_WALL_FROM = date(2019, 7, 31)
+
+LIVE_PROOF = "live install 2026-03-18 on stock dated 2019-07-01 (unit .82)"
+RE_PROOF = (
+    "corpus RE: the pre-2019-07-31 handler accepts an unsigned container "
+    "(wave-16 acceptance matrix); parse-oracle 36/36"
+)
+
+ROUTE_OPEN = (
+    "stock web UI: System -> Upgrade with the DCENT container built by "
+    "DCENT_OS_Antminer/scripts/build_stock_upgrade_image.py "
+    "--generation am1-s9-xil-era-a --installer stage1.sh"
+)
+ROUTE_REFUSED = (
+    "authorized media instead: SD boot (JP4) with dcent-flash-written media, "
+    "or SSH bootstrap via dcent-migrate (install atlas rails)"
+)
+
+# The stock firmware date string shape, e.g. "Mon Jul 1 11:19:33 CST 2019"
+# (live .82) or "Wed Jul 31 16:18:27 CST 2019" (era-B corpus rootfs). Day
+# may be space-padded (ctime) or single-spaced; the timezone token is any
+# 2-5 letter zone abbreviation.
+_VERSION_RE = re.compile(
+    r"^(?P<dow>Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+"
+    r"(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+    r"(?P<day>\d{1,2})\s+"
+    r"(?P<hms>\d{1,2}:\d{2}:\d{2})\s+"
+    r"(?P<tz>[A-Za-z]{2,5})\s+"
+    r"(?P<year>\d{4})\s*$"
+)
+
+_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+#: Known real-world fixture strings (live + corpus evidence; our words,
+#: the strings themselves are device-reported dates, not corpus bytes).
+FIXTURES: dict[str, str] = {
+    "live-proven (.82, 2026-03-18)": "Mon Jul 1 11:19:33 CST 2019",
+    "era-B corpus rootfs (2019-07-31)": "Wed Jul 31 16:18:27 CST 2019",
+    "old stock (2017-era S9)": "Thu Jun 15 10:02:11 CST 2017",
+    "ctime space-padded day": "Mon Jul  1 11:19:33 CST 2019",
+    "non-CST zone": "Mon Jul 1 11:19:33 UTC 2019",
+}
+
+VERDICT_OPEN_LIVE = "ERA-A-OPEN-LIVE-PROVEN"
+VERDICT_OPEN_RE = "ERA-A-OPEN-CHARACTERIZED"
+VERDICT_WALLED = "ERA-B-WALLED"
+VERDICT_UNKNOWN = "UNKNOWN-VERSION"
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_WALLED = 3
+EXIT_UNKNOWN = 4
+
+
+class PrecheckError(ValueError):
+    """Operator-facing input error (usage exit 2)."""
+
+
+@dataclass(frozen=True)
+class EraVerdict:
+    """The pure-function result: everything the operator needs, no I/O."""
+
+    verdict: str
+    version_string: str
+    parsed_date: date | None
+    exit_code: int
+    lines: tuple[str, ...]
+
+    @property
+    def open(self) -> bool:
+        return self.verdict in (VERDICT_OPEN_LIVE, VERDICT_OPEN_RE)
+
+
+def parse_version_date(version_string: str) -> date:
+    """Parse a stock ``system_filesystem_version`` string to a date.
+
+    Raises ``PrecheckError`` when the string does not match the observed
+    stock shape — the gate refuses to guess on unread dates.
+    """
+    m = _VERSION_RE.match(version_string.strip())
+    if not m:
+        raise PrecheckError(
+            f"cannot parse system_filesystem_version: {version_string!r} "
+            "(expected stock shape 'Wed Jul 31 16:18:27 CST 2019')"
+        )
+    day = int(m.group("day"))
+    month = _MONTHS[m.group("mon")]
+    year = int(m.group("year"))
+    try:
+        return date(year, month, day)
+    except ValueError as exc:  # e.g. Feb 31
+        raise PrecheckError(
+            f"system_filesystem_version parses to an impossible date: "
+            f"{version_string!r} ({exc})"
+        ) from exc
+
+
+def classify_era(version_string: str) -> EraVerdict:
+    """Pure gate: version string -> era verdict + route + evidence lines."""
+    try:
+        parsed = parse_version_date(version_string)
+    except PrecheckError as exc:
+        return EraVerdict(
+            verdict=VERDICT_UNKNOWN,
+            version_string=version_string,
+            parsed_date=None,
+            exit_code=EXIT_UNKNOWN,
+            lines=(
+                f"system_filesystem_version: {version_string}",
+                f"VERDICT: {VERDICT_UNKNOWN} — refusing to gate on an unread date",
+                f"reason: {exc}",
+                "operator action: confirm the date shown in the stock web UI "
+                "(System overview or /cgi-bin/get_system_info.cgi) and re-run; "
+                "do NOT upload until the stock date is confirmed before 2019-07-31",
+            ),
+        )
+
+    header = (
+        f"system_filesystem_version: {version_string}",
+        f"parsed date: {parsed.isoformat()}",
+    )
+    if parsed >= ERA_B_WALL_FROM:
+        return EraVerdict(
+            verdict=VERDICT_WALLED,
+            version_string=version_string,
+            parsed_date=parsed,
+            exit_code=EXIT_WALLED,
+            lines=(
+                *header,
+                "era: B (2019-07-31+ stock: device-key signature wall)",
+                f"VERDICT: {VERDICT_WALLED} — stock web-UI route REFUSED",
+                "reason: the 2019-07-31+ upgrade.cgi verifies runme.sh.sig "
+                "RSA-SHA256 against the device key /etc/bitmain-pub.pem and "
+                "blacklists known installer md5s; every unsigned case exits 1 "
+                "on the stock OpenSSL (qemu-measured), so the handler fails "
+                "closed — DCENT will not forge or bypass it",
+                f"route: {ROUTE_REFUSED}",
+                "evidence:  "
+                "sections 3.3 and 4",
+            ),
+        )
+    if parsed <= ERA_A_LIVE_PROVEN_THROUGH:
+        band = "live-proven band (stock date on/before 2019-07-01)"
+        proof = LIVE_PROOF
+    else:
+        band = (
+            "characterized band (stock date 2019-07-02..2019-07-30: era-A "
+            "per corpus RE, NOT live-proven — confirm on the unit)"
+        )
+        proof = RE_PROOF
+    return EraVerdict(
+        verdict=VERDICT_OPEN_LIVE if parsed <= ERA_A_LIVE_PROVEN_THROUGH else VERDICT_OPEN_RE,
+        version_string=version_string,
+        parsed_date=parsed,
+        exit_code=EXIT_OK,
+        lines=(
+            *header,
+            "era: A (pre-2019-07-31 stock handler accepts an unsigned container)",
+            f"band: {band}",
+            f"proof: {proof}",
+            f"VERDICT: {'ERA-A-OPEN-LIVE-PROVEN' if parsed <= ERA_A_LIVE_PROVEN_THROUGH else VERDICT_OPEN_RE} — stock web-UI route available",
+            f"route: {ROUTE_OPEN}",
+            "evidence:  section 3.1; "
+            "",
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Device endpoint mode (read-only GET, digest auth, loopback-gated)
+# ---------------------------------------------------------------------------
+
+LIVE_TOKEN = "DCENT-LIVE-CHECK-AUTHORIZED"
+
+
+def _assert_loopback(url: str) -> None:
+    """Loopback twins only unless the exact live token is presented."""
+    import ipaddress
+    from urllib.parse import urlparse
+
+    host = urlparse(url).hostname or ""
+    try:
+        ip = ipaddress.ip_address(host)
+        loopback = ip.is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if not loopback:
+        token = getattr(_assert_loopback, "_token", "")
+        if token != LIVE_TOKEN:
+            raise PrecheckError(
+                f"{host} is not a loopback twin; a live device check is a "
+                "live-hardware contact — pass "
+                f"--live-check-authorized {LIVE_TOKEN} only with explicit "
+                "operator authorization for that exact device"
+            )
+
+
+def fetch_version_from_device(
+    base_url: str, *, user: str, password: str, live_token: str = ""
+) -> str:
+    """GET /cgi-bin/get_system_info.cgi and return system_filesystem_version."""
+    _assert_loopback._token = live_token  # noqa: SLF001 - deliberate param pass
+    _assert_loopback(base_url)
+    url = base_url.rstrip("/") + "/cgi-bin/get_system_info.cgi"
+    manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    manager.add_password(None, url, user, password)
+    opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(manager))
+    req = urllib.request.Request(url, headers={"User-Agent": "dcent-eraa-precheck/1"})
+    with opener.open(req, timeout=10) as resp:
+        body = resp.read(65536).decode("utf-8", "replace")
+    try:
+        info = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise PrecheckError(f"device did not return JSON at {url}: {exc}") from exc
+    version = info.get("system_filesystem_version")
+    if not isinstance(version, str) or not version.strip():
+        raise PrecheckError(
+            f"device JSON has no usable system_filesystem_version: {body[:200]!r}"
+        )
+    return version.strip()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="dcent-eraa-precheck",
+        description=(
+            "Gate the DCENT_OS am1-s9 era-A stock web-UI upgrade route on the "
+            "device's system_filesystem_version (wave-17 eraa-journey)."
+        ),
+        epilog="Fund this project: https://d-central.tech/fund/",
+    )
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--version-string", help="literal stock version string")
+    source.add_argument(
+        "--device",
+        help="device base URL (loopback twin; e.g. http://127.0.0.1:18080)",
+    )
+    source.add_argument("--fixture-file", type=argparse.FileType("r"),
+                        help="file with one version string per line")
+    source.add_argument("--list", action="store_true",
+                        help="list the known fixture strings and verdicts")
+    parser.add_argument("--user", default="root",
+                        help="web UI user for --device (default root)")
+    parser.add_argument("--password", default="admin",
+                        help="web UI password for --device (default admin)")
+    parser.add_argument("--live-check-authorized", default="", metavar="TOKEN",
+                        help=f"required token for a non-loopback --device: {LIVE_TOKEN}")
+    args = parser.parse_args(argv)
+
+    if args.list:
+        for label, string in FIXTURES.items():
+            verdict = classify_era(string)
+            print(f"{string!r:42s} {verdict.verdict:28s} ({label})")
+        return 0
+
+    try:
+        if args.version_string:
+            verdicts = [classify_era(args.version_string)]
+        elif args.device:
+            version = fetch_version_from_device(
+                args.device, user=args.user, password=args.password,
+                live_token=args.live_check_authorized,
+            )
+            verdicts = [classify_era(version)]
+        else:
+            lines = [ln.strip() for ln in args.fixture_file if ln.strip()]
+            verdicts = [classify_era(ln) for ln in lines] or [classify_era("")]
+    except PrecheckError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    for verdict in verdicts:
+        for line in verdict.lines:
+            print(line)
+        print()
+    # A fixture file's aggregate exit code: worst truth wins (walled/unknown
+    # outrank open; within open, characterized is the weaker claim).
+    rank = {VERDICT_OPEN_LIVE: 0, VERDICT_OPEN_RE: 1, VERDICT_WALLED: 3, VERDICT_UNKNOWN: 4}
+    worst = max(verdicts, key=lambda v: rank[v.verdict])
+    return worst.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

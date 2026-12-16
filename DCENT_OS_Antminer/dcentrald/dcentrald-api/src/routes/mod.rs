@@ -49,11 +49,23 @@
 pub mod audit_log;
 pub mod autotuner_quota;
 pub mod boot_phase;
+///  H5 (R3 §2.2) — `GET /api/metrics/chain-history` (+ `.csv`).
+/// Read-only per-hashboard telemetry history over RAM rings (2 h @ 10 s +
+/// 48 h @ 5 m), provenance carried through time, nulls-never-zeros temp
+/// law. See routes/chain_history.rs.
+pub mod chain_history;
+/// Chain-observability lane (wave 12) — `GET /api/chains/info`: the §9.6
+/// chain-tag law descriptor + the live `ChainTagLedger` readout mirrored
+/// from the mining runtime (per-path derivation counters, per-family retag
+/// counts, consumer cross-check verdicts). Mismatch is HW-error-class
+/// accounting, never a share gate. See routes/chains.rs and
+/// docs/CHAIN_OBSERVABILITY.md.
+pub mod chains;
 /// A06 (2026-06-10 knowledge-goldmine, finding s5-luxminer CAND-04) —
 /// `GET /api/chips/health`. Flat, read-only per-chip hashrate-ratio /
 /// error-rate array from the live autotuner chip-health snapshot. Distinct
 /// from the mode-gated, envelope-shaped `/api/autotuner/chip-health`. See
-/// `routes/chip_health.rs`.
+/// routes/chip_health.rs.
 pub mod chip_health;
 pub mod donation;
 pub mod jd;
@@ -66,6 +78,12 @@ pub mod profiles;
 pub mod pvt_table;
 pub mod re_catalog;
 pub mod restore_to_stock;
+/// REVERT-RAIL (wave 17) — `GET/POST /api/system/rollback*`: the
+/// previous-firmware rollback route. Plan and confirmation follow the
+/// dangerous-action grammar; execution delegated to device-side
+/// executors under the never-destructive law (an unverifiable previous
+/// image refuses). See routes/rollback.rs.
+pub mod rollback;
 pub mod reset_settings;
 /// A03 (2026-06-10 knowledge-goldmine, finding s5-luxminer CAND-01) —
 /// `GET /api/metrics/rolling` + `/api/metrics/rolling.csv`. Read-only 3-tier
@@ -75,8 +93,15 @@ pub mod rolling_metrics;
 pub mod stock_parity;
 pub mod ssh_keys;
 pub mod sv2;
+///  / P4 (R6 T3 telemetry): `GET /api/telemetry/{consent,receipts,
+/// export-pack}` — READ-ONLY, inbound-only qualification receipts. Two
+/// step opt-in (collect-consent then transmit-consent, both default OFF,
+/// both in the fleet signed-push denylist); zero unsolicited egress by
+/// construction (no socket exists in the module). See
+/// routes/telemetry_receipts.rs.
+pub mod telemetry_receipts;
 /// A04 (2026-06-10 knowledge-goldmine, finding s5-luxminer API-07/CAND-02) —
 /// `GET /api/profile/download` + `POST /api/profile/upload`. V/F profile
 /// save/restore with a byte-exact round trip (LuxOS `:8080` parity). See
-/// `routes/vf_profile.rs`.
+/// routes/vf_profile.rs.
 pub mod vf_profile;

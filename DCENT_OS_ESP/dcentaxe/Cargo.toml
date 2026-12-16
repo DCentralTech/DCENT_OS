@@ -50,7 +50,9 @@ pins-bitaxe = ["dcentaxe-hal/pins-bitaxe"]
 pins-nerd = ["dcentaxe-hal/pins-nerd"]
 pins-hammer-bc = ["dcentaxe-hal/pins-hammer-bc"]
 pins-hammer-dc = ["dcentaxe-hal/pins-hammer-dc"]
-display-ssd1306 = ["dcentaxe-hal/display-ssd1306"]
+display-panel = []
+display-ssd1306 = ["dcentaxe-hal/display-ssd1306", "display-panel"]
+display-st7789 = ["dcentaxe-hal/display-st7789", "display-panel"]
 display-none = ["dcentaxe-hal/display-none"]
 
 # ── BitAxe family ──
@@ -86,20 +88,19 @@ bitaxe-hex-supra = ["pins-bitaxe", "display-ssd1306", "dcentaxe-hal/power-tps546
 # rows declare `TempSensorKind::Tmp1075` backed by a real driver, and `main.rs`
 # still refuses to mine if the part does not answer at boot.
 #
-# `display-none` throughout is deliberate and separate: these boards carry a
-# Lilygo T-Display S3 (`display_kind()` says so honestly) but no ST7789 driver
-# ships, so the firmware runs them headless rather than claiming a panel.
+# Lilygo T-Display S3 Nerd mining boards drive the onboard 320x170 ST7789V i80
+# LCD via `display-st7789`. `nerdnos` stays `display-none` (headless registration).
 nerdnos          = ["pins-nerd", "display-none", "dcentaxe-hal/power-fixed",    "dcentaxe-hal/fan-none"]
 # NerdAxe is BM1366 on a DS4432U current-DAC steering a TPS40305 — NOT the
 # TPS546 this line used to link. It was pulling the wrong regulator driver
 # entirely, on a board whose enable GPIO is also inverted (see
 # `BitAxeModel::buck_enable_wiring`). NerdAxe-γ is the TPS546 board of the pair.
-nerdaxe          = ["pins-nerd", "display-none", "dcentaxe-hal/power-ds4432u",  "dcentaxe-hal/fan-emc2101"]
-nerdaxe-gamma    = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps546",   "dcentaxe-hal/fan-emc2101"]
-nerdqaxe-plus    = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
-nerdqaxe-pp      = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
+nerdaxe          = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-ds4432u",  "dcentaxe-hal/fan-emc2101"]
+nerdaxe-gamma    = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps546",   "dcentaxe-hal/fan-emc2101"]
+nerdqaxe-plus    = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
+nerdqaxe-pp      = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
 # NerdOCTAXE+ — 8x BM1368, 3-phase TPS53647, ~5 TH/s at ~100 W (upstream README).
-nerdoctaxe-plus  = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
+nerdoctaxe-plus  = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
 # NerdOCTAXE-γ — 8x BM1370. ⚠ TWO power stages ship under this one name:
 # rev ≤3.3 is a 4-phase TPS53647, rev 3.4 is a 6-phase TPS53667. The part is
 # identified from its PMBus device code at bring-up and a mismatch is refused;
@@ -110,19 +111,19 @@ nerdoctaxe-plus  = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", 
 # reach all eight BM1370 diodes. Without it the row would declare a per-ASIC
 # die sensor the firmware never reads — and the board would fall back to its
 # TMP1075, which is an airflow proxy, not a junction temperature.
-nerdoctaxe-gamma = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "temp-tmp451"]
+nerdoctaxe-gamma = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "temp-tmp451"]
 # NerdQX — 4x BM1370, 3-phase TPS53647. ⚠ Its TMP451 mux is its identity check
 # upstream (probe fails => "assuming non-QX board" => clamp to 495 MHz /
 # 1150 mV). We ship the clamped envelope until that probe is wired, so this
 # target mines at the conservative operating point, not the nominal 777 MHz.
 # `temp-tmp451` wires the identity mux (GPIO2/GPIO3 at 0x4C). A positive
 # probe raises the clamped 495 MHz / 1150 mV envelope to nominal 777 / 1200.
-nerdqx           = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "temp-tmp451"]
+nerdqx           = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "temp-tmp451"]
 # NerdHaxe-γ — 6x BM1370, 4-phase TPS53647 (120 A).
-nerdhaxe-gamma   = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
+nerdhaxe-gamma   = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
 # NerdEKO — 12x BM1370 on a 6-phase TPS53667 (240 A). The largest board in the
 # registry; the same driver identifies the '667 from its device code.
-nerdeko          = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
+nerdeko          = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302"]
 
 # ── Q-series (FXL6408 port-expander topology) ──
 # ⚠ ASIC reset / VREG enable / LDO enable are behind an FXL6408 I2C expander at
@@ -131,8 +132,8 @@ nerdeko          = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", 
 # to raise or cut a rail and are refused before bring-up; with it they raise the
 # LDO, configure the TPS5364x, then assert VREG, and the panic hook gets a
 # bounded I2C cut that drives reset/VREG/LDO all low in one write.
-q1370            = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "io-expander-fxl6408"]
-q1373            = ["pins-nerd", "display-none", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "io-expander-fxl6408"]
+q1370            = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "io-expander-fxl6408"]
+q1373            = ["pins-nerd", "display-st7789", "dcentaxe-hal/power-tps5364x", "dcentaxe-hal/fan-emc2302", "io-expander-fxl6408"]
 
 # ── BitAxe Touch / Turbo Touch ──
 # Touch = single BM1370 mining board + LVGL accessory. Electrically the same
@@ -288,8 +289,12 @@ meshtastic = ["lora", "dcentaxe-lora/meshtastic-interop"]
 
 # ── Research-only ASIC drivers (orthogonal — UNTESTED, default OFF) ──
 # KF1950 (WhatsMiner K-series). Forwards to dcentaxe-asic + dcentaxe-mining.
-#
+# See
 asic-kf1950 = ["dcentaxe-asic/asic-kf1950", "dcentaxe-mining/asic-kf1950"]
+
+# ── WP-26b DS4432U schematic-backed lab math (DEFAULT-OFF, refused by public packagers) ──
+upstream-math = ["dcentaxe-hal/upstream-math"]
+ds4432u-upstream-math = ["upstream-math", "dcentaxe-hal/ds4432u-upstream-math"]
 
 [build-dependencies]
 embuild = "0.33"

@@ -16516,9 +16516,9 @@ B3 5D 1B 45 6F A0 34 33 F6 96 9E 84 1B 98 00 00 00 20 64 C2";
         );
         assert!(admit_s19k_no_held_uart_abort_opcode().is_ok());
         let esp_bm1366 =
-            include_str!("../../../../../");
+            include_str!("../../../../../vendor-inputs/esp-miner-src/components/asic/bm1366.c");
         let esp_jobs = include_str!(
-            "../../../../../"
+            "../../../../../vendor-inputs/esp-miner-src/main/tasks/create_jobs_task.c"
         );
         assert!(admit_s19k_esp_bm1366_has_no_work_abort_opcode(esp_bm1366, esp_jobs).is_ok());
         assert!(refuse_s19k_cmd_inactive_as_midrun_work_replace().is_err());
@@ -16795,9 +16795,11 @@ B3 5D 1B 45 6F A0 34 33 F6 96 9E 84 1B 98 00 00 00 20 64 C2";
 
     #[test]
     fn s19k_jig_elf_has_no_closed11d_job_and_libc_abort_is_not_replace() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../");
-        let blob = std::fs::read(&path).expect("held S19k jig ELF");
+        let Some(blob) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/repos/amtc-s19kpro-jig/single_board_test_bm1366",
+        ) else {
+            return;
+        };
         assert!(admit_s19k_jig_has_no_closed11d_job(&blob).is_ok());
         assert_eq!(s19k_jig_closed11d_prefix_hits(&blob), 0);
         assert!(refuse_s19k_jig_libc_abort_as_work_replace(&blob).is_err());

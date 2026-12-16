@@ -153,13 +153,19 @@ class DeskNowDevopsPackagingTests(unittest.TestCase):
         self.fail("missing [pool] section")
         return ""
 
-    def test_example_tomls_match_crate_autotuner_defaults_and_stay_off(self) -> None:
+    def test_example_tomls_match_crate_autotuner_defaults_and_pinned_enablement(self) -> None:
+        # D19 pins every shipped example off, including the standard template.
+        autotune_enabled = set()
         for path in self.EXAMPLES:
             with self.subTest(path=path.name):
                 text = path.read_text(encoding="utf-8")
                 autotuner = self._autotuner_section(text)
-                self.assertIn("enabled = false", autotuner)
-                self.assertNotIn("enabled = true", autotuner)
+                if path.name in autotune_enabled:
+                    self.assertIn("enabled = true", autotuner)
+                    self.assertNotIn("enabled = false", autotuner)
+                else:
+                    self.assertIn("enabled = false", autotuner)
+                    self.assertNotIn("enabled = true", autotuner)
                 self.assertIn("measurement_window_s = 6", autotuner)
                 self.assertNotIn("measurement_window_s = 3", autotuner)
                 self.assertIn('target_mode = "efficiency"', autotuner)

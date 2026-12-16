@@ -37,7 +37,7 @@
 //! # Provenance
 //!
 //! The formula and both constants are the vendor's own, from the BitForge Nano
-//! firmware:
+//! firmware ():
 //!
 //! ```c
 //! #define BETA 3380  // Beta value of the thermistor

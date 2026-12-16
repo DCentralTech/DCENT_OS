@@ -287,6 +287,7 @@ impl<H: Hardware> WorkRegistry<H> {
                 );
                 share = Some(ValidShare {
                     work_generation: work.work_generation,
+                    pool_target_difficulty: work.pool_target_difficulty,
                     worker_name: self.worker.clone(),
                     job_id: work.job_id.clone(),
                     extranonce2: work.extranonce2.clone(),

@@ -14,7 +14,7 @@ use dcentrald_stratum::router::v2_only_backup_refusal;
 use dcentrald_stratum::types::{
     refuse_datum_protocol, resolve_nominal_hashrate_ghs_with_geometry,
     DonationConfig as StratumDonationConfig, HashOnDisconnectPolicy, NominalHashrateSource,
-    PoolConfig as StratumPoolConfig, StratumConfig,
+    PoolConfig as StratumPoolConfig, StratumConfig, Sv2MiningDialect,
 };
 use dcentrald_stratum::url_validator::{validate_sv2_pool_url, validate_v1_pool_url};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,9 @@ const AM1_S9_MAX_CHIP_RAIL_MV: u16 = 9_400;
 const MAX_PERSISTED_CONFIG_BYTES: usize = 1024 * 1024;
 
 use crate::model;
+
+#[path = "config/drop1.rs"]
+mod drop1;
 
 /// Publish daemon configuration through the common bounded crash-durable
 /// state-file contract. Unique sibling staging, target type and symlink
@@ -150,9 +153,11 @@ fn primary_stratum_pool(config: &PoolConfig) -> StratumPoolConfig {
         url: config.url.clone(),
         worker: config.worker.clone(),
         password: config.password.clone(),
-        sv2_url: config.sv2_url.clone(),
+        sv2_url: config.sv2_url.clone().filter(|url| !url.trim().is_empty()),
         protocol: config.protocol.clone(),
+        sv2_mining_dialect: config.sv2_mining_dialect,
         split_bps: config.split_bps,
+        quota: config.quota,
     }
 }
 
@@ -161,9 +166,11 @@ fn failover_stratum_pool(config: &PoolEndpoint) -> StratumPoolConfig {
         url: config.url.clone(),
         worker: config.worker.clone(),
         password: config.password.clone(),
-        sv2_url: config.sv2_url.clone(),
+        sv2_url: config.sv2_url.clone().filter(|url| !url.trim().is_empty()),
         protocol: config.protocol.clone(),
+        sv2_mining_dialect: config.sv2_mining_dialect,
         split_bps: config.split_bps,
+        quota: config.quota,
     }
 }
 
@@ -255,13 +262,44 @@ pub fn build_stratum_config_with_enumerated_chips(
         pool1: primary_stratum_pool(&config.pool),
         pool2: config.pool.failover1.as_ref().map(failover_stratum_pool),
         pool3: config.pool.failover2.as_ref().map(failover_stratum_pool),
-        routing_mode: config.pool.routing_mode.clone(),
+        routing_mode: config.pool.routing_mode.trim().to_owned(),
         split_cycle_duration_s: config.pool.split_cycle_duration_s,
+        // H-04 quota pool group (2026-11-04): reconnect-rate bounds for the
+        // share-quota scheduler; unset configs get the scheduler defaults
+        // (60 s rotation interval / 120 s dead-probe cadence).
+        quota_rotation_min_interval_secs: config
+            .pool
+            .quota_rotation_min_interval_secs
+            .unwrap_or(
+                dcentrald_stratum::quota_scheduler::QUOTA_ROTATION_MIN_INTERVAL_DEFAULT_SECS,
+            ),
+        quota_dead_retry_secs: config
+            .pool
+            .quota_dead_retry_secs
+            .unwrap_or(dcentrald_stratum::quota_scheduler::QUOTA_DEAD_RETRY_DEFAULT_SECS),
+        // QUOTA-LIVENESS (round-4, 2026-11-05): the accounting mode is a
+        // scheduler-construction input (no hot-switch — see the knob's
+        // field docs); unset configs keep the default accepted law, and
+        // validation below refuses any value the scheduler cannot parse.
+        quota_accounting: config
+            .pool
+            .quota_accounting
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("accepted")
+            .to_string(),
         // Operator-settable since armada 2026-06-09; the unwrap_or values are
         // the previously-hardcoded shipping defaults -- unset configs are
         // byte-identical to the pre-knob daemon.
         primary_return_stability_secs: config.pool.primary_return_stability_secs.unwrap_or(900),
-        no_notify_failover_secs: config.pool.no_notify_failover_secs.unwrap_or(300),
+        // FIX-H / H-03 (2026-11-03): dead-pool failover default 300 -> 90 s
+        // (3x the ~30 s notify cadence; cgminer-class miners fail over in
+        // the 45-90 s class). Paired with pool-socket TCP keepalive
+        // (45 s idle / 15 s interval / 3 probes) in dcentrald-stratum and a
+        // 120 s read backstop. The old 300 s remains selectable via the
+        // existing [pool] no_notify_failover_secs knob.
+        no_notify_failover_secs: config.pool.no_notify_failover_secs.unwrap_or(90),
         reject_rate_failover_pct: config.pool.reject_rate_failover_pct.unwrap_or(0),
         reject_rate_failover_min_samples: config
             .pool
@@ -269,6 +307,7 @@ pub fn build_stratum_config_with_enumerated_chips(
             .unwrap_or(100),
         smart_failover_enabled: config.pool.smart_failover_enabled,
         smart_failover_drive: config.pool.smart_failover_drive,
+        honor_fractional_difficulty: config.pool.honor_fractional_difficulty,
         sv2_max_inbound_frame_bytes: 1_048_576,
         v1_max_inbound_line_bytes: 65_536,
         donation,
@@ -277,6 +316,7 @@ pub fn build_stratum_config_with_enumerated_chips(
         suggest_difficulty: Some(config.mining.suggest_difficulty),
         hash_on_disconnect: config.hash_on_disconnect.enabled,
         protocol: config.pool.protocol.clone(),
+        experimental_sv2_ack: config.sv2.experimental_ack,
         // P2-9: profile and/or enumerated geometry; UnsetZero without model.
         nominal_hashrate_ghs,
         sv2_extended_channel,
@@ -288,7 +328,7 @@ pub fn build_stratum_config_with_enumerated_chips(
 /// `deny_unknown_fields` is set on every struct in this file. Any TOML key
 /// that doesn't map to a named field becomes a load-time error instead of
 /// silently getting discarded. This catches typos and stale templates
-/// BEFORE they cause bring-up regressions. See CE agent audit 06-ce.md
+/// BEFORE they cause bring-up regressions. See engineering audit
 /// finding #1: a phantom `[platform]` section silently zeroed 8 safety
 /// flags on the am2 template.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,6 +442,24 @@ pub struct DcentraldConfig {
     /// Identity-only — no safety flags (CE #1). `/etc/dcentos/*` markers remain authoritative.
     #[serde(default)]
     pub platform: PlatformIdentityConfig,
+
+    /// Typed `[telemetry]` consent section (T3 qualification receipts,
+    /// W9-D3). Defaults ALL OFF; the shape law lives in the consent engine
+    /// (`dcentrald-api routes/telemetry_receipts.rs`) — see `TelemetryConfig`.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+
+    /// Z4 DATUM D4 daemon wiring (2026-11-08): the `[datum]` section — the
+    /// OCEAN DATUM primary pool (pinned pool identity, no certificates)
+    /// with the ordinary V1 pool list (`pool`/`pool.failover1`/2) as its
+    /// fallback ladder. Additive-only: absent/inert by default (no datum
+    /// path, byte-identical daemon). A present section is validated at
+    /// startup through the SAME `validate_datum_contract` gate the router
+    /// re-runs at `run` time — and in builds without the `datum` cargo
+    /// feature a present section refuses to start (fail-closed feature
+    /// cut). See `DatumSectionConfig`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum: Option<DatumSectionConfig>,
 }
 
 #[cfg(test)]
@@ -409,17 +467,122 @@ thread_local! {
     static TEST_PLATFORM_CLAMP: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Classify without returning a TOML excerpt, path or operator-supplied value.
+pub(crate) fn startup_config_reason(error: &anyhow::Error) -> dcentrald_api::StartupConfigReason {
+    use dcentrald_api::StartupConfigReason as Reason;
+    if let Some(reason) = error.downcast_ref::<Reason>() {
+        *reason
+    } else if error.is::<toml::de::Error>() {
+        Reason::InvalidSchema
+    } else if load_error_is_definitely_absent(error) {
+        Reason::NoConfig
+    } else if error.is::<std::io::Error>() {
+        Reason::UnreadableConfig
+    } else {
+        Reason::InvalidSettings
+    }
+}
+
 impl DcentraldConfig {
     /// Load configuration from a TOML file.
     ///
     /// Returns an error if the file cannot be read or parsed.
     pub fn load(path: &str) -> Result<Self> {
+        // A fixture may supply the immutable identity directory beside its
+        // isolated data bank. This exercises the real startup loader without
+        // teaching production diagnostics to mutate a running configuration.
+        #[cfg(test)]
+        if let Some(bank) = Path::new(path).parent().and_then(Path::parent)
+            .filter(|_| Path::new(path).ends_with("data/dcentrald.toml"))
+        {
+            let identity = bank.join("identity");
+            if bank.is_absolute() && bank != Path::new("/") && identity.join("board_target").is_file() {
+                return Self::load_with_board_identity(path, &identity);
+            }
+        }
         let contents = read_bounded_config(Path::new(path))?;
+        Self::parse_loaded(path, &contents, Path::new("/etc/dcentos"))
+    }
+
+    /// Upgrade entry used by startup before the REST server or other config
+    /// writers begin. Diagnostic, simulator and admission reads stay pure.
+    pub(crate) fn load_with_board_identity(path: &str, identity: &Path) -> Result<Self> {
+        let primary = Path::new(path);
+        let contents = if drop1::is_primary(primary) {
+            let _guard = dcentrald_api::atomic_io::config_write_lock();
+            let raw = read_bounded_config(primary)?;
+            // Only NotFound on the primary itself grants fallback authority.
+            drop1::migrate(primary, &raw, identity).map_err(|err| {
+                if load_error_is_definitely_absent(&err) {
+                    anyhow::anyhow!("unable to preserve the existing primary during migration")
+                } else { err }
+            })?
+        } else {
+            read_bounded_config(primary)?
+        };
+        Self::parse_loaded(path, &contents, identity)
+    }
+
+    fn parse_loaded(path: &str, contents: &str, identity: &Path) -> Result<Self> {
         let mut config: Self = toml::from_str(&contents)
             .with_context(|| format!("failed to parse config file: {}", path))?;
         config.normalize_legacy_fields()?;
+        // Efficiency is both a valid explicit request and the enum's default.
+        // Resolve the Hacker default only when the original config omitted it.
+        let default_target = dcentrald_autotuner::config::TuneTarget::for_mode(config.mode.active.as_str());
+        if config.autotuner.target_mode != default_target
+            && config.autotuner.target_mode == dcentrald_autotuner::config::TuneTarget::default()
+        {
+            let table: toml::Table = toml::from_str(&contents)
+                .with_context(|| format!("failed to inspect autotuner target in {}", path))?;
+            let has_target = table.get("autotuner")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|section| section.contains_key("target_mode"));
+            if !has_target {
+                config.autotuner.target_mode = default_target;
+            }
+        }
+        config.normalize_bm1396_profile_voltage(identity)?;
         config.validate()?;
         Ok(config)
+    }
+
+    fn normalize_bm1396_profile_voltage(&mut self, identity: &Path) -> Result<()> {
+        use dcentrald_common::bm1396_config::{
+            validate_legacy_factory_voltage, LEGACY_FACTORY_VOLTAGE_MV,
+        };
+        use dcentrald_common::AsicProtocolIdentity;
+
+        let serial = self
+            .mining
+            .serial_chip_type
+            .as_deref()
+            .and_then(AsicProtocolIdentity::from_chip_label);
+        let model = self
+            .mining
+            .model_chip_id()
+            .and_then(AsicProtocolIdentity::from_chip_id);
+        if self.mining.voltage_mv != LEGACY_FACTORY_VOLTAGE_MV
+            || (serial != Some(AsicProtocolIdentity::Bm1396)
+                && model != Some(AsicProtocolIdentity::Bm1396))
+        {
+            return Ok(());
+        }
+
+        validate_legacy_factory_voltage(
+            identity,
+            self.mining.model.as_deref(),
+            serial,
+            self.mining.serial_chip_count.map(u16::from),
+        )
+        // A missing identity marker cannot authorize fallback to a different config.
+        .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            model == Some(AsicProtocolIdentity::Bm1396),
+            "legacy BM1396 voltage requires the configured model's BM1396 catalog identity"
+        );
+        self.mining.voltage_mv = 0;
+        Ok(())
     }
 
     /// A safe, fully-defaulted, MINING-DISABLED config for fail-closed
@@ -434,7 +597,7 @@ impl DcentraldConfig {
     /// paths are missing or corrupt. The empty-document parse is infallible by
     /// construction; `management_only_default_is_fail_closed` pins that invariant
     /// so a future field that drops `#[serde(default)]` fails CI rather than the
-    /// `expect()` firing in the field on a real unit. (gap-swarm daemon-startup #1/#9)
+    /// `expect` firing in the field on a real unit. (gap-swarm daemon-startup #1/#9)
     pub fn management_only_default() -> Self {
         let mut cfg: Self = toml::from_str("").expect(
             "empty TOML must parse to all-serde-defaults — every DcentraldConfig field is \
@@ -456,7 +619,16 @@ impl DcentraldConfig {
     /// — never a partial. The directory is fsync'd too so the rename itself
     /// survives a power loss.
     pub fn save(&self, path: &str) -> Result<()> {
-        let contents = toml::to_string_pretty(self).context("failed to serialize config")?;
+        let contents = if drop1::is_primary(Path::new(path)) {
+            let mut table = toml::Table::try_from(self)?;
+            if let Some(general) = table.get_mut("general").and_then(toml::Value::as_table_mut) {
+                let version = self.general.schema_version.unwrap_or_default().max(dcentrald_api::PERSISTED_CONFIG_SCHEMA);
+                general.insert("schema_version".into(), toml::Value::Integer(version));
+            }
+            toml::to_string_pretty(&table)?
+        } else {
+            toml::to_string_pretty(self).context("failed to serialize config")?
+        };
         atomic_write(Path::new(path), contents.as_bytes())
             .with_context(|| format!("failed to write config file: {}", path))?;
         Ok(())
@@ -469,6 +641,19 @@ impl DcentraldConfig {
     pub fn mining_start_enabled(&self) -> bool {
         self.mining.enabled
             && (self.has_configured_pool() || crate::firstlight_census::pool_free_start_is_admitted())
+    }
+
+    /// The `[datum]` section translated for the stratum router — `Some`
+    /// only when a present section survived the startup gate
+    /// (`validate_datum_contract`, run in `validate`). Datum-feature
+    /// builds only: every other build refused a present section at
+    /// startup, so `None` there is the law, not a silent ignore.
+    #[cfg(feature = "datum")]
+    pub fn router_datum_config(&self) -> Option<dcentrald_stratum::datum::config::DatumConfig> {
+        self.datum
+            .as_ref()
+            .filter(|section| section.is_present())
+            .map(DatumSectionConfig::stratum_datum_config)
     }
 
     /// Exact credential-free policy admitted by the S19k first-install
@@ -507,8 +692,16 @@ impl DcentraldConfig {
     fn normalize_legacy_fields(&mut self) -> Result<()> {
         self.power.normalize_legacy_fields()?;
 
-        if self.mode.active.eq_ignore_ascii_case("heater") {
-            self.mode.active = "home".to_string();
+        // D11 mode alias migration: accept Heating/Standard/Advanced display
+        // titles as well as legacy heater/mining/home/standard/hacker IDs and
+        // normalize to canonical backend IDs (`home`, `standard`, `hacker`).
+        let normalized_mode = normalize_mode_alias(&self.mode.active);
+        if normalized_mode != self.mode.active {
+            self.mode.active = normalized_mode.to_string();
+        }
+
+        if self.general.config_schema_version == 0 {
+            self.general.config_schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
         }
 
         if let Some(heater) = self.legacy_heater.take() {
@@ -655,8 +848,66 @@ impl DcentraldConfig {
                     "enabled power.psu_override requires a non-empty model name so bypass applicability is explicit"
                 );
             }
+            // -----------------------------------------------------------------
+            // LOKI-L1 interlock (2026-11-05, audit §5 Wave L1) — a declared
+            // variant is a chassis fact, not a display string. This extends
+            // the  D1-1 proof-run gate (s19j_hybrid_mining.rs
+            // `am2_wave56_override_runtime_preflight`) to ORDINARY fleet
+            // runs: a unit that declares the Loki / bare-APW3 topology must
+            // boot into the PSU-override posture, never the smart-APW
+            // auto-detect branch (the refusal-to-mine default the EE review
+            // called "OVER-CONFIGURED... high blast radius if forgotten").
+            // -----------------------------------------------------------------
+            if let Some(variant) = ovr.psu_hardware_variant {
+                if variant.is_fixed_rail() && !ovr.enabled {
+                    anyhow::bail!(
+                        "power.psu_override.psu_hardware_variant = \"{}\" requires enabled = true \
+                         — a declared non-smart-PSU chassis must boot into the PSU-override posture, \
+                         not the smart-APW auto-detect branch (LOKI-L1 interlock, extends the \
+                         Wave56 D1-1 gate to ordinary fleet runs). Either set enabled = true, or \
+                         declare \"stock-apw12\" if this unit really has a smart APW12.",
+                        variant.as_str()
+                    );
+                }
+                if matches!(variant, PsuHardwareVariant::BareApw3)
+                    && ovr.no_smbus_peer != Some(true)
+                {
+                    return Err(anyhow::Error::new(
+                        dcentrald_api::StartupConfigReason::BareApw3RequiresNoPeer,
+                    ).context(
+                        "power.psu_override.psu_hardware_variant = \"bare-apw3\" requires \
+                         no_smbus_peer = true — a bare APW3 has NO SMBus peer at i2c-0@0x10, so \
+                         the lenient smart-APW12 probe must be hard-skipped (EE-LOKI-001 \
+                         phantom-device defense; LOKI-L1 interlock).",
+                    ));
+                }
+                // `stock-apw12` deliberately carries no requirement: the
+                // wizard's scenario (c) writes it with enabled=false (the
+                // canonical smart-APW12 handshake path).
+            }
+            // -----------------------------------------------------------------
+            // EE-LOKI-002 (LOW, 2026-05-22 EE review §2; landed LOKI-L1
+            // 2026-11-05) — non-blocking semantic-conflict warning.
+            // -----------------------------------------------------------------
+            if psu_override_psu_voltage_mv_conflicts(ovr, self.psu.voltage_mv) {
+                tracing::warn!(
+                    psu_voltage_mv = self.psu.voltage_mv,
+                    override_model = %ovr.model,
+                    override_voltage_v = ovr.voltage_v,
+                    psu_hardware_variant = ?ovr.psu_hardware_variant,
+                    "EE-LOKI-002: [psu].voltage_mv is the SMART-APW12 rail target but this unit \
+                     declares the fixed-PSU variant above — on the override branch it is unused \
+                     (power estimation uses psu_override.voltage_v) and is kept only as the \
+                     smart-branch fallback value. Non-blocking conflict warning; align \
+                     [psu].voltage_mv with the declared rail or ignore."
+                );
+            }
         }
         if let Err(e) = self.autotuner.validate() {
+            if self.autotuner.schedule.validate().as_ref().err() == Some(&e) {
+                return Err(anyhow::Error::new(dcentrald_api::StartupConfigReason::InvalidSchedule)
+                    .context(e));
+            }
             anyhow::bail!(e);
         }
         // Off-grid voltage threshold validation
@@ -842,7 +1093,16 @@ impl DcentraldConfig {
                 }
             }
         }
-        if self.mining.enabled && !self.has_configured_pool() {
+        if matches!(self.mode.active.trim().to_ascii_lowercase().as_str(), "home" | "heater")
+            && self.mode.home.pool.requests_override()
+        {
+            anyhow::bail!(
+                "[mode.home.pool] cannot route mining on this build. Configure the payout URL \
+                 and worker in [pool] before restarting in home mode"
+            );
+        }
+        if self.mining.enabled && !self.has_configured_pool()
+            && !(self.pool.url.is_empty() && self.pool.worker.is_empty()) {
             anyhow::bail!(
                 "mining.enabled requires both pool.url and pool.worker — configure a pool before enabling mining"
             );
@@ -887,8 +1147,15 @@ impl DcentraldConfig {
             );
         }
 
-        // DESK_NOW rank 12: DATUM is not implemented; V2Only must not silently
-        // speak V1 on a missing/V1-incompatible backup.
+        // DESK_NOW rank 12 (updated by the Z4 D4 daemon wiring, 2026-11-08):
+        // the daemon's DEFAULT build does not compile the DATUM client
+        // (the opt-in `datum` cargo feature forwards to
+        // dcentrald-stratum/datum), so `datum*` protocol strings are
+        // refused fail-closed by the naming law; V2Only must not silently
+        // speak V1 on a missing/V1-incompatible backup. In datum-feature
+        // builds the naming law passes the string — the routing law
+        // (never a route; `[datum]` section only) is the stratum
+        // router's contract (`validate_v2_only_contract`).
         refuse_datum_protocol(self.pool.protocol.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
         if let Some(endpoint) = self.pool.failover1.as_ref() {
             refuse_datum_protocol(endpoint.protocol.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
@@ -915,17 +1182,209 @@ impl DcentraldConfig {
             v2_only_backup_refusal(self.pool.protocol.as_deref(), &backups)
                 .map_err(|e| anyhow::anyhow!(e))?;
         }
+
+        // ---- [datum] section gate (Z4 DATUM D4 daemon wiring, 2026-11-08) ----
+        // Absent/key-empty = inert (no datum path; byte-identical daemon).
+        // Present = the DATUM primary law, enforced at STARTUP so the
+        // daemon never boots an invalid datum contract:
+        #[cfg(feature = "datum")]
+        if let Some(section) = self.datum.as_ref().filter(|section| section.is_present()) {
+            let datum = section.stratum_datum_config();
+            // The payout seam belongs to a complete datum primary: a
+            // payout address with no datum pool would translate to an
+            // inert section (silently dead config) — refuse fail-closed.
+            if section.pool_address_is_set() && !datum.is_configured() {
+                anyhow::bail!(
+                    "[datum].pool_address is set but the DATUM primary is not configured — \
+                     pool_address belongs to a complete [datum] section (pool_host, pool_port, \
+                     pool_static_sign_pk, pool_static_box_pk); a payout address with no datum \
+                     pool is refused, never silently ignored"
+                );
+            }
+            // The SAME gate the router re-runs at `run` time, with its
+            // exact refusal text (quota+datum refuses; V2Only conflict
+            // refuses; ≥1 ordinary V1 backup required; pinned identity
+            // complete and 32-byte hex).
+            let stratum = build_stratum_config(
+                self,
+                stratum_donation_config(&self.donation),
+                self.mining.version_rolling,
+                self.sv2.channel_type.eq_ignore_ascii_case("extended")
+                    || self.job_declaration.enabled,
+            );
+            dcentrald_stratum::router::validate_datum_contract(&stratum, &datum)
+                .map_err(|reason| anyhow::anyhow!(reason))?;
+            if self.mining.enabled {
+                anyhow::bail!(
+                    "[datum] is transport-only in this build. Mining requires a production \
+                     template source and operator payout-script validation. Remove [datum] to \
+                     mine Stratum V1/V2 pools"
+                );
+            }
+        }
+        // Feature cut (mirrors refuse_datum_protocol's message law): a
+        // present [datum] section in a build without the `datum` feature
+        // refuses to start — the DATUM client is not compiled in, and the
+        // operator's primary-pool intent must not be silently ignored.
+        #[cfg(not(feature = "datum"))]
+        if self
+            .datum
+            .as_ref()
+            .is_some_and(DatumSectionConfig::is_present)
+        {
+            anyhow::bail!(
+                "[datum] section is not compiled into this build: enable the `datum` \
+                 cargo feature of dcentrald (the DATUM client is sim-proven, opt-in). \
+                 Remove the [datum] section to mine Stratum V1/V2 pools"
+            );
+        }
         self.hash_on_disconnect
             .policy
             .refuse_unimplemented()
             .map_err(|e| anyhow::anyhow!(e))?;
+        if self.hash_on_disconnect.policy == HashOnDisconnectPolicy::StopOnDisconnect {
+            anyhow::bail!(
+                "hash_on_disconnect.policy=stop_on_disconnect is unsupported by the configured \
+                 mining runtime. Selecting it cannot prove an ASIC work or power cutoff"
+            );
+        }
 
         let pool_routing_mode = self.pool.routing_mode.trim();
-        if pool_routing_mode != "failover" && pool_routing_mode != "weighted_split" {
+        if pool_routing_mode != "failover"
+            && pool_routing_mode != "weighted_split"
+            && pool_routing_mode != "quota"
+        {
             anyhow::bail!(
-                "pool.routing_mode ('{}') must be 'failover' or 'weighted_split'",
+                "pool.routing_mode ('{}') must be 'failover', 'weighted_split', or 'quota'",
                 self.pool.routing_mode
             );
+        }
+        if pool_routing_mode == "quota" {
+            // H-04 quota-weighted pool group (2026-11-04). Additive routing
+            // mode: DCENT credits accepted user-route share counts. This is
+            // not target-difficulty-normalized work or cgminer generated-work
+            // allocation. The scheduler is V1-only and requires a real
+            // group; a single-pool quota config is meaningless (nothing to
+            // arbitrate) so it is refused rather than silently ignored.
+            let Some(secondary) = self.pool.failover1.as_ref() else {
+                anyhow::bail!(
+                    "pool.routing_mode='quota' requires [pool.failover1] — a quota group needs at least two pools"
+                );
+            };
+            let validate_endpoint = |label: &str,
+                                     url: &str,
+                                     worker: &str,
+                                     protocol: Option<&str>,
+                                     sv2_url: Option<&str>|
+             -> Result<()> {
+                if url.trim().is_empty() || worker.trim().is_empty() {
+                    anyhow::bail!(
+                        "{label}: pool.routing_mode='quota' requires url/worker on the primary and every failover pool"
+                    );
+                }
+                let protocol = protocol.unwrap_or_default().trim().to_ascii_lowercase();
+                if !matches!(protocol.as_str(), "" | "sv1" | "v1")
+                    || !sv2_url.unwrap_or_default().trim().is_empty()
+                {
+                    anyhow::bail!(
+                        "{label}: pool.routing_mode='quota' is V1-only in this build (the quota scheduler lives in the Stratum V1 client); remove SV2 URLs and use protocol='sv1' or omit protocol"
+                    );
+                }
+                Ok(())
+            };
+            validate_endpoint(
+                "pool",
+                &self.pool.url,
+                &self.pool.worker,
+                self.pool.protocol.as_deref(),
+                self.pool.sv2_url.as_deref(),
+            )?;
+            for (label, endpoint) in [
+                ("pool.failover1", Some(secondary)),
+                ("pool.failover2", self.pool.failover2.as_ref()),
+            ] {
+                if let Some(endpoint) = endpoint {
+                    validate_endpoint(
+                        label,
+                        &endpoint.url,
+                        &endpoint.worker,
+                        endpoint.protocol.as_deref(),
+                        endpoint.sv2_url.as_deref(),
+                    )?;
+                }
+            }
+            if dcentrald_stratum::router::StratumRouter::is_v2_only_protocol(
+                self.pool.protocol.as_deref(),
+            ) {
+                anyhow::bail!(
+                    "pool.routing_mode='quota' cannot be combined with protocol='sv2'/'v2' — V2Only is single-pool"
+                );
+            }
+            let mut quotas: Vec<(String, u32)> =
+                vec![("pool".to_string(), self.pool.quota.unwrap_or(1))];
+            if let Some(endpoint) = self.pool.failover1.as_ref() {
+                quotas.push(("pool.failover1".to_string(), endpoint.quota.unwrap_or(1)));
+            }
+            if let Some(endpoint) = self.pool.failover2.as_ref() {
+                quotas.push(("pool.failover2".to_string(), endpoint.quota.unwrap_or(1)));
+            }
+            for (label, quota) in quotas {
+                if quota == 0 {
+                    anyhow::bail!(
+                        "{label} quota must be >= 1 (quota weights are relative share counts; unset means 1)"
+                    );
+                }
+            }
+            if let Some(interval) = self.pool.quota_rotation_min_interval_secs {
+                if interval > dcentrald_stratum::quota_scheduler::QUOTA_INTERVAL_MAX_SECS {
+                    anyhow::bail!(
+                        "pool.quota_rotation_min_interval_secs ({interval}) must be between 0 and {}",
+                        dcentrald_stratum::quota_scheduler::QUOTA_INTERVAL_MAX_SECS
+                    );
+                }
+            }
+            if let Some(secs) = self.pool.quota_dead_retry_secs {
+                if secs == 0
+                    || secs > dcentrald_stratum::quota_scheduler::QUOTA_INTERVAL_MAX_SECS
+                {
+                    anyhow::bail!(
+                        "pool.quota_dead_retry_secs ({secs}) must be between 1 and {} \
+                         (a dead-pool probe cadence of zero would hammer a down pool)",
+                        dcentrald_stratum::quota_scheduler::QUOTA_INTERVAL_MAX_SECS
+                    );
+                }
+                // QR-02 (round-4 red team): every dead-pool probe executes by
+                // tearing down the healthy session (single-connection
+                // standby), so a cadence below 30 s turns one permanently
+                // dead pool into a near-continuous healthy-session teardown.
+                // The scheduler's QR-01 backoff softens steady state, but the
+                // configured floor must still bound the worst case.
+                if secs < 30 {
+                    anyhow::bail!(
+                        "pool.quota_dead_retry_secs ({secs}) must be >= 30 — a dead-pool \
+                         probe disconnects the healthy session to run (single-connection \
+                         standby), so a faster cadence turns one dead pool into a \
+                         near-continuous mining outage"
+                    );
+                }
+            }
+            // QUOTA-LIVENESS (round-4): the accounting mode is refused here
+            // for any value the scheduler cannot construct from — there is
+            // deliberately NO runtime mutation path for this key (the
+            // pools API never writes it), so validation + restart is the
+            // only way to switch modes: accepted counts and work charges
+            // are incomparable units and a mode change rebuilds the
+            // scheduler with fresh (reset) in-memory service history.
+            if let Some(mode) = self.pool.quota_accounting.as_deref() {
+                if dcentrald_stratum::quota_scheduler::QuotaAccounting::parse(mode).is_none() {
+                    anyhow::bail!(
+                        "pool.quota_accounting ('{}') must be 'accepted' or 'submitted_work' \
+                         — switching modes requires a restart (the scheduler is rebuilt at \
+                         client construction; in-memory service history resets)",
+                        mode
+                    );
+                }
+            }
         }
         if pool_routing_mode == "weighted_split" {
             let Some(secondary) = self.pool.failover1.as_ref() else {
@@ -1517,8 +1976,303 @@ impl PlatformIdentityConfig {
 }
 
 // ---------------------------------------------------------------------------
+// Telemetry consent (T3 qualification receipts, W9-D3)
+// ---------------------------------------------------------------------------
+
+/// Typed `[telemetry]` section — the persisted home of the qualification
+/// receipts CONSENT statement.
+///
+/// SHAPE LAW LIVES IN THE ENGINE: `dcentrald-api`'s
+/// `routes::telemetry_receipts::TelemetryConsent::parse` (strict parse of
+/// `[telemetry.qualification]`: unknown key/class/tier refuses the whole
+/// subsystem) is the one law, and the REST admission surface
+/// (`rest::validate_telemetry_table`) enforces it BEFORE a section is ever
+/// persisted. This typed section exists so a persisted `[telemetry]` PARSES
+/// under this file's `deny_unknown_fields` law (an unknown section or key
+/// still fails the strict load → management-only park, the documented
+/// fail-closed posture). It deliberately does NOT re-validate class names
+/// or the tier range: the daemon crate cannot call the engine parser
+/// (dependency cycle: `dcentrald` depends on `dcentrald-api`), and a second
+/// drifting copy of the law would be worse than none. A hand-edited bad
+/// VALUE (e.g. `health_tier = 9`) parses here typed, and the ENGINE's
+/// live-table strict parse refuses it → subsystem inert + surfaced error.
+///
+/// Defaults are ALL OFF (serde defaults; no opt-out by omission anywhere).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// Two-step consent table. Always serialized (a present-but-empty
+    /// `[telemetry]` is refused at the REST admission surface; the engine
+    /// treats an absent section as "no statement", defaults OFF).
+    #[serde(default)]
+    pub qualification: TelemetryQualificationConfig,
+}
+
+/// `[telemetry.qualification]` — step 1 (collect) + step 2 (transmit).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryQualificationConfig {
+    /// Step 1, collect-consent: sealed LOCAL receipts only.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Enableable classes (`boot_witness`, `update_transition`,
+    /// `mining_health`, `fault`; `tuning_convergence` is reserved — the
+    /// engine's `ENABLEABLE_CLASSES` is the law).
+    #[serde(default)]
+    pub classes: Vec<String>,
+    /// Health detail tier 0|1|2 (engine range law).
+    #[serde(default)]
+    pub health_tier: u8,
+    /// Step 2, transmit-consent: exposes the read-only receipts route to
+    /// an enrolled controller. A separate flag, never a sub-toggle.
+    #[serde(default)]
+    pub transmit: TelemetryTransmitConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryTransmitConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// `[datum]` — the DATUM primary-pool section (Z4 DATUM D4 daemon wiring,
+/// 2026-11-08).
+///
+/// The five `pool_*`/`fallback_stint_secs` fields mirror
+/// `dcentrald_stratum::datum::config::DatumConfig` field-for-field. The daemon
+/// re-declares the TOML shape in EVERY build (the stratum type exists only
+/// behind its opt-in `datum` cargo feature) so a present section is either
+/// parsed and retained for transport diagnostics, or refused at startup.
+/// Production DATUM mining requires a validated template source and payout
+/// script. A feature-enabled build preserves the pinned transport contract
+/// while that production path is unavailable.
+///
+/// # Laws
+///
+/// - **Additive-only**: `DcentraldConfig` gains just this optional
+///   section; absent or key-empty = inert (no datum path anywhere).
+/// - **Fail-closed completeness**: a partially configured section is
+///   refused at startup by the SAME `validate_datum_contract` gate the
+///   router runs (quota+datum refuses; `protocol='sv2'/'v2'` conflict
+///   refuses; ≥1 ordinary Stratum V1 backup required — the fallback
+///   ladder is part of the DATUM safety contract; both pinned identity
+///   keys must parse as 32-byte hex). The daemon refuses to START with
+///   an invalid datum contract, with the gate's exact refusal text.
+/// - **Feature cut** (mirrors `dcentrald_stratum::types::refuse_datum_protocol`'s
+///   message law): a present section in a build without the daemon's
+///   `datum` feature refuses to start — "not compiled into this build:
+///   enable the `datum` cargo feature".
+/// - **Payout seam**: `pool_address` is the operator's mainnet payout
+///   address for the DATUM coinbase remainder output
+///   (`dcentrald-stratum` `datum::mining::DatumMiningConfig::miner_payout_script`
+///   — "the daemon wiring lane owns the operator's real payout script").
+///   The client keeps its SIM `OP_TRUE` placeholder until the D5 node-config
+///   wiring exposes the mining-config seam through the router; this field
+///   is validated-and-held now so the operator surface does not churn
+///   later. Wallet-shaped: mask it in logs (`dcentrald-common/wallet_mask`),
+///   never print it raw.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatumSectionConfig {
+    /// DATUM pool hostname or IP (e.g. `datum-beta1.mine.ocean.xyz`, the
+    /// pinned OCEAN beta reference — documentation anchor only, never a
+    /// default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_host: Option<String>,
+    /// DATUM pool TCP port (e.g. `28915`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_port: Option<u16>,
+    /// Pool STATIC Ed25519 public key, 32 bytes hex — verifies the cmd-2
+    /// handshake signature (the pinned-identity trust anchor; DATUM has
+    /// no certificates). OCEAN's real key is staged by the D5 operator
+    /// ceremony, not shipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_static_sign_pk: Option<String>,
+    /// Pool STATIC X25519 public key, 32 bytes hex — the hello is sealed
+    /// to this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_static_box_pk: Option<String>,
+    /// Override for the datum→V1 fallback stint window (seconds).
+    /// `None` reuses `[pool].primary_return_stability_secs` (the 15-min
+    /// anti-flap default; 0 = immediate retry — same semantics as the V1
+    /// knob).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_stint_secs: Option<u64>,
+    /// The operator's mainnet payout address for the DATUM coinbase
+    /// remainder output — the `miner_payout_script` seam. Held for the
+    /// D5 node-config wiring (the router does not expose the mining-config
+    /// seam yet; the client runs its SIM `OP_TRUE` default until then).
+    /// Wallet-shaped: mask in logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_address: Option<String>,
+}
+
+impl DatumSectionConfig {
+    /// True when ANY field carries a value — the daemon-side "a [datum]
+    /// section is present" test (mirrors the stratum `DatumConfig::
+    /// is_configured` law, plus this lane's `pool_address`). An absent or
+    /// key-empty section is inert: no datum path, no startup gate.
+    #[must_use]
+    pub fn is_present(&self) -> bool {
+        string_field_is_set(&self.pool_host)
+            || self.pool_port.is_some()
+            || string_field_is_set(&self.pool_static_sign_pk)
+            || string_field_is_set(&self.pool_static_box_pk)
+            || self.fallback_stint_secs.is_some()
+            || string_field_is_set(&self.pool_address)
+    }
+
+    /// True when the payout-address seam is populated (trimmed non-empty).
+    fn pool_address_is_set(&self) -> bool {
+        string_field_is_set(&self.pool_address)
+    }
+
+    /// Translate to the stratum crate's `[datum]` shape (the five shared
+    /// fields — `pool_address` stays daemon-held, see the struct docs).
+    /// Only exists in datum-feature builds; the startup gate has already
+    /// validated the translated section by the time this is handed to
+    /// `StratumRouter::with_datum_config`.
+    #[cfg(feature = "datum")]
+    fn stratum_datum_config(&self) -> dcentrald_stratum::datum::config::DatumConfig {
+        dcentrald_stratum::datum::config::DatumConfig {
+            pool_host: self.pool_host.clone(),
+            pool_port: self.pool_port,
+            pool_static_sign_pk: self.pool_static_sign_pk.clone(),
+            pool_static_box_pk: self.pool_static_box_pk.clone(),
+            fallback_stint_secs: self.fallback_stint_secs,
+        }
+    }
+}
+
+/// A set-of-strings string field: `Some` AND trimmed non-empty (an empty
+/// or whitespace-only value counts as unset — the inert law).
+fn string_field_is_set(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|trimmed| !trimmed.is_empty())
+}
+
+// ---------------------------------------------------------------------------
 // General settings
 // ---------------------------------------------------------------------------
+
+/// Current persisted configuration schema version (P0-4 / RG-21).
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+
+fn default_config_schema_version() -> u32 {
+    CURRENT_CONFIG_SCHEMA_VERSION
+}
+
+fn is_default_config_schema_version(version: &u32) -> bool {
+    *version == CURRENT_CONFIG_SCHEMA_VERSION
+}
+
+/// Normalize D11 display titles (`Heating`/`Standard`/`Advanced`) and legacy
+/// mode aliases (`heater`/`space heater`/`mining`) to canonical backend mode
+/// IDs (`home`/`standard`/`hacker`).
+pub fn normalize_mode_alias(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "heating" | "heater" | "space heater" | "space_heater" | "home" => "home",
+        "standard" | "mining" => "standard",
+        "advanced" | "hacker" => "hacker",
+        _ => raw,
+    }
+}
+
+/// Result of a pre-flip dry-run configuration migration check (no disk writes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigMigrationDryRunReport {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub aliases_migrated: Vec<String>,
+    pub notices: Vec<String>,
+    pub normalized_mode: String,
+    pub valid: bool,
+    pub error: Option<String>,
+}
+
+/// Pre-flip dry-run migration validator (P0-4): exercises D11 alias migration
+/// (`Heating`/`Standard`/`Advanced`), legacy `[heater]` folding, and strict
+/// `DcentraldConfig` schema/invariant validation purely in memory without
+/// mutating `/data/dcentrald.toml` or writing any snapshot to disk.
+pub fn dry_run_migrate_config(
+    raw_toml: &str,
+    identity: &Path,
+) -> Result<ConfigMigrationDryRunReport> {
+    let mut table: toml::Table =
+        toml::from_str(raw_toml).context("dry-run config migration: invalid TOML syntax")?;
+
+    let from_version = table
+        .get("general")
+        .and_then(toml::Value::as_table)
+        .and_then(|g| {
+            g.get("config_schema_version")
+                .or_else(|| g.get("schema_version"))
+                .and_then(toml::Value::as_integer)
+        })
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(1);
+
+    let mut aliases_migrated = Vec::new();
+    let mut notices = Vec::new();
+
+    if let Some(mode_table) = table.get_mut("mode").and_then(toml::Value::as_table_mut) {
+        if let Some(raw_active) = mode_table
+            .get("active")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+        {
+            let canonical = normalize_mode_alias(&raw_active).to_string();
+            if canonical != raw_active {
+                aliases_migrated.push(format!("mode.active: {} -> {}", raw_active, canonical));
+                mode_table.insert("active".to_string(), toml::Value::String(canonical));
+            }
+        }
+    }
+
+    if let Some(sv2) = table.get_mut("sv2").and_then(toml::Value::as_table_mut) {
+        if sv2.get("experimental_ack").and_then(toml::Value::as_bool) == Some(false) {
+            sv2.remove("experimental_ack");
+            notices.push("omitted_false_sv2_experimental_ack".to_string());
+        }
+    }
+
+    let general = table
+        .entry("general".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let Some(general_table) = general.as_table_mut() {
+        general_table.insert(
+            "config_schema_version".to_string(),
+            toml::Value::Integer(i64::from(CURRENT_CONFIG_SCHEMA_VERSION)),
+        );
+    }
+
+    let rendered = toml::to_string_pretty(&table)
+        .context("dry-run config migration: failed to serialize migrated table")?;
+
+    match DcentraldConfig::parse_loaded("<dry-run>", &rendered, identity) {
+        Ok(cfg) => Ok(ConfigMigrationDryRunReport {
+            from_version,
+            to_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            aliases_migrated,
+            notices,
+            normalized_mode: cfg.mode.active,
+            valid: true,
+            error: None,
+        }),
+        Err(err) => Ok(ConfigMigrationDryRunReport {
+            from_version,
+            to_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            aliases_migrated,
+            notices,
+            normalized_mode: String::new(),
+            valid: false,
+            error: Some(err.to_string()),
+        }),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1543,6 +2297,15 @@ pub struct GeneralConfig {
     /// writes from emitting a possibly-stale value (the REST path owns the marker).
     #[serde(default, skip_serializing)]
     pub schema_version: Option<i64>,
+
+    /// Explicit unsigned schema version (`#7 P0-4`) used by the pre-flip
+    /// dry-run migration validator while remaining backward compatible with
+    /// pre-0.11 Drop-1 configs (`RG-21`).
+    #[serde(
+        default = "default_config_schema_version",
+        skip_serializing_if = "is_default_config_schema_version"
+    )]
+    pub config_schema_version: u32,
 }
 
 impl Default for GeneralConfig {
@@ -1551,6 +2314,7 @@ impl Default for GeneralConfig {
             hostname: default_hostname(),
             log_level: default_log_level(),
             schema_version: None,
+            config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
         }
     }
 }
@@ -1652,6 +2416,11 @@ pub struct PoolConfig {
     #[serde(default)]
     pub protocol: Option<String>,
 
+    /// Explicit SV2 mining-job layout for this pool. Existing configurations
+    /// retain `legacy_braiins`; select `sri_min_ntime` for modern SRI peers.
+    #[serde(default)]
+    pub sv2_mining_dialect: Sv2MiningDialect,
+
     /// User-pool routing mode: "failover" (default) or "weighted_split".
     #[serde(default = "default_pool_routing_mode")]
     pub routing_mode: String,
@@ -1663,6 +2432,42 @@ pub struct PoolConfig {
     /// Primary route split weight in basis points when weighted_split is active.
     #[serde(default)]
     pub split_bps: Option<u16>,
+
+    /// Quota weight of the PRIMARY pool in quota-weighted pool-group
+    /// routing (`routing_mode = "quota"`, H-04 2026-11-04): the scheduler
+    /// targets relative ACCEPTED-SHARE counts under DCENT's policy. It does
+    /// not apportion hashwork across unequal pool targets or establish
+    /// competitor quota equivalence. Unset → 1. Must be ≥ 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<u32>,
+
+    /// Minimum seconds between proactive quota rotations of the primary
+    /// connection (quota routing mode only). Reconnect-based rotation is
+    /// rate-bounded; `0` selects the pure share-quantum law. Unset → 60.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_rotation_min_interval_secs: Option<u64>,
+
+    /// Seconds between dead-pool retry probes (quota routing mode only;
+    /// each probe is one bounded connect attempt). Unset → 120.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_dead_retry_secs: Option<u64>,
+
+    /// Quota service accounting mode (quota routing mode only; round-4
+    /// 2026-11-05, `QUOTA-LIVENESS-DESIGN.md`). `"accepted"` (default)
+    /// drives rotation by accepted user-route share counts;
+    /// `"submitted_work"` charges each share's original
+    /// `pool_target_difficulty` once per fully-successful submit write and
+    /// drives rotation by expected submitted work — closing the
+    /// rejecting-pool starvation (a live pool that rejects every
+    /// submission otherwise holds the route forever). Both accountings are
+    /// always recorded and exported side by side. NO HOT-SWITCH: the mode
+    /// constructs a fresh scheduler at stratum-client build time; the
+    /// runtime pools API never writes this key, so changing it requires a
+    /// daemon restart, and switching resets in-memory service history
+    /// (persistent state is untouched — neither accounting persists).
+    /// Unset → `"accepted"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_accounting: Option<String>,
 
     /// Legacy dashboard-written priority key. Older API builds wrote this into
     /// `[pool]` even though runtime ordering is defined by table position.
@@ -1734,6 +2539,24 @@ pub struct PoolConfig {
     /// Unset = the shipped default (100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_rate_failover_min_samples: Option<u64>,
+
+    /// **Default false.** Opt-in toggle for honoring **fractional (sub-1.0)
+    /// Stratum V1 pool difficulties** (wave 11, 2026-10-13). With this false
+    /// (the shipped default) every `mining.set_difficulty` value in (0, 1] is
+    /// clamped to the pdiff-1 target (2^224 - 1) — wire behavior byte-identical
+    /// to the pre-flag daemon (the wave-10 share-plumbing audit's load-bearing
+    /// finding). With this true, a sub-1.0 pool difficulty yields its TRUE
+    /// fractional target `floor(pdiff_1 / difficulty)` — spec-correct Stratum
+    /// V1; solo/lottery pools (e.g. public-pool.io at 0.1) send such
+    /// difficulties to low-hashrate miners. Scope: the V1 share-validation
+    /// gate ONLY (never hardware/voltage/frequency/fan paths, never the wire
+    /// parser's non-finite/non-positive refusal). Threads into
+    /// `StratumConfig::honor_fractional_difficulty` at every stratum-client
+    /// construction site. Saturation: difficulties below ~2^-32 saturate to
+    /// the all-FF accept-everything sentinel. Decision record:
+    /// .
+    #[serde(default)]
+    pub honor_fractional_difficulty: bool,
 }
 
 impl Default for PoolConfig {
@@ -1745,14 +2568,20 @@ impl Default for PoolConfig {
             password: default_pool_password(),
             sv2_url: None,
             protocol: None,
+            sv2_mining_dialect: Sv2MiningDialect::default(),
             routing_mode: default_pool_routing_mode(),
             split_cycle_duration_s: default_pool_split_cycle_duration_s(),
             split_bps: None,
+            quota: None,
+            quota_rotation_min_interval_secs: None,
+            quota_dead_retry_secs: None,
+            quota_accounting: None,
             priority: None,
             failover1: None,
             failover2: None,
             smart_failover_enabled: false,
             smart_failover_drive: false,
+            honor_fractional_difficulty: false,
             primary_return_stability_secs: None,
             no_notify_failover_secs: None,
             reject_rate_failover_pct: None,
@@ -1775,7 +2604,12 @@ pub struct PoolEndpoint {
     #[serde(default)]
     pub protocol: Option<String>,
     #[serde(default)]
+    pub sv2_mining_dialect: Sv2MiningDialect,
+    #[serde(default)]
     pub split_bps: Option<u16>,
+    /// Quota weight for quota-weighted pool-group routing (H-04). Unset → 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<u32>,
     #[serde(default, skip_serializing)]
     pub priority: Option<u8>,
 }
@@ -1817,11 +2651,15 @@ pub enum Am2BootOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MiningConfig {
-    /// Whether hashboard mining should start automatically.
+    /// Whether hashboard mining should start automatically once a pool is
+    /// configured.
     ///
-    /// Clean production images default to false so DCENT_OS can cold-boot into
-    /// its own dashboard and service stack without surprise mining.
-    #[serde(default = "default_false")]
+    /// Defaults to true (mine-by-default once pool + Ed25519 runtime handoff
+    /// are configured); unconfigured images still idle cleanly because
+    /// `mining_start_enabled()` requires a configured pool, and
+    /// `DcentraldConfig::management_only_default()` forces `enabled = false`
+    /// for corrupt-config fail-closed recovery.
+    #[serde(default = "default_true")]
     pub enabled: bool,
 
     /// Target ASIC frequency in MHz.
@@ -2008,7 +2846,7 @@ pub struct MiningConfig {
     pub am2_force_braiins_glitch_mirror_write: bool,
 
     /// Phase 2b: HBx_RESET pulse LOW hold duration in ms (default 4000ms; S9 pattern uses 4000ms).
-    /// Per  S9 cold-boot agent: BM1362 may need a longer reset hold to flush
+    /// Per  S9 cold-boot analysis: BM1362 may need a longer reset hold to flush
     /// previous-firmware state cleanly, mirroring the BraiinsOS BM1387 `init_and_split`
     /// pattern that holds chains in UART BREAK reset for ~4 seconds before any UART
     /// traffic. Set to 4000 (default) for S9-pattern parity; set to 20 to revert to
@@ -2017,7 +2855,7 @@ pub struct MiningConfig {
     pub am2_reset_hold_ms: u64,
 
     /// Phase 3c: post-ENABLE settle window before chain UART probe (default 4000ms; S9 pattern).
-    /// Per  S9 cold-boot agent: BM1362 PLL + clock distribution may need more
+    /// Per  S9 cold-boot analysis: BM1362 PLL + clock distribution may need more
     /// time to stabilise at 13.7V than the legacy 1.2 s window allowed. S9 BraiinsOS
     /// waits ~4 s after PIC voltage enable before any chain UART traffic. Set to 1200
     /// to revert to the legacy short settle if the longer wait causes regressions.
@@ -2027,7 +2865,7 @@ pub struct MiningConfig {
     /// Stage the BM1362 PLL ramp instead of slamming the target frequency in
     /// two writes.
     ///
-    ///  BM1368-vs-BM1362 comparison agent identified BM1362's direct
+    ///  BM1368-vs-BM1362 comparison identified BM1362's direct
     /// PLL slam (default ~50 MHz → 525 MHz in two writes with 10 ms spacing,
     /// no lock-check) as the most likely root cause of `a lab unit`'s chain UART
     /// silence — even at 13.7 V rail engaged. BM1368 (working on `a lab unit`)
@@ -2172,6 +3010,15 @@ impl MiningConfig {
             .unwrap_or_else(|| vec![default_device.to_string()])
     }
 
+    /// Pure chain-UART name admission for `validate_serial_devices`:
+    /// `/dev/ttyS*` always; `/dev/ttyPS*` only under the explicit twin-scope
+    /// opt-in (`am2_topology::twin_serial_ttyps_admitted` — QEMU emulation
+    /// twin ONLY, never real hardware). Nothing else (`ttyUSB`, bare names,
+    /// arbitrary paths) is ever admitted, with or without the flag.
+    fn serial_device_name_admitted(device: &str, admit_twin_ttyps: bool) -> bool {
+        device.starts_with("/dev/ttyS") || (admit_twin_ttyps && device.starts_with("/dev/ttyPS"))
+    }
+
     fn validate_serial_devices(&self) -> Result<()> {
         let Some(devices) = self.serial_devices.as_ref() else {
             return Ok(());
@@ -2183,15 +3030,21 @@ impl MiningConfig {
             );
         }
 
+        let admit_twin_ttyps = dcentrald_common::am2_topology::twin_serial_ttyps_admitted();
         for (idx, device) in devices.iter().enumerate() {
             if device.trim().is_empty() {
                 anyhow::bail!("mining.serial_devices[{}] cannot be empty", idx);
             }
-            if !device.starts_with("/dev/ttyS") {
+            if !Self::serial_device_name_admitted(device, admit_twin_ttyps) {
                 anyhow::bail!(
-                    "mining.serial_devices[{}] ('{}') must be a /dev/ttyS* chain UART path",
+                    "mining.serial_devices[{}] ('{}') must be a /dev/ttyS* chain UART path{}",
                     idx,
-                    device
+                    device,
+                    if admit_twin_ttyps {
+                        " (twin scope admits only /dev/ttyPS1 — DCENT_TWIN_SERIAL_TTYPS=1)"
+                    } else {
+                        ""
+                    }
                 );
             }
             if devices[..idx]
@@ -2212,13 +3065,13 @@ impl MiningConfig {
 impl Default for MiningConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             frequency_mhz: default_frequency(),
             voltage_mv: default_voltage(),
             suggest_difficulty: default_suggest_difficulty(),
             passthrough: false,
             am2_boot_origin: None,
-            // P0 FIX (2026-03-25, DCENT_Swarm): Default to true — ASICBoost provides
+            // P0 FIX (2026-03-25, engineering review): Default to true — ASICBoost provides
             // ~20-25% more effective hashrate. Pools that don't support it gracefully
             // degrade (mining.configure is optional). Default false cost ~$49/yr per miner.
             version_rolling: true,
@@ -2390,6 +3243,125 @@ pub struct PowerConfig {
     pub calibration: Option<dcentrald_autotuner::PowerCalibration>,
 }
 
+/// LOKI-L1 (2026-11-05, audit §5 Wave L1) — the typed PSU hardware variant.
+///
+/// Promotes the  free-string metadata field to a typed chassis fact.
+/// The serde wire format is byte-identical to the legacy strings — exactly
+/// what the  wizard has always written and exactly what lives in the
+/// functional `/etc/dcentos/psu_hardware_variant` stamp file — so existing
+/// Loki-IN TOMLs round-trip unchanged. Deserialization accepts the three
+/// canonical spellings case-insensitively (mirroring the
+/// `eq_ignore_ascii_case` leniency of the `a lab unit` fingerprint predicates);
+/// an unknown string now fails config load with an operator-facing reason:
+/// a declared chassis fact may not be a silent typo. The  field never
+/// had a documented fourth value — the dashboard radio offers exactly these
+/// three (`PsuOverrideStep.tsx::PsuHardwareVariant`).
+///
+/// Semantics (audit §1.1/§2):
+/// - [`Loki`] — APW3 + Loki spoof board at i2c-0@0x10. The rail is
+///   pot-fixed (the spoof's `0x83 SetVoltage` is a protocol-courtesy NOP);
+///   the opportunistic smart-APW12 lenient handshake is the proven `a lab unit`
+///   recipe on these units and stays enabled.
+/// - [`BareApw3`] — modded APW3 with NO spoof board: the software-only
+///   fleet build-out target. Nothing exists at 0x10, so the lenient probe
+///   must be hard-skipped (`no_smbus_peer = true` is REQUIRED — the
+///   validate() interlock).
+/// - [`StockApw12`] — genuine smart APW121215a/APW12+; normally runs the
+///   auto-detect branch with the override disabled (wizard scenario (c)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum PsuHardwareVariant {
+    /// APW3 + Loki spoof board (i2c-0@0x10 answers the APW12 handshake).
+    #[serde(rename = "loki")]
+    Loki,
+    /// APW3 with NO Loki board — bare-modded, the kit-less fleet target.
+    #[serde(rename = "bare-apw3")]
+    BareApw3,
+    /// Genuine smart APW121215a / APW12+ (no Loki, no APW3 mod).
+    #[serde(rename = "stock-apw12")]
+    StockApw12,
+}
+
+impl PsuHardwareVariant {
+    /// The canonical wire/stamp-file spellings, in enum order. Mirrored by
+    /// the dashboard wizard radio and the REST PUT allowlist
+    /// (`rest/late.rs::ALLOWED_PSU_HARDWARE_VARIANTS`).
+    pub const CANONICAL_VALUES: [&'static str; 3] = ["loki", "bare-apw3", "stock-apw12"];
+
+    /// Parse a declared variant string (case-insensitive, surrounding
+    /// whitespace tolerated — the same leniency the `a lab unit` fingerprint
+    /// predicates apply to the stamp file). `None` = not a canonical value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "loki" => Some(Self::Loki),
+            "bare-apw3" => Some(Self::BareApw3),
+            "stock-apw12" => Some(Self::StockApw12),
+            _ => None,
+        }
+    }
+
+    /// The canonical lowercase spelling (identical to the serde rename, so
+    /// TOML/JSON serialization and the stamp file never disagree).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Loki => "loki",
+            Self::BareApw3 => "bare-apw3",
+            Self::StockApw12 => "stock-apw12",
+        }
+    }
+
+    /// Whether the PSU OUTPUT rail is physically fixed (potentiometer-set)
+    /// with no software rail actuator. True for both the Loki and bare APW3
+    /// mod topologies (the spoof's SetVoltage is a courtesy NOP); false for
+    /// the genuine smart APW12 whose DAC the firmware drives.
+    pub const fn is_fixed_rail(&self) -> bool {
+        matches!(self, Self::Loki | Self::BareApw3)
+    }
+}
+
+impl std::fmt::Display for PsuHardwareVariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Case-insensitive custom deserialization (see the enum doc — plain serde
+/// `rename` matching would be exact-case and needlessly brick a hand-edited
+/// `"Loki"`; canonical lowercase is always re-serialized).
+impl<'de> Deserialize<'de> for PsuHardwareVariant {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct VariantVisitor;
+        impl<'de> serde::de::Visitor<'de> for VariantVisitor {
+            type Value = PsuHardwareVariant;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "a psu_hardware_variant string: one of {} (case-insensitive)",
+                    PsuHardwareVariant::CANONICAL_VALUES.join(", ")
+                )
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                PsuHardwareVariant::parse(value).ok_or_else(|| {
+                    E::custom(format!(
+                        "unknown psu_hardware_variant {:?} — allowed values: {}. The \
+                         Wave-23 free-string metadata field is a TYPED chassis fact \
+                         since LOKI-L1 (2026-11-05); fix the declaration \
+                         ( §5 Wave L1)",
+                        value.trim(),
+                        PsuHardwareVariant::CANONICAL_VALUES.join(", ")
+                    ))
+                })
+            }
+        }
+        deserializer.deserialize_str(VariantVisitor)
+    }
+}
+
 /// PSU override configuration for fixed-voltage PSUs (APW3, APW7).
 ///
 /// These PSUs have a physically-set voltage (adjustable via potentiometer)
@@ -2425,18 +3397,22 @@ pub struct PsuOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_smbus_peer: Option<bool>,
 
-    ///  (2026-05-22) — operator-declared PSU hardware variant for
-    /// dashboard display + future telemetry. Common values: `"loki"`
-    /// (APW3 + Loki spoof board on i2c-0), `"bare-apw3"` (APW3 with NO
-    /// Loki, the bare-modded fleet build-out target), `"stock-apw12"`
-    /// (genuine APW121215a / APW12+; rarely used with override branch).
-    /// Logged at daemon startup; surfaced in `/api/config/psu-override`
-    /// and `/api/status` for dashboard display. NOT consumed by any
-    /// mining decision path — operator metadata only.
+    ///  (2026-05-22) / LOKI-L1 (2026-11-05) — operator-declared PSU
+    /// hardware variant, now TYPED ([`PsuHardwareVariant`]): `"loki"` (APW3 +
+    /// Loki spoof board on i2c-0), `"bare-apw3"` (APW3 with NO Loki — the
+    /// bare-modded fleet build-out target), `"stock-apw12"` (genuine
+    /// APW121215a / APW12+). Surfaced in `/api/config/psu-override` and
+    /// `/api/status` for dashboard display, and — since LOKI-L1 — enforced
+    /// as a chassis fact by the validate() interlock: a declared loki /
+    /// bare-apw3 variant REQUIRES `enabled = true`, and bare-apw3 REQUIRES
+    /// `no_smbus_peer = true`. The RUNTIME consumers ( recipe
+    /// guard, serial D6-4 MCR-OUT2 gate, hybrid  predicate) read
+    /// the `/etc/dcentos/psu_hardware_variant` stamp file, which the wizard
+    /// now writes in the same transaction as this field (rest/late.rs).
     ///
     /// Default `None` = unset; byte-identical TOML for existing units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub psu_hardware_variant: Option<String>,
+    pub psu_hardware_variant: Option<PsuHardwareVariant>,
 }
 
 fn default_psu_model() -> String {
@@ -2447,6 +3423,28 @@ fn default_psu_voltage() -> f64 {
     12.0
 }
 
+/// EE-LOKI-002 (LOW) predicate — does `[psu].voltage_mv` (the SMART-APW12
+/// rail target, serde default 15200) semantically conflict with an ACTIVE
+/// declared fixed-PSU variant?
+///
+/// Fires only when the operator DECLARED a variant (a chassis fact) that is
+/// non-stock AND the override branch is enabled AND the smart-rail target
+/// sits above 14 000 mV (the EE review's trigger — a Loki/bare APW3 rail is
+/// ~12.0-12.8 V, so a >14 V smart target is leftover smart-branch config).
+/// Deliberately does NOT fire for `psu_hardware_variant = None`: those are
+/// the legacy Loki-IN units (`a lab unit`/`a lab unit` runtime configs) whose boot log
+/// shape is pinned byte-identical by the LOKI-L1 hard constraint.
+pub(crate) fn psu_override_psu_voltage_mv_conflicts(
+    ovr: &PsuOverride,
+    psu_voltage_mv: u32,
+) -> bool {
+    ovr.enabled
+        && ovr
+            .psu_hardware_variant
+            .is_some_and(|variant| variant != PsuHardwareVariant::StockApw12)
+        && psu_voltage_mv > 14_000
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2454,11 +3452,71 @@ mod tests {
         enumerated_nominal_hashrate_ghs, load_error_is_definitely_absent,
         profile_nominal_hashrate_ghs, resolve_stratum_nominal_hashrate, stratum_donation_config,
         CurtailmentScheduleConfig, DcentraldConfig, HashOnDisconnectPolicy, MiningConfig,
-        NominalHashrateSource, PowerConfig, PsuOverride, WatchdogConfig,
-        MAX_PERSISTED_CONFIG_BYTES, TEST_PLATFORM_CLAMP,
+        NominalHashrateSource, PowerConfig, PsuHardwareVariant, PsuOverride, TelemetryConfig,
+        Sv2MiningDialect, WatchdogConfig, MAX_PERSISTED_CONFIG_BYTES, TEST_PLATFORM_CLAMP,
     };
     use dcentrald_api::NetworkBlockConfig;
     use proptest::prelude::*;
+
+    #[test]
+    fn sv2_mining_dialects_survive_save_reload_and_stratum_bridge() {
+        let source = r#"
+[pool]
+url = "stratum+tcp://primary.invalid:3333"
+worker = "primary"
+password = "x"
+sv2_mining_dialect = "sri_min_ntime"
+[pool.failover1]
+url = "stratum+tcp://first.invalid:3333"
+worker = "first"
+password = "x"
+sv2_mining_dialect = "sri_min_ntime"
+[pool.failover2]
+url = "stratum+tcp://second.invalid:3333"
+worker = "second"
+password = "x"
+"#;
+        let mut config: DcentraldConfig = toml::from_str(source).unwrap();
+        config.mining.enabled = false;
+        let path = std::env::temp_dir().join(format!(
+            "dcent-sv2-dialect-{}-{}.toml", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        config.save(path.to_str().unwrap()).unwrap();
+        let reloaded = DcentraldConfig::load(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let bridged = build_stratum_config(
+            &reloaded, stratum_donation_config(&reloaded.donation), false, false,
+        );
+        assert_eq!(bridged.pool1.sv2_mining_dialect, Sv2MiningDialect::SriMinNtime);
+        assert_eq!(bridged.pool2.unwrap().sv2_mining_dialect, Sv2MiningDialect::SriMinNtime);
+        assert_eq!(bridged.pool3.unwrap().sv2_mining_dialect, Sv2MiningDialect::LegacyBraiins);
+    }
+
+    #[test]
+    fn sv2_experimental_ack_round_trips_into_router_config() {
+        for (setting, ack) in [("", false), ("experimental_ack = false", false), ("experimental_ack = true", true)] {
+            let config: DcentraldConfig = toml::from_str(&format!("[sv2]\nprefer_sv2 = true\n{setting}")).unwrap();
+            let bridged = build_stratum_config(&config, stratum_donation_config(&config.donation), false, false);
+            assert_eq!(serde_json::to_value(bridged).unwrap()["experimental_sv2_ack"], ack);
+            let saved = toml::Value::try_from(&config.sv2).unwrap();
+            assert_eq!(saved.get("experimental_ack").map(toml::Value::as_bool), ack.then_some(Some(true)));
+        }
+        assert!(toml::from_str::<DcentraldConfig>("[sv2]\nexperimental_ack = 'true'").is_err());
+    }
+
+    #[test]
+    fn sv2_mining_dialect_schema_defaults_legacy_and_rejects_bad_explicit_values() {
+        let old: DcentraldConfig = toml::from_str("").unwrap();
+        assert_eq!(old.pool.sv2_mining_dialect, Sv2MiningDialect::LegacyBraiins);
+        for value in ["true", "42", "\"auto\"", "[]", "{}"] {
+            for section in ["pool", "pool.failover1", "pool.failover2"] {
+                let source = format!("[{section}]\nurl = \"stratum+tcp://pool.invalid:3333\"\nworker = \"w\"\npassword = \"x\"\nsv2_mining_dialect = {value}\n");
+                let error = toml::from_str::<DcentraldConfig>(&source).unwrap_err();
+                assert!(error.to_string().contains("sv2_mining_dialect"), "{error}");
+            }
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(96))]
@@ -2514,7 +3572,9 @@ mod tests {
                     password: "secret".into(),
                     sv2_url: None,
                     protocol: Some("sv1".into()),
+                    sv2_mining_dialect: Sv2MiningDialect::default(),
                     split_bps: None,
+                    quota: None,
                     priority: None,
                 })
             }),
@@ -2525,7 +3585,9 @@ mod tests {
                     password: "secret".into(),
                     sv2_url: None,
                     protocol: Some("sv1".into()),
+                    sv2_mining_dialect: Sv2MiningDialect::default(),
                     split_bps: None,
+                    quota: None,
                     priority: None,
                 })
             }),
@@ -2642,6 +3704,57 @@ mod tests {
         assert!(
             !cfg.mining_start_enabled(),
             "management-only default must NOT start mining (no PSU/chain energize)"
+        );
+    }
+
+    /// W9-D3: the `[telemetry]` consent section parses under
+    /// deny_unknown_fields (so a persisted consent statement does NOT park
+    /// the daemon management-only at next start), defaults ALL OFF, and
+    /// unknown keys still refuse the strict load (the fail-closed posture
+    /// for hand-edits). The engine (dcentrald-api
+    /// routes/telemetry_receipts.rs) remains the shape law.
+    #[test]
+    fn telemetry_section_parses_defaults_off_and_refuses_unknowns() {
+        // Absent section → all-serde-defaults → consent fully OFF.
+        let cfg = DcentraldConfig::management_only_default();
+        assert_eq!(cfg.telemetry, TelemetryConfig::default());
+        assert!(!cfg.telemetry.qualification.enabled);
+        assert!(cfg.telemetry.qualification.classes.is_empty());
+        assert_eq!(cfg.telemetry.qualification.health_tier, 0);
+        assert!(!cfg.telemetry.qualification.transmit.enabled);
+
+        // The persisted form of the dashboard consent pane's opt-in POST
+        // parses typed and reads back exactly.
+        let cfg: DcentraldConfig = toml::from_str(
+            "[telemetry.qualification]\nenabled = true\n\
+             classes = [\"boot_witness\", \"fault\"]\nhealth_tier = 2\n\
+             [telemetry.qualification.transmit]\nenabled = true\n",
+        )
+        .expect("persisted consent statement must parse");
+        assert!(cfg.telemetry.qualification.enabled);
+        assert_eq!(cfg.telemetry.qualification.classes, ["boot_witness", "fault"]);
+        assert_eq!(cfg.telemetry.qualification.health_tier, 2);
+        assert!(cfg.telemetry.qualification.transmit.enabled);
+
+        // Serialize → parse round-trip is lossless (the daemon's own save path).
+        let round: DcentraldConfig = toml::from_str(&toml::to_string(&cfg).unwrap())
+            .expect("serialized telemetry section must re-parse");
+        assert_eq!(round.telemetry, cfg.telemetry);
+
+        // Unknown keys refuse the strict load (management-only park, the
+        // documented posture) — both at the section and the qualification.
+        assert!(toml::from_str::<DcentraldConfig>("[telemetry]\nrogue = 1\n").is_err());
+        assert!(
+            toml::from_str::<DcentraldConfig>(
+                "[telemetry.qualification]\nenabled = true\nrogue = 1\n"
+            )
+            .is_err()
+        );
+        assert!(
+            toml::from_str::<DcentraldConfig>(
+                "[telemetry.qualification.transmit]\nenabled = true\npower = 999\n"
+            )
+            .is_err()
         );
     }
 
@@ -2829,6 +3942,21 @@ model = "s19jpro"
                 "error must name the invalid key: {err}"
             );
         }
+    }
+
+    #[test]
+    fn enabled_factory_config_waits_for_both_owner_pool_fields() {
+        let mut cfg = DcentraldConfig::management_only_default();
+        cfg.mining.enabled = true;
+        cfg.validate().unwrap();
+        assert!(!cfg.mining_start_enabled());
+        cfg.pool.url = "stratum+tcp://pool.invalid:3333".into();
+        assert!(cfg.validate().is_err());
+        cfg.pool.worker = "owner.worker".into();
+        cfg.validate().unwrap();
+        assert!(cfg.mining_start_enabled());
+        cfg.pool.url.clear();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
@@ -3190,6 +4318,421 @@ suggest_difficulty = 2048
         assert_eq!(stratum_config.nominal_hashrate_ghs, 0.0);
     }
 
+    // ------------------------------------------------------------------
+    // H-04 quota-weighted pool group (adversarial campaign wave 4,
+    // 2026-11-04): TOML surface, validation, and the build_stratum_config
+    // threading into the stratum crate's scheduler knobs.
+    // ------------------------------------------------------------------
+
+    fn quota_toml(extra_pool_fields: &str) -> String {
+        format!(
+            r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+password = "x"
+routing_mode = "quota"
+quota = 3
+{extra_pool_fields}
+[pool.failover1]
+url = "stratum+tcp://backup1.example.com:3333"
+worker = "backup1.worker"
+quota = 1
+
+[pool.failover2]
+url = "stratum+tcp://backup2.example.com:3333"
+worker = "backup2.worker"
+"#
+        )
+    }
+
+    #[test]
+    fn quota_routing_mode_parses_and_threads_weights_and_knobs() {
+        let text = quota_toml("quota_rotation_min_interval_secs = 45\nquota_dead_retry_secs = 90\n");
+        let config: DcentraldConfig =
+            toml::from_str(&text).expect("quota pool group config should deserialize");
+        config.validate().expect("quota pool group config is valid");
+
+        let stratum_config = build_stratum_config(
+            &config,
+            stratum_donation_config(&config.donation),
+            config.mining.version_rolling,
+            false,
+        );
+        assert_eq!(stratum_config.routing_mode, "quota");
+        assert_eq!(stratum_config.pool1.quota, Some(3));
+        let pool2 = stratum_config.pool2.as_ref().expect("failover1 threaded");
+        assert_eq!(pool2.quota, Some(1));
+        let pool3 = stratum_config.pool3.as_ref().expect("failover2 threaded");
+        assert_eq!(pool3.quota, None, "unset quota means 1 at the scheduler");
+        assert_eq!(stratum_config.quota_rotation_min_interval_secs, 45);
+        assert_eq!(stratum_config.quota_dead_retry_secs, 90);
+    }
+
+    #[test]
+    fn quota_knobs_default_to_scheduler_defaults_when_unset() {
+        let text = quota_toml("");
+        let config: DcentraldConfig =
+            toml::from_str(&text).expect("quota config without knobs should deserialize");
+        config.validate().expect("valid");
+        let stratum_config = build_stratum_config(
+            &config,
+            stratum_donation_config(&config.donation),
+            config.mining.version_rolling,
+            false,
+        );
+        assert_eq!(
+            stratum_config.quota_rotation_min_interval_secs,
+            dcentrald_stratum::quota_scheduler::QUOTA_ROTATION_MIN_INTERVAL_DEFAULT_SECS
+        );
+        assert_eq!(
+            stratum_config.quota_dead_retry_secs,
+            dcentrald_stratum::quota_scheduler::QUOTA_DEAD_RETRY_DEFAULT_SECS
+        );
+    }
+
+    #[test]
+    fn legacy_configs_keep_failover_default_and_no_quota_fields() {
+        // Backward compatibility: a pre-H-04 config parses identically —
+        // routing_mode stays "failover", quota fields stay None/defaults.
+        let config: DcentraldConfig = toml::from_str(
+            r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+"#,
+        )
+        .expect("legacy config should deserialize");
+        config.validate().expect("legacy config is valid");
+        assert_eq!(config.pool.routing_mode, "failover");
+        assert!(config.pool.quota.is_none());
+        assert!(config.pool.failover1.is_none());
+        let stratum_config = build_stratum_config(
+            &config,
+            stratum_donation_config(&config.donation),
+            config.mining.version_rolling,
+            false,
+        );
+        assert_eq!(stratum_config.routing_mode, "failover");
+        assert_eq!(stratum_config.pool1.quota, None);
+        // Scheduler knobs get their defaults without arming anything —
+        // routing_mode is what gates the scheduler in the V1 client.
+        assert_eq!(
+            stratum_config.quota_rotation_min_interval_secs,
+            dcentrald_stratum::quota_scheduler::QUOTA_ROTATION_MIN_INTERVAL_DEFAULT_SECS
+        );
+    }
+
+    #[test]
+    fn quota_mode_requires_a_failover_pool() {
+        let text = r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+routing_mode = "quota"
+"#;
+        let config: DcentraldConfig = toml::from_str(text).expect("single-pool quota config parses");
+        let error = config
+            .validate()
+            .expect_err("single-pool quota must be refused (nothing to arbitrate)");
+        assert!(
+            error.to_string().contains("quota"),
+            "error should name the quota requirement: {error}"
+        );
+    }
+
+    #[test]
+    fn qr02_quota_dead_retry_floor_is_30_secs() {
+        // QR-02 (round-4 red team): a dead-pool probe executes by ending the
+        // healthy session, so a sub-30 s cadence turns one permanently dead
+        // pool into a near-continuous healthy-session teardown. 29 s is
+        // refused with the floor named; 30 s is admitted.
+        let hot = toml::from_str::<DcentraldConfig>(&quota_toml("quota_dead_retry_secs = 29\n"))
+            .expect("parses");
+        let error = hot
+            .validate()
+            .expect_err("sub-30 s dead-probe cadence must be refused");
+        assert!(
+            error.to_string().contains("must be >= 30"),
+            "error should name the floor and the teardown cost: {error}"
+        );
+        let floor = toml::from_str::<DcentraldConfig>(&quota_toml("quota_dead_retry_secs = 30\n"))
+            .expect("parses");
+        floor
+            .validate()
+            .expect("exactly 30 s is the admitted floor");
+    }
+
+    #[test]
+    fn quota_accounting_mode_threads_to_stratum_and_defaults_to_accepted() {
+        // QUOTA-LIVENESS (round-4): unset keeps the accepted law; the
+        // opt-in threads verbatim (trimmed) into StratumConfig for the
+        // client's scheduler construction.
+        let default = toml::from_str::<DcentraldConfig>(&quota_toml(""))
+            .expect("parses");
+        default.validate().expect("valid");
+        let stratum_config = build_stratum_config(
+            &default,
+            stratum_donation_config(&default.donation),
+            default.mining.version_rolling,
+            false,
+        );
+        assert_eq!(stratum_config.quota_accounting, "accepted");
+
+        for mode in ["accepted", "submitted_work", " SUBMITTED_WORK "] {
+            let config: DcentraldConfig =
+                toml::from_str(&quota_toml(&format!("quota_accounting = \"{mode}\"\n")))
+                    .expect("parses");
+            config.validate().unwrap_or_else(|e| panic!("{mode} must validate: {e}"));
+            let stratum_config = build_stratum_config(
+                &config,
+                stratum_donation_config(&config.donation),
+                config.mining.version_rolling,
+                false,
+            );
+            assert_eq!(
+                stratum_config.quota_accounting,
+                mode.trim(),
+                "the knob threads verbatim (trimmed); the client parses it"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_accounting_mode_refuses_unknown_values() {
+        // No silent fallback at the daemon surface: an unparsable mode is
+        // refused at validation with the restart requirement named (no
+        // hot-switch — the scheduler is rebuilt at client construction).
+        for bad in ["work", "submittedWork", "accepted_shares", ""] {
+            let config: DcentraldConfig =
+                toml::from_str(&quota_toml(&format!("quota_accounting = \"{bad}\"\n")))
+                    .expect("parses");
+            let error = config
+                .validate()
+                .expect_err(&format!("{bad:?} must be refused"));
+            assert!(
+                error.to_string().contains("pool.quota_accounting"),
+                "{bad:?}: error names the knob: {error}"
+            );
+            assert!(
+                error.to_string().contains("restart"),
+                "{bad:?}: error states the no-hot-switch rule: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_mode_refuses_zero_quota_weights() {
+        for (label, text) in [
+            (
+                "primary",
+                r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+routing_mode = "quota"
+quota = 0
+
+[pool.failover1]
+url = "stratum+tcp://backup.example.com:3333"
+worker = "backup.worker"
+"#,
+            ),
+            (
+                "failover1",
+                r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+routing_mode = "quota"
+
+[pool.failover1]
+url = "stratum+tcp://backup.example.com:3333"
+worker = "backup.worker"
+quota = 0
+"#,
+            ),
+        ] {
+            let config: DcentraldConfig = toml::from_str(text).expect("zero-quota config parses");
+            let error = config
+                .validate()
+                .expect_err(&format!("{label} zero quota must be refused"));
+            assert!(
+                error.to_string().contains("quota must be >= 1"),
+                "{label}: error should refuse zero quota: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_mode_refuses_sv2_endpoints_and_v2only_protocol() {
+        let sv2_endpoint = r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+routing_mode = "quota"
+sv2_url = "stratum2+tcp://v2.example.com:3336"
+
+[pool.failover1]
+url = "stratum+tcp://backup.example.com:3333"
+worker = "backup.worker"
+"#;
+        let config: DcentraldConfig = toml::from_str(sv2_endpoint).expect("sv2 quota config parses");
+        let error = config.validate().expect_err("SV2 quota must be refused");
+        assert!(
+            error.to_string().contains("V1-only"),
+            "error should name the V1-only restriction: {error}"
+        );
+
+        let v2only = r#"
+[pool]
+url = "stratum2+tcp://v2.primary.example.com:3336"
+worker = "primary.worker"
+routing_mode = "quota"
+protocol = "sv2"
+
+[pool.failover1]
+url = "stratum2+tcp://v2.backup.example.com:3336"
+worker = "backup.worker"
+protocol = "sv2"
+"#;
+        let config: DcentraldConfig =
+            toml::from_str(v2only).expect("v2only quota config parses");
+        let error = config
+            .validate()
+            .expect_err("V2Only + quota must be refused");
+        assert!(
+            error.to_string().contains("single-pool"),
+            "error should explain V2Only is single-pool: {error}"
+        );
+    }
+
+    #[test]
+    fn quota_mode_validates_credentials_and_protocol_on_every_endpoint() {
+        for label in ["pool", "pool.failover1", "pool.failover2"] {
+            for invalid_field in ["url", "worker", "protocol_auto", "protocol_sv2", "sv2_url"] {
+                let mut config: DcentraldConfig = toml::from_str(&quota_toml("")).unwrap();
+                let (url, worker, protocol, sv2_url) = match label {
+                    "pool" => (
+                        &mut config.pool.url,
+                        &mut config.pool.worker,
+                        &mut config.pool.protocol,
+                        &mut config.pool.sv2_url,
+                    ),
+                    _ => {
+                        let endpoint = if label == "pool.failover1" {
+                            config.pool.failover1.as_mut().unwrap()
+                        } else {
+                            config.pool.failover2.as_mut().unwrap()
+                        };
+                        (
+                            &mut endpoint.url,
+                            &mut endpoint.worker,
+                            &mut endpoint.protocol,
+                            &mut endpoint.sv2_url,
+                        )
+                    }
+                };
+                match invalid_field {
+                    "url" => *url = " ".into(),
+                    "worker" => *worker = " ".into(),
+                    "protocol_auto" => *protocol = Some("auto".into()),
+                    "protocol_sv2" => *protocol = Some("sv2".into()),
+                    "sv2_url" => *sv2_url = Some("stratum2+tcp://v2.example.com:3336".into()),
+                    _ => unreachable!(),
+                }
+                let error = config.validate().expect_err(&format!(
+                    "{label} invalid {invalid_field} must be refused before routing"
+                ));
+                // Primary V2-only configurations are rejected by the existing
+                // earlier backup-pool contract, before quota validation.
+                if label != "pool" || invalid_field != "protocol_sv2" {
+                    assert!(
+                        error.to_string().contains(label),
+                        "{label}/{invalid_field}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_routing_modes_are_normalized_before_dispatch() {
+        for mode in ["failover", "weighted_split", "quota"] {
+            let mut config: DcentraldConfig = toml::from_str(&quota_toml("")).unwrap();
+            config.pool.routing_mode = format!(" {mode} ");
+            if mode == "weighted_split" {
+                config.pool.failover2 = None;
+            }
+            config.validate().expect("surrounding mode whitespace is accepted");
+            let stratum_config = build_stratum_config(
+                &config,
+                stratum_donation_config(&config.donation),
+                config.mining.version_rolling,
+                false,
+            );
+            assert_eq!(stratum_config.routing_mode, mode);
+        }
+    }
+
+    #[test]
+    fn quota_blank_sv2_endpoints_remain_absent_for_protocol_selection() {
+        for blank in ["", " \t "] {
+            let mut config: DcentraldConfig = toml::from_str(&quota_toml("")).unwrap();
+            config.pool.sv2_url = Some(blank.into());
+            config.pool.failover1.as_mut().unwrap().sv2_url = Some(blank.into());
+            config.pool.failover2.as_mut().unwrap().sv2_url = Some(blank.into());
+            config.validate().expect("blank SV2 URLs are admitted as absent");
+            let stratum_config = build_stratum_config(
+                &config,
+                stratum_donation_config(&config.donation),
+                config.mining.version_rolling,
+                false,
+            );
+            assert!(stratum_config.pool1.sv2_url.is_none());
+            assert!(stratum_config.pool2.as_ref().unwrap().sv2_url.is_none());
+            assert!(stratum_config.pool3.as_ref().unwrap().sv2_url.is_none());
+            // With implicit protocol, the router resolves Auto using endpoint
+            // presence. Empty optional values must not request an SV2 session.
+            assert!(stratum_config.protocol.is_none());
+            assert!(stratum_config.pool1.protocol.is_none());
+        }
+    }
+
+    #[test]
+    fn quota_interval_knobs_are_bounds_checked() {
+        let bad_rotation = quota_toml("quota_rotation_min_interval_secs = 99999\n");
+        let config: DcentraldConfig = toml::from_str(&bad_rotation).expect("parses");
+        let error = config
+            .validate()
+            .expect_err("out-of-range rotation interval must be refused");
+        assert!(error.to_string().contains("quota_rotation_min_interval_secs"));
+
+        let bad_dead_retry = quota_toml("quota_dead_retry_secs = 0\n");
+        let config: DcentraldConfig = toml::from_str(&bad_dead_retry).expect("parses");
+        let error = config
+            .validate()
+            .expect_err("zero dead-retry interval must be refused");
+        assert!(error.to_string().contains("quota_dead_retry_secs"));
+    }
+
+    #[test]
+    fn unknown_routing_mode_is_still_refused() {
+        let text = r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+routing_mode = "load_balance"
+"#;
+        let config: DcentraldConfig = toml::from_str(text).expect("parses");
+        let error = config.validate().expect_err("unknown routing mode");
+        assert!(
+            error
+                .to_string()
+                .contains("must be 'failover', 'weighted_split', or 'quota'")
+        );
+    }
+
     /// P2-9: when `mining.model` is set, nominal GH/s comes from MinerProfile
     /// so multi-TH SV2 Standard-channel footguns are not defaulted to 0/S9.
     #[test]
@@ -3297,9 +4840,12 @@ frequency_mhz = 650
 
     /// Armada 2026-06-09: the four failover-robustness knobs were hardcoded
     /// in build_stratum_config (SW-7 verification finding). Pin BOTH halves
-    /// of the plumb-through: unset configs keep the previously-hardcoded
-    /// shipping defaults byte-identical, and explicitly-set [pool] keys
-    /// reach StratumConfig.
+    /// of the plumb-through: unset configs keep the shipping defaults, and
+    /// explicitly-set [pool] keys reach StratumConfig.
+    ///
+    /// FIX-H / H-03 (2026-11-03): the no-notify default changed 300 -> 90 s
+    /// (dead-pool failover in the cgminer 45-90 s class; see
+    /// build_stratum_config). This test pins the NEW default deliberately.
     #[test]
     fn pool_failover_knobs_default_to_prior_hardcoded_values() {
         let config: DcentraldConfig = toml::from_str("").expect("empty config should deserialize");
@@ -3310,9 +4856,31 @@ frequency_mhz = 650
             false,
         );
         assert_eq!(stratum_config.primary_return_stability_secs, 900);
-        assert_eq!(stratum_config.no_notify_failover_secs, 300);
+        assert_eq!(stratum_config.no_notify_failover_secs, 90);
         assert_eq!(stratum_config.reject_rate_failover_pct, 0);
         assert_eq!(stratum_config.reject_rate_failover_min_samples, 100);
+    }
+
+    /// FIX-H / H-03: the retired 300 s default remains explicitly
+    /// selectable by operators who want the old conservative window.
+    #[test]
+    fn pool_no_notify_failover_retired_300s_default_still_selectable() {
+        let config: DcentraldConfig = toml::from_str(
+            r#"
+[pool]
+url = "stratum+tcp://primary.example.com:3333"
+worker = "primary.worker"
+no_notify_failover_secs = 300
+"#,
+        )
+        .expect("300s no-notify config should deserialize");
+        let stratum_config = build_stratum_config(
+            &config,
+            stratum_donation_config(&config.donation),
+            config.mining.version_rolling,
+            false,
+        );
+        assert_eq!(stratum_config.no_notify_failover_secs, 300);
     }
 
     #[test]
@@ -3886,6 +5454,121 @@ serial_devices = ["/dev/ttyS1", "/dev/ttyS1"]
     }
 
     #[test]
+    fn serial_device_name_admission_matrix() {
+        // Pure matrix for the twin-scope name admission (fold C1-F2):
+        // ttyS* always; ttyPS* ONLY under the explicit flag; nothing else ever.
+        // (Config layer admits the ttyPS prefix; the topology leaf then admits
+        // exactly /dev/ttyPS1 — everything else still fails closed there.)
+        for tty in [
+            "/dev/ttyS1",
+            "/dev/ttyS2",
+            "/dev/ttyS3",
+            "/dev/ttyS4",
+            "/dev/ttyS9",
+        ] {
+            assert!(MiningConfig::serial_device_name_admitted(tty, false));
+            assert!(MiningConfig::serial_device_name_admitted(tty, true));
+        }
+        assert!(!MiningConfig::serial_device_name_admitted(
+            "/dev/ttyPS1",
+            false
+        ));
+        assert!(MiningConfig::serial_device_name_admitted(
+            "/dev/ttyPS1",
+            true
+        ));
+        assert!(MiningConfig::serial_device_name_admitted(
+            "/dev/ttyPS0",
+            true
+        ));
+        for refused in [
+            "/dev/ttyUSB0",
+            "/dev/ttyACM0",
+            "ttyPS1",
+            "ttyS1",
+            "/dev/tty",
+            "",
+        ] {
+            assert!(!MiningConfig::serial_device_name_admitted(refused, false));
+            assert!(!MiningConfig::serial_device_name_admitted(refused, true));
+        }
+    }
+
+    #[test]
+    fn mining_serial_devices_ttyps_twin_flag_gates_validation() {
+        // Fold C1-F2 end-to-end at the config layer. (a) Default: ttyPS
+        // entries are refused fail-closed. (b) With DCENT_TWIN_SERIAL_TTYPS=1
+        // a ttyPS entry validates. (c) The flag admits only the ttyPS prefix
+        // (ttyUSB still refused). (d) Duplicate/empty checks are NOT relaxed.
+        let _guard = crate::s19j_hybrid_mining::TWIN_TTYPS_ENV_TEST_LOCK
+            .lock()
+            .unwrap();
+
+        let ttyps_config = || -> DcentraldConfig {
+            toml::from_str(
+                r#"
+[pool]
+url = "stratum+tcp://solo.ckpool.org:3333"
+worker = "worker"
+
+[mining]
+serial_devices = ["/dev/ttyPS1"]
+"#,
+            )
+            .expect("ttyPS serial_devices should deserialize before validate")
+        };
+
+        let refused = ttyps_config().validate().unwrap_err().to_string();
+        assert!(
+            refused.contains("must be a /dev/ttyS* chain UART path"),
+            "default must refuse ttyPS: {refused}"
+        );
+
+        std::env::set_var("DCENT_TWIN_SERIAL_TTYPS", "1");
+        ttyps_config()
+            .validate()
+            .expect("twin flag must admit ttyPS1 in serial_devices");
+
+        let usb: DcentraldConfig = toml::from_str(
+            r#"
+[pool]
+url = "stratum+tcp://solo.ckpool.org:3333"
+worker = "worker"
+
+[mining]
+serial_devices = ["/dev/ttyUSB0"]
+"#,
+        )
+        .expect("ttyUSB serial_devices should deserialize before validate");
+        assert!(usb.validate().is_err(), "twin flag must NOT admit ttyUSB");
+
+        let duplicate = ttyps_config_with(r#""/dev/ttyPS1", "/dev/ttyPS1""#);
+        assert!(
+            duplicate
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate path"),
+            "duplicate check must survive the twin flag"
+        );
+        std::env::remove_var("DCENT_TWIN_SERIAL_TTYPS");
+    }
+
+    fn ttyps_config_with(list: &str) -> DcentraldConfig {
+        toml::from_str(&format!(
+            r#"
+[pool]
+url = "stratum+tcp://solo.ckpool.org:3333"
+worker = "worker"
+
+[mining]
+serial_devices = [{list}]
+"#
+        ))
+        .expect("serial_devices list should deserialize before validate")
+    }
+
+    #[test]
     fn mining_version_rolling_defaults_flow_through_serde() {
         let config: DcentraldConfig = toml::from_str(
             r#"
@@ -4064,6 +5747,7 @@ worker = "backup"
     }
 
     #[test]
+    #[cfg(not(feature = "datum"))]
     fn datum_protocol_is_refused_fail_closed() {
         let config: DcentraldConfig = toml::from_str(
             r#"
@@ -4075,11 +5759,380 @@ protocol = "datum"
         )
         .expect("DATUM protocol should deserialize before validation");
 
+        // Post-flip law (Z4 D4): the DATUM client exists and is sim-proven,
+        // but this daemon build does not compile it (the opt-in `datum`
+        // feature is not enabled) — the string is refused fail-closed with
+        // the feature named, never silently spoken as V1. (Datum-feature
+        // daemon builds pass the naming law by design — the ROUTING law
+        // "the string never selects the client" is the stratum router's
+        // contract; see the datum-section battery below.)
         let err = config
             .validate()
-            .expect_err("DATUM must not look like a supported protocol");
-        assert!(err.to_string().contains("DATUM"));
-        assert!(err.to_string().contains("not implemented"));
+            .expect_err("datum must not look like a supported protocol here");
+        let msg = err.to_string();
+        assert!(msg.contains("'datum'"), "unexpected refuse text: {msg}");
+        assert!(
+            msg.contains("not compiled into this build"),
+            "unexpected refuse text: {msg}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Z4 DATUM D4 daemon wiring (2026-11-08) — the [datum] section battery:
+    // inert absence, fail-closed partial sections, the SAME
+    // validate_datum_contract gate the router runs (exact refusal text),
+    // the feature-cut refusal in non-datum builds, and the payout seam.
+    // ------------------------------------------------------------------
+
+    /// A complete, contract-valid `[datum]` section body (arbitrary valid
+    /// hex keys — no handshake happens at the config layer).
+    const DATUM_SECTION_BODY: &str = r#"
+[datum]
+pool_host = "datum-beta1.mine.ocean.xyz"
+pool_port = 28915
+pool_static_sign_pk = "0707070707070707070707070707070707070707070707070707070707070707"
+pool_static_box_pk = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
+"#;
+
+    /// An ordinary V1 primary pool (the DATUM fallback ladder's ≥1
+    /// ordinary V1 backup).
+    const ORDINARY_V1_POOL: &str = r#"
+[pool]
+url = "stratum+tcp://v1.backup.example.com:3333"
+worker = "worker"
+"#;
+
+    #[test]
+    fn datum_section_absent_is_inert_in_every_build() {
+        // Absent section: default config validates, no datum path.
+        let config: DcentraldConfig = toml::from_str("").expect("empty config parses");
+        assert!(
+            config.datum.is_none(),
+            "absent [datum] must deserialize to None"
+        );
+        config.validate().expect("absent [datum] is inert");
+
+        // Key-empty present section: parses, is_present false, inert.
+        let config: DcentraldConfig =
+            toml::from_str("[datum]\n").expect("key-empty [datum] parses");
+        let section = config.datum.as_ref().expect("section present");
+        assert!(!section.is_present(), "key-empty section is inert");
+        config
+            .validate()
+            .expect("key-empty [datum] configures nothing (inert law)");
+    }
+
+    #[test]
+    fn datum_section_unknown_keys_are_refused() {
+        let err = toml::from_str::<DcentraldConfig>(
+            r#"
+[datum]
+pool_host = "datum-beta1.mine.ocean.xyz"
+pool_secret_key = "00"
+"#,
+        )
+        .expect_err("deny_unknown_fields must refuse a phantom [datum] key");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected parse error: {err}"
+        );
+    }
+
+    #[test]
+    fn datum_section_round_trips_through_save_and_load() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            "{ORDINARY_V1_POOL}{DATUM_SECTION_BODY}"
+        ))
+        .expect("complete datum section parses");
+        let text = toml::to_string_pretty(&config).expect("serializes for save");
+        assert!(
+            text.contains("[datum]"),
+            "a configured section must survive the save path: {text}"
+        );
+        let reloaded: DcentraldConfig = toml::from_str(&text).expect("saved config re-parses");
+        assert_eq!(reloaded.datum, config.datum);
+
+        // An absent section stays absent in the save path (no phantom
+        // [datum] emitted into operator configs).
+        let bare: DcentraldConfig = toml::from_str("").expect("empty config parses");
+        let text = toml::to_string_pretty(&bare).expect("serializes");
+        assert!(
+            !text.contains("[datum]"),
+            "absent section must not be written: {text}"
+        );
+    }
+
+    /// The feature-cut refusal: a present [datum] section in a build
+    /// without the `datum` cargo feature refuses to START (mirrors the
+    /// refuse_datum_protocol message law — the feature named, the
+    /// alternative stated, never a silent ignore).
+    #[cfg(not(feature = "datum"))]
+    #[test]
+    fn datum_section_present_refuses_startup_without_datum_feature() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            "{ORDINARY_V1_POOL}{DATUM_SECTION_BODY}"
+        ))
+        .expect("complete datum section parses before the feature cut");
+
+        let err = config
+            .validate()
+            .expect_err("a present [datum] section must refuse in a non-datum build");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[datum] section is not compiled into this build"),
+            "unexpected refuse text: {msg}"
+        );
+        assert!(
+            msg.contains("enable the `datum` cargo feature of dcentrald"),
+            "the feature must be named: {msg}"
+        );
+        assert!(
+            msg.contains("sim-proven, opt-in"),
+            "the honesty clause must ride the refusal: {msg}"
+        );
+    }
+
+    /// The wired path (datum-feature builds): a contract-valid section
+    /// passes the SAME gate the router runs, translates field-for-field,
+    /// and reaches `router_datum_config`.
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_section_valid_contract_translates_for_the_router() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            "{ORDINARY_V1_POOL}{DATUM_SECTION_BODY}"
+        ))
+        .expect("complete datum section parses");
+        let mut config = config;
+        config.mining.enabled = false;
+        config.validate().expect("valid disabled-mining DATUM configuration");
+
+        let datum = config
+            .router_datum_config()
+            .expect("present section translates");
+        assert_eq!(datum.pool_host.as_deref(), Some("datum-beta1.mine.ocean.xyz"));
+        assert_eq!(datum.pool_port, Some(28915));
+        assert!(
+            datum.pool_static_sign_pk.as_deref().is_some_and(|k| k.len() == 64),
+            "sign key carried verbatim"
+        );
+        assert_eq!(datum.fallback_stint_secs, None, "unset stint stays None");
+
+        // The section parses into the pinned identity (the trust anchor).
+        datum
+            .pool_identity()
+            .expect("validated sections carry a parseable pinned identity");
+
+        // An absent section never reaches the router.
+        let bare: DcentraldConfig = toml::from_str("").expect("empty config parses");
+        assert!(bare.router_datum_config().is_none());
+    }
+
+    /// The startup gate is `validate_datum_contract` with its EXACT text:
+    /// quota is a V1 pool-group law — quota+datum refuses at startup.
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_gate_refuses_quota_with_the_stratum_text() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            r#"
+[pool]
+url = "stratum+tcp://v1.backup.example.com:3333"
+worker = "worker"
+routing_mode = "quota"
+
+[pool.failover1]
+url = "stratum+tcp://v1.backup2.example.com:3333"
+worker = "worker2"
+{DATUM_SECTION_BODY}"#
+        ))
+        .expect("quota + datum parses before the gate");
+        let err = config
+            .validate()
+            .expect_err("quota routing must refuse a DATUM primary");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "DATUM primary refused: routing_mode='quota' cannot be combined with a \
+                 DATUM primary"
+            ),
+            "the gate's exact refusal text must ride the startup error: {msg}"
+        );
+    }
+
+    /// The ≥1 ordinary V1 backup law: an all-SV2 pool list refuses at
+    /// startup (the fallback ladder is part of the DATUM safety contract).
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_gate_refuses_missing_ordinary_v1_backup() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            r#"
+[pool]
+url = "stratum+tcp://v1.primary.example.com:3333"
+worker = "worker"
+sv2_url = "stratum2+tcp://v2.primary.example.com:3336"
+{DATUM_SECTION_BODY}"#
+        ))
+        .expect("SV2-only pools + datum parses before the gate");
+        let err = config
+            .validate()
+            .expect_err("no ordinary V1 backup must refuse at startup");
+        assert!(
+            err.to_string().contains(
+                "requires at least one ordinary Stratum V1 backup"
+            ),
+            "the gate's exact backup-law text: {err}"
+        );
+    }
+
+    /// Fail-closed completeness: a partially configured section (host
+    /// without port) is refused at startup by the same gate, naming the
+    /// missing field — a half-configured trust anchor never reaches the
+    /// wire.
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_gate_refuses_partial_sections_fail_closed() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            r#"
+{ORDINARY_V1_POOL}
+[datum]
+pool_host = "datum-beta1.mine.ocean.xyz"
+"#
+        ))
+        .expect("partial section parses before the gate");
+        let err = config
+            .validate()
+            .expect_err("host without port must refuse at startup");
+        assert!(
+            err.to_string()
+                .contains("datum.pool_port is required when a [datum] section is configured"),
+            "the gate names the missing field: {err}"
+        );
+    }
+
+    /// The pinned pool identity must parse (32-byte hex, both keys) —
+    /// wrong-length keys are refused, never truncated or padded.
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_gate_refuses_malformed_pinned_identity() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            r#"
+{ORDINARY_V1_POOL}
+[datum]
+pool_host = "datum-beta1.mine.ocean.xyz"
+pool_port = 28915
+pool_static_sign_pk = "0707"
+pool_static_box_pk = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
+"#
+        ))
+        .expect("malformed identity parses before the gate");
+        let err = config
+            .validate()
+            .expect_err("a wrong-length pinned key must refuse at startup");
+        assert!(
+            err.to_string().contains("pinned pool identity is malformed"),
+            "the gate's identity text: {err}"
+        );
+    }
+
+    /// The V2Only conflict law: `protocol='sv2'/'v2'` selects the SV2
+    /// client while the section selects the DATUM path — refused, never
+    /// resolved silently.
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_gate_refuses_v2only_conflict() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            r#"
+[pool]
+url = "stratum2+tcp://v2.primary.example.com:3336"
+worker = "worker"
+protocol = "sv2"
+{DATUM_SECTION_BODY}"#
+        ))
+        .expect("V2Only + datum parses before the gate");
+        let err = config
+            .validate()
+            .expect_err("V2Only must not combine with a [datum] section");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cannot be combined with protocol='sv2'/'v2' (V2Only selects the SV2 client)"),
+            "the gate's exact V2Only-conflict text: {msg}"
+        );
+    }
+
+    /// The payout seam (pool_address): held for the D5 mining-config
+    /// wiring; a payout address with NO datum primary would translate to
+    /// an inert section (silently dead operator intent) — refused
+    /// fail-closed instead.
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_payout_address_requires_a_datum_primary() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            r#"
+{ORDINARY_V1_POOL}
+[datum]
+pool_address = "bc1qexamplepayoutaddress0000000000000000000000"
+"#
+        ))
+        .expect("payout-only section parses before the gate");
+        let err = config
+            .validate()
+            .expect_err("pool_address without a datum primary must refuse");
+        assert!(
+            err.to_string()
+                .contains("[datum].pool_address is set but the DATUM primary is not configured"),
+            "the payout-seam refusal text: {err}"
+        );
+    }
+
+    /// A complete section WITH the payout address validates — the seam is
+    /// additive, carried on the daemon config (wallet-shaped: never
+    /// logged raw; masked per dcentrald-common/wallet_mask).
+    #[cfg(feature = "datum")]
+    #[test]
+    fn datum_payout_address_rides_a_complete_section() {
+        let config: DcentraldConfig = toml::from_str(&format!(
+            r#"
+{ORDINARY_V1_POOL}
+[datum]
+pool_host = "datum-beta1.mine.ocean.xyz"
+pool_port = 28915
+pool_static_sign_pk = "0707070707070707070707070707070707070707070707070707070707070707"
+pool_static_box_pk = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
+pool_address = "bc1qexamplepayoutaddress0000000000000000000000"
+"#
+        ))
+        .expect("complete section with payout parses");
+        let mut config = config;
+        config.mining.enabled = true;
+        let error = config.validate().expect_err("DATUM has no production template source");
+        assert!(error.to_string().contains("transport-only"));
+        config.mining.enabled = false;
+        config.validate().expect("disabled mining retains the configured payout");
+    }
+
+    #[test]
+    fn explicit_stop_on_disconnect_requires_a_runtime_owner() {
+        let config: DcentraldConfig = toml::from_str(
+            "[hash_on_disconnect]\npolicy = 'stop_on_disconnect'\n",
+        )
+        .unwrap();
+        let error = config.validate_for_platform(false, false).unwrap_err();
+        assert!(error.to_string().contains("stop_on_disconnect is unsupported"));
+    }
+
+    #[test]
+    fn home_pool_override_refuses_unknown_payout_but_keeps_legacy_placeholders() {
+        let mut config: DcentraldConfig = toml::from_str("[mode]\nactive = 'home'\n").unwrap();
+        assert!(config.validate_for_platform(false, false).is_ok());
+        config.mode.home.pool.url = "stratum+tcp://solo.ckpool.org:3333".into();
+        config.mode.home.pool.worker = "dcentos-home".into();
+        config.mode.home.pool.password = "x".into();
+        assert!(config.validate_for_platform(false, false).is_ok());
+
+        config.mode.home.pool.worker = "operator.payout".into();
+        let error = config.validate_for_platform(false, false).unwrap_err();
+        assert!(error.to_string().contains("[mode.home.pool] cannot route mining"));
+        config.mode.active = "standard".into();
+        assert!(config.validate_for_platform(false, false).is_ok());
     }
 
     #[test]
@@ -4199,6 +6252,42 @@ hashrate_step_ths = 11.0
             .expect("S19k PSU template fields should validate");
     }
 
+    #[test]
+    fn autotune_is_off_unless_explicitly_requested() {
+        const FACTORY: &str = include_str!(
+            "../../../br2_external_dcentos/board/zynq/rootfs-overlay/etc/dcentrald.toml"
+        );
+        let mut factory: toml::Table = toml::from_str(FACTORY).unwrap();
+        let mining = factory.get_mut("mining").unwrap().as_table_mut().unwrap();
+        mining.insert("model".into(), "s9".into());
+        let mining_enabled = mining["enabled"].as_bool().unwrap();
+        factory.remove("autotuner");
+
+        let path = std::env::temp_dir().join(format!("dcent-d19-{}.toml", std::process::id()));
+        for (settings, expected) in [
+            (None, false),
+            (Some("target_mode = \"efficiency\""), false),
+            (Some("enabled = false"), false),
+            (Some("enabled = true"), true),
+        ] {
+            let mut config = factory.clone();
+            if let Some(settings) = settings {
+                config.insert("autotuner".into(), toml::Value::Table(settings.parse().unwrap()));
+            }
+            std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            let loaded = DcentraldConfig::load(path.to_str().unwrap());
+            std::fs::remove_file(&path).unwrap();
+            let loaded = loaded.expect("load S9 factory configuration");
+            assert_eq!(loaded.autotuner.enabled, expected, "{settings:?}");
+            assert!(!loaded.autotuner.voltage_optimization);
+            assert!(!loaded.autotuner.dvfs_enabled);
+            assert!(!loaded.autotuner.power_target_voltage_actuation);
+            assert_eq!(loaded.mining.model.as_deref(), Some("s9"));
+            assert_eq!(loaded.mining.enabled, mining_enabled);
+            assert_eq!(loaded.thermal.fan_max_pwm, 30);
+        }
+    }
+
     /// Track 1 hard host parse gate: `dcentrald_s19k.toml` must load through
     /// the STRICT loader with typed identity-only `[platform]`
     /// (`target`/`board_target`) plus FS markers at runtime. Mining stays off.
@@ -4219,11 +6308,7 @@ hashrate_step_ths = 11.0
         assert_eq!(cfg.mining.serial_chip_count, Some(77));
         assert!(!cfg.mining.enabled);
         assert!(!cfg.mining_start_enabled());
-        // C3a (2026-09-01): autotune ships default-ON (operator decision);
-        // the variant envelope guard refuses NotTunable variants — the
-        // s19k serial lane has no tuner runtime yet, so enabled=true is the
-        // config-level statement, not a tuning claim.
-        assert!(cfg.autotuner.enabled);
+        assert!(!cfg.autotuner.enabled, "D19 ships S19k autotuning off");
         assert_eq!(cfg.platform.target(), Some("am3-aml-s19k"));
         assert_eq!(cfg.platform.board_target(), Some("am3-s19k"));
     }
@@ -4246,12 +6331,13 @@ hashrate_step_ths = 11.0
         assert_eq!(cfg.mining.model.as_deref(), Some("s19k"));
         assert_eq!(cfg.mining.serial_chip_type.as_deref(), Some("BM1366"));
         assert_eq!(cfg.mining.serial_chip_count, Some(77));
-        assert!(!cfg.mining.enabled);
+        assert!(
+            cfg.mining.enabled,
+            "A7 ships mining.enabled = true while empty pool keeps the image idle"
+        );
+        assert!(cfg.pool.url.is_empty());
         assert!(!cfg.mining_start_enabled());
-        // C3a: autotune default-ON in the shipped overlay (operator
-        // decision 2026-09-01); see the s19k pin above for the honesty
-        // note.
-        assert!(cfg.autotuner.enabled);
+        assert!(!cfg.autotuner.enabled, "D19 ships S19k autotuning off");
         assert_eq!(cfg.platform.target(), Some("am3-aml-s19k"));
         assert_eq!(cfg.platform.board_target(), Some("am3-s19k"));
     }
@@ -4395,8 +6481,8 @@ phantom_safety_flag = true
         let overlay: DcentraldConfig =
             toml::from_str(OVERLAY).expect("am3-s19kpro overlay dcentrald.toml must parse");
         assert!(
-            !overlay.mining.enabled,
-            "overlay mining.enabled must stay false"
+            overlay.mining.enabled && !overlay.mining_start_enabled(),
+            "product overlay must wait for a configured pool"
         );
         assert_eq!(overlay.platform.target(), Some("am3-aml-s19k"));
         assert_eq!(overlay.platform.board_target(), Some("am3-s19k"));
@@ -4417,6 +6503,87 @@ phantom_safety_flag = true
     }
     fn with_forced_am2_clamp<R>(f: impl FnOnce() -> R) -> R { with_platform_clamp((false, true), f) }
     fn with_forced_am1_s9_clamp<R>(f: impl FnOnce() -> R) -> R { with_platform_clamp((true, false), f) }
+
+    #[test]
+    fn bm1396_signed_predecessor_voltage_normalizes_only_for_exact_native_identity() {
+        let identity = std::env::temp_dir().join(format!(
+            "dcentrald-bm1396-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&identity).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(identity.clone());
+        let path = identity.join("dcentrald.toml");
+        let path_str = path.to_str().unwrap();
+        let t17e = include_str!("../../configs/beta/am2-t17e-baked-default.toml")
+            .replacen("voltage_mv = 0", "voltage_mv = 20000", 1);
+        let s17e = include_str!("../../configs/beta/am2-s17e-baked-default.toml")
+            .replacen("voltage_mv = 0", "voltage_mv = 20000", 1);
+        let (t17e, s17e) = (t17e.as_str(), s17e.as_str());
+        let set_marker = |name: &str, value: &str| {
+            std::fs::write(identity.join(name), value).unwrap();
+        };
+        let load = || DcentraldConfig::load_with_board_identity(path_str, &identity);
+        set_marker("board_family", "am2\n");
+        set_marker("platform", "zynq-bm1396-stock\n");
+
+        with_forced_am2_clamp(|| {
+            for (target, own, sibling) in
+                [("am2-t17e", t17e, s17e), ("am2-s17e", s17e, t17e)]
+            {
+                set_marker("board_target", target);
+                std::fs::write(&path, own).unwrap();
+                let loaded = load().unwrap();
+                assert_eq!(loaded.mining.voltage_mv, 0);
+                assert!(
+                    loaded.mining.enabled,
+                    "A7 ships mining.enabled = true while empty pool keeps the image idle"
+                );
+                assert!(!loaded.mining_start_enabled());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+                std::fs::write(&path, sibling).unwrap();
+                assert!(load().is_err(), "cannot load sibling profile as {target}");
+            }
+
+            set_marker("board_target", "am2-t17e");
+            for changed in [
+                t17e.replace("\"BM1396\"", "\"BM1398\""),
+                t17e.replace("serial_chip_count = 78", "serial_chip_count = 135"),
+                t17e.replace("voltage_mv = 20000", "voltage_mv = 20001"),
+            ] {
+                std::fs::write(&path, changed).unwrap();
+                assert!(load().is_err());
+            }
+
+            std::fs::write(&path, t17e).unwrap();
+            set_marker("platform", "zynq-bm3-am2");
+            assert!(load().is_err());
+            set_marker("platform", "zynq-bm1396-stock");
+            set_marker("board_family", "am3");
+            assert!(load().is_err());
+            set_marker("board_family", "am2");
+
+            std::fs::remove_file(identity.join("board_target")).unwrap();
+            let missing = load().unwrap_err();
+            assert!(!load_error_is_definitely_absent(&missing));
+            assert!(missing.to_string().contains("requires the board_target marker"));
+
+            set_marker("board_target", "am2-s19pro");
+            set_marker("platform", "zynq-bm3-am2");
+            std::fs::write(&path, "[mining]\nvoltage_mv = 14501\n").unwrap();
+            let ceiling = load().unwrap_err();
+            assert!(ceiling.to_string().contains("chip-rail ceiling 14500"));
+        });
+    }
 
     // SmartSwitch pool-failover toggle (matrix §7 #2 / §6 SmartSwitch row).
     // Pins the default-off config plumbing of `[pool].smart_failover_enabled`
@@ -4514,6 +6681,76 @@ smart_failover_enabled = true
         assert!(
             config.pool.smart_failover_enabled,
             "explicit [pool].smart_failover_enabled = true must round-trip"
+        );
+    }
+
+    //  difficulty flag: `[pool].honor_fractional_difficulty`.
+    // Pins the default-off plumbing (config-robust2 conventions: the strict
+    // `deny_unknown_fields` [pool] section now knows the key; absence MUST
+    // default to false — wire behavior byte-identical to the pre-flag daemon;
+    // an explicit `true` MUST round-trip and thread into StratumConfig at the
+    // build_stratum_config construction site).
+    #[test]
+    fn honor_fractional_difficulty_defaults_false_when_absent() {
+        let config: DcentraldConfig = toml::from_str(
+            r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = ""
+"#,
+        )
+        .expect("config without honor_fractional_difficulty must deserialize");
+        assert!(
+            !config.pool.honor_fractional_difficulty,
+            "fractional honoring must default OFF when [pool].honor_fractional_difficulty is absent"
+        );
+    }
+
+    #[test]
+    fn honor_fractional_difficulty_parses_explicit_true_and_threads_to_stratum() {
+        let config: DcentraldConfig = toml::from_str(
+            r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = ""
+honor_fractional_difficulty = true
+"#,
+        )
+        .expect("config with honor_fractional_difficulty = true must deserialize");
+        assert!(
+            config.pool.honor_fractional_difficulty,
+            "explicit [pool].honor_fractional_difficulty = true must round-trip"
+        );
+
+        let stratum = build_stratum_config(
+            &config,
+            crate::config::stratum_donation_config(&config.donation),
+            false,
+            false,
+        );
+        assert!(
+            stratum.honor_fractional_difficulty,
+            "flag must thread into StratumConfig::honor_fractional_difficulty"
+        );
+
+        // And the default path stays false end to end.
+        let default_config: DcentraldConfig = toml::from_str(
+            r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = ""
+"#,
+        )
+        .expect("default config must deserialize");
+        let default_stratum = build_stratum_config(
+            &default_config,
+            crate::config::stratum_donation_config(&default_config.donation),
+            false,
+            false,
+        );
+        assert!(
+            !default_stratum.honor_fractional_difficulty,
+            "absent flag must stay false through build_stratum_config"
         );
     }
 
@@ -4694,8 +6931,8 @@ voltage_mv = 14800
             "V1 hash-on-disconnect policy stays keep_last_job; enabled=false is not LuxOS work-cut"
         );
         assert!(
-            !config.mining.enabled,
-            "baked default mining.enabled must be false — operator configures pool first"
+            config.mining.enabled && !config.mining_start_enabled(),
+            "baked default must wait for an owner pool"
         );
         assert!(
             config.watchdog.enabled,
@@ -5037,8 +7274,8 @@ voltage_mv = 14800
 
         // --- F5 precondition: a fresh unit must NOT auto-start mining ---
         assert!(
-            !config.mining.enabled,
-            "F4 baked default mining.enabled must be false (idle-first)"
+            config.mining.enabled,
+            "A7 baked default must be enabled for a later pool save"
         );
         assert!(
             config.pool.url.trim().is_empty() && config.pool.worker.trim().is_empty(),
@@ -5099,7 +7336,6 @@ voltage_mv = 14800
         // Operator completes the wizard: sets a pool + enables mining.
         config.pool.url = "stratum+tcp://public-pool.io:21496".to_string();
         config.pool.worker = "bc1qexampleexampleexampleexample.s19jpro".to_string();
-        config.mining.enabled = true;
 
         assert!(
             config.mining_start_enabled(),
@@ -5147,6 +7383,56 @@ voltage_mv = 14800
         );
         assert_eq!(psu_override.model, "APW3");
         assert!((psu_override.voltage_v - 12.8).abs() < 0.0001);
+    }
+
+    /// LOKI-L1 (2026-11-05) — the S19 Slim bare-APW3 fleet seed: a unit
+    /// booted from it lands in the full software-only posture WITHOUT
+    /// expert knowledge (audit §5 Wave L1 "fleet-default promotion") and
+    /// the whole file must keep satisfying the validate() interlock.
+    #[test]
+    fn s19_slim_bare_apw3_seed_is_the_software_only_fleet_posture() {
+        use super::psu_override_psu_voltage_mv_conflicts;
+
+        let config_text = include_str!("../../configs/dcentrald_s19_slim_bare_apw3.toml");
+        let mut config: DcentraldConfig =
+            toml::from_str(config_text).expect("slim bare-apw3 seed must deserialize");
+        config
+            .normalize_legacy_fields()
+            .expect("slim seed must normalize");
+        config
+            .validate()
+            .expect("slim seed must satisfy the LOKI-L1 interlock");
+
+        let ovr = config
+            .power
+            .psu_override
+            .as_ref()
+            .expect("seed bakes the override ON");
+        assert!(ovr.enabled, "fleet-default promotion: no refusal-to-mine default");
+        assert_eq!(ovr.model, "APW3");
+        assert!((ovr.voltage_v - 12.8).abs() < 0.0001, "declared modded-APW3 rail");
+        assert_eq!(
+            ovr.no_smbus_peer, Some(true),
+            "zero smart-PSU bytes: the probe hard-skip is baked"
+        );
+        assert_eq!(
+            ovr.psu_hardware_variant,
+            Some(PsuHardwareVariant::BareApw3),
+            "the typed chassis fact is declared"
+        );
+        // Dataset row "S19 Loki (2 boards) ~1400W, 110V: Yes".
+        assert_eq!(config.power.max_watts, 1400);
+        // Home posture: PWM-30 cap.
+        assert_eq!(config.thermal.fan_max_pwm, 30);
+        // LOKI-L3 pending: the tuner stays off on the fixed rail.
+        assert!(!config.autotuner.enabled, "autotuner off until the fixed-rail law");
+        // EE-LOKI-002 stays quiet on this seed ([psu].voltage_mv is
+        // aligned with the declared fixed rail, not the 15200 default).
+        assert!(!psu_override_psu_voltage_mv_conflicts(ovr, config.psu.voltage_mv));
+        assert!(
+            config.mining_start_enabled(),
+            "a commissioned fleet unit must mine out of the box"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -5501,9 +7787,16 @@ psu_hardware_variant = "bare-apw3"
 "#;
         let cfg: DcentraldConfig =
             toml::from_str(toml_text).expect("Wave-23 psu_override must deserialize");
+        let serialized = toml::to_string_pretty(&cfg).expect("must serialize");
         let ovr = cfg.power.psu_override.expect("override block must exist");
         assert_eq!(ovr.no_smbus_peer, Some(true));
-        assert_eq!(ovr.psu_hardware_variant.as_deref(), Some("bare-apw3"));
+        assert_eq!(ovr.psu_hardware_variant, Some(PsuHardwareVariant::BareApw3));
+        // LOKI-L1 wire pin: the typed enum serializes back to the EXACT
+        // legacy string so existing TOML/JSON surfaces stay byte-identical.
+        assert!(
+            serialized.contains("psu_hardware_variant = \"bare-apw3\""),
+            "typed variant must serialize to the canonical kebab string; got:\n{serialized}"
+        );
     }
 
     #[test]
@@ -5520,9 +7813,227 @@ voltage_v = 12.8
 psu_hardware_variant = "loki"
 "#;
         let cfg: DcentraldConfig = toml::from_str(toml_text).expect("loki variant must parse");
+        let serialized = toml::to_string_pretty(&cfg).expect("must serialize");
         let ovr = cfg.power.psu_override.expect("override block must exist");
-        assert_eq!(ovr.psu_hardware_variant.as_deref(), Some("loki"));
+        assert_eq!(ovr.psu_hardware_variant, Some(PsuHardwareVariant::Loki));
         assert_eq!(ovr.no_smbus_peer, None);
+        // LOKI-L1 wire pin (byte-identical for existing Loki-IN units).
+        assert!(
+            serialized.contains("psu_hardware_variant = \"loki\""),
+            "typed variant must serialize to the canonical string; got:\n{serialized}"
+        );
+    }
+
+    #[test]
+    fn psu_override_psu_hardware_variant_round_trip_stock_apw12() {
+        // Wizard scenario (c): stock APW12, enabled = false. The variant
+        // parses fine and validate() must NOT refuse it (no interlock for
+        // stock — the smart-APW auto-detect branch is the canonical path).
+        let toml_text = r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = "test"
+
+[power.psu_override]
+enabled = false
+model = "APW12"
+voltage_v = 15.2
+psu_hardware_variant = "stock-apw12"
+"#;
+        let mut cfg: DcentraldConfig =
+            toml::from_str(toml_text).expect("stock-apw12 variant must parse");
+        cfg.validate().expect("stock-apw12 + disabled must validate");
+        let serialized = toml::to_string_pretty(&cfg).expect("must serialize");
+        let ovr = cfg.power.psu_override.expect("override block must exist");
+        assert_eq!(ovr.psu_hardware_variant, Some(PsuHardwareVariant::StockApw12));
+        assert!(ovr.psu_hardware_variant.is_some_and(|v| !v.is_fixed_rail()));
+        assert!(
+            serialized.contains("psu_hardware_variant = \"stock-apw12\""),
+            "typed variant must serialize to the canonical string; got:\n{serialized}"
+        );
+    }
+
+    #[test]
+    fn psu_override_psu_hardware_variant_parse_is_case_insensitive_and_recanonicalizes() {
+        // A hand-edited "Loki" / "BARE-APW3" parses (the .25 fingerprint
+        // predicates apply eq_ignore_ascii_case leniency to the stamp file;
+        // the TOML surface now matches it) and always re-serializes to the
+        // canonical lowercase spelling.
+        let toml_text = r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = "test"
+
+[power.psu_override]
+enabled = true
+model = "APW3"
+voltage_v = 12.8
+psu_hardware_variant = "Loki"
+"#;
+        let cfg: DcentraldConfig = toml::from_str(toml_text).expect("case-insensitive parse");
+        let serialized = toml::to_string_pretty(&cfg).expect("must serialize");
+        let ovr = cfg.power.psu_override.expect("override block must exist");
+        assert_eq!(ovr.psu_hardware_variant, Some(PsuHardwareVariant::Loki));
+        assert!(
+            serialized.contains("psu_hardware_variant = \"loki\""),
+            "serialization must recanonicalize to lowercase; got:\n{serialized}"
+        );
+    }
+
+    #[test]
+    fn psu_override_unknown_psu_hardware_variant_is_refused_with_reason() {
+        // LOKI-L1: the declared variant is a chassis fact — a typo'd
+        // declaration must fail config load loudly (never silently run the
+        // smart-APW path on a declared non-smart chassis).
+        let toml_text = r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = "test"
+
+[power.psu_override]
+enabled = true
+model = "APW3"
+voltage_v = 12.8
+psu_hardware_variant = "loki-kit"
+"#;
+        let err = toml::from_str::<DcentraldConfig>(toml_text)
+            .expect_err("unknown variant string must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown psu_hardware_variant") && msg.contains("bare-apw3"),
+            "error must name the field and the allowed values; got: {msg}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // LOKI-L1 (2026-11-05) — the variant interlock refusal matrix + the
+    // EE-LOKI-002 conflict predicate (audit §5 Wave L1).
+    // -----------------------------------------------------------------
+
+    fn l1_override_config(
+        variant: Option<PsuHardwareVariant>,
+        enabled: bool,
+        no_smbus_peer: Option<bool>,
+    ) -> DcentraldConfig {
+        let mut cfg = DcentraldConfig::management_only_default();
+        cfg.power.psu_override = Some(PsuOverride {
+            enabled,
+            model: "APW3".to_string(),
+            voltage_v: 12.8,
+            no_smbus_peer,
+            psu_hardware_variant: variant,
+        });
+        cfg
+    }
+
+    #[test]
+    fn loki_l1_interlock_refuses_declared_fixed_rail_variant_with_override_disabled() {
+        // loki + enabled=false — refuses (would silently sit at the
+        // refusal-to-mine smart-APW default the EE review flagged).
+        let err = l1_override_config(Some(PsuHardwareVariant::Loki), false, None)
+            .validate()
+            .expect_err("loki + disabled must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("\"loki\"") && msg.contains("enabled = true"),
+            "error must name the variant and the fix; got: {msg}"
+        );
+        // bare-apw3 + enabled=false — same refusal.
+        let err = l1_override_config(Some(PsuHardwareVariant::BareApw3), false, Some(true))
+            .validate()
+            .expect_err("bare-apw3 + disabled must refuse");
+        assert!(
+            err.to_string().contains("enabled = true"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn loki_l1_interlock_refuses_bare_apw3_without_no_smbus_peer() {
+        // bare-apw3 (probe must be hard-skipped — no peer exists at 0x10).
+        for no_smbus_peer in [None, Some(false)] {
+            let err = l1_override_config(Some(PsuHardwareVariant::BareApw3), true, no_smbus_peer)
+                .validate()
+                .expect_err("bare-apw3 without no_smbus_peer=true must refuse");
+            assert!(
+                err.to_string().contains("no_smbus_peer = true"),
+                "got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn loki_l1_interlock_accepts_the_proven_postures() {
+        // The proven `a lab unit`/`a lab unit` Loki-IN posture: loki + enabled, the
+        // opportunistic lenient handshake INTENTIONALLY kept (no
+        // no_smbus_peer requirement on loki — byte-identical wire shape).
+        l1_override_config(Some(PsuHardwareVariant::Loki), true, None)
+            .validate()
+            .expect("loki + enabled must validate (proven posture)");
+        // The software-only posture: bare-apw3 + enabled + no_smbus_peer.
+        l1_override_config(Some(PsuHardwareVariant::BareApw3), true, Some(true))
+            .validate()
+            .expect("bare-apw3 + enabled + no_smbus_peer must validate");
+        // Wizard scenario (c): stock-apw12 + disabled (smart branch).
+        l1_override_config(Some(PsuHardwareVariant::StockApw12), false, None)
+            .validate()
+            .expect("stock-apw12 + disabled must validate");
+        // Legacy no-variant configs are untouched by the interlock.
+        l1_override_config(None, true, None)
+            .validate()
+            .expect("no-variant enabled override must validate (legacy .109)");
+        l1_override_config(None, false, None)
+            .validate()
+            .expect("no-variant disabled override must validate (legacy default)");
+    }
+
+    #[test]
+    fn ee_loki_002_conflict_predicate_fires_only_on_declared_non_stock_active_override() {
+        use super::psu_override_psu_voltage_mv_conflicts;
+
+        let conflicting = || PsuOverride {
+            enabled: true,
+            model: "APW3".to_string(),
+            voltage_v: 12.8,
+            no_smbus_peer: None,
+            psu_hardware_variant: Some(PsuHardwareVariant::Loki),
+        };
+        assert!(
+            psu_override_psu_voltage_mv_conflicts(&conflicting(), 15_200),
+            "declared loki + smart target 15200 mV = the EE-LOKI-002 conflict"
+        );
+        assert!(
+            !psu_override_psu_voltage_mv_conflicts(&conflicting(), 12_800),
+            "an aligned smart target (<= 14000 mV) is not a conflict"
+        );
+
+        let disabled = PsuOverride {
+            enabled: false,
+            ..conflicting()
+        };
+        assert!(
+            !psu_override_psu_voltage_mv_conflicts(&disabled, 15_200),
+            "disabled override = smart branch consumes voltage_mv legitimately"
+        );
+
+        let stock = PsuOverride {
+            psu_hardware_variant: Some(PsuHardwareVariant::StockApw12),
+            ..conflicting()
+        };
+        assert!(
+            !psu_override_psu_voltage_mv_conflicts(&stock, 15_200),
+            "stock-apw12 declared = smart rail target is correct, no conflict"
+        );
+
+        let legacy_unset = PsuOverride {
+            psu_hardware_variant: None,
+            ..conflicting()
+        };
+        assert!(
+            !psu_override_psu_voltage_mv_conflicts(&legacy_unset, 15_200),
+            "variant-unset legacy Loki-IN configs keep their byte-identical \
+             boot-log shape (LOKI-L1 hard constraint) — no new warning line"
+        );
     }
 
     #[test]
@@ -5556,6 +8067,70 @@ voltage_v = 12.8
     // -----------------------------------------------------------------------
     // W8 parity: [thermal.immersion] — default-OFF byte-identical + round-trip
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // Round-5 lane L-O wave 3: [thermal.hydro] — default-OFF byte-identical
+    // + round-trip + loud-unknown-key (the daemon-level migration matrix;
+    // the struct-level matrix is pinned in hydro_config.rs)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn thermal_hydro_default_is_off() {
+        // A config with NO `[thermal.hydro]` section must deserialize to the
+        // all-default disabled value — the pre-hydro byte-identical path
+        // (the owner is never constructed).
+        let toml_text = r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = "test"
+"#;
+        let cfg: DcentraldConfig =
+            toml::from_str(toml_text).expect("config without [thermal.hydro] must parse");
+        assert_eq!(
+            cfg.thermal.hydro,
+            dcentrald_thermal::hydro_config::HydroCoolingConfig::default(),
+            "missing [thermal.hydro] must default to the disabled default"
+        );
+        assert!(!cfg.thermal.hydro.enabled);
+    }
+
+    #[test]
+    fn thermal_hydro_round_trips_and_validates() {
+        let toml_text = r#"
+[pool]
+url = "stratum+tcp://public-pool.io:21496"
+worker = "test"
+
+[thermal.hydro]
+enabled = true
+feed_stale_ticks = 4
+
+[thermal.hydro.bounds]
+min_water_c = 10
+"#;
+        let cfg: DcentraldConfig =
+            toml::from_str(toml_text).expect("explicit [thermal.hydro] must parse");
+        assert!(cfg.thermal.hydro.enabled);
+        assert_eq!(cfg.thermal.hydro.feed_stale_ticks, 4);
+        assert_eq!(cfg.thermal.hydro.bounds.min_water_c, 10);
+        cfg.validate()
+            .expect("config with hydro enabled must still validate");
+        let serialized = toml::to_string_pretty(&cfg).expect("must serialize");
+        let reparsed: DcentraldConfig =
+            toml::from_str(&serialized).expect("round-trip must reparse");
+        assert!(reparsed.thermal.hydro.enabled);
+        assert_eq!(reparsed.thermal.hydro.feed_stale_ticks, 4);
+
+        // The additive-key law's loud half: an unknown key inside the new
+        let unknown_key = r#"[pool]
+url = "stratum+tcp://x:1"
+worker = "t"
+
+[thermal.hydro]
+bogus_key = 1
+"#;
+        assert!(toml::from_str::<DcentraldConfig>(unknown_key).is_err());
+    }
 
     #[test]
     fn thermal_immersion_default_is_off() {
@@ -6032,12 +8607,36 @@ pub struct ThermalConfig {
     #[serde(default = "default_hot_temp")]
     pub hot_temp_c: u8,
 
-    /// Emergency shutdown threshold.
+    /// Emergency shutdown threshold. X1 (competitor-diff 2026-11-01,
+    /// follow-up 3): this operator knob is NOT itself the cutting
+    /// threshold on supervisor-enabled units. The thermal supervisor's
+    /// `board_panic_c` (default
+    /// `dcentrald_thermal::supervisor::BOARD_PANIC_CUT_AUTHORITY_C` =
+    /// 70 °C) is the single cutting authority there, and the effective cut
+    /// is `effective_board_panic_c` = min(this value, `board_panic_c`):
+    /// - a value ABOVE the supervisor panic never cuts there (upper bound
+    ///   only — the pre-X1 dead-knob trap);
+    /// - a value BELOW tightens and is honored (the controller's
+    ///   `EmergencyShutdown` cuts first);
+    /// - on supervisor-DISABLED lanes (unknown/unregistered platform, or
+    ///   `[thermal.supervisor].enabled = false`) this value IS the cut
+    ///   (controller fail-closed, residential ceiling 90 enforced by
+    ///   `validate()` below and `ThermalController::new`).
+    /// The omitted-key default is bound to the authority by construction.
+    /// The pre-X1 default (75) was unreachable on supervisor-enabled units.
     #[serde(default = "default_dangerous_temp")]
     pub dangerous_temp_c: u8,
 
-    /// Minimum fan duty cycle (0 = hardware min ~900 RPM).
-    #[serde(default)]
+    /// Minimum fan duty cycle. T4 (competitor-diff 2026-11-01): the omitted-
+    /// key default is 10 — the shipped home floor (every shipped toml sets
+    /// 10 explicitly, matching `PWM_QUIET_BOOT` and the supervisor's
+    /// `default_fan_min_pwm`), because every vendor floors fan duty at
+    /// 10-20 % and a silent 0-percent floor is no longer shippable. The
+    /// dcentrald-thermal `ThermalProfile::default()` documents RE-005's
+    /// higher 51 floor; both are reconciled to `min(floor, fan_max_pwm)` at
+    /// consumption (`normalize_fan_pwm_bounds` / `ThermalController::new`),
+    /// so a floor can never exceed the mandatory am2 home-unit quiet cap.
+    #[serde(default = "default_fan_min_pwm")]
     pub fan_min_pwm: u8,
 
     /// Maximum fan duty cycle (100 = ~5940 RPM).
@@ -6090,7 +8689,7 @@ pub struct ThermalConfig {
     #[serde(default)]
     pub supervisor: dcentrald_thermal::supervisor::ThermalSupervisorConfig,
 
-    /// Immersion / hydro cooling mode (W8 parity gap vs LuxOS `immersionswitch`
+    /// Immersion / hydro cooling mode (related vendor settings: LuxOS `immersionswitch`
     /// / VNish `cooling_mode = "immersion"`). **Default-off**
     /// (`[thermal.immersion].enabled = false`). When false the daemon thermal
     /// loop is byte-identical to the pre-immersion path: the controller's
@@ -6106,6 +8705,27 @@ pub struct ThermalConfig {
     /// UNCHANGED. See `dcentrald_thermal::immersion::ImmersionConfig`.
     #[serde(default)]
     pub immersion: dcentrald_thermal::immersion::ImmersionConfig,
+
+    /// Hydro cooling-custody platform owner (round-5 lane L-O, wave 3;
+    /// HYDRO-PLATFORM-DESIGN §4.3). **Default-off**
+    /// (`[thermal.hydro].enabled = false`): with the gate off the hydro
+    /// owner is never constructed and the daemon path is byte-identical
+    /// to a pre-hydro build. When true, the daemon runs the three-key
+    /// admission (registry medium declaration on the BoardDesc product
+    /// row + decoded hashboard wire identity ∈ the row's roster + this
+    /// gate) inside the thermal task and constructs
+    /// `HydroCoolingOwner` — the first runtime construction site of the
+    /// `LiquidCooling` monitor and `CoolingSupervisor` water-permit gate.
+    /// The owner acquires the coolant sensors through the hal source
+    /// classes, publishes measured-or-None feeds into the supervisor
+    /// tick (replacing the honest `hydro_inlet_c: None`), and emits the
+    /// cut ladder through the EXISTING terminal thermal custody chain —
+    /// it never writes GPIO/fans/power directly. Additive-key law: an
+    /// old config with no `[thermal.hydro]` section parses to the
+    /// all-default (disabled) value; a new key on an old daemon fails
+    /// loudly. See `dcentrald_thermal::hydro_config::HydroCoolingConfig`.
+    #[serde(default)]
+    pub hydro: dcentrald_thermal::hydro_config::HydroCoolingConfig,
 
     /// Per-chip die-temperature calibration (R-13, BM1362 / am2-s19jpro-zynq).
     /// **Default-off** (`[thermal.die_temp_calibration].enabled = false`) — the
@@ -6130,7 +8750,7 @@ impl Default for ThermalConfig {
             target_temp_c: default_target_temp(),
             hot_temp_c: default_hot_temp(),
             dangerous_temp_c: default_dangerous_temp(),
-            fan_min_pwm: 0,
+            fan_min_pwm: default_fan_min_pwm(),
             fan_max_pwm: default_fan_max_pwm(),
             fan_idle_pwm: default_fan_idle_pwm(),
             pid_interval_s: default_pid_interval_s(),
@@ -6138,9 +8758,33 @@ impl Default for ThermalConfig {
             night_mode: NightModeConfig::default(),
             supervisor: dcentrald_thermal::supervisor::ThermalSupervisorConfig::default(),
             immersion: dcentrald_thermal::immersion::ImmersionConfig::default(),
+            hydro: dcentrald_thermal::hydro_config::HydroCoolingConfig::default(),
             die_temp_calibration: dcentrald_thermal::die_calibration::DieCalibrationConfig::default(
             ),
         }
+    }
+}
+
+impl ThermalConfig {
+    /// X1 follow-up: the effective board temperature (°C) at which THIS
+    /// config actually cuts hash power, given whether the thermal
+    /// supervisor is armed on the running platform (the daemon arms it iff
+    /// `self.supervisor.enabled` AND the board target is registered —
+    /// `supervisor_default_enabled`). Armed ⇒ the supervisor's
+    /// `board_panic_c` is the cutting authority and this operator knob is
+    /// an upper bound: `min(dangerous_temp_c, board_panic_c)`. Not armed
+    /// (unknown platform / explicit opt-out) ⇒ `dangerous_temp_c` is the
+    /// cut (the controller's fail-closed `EmergencyShutdown`). Mirrors
+    /// `dcentrald_thermal::supervisor::effective_board_panic_c` — kept as a
+    /// method so the two layers a `[thermal]` doc carries (this struct owns
+    /// BOTH `dangerous_temp_c` and `supervisor`) can be reconciled in one
+    /// place.
+    pub fn effective_board_panic_c(&self, supervisor_armed: bool) -> f32 {
+        dcentrald_thermal::supervisor::effective_board_panic_c(
+            self.dangerous_temp_c,
+            supervisor_armed && self.supervisor.enabled,
+            self.supervisor.board_panic_c,
+        )
     }
 }
 
@@ -6153,7 +8797,20 @@ fn default_hot_temp() -> u8 {
 }
 
 fn default_dangerous_temp() -> u8 {
-    75
+    // X1 follow-up (competitor-diff 2026-11-01): bound BY CONSTRUCTION to
+    // the thermal supervisor's board-panic cutting authority (70 °C) — the
+    // same exported constant `ThermalSupervisorConfig::default()` reads —
+    // so an omitted `[thermal] dangerous_temp_c` key can never sit above
+    // the threshold that actually cuts power.
+    dcentrald_thermal::supervisor::BOARD_PANIC_CUT_AUTHORITY_C as u8
+}
+
+/// T4: omitted-key fan floor. Nonzero (10) on every scale we ship; see
+/// `ThermalConfig::fan_min_pwm`. Kept <= every shipped `fan_max_pwm` so
+/// `validate()`'s floor<=cap invariant cannot fail-open existing configs
+/// that omit the key.
+fn default_fan_min_pwm() -> u8 {
+    10
 }
 
 fn default_fan_max_pwm() -> u8 {
@@ -6403,7 +9060,15 @@ fn default_true() -> bool {
 // Donation configuration — 0% default (opt-in), fully transparent
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `Deserialize` is hand-written (not derived): `percent` is validated AT
+/// THE DESERIALIZATION BOUNDARY so TOML `nan` / `inf` / `-inf` literals,
+/// negative values, and anything above 100.0 are rejected where they enter
+/// the daemon (wave-9 config-robust2 quirk 1). A derived struct let NaN
+/// through because `validate()`'s `percent < 0.0 || percent > 5.0` is
+/// false on both arms for NaN (wave-8 PIN 3). This is the hard sanity
+/// gate (0.0..=100.0, finite); `validate_for_platform` keeps the tighter
+/// 0.0..=5.0 product policy on top of it.
+#[derive(Debug, Clone, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DonationConfig {
     /// Whether donation is enabled. Default: false (0% fee posture).
@@ -6462,6 +9127,69 @@ impl Default for DonationConfig {
             fallback_password: default_donation_password(),
             cycle_duration_s: 3600,
         }
+    }
+}
+
+/// Hand-written `Deserialize` for [`DonationConfig`] (see the struct doc).
+/// Mirrors the previously-derived shape exactly — same per-field serde
+/// defaults, same `deny_unknown_fields` strictness on keys — and adds one
+/// gate: `percent` must be finite and within 0.0..=100.0. Rejections fail
+/// the whole TOML parse with a plain-language error naming the field and
+/// the allowed range, instead of handing NaN to the donation scheduler.
+impl<'de> serde::Deserialize<'de> for DonationConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DonationConfigRaw {
+            #[serde(default = "default_donation_enabled")]
+            enabled: bool,
+            #[serde(default = "default_donation_percent")]
+            percent: f32,
+            #[serde(default = "default_donation_pool")]
+            pool_url: String,
+            #[serde(default = "default_donation_worker")]
+            worker: String,
+            #[serde(default = "default_donation_password")]
+            password: String,
+            #[serde(default = "default_true")]
+            fallback_enabled: bool,
+            #[serde(default = "default_donation_fallback_pool")]
+            fallback_pool_url: String,
+            #[serde(default = "default_donation_fallback_worker")]
+            fallback_worker: String,
+            #[serde(default = "default_donation_password")]
+            fallback_password: String,
+            #[serde(default = "default_donation_cycle")]
+            cycle_duration_s: u64,
+        }
+
+        let raw = DonationConfigRaw::deserialize(deserializer)?;
+        // NaN fails every comparison, so gate on is_finite() FIRST (rejects
+        // NaN and both infinities); the range arms then only need finite
+        // garbage (negative / > 100.0).
+        if !raw.percent.is_finite() || raw.percent < 0.0 || raw.percent > 100.0 {
+            return Err(serde::de::Error::custom(format!(
+                "donation `percent` is invalid: got {}. Write the donation percentage as a \
+                 plain number between 0.0 and 100.0 (for example 2.0 for a 2% donation); \
+                 NaN and infinity are not percentages.",
+                raw.percent
+            )));
+        }
+        Ok(DonationConfig {
+            enabled: raw.enabled,
+            percent: raw.percent,
+            pool_url: raw.pool_url,
+            worker: raw.worker,
+            password: raw.password,
+            fallback_enabled: raw.fallback_enabled,
+            fallback_pool_url: raw.fallback_pool_url,
+            fallback_worker: raw.fallback_worker,
+            fallback_password: raw.fallback_password,
+            cycle_duration_s: raw.cycle_duration_s,
+        })
     }
 }
 
@@ -6549,7 +9277,7 @@ fn default_mqtt_broker() -> String {
 }
 
 fn default_mqtt_prefix() -> String {
-    "dcentrald".to_string()
+    String::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -6607,7 +9335,7 @@ pub struct WebhookConfig {
 // a dedicated [psu] section instead of being hard-coded in the am2 path so
 // other PSU families (APW9/APW12) can override them without source edits.
 //
-// Consumers (Agent B in s19j_hybrid_mining.rs): read `config.psu.voltage_mv`
+// Consumers (s19j_hybrid_mining.rs): read `config.psu.voltage_mv`
 // as the rail target (NOT the per-chain value — that stays in
 // `config.mining.voltage_mv` and is the dsPIC's responsibility).
 
@@ -6819,9 +9547,9 @@ fn default_kick_interval() -> u32 {
 ///
 /// 1. `keep_last_job` — V1 **disconnect-while-hashing** (default). ASICs keep
 ///    hashing the last job. Does **not** cut hash as a safety stop.
-/// 2. `stop_on_disconnect` — LuxOS-style work-cut / ePIC idle. **Not** what
-///    the V1 `enabled` bool does. Serial AM2 still keys off `enabled=false`
-///    for a possible UART terminal-cut.
+/// 2. `stop_on_disconnect` — named work-cut policy. Config validation
+///    refuses it until the selected runtime owns the requested cutoff.
+///    Existing exact serial owners still interpret `enabled=false`.
 /// 3. `pool_requested` — future; refused fail-closed.
 ///
 /// The legacy `enabled` bool is a V1 **log note**. `false` does not stop V1
@@ -6909,12 +9637,7 @@ impl Default for ModeConfig {
     }
 }
 
-// `mode_display_label("home" | "standard" | "hacker") -> "Space Heater" | "Mining" | "Hacker"`
-// lives in `dcentrald-api::rest` where it is consumed. The rule
-// is that backend enum values stay unchanged for
-// API / config compatibility; any human-facing surface must map through the
-// display helper. If a second caller inside the `dcentrald` crate ever needs
-// the same mapping, promote it to `dcent-schema` instead of duplicating it.
+// OperatingMode::display_title supplies dashboard names. Config and wire IDs stay stable.
 
 impl std::fmt::Display for ModeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6977,7 +9700,7 @@ pub struct HomeModeConfig {
     #[serde(default)]
     pub night_mode: HomeNightModeConfig,
 
-    /// Home-specific pool (defaults to solo mining).
+    /// Reserved home-specific pool. Active overrides are refused by validation.
     #[serde(default)]
     pub pool: HomePoolConfig,
 }
@@ -7102,39 +9825,37 @@ fn default_power_reduction() -> u8 {
     40
 }
 
-/// Pool configuration for Home mode (defaults to solo mining).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Reserved pool override for Home mode.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct HomePoolConfig {
     /// Pool URL for heater mode.
-    #[serde(default = "default_home_pool_url")]
+    #[serde(default)]
     pub url: String,
 
     /// Worker name.
-    #[serde(default = "default_home_pool_worker")]
+    #[serde(default)]
     pub worker: String,
 
     /// Pool password.
-    #[serde(default = "default_pool_password")]
+    #[serde(default)]
     pub password: String,
 }
 
-impl Default for HomePoolConfig {
-    fn default() -> Self {
-        Self {
-            url: default_home_pool_url(),
-            worker: default_home_pool_worker(),
-            password: default_pool_password(),
+impl HomePoolConfig {
+    fn requests_override(&self) -> bool {
+        let url = self.url.trim();
+        let worker = self.worker.trim();
+        let placeholder_password = self.password.is_empty() || self.password == "x";
+        if placeholder_password && url.is_empty() && worker.is_empty() {
+            return false;
         }
+        // Older serializers and documentation materialized these placeholders
+        // in saved configs. They never represented an active payout route.
+        !(placeholder_password
+            && url == "stratum+tcp://solo.ckpool.org:3333"
+            && matches!(worker, "dcentos-home" | "dcentos-heater"))
     }
-}
-
-fn default_home_pool_url() -> String {
-    "stratum+tcp://solo.ckpool.org:3333".to_string()
-}
-
-fn default_home_pool_worker() -> String {
-    "dcentos-home".to_string()
 }
 
 /// Hacker mode configuration.
@@ -7208,7 +9929,10 @@ fn default_hacker_dangerous_temp() -> u8 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sv2Config {
-    /// Prefer SV2 over V1 when both are available (for "auto" protocol mode).
+    /// Explicit owner opt-in. Prior versions reject unknown SV2 keys on rollback.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub experimental_ack: bool,
+    /// Historical preference, retained for compatibility with saved configurations.
     #[serde(default = "default_true")]
     pub prefer_sv2: bool,
 
@@ -7224,9 +9948,14 @@ pub struct Sv2Config {
     pub channel_type: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Default for Sv2Config {
     fn default() -> Self {
         Self {
+            experimental_ack: false,
             prefer_sv2: true,
             pool_authority_pubkey: None,
             channel_type: default_channel_type(),
@@ -7493,3 +10222,1076 @@ mod cgminer_lan_default_tests {
         assert!(toml::from_str::<ApiConfig>("cgminer_lan_writes='true'").is_err());
     }
 }
+
+/// X1/T4 (competitor-diff 2026-11-01): the `[thermal]` serde defaults are
+/// unified with the supervisor (the ONE panic authority, RE-005) and carry a
+/// nonzero fan floor, on both the `Default` impl and the omitted-key serde
+/// path (the "silent zero floor" trap).
+#[cfg(test)]
+mod thermal_unified_default_tests {
+    use super::*;
+
+    #[test]
+    fn x1_thermal_panic_default_is_unified_with_the_supervisor_authority() {
+        let supervisor_panic_c =
+            dcentrald_thermal::supervisor::ThermalSupervisorConfig::default().board_panic_c;
+        assert_eq!(supervisor_panic_c, 70.0);
+        for config in [
+            ThermalConfig::default(),
+            toml::from_str::<ThermalConfig>("").unwrap(),
+            toml::from_str::<DcentraldConfig>("").unwrap().thermal,
+            toml::from_str::<DcentraldConfig>("[thermal]").unwrap().thermal,
+        ] {
+            assert_eq!(
+                config.dangerous_temp_c as f32,
+                supervisor_panic_c,
+                "the [thermal] panic default must equal the supervisor board-panic authority (X1)"
+            );
+        }
+    }
+
+    /// X1 follow-up: the default is BOUND to the supervisor authority by
+    /// construction — `default_dangerous_temp()` reads the same exported
+    /// constant the supervisor's `default_board_panic()` returns. Changing
+    /// one without the other fails here instead of re-opening the
+    /// three-layer drift.
+    #[test]
+    fn x1_panic_default_binds_by_construction_to_the_authority_constant() {
+        use dcentrald_thermal::supervisor::BOARD_PANIC_CUT_AUTHORITY_C;
+        assert_eq!(
+            dcentrald_thermal::supervisor::ThermalSupervisorConfig::default().board_panic_c,
+            BOARD_PANIC_CUT_AUTHORITY_C
+        );
+        for config in [
+            ThermalConfig::default(),
+            toml::from_str::<ThermalConfig>("").unwrap(),
+            toml::from_str::<DcentraldConfig>("").unwrap().thermal,
+        ] {
+            assert_eq!(
+                config.dangerous_temp_c as f32,
+                BOARD_PANIC_CUT_AUTHORITY_C,
+                "the omitted-key default must derive from the authority constant (X1)"
+            );
+        }
+    }
+
+    /// X1 follow-up: the effective cut from this config. Armed supervisor ⇒
+    /// min(knob, board_panic_c) — the shipped explicit values (80/85) are
+    /// upper bounds, cut still at 70. Not armed ⇒ the knob cuts (the
+    /// controller's EmergencyShutdown path on supervisor-disabled lanes).
+    #[test]
+    fn x1_effective_cut_reconciles_the_operator_knob_with_the_supervisor_authority() {
+        // Default config (knob 70, supervisor panic 70): 70 either way.
+        let default_cfg = ThermalConfig::default();
+        assert_eq!(default_cfg.effective_board_panic_c(true), 70.0);
+        assert_eq!(default_cfg.effective_board_panic_c(false), 70.0);
+
+        // Shipped-toml shape: knob 80 with the default 70 supervisor panic.
+        let knob80: ThermalConfig =
+            toml::from_str("dangerous_temp_c = 80\n").unwrap();
+        assert_eq!(knob80.supervisor.board_panic_c, 70.0);
+        assert_eq!(
+            knob80.effective_board_panic_c(true),
+            70.0,
+            "an armed supervisor cuts at its panic — the 80 knob never cuts there (X1 dead-knob trap)"
+        );
+        assert_eq!(
+            knob80.effective_board_panic_c(false),
+            80.0,
+            "supervisor-disabled lanes: the knob IS the cut"
+        );
+
+        // Operator tightening below the panic is honored on both lanes.
+        let knob65: ThermalConfig =
+            toml::from_str("dangerous_temp_c = 65\n").unwrap();
+        assert_eq!(knob65.effective_board_panic_c(true), 65.0);
+
+        // Explicit `[thermal.supervisor].enabled = false` disarms even when
+        // the platform would arm it — the knob cuts.
+        let opt_out: ThermalConfig = toml::from_str(
+            "dangerous_temp_c = 80\n[supervisor]\nenabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(opt_out.effective_board_panic_c(true), 80.0);
+    }
+
+    #[test]
+    fn t4_omitted_fan_min_pwm_key_no_longer_defaults_to_a_silent_zero_floor() {
+        for config in [
+            ThermalConfig::default(),
+            toml::from_str::<ThermalConfig>("").unwrap(),
+            toml::from_str::<ThermalConfig>("fan_max_pwm = 30").unwrap(),
+        ] {
+            assert_ne!(
+                config.fan_min_pwm, 0,
+                "an omitted fan_min_pwm key must never enable a 0-percent floor (T4)"
+            );
+            assert_eq!(config.fan_min_pwm, 10);
+            // The floor reconciles to the platform cap at consumption:
+            // min(floor, cap) — the mandatory am2 home-unit PWM-30 quiet
+            // cap always wins.
+            assert_eq!(
+                dcentrald_thermal::profiles::effective_fan_min_pwm(
+                    config.fan_min_pwm,
+                    config.fan_max_pwm
+                ),
+                10,
+                "floor 10 under the default home cap 30 must stay 10"
+            );
+        }
+    }
+
+    /// T5 (competitor-diff follow-up 5): the daemon `[thermal]` defaults
+    /// equal the decided per-model baseline row of
+    /// `dcentrald-thermal`'s `MODEL_THERMAL_DEFAULTS` (the truth-table-§2
+    /// SSOT that replaces the three-layer default drift). The shipped tomls
+    /// carry explicit operator values on top of this baseline; this test
+    /// pins the DEFAULTS so the layers cannot drift apart again.
+    #[test]
+    fn t5_thermal_defaults_equal_the_decided_table_baseline() {
+        let baseline = dcentrald_thermal::profiles::model_thermal_defaults(
+            dcentrald_thermal::supervisor::SupervisorPlatform::Unknown,
+        );
+        let config = ThermalConfig::default();
+        assert_eq!(f32::from(config.target_temp_c), baseline.board_target_c);
+        assert_eq!(f32::from(config.hot_temp_c), baseline.board_hot_c);
+        assert_eq!(
+            f32::from(config.dangerous_temp_c),
+            baseline.board_panic_c,
+            "the daemon panic default must equal the decided table's baseline row (T5/X1)"
+        );
+        assert_eq!(config.fan_min_pwm, baseline.fan_min_pwm);
+        assert_eq!(config.fan_max_pwm, baseline.fan_max_pwm);
+        assert_eq!(config.supervisor.min_fans, baseline.min_fans);
+        assert_eq!(
+            config.supervisor.board_panic_c,
+            baseline.board_panic_c,
+            "the supervisor layer and the table must agree on the cutting authority"
+        );
+    }
+}
+
+/// Deterministic malformed-corpora suite for `dcentrald.toml` (lane
+/// `prod-ready/config-robust-20261013`; wave-2 house pattern — truncations
+/// at every boundary, type swaps, numeric extremes, UTF-8 abuse, duplicate
+/// keys, deep nesting). Invariant: parse + normalize + validate NEVER panic;
+/// invalid values fail closed with the documented error; the donation
+/// 0-default posture is pinned; the validator's own donation.percent rule
+/// is pinned AS-IS (see the NaN note below).
+#[cfg(test)]
+mod config_robustness_tests {
+    use super::*;
+
+    /// Parse + normalize + validate one TOML text; panics propagate (that
+    /// is the property under test), errors are returned.
+    fn run(text: &str) -> Result<DcentraldConfig> {
+        let mut config: DcentraldConfig = toml::from_str(text)?;
+        config.normalize_legacy_fields()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// A section-only document (every other section at its serde default).
+    fn section(body: &str) -> String {
+        body.to_string()
+    }
+
+    /// Every strict prefix of a realistic full config goes through the whole
+    /// load path; none may panic, and none may silently parse a HALF section
+    /// (deny_unknown_fields + TOML grammar make partial sections errors).
+    /// Truncation is at CHAR boundaries (a `&str` cannot hold a partial
+    /// UTF-8 sequence — serde delivers only whole chars on the wire).
+    #[test]
+    fn full_document_truncations_at_every_boundary_never_panic() {
+        let full = include_str!("../../dcentrald.toml");
+        for (cut, _) in full.char_indices() {
+            let outcome = run(&full[..cut]);
+            // A prefix ending exactly at a section boundary can parse; the
+            // property pinned here is totality (no panic) + fail-closed.
+            let _ = outcome;
+        }
+        // The FULL shipped config itself must load.
+        run(full).expect("the shipped dcentrald.toml must parse and validate");
+    }
+
+    /// THE POSTURE PIN: absent donation fields mean ZERO donation. An empty
+    /// document, a document with no `[donation]` section, and a `[donation]`
+    /// section carrying only `enabled = true` all yield percent == 0.0 —
+    /// the shipped no-fee default is structural, not a convention.
+    #[test]
+    fn donation_is_zero_by_default_on_absent_fields() {
+        for text in ["", "[pool]\n", "[donation]\nenabled = true\n"] {
+            let config = run(text).expect("defaults must validate");
+            assert_eq!(config.donation.percent, 0.0, "text={text:?}");
+            assert!(!config.donation.enabled || text.contains("enabled = true"));
+        }
+        let empty = run("").unwrap();
+        assert!(!empty.donation.enabled);
+        assert_eq!(empty.donation.cycle_duration_s, 3600);
+        // The empty document IS the management-only default (modulo the
+        // forced mining disable) — same donation posture.
+        assert_eq!(
+            DcentraldConfig::management_only_default().donation.percent,
+            0.0
+        );
+    }
+
+    /// donation.percent bounds: [0.0, 5.0] inclusive on both ends
+    /// (product policy in `validate_for_platform`), with the hard sanity
+    /// gate at the deserialization boundary underneath it (finite and
+    /// 0.0..=100.0 — wave-9 config-robust2 quirk 1). NaN no longer
+    /// sneaks through the comparisons: it is a PARSE error now. The two
+    /// layers are distinguishable by message (deserialize gate names the
+    /// field + 0.0..100.0 + example; validate names 0.0..5.0).
+    #[test]
+    fn donation_percent_bounds_and_the_nan_edge() {
+        for (percent, ok) in [
+            ("-1.0", false),
+            ("0.0", true),
+            ("2.5", true),
+            ("5.0", true),
+            ("5.01", false),
+            ("100.0", false), // parses the sanity gate, refused by the 5.0 product policy
+            ("inf", false),
+            ("-inf", false),
+            ("nan", false), // wave-8 PIN resolved: deserialize gate rejects NaN
+        ] {
+            let text = section(&format!("[donation]\npercent = {percent}"));
+            let outcome = run(&text);
+            assert_eq!(
+                outcome.is_ok(),
+                ok,
+                "percent={percent}: {:?}",
+                outcome.err().map(|e| e.to_string())
+            );
+        }
+        // The NaN outcome is pinned EXACTLY: the whole TOML parse fails at
+        // the deserialization boundary with the plain-language error (no
+        // NaN value can leave the config layer any more).
+        let err = run("[donation]\npercent = nan")
+            .expect_err("NaN must be rejected at deserialize time");
+        let msg = err.to_string();
+        assert!(msg.contains("percent"), "names the field: {msg}");
+        assert!(msg.contains("NaN"), "echoes the bad value: {msg}");
+        assert!(
+            msg.contains("0.0") && msg.contains("100.0"),
+            "states the allowed range: {msg}"
+        );
+        assert!(msg.contains("2.0"), "shows a valid example: {msg}");
+        // Layering pin: a finite-but-over-product-policy value (100.0)
+        // passes the deserialize gate and is refused by `validate()` with
+        // the 0.0..5.0 product-policy message instead.
+        let policy_err = run("[donation]\npercent = 100.0")
+            .expect_err("100.0 must fail the product policy");
+        let policy_msg = policy_err.to_string();
+        assert!(
+            policy_msg.contains("5.0"),
+            "product policy message: {policy_msg}"
+        );
+        assert!(
+            !policy_msg.contains("not percentages"),
+            "not the deserialize-gate message: {policy_msg}"
+        );
+        // And the sanity gate itself ACCEPTS the documented boundaries
+        // (0.0 / 2.0 / 100.0) when validate() is not in the way — prove
+        // via a bare DonationConfig deserialization.
+        for good in ["percent = 0.0", "percent = 2.0", "percent = 100.0"] {
+            let parsed: DonationConfig =
+                toml::from_str(good).unwrap_or_else(|err| panic!("{good}: {err}"));
+            assert!(
+                parsed.percent.is_finite() && (0.0..=100.0).contains(&parsed.percent),
+                "{good}"
+            );
+        }
+        // The sanity gate fires inside full documents too (embedded in
+        // DcentraldConfig, not just standalone).
+        assert!(toml::from_str::<DcentraldConfig>("[donation]\npercent = nan\nenabled = false")
+            .is_err());
+        // Strictness did not leak: unknown donation keys were already
+        // denied (deny_unknown_fields) — still denied.
+        assert!(toml::from_str::<DonationConfig>("percent = 2.0\ntypo = 1").is_err());
+    }
+
+    /// donation.cycle_duration_s bounds: [60, 86400] u64 inclusive; 0 and
+    /// u64 extremes fail closed; beyond-u64 is a TOML parse error.
+    #[test]
+    fn donation_cycle_duration_bounds_including_zero_and_overflow() {
+        for (value, ok) in [
+            ("0", false),
+            ("59", false),
+            ("60", true),
+            ("3600", true),
+            ("86400", true),
+            ("86401", false),
+            ("18446744073709551615", false), // u64::MAX — over the 86400 bound
+        ] {
+            let text = section(&format!("[donation]\ncycle_duration_s = {value}"));
+            let outcome = run(&text);
+            assert_eq!(
+                outcome.is_ok(),
+                ok,
+                "cycle_duration_s={value}: {:?}",
+                outcome.err().map(|e| e.to_string())
+            );
+        }
+        // u64::MAX + 1 does not fit the field type: parse error, no panic.
+        assert!(toml::from_str::<DcentraldConfig>(
+            "[donation]\ncycle_duration_s = 18446744073709551616"
+        )
+        .is_err());
+        // Negative durations are not representable (u64): parse error.
+        assert!(toml::from_str::<DcentraldConfig>(
+            "[donation]\ncycle_duration_s = -1"
+        )
+        .is_err());
+    }
+
+    /// Thermal ladder: strictly target < hot < dangerous <= 90, fan PWM
+    /// ordering and the PWM_MAX ceiling. u8 extremes and type swaps.
+    #[test]
+    fn thermal_ladder_and_fan_bounds_corpus() {
+        for (body, ok) in [
+            ("[thermal]\ntarget_temp_c = 60\nhot_temp_c = 70\ndangerous_temp_c = 80\n", true),
+            // Equal rungs fail.
+            ("[thermal]\ntarget_temp_c = 70\nhot_temp_c = 70\ndangerous_temp_c = 80\n", false),
+            ("[thermal]\ntarget_temp_c = 60\nhot_temp_c = 80\ndangerous_temp_c = 80\n", false),
+            // Residential ceiling.
+            ("[thermal]\ntarget_temp_c = 60\nhot_temp_c = 70\ndangerous_temp_c = 91\n", false),
+            ("[thermal]\ntarget_temp_c = 60\nhot_temp_c = 70\ndangerous_temp_c = 90\n", true),
+            // u8 extremes.
+            ("[thermal]\ntarget_temp_c = 0\nhot_temp_c = 1\ndangerous_temp_c = 2\n", true),
+            ("[thermal]\ntarget_temp_c = 254\nhot_temp_c = 255\ndangerous_temp_c = 256\n", false), // 256 over u8
+            // Fan ordering + ceiling.
+            ("[thermal]\nfan_min_pwm = 10\nfan_max_pwm = 30\n", true),
+            ("[thermal]\nfan_min_pwm = 40\nfan_max_pwm = 30\n", false),
+            ("[thermal]\nfan_max_pwm = 100\n", true),
+            ("[thermal]\nfan_max_pwm = 101\n", false),
+            // Type swaps.
+            ("[thermal]\ntarget_temp_c = 60.5\n", false),
+            ("[thermal]\ntarget_temp_c = \"60\"\n", false),
+            ("[thermal]\ntarget_temp_c = -1\n", false),
+        ] {
+            let outcome = run(&section(body));
+            assert_eq!(
+                outcome.is_ok(),
+                ok,
+                "{body}: {:?}",
+                outcome.err().map(|e| e.to_string())
+            );
+        }
+    }
+
+    /// Weighted-split routing: the full split contract (mode string, both
+    /// pools present, bps pair sums to exactly 10000 with both > 0, cycle
+    /// 120..=86400, and the minimum-window safety floor).
+    #[test]
+    fn weighted_split_contract_corpus() {
+        let valid_split = "\
+            [pool]\n\
+            url = \"stratum+tcp://primary.example:3333\"\n\
+            worker = \"w\"\n\
+            routing_mode = \"weighted_split\"\n\
+            split_bps = 8000\n\
+            split_cycle_duration_s = 1800\n\
+            \n\
+            [pool.failover1]\n\
+            url = \"stratum+tcp://secondary.example:3333\"\n\
+            worker = \"w\"\n\
+            split_bps = 2000\n";
+        run(valid_split).expect("the canonical split must validate");
+
+        let mutations: Vec<(&str, &str, bool)> = vec![
+            // Mode string typo fails.
+            ("routing_mode = \"weighted_split\"", "routing_mode = \"weighted-splat\"", false),
+            // Split mode without a secondary fails.
+            ("\n[pool.failover1]\nurl = \"stratum+tcp://secondary.example:3333\"\nworker = \"w\"\nsplit_bps = 2000", "", false),
+            // bps must sum to exactly 10000.
+            ("split_bps = 8000", "split_bps = 7000", false),
+            ("split_bps = 8000", "split_bps = 8001", false),
+            // cycle bounds — COMPOUND: 120..=86400 AND (cycle * min_bps)/10000
+            // >= 60s, so at 2000 secondary bps the real floor is cycle 300
+            // (exactly a 60s smallest window). 120 parses the range bound but
+            // fails the window floor.
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 0", false),
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 119", false),
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 120", false),
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 299", false),
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 300", true),
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 86400", true),
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 86401", false),
+            ("split_cycle_duration_s = 1800", "split_cycle_duration_s = 18446744073709551615", false),
+            // A secondary split_bps of 0 fails even though the sum check runs first.
+            ("split_bps = 8000", "split_bps = 10000", false), // secondary stays 2000 -> sum 12000
+        ];
+        for (from, to, ok) in &mutations {
+            let mutated = valid_split.replacen(from, to, 1);
+            let outcome = run(&mutated);
+            assert_eq!(
+                outcome.is_ok(),
+                *ok,
+                "{to}: {:?}",
+                outcome.err().map(|e| e.to_string())
+            );
+        }
+
+        // Defaults: routing_mode absent = "failover", split cycle default 1800.
+        let plain = run("[pool]\nurl = \"stratum+tcp://p.example:3333\"\nworker = \"w\"\n")
+            .expect("plain failover config validates");
+        assert_eq!(plain.pool.routing_mode, "failover");
+        assert_eq!(plain.pool.split_cycle_duration_s, 1800);
+        assert!(plain.pool.split_bps.is_none());
+    }
+
+    /// Watchdog zero-interval gate (tokio interval panics on zero) and the
+    /// thermal pid_interval_s finite-(0,60] gate.
+    #[test]
+    fn zero_interval_knobs_fail_closed_at_load() {
+        // Watchdog is enabled by default -> kick_interval_s = 0 must fail.
+        let outcome = run("[watchdog]\nkick_interval_s = 0");
+        assert!(outcome.is_err(), "zero kick interval must fail closed");
+        // Explicitly disabled watchdog may carry any cadence (kicker never built).
+        run("[watchdog]\nenabled = false\nkick_interval_s = 0")
+            .expect("disabled watchdog is not gated");
+        // pid_interval_s: NaN, 0, negative, > 60 fail; boundaries pass.
+        for (value, ok) in [
+            ("0.0", false),
+            ("0.001", true),
+            ("60.0", true),
+            ("60.1", false),
+            ("nan", false),
+            ("inf", false),
+            ("-1.0", false),
+        ] {
+            let outcome = run(&section(&format!("[thermal]\npid_interval_s = {value}")));
+            assert_eq!(outcome.is_ok(), ok, "pid_interval_s={value}");
+        }
+    }
+
+    /// Structure abuse: duplicate keys, unknown fields/sections (the CE #1
+    /// phantom-section posture), deep nesting, non-string worker names and
+    /// UTF-8 worker content.
+    #[test]
+    fn structural_abuse_corpus_fails_closed() {
+        // Duplicate keys are a TOML error.
+        assert!(toml::from_str::<DcentraldConfig>(
+            "[general]\nhostname = \"a\"\nhostname = \"b\""
+        )
+        .is_err());
+        // Unknown section (typo'd) is refused — the CE audit #1 posture.
+        assert!(toml::from_str::<DcentraldConfig>("[genera1]\nhostname = \"a\"").is_err());
+        // Unknown field inside a known section.
+        assert!(toml::from_str::<DcentraldConfig>("[general]\nhostname1 = \"a\"").is_err());
+        // Deep nesting as an unknown tree.
+        assert!(toml::from_str::<DcentraldConfig>("[a.b.c.d.e]\nx = 1").is_err());
+        // Wrong scalar types.
+        assert!(toml::from_str::<DcentraldConfig>("[pool]\nurl = 3333").is_err());
+        assert!(toml::from_str::<DcentraldConfig>("[general]\nlog_level = 5").is_err());
+        // UTF-8 multibyte worker names PARSE (validation is elsewhere); no
+        // panic anywhere in the pipeline. A worker of only whitespace is
+        // "unconfigured" (has_configured_pool false).
+        let cfg = run("[pool]\nurl = \"stratum+tcp://p.example:3333\"\nworker = \"英雄ワーカー\"")
+            .expect("multibyte worker names are legal strings");
+        assert!(cfg.has_configured_pool());
+        // Half-configured pool (URL set, whitespace-only worker) is refused
+        // under mine-by-default (enabled=true), while parsing cleanly as
+        // unconfigured when mining is explicitly disabled.
+        assert!(
+            run("[pool]\nurl = \"stratum+tcp://p.example:3333\"\nworker = \"   \"").is_err(),
+            "half-configured pool must fail closed when mining.enabled defaults true"
+        );
+        let blank = run(
+            "[mining]\nenabled = false\n[pool]\nurl = \"stratum+tcp://p.example:3333\"\nworker = \"   \"",
+        )
+        .expect("whitespace worker parses when mining is disabled");
+        assert!(!blank.has_configured_pool());
+        // A 64 KiB worker name parses without panic (the 1 MiB file bound is
+        // the load-path limit; parse itself must be total).
+        let huge = "w".repeat(65_536);
+        let text = format!(
+            "[pool]\nurl = \"stratum+tcp://p.example:3333\"\nworker = \"{huge}\""
+        );
+        assert!(run(&text).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod config_corpus_sweep_tests {
+    //!  config-robust2 quirk 4: the shipped dcentrald TOML corpus
+    //! sweep.
+    //!
+    //! Every operator-facing config variant the repo ships (workspace-root
+    //! `dcentrald*.toml`, `configs/**.toml`, and the frozen
+    //! config-migration fixtures) is:
+    //!
+    //! 1. parsed through the STRICT daemon schema (`deny_unknown_fields`
+    //!    on every daemon config struct AND, since this wave, on
+    //!    `dcentrald-autotuner`'s `[autotuner]` surface) — a variant that
+    //!    stopped parsing fails here, not on a miner;
+    //! 2. round-tripped parse -> serialize -> parse with stable bytes;
+    //! 3. classified against the full `load()` path (normalize +
+    //!    validate) with a pinned, per-file-reasoned expectation;
+    //! 4. re-checked with the NEW validators firing on top of every real
+    //!    variant (donation `percent = nan` injected into the parsed
+    //!    table must be rejected with the quirk-1 message; an
+    //!    `[autotuner]` typo must be rejected with the quirk-3
+    //!    unknown-field error).
+    //!
+    //! The corpus is git-TRACKED (nothing here is a gitignored held
+    //! fixture), so the bootstrap-marker pattern does not apply; the
+    //! equivalent guard is the EXACT inventory assertion: the sweep
+    //! cannot silently shrink because a deleted/renamed variant fails
+    //! the pinned count. 's lane note called this corpus "55
+    //! variants"; the tracked superset swept here is 62 (52
+    //! root+configs `dcentrald*.toml`, 8 `configs/beta/*`, 2 frozen
+    //! migration fixtures) — reconciliation in the config-robust2
+    //! LANE-NOTE.md.
+
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    type Table = toml::map::Map<String, toml::Value>;
+
+    /// This module lives in <dcentrald-workspace>/dcentrald/src/config.rs,
+    /// so the workspace root (where the corpus files live) is ONE level
+    /// above CARGO_MANIFEST_DIR.
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(1)
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn walk_toml(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk_toml(&path, out);
+            } else if path.extension().is_some_and(|e| e == "toml") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The shipped corpus: every tracked daemon-config toml variant.
+    fn corpus_files() -> Vec<PathBuf> {
+        let root = workspace_root();
+        let mut files: Vec<PathBuf> = Vec::new();
+
+        let mut tomls_in = |dir: &Path| -> Vec<PathBuf> {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "toml"))
+                .collect();
+            entries.sort();
+            entries
+        };
+
+        // Workspace-root shipped variants: root `dcentrald*.toml` only
+        // (excludes the toolchain tomls that also live at the root —
+        // Cargo.toml, deny.toml, rust-toolchain.toml, .cargo/config.toml).
+        files.extend(
+            tomls_in(&root).into_iter().filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("dcentrald"))
+            }),
+        );
+        // Model/bench variant directory, recursively (incl. configs/beta/*).
+        walk_toml(&root.join("configs"), &mut files);
+        // Frozen config-migration fixtures.
+        walk_toml(
+            &root
+                .join("dcentrald")
+                .join("tests")
+                .join("fixtures")
+                .join("config_migration"),
+            &mut files,
+        );
+
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    fn rel_name(path: &Path) -> String {
+        path.strip_prefix(workspace_root())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    fn read_text(path: &Path) -> String {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// The tracked-corpus guard: the sweep may never silently shrink.
+    /// (This module runs from a git checkout of the repo; a corpus file
+    /// is by definition tracked — wave-8's "55" reconciles to this 62.)
+    #[test]
+    fn corpus_inventory_is_pinned_exactly() {
+        let files = corpus_files();
+        let names: Vec<String> = files.iter().map(|p| rel_name(p)).collect();
+        // The S19 Slim bare-APW3 seed brought the corpus to 63. The
+        // guarded S19j Pro Native SD route adds its cold-idle default.
+        // The native S9 image adds its baked management default, and WP-21
+        // added drop1_explicit_sv2.toml bringing the tracked corpus to 70.
+        assert_eq!(
+            names.len(),
+            70,
+            "corpus size drifted — update this pin AND the classification \
+             test together, with a reason per added/removed file: {names:#?}"
+        );
+        assert!(names.iter().all(|n| n.ends_with(".toml")), "{names:#?}");
+        assert!(names.contains(&"dcentrald.toml".to_string()), "{names:#?}");
+        assert!(
+            names.contains(&"configs/beta/am1-s15-baked-default.toml".to_string()),
+            "{names:#?}"
+        );
+        assert!(
+            names.contains(&"configs/dcentrald_s19_slim_bare_apw3.toml".to_string()),
+            "LOKI-L1 fleet seed must stay in the tracked corpus: {names:#?}"
+        );
+        for name in [
+            "configs/dcentrald_s19jpro_sd_idle_default.toml",
+            "dcentrald/tests/fixtures/config_migration/drop1_s9_baked.toml",
+            "dcentrald/tests/fixtures/config_migration/drop1_s9_dashboard.toml",
+            "dcentrald/tests/fixtures/config_migration/drop1_wizard_bare_apw3.toml",
+            "dcentrald/tests/fixtures/config_migration/drop1_wizard_loki.toml",
+            "configs/beta/am1-s9-baked-default.toml",
+        ] {
+            assert!(names.iter().any(|entry| entry == name), "{name}: {names:#?}");
+        }
+        assert!(
+            names.contains(
+                &"dcentrald/tests/fixtures/config_migration/frozen_beta_legacy_heater.toml"
+                    .to_string()
+            ),
+            "{names:#?}"
+        );
+    }
+
+    #[test]
+    fn drop1_fixture_corpus_loads_or_reports_reason() {
+        let dir = std::env::temp_dir().join(format!("drop1-wp21-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = include_str!("../tests/fixtures/config_migration/drop1_explicit_sv2.toml");
+        for spelling in ["sv2", "v2"] {
+            let sample = dir.join(spelling);
+            std::fs::create_dir_all(&sample).unwrap();
+            let path = sample.join("dcentrald.toml");
+            // With registered board identity and explicit mining.enabled intent,
+            // SV2/V2 fallback preserves the owner's V1 endpoint and records sv1_fallback.
+            std::fs::write(sample.join("board_target"), "am1-s9\n").unwrap();
+            let text = format!(
+                "{}\n[mining]\nenabled = true\n",
+                raw.replace("protocol = \"sv2\"", &format!("protocol = \"{spelling}\""))
+            );
+            std::fs::write(&path, &text).unwrap();
+            let migrated = drop1::migrate(&path, &text, &sample).unwrap();
+            let cfg: DcentraldConfig = toml::from_str(&migrated).unwrap();
+            assert_eq!(cfg.pool.protocol.as_deref(), Some("sv1"));
+            assert_eq!(cfg.pool.worker, "migration-fixture");
+            assert_eq!(cfg.pool.url, "stratum+tcp://owner.pool.lan:3333");
+            assert!(!cfg.sv2.experimental_ack);
+            assert_eq!(cfg.pool.sv2_mining_dialect, Sv2MiningDialect::LegacyBraiins);
+            let notices: Vec<String> = serde_json::from_slice(
+                &std::fs::read(path.with_extension("toml.upgrade-notices")).unwrap()).unwrap();
+            assert!(notices.iter().any(|notice| notice == "sv1_fallback"));
+            assert_eq!(drop1::migrate(&path, &migrated, &sample).unwrap(), migrated);
+
+            // Fail-closed control: without board identity or explicit mining.enabled
+            // intent, WP-24d migration clears the ambiguous pool and emits confirm_pool.
+            let unreg = dir.join(format!("{spelling}-unregistered"));
+            std::fs::create_dir_all(&unreg).unwrap();
+            let unreg_path = unreg.join("dcentrald.toml");
+            let unreg_text = raw.replace("protocol = \"sv2\"", &format!("protocol = \"{spelling}\""));
+            std::fs::write(&unreg_path, &unreg_text).unwrap();
+            let unreg_migrated = drop1::migrate(&unreg_path, &unreg_text, &unreg).unwrap();
+            let unreg_cfg: DcentraldConfig = toml::from_str(&unreg_migrated).unwrap();
+            assert_eq!(unreg_cfg.pool.protocol.as_deref(), Some("sv1"));
+            assert!(unreg_cfg.pool.url.is_empty() && unreg_cfg.pool.worker.is_empty());
+            let unreg_notices: Vec<String> = serde_json::from_slice(
+                &std::fs::read(unreg_path.with_extension("toml.upgrade-notices")).unwrap()).unwrap();
+            assert!(unreg_notices.iter().any(|notice| notice == "confirm_pool"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let corpus = workspace_root().join("dcentrald/tests/fixtures/config_migration");
+        for name in [
+            "drop1_s9_baked", "drop1_s9_dashboard",
+            "drop1_wizard_loki", "drop1_wizard_bare_apw3",
+        ] {
+            let path = corpus.join(format!("{name}.toml"));
+            let original = std::fs::read(&path).unwrap();
+            let loaded = DcentraldConfig::load(path.to_str().unwrap());
+            if name == "drop1_wizard_bare_apw3" {
+                let error = loaded.unwrap_err();
+                assert!(error.chain().any(|e| e.to_string() == "bare APW3 requires an explicit no-peer declaration"));
+            } else {
+                let config = loaded.unwrap();
+                if name == "drop1_s9_baked" {
+                    assert!(config.pool.url.is_empty());
+                    assert!(!config.mining.enabled);
+                } else if name == "drop1_wizard_loki" {
+                    let fixed_rail = config.power.psu_override.unwrap();
+                    assert!(fixed_rail.enabled);
+                    assert_eq!(fixed_rail.psu_hardware_variant, Some(PsuHardwareVariant::Loki));
+                    assert_eq!(config.mqtt.topic_prefix, "fixture/loki");
+                } else {
+                    assert!(config.mining.enabled);
+                    assert_eq!(config.mqtt.topic_prefix, "dcentrald");
+                    let tuner = toml::Value::try_from(config.autotuner).unwrap();
+                    let schedule: dcentrald_autotuner::PowerSchedule =
+                        tuner.get("schedule").expect("saved overnight cap must survive loading")
+                            .clone().try_into().unwrap();
+                    assert_eq!(schedule.target_for_hour(23), Some(600));
+                }
+            }
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn pre_0110_snapshot_is_exact_and_retry_safe() {
+        let root = std::env::temp_dir().join(format!("drop1-snapshot-{}", std::process::id()));
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dcentrald.toml");
+        let raw = include_str!("../tests/fixtures/config_migration/drop1_s9_dashboard.toml")
+            .replace("pool.example.invalid", "owner.pool.lan")
+            .replace("[mining]\nenabled = true", "[mining]\nenabled = false")
+            .replace("start_hour = 22", "start_hour = 0").replace("end_hour = 6", "end_hour = 0");
+        std::fs::write(&path, &raw).unwrap();
+        let identity = root.join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        std::fs::write(identity.join("board_target"), "am1-s9").unwrap();
+        let load = || DcentraldConfig::load(path.to_str().unwrap()).unwrap();
+        let cfg = load();
+        assert!(cfg.has_configured_pool());
+        assert!(!cfg.mining.enabled && !cfg.mining_start_enabled());
+        assert_eq!(cfg.general.schema_version, Some(2));
+        assert_eq!(cfg.mqtt.topic_prefix, "");
+        assert_eq!(cfg.pool.url, "stratum+tcp://owner.pool.lan:3333");
+        assert_eq!(cfg.pool.protocol.as_deref(), Some("sv1"));
+        let schedule = toml::Value::try_from(cfg.autotuner).unwrap();
+        assert!(schedule["schedule"]["slots"].as_array().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.pre-0.11.0")).unwrap(), raw);
+        // An owner can now explicitly set a full-day cap on this same bank.
+        let revised = raw.replace("schema_version = 1", "schema_version = 2");
+        std::fs::write(&path, &revised).unwrap();
+        let tuner = toml::Value::try_from(load().autotuner).unwrap();
+        let schedule: dcentrald_autotuner::PowerSchedule = tuner["schedule"].clone().try_into().unwrap();
+        assert_eq!(schedule.target_for_hour(15), Some(600));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), revised);
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.pre-0.11.0")).unwrap(), raw);
+        // Reconstruct an interrupted upgrade with its durable snapshot and
+        // an old-schema primary edited before the retry.
+        let edited = raw.replace("fixture.s9", "owner.edited");
+        std::fs::write(&path, &edited).unwrap();
+        assert!(DcentraldConfig::load(path.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.pre-0.11.0")).unwrap(), raw);
+        std::fs::write(&path, &raw).unwrap();
+        assert_eq!(load().general.schema_version, Some(2));
+        // A reset or removal of the primary must never resurrect the snapshot.
+        std::fs::remove_file(&path).unwrap();
+        assert!(DcentraldConfig::load(path.to_str().unwrap()).is_err());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.pre-0.11.0")).unwrap(), raw);
+        for (case, board, pool, configured, reason) in [
+            ("owner", "am3-s21", "owner.pool.lan", true, "sv1_fallback"),
+            ("ambiguous", "am3-s21", "owner.pool.lan", false, "confirm_pool"),
+            ("partial-backup", "am3-s21", "owner.pool.lan", false, "confirm_pool"),
+            ("gap", "am2-s19pro", "owner.pool.lan", true, "crash_cut_ack_required"),
+            ("sample", "am1-s9", "pool.example.invalid", false, "confirm_pool"),
+            ("seed", "am1-s9", "btc.global.luxor.tech", false, "confirm_pool"),
+        ] {
+            let bank = root.join(case);
+            std::fs::create_dir_all(bank.join("data")).unwrap();
+            std::fs::create_dir_all(bank.join("identity")).unwrap();
+            std::fs::write(bank.join("identity/board_target"), board).unwrap();
+            let primary = bank.join("data/dcentrald.toml");
+            let mut source = raw.replace("owner.pool.lan", pool).replace("[pool]", "[pool]\nprotocol = 'auto'");
+            source = if case == "ambiguous" {
+                source.replace("[mining]\nenabled = false", "[mining]")
+            } else {
+                source.replace("[mining]\nenabled = false", "[mining]\nenabled = true")
+            };
+            if case == "partial-backup" {
+                source.push_str("\n[pool.failover1]\nurl = ''\nworker = 'incomplete'\n");
+            }
+            if case == "seed" {
+                source = source.replace(":3333", ":700").replace("fixture.s9", "DCentralTech.s19jpro-am2-chain4");
+            }
+            source.push_str("\n[sv2]\nexperimental_ack = true\n");
+            std::fs::write(&primary, &source).unwrap();
+            let migrated = DcentraldConfig::load(primary.to_str().unwrap()).unwrap();
+            assert_eq!(migrated.has_configured_pool(), configured);
+            assert_eq!(migrated.mining_start_enabled(), configured);
+            if case == "gap" { assert!(!crate::runtime::mining_risk::cold_allows(board)); }
+            let saved: toml::Value = std::fs::read_to_string(&primary).unwrap().parse().unwrap();
+            assert_eq!(saved["pool"]["protocol"].as_str(), Some("sv1"));
+            assert!(saved["sv2"].get("experimental_ack").is_none());
+            let notices = std::fs::read_to_string(primary.with_extension("toml.upgrade-notices")).unwrap();
+            assert!(notices.contains(reason) && notices.contains("sv1_fallback"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn drop1_psu_migration_requires_original_source_bytes() {
+        use sha2::{Digest, Sha256};
+        let raw = include_str!("../tests/fixtures/config_migration/drop1_wizard_bare_apw3.toml")
+            .replace("pool.example.invalid", "owner.pool.lan");
+        let root = std::env::temp_dir().join(format!("drop1-psu-{}", std::process::id()));
+        for (case, change, verified, ok) in [
+            ("verified", "", true, true), ("unverified", "", false, false),
+            ("false", "no_smbus_peer = false", true, false),
+            ("malformed", "no_smbus_peer = 'true'", true, false),
+            ("disabled", "disabled", true, false), ("unknown", "unknown", true, false),
+            ("changed", "changed", true, false), ("contradictory_model", "smart", true, false),
+            ("missing_model", "missing_model", true, false),
+        ] {
+            let dir = root.join(case);
+            let identity = dir.join("identity");
+            std::fs::create_dir_all(identity.join("run")).unwrap();
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            let path = dir.join("data/dcentrald.toml");
+            let source = match change {
+                "disabled" => raw.replace("enabled = true", "enabled = false"),
+                "unknown" => raw.replace("bare-apw3", "unknown-variant"),
+                "smart" => raw.replace("model = \"APW3\"", "model = \"APW12\""),
+                "missing_model" => raw.replace("model = \"APW3\"", ""),
+                "changed" | "" => raw.clone(),
+                flag => format!("{raw}\n{flag}\n"),
+            };
+            std::fs::write(identity.join("board_target"), "am2-s19jpro").unwrap();
+            if verified {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(identity.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::write(identity.join("run/verified-config.sha256"),
+                    format!("{:x}", Sha256::digest(source.as_bytes()))).unwrap();
+                std::fs::set_permissions(identity.join("run/verified-config.sha256"), std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let primary = if change == "changed" { format!("{source}# edited\n") } else { source };
+            std::fs::write(&path, &primary).unwrap();
+            let loaded = DcentraldConfig::load(path.to_str().unwrap());
+            assert_eq!(loaded.is_ok(), ok, "{case}");
+            if let Ok(cfg) = loaded {
+                assert_eq!(cfg.power.psu_override.unwrap().no_smbus_peer, Some(true));
+            }
+            assert_eq!(std::fs::read_to_string(path.with_extension("toml.pre-0.11.0")).unwrap(), primary);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Quirk 4 leg 1 + quirk 3 proof: EVERY shipped variant parses under
+    /// the fully-strict schema (daemon structs + the now-strict
+    /// `[autotuner]`).
+    #[test]
+    fn entire_shipped_corpus_parses_under_strict_schema() {
+        for path in corpus_files() {
+            let text = read_text(&path);
+            let parsed: Result<DcentraldConfig, _> = toml::from_str(&text);
+            assert!(
+                parsed.is_ok(),
+                "{}: must parse under the strict schema: {:?}",
+                rel_name(&path),
+                parsed.err().map(|e| e.to_string())
+            );
+        }
+    }
+
+    /// Quirk 4 leg 2: parse -> serialize -> parse round-trip with stable
+    /// bytes (what the daemon would write back re-parses identically).
+    #[test]
+    fn corpus_round_trips_stably() {
+        for path in corpus_files() {
+            let name = rel_name(&path);
+            let text = read_text(&path);
+            let first: DcentraldConfig = toml::from_str(&text)
+                .unwrap_or_else(|e| panic!("{name}: first parse: {e}"));
+            let once = toml::to_string_pretty(&first)
+                .unwrap_or_else(|e| panic!("{name}: serialize: {e}"));
+            let second: DcentraldConfig = toml::from_str(&once)
+                .unwrap_or_else(|e| panic!("{name}: re-parse: {e}"));
+            let twice = toml::to_string_pretty(&second)
+                .unwrap_or_else(|e| panic!("{name}: re-serialize: {e}"));
+            assert_eq!(once, twice, "{name}: serialize(parse(x)) must be a fixed point");
+        }
+    }
+
+    /// Quirk 4 leg 4: the NEW validators fire on top of every real-world
+    /// variant — the gates compose with the whole corpus, not just with
+    /// hand-written minimal documents.
+    #[test]
+    fn new_validators_fire_on_top_of_every_corpus_variant() {
+        for path in corpus_files() {
+            let name = rel_name(&path);
+            let text = read_text(&path);
+
+            // (a) Quirk 1: inject donation.percent = NaN into the parsed
+            // table (robust to variants that already carry [donation])
+            // and re-parse strict — the whole document must be rejected
+            // with the plain-language percent error.
+            let mut table: Table =
+                toml::from_str(&text).unwrap_or_else(|e| panic!("{name}: base parse: {e}"));
+            let donation = table
+                .entry("donation".to_string())
+                .or_insert_with(|| toml::Value::Table(Table::new()));
+            let donation_table = match donation {
+                toml::Value::Table(t) => t,
+                other => panic!("{name}: [donation] is not a table: {other:?}"),
+            };
+            donation_table.insert("percent".to_string(), toml::Value::Float(f64::NAN));
+            let poisoned = toml::to_string(&toml::Value::Table(table))
+                .unwrap_or_else(|e| panic!("{name}: re-serialize: {e}"));
+            let err = toml::from_str::<DcentraldConfig>(&poisoned)
+                .expect_err(&format!("{name}: NaN percent must be rejected on this variant"));
+            let msg = err.to_string();
+            assert!(msg.contains("percent"), "{name}: {msg}");
+            assert!(msg.contains("NaN"), "{name}: {msg}");
+            assert!(
+                msg.contains("0.0") && msg.contains("100.0"),
+                "{name}: message states the range: {msg}"
+            );
+
+            // (b) Quirk 3: an unknown [autotuner] key must be rejected
+            // on top of every variant (strictness adopted this wave).
+            let mut table: Table = toml::from_str(&text)
+                .unwrap_or_else(|e| panic!("{name}: base parse (autotuner leg): {e}"));
+            let autotuner = table
+                .entry("autotuner".to_string())
+                .or_insert_with(|| toml::Value::Table(Table::new()));
+            let autotuner_table = match autotuner {
+                toml::Value::Table(t) => t,
+                other => panic!("{name}: [autotuner] is not a table: {other:?}"),
+            };
+            autotuner_table.insert(
+                "mesurement_window_s".to_string(), // typo on purpose
+                toml::Value::Integer(6),
+            );
+            let typoed = toml::to_string(&toml::Value::Table(table))
+                .unwrap_or_else(|e| panic!("{name}: re-serialize (autotuner leg): {e}"));
+            let err = toml::from_str::<DcentraldConfig>(&typoed).expect_err(&format!(
+                "{name}: unknown [autotuner] key must be rejected"
+            ));
+            assert!(
+                err.to_string().contains("mesurement_window_s"),
+                "{name}: the unknown key is named: {err}"
+            );
+        }
+    }
+
+    /// Quirk 4 leg 3: full-load classification (normalize + validate on
+    /// this host). Variants that do not pass the platform validate() are
+    /// pinned HERE with a per-file reason — the wave-8 "per-file
+    /// judgment" — so a variant silently JOINING the refused list is
+    /// caught the moment it drifts. Run with --nocapture to print the
+    /// live classification while curating.
+    #[test]
+    fn corpus_full_load_classification_is_pinned() {
+        /// Curated: variants that intentionally do NOT pass the full
+        /// normalize+validate path on a neutral host, with reasons
+        /// (the wave-8 "per-file judgment", resolved empirically
+        /// 2026-10-13 — 59/62 pass the full load path).
+        const REFUSED: &[(&str, &str)] = &[
+            (
+                "dcentrald/tests/fixtures/config_migration/drop1_wizard_bare_apw3.toml",
+                "Drop-1 PSU writer omitted no_smbus_peer. Ordinary loading requires explicit true.",
+            ),
+            (
+                "dcentrald_s19j.toml",
+                "legacy S19j serial bring-up artifact: mining.voltage_mv=320 predates the                  5000-20000 mV safe-range validator; kept byte-exact as history",
+            ),
+            (
+                "dcentrald_s19xp.toml",
+                "legacy XP bench shape: power.target_watts=1600 predates the                  target<=max_watts cross-check (default max 1500); kept byte-exact as                  bench history",
+            ),
+            (
+                "dcentrald_coldboot_s82.toml",
+                "legacy S9 cold-boot bench template sets pool.url with empty worker and omits mining.enabled; under 0.11.0 mine-by-default half-configured pools fail closed",
+            ),
+            (
+                "dcentrald_passthrough_s82.toml",
+                "legacy S9 passthrough bench template sets pool.url with empty worker and omits mining.enabled; under 0.11.0 mine-by-default half-configured pools fail closed",
+            ),
+            (
+                "dcentrald_s19j_hybrid.toml",
+                "legacy S19j hybrid bench template sets pool.url with empty worker and omits mining.enabled; under 0.11.0 mine-by-default half-configured pools fail closed",
+            ),
+            (
+                "dcentrald_s19pro.toml",
+                "legacy S19 Pro passthrough bench template sets pool.url with empty worker and omits mining.enabled; under 0.11.0 mine-by-default half-configured pools fail closed",
+            ),
+        ];
+
+        // Batch the outcomes so one curation pass sees EVERY refused
+        // variant (and its reason candidate), not just the first.
+        let mut uncurated: Vec<String> = Vec::new();
+        let mut stale: Vec<&str> = Vec::new();
+        for path in corpus_files() {
+            let name = rel_name(&path);
+            let outcome = DcentraldConfig::load(path.to_str().unwrap());
+            let curated = REFUSED.iter().find(|(f, _)| *f == name);
+            match (outcome, curated) {
+                (Ok(_), None) => {}
+                (Ok(_), Some((f, reason))) => {
+                    stale.push(f);
+                    let _ = reason;
+                }
+                (Err(e), None) => {
+                    println!("REFUSED (uncurated): {name}: {e:#}");
+                    uncurated.push(format!("{name}: {e:#}"));
+                }
+                (Err(e), Some((f, reason))) => {
+                    println!("refused (curated): {f} — {reason}: {e:#}");
+                }
+            }
+        }
+        assert!(
+            uncurated.is_empty() && stale.is_empty(),
+            "corpus full-load classification drifted: {} uncurated refusals, \
+             {} stale curation entries ({:?})",
+            uncurated.len(),
+            stale.len(),
+            stale
+        );
+    }
+
+    #[test]
+    fn dry_run_migration_validates_d11_aliases_and_schema_version() {
+        let identity = Path::new("/nonexistent-dcent-identity");
+        for (input, expected_mode) in [
+            ("Heating", "home"),
+            ("heater", "home"),
+            ("Standard", "standard"),
+            ("Mining", "standard"),
+            ("Advanced", "hacker"),
+            ("hacker", "hacker"),
+        ] {
+            let raw = format!(
+                "[general]\nhostname = \"dcent-test\"\n\n[mode]\nactive = \"{input}\"\n"
+            );
+            let report = dry_run_migrate_config(&raw, identity).expect("dry-run executes");
+            assert!(report.valid, "failed for alias {input}: {:?}", report.error);
+            assert_eq!(report.from_version, 1);
+            assert_eq!(report.to_version, CURRENT_CONFIG_SCHEMA_VERSION);
+            assert_eq!(report.normalized_mode, expected_mode);
+        }
+
+        // Verify explicit config_schema_version round-trips cleanly.
+        let stamped = "[general]\nhostname = \"dcent-v2\"\nconfig_schema_version = 2\n";
+        let cfg: DcentraldConfig = toml::from_str(stamped).expect("parse stamped v2");
+        assert_eq!(cfg.general.config_schema_version, 2);
+    }
+}
+
+#[cfg(test)]
+#[path = "cv1835_default_config_tests.rs"]
+mod cv1835_default_config_tests;

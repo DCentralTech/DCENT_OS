@@ -76,7 +76,12 @@ fn non_s9_i2c_construction_sites_register_eeprom_write_denylist() {
         ConstructionSite {
             label: "am3_bb_dspic_service",
             source: AM3_BB_RS,
-            entry_marker: "let dspic_i2c =",
+            // The L18 merge (c0daf66e1/b8381e537) hoisted the protected
+            // bus-0 service open above the dsPIC clone: the denylist-bearing
+            // constructor now sits at `hashboard_i2c`; `let dspic_i2c =`
+            // first occurs at the later clone (plus a teardown occurrence).
+            // Pin the construction, not the clone position.
+            entry_marker: "let hashboard_i2c = pre_energize_try!(spawn_i2c_service_no_register_touch_with_denylist",
             constructor: "spawn_i2c_service_no_register_touch_with_denylist",
             denylist_marker: "AM3_BB_HASHBOARD_EEPROM_DENYLIST.to_vec()",
         },

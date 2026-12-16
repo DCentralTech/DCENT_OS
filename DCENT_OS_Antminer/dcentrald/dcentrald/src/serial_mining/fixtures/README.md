@@ -9,3 +9,5 @@ These unchanged 256-byte deployed EEPROM pages exercise the production decoder a
 | `epic-bhb56801.bin` | Same matched-sample document, key `BHB56801\|fmt=5\|keyver=17`, `raw_data` |
 
 The BHB56801 S19 XP sample shares header `05 11` and ASIC family BM1366 with S19k. Its rejection demonstrates why that header or chip family alone cannot select S19k's NoPic power/reset profile.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

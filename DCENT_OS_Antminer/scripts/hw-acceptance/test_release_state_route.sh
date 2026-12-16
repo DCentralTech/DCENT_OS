@@ -153,7 +153,7 @@ do
 done
 
 for route in \
-    "am2-s17p dcentos-sysupgrade-am2-s17pro.tar package_only_denied" \
+    "am2-s17p dcentos-sysupgrade-am2-s17pro.tar guarded_am2_self_update" \
     "am2-s19pro dcentos-sysupgrade-am2-s19pro.tar guarded_am2_self_update" \
     "am3-s19xp dcentos-sysupgrade-am3-s19xp.tar package_only_denied" \
     "am3-s19jxp dcentos-sysupgrade-am3-s19jxp.tar package_only_denied" \

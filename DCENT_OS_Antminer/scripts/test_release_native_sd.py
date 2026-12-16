@@ -22,6 +22,7 @@ import release_native_sd as native
 import release_producer
 import release_runtime_exports as exports
 import runtime_image_manifest as runtime
+from test_removable_media_tools import install_writer_fixture, peer_custody
 from dcent_toolbox.core.current_native_release import validate_current_native_release
 from dcent_toolbox.core import bm1391_sd_media, c43_native_image, current_native_release as current, zynq_native_sd_card
 from dcent_toolbox.core.squashfs_files import SquashfsFiles
@@ -167,7 +168,8 @@ class NativeReleaseTests(unittest.TestCase):
         source_commit = "a" * 40
         document = release_producer.create_result(
             artifact.parent, producer, source_commit, "1.2.3", "beta", artifact.name,
-            [artifact.name + ".manifest.json", "TESTER_README.txt"])
+            [artifact.name + ".manifest.json", "TESTER_README.txt"],
+            install_mode="first_install_only")
         attestation = artifact.parent / "producer-result.json"
         attestation.write_text(json.dumps(document, sort_keys=True), encoding="utf-8")
         native.command("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key,
@@ -185,7 +187,10 @@ class NativeReleaseTests(unittest.TestCase):
                 root = Path(temporary) / "root"
                 shutil.copytree(self.root, root, symlinks=True)
                 self.base_for(root, row.board_target)
+                read_peer = install_writer_fixture(root, self.daemon.read_bytes())
                 native.prepare_root(root, row.board_target, self.binaries)
+                self.assertFalse((root / "usr/bin/fw_setenv").is_symlink())
+                self.assertEqual(peer_custody(root / "usr/bin/fw_printenv"), read_peer)
                 self.assertEqual(runtime.verify(root, row.board_target, "beta", "1.2.3", self.pubkey)["board_target"], row.board_target)
                 self.assertTrue((root / runtime.DAEMON).samefile(root / "usr/bin/dcentrald"))
                 self.assertEqual((root / runtime.DAEMON).stat().st_nlink, 2)
@@ -194,14 +199,17 @@ class NativeReleaseTests(unittest.TestCase):
                 config = (root / "etc/dcentrald.toml").read_text()
                 mining = re.findall(r"(?ms)^\[mining\]\s*\n(.*?)(?=^\[|\Z)", config)
                 self.assertEqual(len(mining), 1)
-                self.assertEqual(re.findall(r"(?m)^enabled\s*=\s*(\w+)\s*$", mining[0]), ["false"])
+                self.assertEqual(re.findall(r"(?m)^enabled\s*=\s*(\w+)\s*$", mining[0]), ["true"])
 
     def test_unsigned_or_changed_carrier_refused_before_native_mutation(self):
+        read_peer = install_writer_fixture(self.root, self.daemon.read_bytes())
         (self.root / runtime.DAEMON).write_bytes(self.daemon.read_bytes() + b"changed")
         before = (self.root / "etc/dcentos/board_target").read_bytes()
         with self.assertRaisesRegex(ValueError, "digest/size"):
             self.prepare("am1-s9i")
         self.assertEqual((self.root / "etc/dcentos/board_target").read_bytes(), before)
+        self.assertTrue((self.root / "usr/bin/fw_setenv").is_symlink())
+        self.assertEqual(peer_custody(self.root / "usr/bin/fw_printenv"), read_peer)
 
     def test_persistent_personal_override_refused(self):
         (self.root / "data/dcentrald.toml").write_text("[mining]\nenabled = true\n")
@@ -323,6 +331,23 @@ class NativeReleaseTests(unittest.TestCase):
                         refused = plan_sd_first_install(board, artifact, dry_run=True,
                                                         release_version="1.2.4")
                         self.assertEqual(refused["sd_first_state"], "payload_invalid", refused)
+                        if board == "am1-s15":
+                            output = directory / "native.img.zip"
+                            archive = release_producer.package_native_media(
+                                artifact, release_producer.get_producer(board), "1.2.3",
+                                "beta", self.pubkey, output,
+                            )
+                            preview = plan_sd_first_install(board, output, dry_run=True,
+                                                            release_version="1.2.3")
+                            self.assertEqual(preview["sd_first_state"], "dry_run_ready", preview)
+                            self.assertEqual(preview["build_plan"]["image_sha256"], candidate["image_sha256"])
+                            self.assertEqual(preview["build_plan"]["source_archive"]["sha256"],
+                                             archive["archive"]["sha256"])
+                            with self.assertRaisesRegex(release_producer.ProducerError, "already exists"):
+                                release_producer.package_native_media(
+                                    artifact, release_producer.get_producer(board), "1.2.3",
+                                    "beta", self.pubkey, output,
+                                )
                     self.assertEqual(self.verify_producer_handoff(artifact, board)["board_target"], board)
                     # The old checkpoint entry points cannot accept the new
                     # schema even though this current image verifies above.
@@ -374,7 +399,7 @@ class NativeReleaseTests(unittest.TestCase):
                     self.assertEqual(tuple(config["mining"][key] for key in
                                            ("model", "serial_chip_count", "frequency_mhz", "voltage_mv")),
                                      (model, chips, frequency, voltage))
-                    self.assertIs(config["mining"]["enabled"], False)
+                    self.assertIs(config["mining"]["enabled"], True)
                     self.assertIs(config["api"]["cgminer_bind_lan"], True)
                     self.assertIs(config["api"]["cgminer_lan_writes"], False)
                     self.assertLessEqual(len(artifacts["rootfs.squashfs"]), 179 * 126976)
@@ -443,7 +468,7 @@ class NativeReleaseTests(unittest.TestCase):
         self.prepare(board)
         inputs = self.boot(board)
         config_mutations = {
-            "mining": ("[mining]\nenabled = false", "[mining]\nenabled = true"),
+            "mining": ("[mining]\nenabled = true", "[mining]\nenabled = false"),
             "protocol": ('serial_chip_type = "BM1398"', 'serial_chip_type = "BM1362"'),
             "frequency": ("frequency_mhz = 500", "frequency_mhz = 650"),
             "voltage": ("voltage_mv = 12800", "voltage_mv = 13800"),
@@ -469,15 +494,24 @@ class NativeReleaseTests(unittest.TestCase):
                     config.write_text(text.replace(before, after, 1))
                 else:
                     (root / runtime.DAEMON).chmod(0o644)
-                # The producer now rejects modified BM1398 defaults too. Bypass
-                # only that check in this adversarial fixture to construct a
-                # newly signed bad image and exercise the independent reader.
+                # A model-specific mutation must still be rejected when the
+                # cryptographic bindings themselves are valid. Construct the
+                # adversarial bytes with this test's disposable signing key.
+                def digest_only(raw, **_kwargs):
+                    return hashlib.sha256(raw).hexdigest()
+
                 if kind in config_mutations:
-                    with self.assertRaisesRegex(ValueError, "BM1398.*default differs"):
+                    with self.assertRaisesRegex(ValueError, "signed settings default digest mismatch|reset bytes differ"):
                         native.assemble(root, directory / "images", board, inputs)
-                with patch.object(native.current_release, "validate_bm1398_config"):
+                    (root / runtime.SETTINGS_DEFAULT).write_bytes(config.read_bytes())
+                    with patch.object(runtime.signed_runtime, "a7_config_digest", digest_only):
+                        runtime.prepare(root, board, "beta", "1.2.3", self.key, self.pubkey, a7_defaults=True)
+                    with self.assertRaisesRegex(ValueError, "BM1398.*default differs|A7 config must explicitly enable mining"):
+                        native.assemble(root, directory / "images", board, inputs)
+                with patch.object(native.current_release, "validate_bm1398_config"), \
+                        patch.object(runtime.signed_runtime, "a7_config_digest", digest_only):
                     artifact = native.assemble(root, directory / "images", board, inputs)
-                with self.assertRaisesRegex(ValueError, "OTA writer|mining disabled|execute permission|BM1398.*config differs"):
+                with self.assertRaisesRegex(ValueError, "OTA writer|A7 config must explicitly enable mining|execute permission|BM1398.*config differs"):
                     self.sign_and_validate(artifact, board)
 
     def test_supervisor_dependencies_are_checked_in_actual_root_filesystem(self):
@@ -490,7 +524,7 @@ class NativeReleaseTests(unittest.TestCase):
             fs = SquashfsFiles(squash.read_bytes())
             fs.inventory()
             return current.root_policy(current.Root(fs, squash=True), board, "1.2.3",
-                                       {"board_family": "am2", "platform": "zynq-bm3-am2"})
+                                       {"board_family": "am2", "platform": "zynq-bm3-am2"}, a7=True)
 
         with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
             self.assertIn("dcentrald", inspect(self.root, Path(temporary)))
@@ -525,12 +559,87 @@ class NativeReleaseTests(unittest.TestCase):
         self.prepare(board)
         (self.root / "usr/libexec/dcentos/dcentos-deploy-lock").unlink()
         artifact = native.assemble(self.root, self.directory / "images", board, self.boot(board))
-        # The actual final root still has a valid signed daemon pair, and the
-        # outer image is newly signed. Missing owner supervision must refuse it.
+        # The actual final root still has a valid signed daemon pair, and
+        # the outer image is newly signed. Missing owner supervision must refuse it.
         with self.assertRaisesRegex(ValueError, "dcentos-deploy-lock"):
             self.sign_and_validate(artifact, board)
         with self.assertRaisesRegex(ValueError, "dcentos-deploy-lock"):
             self.verify_producer_handoff(artifact, board)
+
+
+class FilesystemEpochDeterminismTests(unittest.TestCase):
+    """SD-ADV-M1: the C43/BM1391 ext filesystems must be byte-reproducible.
+
+    Two independent builds of the same target previously differed in the
+    pristine data-ext4 superblock wall-clock fields (s_wtime) — P1/P2
+    identical, P3 not — so whole-image byte-reproducibility held only
+    per-partition. The composer now pins the mke2fs epoch under both env
+    names; this class pins that contract without the heavy media fixtures.
+    """
+
+    def test_new_filesystem_output_is_byte_identical_across_builds(self):
+        with tempfile.TemporaryDirectory(prefix="native-fs-determinism-") as temporary:
+            directory = Path(temporary)
+            digests = set()
+            for index in range(2):
+                path = directory / f"data-{index}.ext4"
+                native.new_filesystem(path, 16 * 1024**2, "ext4",
+                                      "55555555-5555-5555-5555-555555555555", "DCENT_TEST")
+                digests.add(hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(len(digests), 1)
+            # The pinned native epoch must actually be IN the superblock
+            # (s_wtime, offset 48): the wall-clock leak is gone, not shifted.
+            superblock = (directory / "data-0.ext4").read_bytes()[1024:2048]
+            self.assertEqual(int.from_bytes(superblock[48:52], "little"), 1700000000)
+            self.assertEqual(int.from_bytes(superblock[64:68], "little"), 1700000000)
+
+    def test_the_ext2_lane_scripts_export_the_pinned_epoch_pair(self):
+        import re
+        for name in ("build_sd_c43.sh", "build_sd_bm1391.sh", "build_sd_bm1396.sh"):
+            with self.subTest(script=name):
+                script = (native.PROJECT / "scripts" / name).read_text(encoding="utf-8")
+                self.assertIn("E2FSPROGS_FAKE_TIME=1700000000", script)
+                self.assertIn("SOURCE_DATE_EPOCH=1700000000", script)
+                # The pin must precede the first mke2fs INVOCATION (the tool
+                # presence check also names mke2fs far earlier in the file).
+                self.assertLess(script.index("SOURCE_DATE_EPOCH=1700000000"),
+                                script.index("mke2fs -q"), "epoch pin must precede the first mke2fs run")
+                self.assertTrue(re.search(r"export E2FSPROGS_FAKE_TIME SOURCE_DATE_EPOCH", script))
+
+
+class NativeZipRoundTripTests(unittest.TestCase):
+    """WP-36 G14 RESOLVE: bind the S15 native ZIP round trip to exact inner & archive digests."""
+
+    def test_s15_native_zip_round_trip_binds_inner_image_and_archive_digest(self):
+        import zipfile
+        from dcent_toolbox.core.native_sd_zip import is_native_pair_zip, read_native_pair_zip
+
+        with tempfile.TemporaryDirectory(prefix="native-s15-zip-") as temporary:
+            directory = Path(temporary)
+            img_name = "DCENTOS_XIL1_S15_v0.11.0.img"
+            img_bytes = b"TEST-S15-INNER-IMAGE-BYTES" * 128
+            sig_bytes = b"\x42" * 64
+            archive = directory / f"{img_name}.zip"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(img_name, img_bytes)
+                zf.writestr(img_name + ".sig", sig_bytes)
+            expected_archive_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            expected_inner_sha = hashlib.sha256(img_bytes).hexdigest()
+
+            self.assertTrue(is_native_pair_zip(archive))
+            member, raw, outer, archive_sha = read_native_pair_zip(archive)
+            self.assertEqual(member, img_name)
+            self.assertEqual(raw, img_bytes)
+            self.assertEqual(outer, sig_bytes)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), expected_inner_sha)
+            self.assertEqual(archive_sha, expected_archive_sha)
+
+            # Missing companion .sig inside the ZIP must fail closed.
+            bad_zip = directory / "DCENTOS_XIL1_S15_missing_sig.img.zip"
+            with zipfile.ZipFile(bad_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(img_name, img_bytes)
+            with self.assertRaises(ValueError):
+                read_native_pair_zip(bad_zip)
 
 
 if __name__ == "__main__":

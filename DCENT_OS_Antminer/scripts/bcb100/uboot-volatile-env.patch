@@ -1,0 +1,14 @@
+diff --git a/board/braiins/stm32mp157c/stm32mp157c.c b/board/braiins/stm32mp157c/stm32mp157c.c
+--- a/board/braiins/stm32mp157c/stm32mp157c.c
++++ b/board/braiins/stm32mp157c/stm32mp157c.c
+@@ -564,8 +564,10 @@
+ 
+ int mmc_get_env_dev(void)
+ {
++#ifdef CONFIG_SYS_MMC_ENV_DEV
+ 	if (CONFIG_SYS_MMC_ENV_DEV >= 0)
+ 		return CONFIG_SYS_MMC_ENV_DEV;
++#endif
+ 
+ 	/* use boot instance to select the correct mmc device identifier */
+ 	return mmc_get_boot();

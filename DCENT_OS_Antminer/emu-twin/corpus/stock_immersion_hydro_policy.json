@@ -1,0 +1,5454 @@
+{
+ "schema": "dcent-corpus-stock-immersion-hydro-policy-v1",
+ "_provenance": {
+  "label": "[STOCK-BITMAIN]",
+  "oracle_class_banner": "ORACLE-CLASS ONLY (plan.md 11 C2-F2): every value below is vendor-derived (Bitmain stock firmware). It may populate emu-twin/corpus fixtures as test oracles and annotate SAFETY-DIRECTION corroboration in comments/docs. It is NEVER a shipped DCENT_OS default. Shipped thermal constants are DCENT_OS-owned (dcentrald-thermal).",
+  "extracted_by": "E6 (DCENT_Thermal + DCENT_RE), campaign  wave 6, 2026-10-07",
+  "method": "desk-only config-layer extraction: JSON parse of topol.conf / levels.json / cgminer.conf.factory / bmminer.conf.factory; strings pass (no decompilation) on miner ELFs; ELF32 symbol-table + initial-data reads on the single unstripped S9-hydro bmminer; bmu_parser.py container parse of acquisition .bmu files; Android-bootimg split of the s21-imm component",
+  "source_roots": [
+   "vendor-inputs/extractions/asicminingsupplies/ (11 hydro trees + 6 air comparison trees swept)",
+   "vendor-inputs/firmware-archive/acquisition-20260913/ (s9-hydro tar.gz, s19-hydro.bmu)",
+   "vendor-inputs/firmware-archive/acquisition-20260915/ (s21plus-hydro.bmu, u3s19xp-plus-h.bmu, u3s21exph.bmu)",
+   "vendor-inputs/extractions/asicminingsupplies/s21-imm-aml-20240806/ (stock immersion, encrypted container)"
+  ],
+  "gpl_quarantine": "Data tables + provenance labels only. No GPL or proprietary CODE is embedded. The canaan-cgminer (bitmain-fan-ctrl semantics) evidence is cited as a behavioral fact, not copied code.",
+  "held_corpora_modified": false
+ },
+ "extraction_counts": {
+  "hydro_trees_swept": 11,
+  "immersion_trees_swept": 1,
+  "air_comparison_trees_swept": 6,
+  "topol_machine_records": 59,
+  "levels_records": 80,
+  "bmu_containers_parsed": 4,
+  "miner_elf_strings_passes": 3,
+  "symbol_constants_read_verbatim": 2
+ },
+ "models": [
+  {
+   "model": "s9-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s9-hydro-xilinx-20190920/",
+   "boards": [],
+   "cgminer_factory": {},
+   "bmminer_conf_factory": {
+    "bitmain-freq": "550",
+    "bitmain-voltage": "0706",
+    "bitmain-low-vol": "1",
+    "multi-version": "1",
+    "bitmain-use-vil": true
+   },
+   "config_layer_note": "S9-era tree: no topol.conf/levels.json (policy compiled in bmminer); bmminer ELF is UNSTRIPPED (3352 symbols) so named policy constants are symbol-read (see symbol_constants_verbatim)"
+  },
+  {
+   "model": "s19-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19-hydro-20221217/",
+   "boards": [
+    {
+     "board_id": "HHB28601",
+     "asic": "BM1398P",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       66,
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "700",
+    "bitmain-voltage": "2080",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "0",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "t19-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/t19-hydro-20221212/",
+   "boards": [
+    {
+     "board_id": "HHB28602",
+     "asic": "BM1398P",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       66,
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "700",
+    "bitmain-voltage": "2080",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "0",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "s19pro-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-20240202/",
+   "boards": [
+    {
+     "board_id": "HHB42601",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42602",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 445,
+       "voltage": 1850
+      },
+      {
+       "frequency": 505,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "HHB42701",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "TH401",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34,
+       65,
+       66,
+       98
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42631",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42711",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "545",
+    "bitmain-voltage": "1920",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "1",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   },
+   "legacy_levels_entries": {
+    "S19 Pro+ Hyd.": {
+     "count": 16,
+     "freq_range": [
+      465,
+      545
+     ]
+    }
+   }
+  },
+  {
+   "model": "s19pro-hydro-factory",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-factory-20220616/",
+   "boards": [
+    {
+     "board_id": "HHB42601",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42602",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 445,
+       "voltage": 1930
+      },
+      {
+       "frequency": 505,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "HHB42701",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "TH401",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34,
+       65,
+       66,
+       98
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42631",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42711",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "545",
+    "bitmain-voltage": "1920",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "1",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   },
+   "legacy_levels_entries": {
+    "S19 Pro+ Hyd.": {
+     "count": 16,
+     "freq_range": [
+      465,
+      545
+     ]
+    }
+   }
+  },
+  {
+   "model": "s19pro-plus-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19pro-plus-hydro-20230308/",
+   "boards": [
+    {
+     "board_id": "HHB42601",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42602",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 445,
+       "voltage": 1850
+      },
+      {
+       "frequency": 505,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "HHB42701",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "TH401",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34,
+       65,
+       66,
+       98
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42631",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       66,
+       65,
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    },
+    {
+     "board_id": "HHB42711",
+     "asic": "BM1362",
+     "psu": {
+      "type": "AWP8",
+      "version": [
+       34
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "TMP451",
+       "i2c_addr": 76,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "545",
+    "bitmain-voltage": "1920",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "1",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   },
+   "legacy_levels_entries": {
+    "S19 Pro+ Hyd.": {
+     "count": 16,
+     "freq_range": [
+      465,
+      545
+     ]
+    }
+   }
+  },
+  {
+   "model": "s19-xp-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/",
+   "boards": [
+    {
+     "board_id": "HHB56601",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56611",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56701",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 335,
+       "voltage": 2060
+      },
+      {
+       "frequency": 375,
+       "voltage": 2100
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56603",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56613",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56702",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 395,
+       "voltage": 1970
+      },
+      {
+       "frequency": 455,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "H6HB56702",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 405,
+       "voltage": 1970
+      },
+      {
+       "frequency": 465,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "H1HB56703",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 405,
+       "voltage": 1970
+      },
+      {
+       "frequency": 465,
+       "voltage": 2080
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "485",
+    "bitmain-voltage": "1980",
+    "bitmain-ccdelay": "0",
+    "bitmain-voltage-compensate": false,
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "s19e-xp-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19e-xp-hydro-20240624/",
+   "boards": [
+    {
+     "board_id": "HHB56601",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56611",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56701",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 335,
+       "voltage": 2060
+      },
+      {
+       "frequency": 375,
+       "voltage": 2100
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56603",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56613",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56702",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 395,
+       "voltage": 1970
+      },
+      {
+       "frequency": 455,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "H6HB56702",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 405,
+       "voltage": 1970
+      },
+      {
+       "frequency": 465,
+       "voltage": 2080
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "485",
+    "bitmain-voltage": "1980",
+    "bitmain-ccdelay": "0",
+    "bitmain-voltage-compensate": false,
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "t19-pro-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/t19-pro-hydro-20240417/",
+   "boards": [
+    {
+     "board_id": "HHB56601",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56611",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56701",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 335,
+       "voltage": 2060
+      },
+      {
+       "frequency": 375,
+       "voltage": 2100
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56603",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56613",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 415,
+       "voltage": 1900
+      },
+      {
+       "frequency": 475,
+       "voltage": 2050
+      }
+     ]
+    },
+    {
+     "board_id": "HHB56702",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 395,
+       "voltage": 1970
+      },
+      {
+       "frequency": 455,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "H6HB56702",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 405,
+       "voltage": 1970
+      },
+      {
+       "frequency": 465,
+       "voltage": 2080
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "485",
+    "bitmain-voltage": "1980",
+    "bitmain-ccdelay": "0",
+    "bitmain-voltage-compensate": false,
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "s21-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/",
+   "boards": [
+    {
+     "board_id": "HHB68601",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2130,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 350,
+       "voltage": 1900
+      },
+      {
+       "frequency": 390,
+       "voltage": 2060
+      }
+     ]
+    },
+    {
+     "board_id": "HHB68602",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2130,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 350,
+       "voltage": 1900
+      },
+      {
+       "frequency": 390,
+       "voltage": 2060
+      }
+     ]
+    },
+    {
+     "board_id": "HHB68501",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2130,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 370,
+       "voltage": 1900
+      },
+      {
+       "frequency": 410,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "HHB68502",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2130,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 370,
+       "voltage": 1900
+      },
+      {
+       "frequency": 410,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "HHB68503",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2130,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 370,
+       "voltage": 1900
+      },
+      {
+       "frequency": 410,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "HHB68504",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2130,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 370,
+       "voltage": 1900
+      },
+      {
+       "frequency": 410,
+       "voltage": 2080
+      }
+     ]
+    },
+    {
+     "board_id": "HHB68701",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2130,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 370,
+       "voltage": 1900
+      },
+      {
+       "frequency": 430,
+       "voltage": 2080
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "300",
+    "bitmain-voltage": "1980",
+    "bitmain-ccdelay": "0",
+    "bitmain-voltage-compensate": false,
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "s21-xp-hydro",
+   "mode": "hydro",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/",
+   "boards": [
+    {
+     "board_id": "H6HB70601",
+     "asic": "BM1370",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 370,
+       "voltage": 1900
+      },
+      {
+       "frequency": 410,
+       "voltage": 2140
+      }
+     ]
+    },
+    {
+     "board_id": "H6HB70602",
+     "asic": "BM1370",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 450,
+       "voltage": 1900
+      },
+      {
+       "frequency": 495,
+       "voltage": 2180
+      }
+     ]
+    },
+    {
+     "board_id": "H6HB70501",
+     "asic": "BM1370",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 461,
+       "voltage": 1900
+      },
+      {
+       "frequency": 495,
+       "voltage": 2180
+      }
+     ]
+    },
+    {
+     "board_id": "H1HB70601",
+     "asic": "BM1370",
+     "psu": {
+      "type": "APW11",
+      "version": [
+       97,
+       98,
+       100,
+       101,
+       102,
+       66,
+       65,
+       34
+      ],
+      "release_version": [
+       100,
+       101,
+       102
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "up",
+       "direction": "out"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      },
+      {
+       "position": "down",
+       "direction": "in"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "top"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 2100,
+      "inc_freq_voltage": 2000,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 120
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 450,
+       "voltage": 1900
+      },
+      {
+       "frequency": 495,
+       "voltage": 2180
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "300",
+    "bitmain-voltage": "1800",
+    "bitmain-ccdelay": "0",
+    "bitmain-voltage-compensate": false,
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "s19-air-cmp",
+   "mode": "air",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19-20211116/",
+   "boards": [
+    {
+     "board_id": "NBS1902",
+     "asic": "BM1398P",
+     "psu": {
+      "type": "AWP12",
+      "version": [
+       67,
+       113,
+       116
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "bottom"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "675",
+    "bitmain-voltage": "1400",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "0",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "t19-air-cmp",
+   "mode": "air",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/t19-20230320/",
+   "boards": [
+    {
+     "board_id": "NBT1903",
+     "asic": "BM1398P",
+     "psu": {
+      "type": "AWP12",
+      "version": [
+       67,
+       113,
+       116,
+       117,
+       118
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "bottom"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": null,
+     "levels_count": 0,
+     "levels": []
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "675",
+    "bitmain-voltage": "1400",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "0",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   }
+  },
+  {
+   "model": "s19-xp-air-cmp",
+   "mode": "air",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19-xp-merge-20241111/",
+   "boards": [
+    {
+     "board_id": "BHB56801",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW12",
+      "version": [
+       66,
+       67,
+       113,
+       114,
+       115,
+       117,
+       118,
+       119,
+       120
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "bottom"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 1500,
+      "inc_freq_voltage": 1500,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 50,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 150
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 485,
+       "voltage": 1320
+      },
+      {
+       "frequency": 410,
+       "voltage": 1240
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "400",
+    "bitmain-voltage": "1276",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   },
+   "legacy_levels_entries": {
+    "BHB56802": {
+     "count": 2,
+     "freq_range": [
+      410,
+      485
+     ]
+    },
+    "BHB56806": {
+     "count": 2,
+     "freq_range": [
+      410,
+      485
+     ]
+    }
+   }
+  },
+  {
+   "model": "s19j-xp-air-cmp",
+   "mode": "air",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19j-xp-merge-20241014/",
+   "boards": [
+    {
+     "board_id": "BHB56804",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW17",
+      "version": [
+       193
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "bottom"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 1500,
+      "inc_freq_voltage": 1500,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 51,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 180
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 515,
+       "voltage": 1320
+      },
+      {
+       "frequency": 300,
+       "voltage": 1240
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "400",
+    "bitmain-voltage": "1276",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   },
+   "legacy_levels_entries": {
+    "BHB56807": {
+     "count": 2,
+     "freq_range": [
+      300,
+      515
+     ]
+    }
+   }
+  },
+  {
+   "model": "s19k-pro-air-cmp",
+   "mode": "air",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/s19k-pro-merge-20240409/",
+   "boards": [
+    {
+     "board_id": "BHB56902",
+     "asic": "BM1366",
+     "psu": {
+      "type": "APW12",
+      "version": [
+       66,
+       67,
+       113,
+       114,
+       115,
+       117,
+       118,
+       119,
+       120
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "bottom"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 1500,
+      "inc_freq_voltage": 1500,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 60,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 35,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 600,
+      "max_rise_vol": 80
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 670,
+       "voltage": 1440
+      },
+      {
+       "frequency": 540,
+       "voltage": 1320
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "400",
+    "bitmain-voltage": "1370",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "4",
+    "bitmain-work-mode": "0",
+    "bitmain-freq-level": "100"
+   },
+   "legacy_levels_entries": {
+    "BHB56901": {
+     "count": 2,
+     "freq_range": [
+      635,
+      695
+     ]
+    },
+    "BHB56903": {
+     "count": 2,
+     "freq_range": [
+      540,
+      670
+     ]
+    }
+   }
+  },
+  {
+   "model": "t21-air-cmp",
+   "mode": "air",
+   "extraction_tree": "vendor-inputs/extractions/asicminingsupplies/t21-merge-20240926/",
+   "boards": [
+    {
+     "board_id": "BHB68701",
+     "asic": "BM1368",
+     "psu": {
+      "type": "APW11A",
+      "version": [
+       66,
+       67,
+       106,
+       113,
+       114,
+       115,
+       117,
+       118,
+       119,
+       120,
+       193
+      ],
+      "i2c_addr": 16,
+      "gpio": 907
+     },
+     "fan_layout": [
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "right",
+       "direction": "in"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      },
+      {
+       "position": "left",
+       "direction": "out"
+      }
+     ],
+     "hashboard_sensors": [
+      {
+       "device": "LM75A",
+       "i2c_addr": 72,
+       "x": "right",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 73,
+       "x": "right",
+       "y": "bottom"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 74,
+       "x": "left",
+       "y": "top"
+      },
+      {
+       "device": "LM75A",
+       "i2c_addr": 75,
+       "x": "left",
+       "y": "bottom"
+      }
+     ],
+     "ctrlboard_sensors": [],
+     "pic": "PIC1704",
+     "strategy": {
+      "open_core_high_voltage": 1500,
+      "inc_freq_voltage": 1500,
+      "inc_freq_step": 625,
+      "inc_freq_delay": 100,
+      "pid_target_temp": 65,
+      "poweron_with_reset_high": 0,
+      "voltage_adjust_setp": 10,
+      "low_freq_miner_mode": true,
+      "low_freq_inc_freq_temp": 38,
+      "low_freq_wait_time": 240,
+      "low_freq_base_freq": 0,
+      "max_rise_vol": 130,
+      "vol_diff_between_two_mode": 100
+     },
+     "levels_count": 2,
+     "levels": [
+      {
+       "frequency": 600,
+       "voltage": 1550
+      },
+      {
+       "frequency": 350,
+       "voltage": 1300
+      }
+     ]
+    }
+   ],
+   "cgminer_factory": {
+    "bitmain-fan-ctrl": false,
+    "bitmain-fan-pwm": "100",
+    "bitmain-use-vil": true,
+    "bitmain-freq": "200",
+    "bitmain-voltage": "1320",
+    "bitmain-ccdelay": "0",
+    "bitmain-pwth": "3",
+    "bitmain-work-mode": "0",
+    "bitmain-hashrate-percent": "100",
+    "bitmain-freq-level": "100"
+   },
+   "legacy_levels_entries": {
+    "BHB68703": {
+     "count": 2,
+     "freq_range": [
+      350,
+      600
+     ]
+    },
+    "BHB68705": {
+     "count": 2,
+     "freq_range": [
+      350,
+      600
+     ]
+    }
+   }
+  }
+ ],
+ "stock_immersion_status": {
+  "tree": "vendor-inputs/extractions/asicminingsupplies/s21-imm-aml-20240806/",
+  "source_image": "Antminer-S21Imm-AML-release-202408061155.bmu (sha256 ed69008ff01c5668374e38f0f607ca5e04a16fa8eb61bc840b04fbf1e35117ce per _INVENTORY.json)",
+  "component": "unknown_09 = Android bootimg (kernel 6031360 B, ramdisk 9048064 B, second 30720 B, page 2048)",
+  "finding": "bootimg SPLIT SUCCEEDS but kernel AND ramdisk blobs are high-entropy (measured 7.999 bits/byte over first 200 KB; no ARM64 Image magic, no gzip/lz4/xz/bzip2/zstd/cpio magic at offset 0) => ENCRYPTED on-device boot image (u-boot decryptor). Config layer NOT desk-extractable this wave.",
+  "corpus_negative": "No immersion-mode marker ('immer*') exists in ANY config file or miner ELF of the 42-tree stock corpus: Bitmain stock has NO runtime immersion cooling-mode switch in the held hydro/air builds; immersion is a dedicated per-SKU firmware image (unlike VNish cooling_mode performance/normal/immersion runtime switch).",
+  "later_elf_pass_target": "S21 Imm policy constants require either the AML boot-image decryption chain (see research/s19k/S19K_PRO_STOCK_BMU_AND_AML_BOOT_RE_20260823.md route) or an S21-Imm Zynq-variant image if ever acquired."
+ },
+ "acquisition_bmu_status": [
+  {
+   "file": "acquisition-20260913/s9-hydro/ANTMINER-S9_Hydro-xilinx-201909201034-autofreq-user-Update2UBI-NF-sig_4038.tar.gz",
+   "status": "outer tar readable (cert.pem, fw.tar.gz, runme.sh, ubi_info, version_number); fully extracted in tree s9-hydro-xilinx-20190920 (angstrom + ubi rootfs)"
+  },
+  {
+   "file": "acquisition-20260913/s19-hydro/Antminer-S19-Hydro-release-202212170935.bmu",
+   "status": "single BMU parsed (16 components); minerfs.image.gz is ENCRYPTED (not gzip) => config layer not extractable; covered instead by tree s19-hydro-20221217 (same release date 20221217)"
+  },
+  {
+   "file": "acquisition-20260915/s21plus-hydro/FR-1.23(251024-S21+ Hyd.).bmu",
+   "status": "merge BMU (2 entries: zynq7007_H6HB70701 + AMLCtrl_H6HB70701 = Amlogic A113D); zynq entry minerfs ENCRYPTED; hardware strings confirm H6HB70701 board family (ePIC sibling H6HB70801 in same family range)"
+  },
+  {
+   "file": "acquisition-20260915/u3s19xp-plus-h/FR-1.4(251215-U3S19XP+H).bmu",
+   "status": "single BMU: only BOOT.bin/devicetree/uImage components (no minerfs in container); config layer absent"
+  },
+  {
+   "file": "acquisition-20260915/u3s21exph/FR-1.76(260202-U3S21EXPH).bmu",
+   "status": "single BMU parsed (16 components); minerfs.image.gz ENCRYPTED => config layer not extractable"
+  }
+ ],
+ "symbol_constants_verbatim": [
+  {
+   "name": "s9_hydro_strong_liquid_cooling_min_pwm_percent",
+   "value": 25,
+   "unit": "percent PWM",
+   "source": "s9-hydro-xilinx-20190920/angstrom-rootfs/863220460/rootfs/usr/bin/bmminer (unstripped ELF32, symtab + initial-data read, vaddr 0x83a20)",
+   "meaning": "stock S9 Hydro fan-PWM floor while strong-liquid-cooling is active: hydro firmware still floors radiator/aux fans at 25 percent, never fan-off"
+  },
+  {
+   "name": "opt_cutofftemp",
+   "value": 95,
+   "unit": "degC",
+   "source": "same ELF, vaddr 0x61468 initial data",
+   "meaning": "stock S9 Hydro default temperature cutoff (set_temp_cutoff / temperature-cutoff config); runtime-overridable; g_max_temp is .bss (runtime-initialized, not readable desk-only)"
+  }
+ ],
+ "hydro_protection_states_strings": {
+  "s21-hydro-20240519 bmminer (2024)": [
+   "Water is not flowing!",
+   "Water temperature is too high!",
+   "Water temperature is too low!",
+   "water flow is reverse",
+   "water flow is reverse, please swap the water pipes at the inlet and outlet",
+   "ERROR_WATER_REVERSE",
+   "too hot water temperature pic temp %d (min %d)",
+   "too low water temperature pic temp %d (min %d)",
+   "water temp %d ~ %d, sleep %ds to cool down",
+   "water temp %d ~ %d, stop.",
+   "inlet_board_temp=%d,outlet_board_temp=%d,inlet_water_temp=%d,outlet_water_temp=%d",
+   "difference between inlet and outlet is too large:%d  inlet_temp:%d,outlet_temp:%d",
+   "/get_water_permit",
+   "get_water_permit failed",
+   "Air out temprature is too high, set fixed full fan speed",
+   "PWM keep 100:  airin_temp=%d, airout_temp=%f",
+   "get pid_target_temp failed",
+   "set default pid_target_temp: %d",
+   "init fan pid target=%d",
+   "waiting asic temp to %d, curr temp %f when time %ds",
+   "waiting board temp come to %d",
+   "ERROR_TEMP_TOO_HIGH",
+   "ERROR_TEMP_TOO_HIGH_WAITING",
+   "ERROR_TEMP_TOO_LOW_WAITING",
+   "asic temp too high, chain %d, asic %03d, temp:%.2f"
+  ],
+  "s19-hydro-20221217 bmminer (2022)": [
+   "Water is not flowing!",
+   "Water temperature is too low!",
+   "too low water temperature pic temp %d (min %d)",
+   "water temp %d ~ %d, sleep %ds to cool down",
+   "water temp %d ~ %d, stop.",
+   "inlet_temperature",
+   "outlet_temperature",
+   "ERROR_TEMP_TOO_HIGH",
+   "over max temp"
+  ],
+  "delta_note": "2024-era adds ERROR_WATER_REVERSE + /get_water_permit coolant-interlock + 4-channel water telemetry (inlet/outlet board + inlet/outlet water) + inlet-vs-outlet differential guard. Threshold NUMBERS are compiled, not string-visible => later ELF pass target."
+ },
+ "fan_control_semantics": {
+  "factory_default_all_trees": {
+   "bitmain-fan-ctrl": false,
+   "bitmain-fan-pwm": "100"
+  },
+  "meaning_gpl_lineage": "[CGMINER-lineage/GPL, canaan-cgminer driver-btm-soc.c] fan_eft(opt_bitmain_fan_ctrl)=false => miner does NOT drive fans; control board owns its own ladder. fan_eft=true + pwm 0..100 => fixed PWM; fan_eft=true + out-of-range => set_PWM_according_to_temperature() auto PID",
+  "hydro_reading": "hydro factory runs with miner fan control OFF and pwm=100 pinned: radiator/pump fans held at full duty by default; hydro auto policy (pid_target_temp ladder) engages only when fan control is enabled"
+ },
+ "per_model_differences_summary": [
+  "hydro fan layout = 2x up/out + 2x down/in (radiator exhaust top / intake bottom); air layout = 2x right/in + 2x left/out (front intake / rear exhaust)",
+  "hydro PSU = APW11 (older trees spell it AWP11) with version set [97,98,100,101,102,66,65,34] / release [100,101,102]; S19 Pro Hydro era splits AWP11 vs AWP8 boards; air PSUs = APW12, APW12+, APW17 (S19j XP), APW11A (T21); PSU control i2c_addr 16 + gpio 907 on all swept trees",
+  "pid_target_temp: hydro 50 on every 2024-era hydro tree; air 50 (S19 XP), 51 (S19j XP), 60 (S19k Pro), 65 (T21) \u2014 per-machine tuning, not a single vendor constant",
+  "open_core_high_voltage / inc_freq_voltage: hydro 2100-2130 mV-class vs air 1500 on all 2024-era comparison rows",
+  "low_freq_inc_freq_temp: hydro 35, T21 38; low_freq_wait_time 240 s universal; s19k-pro ships low_freq_base_freq 600 (others 0)",
+  "hashboard sensors: 2022-era BM1398P hydro (S19/T19 Hydro) = 2x LM75A (0x48/0x49 inlet/outlet); all 2024-era hydro + air = 4x LM75A quadrants (0x48-0x4B); ctrlboardsensor present on S21 hydro Zynq (0x4C/0x48) and empty on XP-class",
+  "levels.json: 2024-era firmware (hydro AND air) ships 2-level ladders only; 2022-era S19j-class ships 9-19 levels; S19 Pro Hydro family keeps one legacy 16-level S19 Pro+ Hyd. entry alongside 2-level board rows",
+  "strategy block absent entirely in 2022/2023-era trees (policy compiled in ELF); present with 12-13 keys in 2024-era trees"
+ ],
+ "vendor_corroboration_annotations": [
+  "VNish 1.2.7 in-tree oracle (dcentrald-silicon-profiles/src/vnish_thermal_matrix_1_2_7.json): danger_chip_c=90, hot_chip_c=85, danger_board_c=80, auto_target default 65 (range 20-90), cooling_modes auto/manual/immersion, manual fan pct min 10. DIRECTION: consistent with DCENT_OS 90 degC ABSOLUTE_DANGEROUS_CEILING_C; corroborates, never replaces.",
+  "Stock hydro pid_target_temp=50 is a coolant-loop PID target, NOT a die ceiling; must not be conflated with air-cooled ladders (A1 B3 caveat honored).",
+  "Stock air pid_target_temp spread 50-65 per model (S19XP 50, S19jXP 51, S19k Pro 60, T21 65): Bitmain tunes target per machine; DCENT quiet profile target 55 sits inside the vendor spread.",
+  "Stock hydro never commands fan-off in any held tree (pwm pinned 100 factory; S9 Hydro strong-liquid floor 25 percent): DIRECTION-consistent with DCENT immersion mode suppressing ramp while keeping fail-closed hash-cut."
+ ]
+}

@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from target_matrix import MatrixError, check_package_image, package_eligible
 from hardware_evidence import production_claim_errors, sha256_file
 from promotion_candidate import CandidateError, load_descriptor, require_valid_descriptor
 
@@ -229,6 +230,7 @@ def verify_public_target_binding(
         registered_target is not None,
         f"manifest boardTarget {board_target!r} is not in esp-targets.json",
     )
+    require(package_eligible(registered_target), f"{board_target}: DS4432U package ineligible")
     if candidate_descriptor is not None:
         require(candidate_descriptor_path is not None, "candidate descriptor path is required")
         require(
@@ -271,6 +273,7 @@ def verify_public_target_binding(
                 "only for lab/internal packages"
             ),
         )
+    require(manifest.get("ds4432u") == registered_target.get("ds4432u"), "DS4432U revision policy mismatch")
     expected_model = target["device_model"]
     require(
         device_model == expected_model,
@@ -450,6 +453,10 @@ def verify_manifest(
     payloads = payload_map(manifest)
     _factory_path, factory_data, factory_sha = resolve_payload(base, payloads, "factory")
     _update_path, update_data, update_sha = resolve_payload(base, payloads, "update")
+    try:
+        check_package_image(TARGETS_BY_BOARD[manifest["boardTarget"]], update_data)
+    except MatrixError as exc:
+        fail(str(exc))
     require(str(manifest.get("factorySha256", "")).lower() == factory_sha, "manifest factorySha256 mismatch")
     slot_size = (manifest.get("ota") or {}).get("slotSize")
     if slot_size is not None:

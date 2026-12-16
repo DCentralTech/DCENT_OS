@@ -1,5 +1,6 @@
-//! UB-26 (2026-08-03): declarative hashboard **identity** catalog — 61 SKUs
-//! (50 v1.22.0 + the 11-row v1.24.0 delta, W3 2026-08-25), keyed by exact
+//! UB-26 (2026-08-03): declarative hashboard **identity** catalog — 73 SKUs
+//! (61 topology-backed rows, one identity-only v1.28.4 addition, plus 11
+//! identity-only v1.24.0 hydro desk-reference additions), keyed by exact
 //! `model_id`.
 //!
 //! # What this is, and what problem it closes
@@ -8,8 +9,9 @@
 //! (`sku` → chip name + chips/chain + EEPROM preamble + products it ships in).
 //! It is reachable only through the [`crate::hashboards::Hashboard`] **enum**,
 //! which carries **20** variants — 16 real Bitmain SKUs plus 4 pre-AT24C02D
-//! placeholders. The held roster is **61** SKUs (50 from the v1.22.0 ePIC jig
-//! DB + the 11 new-in-v1.24.0 base ids decoded from the v1.24.0 amlogic
+//! placeholders. Through v1.24.0 the topology-backed roster is **61** SKUs
+//! (50 from the v1.22.0 ePIC jig DB + the 11 new-in-v1.24.0 base ids
+//! decoded from the v1.24.0 amlogic
 //! `bms-miner`), so **45 catalogued hashboards have no identity row in the
 //! enum** (34 per H3 §1.1 + the 11 v1.24.0 delta SKUs; the older "32 missing"
 //! figure counts against ePIC's 48 published `model_id`s and omits
@@ -24,14 +26,16 @@
 //!
 //! # Composition, not duplication — every field is traceable to a corpus
 //!
-//! No value in this module is typed in by hand. Each row is JOINED at first
-//! use from three already-checked-in, independently-sourced tables:
+//! The 61 topology-backed rows are JOINED at first use from three
+//! already-checked-in, independently-sourced tables. The identity-only
+//! release delta is described separately below:
 //!
 //! | Source | Provenance | Supplies |
 //! |---|---|---|
 //! | [`crate::hashboards::Hashboard::catalog`] | DCENT (live-probe / DCENT-RE) | `chip_name` + `chips_per_chain` for the 16 overlapping SKUs. **Wins any conflict.** |
 //! | [`crate::hashboard_topology`] (ePIC UMC OS v1.22.0 jig DB) | [`DescriptorProvenance::DeskJigDbExperimental`] | `chip_name` + `chips_per_chain` for the other 34; `observed_eeprom_preambles` for all 50 |
 //! | [`crate::vnish_thermal`] (VNish 1.2.7 `hwscan` model JSONs) | [`DescriptorProvenance::DeskVnishFirmwareExperimental`] | candidate [`HashboardIdentityRow::used_in`] values and independent `chips_per_chain` corroboration; ambiguous unified-firmware BHB427/BHB428 bindings are suppressed |
+//! | Luxor official compatibility table (observed 2026-11-18) | [`DescriptorProvenance::LuxorPublishedCompatibility20261118`] | exact A3HB70606 product name only; no controller, silicon or electrical authority |
 //!
 //! Because the join is computed, a corrected JSON row propagates here with no
 //! second edit — the class of drift that a hand-copied second table invites
@@ -52,7 +56,7 @@
 //!    silicon, and it never outranks a DCENT measurement.
 //! 3. **Unknown ⇒ `None`, never a sibling's value.** Rows without a unique
 //!    model binding carry `used_in: None` — including
-//!    `A3HB70605`/`70606`/`70607`, whose six `A3HB706xx` siblings are all
+//!    `A3HB70605`/`70607`, whose six `A3HB706xx` siblings are all
 //!    "Antminer S21 Pro", and the corrected BHB42701/BHB428 rows whose VNish
 //!    names come from a unified multi-model roster. Inheriting or promoting
 //!    either would be a fabrication. Pinned by
@@ -81,8 +85,8 @@
 //!   `dcentrald_api_types::hashboard_eeprom::DEPLOYED_SKU_IDENTITY_POLICY`,
 //!   which is deliberately narrower (validated SKUs only) and is not widened
 //!   by anything here.
-//! - **The roster is v1.22.0 + the v1.24.0 delta.** Absence of a SKU proves
-//!   nothing. The wider held corpus (VNish's 77 models — hydro/immersion,
+//! - **The topology-backed roster is v1.22.0 + the v1.24.0 delta.**
+//!   Absence of a SKU proves nothing. The wider held corpus (VNish's 77 models — hydro/immersion,
 //!   L7/L9 scrypt, BHB28xxx) is covered by [`crate::vnish_thermal`], keyed
 //!   by `btm_model`. The v1.24.0 delta interacts with it three ways:
 //!   8 of the 11 delta SKUs have no VNish row and stay `used_in: None`
@@ -97,12 +101,25 @@
 //!   BHB42xxx/NB\* rows where VNish says `3` and DCENT live units have 3
 //!   hashboard slots. Both sides are recorded verbatim in their own modules;
 //!   promoting one into an "identity" row would silently pick a winner.
+//!
+//! ## Current identity-only extension (2026-11-17)
+//!
+//! `hashboard_identity_v1_28_4_delta.json` adds exact A3HB70506 = BM1370,
+//! 91 chips/chain and the published S21 XP product binding. Its geometry is
+//! labelled ePIC-transcribed; its product binding cites the explicit release.
+//! No electrical fields, EEPROM samples, topology descriptor or stride are
+//! imported. The 61 topology-backed rows retain their topology and electrical
+//! fields. For A3HB70606, the Luxor compatibility table supplies only the
+//! `used_in` product binding (Antminer S21 Pro+) and its provenance.
+//! The current identity roster is 62; the historical 61-row discussion above
+//! describes the topology-backed subset. Runtime/electrical allowlists stay
+//! separate and the new row must not resolve through them.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use dcentrald_common::chain_transport::{AddrIntervalDecision, AddrIntervalError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::hashboard_topology::{all_descriptors, DescriptorProvenance, HashboardDescriptor};
 use crate::hashboards::ALL_HASHBOARDS;
@@ -122,10 +139,9 @@ pub enum IdentityAuthority {
     /// `BHB56902`'s 77 chips/chain from the `a lab unit` probe). DCENT values win
     /// every conflict with a third-party transcription.
     DcentCatalog,
-    /// No DCENT catalog row exists. Values come from the ePIC UMC OS v1.22.0
-    /// jig hashboard DB — Bitmain-derived but **ePIC-transcribed**, with known
-    /// real transcription defects. Carries
-    /// [`DescriptorProvenance::DeskJigDbExperimental`].
+    /// No DCENT catalog row exists. Values come from the ePIC UMC OS DB
+    /// version recorded in the row's provenance — Bitmain-derived but
+    /// **ePIC-transcribed**, with known real transcription defects.
     EpicTranscribed,
 }
 
@@ -140,13 +156,13 @@ pub struct HashboardIdentityRow {
     /// ASIC family in **DCENT spelling** (`BM1398`, not ePIC's `BM1398P`).
     pub chip_name: String,
     /// Adjudicated chips per hashboard chain. Equals
-    /// [`Self::epic_declared_chips_per_chain`] on all 61 rows today (the one
+    /// [`Self::epic_declared_chips_per_chain`] on all 62 rows today (the one
     /// held conflict is with VNish, not ePIC — BHB56701, pinned in tests);
     /// the two
     /// are separate columns so a future DCENT correction is *visible* instead
     /// of silently overwriting the desk evidence.
     pub chips_per_chain: u16,
-    /// The ePIC jig DB's own `chain_asic_num`, always present (all 61 roster
+    /// The ePIC jig DB's own `chain_asic_num`, always present (all 62 roster
     /// rows are ePIC rows). Kept verbatim.
     pub epic_declared_chips_per_chain: u16,
     /// Where `chip_name` / `chips_per_chain` came from.
@@ -155,15 +171,17 @@ pub struct HashboardIdentityRow {
     /// `chips_per_chain`. Always contains the row's own source-DB
     /// provenance ([`DescriptorProvenance::DeskJigDbExperimental`] on the
     /// 50 v1.22.0 rows, [`DescriptorProvenance::DeskJigDbV124Experimental`]
-    /// on the 11 delta rows); contains
+    /// on the 11 v1.24.0 rows, [`DescriptorProvenance::DeskJigDbV1284Experimental`]
+    /// on the v1.28.4 row); contains
     /// [`DescriptorProvenance::DeskVnishFirmwareExperimental`] on the 38
     /// rows the VNish 1.2.7 matrix also covers (BHB56701 is matrix-covered
     /// but conflicting, so it does not corroborate). Corroboration only —
     /// never used to *derive* a value.
     pub corroborating_desk_corpora: Vec<DescriptorProvenance>,
-    /// Marketing product this board ships in (VNish `marketing_name`).
-    /// **`None` on 27 of 61 rows** = no held corpus names a product for this
-    /// SKU. Never inherited from a sibling SKU (module docs, rule 3).
+    /// Recorded marketing product from a vendor model JSON, explicit release
+    /// claim, or exact published support-table binding. `None` when no source
+    /// names a unique product for this SKU. Never inherited from a sibling
+    /// SKU (module docs, rule 3).
     pub used_in: Option<String>,
     /// Provenance of [`Self::used_in`]; `None` exactly when `used_in` is
     /// `None`.
@@ -217,8 +235,8 @@ impl HashboardIdentityRow {
     /// factory-jig bucket rule and the ePIC DB independently agree), then the
     /// `floor(256/N)` fallback. This module stores no stride of its own.
     ///
-    /// `None` when the row is missing from the topology registry (impossible
-    /// today — the registry is this module's source) or when `chips_per_chain`
+    /// `None` for identity-only additions such as A3HB70506, which have no
+    /// full topology descriptor, or when `chips_per_chain`
     /// does not fit a `u8`; callers fail closed rather than guess.
     pub fn resolved_addr_interval(
         &self,
@@ -243,6 +261,48 @@ impl HashboardIdentityRow {
     }
 }
 
+const IDENTITY_ONLY_V1284_JSON: &str = include_str!("hashboard_identity_v1_28_4_delta.json");
+const IDENTITY_ONLY_V124_HYDRO_JSON: &str =
+    include_str!("hashboard_identity_v1_24_hydro_delta.json");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityOnlyDelta {
+    schema: String,
+    source_bms_sha256: String,
+    source_table_offset: u64,
+    source_table_end: u64,
+    source_table_sha256: String,
+    published_release: String,
+    boards: Vec<IdentityOnlyRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityOnlyRow {
+    model_id: String,
+    chip_name: String,
+    chips_per_chain: u16,
+    used_in: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityOnlyHydroDelta {
+    schema: String,
+    source_bms_sha256: String,
+    source_pickle_offset: u64,
+    boards: Vec<IdentityOnlyHydroRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityOnlyHydroRow {
+    model_id: String,
+    chip_name: String,
+    chips_per_chain: u16,
+}
+
 struct Catalog {
     rows: Vec<HashboardIdentityRow>,
     by_model_id: HashMap<String, usize>,
@@ -261,7 +321,7 @@ fn catalog() -> &'static Catalog {
             })
             .collect();
 
-        let rows: Vec<HashboardIdentityRow> = all_descriptors()
+        let mut rows: Vec<HashboardIdentityRow> = all_descriptors()
             .iter()
             .map(|d| {
                 let epic_chips = d.chain.chips_per_chain;
@@ -313,9 +373,22 @@ fn catalog() -> &'static Catalog {
                 } else {
                     vnish.map(|v| v.marketing_name.clone())
                 };
-                let used_in_provenance = used_in
-                    .as_ref()
-                    .map(|_| DescriptorProvenance::DeskVnishFirmwareExperimental);
+                // Exact product name published by Luxor, observed 2026-11-18:
+                // https://docs.luxor.tech/firmware/compatibility
+                // This adds no controller, chip, topology or runtime authority.
+                // Keep any existing uniquely bound VNish name authoritative.
+                let (used_in, used_in_provenance) = match (used_in, d.sku.as_str()) {
+                    (None, "A3HB70606") => (
+                        Some("Antminer S21 Pro+".to_string()),
+                        Some(DescriptorProvenance::LuxorPublishedCompatibility20261118),
+                    ),
+                    (name, _) => {
+                        let provenance = name.as_ref().map(|_| {
+                            DescriptorProvenance::DeskVnishFirmwareExperimental
+                        });
+                        (name, provenance)
+                    }
+                };
 
                 HashboardIdentityRow {
                     model_id: d.sku.clone(),
@@ -332,6 +405,87 @@ fn catalog() -> &'static Catalog {
             })
             .collect();
 
+        // Exact identity-only release delta. Deliberately do not manufacture a
+        // full topology descriptor, address stride, EEPROM sample or power row.
+        let delta: IdentityOnlyDelta = serde_json::from_str(IDENTITY_ONLY_V1284_JSON)
+            .expect("checked-in identity-only v1.28.4 delta must parse");
+        assert_eq!(delta.schema, "dcent-hashboard-identity-only-v1");
+        assert_eq!(
+            delta.source_bms_sha256,
+            "bb50f548041e8615561d5ee54b2b4e9b7b8c2147d8b540afb66a01a07e796a7e"
+        );
+        assert_eq!(delta.source_table_offset, 0x1206130);
+        assert_eq!(delta.source_table_end, 0x122bb57);
+        assert_eq!(
+            delta.source_table_sha256,
+            "0c8f8e22eb1c5975aa7e700bbc05cc535ea6048aecd17d729461ed73159c6ae0"
+        );
+        assert_eq!(
+            delta.published_release,
+            "https://github.com/epicblockchain/umcos-antminer/releases/tag/v1.28.4"
+        );
+        for identity in delta.boards {
+            assert!(
+                !rows.iter().any(|row| row.model_id == identity.model_id),
+                "identity delta must not overwrite an existing row"
+            );
+            assert!(
+                !identity.model_id.is_empty()
+                    && !identity.chip_name.is_empty()
+                    && identity.chips_per_chain > 0
+            );
+            rows.push(HashboardIdentityRow {
+                model_id: identity.model_id,
+                chip_name: identity.chip_name,
+                chips_per_chain: identity.chips_per_chain,
+                epic_declared_chips_per_chain: identity.chips_per_chain,
+                authority: IdentityAuthority::EpicTranscribed,
+                corroborating_desk_corpora: vec![DescriptorProvenance::DeskJigDbV1284Experimental],
+                used_in: Some(identity.used_in),
+                used_in_provenance: Some(DescriptorProvenance::EpicPublishedReleaseV1284),
+                observed_eeprom_preambles: Vec::new(),
+                has_legacy_enum_variant: false,
+            });
+        }
+
+        // Exact identity-only v1.24.0 hydro desk-reference delta (11 net-new
+        // hydro SKUs decoded from the amlogic `bms-miner` pickle @ 0x109349f).
+        // Rule 3: no independent product corpus names them, so `used_in` stays
+        // `None`; rules 4/5: no electrical, PSU, EEPROM, or stride fields live here.
+        let hydro_delta: IdentityOnlyHydroDelta =
+            serde_json::from_str(IDENTITY_ONLY_V124_HYDRO_JSON)
+                .expect("checked-in identity-only v1.24.0 hydro delta must parse");
+        assert_eq!(hydro_delta.schema, "dcent-hashboard-identity-only-v1");
+        assert_eq!(
+            hydro_delta.source_bms_sha256,
+            "cb3c84f25639b5737155042f4b36f2d408e333e9913dd4f6a2fcdcc493ee617e"
+        );
+        assert_eq!(hydro_delta.source_pickle_offset, 0x109349f);
+        for identity in hydro_delta.boards {
+            assert!(
+                !rows.iter().any(|row| row.model_id == identity.model_id),
+                "v1.24.0 hydro identity delta must not overwrite an existing row"
+            );
+            assert!(
+                !identity.model_id.is_empty()
+                    && !identity.chip_name.is_empty()
+                    && identity.chips_per_chain > 0
+            );
+            rows.push(HashboardIdentityRow {
+                model_id: identity.model_id,
+                chip_name: identity.chip_name,
+                chips_per_chain: identity.chips_per_chain,
+                epic_declared_chips_per_chain: identity.chips_per_chain,
+                authority: IdentityAuthority::EpicTranscribed,
+                corroborating_desk_corpora: vec![DescriptorProvenance::DeskJigDbV124Experimental],
+                used_in: None,
+                used_in_provenance: None,
+                observed_eeprom_preambles: Vec::new(),
+                has_legacy_enum_variant: false,
+            });
+        }
+        rows.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+
         let by_model_id = rows
             .iter()
             .enumerate()
@@ -342,14 +496,15 @@ fn catalog() -> &'static Catalog {
 }
 
 /// The total roster this catalog covers: 50 ePIC UMC OS v1.22.0 base
-/// `model_id`s + the 11 new-in-v1.24.0 ids (W3, 2026-08-25). Any drift
-/// between the checked-in topology data files and this constant turns
+/// `model_id`s + the 11 new-in-v1.24.0 topology ids + one identity-only
+/// v1.28.4 id + the 11 identity-only v1.24.0 hydro desk-reference ids. Any
+/// drift between the checked-in data files and this constant turns
 /// [`crate::hashboard_catalog::tests::roster_count_matches_the_pinned_constant`]
 /// red — adding or removing a row without touching the constant (or vice
 /// versa) is caught, never silent.
-pub const CATALOG_ROSTER_COUNT: usize = 61;
+pub const CATALOG_ROSTER_COUNT: usize = 73;
 
-/// Every identity row, sorted by `model_id` (50 v1.22.0 + 11 v1.24.0 delta).
+/// Every identity row, sorted by `model_id` (50 + 11 topology-backed, one identity-only).
 pub fn all_hashboard_identities() -> &'static [HashboardIdentityRow] {
     &catalog().rows
 }
@@ -370,7 +525,7 @@ pub fn hashboard_identity(model_id: &str) -> Option<&'static HashboardIdentityRo
 /// Exact-key counterpart to
 /// [`dcentrald_api_types::eeprom_record::chip_family_for_sku`], which resolves
 /// by prefix pattern and therefore also answers for SKUs nobody has ever seen.
-/// This one answers only for the 50 roster SKUs.
+/// This one answers only for the 62 exact catalog keys.
 pub fn chip_family_for_model_id(model_id: &str) -> Option<&'static str> {
     hashboard_identity(model_id).map(|r| r.chip_name.as_str())
 }
@@ -404,6 +559,107 @@ pub fn identities_for_product(marketing_name: &str) -> Vec<&'static HashboardIde
 mod tests {
     use super::*;
     use dcentrald_common::chain_transport::AddrIntervalSource;
+
+    /// Luxor's official compatibility table, observed 2026-11-18, names
+    /// A3HB70606 as S21 Pro+. This is a published product binding only.
+    /// https://docs.luxor.tech/firmware/compatibility
+    #[test]
+    fn published_s21proplus_binding_is_product_only_and_exact() {
+        let row = hashboard_identity("A3HB70606").expect("existing exact SKU");
+        assert_eq!(row.used_in.as_deref(), Some("Antminer S21 Pro+"));
+        assert_eq!(
+            row.used_in_provenance,
+            Some(DescriptorProvenance::LuxorPublishedCompatibility20261118)
+        );
+        assert!(!row.corroborating_desk_corpora.contains(
+            &DescriptorProvenance::LuxorPublishedCompatibility20261118
+        ));
+        let selected = identities_for_product("Antminer S21 Pro+");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].model_id, "A3HB70606");
+        assert_eq!(identities_for_product("Antminer S21 Pro").len(), 3);
+        for sibling in ["A3HB70605", "A3HB70607"] {
+            assert_eq!(hashboard_identity(sibling).unwrap().used_in, None);
+        }
+        for unknown in ["A3HB7060", "A3HB706060", "a3hb70606"] {
+            assert!(hashboard_identity(unknown).is_none());
+        }
+    }
+
+    #[test]
+    fn v1284_s21xp_variant_is_identity_only_with_exact_provenance() {
+        let row = hashboard_identity("A3HB70506").expect("published v1.28.4 identity");
+        assert_eq!(row.chip_name, "BM1370");
+        assert_eq!(row.chips_per_chain, 91);
+        assert_eq!(row.epic_declared_chips_per_chain, 91);
+        assert_eq!(row.used_in.as_deref(), Some("Antminer S21 XP"));
+        assert_eq!(row.authority, IdentityAuthority::EpicTranscribed);
+        assert_eq!(
+            row.corroborating_desk_corpora,
+            vec![DescriptorProvenance::DeskJigDbV1284Experimental]
+        );
+        assert_eq!(
+            row.used_in_provenance,
+            Some(DescriptorProvenance::EpicPublishedReleaseV1284)
+        );
+        assert!(!dcentrald_common::cooling_medium::fan_bypass_permitted(
+            row.declared_cooling_medium()
+        ));
+        assert!(row.observed_eeprom_preambles.is_empty());
+        assert!(!row.has_legacy_enum_variant);
+        assert!(
+            row.topology_descriptor().is_none(),
+            "no copied PIC/GPIO/sensor topology"
+        );
+        assert!(
+            row.resolved_addr_interval().is_none(),
+            "identity never infers stride"
+        );
+        assert_eq!(
+            dcentrald_common::bm1370_board_profiles::Bm1370BoardProfile::for_board_name(
+                "A3HB70506"
+            ),
+            None
+        );
+        assert!(
+            dcentrald_common::amlogic_gpio437::resolve_identity_recipe(
+                "am3-s21xp",
+                "A3HB70506"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            dcentrald_api_types::hashboard_eeprom::observed_protocol_for_deployed_board_name(
+                "A3HB70506"
+            ),
+            None
+        );
+        for unknown in ["A3HB7050", "A3HB705060", "A3HB70507"] {
+            assert!(hashboard_identity(unknown).is_none());
+        }
+    }
+
+    #[test]
+    fn identity_only_delta_cannot_carry_electrical_fields() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(IDENTITY_ONLY_V1284_JSON).unwrap();
+        for field in [
+            "voltage",
+            "frequency",
+            "power",
+            "gpio",
+            "pic",
+            "addr_interval",
+        ] {
+            document["boards"][0][field] = serde_json::json!(123);
+            assert!(
+                serde_json::from_value::<IdentityOnlyDelta>(document.clone()).is_err(),
+                "{field}"
+            );
+            document["boards"][0].as_object_mut().unwrap().remove(field);
+        }
+        assert!(serde_json::from_value::<IdentityOnlyDelta>(document).is_ok());
+    }
 
     /// Hand-transcribed expectation table — **the per-SKU test**, one line per
     /// row, as the queue's "one row + one test per SKU" standard asks.
@@ -449,7 +705,7 @@ mod tests {
             false,
         ),
         ("A3HB70605", "BM1370", 65, None, 0, false),
-        ("A3HB70606", "BM1370", 65, None, 0, false),
+        ("A3HB70606", "BM1370", 65, Some("Antminer S21 Pro+"), 0, false),
         ("A3HB70607", "BM1370", 65, None, 0, false),
         ("A3HB70701", "BM1370", 55, Some("Antminer S21+"), 1, false),
         ("A3HB70702", "BM1370", 55, Some("Antminer S21+"), 0, false),
@@ -593,7 +849,7 @@ mod tests {
         ("A3HB70708", "BM1370", 55, None, 0, false), // S21++
         ("BHB56601", "BM1366", 99, None, 0, false),  // S19 XP
         (
-            // VNish names it S19 XP but claims 110 chips/chain vs ePIC's
+            // VNish names it S19 XP and reports 110 chips/chain; ePIC reports
             // 70 — conflict pinned in
             // `bhb56701_vnish_chips_conflict_is_pinned_not_reconciled`.
             "BHB56701",
@@ -678,6 +934,22 @@ mod tests {
         "TS007",
     ];
 
+    /// The 11 net-new ePIC v1.24.0 hydro desk-reference model_ids decoded from
+    /// the amlogic `bms-miner` pickle @ `0x109349f` (`2026-10-11-umcos-v1-24-0-delta-re.md`).
+    const V124_HYDRO_11: &[&str] = &[
+        "H1HB70603",
+        "H1HB70604",
+        "H6HB56703",
+        "H6HB56704",
+        "H6HB56711",
+        "H6HB70502",
+        "H6HB70603",
+        "H7HB70501",
+        "HHB68505",
+        "HHB68703",
+        "HHB68704",
+    ];
+
     /// One assertion per SKU over every declared field. Mutating any single
     /// value in the underlying JSON, the join, or this table turns it red.
     #[test]
@@ -685,7 +957,7 @@ mod tests {
         assert_eq!(
             EXPECTED.len(),
             61,
-            "expectation table must cover the roster"
+            "historical expectation table must retain every preceding row"
         );
         for &(model_id, chip, chips, used_in, preambles, legacy) in EXPECTED {
             let row = hashboard_identity(model_id)
@@ -703,8 +975,12 @@ mod tests {
                 "{model_id}: legacy enum variant"
             );
         }
-        // No extra rows beyond the table.
-        assert_eq!(all_hashboard_identities().len(), EXPECTED.len());
+        // Rows beyond the unchanged historical 61-row table are A3HB70506 (v1.28.4)
+        // plus the 11 v1.24.0 hydro desk-reference rows, separately pinned below.
+        assert_eq!(
+            all_hashboard_identities().len(),
+            EXPECTED.len() + 1 + V124_HYDRO_11.len()
+        );
     }
 
     #[test]
@@ -724,13 +1000,14 @@ mod tests {
     #[test]
     fn roster_count_matches_the_pinned_constant() {
         assert_eq!(all_hashboard_identities().len(), CATALOG_ROSTER_COUNT);
-        assert_eq!(CATALOG_ROSTER_COUNT, 61);
+        assert_eq!(CATALOG_ROSTER_COUNT, 73);
     }
 
-    /// The 45 rows this module adds are EXACTLY H3 §1.1's measured 34-set
-    /// plus the 11 v1.24.0 delta ids — not 32 (that figure counts against
-    /// ePIC's 48 published `model_id`s and drops `NBP1901`/`NBS1902`), and
-    /// not padded with anything invented.
+    /// The complete added set is the historical H3 34-set plus the 11
+    /// v1.24.0 delta ids, one explicit v1.28.4 identity, and the 11 v1.24.0
+    /// hydro desk-reference ids. The old count of 32 omitted
+    /// `NBP1901`/`NBS1902`; the current set includes every source row without
+    /// inventing a sibling identity.
     #[test]
     fn the_new_rows_are_exactly_the_h3_34_plus_the_v1_24_0_delta_11() {
         let mut added: Vec<&str> = all_hashboard_identities()
@@ -741,8 +1018,10 @@ mod tests {
         added.sort_unstable();
         let mut expected: Vec<&str> = H3_MISSING_34.to_vec();
         expected.extend_from_slice(V124_DELTA_11);
+        expected.extend_from_slice(V124_HYDRO_11);
+        expected.push("A3HB70506");
         expected.sort_unstable();
-        assert_eq!(added.len(), 45);
+        assert_eq!(added.len(), 57);
         assert_eq!(added, expected);
         // ...and the complement is exactly the 16 that already had rows.
         assert_eq!(
@@ -793,7 +1072,7 @@ mod tests {
         assert_eq!(chip_family_for_model_id("BHB68xxx"), None);
     }
 
-    /// Rule 2. Every row carries its provenance, and the 45 ePIC-derived
+    /// Rule 2. Every row carries its provenance, and the 46 ePIC-derived
     /// rows are labelled `EpicTranscribed` — never presented as measured.
     #[test]
     fn epic_derived_rows_carry_epic_transcribed_provenance() {
@@ -802,7 +1081,11 @@ mod tests {
             // always the primary corroboration entry: the v1.22.0 jig DB
             // for the 50 original rows, the v1.24.0 binary decode for the
             // 11 delta rows.
-            let primary = if V124_DELTA_11.contains(&r.model_id.as_str()) {
+            let primary = if r.model_id == "A3HB70506" {
+                DescriptorProvenance::DeskJigDbV1284Experimental
+            } else if V124_DELTA_11.contains(&r.model_id.as_str())
+                || V124_HYDRO_11.contains(&r.model_id.as_str())
+            {
                 DescriptorProvenance::DeskJigDbV124Experimental
             } else {
                 DescriptorProvenance::DeskJigDbExperimental
@@ -832,7 +1115,16 @@ mod tests {
                 r.model_id
             );
             if let Some(p) = r.used_in_provenance {
-                assert_eq!(p, DescriptorProvenance::DeskVnishFirmwareExperimental);
+                assert_eq!(
+                    p,
+                    if r.model_id == "A3HB70506" {
+                        DescriptorProvenance::EpicPublishedReleaseV1284
+                    } else if r.model_id == "A3HB70606" {
+                        DescriptorProvenance::LuxorPublishedCompatibility20261118
+                    } else {
+                        DescriptorProvenance::DeskVnishFirmwareExperimental
+                    }
+                );
             }
         }
         assert_eq!(
@@ -840,14 +1132,16 @@ mod tests {
                 .iter()
                 .filter(|r| r.is_epic_transcribed_only())
                 .count(),
-            45
+            57
         );
     }
 
-    /// Rule 3, the sharpest form: `A3HB70605`/`70606`/`70607` sit between six
+    /// Rule 3, the sharpest form: `A3HB70605`/`70607` sit between six
     /// siblings all recorded as "Antminer S21 Pro", and every geometry field
     /// they have is identical to those siblings — yet no held corpus names
-    /// their product, so they stay `None`. The corrected BHB42701/BHB428 rows
+    /// their product, so they stay `None`. Exact A3HB70606 is separately
+    /// named S21 Pro+ by the published support table; no sibling inherits it.
+    /// The corrected BHB42701/BHB428 rows
     /// also stay `None` because their VNish names are unified-roster
     /// co-location, not unique product observations. 8 of the 11 v1.24.0
     /// delta rows stay `None` too: no held corpus names their product
@@ -867,7 +1161,6 @@ mod tests {
                 "A3HB40601",
                 "A3HB70505",
                 "A3HB70605",
-                "A3HB70606",
                 "A3HB70607",
                 "A3HB70608",
                 "A3HB70609",
@@ -890,6 +1183,17 @@ mod tests {
                 "BHB56906",
                 "BHB68601",
                 "BHB68705",
+                "H1HB70603",
+                "H1HB70604",
+                "H6HB56703",
+                "H6HB56704",
+                "H6HB56711",
+                "H6HB70502",
+                "H6HB70603",
+                "H7HB70501",
+                "HHB68505",
+                "HHB68703",
+                "HHB68704",
                 "TS007",
             ],
             "the unnamed set drifted — a product name was either found or invented"
@@ -897,7 +1201,7 @@ mod tests {
         // The temptation, made explicit: identical geometry, named sibling,
         // still None.
         let named = hashboard_identity("A3HB70601").unwrap();
-        for orphan in ["A3HB70605", "A3HB70606", "A3HB70607"] {
+        for orphan in ["A3HB70605", "A3HB70607"] {
             let r = hashboard_identity(orphan).unwrap();
             assert_eq!(r.chips_per_chain, named.chips_per_chain);
             assert_eq!(r.chip_name, named.chip_name);
@@ -911,7 +1215,7 @@ mod tests {
     }
 
     /// No `chips_per_chain` is invented: the adjudicated value equals the ePIC
-    /// declaration on all 50 rows, and where VNish also covers the SKU it
+    /// declaration on all 62 rows, and where VNish also covers the SKU it
     /// agrees too. If a DCENT correction ever diverges from ePIC this goes red
     /// and forces an explicit adjudication instead of a silent overwrite.
     #[test]
@@ -1018,9 +1322,9 @@ mod tests {
             assert_eq!(hashboard_identity(sku).unwrap().chip_name, "BM1398");
         }
         assert_eq!(identities_for_chip("BM1362").len(), 16);
-        assert_eq!(identities_for_chip("BM1366").len(), 14);
-        assert_eq!(identities_for_chip("BM1368").len(), 8);
-        assert_eq!(identities_for_chip("BM1370").len(), 21);
+        assert_eq!(identities_for_chip("BM1366").len(), 17);
+        assert_eq!(identities_for_chip("BM1368").len(), 11);
+        assert_eq!(identities_for_chip("BM1370").len(), 27);
         assert_eq!(identities_for_chip("BM1398").len(), 2);
         // ePIC's own spelling resolves to the same two rows.
         assert_eq!(identities_for_chip("BM1398P").len(), 2);
@@ -1162,6 +1466,7 @@ mod tests {
             "BHB56801",
             "BHB42803",
             "A3HB70601",
+            "A3HB70506",
             "NBP1901",
             "NBS1902",
         ] {
@@ -1186,5 +1491,76 @@ mod tests {
                 "{sku}: exact held-page policy must resolve only BM1362"
             );
         }
+    }
+
+    #[test]
+    fn v124_hydro_11_are_identity_only_desk_reference_rows() {
+        use dcentrald_api_types::hashboard_eeprom::observed_protocol_for_deployed_board_name;
+        use dcentrald_common::cooling_medium::{fan_bypass_permitted, CoolingMedium};
+
+        let expected: &[(&str, &str, u16)] = &[
+            ("H1HB70603", "BM1370", 160),
+            ("H1HB70604", "BM1370", 160),
+            ("H6HB56703", "BM1366", 204),
+            ("H6HB56704", "BM1366", 204),
+            ("H6HB56711", "BM1366", 204),
+            ("H6HB70502", "BM1370", 160),
+            ("H6HB70603", "BM1370", 160),
+            ("H7HB70501", "BM1370", 160),
+            ("HHB68505", "BM1368", 216),
+            ("HHB68703", "BM1368", 180),
+            ("HHB68704", "BM1368", 180),
+        ];
+
+        for &(sku, chip, chips) in expected {
+            let row = hashboard_identity(sku).expect("v1.24.0 hydro SKU must exist");
+            assert_eq!(row.chip_name, chip, "{sku}");
+            assert_eq!(row.chips_per_chain, chips, "{sku}");
+            assert_eq!(row.epic_declared_chips_per_chain, chips, "{sku}");
+            assert_eq!(row.authority, IdentityAuthority::EpicTranscribed, "{sku}");
+            assert_eq!(
+                row.corroborating_desk_corpora,
+                vec![DescriptorProvenance::DeskJigDbV124Experimental],
+                "{sku}"
+            );
+            assert_eq!(row.used_in, None, "{sku}: no independent product binding");
+            assert_eq!(row.used_in_provenance, None, "{sku}");
+            assert!(row.observed_eeprom_preambles.is_empty(), "{sku}");
+            assert!(!row.has_legacy_enum_variant, "{sku}");
+            assert!(row.topology_descriptor().is_none(), "{sku}");
+            assert!(row.resolved_addr_interval().is_none(), "{sku}");
+            assert_eq!(
+                row.declared_cooling_medium(),
+                Some(CoolingMedium::Hydro),
+                "{sku}"
+            );
+            assert!(fan_bypass_permitted(row.declared_cooling_medium()), "{sku}");
+            assert_eq!(
+                observed_protocol_for_deployed_board_name(sku),
+                None,
+                "{sku}: hydro desk-reference row must never widen admission"
+            );
+        }
+
+        // Strict schema denies electrical/tuning/product fields in the hydro JSON.
+        let mut doc: serde_json::Value =
+            serde_json::from_str(IDENTITY_ONLY_V124_HYDRO_JSON).unwrap();
+        for field in [
+            "voltage",
+            "frequency",
+            "power",
+            "gpio",
+            "pic",
+            "addr_interval",
+            "used_in",
+        ] {
+            doc["boards"][0][field] = serde_json::json!(123);
+            assert!(
+                serde_json::from_value::<IdentityOnlyHydroDelta>(doc.clone()).is_err(),
+                "{field}"
+            );
+            doc["boards"][0].as_object_mut().unwrap().remove(field);
+        }
+        assert!(serde_json::from_value::<IdentityOnlyHydroDelta>(doc).is_ok());
     }
 }

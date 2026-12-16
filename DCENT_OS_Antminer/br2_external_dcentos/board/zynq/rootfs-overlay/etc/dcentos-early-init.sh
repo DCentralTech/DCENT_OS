@@ -328,7 +328,7 @@ if [ "$IS_AM2" = "true" ]; then
     # 0x42810000 stays UIO-managed by dcentrald. The S9 FPGA GPIO addresses
     # (0x41200000/0x41210000) MUST NOT be written here — wrong peripheral.
     #
-    #  Part 3 (RE-018 Agent 1, 2026-05-25): the BM1362 hashboard
+    #  Part 3 (RE-engineering review 1, 2026-05-25): the BM1362 hashboard
     # reset lines (HB0..3_RESET) are exposed via kernel gpiochip897 as
     # gpio897..gpio900. BraiinsOS pre-exports these via libgpiod
     # (gpiod-0.2.3 — Phase 13D Ghidra RE) so its bosminer can long-hold
@@ -388,7 +388,8 @@ else
     if command -v devmem > /dev/null 2>&1; then
         devmem 0x41210000 32 0x00000001 2>/dev/null  # LED on, boards LOW
     fi
-    sleep 3
+    # GPIO keeps RESET asserted while init continues. dcentrald owns the
+    # later reset/release dwell; waiting here only delays network and fan setup.
     echo "[OK] Hash boards held in RESET (dcentrald controls release)"
 fi
 
@@ -439,5 +440,72 @@ elif command -v devmem > /dev/null 2>&1; then
 else
     echo "[!!] devmem not available — fans at hardware default"
 fi
+
+dcent_write_mining_installed_handoff() {
+    _default_route="${1:-operator_staged}"
+    [ -r /proc/sys/kernel/random/boot_id ] || return 0
+    [ -r /etc/dcentos/board_target ] || return 0
+    _boot_id=$(tr -cd 'A-Za-z0-9._:-' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    _board=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/board_target 2>/dev/null || true)
+    [ -n "$_boot_id" ] && [ -n "$_board" ] || return 0
+    if [ -d /data ] && [ ! -L /data ]; then
+        mkdir -p /data/dcentos 2>/dev/null && chmod 0755 /data/dcentos 2>/dev/null || true
+    fi
+    if [ -f /run/dcentos/mining-installed.json ] && [ ! -L /run/dcentos/mining-installed.json ] \
+        && grep -Fq "\"boot_id\":\"${_boot_id}\"" /run/dcentos/mining-installed.json 2>/dev/null; then
+        return 0
+    fi
+    _sha=""
+    if [ -r /etc/dcentos/image_sha256 ]; then
+        _sha=$(tr -cd '0-9a-f' < /etc/dcentos/image_sha256 2>/dev/null || true)
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /etc/dcentos/runtime-image.json ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /etc/dcentos/runtime-image.json 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /usr/local/bin/dcentrald ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /usr/local/bin/dcentrald 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    [ "${#_sha}" -eq 64 ] || return 0
+    _device=""
+    if [ -r /etc/dcentos/device_id ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/device_id 2>/dev/null || true)
+    elif [ -r /sys/class/net/eth0/address ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /sys/class/net/eth0/address 2>/dev/null || true)
+    fi
+    if [ -z "$_device" ] && [ -r /etc/hostname ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/hostname 2>/dev/null || true)
+    fi
+    [ -n "$_device" ] || _device="$_board"
+    _rev=""
+    if [ -r /etc/dcentos/revision ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos/revision 2>/dev/null || true)
+    elif [ -r /etc/dcentos-version ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos-version 2>/dev/null || true)
+    fi
+    [ -n "$_rev" ] || _rev="0.11.0"
+    _route=""
+    if [ -r /etc/dcentos/install_route ]; then
+        _route=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/install_route 2>/dev/null || true)
+    elif [ -f /etc/dcentos/native-sd-profile.json ] || [ -f /etc/dcentos/c43-root-uuid ] \
+        || [ -f /etc/dcentos/bm1396-root-uuid ] || [ -f /etc/dcentos/bm1391-root-uuid ]; then
+        _route="sd_trial_boot_only"
+    else
+        case "$_board" in
+            am1-s9) _route="first_install_and_self_update" ;;
+            am2-s19j) _route="self_update_only" ;;
+            *) _route="$_default_route" ;;
+        esac
+    fi
+    mkdir -p /run/dcentos 2>/dev/null || return 0
+    chmod 0755 /run/dcentos 2>/dev/null || true
+    _tmp="/run/dcentos/.mining-installed.json.tmp.$$"
+    printf '{"boot_id":"%s","device":"%s","board_target":"%s","revision":"%s","image_sha256":"%s","install_route":"%s"}\n' \
+        "$_boot_id" "$_device" "$_board" "$_rev" "$_sha" "$_route" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" /run/dcentos/mining-installed.json 2>/dev/null || rm -f "$_tmp"
+}
+dcent_write_mining_installed_handoff operator_staged
 
 echo "DCENTos early-init: /dev /tmp /run mounted, devices created"

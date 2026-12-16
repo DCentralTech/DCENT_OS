@@ -41,17 +41,138 @@ Fund: https://d-central.tech/fund/
 from __future__ import annotations
 
 import argparse
+import hashlib
 import random
 import socket
+import struct
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, TextIO, Tuple
+from datetime import datetime, timezone
+from typing import Deque, Dict, List, Optional, TextIO, Tuple
 
 import nonce_engine
 import physics
 import protocol as wire
+
+# ---------------------------------------------------------------------------
+# E6 per-chip nonce attribution (2026-10-11) — lane-true emission + ledger
+# ---------------------------------------------------------------------------
+# Spec:
+# 2026-10-11-per-chip-nonce-attribution-re.md §4.4 + §5 T1-T3.
+#
+# The twin emits nonces the way BM1362-family silicon divides its search
+# space: chip i searches ONLY `N = (big_core << 25) | (addr << 17) | k` with
+# `addr in {2i, 2i+1}` (stride-2 ladder), so the daemon's decode
+# (`chip = ((N >> 17) & 0xFF) // 2`, `core = N >> 25`, `N = BE(wire bytes)`)
+# can be graded EXACTLY against the ground-truth ledger below. The search
+# itself stays a REAL sha256d scan (tier honesty preserved).
+#
+# HW-error injection is geometry-aware (T3): the DEFAULT mode corrupts only
+# the free bits [16:0] — a corrupted nonce still attributes to its TRUE chip
+# and must count as a per-chip HW error daemon-side. "field" mode (explicit
+# test injection only) applies the legacy mask that hits the chip/core fields.
+
+# Big-core lane count per BM1362 chip. STOCK census (E15, 2026-10-11: the
+# S19j/S19j Pro topol.conf, sha 61a6404b…): asic_core_num = 65 — the core
+# field (nonce bits [31:25]) carries big-core ids 0..64 INCLUSIVE (65
+# values; randrange(LANE_BIG_CORES) must therefore draw from exactly 65,
+# never 64). The old value 4 traced to the live .139 ChipAddress
+# `core_count-1 == 0x03` readback, which E15 showed does not encode the
+# big-core count (65-1 = 0x40 ≠ 0x03); re-deriving the DRIVER constants is
+# E15 nonce doc §5.1's queued item — the twin models STOCK emission
+# (E15 nonce doc §5.4). Each (core, addr-slot) pair is one searchable
+# lane; a chip owns 2 addr slots x 65 core lanes = 130 lanes.
+LANE_BIG_CORES = 65
+# Lanes a chip walks per job before giving up (bounded work; silicon has all
+# 8 live simultaneously — the twin subsamples in a per-job sampled order and
+# the found nonce's core field reports which lane hit).
+LANE_HOPS = 4
+# HW-error corruption masks (T3), defined in INT space (the word the twin
+# XORs, = the daemon's LE `nonce`): the identity fields live in the BE view
+# of the same bytes, so a high INT mask maps to LOW BE-word bits.
+#   "free":  INT 0x5A5A0000  -> BE-word bits [15:1]  (free bits only — the
+#           chip/core fields survive; a corrupted nonce still attributes to
+#           its TRUE chip).
+#   "field": INT 0x00005A5A  -> BE-word bits {17,18,20,23,25,27,28,30}
+#           (chip field [24:17] + core field [31:25] — the identity moves;
+#           explicit test injection only).
+HW_ERR_FREE_BITS_MASK = 0x5A5A_0000
+HW_ERR_FIELD_MASK = 0x0000_5A5A
+# Ground-truth ledger bound (one entry per emitted nonce; the F1 wire capture
+# rate is ~38 works/s -> a few thousand entries cover any test window).
+NONCE_LEDGER_CAP = 8192
+
+
+def decode_nonce_attribution(nonce_le: int, addr_interval: int = 2):
+    """Mirror of the daemon-side decode (E6 §4.4) for test/harness grading.
+
+    `nonce_le` is the int the daemon reads as `u32::from_le_bytes` of the 4
+    wire bytes (the twin's emitted int). Returns `(chip_index, big_core,
+    chip_addr)` where `chip_index = chip_addr // addr_interval` — the dense
+    post-division index, same convention as `Bm1362SerialNonce::chip_index`.
+    """
+    n_be = int.from_bytes(struct.pack("<I", nonce_le & 0xFFFFFFFF), "big")
+    chip_addr = (n_be >> nonce_engine.LANE_ADDR_SHIFT) & 0xFF
+    return chip_addr // max(1, addr_interval), n_be >> nonce_engine.LANE_CORE_SHIFT, chip_addr
+
+
+# ---------------------------------------------------------------------------
+# F9 scheduling constants (wave 6d, 2026-10-08)
+# ---------------------------------------------------------------------------
+
+# The daemon-side truth this models: dcentrald-common
+# serial_work_policy.rs DEFAULT_WORK_HISTORY_PER_ID = 32 — the daemon keeps a
+# 32-deep work history per ECHOED JOB SLOT and validates a returned nonce
+# NEWEST-FIRST against every entry (s19j_hybrid_mining.rs nonce_poll path).
+# The echo transform ((id<<1)&0xF0)>>1 keeps only bits [6:3] of the sent id,
+# so the daemon's 32 wire ids {0,8,...,248} collapse PAIRWISE (id, id+128)
+# into 16 slots — each slot ring receives works at ~2x the per-id rate
+# (PROVEN by r9d: a nonce returned under wire id 80 was found searching a
+# work dispatched under id 208 — the same slot).  A work is provably evicted
+# after 32 newer same-slot works; 12 newer dispatches of its OWN raw id
+# (well under the ~16-deep effective per-id share of the slot ring) is the
+# skip threshold, with margin for the return latency.
+STALE_AFTER_NEWER = 12
+
+# Bounded memory: cap the job-echo ring and the session-layer exact-frame
+# dedupe ring (the F1 wire capture shows ~38 distinct works/s sustained; a
+# few hundred entries cover the whole daemon history window).
+JOBS_RING_CAP = 4096
+DEDUPE_RING_CAP = 512
+
+# F9 search scheduling: the session loop searches queued works in time
+# budgeted slices of SEARCH_SLICE_S between receives, so the peer's socket
+# is drained (and superseded works age into skip-stale) even mid-search —
+# the daemon's DevmemUart never sees more than one slice of backlog.  The
+# carryover queue itself is bounded by PENDING_CAP as a backstop (the
+# steady-state live set is STALE_AFTER_NEWER x distinct ids ~ 768).
+SEARCH_SLICE_S = 0.5
+PENDING_CAP = 4096
+
+# ---------------------------------------------------------------------------
+# H1 golden-path constants (wave 7, 2026-10-08) — BOTH legs of F9's design
+# (phase-c objective 1 as folded by C7-F1):
+#   (a) the r9e kernel-drained regime: the socket is RECEIVED uncapped (the
+#       kernel/chardev pipe stays drained; the daemon is never TCP-
+#       backpressured, so its DevmemUart writer can never hit the r9f
+#       6,934-timeout wedge), while the job-frame PARSE is paced
+#       (PARSE_RATE_DEFAULT frames/s; 0 = uncapped legacy behavior) and the
+#       unparsed byte backlog is bounded by dropping the OLDEST complete job
+#       frames (PEEK_BACKLOG_FRAMES) — they are provably dead daemon-side
+#       once the receive-time staleness clock has passed them.
+#   (b) the receive-time staleness clock: the job-id byte of every received
+#       job frame is PEEKED at receive time (before/independent of parse),
+#       advancing the same per-id work sequence the stale-skip uses.  r9e
+#       proved a parse-advanced clock LAGS the daemon's real dispatch state
+#       under pacing (a searched work had 535 newer same-slot works unparsed
+#       in-bridge); the peek couples the clock back to the wire.
+# ---------------------------------------------------------------------------
+PARSE_RATE_DEFAULT = 0.0     # job frames/s parsed (0 = uncapped: legacy)
+PEEK_BACKLOG_FRAMES = 64     # unparsed job frames kept before oldest-trim
+PEEK_FIFO_CAP = 4096         # hard backstop on peeked-not-yet-parsed entries
 
 # ---------------------------------------------------------------------------
 # G-spirit device-path guard: no code path may open a real device
@@ -81,6 +202,168 @@ def open_status_log(path: Optional[str]) -> Optional[TextIO]:
     if path is None:
         return None
     return open(_guard_path(path), "a", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# H1 receive-time staleness peek (golden-path leg b, wave 7)
+# ---------------------------------------------------------------------------
+
+
+class _WorkPeeker:
+    """Receive-time job-id peeker: advances the staleness clock the moment
+    job-frame BYTES arrive, not when they are parsed.
+
+    Walks the SAME receive buffer with the SAME framing rules as the parse
+    loop (preamble + size hint), one cursor ahead of it.  For every complete
+    job frame it classifies exactly what the parse loop will later decide —
+    CRC-bad, byte-identical duplicate, or a new work — and pushes one FIFO
+    entry per frame so the parse loop can pop the receive-time facts for the
+    frame it just consumed.  The dedupe ring lives HERE when the peeker is
+    active (single ownership: the parse loop never touches it).
+
+    Alignment guarantees used by tests + the desync fallback:
+      - feed() only ever advances past COMPLETE frames using the identical
+        boundary rules, so FIFO entries and parse consumption stay 1:1 in
+        order; any residual mismatch (peek_desyncs counter) degrades the
+        affected work to the legacy parse-time clock (note_work) — never a
+        wrong-frame pairing.
+    """
+
+    __slots__ = ("chain", "pos", "fifo", "recent")
+
+    def __init__(self, chain: "SimChain") -> None:
+        self.chain = chain
+        self.pos = 0                 # cursor into the shared receive buffer
+        self.fifo: "Deque[Tuple[str, int, Optional[int], float]]" = deque()
+        self.recent: Dict[bytes, None] = {}  # exact-frame dedupe ring
+
+    # -- receive-side walk ---------------------------------------------------
+
+    def feed(self, buf: bytearray) -> None:
+        """Peek every complete job frame in `buf` past the cursor.  Cheap by
+        design: no header-material decode, no search — one CRC16 + dict ops
+        per job frame so the clock tracks the wire even under parse pacing."""
+        chain = self.chain
+        while self.pos < len(buf):
+            b = buf[self.pos]
+            if b == 0x00:                       # inter-frame UART idle padding
+                self.pos += 1
+                continue
+            if b == 0x55 and len(buf) - self.pos == 1:
+                break                            # lone preamble candidate: wait
+            if buf[self.pos : self.pos + 2] != wire.CMD_PREAMBLE:
+                # resync: skip to the next preamble, mirroring the parse
+                # loop's resync WITHOUT consuming (parse owns deletion)
+                idx = bytes(buf).find(wire.CMD_PREAMBLE, self.pos + 1)
+                if idx < 0:
+                    break                        # undecided until more bytes
+                self.pos = idx
+                continue
+            size = wire.frame_size_hint(bytes(buf[self.pos : self.pos + 8]))
+            if size is None or len(buf) - self.pos < size:
+                break                            # incomplete frame: wait
+            p = self.pos
+            if buf[p + 2] & wire.TYPE_JOB:
+                self._peek_job(buf, p)
+                self.pos = p + wire.JOB_FRAME_WIRE_BYTES
+            else:
+                self.pos = p + size              # cmd frame: parse owns it
+        if len(self.fifo) > PEEK_FIFO_CAP:
+            # backstop only (trim keeps the FIFO far below this in the
+            # paced regime; unpaced sessions never accumulate)
+            self.trim(buf, 0)
+
+    def _peek_job(self, buf: bytearray, p: int) -> None:
+        """Classify one complete job frame at `p` and push its FIFO entry."""
+        chain = self.chain
+        hdr = buf[p + 2]
+        if (
+            hdr != wire.HDR_JOB_WRITE
+            or buf[p + 3] not in wire.JOB_LEN_ACCEPTED
+            or wire.crc16(bytes(buf[p + 2 : p + 86]))
+            != (buf[p + 86] << 8) | buf[p + 87]
+        ):
+            # parse_job_frame will raise ProtocolError -> frame dropped
+            self.fifo.append(("bad", -1, None, 0.0))
+            return
+        frame = bytes(buf[p : p + wire.JOB_FRAME_WIRE_BYTES])
+        if frame in self.recent:
+            # byte-identical re-send: dedupe (must NOT advance the per-id
+            # staleness clock — same semantics as the pre-peek parse path)
+            self.fifo.append(("dup", -1, None, 0.0))
+            return
+        self.recent[frame] = None
+        if len(self.recent) > DEDUPE_RING_CAP:
+            self.recent.pop(next(iter(self.recent)))
+        job_id = frame[4]                        # payload[0] (job id byte)
+        with chain.lock:
+            seq = chain.peek_note_work(job_id)
+        self.fifo.append(("new", job_id, seq, time.monotonic()))
+
+    # -- parse-side consumption ----------------------------------------------
+
+    def note_deleted(self, nbytes: int) -> None:
+        """Keep the cursor consistent when the parse loop deletes from the
+        front of the shared buffer."""
+        self.pos -= nbytes
+        if self.pos < 0:                          # never expected; self-heal
+            self.pos = 0
+            self.fifo.clear()
+            self.chain.scan_stats["peek_desyncs"] += 1
+
+    def pop(self) -> Tuple[str, int, Optional[int], float]:
+        if not self.fifo:
+            self.chain.scan_stats["peek_desyncs"] += 1
+            return ("new", -1, None, 0.0)        # caller falls back to note_work
+        return self.fifo.popleft()
+
+    # -- backlog trim (paced-regime bound; dropped works are provably dead) --
+
+    def trim(self, buf: bytearray, backlog_frames: int) -> None:
+        """Drop the OLDEST complete job frames until at most `backlog_frames`
+        peeked-not-parsed entries remain.  Command frames are never dropped
+        (the daemon awaits their responses); 0x00 padding rides along with
+        the frame dropped after it."""
+        chain = self.chain
+        guard = 0
+        while len(self.fifo) > backlog_frames and guard < 512:
+            guard += 1
+            i = 0
+            n = len(buf)
+            drop_at = -1
+            drop_size = 0
+            while i < n:
+                if buf[i] == 0x00:
+                    i += 1
+                    continue
+                if buf[i] == 0x55 and n - i == 1:
+                    break
+                if buf[i : i + 2] != wire.CMD_PREAMBLE:
+                    idx = bytes(buf).find(wire.CMD_PREAMBLE, i + 1)
+                    if idx < 0:
+                        break
+                    i = idx
+                    continue
+                size = wire.frame_size_hint(bytes(buf[i : i + 8]))
+                if size is None or n - i < size:
+                    break                         # incomplete: stop the walk
+                if buf[i + 2] & wire.TYPE_JOB:
+                    drop_at, drop_size = i, size
+                    break                         # candidate: first job frame
+                i += size                         # keep cmd frames
+            if drop_at < 0:
+                break                             # nothing trimmable
+            # delete the frame's bytes (it is always before the peek cursor)
+            del buf[drop_at : drop_at + drop_size]
+            self.note_deleted(drop_size)
+            kind = self.fifo.popleft()[0] if self.fifo else "new"
+            chain.scan_stats["jobs_dropped_backlog"] = (
+                chain.scan_stats.get("jobs_dropped_backlog", 0) + 1
+            )
+            if kind == "new":
+                # a dropped-before-parse work: count it as seen-at-receive
+                # but never searched (the peek already advanced the clock)
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -149,15 +432,27 @@ class SimChain:
         thermal: Optional[physics.ThermalParams] = None,
         rng_seed: int = 0xB01362,
         hw_error_injection: bool = True,
+        hw_error_mode: str = "free",
+        nonce_ledger_cap: int = NONCE_LEDGER_CAP,
     ) -> None:
         if n_chips <= 0:
             raise ValueError("chain needs at least one chip")
+        if hw_error_mode not in ("free", "field"):
+            raise ValueError(
+                f"hw_error_mode must be 'free' or 'field' (E6 T3), got {hw_error_mode!r}"
+            )
         self.n_chips = n_chips
         self.difficulty = difficulty
         self.share_target = nonce_engine.target_from_difficulty(difficulty)
         self.rail_v = rail_v
         self.max_nonces_per_job = max_nonces_per_job
         self.hw_error_injection = hw_error_injection
+        self.hw_error_mode = hw_error_mode
+        # E6 T2 ground-truth ledger: one entry per EMITTED nonce (the wire
+        # view, post-corruption) so a harness can grade the daemon's per-chip
+        # decode exactly. Bounded FIFO; entries are small dicts.
+        self.nonce_ledger_cap = nonce_ledger_cap
+        self.nonce_ledger: Deque[Dict[str, int]] = deque(maxlen=nonce_ledger_cap)
         self.rng = random.Random(rng_seed)
         self.chips: List[SimChip] = []
         bins = bins if bins is not None else physics.default_nameplate_bins(n_chips)
@@ -178,8 +473,31 @@ class SimChain:
             power=self.power,
             pwm_percent=pwm_percent,
         )
-        # ring of jobs seen, for job_id echo verification
+        # ring of jobs seen, for job_id echo verification (F9: bounded FIFO)
         self.jobs: Dict[int, Tuple[wire.JobFields, bytes]] = {}
+        # F9 scheduling state: per-job-id monotonic work sequence + counters.
+        # Pure scheduling surfaces — protocol/physics semantics unchanged.
+        self.work_seq: Dict[int, int] = {}
+        self.stale_after_newer = STALE_AFTER_NEWER
+        self.jobs_ring_cap = JOBS_RING_CAP
+        self.scan_stats: Dict[str, int] = {
+            "jobs_seen": 0,
+            "jobs_rx_peeked": 0,
+            "jobs_searched": 0,
+            "jobs_skipped_stale": 0,
+            "jobs_dropped_flush": 0,
+            "jobs_deduped": 0,
+            "jobs_dropped_backlog": 0,
+            "frames_cmd": 0,
+            "nonces_returned": 0,
+            "max_pending_batch": 0,
+            "peek_desyncs": 0,
+        }
+        # Optional persistent multiprocess scan pool (None = inline search,
+        # the deterministic default every test pins).
+        self.scan_pool = None
+        self.scan_pool_workers = 0
+        self.scan_chunk_nonces = 32768
         self.baud = wire.DEFAULT_BAUD  # logical only: the TCP transport is
         # baud-agnostic; the ladder models chip-side UART law timing
         self._addr_cursor = 0
@@ -267,6 +585,61 @@ class SimChain:
     def chip_die_temps(self) -> List[float]:
         return self.thermal_model.chip_die_temps()
 
+    # -- work tracking (F9 scheduling; no protocol change) ------------------
+
+    def note_work(self, job_id: int) -> int:
+        """Register one observed work dispatch for `job_id` at PARSE time;
+        return its monotonic sequence number.  Call under the chain lock.
+
+        Pure scheduling surface: this only counts dispatch order so the
+        session layer can drop works the daemon has provably evicted from
+        its 32-deep per-id work history (see STALE_AFTER_NEWER).
+        """
+        seq = self._advance_work_seq(job_id)
+        self.scan_stats["jobs_seen"] += 1
+        return seq
+
+    def peek_note_work(self, job_id: int) -> int:
+        """Receive-time variant (H1 golden-path leg b): advance the same
+        per-id sequence the moment a job frame's BYTES arrive (the peeker
+        calls this under the chain lock).  Does NOT touch jobs_seen — that
+        stays a parse-layer counter so unpaced sessions report identically."""
+        seq = self._advance_work_seq(job_id)
+        self.scan_stats["jobs_rx_peeked"] += 1
+        return seq
+
+    def _advance_work_seq(self, job_id: int) -> int:
+        seq = self.work_seq.get(job_id, 0) + 1
+        self.work_seq[job_id] = seq
+        return seq
+
+    def work_is_stale(self, job_id: int, seq: int) -> bool:
+        """True when >= STALE_AFTER_NEWER newer dispatches of the same job id
+        have arrived since `seq` — such a work can no longer validate
+        daemon-side (its history slot is gone), so searching it is waste."""
+        return (self.work_seq.get(job_id, 0) - seq) >= self.stale_after_newer
+
+    # -- scan pool (optional; default inline) --------------------------------
+
+    def attach_scan_pool(self, workers: int, chunk_nonces: int = 32768) -> None:
+        """Create a persistent multiprocess scan pool (stdlib
+        concurrent.futures).  Identical search semantics to the inline path
+        (first hit per chip window, window math unchanged) — only WHERE the
+        sha256d work runs changes.  Tests keep the default (no pool)."""
+        import concurrent.futures as cf
+
+        if workers <= 1:
+            return
+        self.scan_pool = cf.ProcessPoolExecutor(max_workers=workers)
+        self.scan_pool_workers = workers
+        self.scan_chunk_nonces = max(1024, chunk_nonces)
+
+    def close_scan_pool(self) -> None:
+        if self.scan_pool is not None:
+            self.scan_pool.shutdown(wait=True)
+            self.scan_pool = None
+            self.scan_pool_workers = 0
+
     # -- mining ------------------------------------------------------------
 
     def dispatch_job(self, fields: wire.JobFields) -> List[bytes]:
@@ -279,56 +652,176 @@ class SimChain:
         The search itself runs OUTSIDE the chain lock (commands and physics
         keep flowing while chips hash, like real silicon); only state
         snapshots/updates take the lock.
+
+        F9 throughput notes (semantics unchanged): the MidstateJob is built
+        ONCE per job (the per-chip loop used to rebuild it — including a
+        pure-Python midstate compression — for all 126 chips), and when a
+        scan pool is attached the per-chip windows run as parallel chunks.
         """
         header_prefix = fields.header_prefix()
         with self.lock:
+            # bounded FIFO job ring (echo verification)
+            if fields.job_id not in self.jobs and len(self.jobs) >= self.jobs_ring_cap:
+                del self.jobs[next(iter(self.jobs))]
             self.jobs[fields.job_id] = (fields, header_prefix)
             targets = [
                 (i, chip)
                 for i, chip in enumerate(self.chips)
                 if chip.address is not None and chip.searching_core
             ]
-            dies = self.chip_die_temps()
+            raw_bits = {}
+            for i, chip in targets:
+                register = chip.registers.get(wire.REG_VERSION_MASK, 0)
+                mask = register & 0xffff if register >> 16 == 0x9000 else 0
+                # One deterministic variant for this search. Keep base bits
+                # outside the negotiated mask (0xA4 uses unshifted bits).
+                base = (fields.version & wire.VERSION_ROLLING_FIELD_MASK) >> wire.VERSION_ROLLING_SHIFT
+                raw_bits[i] = (base & ~mask) | (mask & -mask) if mask else 0
+        # F9: die temps feed ONLY the HW-error sigmoid below.  With injection
+        # disabled (the twin-run and test default) computing 126 of them
+        # under the chain lock per frame is dead work — so they are taken
+        # lazily, and never when `--no-hw-errors` is set.  When injection is
+        # ON the values and their locking are exactly as before.
+        dies: Optional[List[float]] = None
+        if self.hw_error_injection:
+            with self.lock:
+                dies = self.chip_die_temps()
+
+        jobs = {bits: nonce_engine.MidstateJob.from_header_prefix(
+            fields.header_prefix(bits), target=self.share_target, job_id=fields.job_id
+        ) for bits in set(raw_bits.values())}
+
+        # E6 T1 — LANE-TRUE search (replaces the block-window model): chip i
+        # searches ONLY nonces whose identity fields are its own
+        # (`N = (core << 25) | (addr << 17) | k`, addr in {2i, 2i+1}). The
+        # per-lane freedom is 2^17 free bits; a chip walks up to LANE_HOPS of
+        # its 130 (core, addr) lanes per job in a sampled order (all are live
+        # in silicon — this is the bounded twin subsample of that).
+        lane_orders: Dict[int, List[int]] = {}
+        for i, chip in targets:
+            base_addr = chip.address if chip.address is not None else 2 * chip.index
+            order: List[int] = []
+            for _ in range(LANE_HOPS):
+                addr = base_addr | self.rng.randrange(2)
+                core = self.rng.randrange(LANE_BIG_CORES)
+                order.append(
+                    (core << nonce_engine.LANE_CORE_SHIFT)
+                    | (addr << nonce_engine.LANE_ADDR_SHIFT)
+                )
+            lane_orders[i] = order
+        # Pool path: first hit per chip across its lane order, identical
+        # result to the inline walk below.
+        hits: Optional[Dict[int, Tuple[int, int]]] = None
+        if self.scan_pool is not None and targets:
+            hits = {}
+            for bits, job in jobs.items():
+                orders = {i: order for i, order in lane_orders.items() if raw_bits[i] == bits}
+                hits.update(self._pool_search_lanes(job, orders))
 
         responses: List[bytes] = []
         for i, chip in targets:
-            job = nonce_engine.MidstateJob.from_header_prefix(
-                header_prefix,
-                target=self.share_target,
-                job_id=fields.job_id,
-            )
-            start = (
-                fields.starting_nonce + chip.index * self.max_nonces_per_job * 2
-            ) & 0xFFFFFFFF
-            share = nonce_engine.search(
-                job,
-                start_nonce=start,
-                max_nonces=self.max_nonces_per_job,
-            )
-            if share is None:
+            job = jobs[raw_bits[i]]
+            base_fields = None
+            if hits is not None:
+                found = hits.get(i)  # type: ignore[union-attr]
+                if found is not None:
+                    base_fields, nonce_out = found
+            else:
+                share = None
+                for candidate in lane_orders[i]:
+                    share = nonce_engine.search(
+                        job,
+                        start_nonce=fields.starting_nonce & nonce_engine.LANE_FREE_MASK,
+                        max_nonces=min(
+                            self.max_nonces_per_job, 1 << nonce_engine.LANE_FREE_BITS
+                        ),
+                        lane_base=candidate,
+                    )
+                    if share is not None:
+                        break
+                if share is None:
+                    continue
+                base_fields, nonce_out = candidate, share.nonce
+            if base_fields is None:
                 continue
-            nonce_out = share.nonce
             corrupted = (
-                self.hw_error_injection
+                dies is not None
                 and self.rng.random() < chip.error_rate(dies[i])
             )
             with self.lock:
+# E6 T3 — geometry-aware corruption. Default "free": flip INT bits whose
+# BE-word image is inside the free bits [16:0], so a corrupted nonce still
+# attributes to its TRUE chip daemon-side (the per-chip HW-error
+# observable the autotuner consumes). "field" (explicit test injection)
+# flips INT bits whose BE-word image hits the chip/core identity fields.
+                corruption = "none"
                 if corrupted:
-                    # corrupt the nonce: daemon-side validation will fail
-                    # (feeds hw_err_tracker / bad-chip supervisors)
-                    nonce_out ^= 0x5A5A_0000
+                    if self.hw_error_mode == "field":
+                        nonce_out ^= HW_ERR_FIELD_MASK
+                        corruption = "field"
+                    else:
+                        nonce_out ^= HW_ERR_FREE_BITS_MASK
+                        corruption = "free"
                     chip.hw_errors_injected += 1
                 else:
                     chip.shares_found += 1
+                # E6 T2 — ground truth for the harness: what went on the
+                # wire (post-corruption), which (chip, core) searched it, and
+                # the corruption mode. `small_core` is DERIVED from the lane
+                # bits actually searched (the free-bits low nibble), not
+                # random — the twin is self-consistent.
+                small_core = nonce_out & 0x0F
                 responses.append(
                     wire.build_nonce_response(
                         nonce=nonce_out,
                         job_id=fields.job_id,
-                        version_bits=0,
-                        small_core=self.rng.randrange(16),
+                        version_bits=raw_bits[i],
+                        job_length=fields.job_length,
+                        small_core=small_core,
                     )
                 )
+                self.nonce_ledger.append(
+                    {
+                        "chip": chip.index,
+                        "addr": (base_fields >> nonce_engine.LANE_ADDR_SHIFT) & 0xFF,
+                        "big_core": (
+                            base_fields >> nonce_engine.LANE_CORE_SHIFT
+                        ) & 0x7F,
+                        "small_core": small_core,
+                        "job_id": fields.job_id,
+                        "nonce": nonce_out & 0xFFFFFFFF,
+                        "corrupted": corruption,
+                        "version_bits": raw_bits[i],
+                    }
+                )
+        self.scan_stats["jobs_searched"] += 1
+        self.scan_stats["nonces_returned"] += len(responses)
         return responses
+
+    def _pool_search_lanes(
+        self, job: "nonce_engine.MidstateJob", lane_orders: Dict[int, List[int]]
+    ) -> Dict[int, Tuple[int, int]]:
+        """Parallel first-hit scan of every chip's lane order — the lane-true
+        form of `_pool_search_windows` (same partitioning/worker shape)."""
+        assert self.scan_pool is not None
+        prefix = job.header_prefix
+        if prefix is None:  # pragma: no cover - midstate-form (parity path)
+            raise NotImplementedError("pool scan requires the prefix job form")
+        items = sorted(lane_orders.items())  # deterministic partition
+        workers = max(1, self.scan_pool_workers)
+        slice_len = max(1, (len(items) + workers - 1) // workers)
+        futures = [
+            self.scan_pool.submit(
+                _pool_scan_lanes, bytes(prefix), job.target,
+                [(i, order, self.max_nonces_per_job)
+                 for i, order in items[k : k + slice_len]],
+            )
+            for k in range(0, len(items), slice_len)
+        ]
+        hits: Dict[int, Tuple[int, int]] = {}
+        for fut in futures:
+            hits.update(fut.result())
+        return hits
 
     # -- status ------------------------------------------------------------
 
@@ -357,9 +850,86 @@ class SimChain:
                 c.hw_errors_injected for c in self.chips
             ),
             "shares_found": sum(c.shares_found for c in self.chips),
+            "hw_error_mode": self.hw_error_mode,
+            "nonces_ledgered": len(self.nonce_ledger),
+            "scan": dict(self.scan_stats),
+            "scan_workers": self.scan_pool_workers,
+            "parse_rate": float(getattr(self, "parse_rate", 0.0) or 0.0),
+            "peek_backlog_frames": int(
+                getattr(self, "peek_backlog_frames", 0) or 0
+            ),
             "tier": "T1-sim / T2-twin evidence only; model outputs, not "
             "silicon truth",
         }
+
+
+# ---------------------------------------------------------------------------
+# Multiprocess scan worker (module level: must be picklable)
+# ---------------------------------------------------------------------------
+
+
+def _pool_scan_windows(
+    prefix: bytes,
+    target: int,
+    windows: List[Tuple[int, int, int]],
+) -> Dict[int, int]:
+    """First hit per (chip_index, start_nonce, count) window; identical
+    math to nonce_engine._scan's prefix fast path.  Kept local so the
+    worker needs no shared state beyond its arguments.
+
+    Share gate: the raw sha256d digest compared LITTLE-endian (the daemon's
+    byte-reversed-vs-BE-target convention — r10a-proven; see
+    nonce_engine.hash_to_uint_le)."""
+    base = hashlib.sha256(prefix[:64])
+    tail16 = prefix[64:]
+    sha256 = hashlib.sha256
+    pack = struct.pack
+    from_bytes = int.from_bytes
+    out: Dict[int, int] = {}
+    for i, start, count in windows:
+        for k in range(count):
+            nonce = (start + k) & 0xFFFFFFFF
+            inner = base.copy()
+            inner.update(tail16 + pack("<I", nonce))
+            if from_bytes(sha256(inner.digest()).digest(), "little") <= target:
+                out[i] = nonce
+                break
+    return out
+
+
+def _pool_scan_lanes(
+    prefix: bytes,
+    target: int,
+    lanes: List[Tuple[int, List[int], int]],
+) -> Dict[int, Tuple[int, int]]:
+    """E6 T1 lane-true pool worker: first hit per chip across its sampled
+    lane ORDER.  Identical share gate to `_pool_scan_windows`; each walked
+    nonce is `_swap32(lane(base_fields, k))` — the daemon's LE view of the
+    lane word — so pool and inline lane search produce identical results.
+    Returns `{chip_index: (hit_lane_base_fields, nonce)}`."""
+    base = hashlib.sha256(prefix[:64])
+    tail16 = prefix[64:]
+    sha256 = hashlib.sha256
+    pack = struct.pack
+    from_bytes = int.from_bytes
+    lane = nonce_engine.lane
+    swap32 = nonce_engine._swap32
+    out: Dict[int, Tuple[int, int]] = {}
+    for i, order, count in lanes:
+        # Bound each lane's walk to its 2^17 free-bit space.
+        for base_fields in order:
+            hit = None
+            for k in range(min(count, nonce_engine.LANE_FREE_MASK + 1)):
+                nonce = swap32(lane(base_fields, k))
+                inner = base.copy()
+                inner.update(tail16 + pack("<I", nonce))
+                if from_bytes(sha256(inner.digest()).digest(), "little") <= target:
+                    hit = nonce
+                    break
+            if hit is not None:
+                out[i] = (base_fields, hit)
+                break
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -435,6 +1005,313 @@ def route_command(chain: SimChain, frame: wire.CmdFrame) -> List[bytes]:
 # ---------------------------------------------------------------------------
 # TCP server (one chain per port)
 # ---------------------------------------------------------------------------
+
+
+def run_chain_session(
+    chain: "SimChain",
+    conn: socket.socket,
+    stop: threading.Event,
+    rx_counter: "Optional[List[int]]" = None,
+    tx_counter: "Optional[List[int]]" = None,
+    drain_rate: float = 0.0,
+) -> None:
+    """Serve one connected chain client against `chain` (shared session loop).
+
+    D2 (wave 4): extracted from ChainServer._session so a BRIDGE connection
+    (QEMU chardev socket for the twin's ttyPS1 chain UART) runs the exact same
+    frame parse/route/dispatch loop the listening server uses. rx/tx counters
+    are 1-element lists the caller can read (mutable-box pattern; keeps the
+    helper stdlib-typing simple).
+
+    F9 (wave 6d) scheduling, semantics preserved:
+      - parse ALL frames from the recv buffer first; commands route inline
+        (they are cheap register reads/writes), works are collected.
+      - exact-duplicate work frames are dropped (bounded dedupe ring) — a
+        re-scan of an identical window can only return an identical nonce,
+        which the daemon's SeenShareSet drops anyway.
+      - works are searched NEWEST-FIRST, and any work whose job id has since
+        received >= STALE_AFTER_NEWER newer dispatches is SKIPPED: the daemon
+        keeps a 32-deep work history per id (DEFAULT_WORK_HISTORY_PER_ID) and
+        validates nonces newest-first against it, so such a work is provably
+        dead — searching it can never yield an accepted share.  This is what
+        keeps a work flood (the daemon pushes ~38 distinct works/s at the
+        twin) from building a FIFO backlog of worthless scans.  Unsearched
+        still-live works CARRY OVER to the next loop: the policy is
+        self-balancing — whatever the search capacity, it is always spent on
+        the newest (longest-lived) works first and the rest age out and are
+        skipped rather than backing up the socket.
+      - searching runs in TIME-BUDGETED SLICES (SEARCH_SLICE_S) between
+        receives, so the socket keeps being drained (and the staleness clock
+        keeps advancing) even while a large batch is being searched — the
+        QEMU chardev writer never sees more than a slice of backlog.
+      - the per-work search runs OUTSIDE the chain lock (dispatch_job locks
+        internally only for state snapshot/update), so commands, physics and
+        status never queue behind hashing.
+    """
+    buf = bytearray()
+    # H1 golden path (wave 7, C7-F1 both legs):
+    #   leg (b) — receive-time staleness clock.  The peeker walks the SAME
+    #   buffer ahead of parse with identical framing rules, classifying every
+    #   complete job frame (bad/dup/new) and advancing the per-id work
+    #   sequence at RECEIVE time, so under parse pacing the stale-skip still
+    #   measures the daemon's real dispatch state (r9e: a parse-advanced
+    #   clock lagged 535 works behind an in-bridge byte backlog).
+    #   leg (a) — the r9e kernel-drained regime.  RECEIVES stay uncapped
+    #   (the chardev pipe drains; the daemon is never TCP-backpressured, so
+    #   the r9f DevmemUart TX wedge cannot trigger), while job-frame PARSE is
+    #   optionally paced (chain.parse_rate, 0 = legacy uncapped) and the
+    #   unparsed backlog is bounded by dropping the OLDEST complete job
+    #   frames (chain.peek_backlog_frames) — provably dead daemon-side once
+    #   the receive-time clock has passed them, so dropping loses nothing.
+    peek = _WorkPeeker(chain)
+    parse_rate = float(getattr(chain, "parse_rate", 0.0) or 0.0)
+    parse_burst = max(1.0, parse_rate * 0.5) if parse_rate > 0 else 0.0
+    parse_bucket = parse_burst
+    backlog_frames = int(getattr(chain, "peek_backlog_frames", 0) or 0)
+    nonce_log = getattr(chain, "nonce_log", None)
+    recent = peek.recent  # dedupe ring owned by the peeker (see class doc)
+    # carryover queue of (seq, fields, rx_monotonic), OLDEST-FIRST; searched
+    # from the right
+    pending: List[Tuple[int, wire.JobFields, float]] = []
+    # prev_block_hash of the newest work seen (clean-job epoch marker)
+    epoch_marker: Optional[bytes] = None
+    # F9 receive pacing (r9f): optional token bucket capping how many BYTES
+    # are READ from the socket per second (0 = uncapped).  Together with a
+    # small SO_RCVBUF this creates REAL TCP backpressure with a SHALLOW
+    # backlog: the daemon's DevmemUart writer self-throttles (F1 measured
+    # the tolerance), which unblocks the QEMU chardev host->guest RX path a
+    # full-rate flood starves for MINUTES (r9d: a nonce frame sent at work
+    # #49,581 was read by the daemon ~520 s later).  Parsing everything that
+    # WAS received (r9e lesson: pacing the PARSE only leaves the staleness
+    # clock lagging behind an in-bridge byte backlog — the twin then works
+    # provably-evicted works).  Pure scheduling: search semantics unchanged.
+    # NOT used by the H1 golden path (receive stays uncapped there).
+    bucket = 0.0
+    bucket_cap = 65536.0
+    if drain_rate and drain_rate > 0:
+        # bytes budget: drain_rate job frames/s, ~88 B/frame with headroom
+        bucket_cap = max(drain_rate * 88 * 0.5, 4096.0)
+    last_refill = time.monotonic()
+    # H1 RX probe (r10b lesson): the daemon counts EVERY complete AA 55-led
+    # 11-byte frame in total_rx_frames BEFORE parsing and silently skips
+    # frames whose flags bit7 is 0 (s19j_hybrid_mining.rs: 'not a job-
+    # response frame').  A flags=0 probe frame therefore ticks the daemon's
+    # RX counter with ZERO side effects (no nonce, no crc_error, no share
+    # path) — a continuous, disclosed RX-health signal that detects an
+    # r10b-class starved QEMU instance in ~1 min instead of ~20.
+    rx_probe_every = float(getattr(chain, "rx_probe_every", 0.0) or 0.0)
+    rx_probe_next = (time.monotonic() + 15.0) if rx_probe_every else None
+    RX_PROBE_FRAME = bytes([0xAA, 0x55]) + bytes(9)  # flags = 0x00
+    while not stop.is_set():
+        # short receive timeout while work is queued or bytes are backloged:
+        # the search slice must keep running even when the peer is quiet
+        now = time.monotonic()
+        if drain_rate and drain_rate > 0:
+            bucket = min(bucket_cap, bucket + (now - last_refill) * drain_rate * 88.0)
+        if parse_rate > 0:
+            parse_bucket = min(
+                parse_burst, parse_bucket + (now - last_refill) * parse_rate
+            )
+        last_refill = now
+        if rx_probe_next is not None and now >= rx_probe_next:
+            try:
+                conn.sendall(RX_PROBE_FRAME)
+                chain.scan_stats["rx_probes"] = (
+                    chain.scan_stats.get("rx_probes", 0) + 1
+                )
+            except OSError:
+                return
+            rx_probe_next = now + rx_probe_every
+        conn.settimeout(0.2 if (pending or buf) else 30.0)
+        chunk = None
+        if not (drain_rate and drain_rate > 0 and bucket < 512.0):
+            try:
+                want = 65536
+                if drain_rate and drain_rate > 0:
+                    want = min(65536, int(bucket))
+                chunk = conn.recv(want)
+            except socket.timeout:
+                chunk = None  # quiet interval: fall through to the search slice
+            except OSError:
+                return
+        if chunk == b"":
+            return  # peer closed the connection
+        if chunk is not None:
+            if drain_rate and drain_rate > 0:
+                bucket -= len(chunk)
+            if rx_counter is not None:
+                rx_counter[0] += len(chunk)
+            buf.extend(chunk)
+            # leg (b): advance the staleness clock at RECEIVE time, then
+            # (leg a) bound the unparsed backlog under pacing
+            peek.feed(buf)
+            if backlog_frames:
+                peek.trim(buf, backlog_frames)
+        out = bytearray()
+        batch = 0
+        parse_throttled = False
+        while buf:
+            if buf[:2] == wire.CMD_PREAMBLE:
+                size = wire.frame_size_hint(bytes(buf[:8]))
+                if size is None or len(buf) < size:
+                    break  # incomplete frame; wait for more bytes
+                is_job = bool(buf[2] & wire.TYPE_JOB)
+                if is_job and parse_rate > 0 and parse_bucket < 1.0:
+                    # leg (a): parse budget spent — leave this and everything
+                    # after it for a later iteration (receives keep flowing)
+                    parse_throttled = True
+                    break
+                nbytes = size
+                frame = bytes(buf[:size])
+                del buf[:size]
+                peek.note_deleted(nbytes)
+                if is_job:
+                    if parse_rate > 0:
+                        parse_bucket -= 1.0
+                    entry = peek.pop()
+                    kind, entry_id, entry_seq, rx_ts = entry
+                    try:
+                        fields = wire.parse_job_frame(frame)
+                    except wire.ProtocolError:
+                        continue  # drop malformed job frames (peek: kind=="bad")
+                    if kind == "dup":
+                        # byte-identical re-send: the same work; never
+                        # searched (a re-scan could only re-return the same
+                        # nonce, which the daemon's SeenShareSet drops)
+                        chain.scan_stats["jobs_deduped"] += 1
+                        continue
+                    if kind != "new" or entry_id != fields.job_id or entry_seq is None:
+                        # peek/parse desync (not expected): degrade this one
+                        # work to the legacy parse-time clock
+                        with chain.lock:
+                            seq = chain.note_work(fields.job_id)
+                        rx_ts = time.monotonic()
+                    else:
+                        seq = entry_seq
+                        chain.scan_stats["jobs_seen"] += 1
+                    # F9 flush-epoch rule (mirrors the daemon's OWN history
+                    # flush, s19j_hybrid_mining "NEW BLOCK - flushing serial
+                    # work history"): a work whose prev_block_hash differs
+                    # from the newest seen marks a clean-job boundary; the
+                    # daemon cleared its history then, so every QUEUED work
+                    # of the old epoch is provably dead — drop them instead
+                    # of searching them (r9b nonce #1 died exactly this way:
+                    # returned 1.9 s after a flush it could not see).
+                    if (
+                        epoch_marker is not None
+                        and fields.prev_block_hash != epoch_marker
+                    ):
+                        keep = [
+                            w for w in pending
+                            if w[1].prev_block_hash == fields.prev_block_hash
+                        ]
+                        dropped_flush = len(pending) - len(keep)
+                        if dropped_flush:
+                            chain.scan_stats["jobs_dropped_flush"] += (
+                                dropped_flush
+                            )
+                            pending[:] = keep
+                    epoch_marker = fields.prev_block_hash
+                    pending.append((seq, fields, rx_ts))
+                    batch += 1
+                else:
+                    try:
+                        cmd = wire.parse_cmd_frame(frame)
+                    except wire.ProtocolError:
+                        continue  # drop CRC-bad frames (resync by size)
+                    chain.scan_stats["frames_cmd"] += 1
+                    with chain.lock:
+                        try:
+                            responses = route_command(chain, cmd)
+                        except wire.ProtocolError:
+                            responses = []
+                    out.extend(b"".join(responses))
+            elif buf[0] == 0x00:
+                # inter-frame UART idle padding — skip
+                del buf[:1]
+                peek.note_deleted(1)
+            elif buf[0] == 0x55 and len(buf) == 1:
+                # D2 seam fix: a lone 0x55 is a preamble CANDIDATE whose 0xAA
+                # partner may still be in flight (QEMU chardev UART trickle
+                # delivers one byte per chunk). WAIT for it instead of
+                # discarding — the old resync path ate the first byte of every
+                # frame that straddled a chunk boundary.
+                break
+            else:
+                # resync: scan to next preamble
+                idx = bytes(buf).find(wire.CMD_PREAMBLE)
+                cut = idx if idx > 0 else 1
+                del buf[:cut]
+                peek.note_deleted(cut)
+        if batch > chain.scan_stats["max_pending_batch"]:
+            chain.scan_stats["max_pending_batch"] = batch
+        # search newest-first in a time-budgeted slice, skipping works the
+        # daemon has provably evicted (the staleness clock is RECEIVE-time —
+        # leg b); carry the rest into the next loop
+        slice_deadline = time.monotonic() + SEARCH_SLICE_S
+        while pending:
+            seq, fields, rx_ts = pending.pop()  # newest (arrival order = oldest first)
+            if chain.work_is_stale(fields.job_id, seq):
+                chain.scan_stats["jobs_skipped_stale"] += 1
+                continue
+            responses = chain.dispatch_job(fields)
+            if responses:
+                out.extend(b"".join(responses))
+                if nonce_log is not None:
+                    age_s = time.monotonic() - rx_ts
+                    try:
+                        nonces = [
+                            f"0x{wire.parse_nonce_response(r).nonce:08X}"
+                            for r in responses
+                        ]
+                    except wire.ProtocolError:
+                        nonces = ["?" for _ in responses]
+                    nonce_log.write(
+                        f"SENT {datetime.now(timezone.utc).isoformat()} "
+                        f"nonce={','.join(nonces)} job_id={fields.job_id} "
+                        f"seq={seq} age_s={age_s:.3f} "
+                        f"frames={b''.join(responses).hex()}\n"
+                    )
+                    nonce_log.flush()
+                # a hit must go out while its work is still daemon-live:
+                # flush immediately, not at slice end
+                try:
+                    conn.sendall(bytes(out))
+                    if tx_counter is not None:
+                        tx_counter[0] += len(out)
+                    out = bytearray()
+                except OSError:
+                    return
+            if time.monotonic() >= slice_deadline:
+                break
+        if parse_throttled and not pending:
+            # nothing searchable and parse is budget-limited: yield briefly
+            # so the session thread cannot spin on a flooded socket
+            time.sleep(0.02)
+        # opportunistically prune provably-stale works off the old end so the
+        # carryover cannot grow without bound (24 x ~32 live ids is the
+        # steady-state bound; this is its backstop)
+        drop = 0
+        while pending and chain.work_is_stale(pending[0][1].job_id, pending[0][0]):
+            pending.pop(0)
+            drop += 1
+        if drop:
+            chain.scan_stats["jobs_skipped_stale"] += drop
+        if len(pending) > PENDING_CAP:
+            # backstop only (not reachable at measured daemon rates): the
+            # oldest slice of the queue is dropped so memory stays bounded
+            n_drop = len(pending) - PENDING_CAP
+            del pending[:n_drop]
+            chain.scan_stats["jobs_dropped_backlog"] = (
+                chain.scan_stats.get("jobs_dropped_backlog", 0) + n_drop
+            )
+        if out:
+            try:
+                conn.sendall(bytes(out))
+                if tx_counter is not None:
+                    tx_counter[0] += len(out)
+            except OSError:
+                return
 
 
 class ChainServer:
@@ -513,59 +1390,13 @@ class ChainServer:
                 self._session(conn)
 
     def _session(self, conn: socket.socket) -> None:
-        conn.settimeout(30.0)
-        buf = bytearray()
-        while not self._stop.is_set():
-            try:
-                chunk = conn.recv(4096)
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            if not chunk:
-                return
-            self.rx_bytes += len(chunk)
-            buf.extend(chunk)
-            out = bytearray()
-            while buf:
-                if buf[:2] == wire.CMD_PREAMBLE:
-                    size = wire.frame_size_hint(bytes(buf[:8]))
-                    if size is None or len(buf) < size:
-                        break  # incomplete frame; wait for more bytes
-                    frame = bytes(buf[:size])
-                    del buf[:size]
-                    if frame[2] & wire.TYPE_JOB:
-                        try:
-                            fields = wire.parse_job_frame(frame)
-                        except wire.ProtocolError:
-                            continue  # drop malformed job frames
-                        with self.chain.lock:
-                            responses = self.chain.dispatch_job(fields)
-                        out.extend(b"".join(responses))
-                    else:
-                        try:
-                            cmd = wire.parse_cmd_frame(frame)
-                        except wire.ProtocolError:
-                            continue  # drop CRC-bad frames (resync by size)
-                        with self.chain.lock:
-                            try:
-                                responses = route_command(self.chain, cmd)
-                            except wire.ProtocolError:
-                                responses = []
-                        out.extend(b"".join(responses))
-                elif buf[0] == 0x00:
-                    # inter-frame UART idle padding — skip
-                    del buf[:1]
-                else:
-                    # resync: scan to next preamble
-                    idx = bytes(buf).find(wire.CMD_PREAMBLE)
-                    del buf[: idx if idx > 0 else 1]
-            if out:
-                try:
-                    conn.sendall(bytes(out))
-                    self.tx_bytes += len(out)
-                except OSError:
-                    return
+        run_chain_session(
+            self.chain, conn, self._stop,
+            rx_counter := [0], tx_counter := [0],
+            drain_rate=getattr(self.chain, "drain_rate", 0.0),
+        )
+        self.rx_bytes += rx_counter[0]
+        self.tx_bytes += tx_counter[0]
 
     # -- context manager ----------------------------------------------------
 
@@ -575,6 +1406,124 @@ class ChainServer:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+# ---------------------------------------------------------------------------
+# Bridge mode (D2 twin seam): connect out to a QEMU chardev socket
+# ---------------------------------------------------------------------------
+
+
+class _TeeSocket:
+    """Socket wrapper that hex-logs every recv/send chunk (wire evidence)."""
+
+    def __init__(self, sock: socket.socket, log: Optional[TextIO]) -> None:
+        self._sock = sock
+        self._log = log
+        self.rx_bytes = 0
+        self.tx_bytes = 0
+
+    def recv(self, n: int) -> bytes:
+        data = self._sock.recv(n)
+        if data and self._log is not None:
+            self._log.write(f">>> guest->chain ({len(data)}B) {data.hex()}\n")
+            self._log.flush()
+        self.rx_bytes += len(data)
+        return data
+
+    def sendall(self, data: bytes) -> None:
+        if self._log is not None:
+            self._log.write(f"<<< chain->guest ({len(data)}B) {data.hex()}\n")
+            self._log.flush()
+        self._sock.sendall(data)
+        self.tx_bytes += len(data)
+
+    def settimeout(self, t: float) -> None:
+        self._sock.settimeout(t)
+
+
+def _run_bridge(chain: SimChain, args: argparse.Namespace) -> int:
+    host, _, port_s = args.connect.rpartition(":")
+    port = int(port_s)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("bridge connects loopback only by policy")
+    wire_log = open_status_log(args.wire_log) if args.wire_log else None
+    print(
+        f"emu-twin chain BRIDGE: connecting to {host}:{port} "
+        f"({args.chips} BM1362 chips, difficulty {args.difficulty})",
+        flush=True,
+    )
+    sock = None
+    deadline = time.monotonic() + 120.0  # QEMU chardev may come up late
+    last_error: Optional[Exception] = None
+    while sock is None and time.monotonic() < deadline:
+        try:
+            sock = socket.create_connection((host, port), timeout=10)
+        except OSError as exc:
+            last_error = exc
+            time.sleep(1.0)
+    if sock is None:
+        raise ConnectionError(f"bridge could not reach {host}:{port} in 120s: {last_error}")
+    # F9 (r9f): a small receive buffer makes --drain-rate backpressure
+    # IMMEDIATE — with the default autotuned kernel buffer the daemon's work
+    # flood parks ~a minute of frames in-kernel before the writer throttles,
+    # and every one of them is dead on arrival (r9e measured 535 newer
+    # same-slot works while one sat unparsed in-bridge).
+    if args.rcvbuf:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, args.rcvbuf)
+        except OSError:
+            pass  # platform refused; pacing still bounds the read rate
+    tee = _TeeSocket(sock, wire_log)
+    stop = threading.Event()
+
+    # F9: periodic status logging in BRIDGE mode too — the listening-server
+    # path always had it, but bridge mode silently ignored --status-log, which
+    # left the Phase-A exit orchestrator polling a file that was never
+    # written (F1's early-exit poll never fired).
+    status_log = open_status_log(args.status_log) if args.status_log else None
+
+    def _status_loop() -> None:
+        last = time.monotonic()
+        while not stop.is_set():
+            time.sleep(0.5)
+            if args.print_status_interval <= 0:
+                continue
+            if time.monotonic() - last < args.print_status_interval:
+                continue
+            last = time.monotonic()
+            try:
+                line = f"status: {chain.status()}"
+            except Exception:  # pragma: no cover - status must never kill IO
+                continue
+            print(line, flush=True)
+            if status_log is not None:
+                status_log.write(line + "\n")
+                status_log.flush()
+
+    status_thread = threading.Thread(
+        target=_status_loop, name="bridge-status", daemon=True
+    )
+    status_thread.start()
+
+    counters = [0, 0]
+    try:
+        run_chain_session(
+            chain, tee, stop, counters, counters,  # type: ignore[arg-type]
+            drain_rate=args.drain_rate,
+        )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if wire_log is not None:
+            wire_log.close()
+        if status_log is not None:
+            status_log.close()
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -610,11 +1559,59 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="per-chip per-job nonce scan bound")
     parser.add_argument("--no-hw-errors", action="store_true",
                         help="disable HW-error injection")
+    parser.add_argument("--scan-workers", type=int, default=1,
+                        help="multiprocess scan workers for the nonce search "
+                        "(1 = inline single-thread search, the deterministic "
+                        "default; identical search results either way)")
+    parser.add_argument("--drain-rate", type=float, default=0.0,
+                        help="cap socket READ bytes/s at ~this many job "
+                        "frames/s (0 = uncapped).  With --rcvbuf this makes "
+                        "the daemon self-throttle its work flood, unblocking "
+                        "the QEMU chardev RX path a full-rate flood starves; "
+                        "pure scheduling (NOT used by the H1 golden path — "
+                        "it TCP-backpressures the daemon toward the r9f "
+                        "DevmemUart TX wedge)")
+    parser.add_argument("--rcvbuf", type=int, default=0,
+                        help="SO_RCVBUF for the bridge socket (0 = system "
+                        "default).  Small values (e.g. 4096) make drain-rate "
+                        "backpressure immediate")
+    parser.add_argument("--parse-rate", type=float, default=PARSE_RATE_DEFAULT,
+                        help="H1 golden-path leg (a) (r9e regime): pace the "
+                        "PARSE of job frames at this many frames/s (0 = "
+                        "uncapped legacy).  RECEIVES stay uncapped so the "
+                        "kernel/chardev pipe drains and the daemon is never "
+                        "TCP-backpressured; the staleness clock still "
+                        "advances at receive time (leg b, always on)")
+    parser.add_argument("--peek-backlog", type=int, default=PEEK_BACKLOG_FRAMES,
+                        help="bound on peeked-not-yet-parsed job frames "
+                        "before the OLDEST complete job frames are dropped "
+                        "(they are provably dead daemon-side once the "
+                        "receive-time clock passed them); 0 disables trim")
+    parser.add_argument("--rx-probe-every", type=float, default=0.0,
+                        help="send one 11-byte flags=0 probe frame every N "
+                        "seconds (0 = off).  The daemon counts it in "
+                        "total_rx_frames and silently drops it (no nonce, "
+                        "no crc_error, no share path) — a disclosed "
+                        "RX-health signal that exposes an r10b-class "
+                        "starved QEMU chardev instance in ~1 minute")
+    parser.add_argument("--nonce-log", default=None,
+                        help="bridge mode: append one wall-clock line per "
+                        "returned nonce frame (RX-latency measurement — "
+                        "correlate 'SENT' timestamps with the daemon's "
+                        "'AM2 serial nonce' log lines)")
     parser.add_argument("--print-status-interval", type=float, default=30.0,
-                        help="seconds between status prints (0 = never)")
+                        help="seconds between status prints (0 = never); "
+                        "bridge mode writes them to --status-log as well")
     parser.add_argument("--status-log", default=None,
                         help="append status lines to this file (device paths "
                         "are refused by the G-spirit guard)")
+    parser.add_argument("--connect", default=None, metavar="HOST:PORT",
+                        help="BRIDGE mode (D2 twin seam): instead of listening, "
+                        "connect OUT to an already-running QEMU chardev socket "
+                        "(the guest chain UART) and serve the chain there")
+    parser.add_argument("--wire-log", default=None,
+                        help="bridge mode: append a hex transcript of every "
+                        "chunk seen in each direction (evidence)")
     args = parser.parse_args(argv)
 
     chain = SimChain(
@@ -626,6 +1623,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_nonces_per_job=args.max_nonces,
         hw_error_injection=not args.no_hw_errors,
     )
+    chain.drain_rate = args.drain_rate  # read by both session paths
+    chain.parse_rate = args.parse_rate  # H1 leg (a): job-parse pacing
+    chain.peek_backlog_frames = args.peek_backlog  # H1 leg (a): backlog bound
+    chain.rx_probe_every = args.rx_probe_every    # H1 RX-health probe
+    if args.scan_workers > 1:
+        chain.attach_scan_pool(args.scan_workers)
+
+    nonce_log_fh = None
+    if args.connect is not None:
+        if args.nonce_log:
+            nonce_log_fh = open(_guard_path(args.nonce_log), "a",
+                                encoding="utf-8")
+            chain.nonce_log = nonce_log_fh
+        try:
+            return _run_bridge(chain, args)
+        finally:
+            chain.close_scan_pool()
+            if nonce_log_fh is not None:
+                nonce_log_fh.close()
+
     server = ChainServer(chain, host=args.host, port=args.port)
     server.start()
     print(
@@ -652,6 +1669,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pass
     finally:
         server.close()
+        chain.close_scan_pool()
         if status_log is not None:
             status_log.close()
     return 0

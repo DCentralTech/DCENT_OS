@@ -8,12 +8,13 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
+import stat
 import struct
 import sys
 import uuid
+from pathlib import Path
 
 try:
     import prepare_am2_fabric_boot as fabric
@@ -44,13 +45,19 @@ BOOT_SCRATCH_KEYS = {
     "dcent_hash_addr",
     "dcent_fpga_load_completed",
 }
+LEGACY_RECEIPT_SCHEMA = "dcentos.am2-native-ota-boot.v1"
+RECEIPT_SCHEMA = "dcentos.am2-native-ota-boot.v2"
 
 
-def native_environment(previous: int, transaction: str) -> dict[str, str]:
+def native_environment(
+    previous: int, transaction: str, *, legacy_panic_policy: bool = False
+) -> dict[str, str]:
     """Both native slots load their own exact FPGA before kernel/I2C ownership.
 
     The previous slot is attempted at most once after a failed new boot. There
     is no recursive vendor command stack and no Linux FPGA reprogramming.
+    The legacy flag reconstructs immutable v1 receipts only; every new OTA
+    authors panic=5 so a kernel panic resets into the pending-boot fallback.
     """
     if type(previous) is not int or previous not in (1, 2):
         raise ValueError("previous native firmware must be exact slot1 or slot2")
@@ -72,7 +79,8 @@ def native_environment(previous: int, transaction: str) -> dict[str, str]:
             f" && mw.l 0xF8000004 0x0000767B && run dcent_fpga_load{slot}"
             f' && setenv bootargs "console=ttyPS0,115200 noinitrd ubi.mtd={6 + slot}'
             " ubi.block=0,1 root=/dev/ubiblock0_1 ro rootfstype=squashfs rootwait"
-            f" {fabric.NAND_MTDPARTS} earlyprintk dcent.fpga_load_completed=1"
+            f" {fabric.NAND_MTDPARTS} earlyprintk"
+            f"{'' if legacy_panic_policy else ' panic=5'} dcent.fpga_load_completed=1"
             f' dcent.fpga_sha256={fabric.BITSTREAM_SHA256}"'
             f" && ubi part firmware{slot} && ubi read 0x02000000 kernel;"
             " then bootm 0x02000000; fi; false"
@@ -97,6 +105,71 @@ def native_environment(previous: int, transaction: str) -> dict[str, str]:
     return result
 
 
+def admit_recovery_entry(environment: dict[str, str]) -> None:
+    """Prove that normal NAND autoboot reaches the authenticated dispatcher.
+
+    The held .139 env has bootcmd='run $modeboot' and no saved modeboot;
+    stock U-Boot derives that variable from the boot mode at startup. A
+    persisted non-NAND override cannot be treated as that held default.
+    Do not rewrite stock bootcmd: its SD recovery path must remain available.
+    """
+    entry = environment.get("bootcmd")
+    if entry == "run nandboot":
+        return
+    if entry in ("run $modeboot", "run ${modeboot}") and environment.get(
+        "modeboot"
+    ) in (None, "nandboot"):
+        return
+    raise ValueError("native recovery bootcmd does not reach the NAND dispatcher")
+
+
+def _source_environment_candidates(before: dict[str, str], current: int):
+    if before.get("nandboot") == "run dcent_native_dispatch":
+        previous = int(before.get("dcent_native_previous", "0"))
+        for legacy in (False, True):
+            yield native_environment(
+                previous, before.get("dcent_native_transaction", ""),
+                legacy_panic_policy=legacy,
+            )
+    else:
+        expected = fabric.nand_boot_environment(
+            current, before.get("dcent_vendor_nandboot", "")
+        )
+        yield expected
+        # Exact pre-rescue producer only. Do not edit foreign bootargs or
+        # accept approximate scripts; v1 first-install images predate panic=5.
+        yield {
+            **expected,
+            "dcent_nandboot": expected["dcent_nandboot"].replace(
+                " earlyprintk panic=5 ", " earlyprintk "
+            ),
+        }
+
+
+def recovery_posture(environment: dict[str, str]) -> str:
+    """Read-only exact native recovery predicate for the fleet's one snapshot.
+
+    The native state machine is the recovery ladder for these six AM2
+    writers. Substrings, dead stock auto_recovery keys and an unreachable
+    nandboot never establish this posture. Old exact native helpers remain
+    recognizable so their next update can add the kernel panic reset policy.
+    """
+    admit_recovery_entry(environment)
+    if environment.get("nandboot") != "run dcent_native_dispatch":
+        raise ValueError("environment is not the native two-slot dispatcher")
+    selector = environment.get("firmware")
+    if selector not in ("1", "2"):
+        raise ValueError("native recovery selector is invalid")
+    if environment.get("upgrade_stage") not in (None, "0", "1") or environment.get(
+        "first_boot"
+    ) not in (None, "yes"):
+        raise ValueError("native recovery attempt flags are invalid")
+    for expected in _source_environment_candidates(environment, int(selector)):
+        if all(environment.get(key) == value for key, value in expected.items()):
+            return "native_previous_slot"
+    raise ValueError("native recovery commands differ from their canonical producer")
+
+
 def parse_environment(raw: bytes) -> dict[str, str]:
     if len(raw) > 131072 or b"\0" in raw or b"\r" in raw:
         raise ValueError("environment encoding/size differs")
@@ -112,8 +185,7 @@ def parse_environment(raw: bytes) -> dict[str, str]:
 def admitted_fabric_bytes(raw: bytes) -> bytes:
     """Accept the ratified s19j container form of the held AM2 fabric.
 
-    W8-BITSTREAM-PROVENANCE §4.2 F-2: 
-    fpga_bitstream.bit is a padded 2 MiB partition read whose first bytes
+    The held source partition is a padded 2 MiB read whose first bytes
     are a GZIP member (stored name system.bit). The admitted AM2 fabric is
     the INFLATED member; inflate the container so the admission pins the
     payload, not the container bytes. Trailing bytes after the member are
@@ -304,25 +376,78 @@ def validate_fit(raw: bytes) -> None:
         raise ValueError("FPGA FIT payload or verified hash differs")
 
 
+def read_fpga_capture(path: Path) -> bytes:
+    """Consume one private, completed full-window capture, never a raw device.
+
+    The shell's checked helper READ supplies ECC admission. This function adds
+    regular-file/extent/identity closure and retains the existing FIT contract.
+    Its caller must own the parent workspace; this is not hostile-parent
+    confinement or an independent proof of the capture's hardware origin.
+    """
+    fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink",
+              "st_size", "st_mtime_ns", "st_ctime_ns")
+    before = path.lstat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) != 0o600
+            or before.st_size != 2097152):
+        raise ValueError("private regular exact2MiB FPGA capture required")
+    def identity(status):
+        return tuple(getattr(status, key) for key in fields)
+
+    expected = identity(before)
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if identity(os.fstat(fd)) != expected:
+            raise ValueError("FPGA capture identity changed before read")
+        chunks = []
+        remaining = 2097153
+        while remaining:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if (len(data) != 2097152
+                or identity(os.fstat(fd)) != expected
+                or identity(path.lstat()) != expected):
+            raise ValueError("FPGA capture extent or identity changed during read")
+    finally:
+        os.close(fd)
+    validate_fit(data)
+    return data
+
+
 def transition(
     before: dict[str, str], current: int, transaction_id: str | None = None
 ) -> tuple[dict, bytes, bytes]:
+    return _transition(before, current, transaction_id, RECEIPT_SCHEMA)
+
+
+def _environment_script(changes: dict[str, str | None]) -> bytes:
+    return "".join(f"{key}={value or ''}\n" for key, value in sorted(changes.items())).encode()
+
+
+def _transition(
+    before: dict[str, str], current: int, transaction_id: str | None, schema: str
+) -> tuple[dict, bytes, bytes]:
+    if schema not in (LEGACY_RECEIPT_SCHEMA, RECEIPT_SCHEMA):
+        raise ValueError("native OTA receipt schema differs")
     if current not in (1, 2) or before.get("firmware") != str(current):
         raise ValueError("native source selector does not match running slot")
     if before.get("upgrade_stage") or before.get("first_boot"):
         raise ValueError("current native slot must complete its boot commit before OTA")
-    if before.get("nandboot") == "run dcent_native_dispatch":
-        previous = int(before.get("dcent_native_previous", "0"))
-        expected = native_environment(
-            previous, before.get("dcent_native_transaction", "")
-        )
-    else:
-        expected = fabric.nand_boot_environment(
-            current, before.get("dcent_vendor_nandboot", "")
-        )
-    if any(before.get(key) != value for key, value in expected.items()):
+    if schema == RECEIPT_SCHEMA:
+        admit_recovery_entry(before)
+    if not any(
+        all(before.get(key) == value for key, value in expected.items())
+        for expected in _source_environment_candidates(before, current)
+    ):
         raise ValueError("source native boot tuple differs from its canonical producer")
-    updated = native_environment(current, transaction_id or secrets.token_hex(32))
+    updated = native_environment(
+        current, transaction_id or secrets.token_hex(32),
+        legacy_panic_policy=schema == LEGACY_RECEIPT_SCHEMA,
+    )
     changed = (
         LEGACY_KEYS
         | BOOT_SCRATCH_KEYS
@@ -335,14 +460,8 @@ def transition(
         "first_boot": "yes",
         "upgrade_stage": "0",
     }
-    forward = "".join(
-        f"{key}={desired.get(key, '')}\n" for key in sorted(changed)
-    ).encode()
-    rollback = "".join(
-        f"{key}={before.get(key, '')}\n" for key in sorted(changed)
-    ).encode()
     receipt = {
-        "schema": "dcentos.am2-native-ota-boot.v1",
+        "schema": schema,
         "previous_firmware": current,
         "destination_firmware": 3 - current,
         "before": {key: before.get(key) for key in sorted(changed)},
@@ -351,12 +470,12 @@ def transition(
             key: value for key, value in before.items() if key not in changed
         },
     }
-    return receipt, forward, rollback
+    return receipt, _environment_script(receipt["after"]), _environment_script(receipt["before"])
 
 
 def validate_receipt(receipt: dict) -> None:
     """Treat retained JSON as data; regenerate every executable boot command."""
-    if receipt.get("schema") != "dcentos.am2-native-ota-boot.v1":
+    if receipt.get("schema") not in (LEGACY_RECEIPT_SCHEMA, RECEIPT_SCHEMA):
         raise ValueError("native OTA receipt schema differs")
     before = receipt.get("before", {})
     unchanged = receipt.get("unchanged", {})
@@ -374,10 +493,11 @@ def validate_receipt(receipt: dict) -> None:
     ):
         raise ValueError("invalid unchanged environment inventory")
     full = {**unchanged, **{k: v for k, v in before.items() if v is not None}}
-    canonical, _, _ = transition(
+    canonical, _, _ = _transition(
         full,
         receipt["previous_firmware"],
         receipt.get("after", {}).get("dcent_native_transaction", ""),
+        receipt["schema"],
     )
     if any(receipt.get(key) != value for key, value in canonical.items()):
         raise ValueError(
@@ -404,6 +524,39 @@ def canonical_sha256(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
         raise ValueError("a lowercase SHA256 is required")
     return value
+
+
+def hash_payload_extent(stream, size: int) -> str:
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        block = stream.read(min(remaining, 256 * 1024))
+        if not block:
+            raise ValueError("payload ended before its authenticated size")
+        digest.update(block)
+        remaining -= len(block)
+    return digest.hexdigest()
+
+
+def verify_payload_bytes(
+    path: Path, size: int, expected_sha256: str, *, volume_prefix: bool = False
+) -> None:
+    canonical_sha256(expected_sha256)
+    if size <= 0:
+        raise ValueError("authenticated payload size must be positive")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
+        metadata = os.fstat(stream.fileno())
+        regular = stat.S_ISREG(metadata.st_mode)
+        if volume_prefix:
+            if not (regular or stat.S_ISCHR(metadata.st_mode)):
+                raise ValueError("expected a UBI volume or a regular readback file")
+        elif not regular or metadata.st_size != size:
+            raise ValueError("staged payload is not a regular file of its authenticated size")
+        if hash_payload_extent(stream, size) != expected_sha256:
+            raise ValueError("payload SHA-256 differs from the authenticated manifest")
+        if not volume_prefix and os.fstat(stream.fileno()).st_size != size:
+            raise ValueError("staged payload size changed during verification")
 
 
 def validate_preparation_binding(receipt: dict) -> None:
@@ -479,7 +632,7 @@ def bind_preparation(
     return result
 
 
-def verify_committed(
+def verify_boot_outcome(
     receipt: dict,
     actual: dict[str, str],
     cmdline: str,
@@ -489,27 +642,32 @@ def verify_committed(
     expected_package_sha256: str | None = None,
     expected_source_boot_id: str | None = None,
 ) -> dict:
-    """Verify a later native boot's committed environment, never ASIC hashing."""
+    """Verify the whole saved transaction after its destination or fallback boot."""
     validate_receipt(receipt)
     canonical_uuid(boot_id)
     if "source_boot_id" not in receipt or "package_sha256" not in receipt:
         raise ValueError("receipt has no measured package/source boot binding")
     if receipt["source_boot_id"] == boot_id:
-        raise ValueError("the source boot cannot prove the new boot committed")
-    current = receipt["destination_firmware"]
+        raise ValueError("the originating boot cannot prove a later boot outcome")
+    destination = receipt["destination_firmware"]
+    previous = receipt["previous_firmware"]
+    current = previous if actual.get("firmware") == str(previous) else destination
     validate_cmdline(cmdline, current)
     if "first_boot" in actual or "upgrade_stage" in actual:
-        raise ValueError("new native boot has not cleared both commit flags")
+        raise ValueError("native boot has not cleared both trial flags")
     expected = {
         **receipt["unchanged"],
         **{k: v for k, v in receipt["after"].items() if v is not None},
     }
     for key in BOOT_SCRATCH_KEYS | {"first_boot", "upgrade_stage"}:
         expected.pop(key, None)
+    # The exact U-Boot fallback retains the new dispatcher and nonce. It changes
+    # just the selector and clears both trial flags before booting the old slot.
+    expected["firmware"] = str(current)
     observed = {k: v for k, v in actual.items() if k not in BOOT_SCRATCH_KEYS}
     if observed != expected:
         raise ValueError(
-            "committed native environment differs from the complete transaction"
+            "post-boot native environment differs from the complete transaction"
         )
     expectations = (expected_job_id, expected_package_sha256, expected_source_boot_id)
     if any(value is not None for value in expectations):
@@ -527,19 +685,48 @@ def verify_committed(
             job.get("source_boot_id"),
         ) != expectations:
             raise ValueError(
-                "committed native transaction does not belong to the expected update job"
+                "native transaction does not belong to the expected update job"
             )
-    return {
-        "schema": "dcentos.am2-native-boot-commit-observation.v1",
+    committed = current == destination
+    outcome = {
+        "schema": (
+            "dcentos.am2-native-boot-commit-observation.v1"
+            if committed else "dcentos.am2-native-boot-fallback-observation.v1"
+        ),
         "package_sha256": receipt["package_sha256"],
         "source_boot_id": receipt["source_boot_id"],
         "observed_boot_id": boot_id,
         "firmware": current,
         "native_transaction": receipt["after"]["dcent_native_transaction"],
         "job_id": receipt.get("job_binding", {}).get("job_id"),
-        "boot_environment_committed": True,
+        "boot_environment_committed": committed,
         "physical_hashing_verified": False,
     }
+    if not committed:
+        outcome["destination_firmware"] = destination
+    return outcome
+
+
+def verify_committed(
+    receipt: dict,
+    actual: dict[str, str],
+    cmdline: str,
+    boot_id: str,
+    *,
+    expected_job_id: str | None = None,
+    expected_package_sha256: str | None = None,
+    expected_source_boot_id: str | None = None,
+) -> dict:
+    """Require a verified new-slot commit for existing update consumers."""
+    outcome = verify_boot_outcome(
+        receipt, actual, cmdline, boot_id,
+        expected_job_id=expected_job_id,
+        expected_package_sha256=expected_package_sha256,
+        expected_source_boot_id=expected_source_boot_id,
+    )
+    if not outcome["boot_environment_committed"]:
+        raise ValueError("native boot returned to the previous slot")
+    return outcome
 
 
 def verify_environment(receipt: dict, actual: dict[str, str], state: str) -> None:
@@ -550,6 +737,14 @@ def verify_environment(receipt: dict, actual: dict[str, str], state: str) -> Non
     }
     if actual != expected:
         raise ValueError("complete native OTA environment differs")
+
+
+def commit_script(receipt: dict, actual: dict[str, str]) -> bytes:
+    """Rebuild the forward batch from the retained receipt and complete live readback."""
+    if not isinstance(receipt, dict):
+        raise TypeError("native OTA receipt must be an object")
+    verify_environment(receipt, actual, "before")
+    return _environment_script(receipt["after"])
 
 
 def rollback_script(receipt: dict, actual: dict[str, str], current: int) -> bytes:
@@ -587,7 +782,9 @@ def validate_cmdline(raw: str, current: int) -> None:
         ("dcent.fpga_load_completed", "1"),
         ("dcent.fpga_sha256", fabric.BITSTREAM_SHA256),
     ):
-        values = re.findall(r"(?:^|\s)" + re.escape(key) + r"=([^\s]+)", raw)
+        values = re.findall(
+            r"(?:^|\s)" + re.escape(key) + r"(?:=([^\s]*))?(?=\s|$)", raw
+        )
         if values != [expected]:
             raise ValueError(
                 "current native boot does not attest the exact FPGA/slot pair"
@@ -597,8 +794,8 @@ def validate_cmdline(raw: str, current: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    prepare = subs.add_parser("prepare")
-    for name in ("bitstream", "active-fpga", "environment", "output", "cmdline"):
+    prepare = subs.add_parser("prepare", allow_abbrev=False)
+    for name in ("bitstream", "active-fpga-capture", "environment", "output", "cmdline"):
         prepare.add_argument("--" + name, type=Path, required=True)
     prepare.add_argument("--current", type=int, choices=(1, 2), required=True)
     prepare.add_argument("--package-sha256", required=True)
@@ -606,6 +803,9 @@ def main() -> None:
     verify.add_argument("--receipt", type=Path, required=True)
     verify.add_argument("--environment", type=Path, required=True)
     verify.add_argument("--state", choices=("before", "after"), required=True)
+    commit = subs.add_parser("commit-script", allow_abbrev=False)
+    for name in ("receipt", "environment", "output"):
+        commit.add_argument("--" + name, type=Path, required=True)
     committed = subs.add_parser("verify-committed")
     for name in ("receipt", "environment"):
         committed.add_argument("--" + name, type=Path, required=True)
@@ -621,15 +821,34 @@ def main() -> None:
         committed.add_argument("--" + name)
     payload = subs.add_parser("verify-payload")
     payload.add_argument("bitstream", type=Path)
-    rollback = subs.add_parser("rollback-script")
-    for name in ("receipt", "environment", "previous-fpga", "cmdline", "output"):
+    payload_bytes = subs.add_parser("verify-payload-bytes", allow_abbrev=False)
+    payload_bytes.add_argument("path", type=Path)
+    payload_bytes.add_argument("--size", type=int, required=True)
+    payload_bytes.add_argument("--sha256", required=True)
+    payload_bytes.add_argument("--volume-prefix", action="store_true")
+    rollback = subs.add_parser("rollback-script", allow_abbrev=False)
+    for name in ("receipt", "environment", "previous-fpga-capture", "cmdline", "output"):
         rollback.add_argument("--" + name, type=Path, required=True)
     rollback.add_argument("--current", type=int, choices=(1, 2), required=True)
     previous_slot = subs.add_parser("previous-slot")
     previous_slot.add_argument("--receipt", type=Path, required=True)
     running_slot = subs.add_parser("running-slot")
     running_slot.add_argument("--cmdline", type=Path, required=True)
+    posture = subs.add_parser("recovery-posture", allow_abbrev=False)
+    posture.add_argument("--environment", type=Path, required=True)
+    admission = subs.add_parser("admit-source", allow_abbrev=False)
+    admission.add_argument("--environment", type=Path, required=True)
+    admission.add_argument("--current", type=int, choices=(1, 2), required=True)
     args = parser.parse_args()
+    if args.command == "recovery-posture":
+        raw = (sys.stdin.buffer.read(131073) if str(args.environment) == "-"
+               else args.environment.read_bytes())
+        print(recovery_posture(parse_environment(raw)))
+        return
+    if args.command == "admit-source":
+        transition(parse_environment(args.environment.read_bytes()), args.current)
+        print("Native AM2 recovery admitted: previous-slot fallback with panic=5")
+        return
     if args.command == "previous-slot":
         receipt = json.loads(args.receipt.read_text())
         validate_receipt(receipt)
@@ -647,12 +866,30 @@ def main() -> None:
     if args.command == "verify-payload":
         fit_from_raw(args.bitstream.read_bytes())
         return
+    if args.command == "verify-payload-bytes":
+        try:
+            verify_payload_bytes(
+                args.path, args.size, args.sha256, volume_prefix=args.volume_prefix
+            )
+        except (OSError, ValueError) as error:
+            payload_bytes.exit(1, f"AM2 payload verification: {error}\n")
+        return
     if args.command == "verify-environment":
         verify_environment(
             json.loads(args.receipt.read_text()),
             parse_environment(args.environment.read_bytes()),
             args.state,
         )
+        return
+    if args.command == "commit-script":
+        try:
+            receipt = json.loads(args.receipt.read_bytes())
+            actual = parse_environment(args.environment.read_bytes())
+            body = commit_script(receipt, actual)
+            with args.output.open("xb") as handle:
+                handle.write(body)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            commit.exit(1, f"AM2 commit preparation: {error}\n")
         return
     if args.command == "verify-committed":
         observed = verify_committed(
@@ -669,9 +906,7 @@ def main() -> None:
     if args.command == "rollback-script":
         receipt = json.loads(args.receipt.read_text())
         validate_cmdline(args.cmdline.read_text(), args.current)
-        with args.previous_fpga.open("rb") as handle:
-            previous = handle.read(2097153)
-        validate_fit(previous)
+        previous = read_fpga_capture(args.previous_fpga_capture)
         if hashlib.sha256(previous).hexdigest() != receipt.get("active_fpga_sha256"):
             raise ValueError(
                 "previous native FPGA partition changed since OTA preparation"
@@ -682,9 +917,7 @@ def main() -> None:
         with args.output.open("xb") as handle:
             handle.write(result)
         return
-    with args.active_fpga.open("rb") as handle:
-        active = handle.read(2097153)
-    validate_fit(active)
+    active = read_fpga_capture(args.active_fpga_capture)
     validate_cmdline(args.cmdline.read_text(), args.current)
     incoming = fit_from_raw(args.bitstream.read_bytes())
     before = parse_environment(args.environment.read_bytes())

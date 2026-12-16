@@ -256,9 +256,6 @@ TOLERATED_ORPHANS = {
         "2026-08-03: dspic/mod.rs:3361; cancellable cold-boot variant, zero "
         "callers. Energization-shaped -- never wire without its own review."
     ),
-    "PicVariant::is_framed": (
-        "2026-08-03: dspic/mod.rs:4970; predicate with zero callers."
-    ),
     "Pic0x89EndpointSession::into_controller": (
         "2026-08-03: dspic/mod.rs:5195; conversion into the orphaned raw "
         "Pic0x89 wrapper (see its row); zero callers."
@@ -316,6 +313,30 @@ TOLERATED_ORPHANS = {
         "safety-envelope change, not a lint fix. Do NOT delete: the REST "
         "truth-contract comment cites it by name."
     ),
+    # --  / B10 (2026-10-08, superiority wave 8 J6): the three
+    #    /R1 tier-2 cooling-switch rows (CoolingSwitchConfig /
+    #    CoolingSwitchTick / CoolingSwitchArbiter) were DELETED in the same
+    #    change that wired the daemon.rs cooling leg, per this gate's own
+    #    law. The daemon now constructs all three in production: the config
+    #    is built from the VALIDATED [autotune] keys (auto_profile_switch
+    #    gate + preset nominal slug + max/dwell clamps) inside
+    #    run_lifecycle's thermal captures; the arbiter is constructed in the
+    #    thermal task (rehydrated oscillation budget, C8-F10 budget-only
+    #    record); the tick is fed beside the ATM dispatch (thermal class +
+    #    hydro band folded from the same supervisor actions via
+    #    daemon.rs cooling_switch_summary; medium re-derived every tick from
+    #    the live [thermal.immersion] decision). Switch actions clear the
+    #    AtmStep ceiling slot; medium actions dispatch the existing
+    #    AutoTunerCommand::CoolingMediumChanged (selfcal cold recal).
+    #    DEFAULT-OFF byte identity preserved: auto_profile_switch=false
+    #    (the default) => no arbiter construction, zero ticks, zero store
+    #    writes, zero commands (pinned by
+    #    cooling_switch::tests::default_off_emits_nothing_and_derives_air_
+    #    managed). Honest remainder recorded in wave8/j6-smalllegs.md: the
+    #    [thermal.cooling_switch] serde embedding (thermal-side config
+    #    surface) and a slug-keyed ApplySiliconProfile runtime dispatch do
+    #    NOT exist as-built; they are config-surface / registry work owned
+    #    outside the daemon leg.
     # -- genuine orphans: visible debt, adjudicated, NOT silently deleted ---
     "ThermalError": (
         "2026-08-07: crate error enum (dcentrald-thermal/src/lib.rs:53). "
@@ -347,7 +368,7 @@ TOLERATED_ORPHANS = {
         "-- the live update() path already performs this check inline at "
         "controller.rs:564 and :672 against TEMP_STALE_TIMEOUT_S, driving "
         "fans to profile max and requesting EmergencyShutdown. The "
-        "2026-03-25 swarm review's recommendation to 'wire is_temp_stale() "
+        "2026-03-25 engineering review recommendation to 'wire is_temp_stale() "
         "into the daemon watchdog loop' is superseded by that inline net. "
         "DRIFT HAZARD, recorded not fixed: this accessor hardcodes the "
         "literal `30` while the live path uses TEMP_STALE_TIMEOUT_S (=30 "
@@ -362,19 +383,10 @@ TOLERATED_ORPHANS = {
         "(offgrid.rs:457, :498), which IS live (daemon.rs:6357). Lowest-risk "
         "row in this batch; safe to delete whenever someone touches the file."
     ),
-    "ThermalProfile::s19j_pro_industrial": (
-        "2026-08-07: profiles.rs:103; zero references anywhere. NOT an "
-        "energization gap: production never calls ANY named ThermalProfile "
-        "constructor -- daemon.rs:10498 and serial_mining.rs:8563 both build "
-        "the struct literally from TOML config, so the shipped S19j Pro "
-        "envelope comes from config, not from here. home_quiet()/hacker() "
-        "escape this gate only because tests reference them. REFERENCE-DRIFT "
-        "HAZARD, recorded not fixed: this constructor encodes a researched, "
-        "sourced envelope (target 60C / hot 80C / dangerous 90C / fan_max 80, "
-        "attributed to the Phase-1 Agent-7 probe + bosminer TEMPCTRL) and "
-        "NOTHING asserts the shipped am2-s19jpro config defaults match it. "
-        "The right fix is a config-vs-constructor pin, not deletion."
-    ),
+    # ThermalProfile::s19j_pro_industrial row deleted 2026-11-01: the T4
+    # fan-floor repair added a test reference (profiles.rs:599), wiring the
+    # constructor. The recorded reference-drift hazard (config-vs-constructor
+    # pin for the shipped am2-s19jpro envelope) remains open hardening.
     "SupervisorAction::is_hash_cut": (
         "2026-08-07: supervisor.rs:235; zero callers. Added by Round-15 A3 as "
         "the documentation sibling of is_fan_request(), which IS called by "
@@ -405,6 +417,21 @@ TOLERATED_ORPHANS = {
         "set_voltage_mv always errors. Wiring it merely to satisfy reachability "
         "would falsely imply a shipped APW8 control route; live wiring requires "
         "separate exact endpoint and electrical evidence."
+    ),
+    # -- Track-B3 AM335x operator-curtailment rail-cutoff scaffolding ------
+    "BbSleepOwner": (
+        "2026-12-15: Track-B3 BeagleBone AM335x GPIO65 sleep/curtailment owner "
+        "(dcentrald-thermal/src/bb_sleep.rs:55; parent of tuple handles "
+        "BbSleepRequest and BbSleepTrip); constructed only in "
+        "bb_operator_post.rs and am3_bb_curtailment_tests.rs tests. Intentionally "
+        "unwired from production am3_bb_mining.rs pending physical AM335x GPIO65 "
+        "bench qualification; never casually wire rail-cutoff scaffolding into prod."
+    ),
+    "BbSleepRequest::wait_for_cut": (
+        "2026-12-15: bb_sleep.rs:33; async awaiter on BbSleepRequest (child of "
+        "unwired orphan BbSleepOwner) with zero callers yet. Intentionally "
+        "dormant alongside BbSleepOwner until Track-B3 AM335x GPIO65 sleep "
+        "curtailment is bench-qualified and wired into am3_bb_mining.rs."
     ),
 }
 
@@ -652,7 +679,7 @@ class Census:
 
 def construction_re(type_name: str) -> re.Pattern:
     t = re.escape(type_name)
-    return re.compile(rf"\b{t}\s*(?:::\s*\w+|\{{)")
+    return re.compile(rf"\b{t}\s*(?:::\s*\w+|\{{|\()")
 
 
 def is_construction_shaped(sf: SourceFile, m: re.Match) -> bool:
@@ -875,11 +902,16 @@ def self_test() -> bool:
             "[package]\nname='daemon'\n", encoding="utf-8"
         )
         (hal_src / "psu_fixture.rs").write_text(
-            "pub struct WiredBackend { x: u8 }\n"
+            "pub struct WiredTupleGate(u8);\n"
+            "pub struct WiredBackend { x: u8, gate: WiredTupleGate }\n"
             "impl WiredBackend {\n"
-            "    pub fn new() -> Self { WiredBackend { x: 0 } }\n"
+            "    pub fn new() -> Self { WiredBackend { x: 0, gate: WiredTupleGate(1) } }\n"
             "    pub fn used_method(&self) {}\n"
             "    pub fn dead_method(&self) {}\n"
+            "}\n"
+            "pub struct GhostTupleSelf(u8);\n"
+            "impl GhostTupleSelf {\n"
+            "    pub fn new() -> Self { GhostTupleSelf(0) }\n"
             "}\n"
             "pub struct GhostBackend { x: u8 }\n"
             "impl GhostBackend {\n"
@@ -926,6 +958,20 @@ def self_test() -> bool:
             print(
                 "NO_ORPHAN_SELFTEST_FAILED: production-constructed WiredBackend "
                 "was wrongly flagged as an orphan",
+                file=sys.stderr,
+            )
+            return False
+        if "WiredTupleGate" not in census.live:
+            print(
+                "NO_ORPHAN_SELFTEST_FAILED: tuple-struct WiredTupleGate "
+                "constructed by live WiredBackend was wrongly flagged as an orphan",
+                file=sys.stderr,
+            )
+            return False
+        if "GhostTupleSelf" not in orphan_names:
+            print(
+                "NO_ORPHAN_SELFTEST_FAILED: self-constructed tuple-struct GhostTupleSelf "
+                "was not flagged",
                 file=sys.stderr,
             )
             return False

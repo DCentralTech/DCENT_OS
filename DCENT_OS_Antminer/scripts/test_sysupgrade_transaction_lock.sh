@@ -393,6 +393,19 @@ rmdir "$LOCK_DIR"
 
 # An unresolved workspace/resource cleanup is ambiguous for the rest of this
 # boot even when no U-Boot environment mutation was attempted.
+expect_success "owner acquires before proving completed cleanup" \
+    dcent_sysupgrade_lock_acquire "$LOCK_DIR" "$PROC_ROOT" "$BOOT_ID_PATH"
+expect_failure "only cleanup-required transactions can record completed cleanup" \
+    dcent_sysupgrade_lock_confirm_cleanup
+expect_success "owner protects the resource mutation before attach" \
+    dcent_sysupgrade_lock_require_cleanup
+mkdir -m 700 "$LOCK_DIR/ledger"
+expect_failure "completed cleanup cannot discard an existing resource ledger" \
+    dcent_sysupgrade_lock_confirm_cleanup
+rmdir "$LOCK_DIR/ledger"
+expect_success "owned cleanup can restore active after proving no resources remain" \
+    dcent_sysupgrade_lock_confirm_cleanup
+expect_success "completed cleanup releases its lock normally" dcent_sysupgrade_lock_release
 expect_success "owner acquires before publishing cleanup-required state" \
     dcent_sysupgrade_lock_acquire "$LOCK_DIR" "$PROC_ROOT" "$BOOT_ID_PATH"
 expect_success "active transaction can require manual cleanup" \

@@ -13,7 +13,8 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 # Real production identity and throwaway signing keys, shared by all posture
-# fixtures. The caller holds /tmp/dcent-heavy.lock for the small Rust compile.
+# fixtures. The caller (pre-commit hook / gate wrapper) holds this checkout's
+# per-checkout heavy lock for the small Rust compile.
 python3 "$SCRIPT_DIR/test_runtime_image_manifest.py" --fixture-dir "$TEST_ROOT/identity"
 BR2_EXTERNAL_DCENTOS_PATH="$SCRIPT_DIR/../br2_external_dcentos"
 DCENT_RELEASE_SIGNING_KEY="$TEST_ROOT/identity/test-key.pem"

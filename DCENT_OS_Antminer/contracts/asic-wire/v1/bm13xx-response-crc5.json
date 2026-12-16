@@ -17,11 +17,11 @@
     "coverage": "response payload only; exclude aa55 preamble and final CRC/flags byte",
     "trailer": "bit 7 selects job response; bits 4:0 carry response CRC; bits 6:5 are outside this contract",
     "reference": {
-      "path": "",
+      "path": "vendor-inputs/repos/zynq-io-am1-s9-braiins/design/src/ip_cores/axi_bm13xx/hdl/crc5_resp_serial.vhd",
       "lines": "24-30,93-100,111-113"
     },
     "integration_reference": {
-      "path": "",
+      "path": "vendor-inputs/repos/zynq-io-am1-s9-braiins/design/src/ip_cores/axi_bm13xx/hdl/bm13xx_core.vhd",
       "lines": "963-972,976-995,1066-1076"
     }
   },

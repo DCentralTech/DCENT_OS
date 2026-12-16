@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# First-party recovery payload for the verified CV1835 bootstrap.
+# Reports remain in volatile memory. No mining service is started.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+/run/dcentos/runtime/bin/dcent-cv-diagnostics
+printf '%s\n' 'dcent-cv-runtime: diagnostic entry ready; local console shell'
+exec /bin/sh -i

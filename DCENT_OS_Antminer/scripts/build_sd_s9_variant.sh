@@ -23,9 +23,8 @@ esac
 }
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 firmware_dir=$(dirname -- "$script_dir")
-policy="$firmware_dir/dcentrald/configs/beta/$board_target-experimental.toml"
 config="$firmware_dir/dcentrald/configs/beta/$board_target-baked-default.toml"
-for source in "$policy" "$config"; do
+for source in "$config"; do
     [ -f "$source" ] && [ ! -L "$source" ] || { echo "Missing regular beta source: $source" >&2; exit 2; }
 done
 for tool in unsquashfs mksquashfs bash python3; do

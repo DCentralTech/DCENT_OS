@@ -81,7 +81,8 @@ pub(super) trait Controls: Send + Sync {
         released: bool,
         deadline: Instant,
     ) -> Result<()>;
-    fn fans(&self, deadline: Instant) -> Result<Vec<(u8, u32)>>;
+    fn prepare_fan_sample(&self, deadline: Instant) -> Result<()>;
+    fn sample_fans(&self, deadline: Instant) -> Result<Vec<(u8, u32)>>;
     fn cut(&self, deadline: Instant) -> ClassicControlCut;
     fn close(&self, deadline: Instant) -> Result<()>;
 }
@@ -265,9 +266,14 @@ impl Controls for LiveControls {
         self.quiet()?;
         self.live(deadline)
     }
-    fn fans(&self, deadline: Instant) -> Result<Vec<(u8, u32)>> {
+    fn prepare_fan_sample(&self, deadline: Instant) -> Result<()> {
+        // A stalled PWM sysfs operation must not occupy the rail cutoff lane.
         self.live(deadline)?;
         self.quiet()?;
+        self.live(deadline)
+    }
+    fn sample_fans(&self, deadline: Instant) -> Result<Vec<(u8, u32)>> {
+        self.live(deadline)?;
         let fans = self.fan.get_per_fan_rpm();
         self.live(deadline)?;
         if !self.fan.tach_available() {
@@ -484,6 +490,9 @@ impl ClassicAmlPowerOwner {
     pub fn fence(&self) {
         self.shared.fence();
     }
+    pub fn is_fenced(&self) -> bool {
+        self.shared.terminal.load(Ordering::SeqCst)
+    }
 
     /// Stop-only crash path for this retained exact route. It bypasses PIC
     /// and PSU parser waits and attempts the independently held GPIO cutoff.
@@ -527,11 +536,8 @@ impl ClassicAmlPowerOwner {
                 c.verify(populated, false, false, deadline)
             })
             .await?;
-        let fans = self
-            .shared
-            .control(deadline, move |c| c.fans(deadline))
-            .await?;
-        validate_fans(&fans, min_rpm)?;
+        // The cold GPIO verification above also establishes checked quiet PWM.
+        self.sample_fans_at(min_rpm, deadline).await?;
         loop {
             let round = self.shared.pic.heartbeat_round_at(deadline).await?;
             if round.stable_rounds == 5 {
@@ -569,7 +575,9 @@ impl ClassicAmlPowerOwner {
     async fn thermal_at(&self, deadline: Instant) -> Result<Vec<ClassicTemperature>> {
         let mut temperatures = Vec::new();
         for chain in self.physical_chains() {
+            self.shared.live(deadline)?;
             self.shared.pic.heartbeat_round_at(deadline).await?;
+            self.shared.live(deadline)?;
             let values = self.shared.pic.temperatures_at(chain, deadline).await?;
             if values.len() != 4
                 || values.iter().enumerate().any(|(i, t)| {
@@ -592,14 +600,52 @@ impl ClassicAmlPowerOwner {
         self.shared
             .control(deadline, move |c| c.heartbeat(deadline))
             .await?;
-        let temperatures = self.thermal_at(deadline).await?;
-        let voltages = self.shared.pic.voltages_at(deadline).await?;
-        validate_voltages(&voltages, &self.physical_chains(), state.target_volts)?;
-        let fans = self
-            .shared
-            .control(deadline, move |c| c.fans(deadline))
+        self.shared
+            .control(deadline, move |c| c.prepare_fan_sample(deadline))
             .await?;
-        validate_fans(&fans, state.min_rpm)?;
+        // The tach window reads independent GPIO inputs. Finish PWM writes
+        // before starting it, and keep PIC operations in their original lane.
+        let read_boards = async {
+            let temperatures = self.thermal_at(deadline).await?;
+            self.shared.live(deadline)?;
+            let voltages = self.shared.pic.voltages_at(deadline).await?;
+            validate_voltages(&voltages, &self.physical_chains(), state.target_volts)?;
+            Ok::<_, HalError>((temperatures, voltages))
+        };
+        let read_fans = self.sample_fans_at(state.min_rpm, deadline);
+        tokio::pin!(read_boards, read_fans);
+        let (boards, fans) = tokio::select! {
+            // A PIC failure returns promptly. Any submitted tach worker is
+            // still counted and must quiesce before closeout.
+            boards = &mut read_boards => (Some(boards?), read_fans.await),
+            fans = &mut read_fans => (None, fans),
+        };
+        let fans = match fans {
+            Ok(fans) => fans,
+            Err(fault) => {
+                // Cut independently of the PIC parser. Allow a started read
+                // to reach its receipt within the original deadline; prevent
+                // further reads and work admission as soon as the fan fails.
+                self.shared.terminal.store(true, Ordering::SeqCst);
+                self.shared.controls.fence();
+                self.shared.inflight.fetch_add(1, Ordering::SeqCst);
+                let flight = ControlFlight(self.shared.inflight.clone());
+                let controls = self.shared.controls.clone();
+                let cut = tokio::task::spawn_blocking(move || {
+                    let _flight = flight;
+                    controls.cut(deadline)
+                });
+                if boards.is_none() {
+                    let _ = tokio::time::timeout_at(deadline.into(), read_boards).await;
+                }
+                let _ = tokio::time::timeout_at(deadline.into(), cut).await;
+                return Err(fault);
+            }
+        };
+        let (temperatures, voltages) = match boards {
+            Some(boards) => boards,
+            None => read_boards.await?,
+        };
         let populated = self.shared.pic.snapshot.populated;
         self.shared
             .control(deadline, move |c| c.verify(populated, true, true, deadline))
@@ -618,6 +664,14 @@ impl ClassicAmlPowerOwner {
             observed_from,
             completed_at: Instant::now(),
         })
+    }
+    async fn sample_fans_at(&self, min_rpm: u32, deadline: Instant) -> Result<Vec<(u8, u32)>> {
+        let fans = self
+            .shared
+            .control(deadline, move |c| c.sample_fans(deadline))
+            .await?;
+        validate_fans(&fans, min_rpm)?;
+        Ok(fans)
     }
     pub async fn health_at(&self, deadline: Instant) -> Result<ClassicHealth> {
         let mut attempt = PowerAttempt {
@@ -736,6 +790,287 @@ fn validate_voltages(rails: &[ClassicVoltage], chains: &[u8], target: f64) -> Re
         ))
     } else {
         Ok(())
+    }
+}
+
+/// Below this board/inlet temperature (degrees C), Amlogic PIC/NoPIC boards
+/// must begin hashing in low-frequency warmup (`<= COLD_WARMUP_MAX_FREQ_MHZ`)
+/// before ramping to their requested target frequency.
+pub const COLD_WARMUP_THRESHOLD_C: f64 = 5.0;
+/// Maximum permitted starting frequency (MHz) while board temperature is `< 5 °C`.
+pub const COLD_WARMUP_MAX_FREQ_MHZ: u16 = 125;
+/// Sensor plausibility floor/ceiling for cold-warmup gating (degrees C).
+pub const COLD_WARMUP_MIN_PLAUSIBLE_TEMP_C: f64 = -40.0;
+pub const COLD_WARMUP_MAX_PLAUSIBLE_TEMP_C: f64 = 125.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColdWarmupDecision {
+    /// Board is below `COLD_WARMUP_THRESHOLD_C`; cap clock to `<= 125 MHz`.
+    WarmupCapped {
+        capped_freq_mhz: u16,
+        coldest_temp_c: f64,
+    },
+    /// Board has reached `>= 5.0 °C`; normal frequency ramp may proceed.
+    Nominal {
+        target_freq_mhz: u16,
+        coldest_temp_c: f64,
+    },
+}
+
+/// Evaluate cold-start `< 5 °C` low-frequency (`<= 125 MHz`) warmup gating for
+/// Amlogic PIC/NoPIC boards. Rejects empty, non-finite, or implausible readings
+/// fail-closed.
+pub fn evaluate_cold_warmup(
+    board_temps_c: &[f64],
+    requested_freq_mhz: u16,
+) -> Result<ColdWarmupDecision> {
+    if board_temps_c.is_empty() || requested_freq_mhz == 0 {
+        return Err(error(
+            "cold warmup requires at least one valid board temperature and nonzero target frequency",
+        ));
+    }
+    let mut coldest = f64::INFINITY;
+    for &t in board_temps_c {
+        if !t.is_finite()
+            || !(COLD_WARMUP_MIN_PLAUSIBLE_TEMP_C..=COLD_WARMUP_MAX_PLAUSIBLE_TEMP_C).contains(&t)
+        {
+            return Err(error(
+                "implausible or non-finite board temperature during cold warmup",
+            ));
+        }
+        if t < coldest {
+            coldest = t;
+        }
+    }
+    if coldest < COLD_WARMUP_THRESHOLD_C {
+        Ok(ColdWarmupDecision::WarmupCapped {
+            capped_freq_mhz: requested_freq_mhz.min(COLD_WARMUP_MAX_FREQ_MHZ),
+            coldest_temp_c: coldest,
+        })
+    } else {
+        Ok(ColdWarmupDecision::Nominal {
+            target_freq_mhz: requested_freq_mhz,
+            coldest_temp_c: coldest,
+        })
+    }
+}
+
+/// Configuration for per-board fault isolation with exponential backoff recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardRecoveryConfig {
+    pub base_backoff_secs: u64,
+    pub max_backoff_secs: u64,
+    pub max_recovery_attempts: u32,
+}
+
+impl Default for BoardRecoveryConfig {
+    fn default() -> Self {
+        Self {
+            base_backoff_secs: 30,
+            max_backoff_secs: 900,
+            max_recovery_attempts: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardRecoveryState {
+    Healthy,
+    Isolated {
+        fault_count: u32,
+        isolated_at_secs: u64,
+        next_retry_at_secs: u64,
+        reason: String,
+    },
+    Recovering {
+        fault_count: u32,
+        started_at_secs: u64,
+    },
+    Quarantined {
+        fault_count: u32,
+        reason: String,
+    },
+}
+
+/// Per-board fault isolation coordinator for 3-chain Amlogic miners so a single
+/// degraded board enters exponential-backoff isolation/recovery without stalling
+/// healthy peer chains.
+#[derive(Debug, Clone)]
+pub struct BoardRecoveryCoordinator {
+    config: BoardRecoveryConfig,
+    boards: [BoardRecoveryState; 3],
+}
+
+impl BoardRecoveryCoordinator {
+    pub fn new(config: BoardRecoveryConfig) -> Self {
+        Self {
+            config,
+            boards: [
+                BoardRecoveryState::Healthy,
+                BoardRecoveryState::Healthy,
+                BoardRecoveryState::Healthy,
+            ],
+        }
+    }
+
+    pub fn state(&self, chain: usize) -> Option<&BoardRecoveryState> {
+        self.boards.get(chain)
+    }
+
+    /// Return all chains currently healthy and eligible to hash.
+    pub fn healthy_chains(&self) -> Vec<u8> {
+        self.boards
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| matches!(s, BoardRecoveryState::Healthy).then_some(idx as u8))
+            .collect()
+    }
+
+    /// Isolate `chain` after a fault using exponential backoff
+    /// `base_backoff_secs * 2^(fault_count - 1)` clamped to `max_backoff_secs`.
+    /// Exceeding `max_recovery_attempts` transitions the board to `Quarantined`.
+    pub fn record_fault(
+        &mut self,
+        chain: usize,
+        now_secs: u64,
+        reason: impl Into<String>,
+    ) -> Result<&BoardRecoveryState> {
+        let slot = self
+            .boards
+            .get_mut(chain)
+            .ok_or_else(|| error("board chain index out of range"))?;
+        let prev_faults = match slot {
+            BoardRecoveryState::Healthy => 0,
+            BoardRecoveryState::Isolated { fault_count, .. }
+            | BoardRecoveryState::Recovering { fault_count, .. }
+            | BoardRecoveryState::Quarantined { fault_count, .. } => *fault_count,
+        };
+        let fault_count = prev_faults.saturating_add(1);
+        let reason_str = reason.into();
+        if fault_count > self.config.max_recovery_attempts {
+            *slot = BoardRecoveryState::Quarantined {
+                fault_count,
+                reason: reason_str,
+            };
+        } else {
+            let shift = fault_count.saturating_sub(1).min(30);
+            let backoff = self
+                .config
+                .base_backoff_secs
+                .saturating_mul(1u64 << shift)
+                .min(self.config.max_backoff_secs);
+            *slot = BoardRecoveryState::Isolated {
+                fault_count,
+                isolated_at_secs: now_secs,
+                next_retry_at_secs: now_secs.saturating_add(backoff),
+                reason: reason_str,
+            };
+        }
+        Ok(slot)
+    }
+
+    /// True when `chain` is isolated and its exponential backoff window has elapsed.
+    pub fn ready_for_recovery(&self, chain: usize, now_secs: u64) -> bool {
+        matches!(
+            self.boards.get(chain),
+            Some(BoardRecoveryState::Isolated {
+                next_retry_at_secs,
+                ..
+            }) if now_secs >= *next_retry_at_secs
+        )
+    }
+
+    /// Begin bounded recovery on an isolated board whose backoff has expired.
+    pub fn begin_recovery(&mut self, chain: usize, now_secs: u64) -> Result<()> {
+        let slot = self
+            .boards
+            .get_mut(chain)
+            .ok_or_else(|| error("board chain index out of range"))?;
+        match slot {
+            BoardRecoveryState::Isolated {
+                fault_count,
+                next_retry_at_secs,
+                ..
+            } if now_secs >= *next_retry_at_secs => {
+                let count = *fault_count;
+                *slot = BoardRecoveryState::Recovering {
+                    fault_count: count,
+                    started_at_secs: now_secs,
+                };
+                Ok(())
+            }
+            _ => Err(error("board recovery disabled or in backoff")),
+        }
+    }
+
+    /// Mark a recovering board healthy again (resets consecutive fault count).
+    pub fn mark_recovered(&mut self, chain: usize) -> Result<()> {
+        let slot = self
+            .boards
+            .get_mut(chain)
+            .ok_or_else(|| error("board chain index out of range"))?;
+        if matches!(slot, BoardRecoveryState::Recovering { .. }) {
+            *slot = BoardRecoveryState::Healthy;
+            Ok(())
+        } else {
+            Err(error("board is not in recovering state"))
+        }
+    }
+
+    /// Explicit operator reset clears a quarantined or isolated board.
+    pub fn operator_reset(&mut self, chain: usize) -> Result<()> {
+        let slot = self
+            .boards
+            .get_mut(chain)
+            .ok_or_else(|| error("board chain index out of range"))?;
+        *slot = BoardRecoveryState::Healthy;
+        Ok(())
+    }
+}
+
+/// Default sysfs attribute exported by the optional `dcent_axg_tach` Amlogic
+/// A113D kernel IRQ fan tachometer module.
+pub const AXG_IRQ_TACH_SYSFS_PATH: &str = "/sys/class/misc/dcent_axg_tach/rpm";
+/// Maximum plausible Antminer fan RPM accepted from the IRQ tach driver.
+pub const AXG_IRQ_TACH_MAX_PLAUSIBLE_RPM: u32 = 15_000;
+
+/// Parse a 4-fan whitespace- or comma-separated RPM snapshot emitted by the
+/// optional `dcent_axg_tach` kernel IRQ tach driver (e.g. `"4200 4180 4210 4195"`).
+///
+/// Enforces exact 4-slot coverage and `[0, AXG_IRQ_TACH_MAX_PLAUSIBLE_RPM]` bounds.
+/// Zero RPM is preserved explicitly so zero-tach dominance in safety gating can
+/// never be masked by stale or missing slots.
+pub fn parse_axg_irq_tach_sysfs(raw: &str) -> Result<Vec<(u8, u32)>> {
+    let tokens: Vec<&str> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.len() != 4 {
+        return Err(error(
+            "dcent_axg_tach snapshot requires exactly four fan RPM readings",
+        ));
+    }
+    let mut out = Vec::with_capacity(4);
+    for (idx, tok) in tokens.iter().enumerate() {
+        let rpm: u32 = tok
+            .parse()
+            .map_err(|_| error("dcent_axg_tach snapshot contains non-numeric RPM"))?;
+        if rpm > AXG_IRQ_TACH_MAX_PLAUSIBLE_RPM {
+            return Err(error("dcent_axg_tach RPM reading exceeds plausible ceiling"));
+        }
+        out.push((idx as u8, rpm));
+    }
+    Ok(out)
+}
+
+/// Read the optional `dcent_axg_tach` sysfs endpoint when present.
+/// Returns `Ok(None)` when the kernel module is not loaded so callers fall back
+/// cleanly to userspace GPIO tach sampling without treating absence as a fault.
+pub fn try_read_axg_irq_tach_at(path: &std::path::Path) -> Result<Option<Vec<(u8, u32)>>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_axg_irq_tach_sysfs(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(error(format!("dcent_axg_tach read error: {e}"))),
     }
 }
 

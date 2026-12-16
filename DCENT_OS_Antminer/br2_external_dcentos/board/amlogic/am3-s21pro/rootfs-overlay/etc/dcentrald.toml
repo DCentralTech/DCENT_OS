@@ -3,7 +3,7 @@
 # the retained AML GPIO APW17/c1 owner; factory PIC presence does not imply
 # a PIC-managed AML software route. Exact board names A3HB70601/70602, 65 chips/chain.
 # Physical slots 1/2/3 bind ttyS3/ttyS2/ttyS1 after fresh board/population checks.
-# Configure a pool and select Start Mining; the image boots idle.
+# The image waits for your pool and worker before starting mining.
 
 [general]
 hostname = "dcent-s21pro"
@@ -16,7 +16,7 @@ password = "x"
 protocol = "sv1"
 
 [mining]
-enabled = false
+enabled = true
 model = "s21pro"
 # BM1370 sweet-spot cold-boot defaults (bm1370.rs Step -2). The autotuner ramps
 # toward nameplate (Step 0: 525 MHz / 13.8 V / 234 TH/s) when opted in.
@@ -87,7 +87,7 @@ enabled = true
 active = "standard"
 
 [autotuner]
-# Autotune is ON by default (operator decision 2026-09-01). Safety contract:
+# Autotune ships off by default (D19). Safety contract:
 # the tuner REFUSES to tune blind - every frequency/voltage step validates
 # against the variant BoardDesc cut-ladder + published envelope BEFORE
 # execution; variants with unknown/missing envelope datums surface
@@ -95,7 +95,7 @@ active = "standard"
 # profile until health + fans + temp-in-envelope (+ ExperimentalOptIn
 # operator ack) pass. Voltage autotune on am2 stays behind the
 # DCENT_AM2_VOLTAGE_AUTOTUNE live-safety fence.
-enabled = true
+enabled = false
 min_freq_mhz = 400
 max_freq_mhz = 585
 

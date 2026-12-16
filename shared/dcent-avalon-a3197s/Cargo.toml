@@ -1,0 +1,45 @@
+[package]
+name = "dcent-avalon-a3197s"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+description = "Clean-room native driver skeleton for the Canaan A3197S ASIC (Avalon Nano 3S / Avalon Q). Spec-shaped per PLAN-B; every value the TNA RE report withheld or that is single-source/unverified is a loud BENCH_CONFIRM placeholder that fails closed until bench-recovered and proven by pool-accepted shares."
+repository = "https://github.com/d-central"
+
+# Standalone workspace root: this crate sits BESIDE dcent-avalon-proto and is
+# host-testable on its own (`cargo test` here). It path-depends on crates that
+# live in other workspaces (dcentos-esp), which Cargo treats as plain packages.
+[workspace]
+
+[dependencies]
+thiserror = "2"
+tracing = "0.1"
+# Blob-drift guard for the 943-frame replay transcription (lane A3197S-R35,
+# plan PR-3): `replay::blob_sha256` re-hashes the table-reconstructed blob
+# against the sha pinned in tna_evidence, so the transcription can never
+# silently drift from the held artifact. Same 0.10 family the stratum stack
+# already pins.
+sha2 = "0.10"
+
+# TermiosBus — the Linux-native uart3 transport (engine lane, plan
+# NANO3S-UART3-BRINGUP §2.2). Linux-only; the crate stays host-testable
+# everywhere else.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.190"
+
+# The AsicDriver trait + MiningJob / AsicResult / AsicError / RegisterData /
+# AsicModel. `asic-avalon` exposes AsicModel::Avalon so the native driver reports
+# the same identity the shared dcentaxe-mining::MiningDispatcher already knows.
+dcentaxe-asic = { path = "../../DCENT_OS_ESP/dcentaxe-asic", features = ["asic-avalon"] }
+
+[dev-dependencies]
+# Data-path integration test only: prove work-in -> frame-out -> nonce-in -> share
+# composes with the REAL shared Stratum/mining stack the daemon uses.
+dcentaxe-stratum = { path = "../../DCENT_OS_ESP/dcentaxe-stratum" }
+dcentaxe-mining = { path = "../../DCENT_OS_ESP/dcentaxe-mining", features = ["asic-avalon"] }
+hex = "0.4"
+serde_json = "1"
+
+[lib]
+name = "dcent_avalon_a3197s"
+path = "src/lib.rs"

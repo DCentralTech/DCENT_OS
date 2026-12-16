@@ -5,15 +5,29 @@
 //! Provider 0x8640ac: SDA477/SCL476, timing argument333; version 0x8c24c8: address0x10.
 //! All access stays behind one mutex and physical-fabric lease. Async callers
 //! use spawn_blocking; cancellation cannot drop a transaction's retained owner.
+//!
+//! VNish cgminer 1.2.7 cross-check (2026-11-05, lane S21-PSU-DIALECT follow-up
+//! D-3): the s21-air build `cgminer` SHA256
+//! 38a5e354ee9cc6d323c82796c8721d0b3ccddd5416caefbe5c7b2108111a5730 decodes the
+//! same `55 AA LEN CMD payload ck` PSU framing at I2C 0x10 (register mode via
+//! literal reg0x11, direct mode fallback, sender retry x3). Its DAC-law switch
+//! (dispatch `version-0x22` at 0xecff0, jump table 0xed040, versions 0x22..0xc2)
+//! sends 0xc1 AND 0xc2 to one firmware-split arm at 0xed450 (fw word <=3:
+//! 1275-85*V; >3: 1083.75-70.833333*V — the exact ModernApw171215 laws), and
+//! version 106 (0x6a) to its own arm at 0xed4d8 (N = 1133.0 - 70.83*V, shared
+//! with key 97). The identify-time known-version predicate at 0xef9ac (table
+//! 0xefa00) admits {34,65,66,67,97,98,100,101,102,105,106,113..120,193,194}
+//! and refuses everything else with -1.
 
 use crate::i2c::I2cRawFabricLease;
 use crate::{HalError, Result};
 use dcentrald_fabric_lease::topology::AM3_PSU_GPIO;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::{Duration, Instant};
+
+pub use super::s21_variant_profiles as variant_profiles;
 
 const ADDRESS: u8 = 0x10;
 const MAX_REPLY: usize = 32;
@@ -83,15 +97,13 @@ impl Mode {
 trait PsuWire: Send {
     fn write(&mut self, bytes: &[u8]) -> Result<()>;
     fn read_byte(&mut self) -> Result<u8>;
-    fn wait(&mut self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
+    fn wait(&mut self, duration: Duration) -> Result<()>;
 }
 
 /// Hardware-version scope selected by the admitted native carrier. A model
 /// name never substitutes for the subsequent version query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProductionProfile {
+pub enum ProductionProfile {
     /// Independent .78 production constructor0x829ed4, versions75..77.
     S19kApw121215,
     /// Modern production constructor0x84e964, versions75..77.
@@ -102,32 +114,92 @@ pub(super) enum ProductionProfile {
     ClassicApw121215,
     /// Modern production constructor0x84eaf8, versionc1 only. This protocol
     /// profile is not itself an admission for an unjoined BM1370 carrier.
+    /// Version 0xc2 (194) joins 0xc1 on 2026-11-05: VNish cgminer 1.2.7
+    /// (sha 38a5e354...) sends BOTH keys to the same firmware-split arm
+    /// (switch arm 0xed450) and its identify predicate (0xef9ac table
+    /// 0xefa00) admits both — a miner-runtime protocol trace, satisfying
+    /// the R14 boundary that a factory-jig key list alone is not admission.
     ModernApw171215,
     /// Pro/XP production factory discovers the PSU independently of the
     /// hashboard model. Only the two traced modern rail families are selected.
     ModernProXpAuto,
+    /// Traced immersion PSU arm for S21 Imm (`amlogic-s21imm` / `am3-s21-imm`)
+    /// and S21 XP Imm (`amlogic-s21xpimm` / `am3-s21xp-imm`) ONLY.
+    /// VNish cgminer 1.2.7 (sha 38a5e354...) DAC switch arm 0xed4d8:
+    /// version 106 (0x6a) encodes N = 1133.0 - 70.83*V (arm shared with key
+    /// 97), converted by one vcvt.s32.f64. The law's zero crossing (1133/70.83
+    /// = 15.996 V) and full-scale point (12.398 V) match the VNish DB's
+    /// 12.4-16.0 V immersion rails (S21 Imm / S21 XP Imm, sole key [106];
+    /// jig: APW121417a/b class, v2-proto set {98,100,101,102,106}).
+    /// Air carriers keep refusing 106; use [`Self::for_immersion_target`] to
+    /// bind strictly to exact immersion targets.
+    ImmersionApw121417,
+    /// Stock-declared T21 APW11A voltage owner (`T21_APW11A_VERSION_KEYS` at
+    /// I2C `0x10`) delegating DAC encoding to `psu_apw11_hydro::T21Apw11aVoltageOwner`.
+    T21Apw11a,
 }
 
 impl ProductionProfile {
-    fn select(self, version: u16) -> Option<Self> {
-        match self {
-            Self::S19kApw121215 | Self::S21Apw121215 | Self::ClassicApw121215
-                if matches!(version, 0x75..=0x77) =>
-            {
-                Some(self)
+    /// Bind [`Self::ImmersionApw121417`] strictly for exact Amlogic immersion
+    /// targets (`amlogic-s21imm`, `amlogic-s21xpimm`, `am3-s21-imm`, `am3-s21xp-imm`).
+    /// Every air-cooled or hydro target returns `None` (fail closed).
+    pub const fn for_immersion_target(board_target: &str) -> Option<Self> {
+        match board_target.as_bytes() {
+            b"amlogic-s21imm" | b"amlogic-s21xpimm" | b"am3-s21-imm" | b"am3-s21xp-imm" => {
+                Some(Self::ImmersionApw121417)
             }
-            Self::ModernApw171215 if version == 0xc1 => Some(self),
-            Self::ModernProXpAuto => match version {
-                0x75..=0x77 => Some(Self::S21Apw121215),
-                0xc1 => Some(Self::ModernApw171215),
-                _ => None,
-            },
             _ => None,
         }
     }
 
-    fn voltage_code(self, voltage: f64, firmware: Option<u16>) -> Result<u8> {
+    pub fn select(self, version: u16) -> Option<Self> {
+        match self {
+            // Traced 12-15V APW121215 air-PSU version keys (S21-PSU-TRACE-IMPLEMENTATION.md
+            // §1.1): cgminer switch arm 0xed360 shares {0x71, 0x72, 0x75, 0x77} and
+            // arm 0xed444 shares {0x74, 0x76}. High-voltage 17.3V APW12 keys (0x73,
+            // 0x78), APW11 hydro keys (0x64..=0x66), and immersion key 0x6a stay
+            // strictly refused on air carriers.
+            Self::S19kApw121215 | Self::S21Apw121215 | Self::ClassicApw121215
+                if matches!(version, 0x71 | 0x72 | 0x74 | 0x75..=0x77) =>
+            {
+                Some(self)
+            }
+            Self::ModernApw171215 if matches!(version, 0xc1 | 0xc2) => Some(self),
+            Self::ModernProXpAuto => match version {
+                0x71 | 0x72 | 0x74 | 0x75..=0x77 => Some(Self::S21Apw121215),
+                0xc1 | 0xc2 => Some(Self::ModernApw171215),
+                _ => None,
+            },
+            Self::ImmersionApw121417 if version == 0x6a => Some(self),
+            Self::T21Apw11a
+                if version <= u16::from(u8::MAX)
+                    && dcentrald_common::voltage_rail::T21_APW11A_VERSION_KEYS
+                        .contains(&(version as u8)) =>
+            {
+                Some(self)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn voltage_code(self, voltage: f64, firmware: Option<u16>) -> Result<u8> {
         let (minimum, maximum, intercept, slope) = match self {
+            // VNish cgminer 1.2.7 arm 0xed4d8 encodes this class as
+            // vmla (1133.0, -70.83) — the N = intercept + slope*V form, not
+            // the inverse (V-intercept)/slope parametrization of the Braiins
+            // arms below — so it converts and clamps here and diverges.
+            // Conversion is one vcvt.s32.f64 (FPSCR default round-to-nearest;
+            // a statically unpinned RZ mode would instead truncate) followed
+            // by the shared clamp (negative -> 0, >=0xff -> 0xff). Inside the
+            // 12.4..16.0 V envelope the code range is exactly 0..=255.
+            Self::ImmersionApw121417 => {
+                if !voltage.is_finite() || !(12.4..=16.0).contains(&voltage) {
+                    return Err(protocol_error(
+                        "voltage outside ImmersionApw121417 12.4..16V envelope",
+                    ));
+                }
+                return Ok(((1133.0 - 70.83 * voltage).round_ties_even().clamp(0.0, 255.0)) as u8);
+            }
             Self::S19kApw121215 | Self::S21Apw121215 | Self::ClassicApw121215 => {
                 (11.96, 15.2, 15.2, -0.0127058)
             }
@@ -148,7 +220,7 @@ impl ProductionProfile {
                 }
                 (12.0, 15.0, 15.3, -0.014117647)
             }
-            Self::ModernProXpAuto => {
+            Self::ModernProXpAuto | Self::T21Apw11a => {
                 return Err(protocol_error("voltage requires a measured PSU profile"));
             }
         };
@@ -184,7 +256,7 @@ impl<W: PsuWire> Protocol<W> {
         }
         // Exact held version delay; conservatively retained for the other
         // finite commands as DCENT policy until their delay is independently bound.
-        self.wire.wait(RESPONSE_WAIT);
+        self.wire.wait(RESPONSE_WAIT)?;
         let mut previous = 0;
         for _ in 0..MAX_REPLY {
             let byte = self.wire.read_byte()?;
@@ -252,14 +324,18 @@ impl<W: PsuWire> Protocol<W> {
         // production sender only treats1 as direct/word-sum; both0 and2 use
         // register/byte-sum. Startup0x8c90f8 copies the selected profile.
         self.mode = Mode::RegisterByteSum;
-        if self.profile.select(version) == Some(ProductionProfile::ModernApw171215) {
+        let needs_fw = self.profile.select(version) == Some(ProductionProfile::ModernApw171215)
+            || (self.profile.select(version) == Some(ProductionProfile::T21Apw11a)
+                && crate::psu_apw11_hydro::Apw11DacLaw::for_version_key(version)
+                    .is_some_and(|law| law.requires_firmware_word()));
+        if needs_fw {
             // Exact stock query5b54c sends55aa04010500, receives eight bytes,
             // and decodes response payload[0..2] as LEu16. A failed query
             // cannot default to a voltage law or retain prior authorization.
             let reply = self.command(0x01, &[])?;
             let bytes: [u8; 2] = reply
                 .try_into()
-                .map_err(|_| protocol_error("APW17 firmware payload is not u16"))?;
+                .map_err(|_| protocol_error("APW17/APW11A firmware payload is not u16"))?;
             self.firmware = Some(u16::from_le_bytes(bytes));
         }
         self.version = Some(version);
@@ -274,7 +350,24 @@ impl<W: PsuWire> Protocol<W> {
             .profile
             .select(version)
             .ok_or_else(|| protocol_error("measured version has no admitted PSU profile"))?;
-        let n = selected.voltage_code(voltage, self.firmware)?;
+        let n = if selected == ProductionProfile::T21Apw11a {
+            let owner = crate::psu_apw11_hydro::T21Apw11aVoltageOwner::new(
+                dcentrald_common::voltage_rail::BenchPsuIdentity {
+                    family: "APW11A",
+                    address_7bit: ADDRESS,
+                    version: version as u8,
+                },
+                self.firmware,
+                false,
+            )
+            .map_err(|e| protocol_error(format!("T21 APW11A owner rejected: {e}")))?;
+            owner
+                .encode_voltage(voltage)
+                .map_err(|e| protocol_error(format!("T21 APW11A voltage rejected: {e}")))?
+                .dac_code
+        } else {
+            selected.voltage_code(voltage, self.firmware)?
+        };
         let payload = match self.mode {
             Mode::RegisterByteSum => (n as u16).to_le_bytes().to_vec(),
             Mode::DirectWordSum => (n as u32).to_le_bytes().to_vec(),
@@ -316,17 +409,52 @@ impl<W: PsuWire> Protocol<W> {
     }
 }
 
+/// Terminal cancellation for the response settle wait. The same lock guards
+/// the wake predicate and the terminal transition, including a fence that
+/// arrives just before the worker begins waiting.
+#[derive(Default)]
+struct PsuTerminalFence {
+    latched: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl PsuTerminalFence {
+    fn is_latched(&self) -> bool {
+        self.latched.lock().map_or(true, |latched| *latched)
+    }
+
+    fn latch(&self) {
+        *self.latched.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for_reply(&self, duration: Duration) -> Result<()> {
+        let state = self
+            .latched
+            .lock()
+            .map_err(|_| protocol_error("PSU reply fence poisoned"))?;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, duration, |latched| !*latched)
+            .map_err(|_| protocol_error("PSU reply fence poisoned"))?;
+        if *state {
+            return Err(protocol_error("terminal fence during PSU response wait"));
+        }
+        Ok(())
+    }
+}
+
 /// Only clones of this exact retained owner can issue commands. Closing is
 /// terminal; re-opening requires a new admitted hardware session.
 #[derive(Clone)]
-pub(super) struct S21PsuService {
+pub struct S21PsuService {
     inner: Arc<Mutex<Option<Protocol<GpioWire>>>>,
-    terminal: Arc<AtomicBool>,
+    terminal: Arc<PsuTerminalFence>,
 }
 
 impl S21PsuService {
-    pub(super) fn open(profile: ProductionProfile) -> Result<Self> {
-        let terminal = Arc::new(AtomicBool::new(false));
+    pub fn open(profile: ProductionProfile) -> Result<Self> {
+        let terminal = Arc::new(PsuTerminalFence::default());
         let wire = GpioWire::open(Arc::clone(&terminal))?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(Protocol {
@@ -340,15 +468,27 @@ impl S21PsuService {
         })
     }
 
+    /// Open the traced `ImmersionApw121417` (`0x6a`, 12.4–16.0 V) service
+    /// strictly for an exact immersion `board_target`; refuses all air/hydro
+    /// targets fail-closed before touching GPIO476/477.
+    pub fn open_immersion_target(board_target: &str) -> Result<Self> {
+        let profile = ProductionProfile::for_immersion_target(board_target).ok_or_else(|| {
+            protocol_error(format!(
+                "refusing ImmersionApw121417 PSU binding for non-immersion target {board_target:?}"
+            ))
+        })?;
+        Self::open(profile)
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut Protocol<GpioWire>) -> Result<R>) -> Result<R> {
-        if self.terminal.load(Ordering::SeqCst) {
+        if self.terminal.is_latched() {
             return Err(protocol_error("PSU service terminally fenced"));
         }
         let mut owner = self
             .inner
             .lock()
             .map_err(|_| protocol_error("PSU service mutex poisoned"))?;
-        if self.terminal.load(Ordering::SeqCst) {
+        if self.terminal.is_latched() {
             return Err(protocol_error("PSU service fenced while waiting"));
         }
         f(owner
@@ -356,20 +496,20 @@ impl S21PsuService {
             .ok_or_else(|| protocol_error("PSU service closed"))?)
     }
 
-    pub(super) fn discover(&self) -> Result<u16> {
+    pub fn discover(&self) -> Result<u16> {
         self.with(Protocol::discover)
     }
-    pub(super) fn initialize(&self, voltage: f64) -> Result<()> {
+    pub fn initialize(&self, voltage: f64) -> Result<()> {
         self.with(|psu| psu.initialize(voltage))
     }
-    pub(super) fn heartbeat(&self) -> Result<()> {
+    pub fn heartbeat(&self) -> Result<()> {
         self.with(Protocol::heartbeat)
     }
-    pub(super) fn fence(&self) {
-        self.terminal.store(true, Ordering::SeqCst);
+    pub fn fence(&self) {
+        self.terminal.latch();
     }
 
-    pub(super) fn close_until(&self, deadline: Instant) -> Result<()> {
+    pub fn close_until(&self, deadline: Instant) -> Result<()> {
         self.fence();
         loop {
             match self.inner.try_lock() {
@@ -400,12 +540,12 @@ impl S21PsuService {
 /// must not be repurposed using environment-selected pins or dialects.
 struct GpioWire {
     lease: I2cRawFabricLease,
-    terminal: Arc<AtomicBool>,
+    terminal: Arc<PsuTerminalFence>,
     root: PathBuf,
 }
 
 impl GpioWire {
-    fn open(terminal: Arc<AtomicBool>) -> Result<Self> {
+    fn open(terminal: Arc<PsuTerminalFence>) -> Result<Self> {
         let lease = I2cRawFabricLease::reserve_bitbang(AM3_PSU_GPIO)?;
         let wire = Self {
             lease,
@@ -474,7 +614,7 @@ impl GpioWire {
     }
     fn start(&self) -> Result<()> {
         self.lease.validate_current_process()?;
-        if self.terminal.load(Ordering::SeqCst) {
+        if self.terminal.is_latched() {
             return Err(protocol_error("terminal fence before wire transaction"));
         }
         self.pin(477, true)?;
@@ -484,19 +624,14 @@ impl GpioWire {
         if !self.sample(477)? {
             return Err(protocol_error("SDA stuck low before START"));
         }
-        self.pin(477, false)?;
-        Self::delay();
-        self.pin(476, false)?;
-        Ok(())
+        start_gpio_frame(
+            |high| self.pin(477, high),
+            |high| self.pin(476, high),
+            Self::delay,
+        )
     }
     fn stop(&self) -> Result<()> {
-        self.pin(477, false)?;
-        Self::delay();
-        self.clock_high()?;
-        Self::delay();
-        self.pin(477, true)?;
-        Self::delay();
-        Ok(())
+        stop_gpio_frame(|high| self.pin(477, high), || self.clock_high(), Self::delay)
     }
     fn bit(&self, high: bool) -> Result<()> {
         self.pin(477, high)?;
@@ -542,7 +677,48 @@ impl GpioWire {
     }
 }
 
+fn start_gpio_frame(
+    data: impl Fn(bool) -> Result<()>,
+    clock: impl Fn(bool) -> Result<()>,
+    delay: impl FnOnce(),
+) -> Result<()> {
+    let started = data(false).and_then(|()| {
+        delay();
+        clock(false)
+    });
+    if started.is_err() {
+        // The falling edge may already be on the wire. Release the lines in
+        // clock/data order without driving a new low edge or writing payload.
+        let clock_released = clock(true);
+        let data_released = data(true);
+        if let Err(error) = clock_released.and(data_released) {
+            tracing::error!(%error, "S21 PSU GPIO release after failed START");
+        }
+    }
+    started
+}
+
+fn stop_gpio_frame(
+    data: impl Fn(bool) -> Result<()>,
+    clock_high: impl FnOnce() -> Result<()>,
+    delay: impl Fn(),
+) -> Result<()> {
+    // Attempt both open-drain releases even if another operation fails.
+    // In particular, an external SCL stretch must not leave our SDA output low.
+    let data_low = data(false);
+    delay();
+    let clock_released = clock_high();
+    delay();
+    let data_released = data(true);
+    delay();
+    data_low.and(clock_released).and(data_released)
+}
+
 impl PsuWire for GpioWire {
+    fn wait(&mut self, duration: Duration) -> Result<()> {
+        self.terminal.wait_for_reply(duration)
+    }
+
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.transaction(|| {
             self.byte(ADDRESS << 1)?;
@@ -585,11 +761,99 @@ mod tests {
                 .flatten()
                 .ok_or_else(|| protocol_error("fixture NACK"))
         }
-        fn wait(&mut self, duration: Duration) {
+        fn wait(&mut self, duration: Duration) -> Result<()> {
             assert_eq!(duration, RESPONSE_WAIT);
             self.waits += 1;
+            Ok(())
         }
     }
+    #[test]
+    fn terminal_fence_is_seen_before_entering_the_reply_wait() {
+        let fence = PsuTerminalFence::default();
+        assert!(!fence.is_latched());
+        fence.latch();
+        assert!(fence.is_latched());
+        assert!(matches!(
+            fence.wait_for_reply(RESPONSE_WAIT),
+            Err(HalError::I2c { detail, .. }) if detail.contains("terminal fence during PSU response wait")
+        ));
+    }
+
+    #[test]
+    fn gpio_partial_start_releases_both_lines_and_preserves_the_failure() {
+        use std::cell::RefCell;
+
+        for (failure, sequence) in [
+            (None, &["SDA low", "delay", "SCL low"][..]),
+            (Some("SDA low"), &["SDA low", "SCL release", "SDA release"][..]),
+            (
+                Some("SCL low"),
+                &["SDA low", "delay", "SCL low", "SCL release", "SDA release"][..],
+            ),
+        ] {
+            let events = RefCell::new(Vec::new());
+            let run = |event| {
+                events.borrow_mut().push(event);
+                if failure == Some(event) || event == "SCL release" {
+                    Err(protocol_error(event))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = start_gpio_frame(
+                |high| run(if high { "SDA release" } else { "SDA low" }),
+                |high| run(if high { "SCL release" } else { "SCL low" }),
+                || events.borrow_mut().push("delay"),
+            );
+            assert_eq!(events.into_inner(), sequence);
+            match failure {
+                Some(first) => assert!(matches!(
+                    result,
+                    Err(HalError::I2c { detail, .. }) if detail == format!("AM3 GPIO PSU: {first}")
+                )),
+                None => assert!(result.is_ok()),
+            }
+        }
+    }
+
+    #[test]
+    fn gpio_stop_releases_both_lines_after_a_failed_step() {
+        use std::cell::RefCell;
+
+        for failures in [
+            &[][..],
+            &["clock release"][..],
+            &["SDA low", "clock release", "SDA release"][..],
+            &["SDA release"][..],
+        ] {
+            let events = RefCell::new(Vec::new());
+            let run = |event| {
+                events.borrow_mut().push(event);
+                if failures.contains(&event) {
+                    Err(protocol_error(event))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = stop_gpio_frame(
+                |high| run(if high { "SDA release" } else { "SDA low" }),
+                || run("clock release"),
+                || events.borrow_mut().push("delay"),
+            );
+            assert_eq!(
+                events.into_inner(),
+                ["SDA low", "delay", "clock release", "delay", "SDA release", "delay"],
+            );
+            match failures.first() {
+                Some(first) => assert!(matches!(
+                    result,
+                    Err(HalError::I2c { detail, .. }) if detail == format!("AM3 GPIO PSU: {first}")
+                )),
+                None => assert!(result.is_ok()),
+            }
+        }
+    }
+
     fn reply(mode: Mode, cmd: u8, payload: &[u8]) -> Vec<Option<u8>> {
         mode.frame(cmd, payload)
             .unwrap()
@@ -736,7 +1000,17 @@ mod tests {
                 124u8,
                 0x105u16,
             ),
+            // 194 (0xc2) shares the traced 0xc1 firmware-split arm (cgminer
+            // 1.2.7 switch arm 0xed450) including the firmware-word query.
+            (
+                ProductionProfile::ModernApw171215,
+                0xc2,
+                13.55,
+                124u8,
+                0x105u16,
+            ),
         ] {
+            let apw17 = matches!(version, 0xc1 | 0xc2);
             let mut replies = VecDeque::from([None]);
             for (cmd, payload) in [
                 (2, vec![version, 0]),
@@ -745,7 +1019,7 @@ mod tests {
                 (0x0a, vec![0, 0]),
             ] {
                 replies.extend(reply(Mode::RegisterByteSum, cmd, &payload));
-                if cmd == 2 && version == 0xc1 {
+                if cmd == 2 && apw17 {
                     replies.extend(reply(Mode::RegisterByteSum, 1, &[4, 0]));
                 }
             }
@@ -772,8 +1046,8 @@ mod tests {
                     tx[1]
                 })
                 .collect();
-            let start = if version == 0xc1 { 12 } else { 6 };
-            if version == 0xc1 {
+            let start = if apw17 { 12 } else { 6 };
+            if apw17 {
                 assert_eq!(&emitted[6..12], &[0x55, 0xaa, 4, 1, 5, 0]);
             }
             assert_eq!(
@@ -785,18 +1059,25 @@ mod tests {
                 &[0x55, 0xaa, 6, 0x81, 1, 0, 0x88, 0, 0x55, 0xaa, 4, 0x0a, 0x0e, 0]
             );
             assert!(psu.wire.replies.is_empty());
-            assert_eq!(psu.wire.waits, if version == 0xc1 { 5 } else { 4 });
+            assert_eq!(psu.wire.waits, if apw17 { 5 } else { 4 });
         }
     }
 
     #[test]
     fn pro_xp_auto_executes_each_measured_production_rail_profile() {
         for (version, code, sum, selected) in [
+            (0x71, 142, 0x117u16, ProductionProfile::S21Apw121215),
+            (0x72, 142, 0x117u16, ProductionProfile::S21Apw121215),
+            (0x74, 142, 0x117u16, ProductionProfile::S21Apw121215),
             (0x75, 142, 0x117u16, ProductionProfile::S21Apw121215),
             (0x76, 142, 0x117u16, ProductionProfile::S21Apw121215),
             (0x77, 142, 0x117u16, ProductionProfile::S21Apw121215),
             (0xc1, 135, 0x110u16, ProductionProfile::ModernApw171215),
+            // 194 joins 193 through the cgminer 1.2.7 trace (same arm 0xed450,
+            // same firmware-word query path).
+            (0xc2, 135, 0x110u16, ProductionProfile::ModernApw171215),
         ] {
+            let apw17 = matches!(version, 0xc1 | 0xc2);
             let mut replies = VecDeque::from([None]);
             for (command, payload) in [
                 (2, vec![version, 0]),
@@ -805,7 +1086,7 @@ mod tests {
                 (0x0a, vec![0, 0]),
             ] {
                 replies.extend(reply(Mode::RegisterByteSum, command, &payload));
-                if command == 2 && version == 0xc1 {
+                if command == 2 && apw17 {
                     replies.extend(reply(Mode::RegisterByteSum, 1, &[4, 0]));
                 }
             }
@@ -834,8 +1115,8 @@ mod tests {
                 })
                 .collect();
             assert_eq!(&emitted[..6], &[0x55, 0xaa, 4, 2, 6, 0]);
-            let start = if version == 0xc1 { 12 } else { 6 };
-            if version == 0xc1 {
+            let start = if apw17 { 12 } else { 6 };
+            if apw17 {
                 assert_eq!(&emitted[6..12], &[0x55, 0xaa, 4, 1, 5, 0]);
             }
             assert_eq!(
@@ -847,17 +1128,19 @@ mod tests {
                 &[0x55, 0xaa, 6, 0x81, 1, 0, 0x88, 0, 0x55, 0xaa, 4, 0x0a, 0x0e, 0]
             );
             assert!(psu.wire.replies.is_empty());
-            assert_eq!(psu.wire.waits, if version == 0xc1 { 5 } else { 4 });
+            assert_eq!(psu.wire.waits, if apw17 { 5 } else { 4 });
         }
     }
 
     #[test]
     fn pro_xp_auto_enforces_selected_envelope_and_ack_before_watchdog() {
-        // 15.1V is within the APW12 law but outside the APW17 envelope.
-        for (version, allowed) in [(0x76, true), (0xc1, false)] {
+        // 15.1V is within the APW12 law but outside the APW17 envelope
+        // (which 0xc2 shares with 0xc1 through the traced arm).
+        for (version, allowed) in [(0x76, true), (0xc1, false), (0xc2, false)] {
+            let apw17 = matches!(version, 0xc1 | 0xc2);
             let mut replies = VecDeque::from([None]);
             replies.extend(reply(Mode::RegisterByteSum, 2, &[version, 0]));
-            if version == 0xc1 {
+            if apw17 {
                 replies.extend(reply(Mode::RegisterByteSum, 1, &[4, 0]));
             }
             if allowed {
@@ -912,7 +1195,9 @@ mod tests {
 
     #[test]
     fn pro_xp_auto_unknown_rediscovery_revokes_prior_rail_authorization() {
-        for version in [0x71u16, 0xc2, 0x0176] {
+        // High-voltage 17.3V APW12 (0x73/0x78), immersion (0x6a), APW11 hydro
+        // (0x65), and unknown keys (0xc3/0x0176) must revoke prior authorization.
+        for version in [0x73u16, 0x78, 0x6a, 0x65, 0xc3, 0x0176] {
             let mut replies = VecDeque::from([None]);
             replies.extend(reply(Mode::RegisterByteSum, 2, &[0x76, 0]));
             replies.push_back(None);
@@ -945,9 +1230,22 @@ mod tests {
     fn production_profiles_do_not_admit_other_psu_families() {
         for (profile, version) in [
             (ProductionProfile::S19kApw121215, 0xc1),
-            (ProductionProfile::S21Apw121215, 0x71),
-            (ProductionProfile::ModernApw171215, 0xc2),
+            (ProductionProfile::S21Apw121215, 0x73),
+            (ProductionProfile::S21Apw121215, 0x78),
+            (ProductionProfile::S21Apw121215, 0x65),
+            (ProductionProfile::ModernApw171215, 0xc3),
             (ProductionProfile::ModernApw171215, 0x76),
+            // Version 106 (0x6a) stays refused by every air carrier: the
+            // traced immersion arm belongs to the immersion SKUs only.
+            (ProductionProfile::S19kApw121215, 0x6a),
+            (ProductionProfile::S21Apw121215, 0x6a),
+            (ProductionProfile::ClassicApw121215, 0x6a),
+            (ProductionProfile::ModernApw171215, 0x6a),
+            // The default-refused immersion variant must not swallow any
+            // other population's keys either.
+            (ProductionProfile::ImmersionApw121417, 0x76),
+            (ProductionProfile::ImmersionApw121417, 0xc1),
+            (ProductionProfile::ImmersionApw121417, 0xc2),
         ] {
             let mut replies = VecDeque::from([None]);
             replies.extend(reply(Mode::RegisterByteSum, 2, &[version, 0]));
@@ -985,6 +1283,94 @@ mod tests {
         assert!(ProductionProfile::ModernApw171215
             .voltage_code(15.01, Some(4))
             .is_err());
+    }
+
+    #[test]
+    fn immersion_apw121417_traced_arm_is_encoded_but_default_refused() {
+        // cgminer 1.2.7 (sha 38a5e354...) DAC switch arm 0xed4d8: version 106
+        // encodes N = 1133.0 - 70.83*V. No admitted carrier binds this
+        // profile; these checks pin the traced law for the future immersion
+        // PSU owner without widening any production select().
+        assert_eq!(
+            ProductionProfile::ImmersionApw121417.select(0x6a),
+            Some(ProductionProfile::ImmersionApw121417)
+        );
+        for profile in [
+            ProductionProfile::S19kApw121215,
+            ProductionProfile::S21Apw121215,
+            ProductionProfile::ClassicApw121215,
+            ProductionProfile::ModernApw171215,
+        ] {
+            assert_eq!(profile.select(0x6a), None);
+        }
+        // round_ties_even(1133 - 70.83*V): 13.55 -> 173, 12.4 -> 255,
+        // 16.0 clamps to 0 like the traced bic; the firmware word is unused.
+        for (volts, code) in [(13.55f64, 173u8), (12.4, 255), (15.996, 0), (16.0, 0)] {
+            assert_eq!(
+                ProductionProfile::ImmersionApw121417
+                    .voltage_code(volts, None)
+                    .unwrap(),
+                code
+            );
+            assert_eq!(
+                ProductionProfile::ImmersionApw121417
+                    .voltage_code(volts, Some(4))
+                    .unwrap(),
+                code
+            );
+        }
+        for bad in [f64::NAN, f64::INFINITY, 12.39, 16.01] {
+            assert!(ProductionProfile::ImmersionApw121417
+                .voltage_code(bad, None)
+                .is_err());
+        }
+        // Full transport execution on the traced frame set: version 0x6a,
+        // NO firmware-word query (the immersion arm is not firmware-gated),
+        // set-voltage 13.55 -> 173, watchdog, heartbeat.
+        let mut replies = VecDeque::from([None]);
+        for (cmd, payload) in [
+            (2, &[0x6a, 0][..]),
+            (0x83, &[173, 0][..]),
+            (0x81, &[1, 0][..]),
+            (0x0a, &[0; 8][..]),
+        ] {
+            replies.extend(reply(Mode::RegisterByteSum, cmd, payload));
+        }
+        let mut psu = Protocol {
+            wire: Wire {
+                writes: vec![],
+                replies,
+                waits: 0,
+            },
+            mode: Mode::RegisterByteSum,
+            version: None,
+            firmware: None,
+            profile: ProductionProfile::ImmersionApw121417,
+        };
+        assert_eq!(psu.discover().unwrap(), 0x6a);
+        assert_eq!(psu.firmware, None, "immersion arm never queries firmware");
+        psu.initialize(13.55).unwrap();
+        let observed: Vec<u8> = psu
+            .wire
+            .writes
+            .iter()
+            .map(|tx| {
+                assert_eq!(tx.len(), 2);
+                assert_eq!(tx[0], 0x11);
+                tx[1]
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                0x55, 0xaa, 4, 2, 6, 0, // version query, ck 04+02=06
+                0x55, 0xaa, 6, 0x83, 173, 0, 0x36, 0x01, // set-v, ck 06+83+AD=0136
+                0x55, 0xaa, 6, 0x81, 1, 0, 0x88, 0, // watchdog
+                0x55, 0xaa, 4, 0x0a, 0x0e, 0 // heartbeat m0
+            ]
+        );
+        assert!(psu.wire.replies.is_empty());
+        assert_eq!(psu.wire.waits, 4);
     }
     #[test]
     fn apw17_measured_firmware_word_selects_legacy_and_modern_voltage_commands() {
@@ -1091,5 +1477,74 @@ mod tests {
         assert!(psu.discover().is_err());
         assert!(psu.set_voltage(13.4).is_err());
         assert_eq!(psu.wire.writes.len(), 12);
+    }
+
+    #[test]
+    fn immersion_target_binding_enforces_exact_targets_rounding_and_clamping() {
+        for target in [
+            "amlogic-s21imm",
+            "amlogic-s21xpimm",
+            "am3-s21-imm",
+            "am3-s21xp-imm",
+        ] {
+            assert_eq!(
+                ProductionProfile::for_immersion_target(target),
+                Some(ProductionProfile::ImmersionApw121417)
+            );
+        }
+        for refused in [
+            "am3-s21",
+            "am3-s21pro",
+            "am3-s21xp",
+            "am3-t21",
+            "amlogic-s21plus",
+            "amlogic-s21ehydro",
+            "am2-s21-hydro",
+        ] {
+            assert_eq!(ProductionProfile::for_immersion_target(refused), None);
+            assert!(S21PsuService::open_immersion_target(refused).is_err());
+        }
+
+        // Exact clamping & round_ties_even checks for N = 1133.0 - 70.83*V.
+        assert_eq!(
+            ProductionProfile::ImmersionApw121417
+                .voltage_code(12.4, None)
+                .unwrap(),
+            255
+        );
+        assert_eq!(
+            ProductionProfile::ImmersionApw121417
+                .voltage_code(14.0, None)
+                .unwrap(),
+            141
+        );
+        assert_eq!(
+            ProductionProfile::ImmersionApw121417
+                .voltage_code(15.0, None)
+                .unwrap(),
+            71
+        );
+        // 1133.0 - 70.83 * 16.0 = -0.28 -> clamped to 0.
+        assert_eq!(
+            ProductionProfile::ImmersionApw121417
+                .voltage_code(16.0, None)
+                .unwrap(),
+            0
+        );
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            12.399,
+            16.001,
+        ] {
+            assert!(
+                ProductionProfile::ImmersionApw121417
+                    .voltage_code(bad, None)
+                    .is_err(),
+                "must refuse out-of-range immersion voltage {bad}"
+            );
+        }
     }
 }

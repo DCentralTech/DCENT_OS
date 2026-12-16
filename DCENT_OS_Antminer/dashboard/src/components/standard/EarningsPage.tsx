@@ -412,8 +412,8 @@ export function EarningsPage() {
 
       <TaskHandoffBanner
         expectedMode="standard"
-        title="Profitability task opened from Heater mode"
-        copy="Review break-even and cost modeling here, then return to Heat view once you are done comparing comfort and earnings."
+        title="Profitability task opened from Heating mode"
+        copy="Review break-even and cost modeling here, then return to Heating view once you are done comparing comfort and earnings."
       />
 
       <section className="section">
@@ -821,7 +821,7 @@ export function EarningsPage() {
                 readOnly
                 value={donationPercent}
                 aria-label="Donation percent used in net earnings (firmware setting)"
-                title="Firmware donation percent. Default is 2% and disableable in Settings — not a 0% default."
+                title="Donation is off (0%) by default. You can opt in through Settings."
               />
             </div>
             <div>
@@ -869,7 +869,7 @@ export function EarningsPage() {
             </button>
           )}
           <div className="page-footnote" style={{ marginTop: 12 }}>
-            Donation defaults to 2% (firmware) and is disableable in Settings.
+            Donation is off (0%) by default. You can opt in through Settings.
             Pool fee is whatever your pool charges — enter it; 0% means unknown, not a claimed 0% pool.
             Electricity is the full wall-power cost; donation time still draws watts.
           </div>

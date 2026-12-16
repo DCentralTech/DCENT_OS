@@ -8,6 +8,7 @@
 
 import React, { useState } from 'react';
 import { RestoreToStockModal } from './RestoreToStockModal';
+import { RollbackPanel } from './RollbackPanel';
 import { HarvestModeBanner } from './HarvestModeBanner';
 import { InfoDot } from '../common/Tooltip';
 import { api } from '../../api/client';
@@ -72,6 +73,10 @@ export function DangerZonePage() {
             the marker procedure. Never remove a hardware-session or crash journal to force startup.</p>
         </details>
       </section>
+
+      {/* REVERT-RAIL (wave 17): verify the previous image or saved update receipt
+          before enabling rollback confirmation. Unverifiable images are refused. */}
+      <RollbackPanel />
 
       <div className="section p4-restore-card">
         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16, flexWrap: 'wrap' }}>

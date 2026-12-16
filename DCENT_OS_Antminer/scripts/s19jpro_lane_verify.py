@@ -18,7 +18,7 @@ miner-contact code. It cannot create operator authority; the
 ``operator_authorization`` field records authority granted elsewhere.
 
 ``prepare`` builds a receipt for an already-staged evidence directory so
-operators and owner agents do not hand-write manifests.
+operators and maintainers do not hand-write manifests.
 """
 
 from __future__ import annotations
@@ -122,7 +122,10 @@ PHASE_SPECS: dict[str, dict[str, Any]] = {
                 "DCENT_OS_Antminer/dcentrald/dcentrald/tests/"
                 "s19jpro_full_chain_init.rs"
             ),
-            "marker": "S19JPRO_FULL_CHAIN_126",
+            # 567b9e813 rewrote the file header and dropped the legacy
+            # `S19JPRO_FULL_CHAIN_126` doc marker while keeping every
+            # contract test; re-anchor the pin to the roster-contract fn.
+            "marker": "s19jpro_full_chain_126_roster_metadata_contract",
         },
     },
     "xil-stock-first-install-plan": {

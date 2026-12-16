@@ -22,6 +22,9 @@ pub mod beaglebone_cold_boot;
 pub mod beaglebone_psu;
 pub mod c43_bm1393;
 pub mod config;
+pub mod cv_sysfs_fan;
+#[cfg(target_os = "linux")]
+pub mod cv1835_mining;
 pub(crate) mod cv1835_retirement;
 // R16 held stock fixtures and ABI inventory survive runtime retirement.
 // Test-only: the evidence adapter never constructs a hardware owner.
@@ -32,6 +35,7 @@ pub mod sim;
 pub mod stm32mp15;
 pub mod stock_bm1391;
 pub mod stock_bm1396;
+pub mod stock_s19_hydro_management;
 pub mod subtype;
 pub mod zynq;
 
@@ -1203,14 +1207,67 @@ pub fn detect_platform() -> Result<Box<dyn Platform>> {
         );
     }
 
-    // 3. Braiins BCB100 / STM32MP15. The constructor is lab-gated until
-    // the GPIO, fan, PSU, and PIC maps are live-verified.
+    // 3. Braiins BCB100. The root Device Tree must identify a qualified
+    // board revision before the lab-gated constructor is selected.
     if stm32mp15::looks_like_bcb100_host() {
         return finalize_detection(
             Box::new(stm32mp15::Bcb100Platform::new()?),
             &cpuinfo,
             &compatible,
         );
+    }
+
+    // 3b. Sophgo CV1835 kernel-ABI platform — gated strictly by exact held
+    //     stock FDT (`5b62a37d`), CV1835 DT child compatibles, and absence of
+    //     competing stock `uart_trans` kernel relay module.
+    #[cfg(target_os = "linux")]
+    {
+        let sys_root = std::path::Path::new("/sys");
+        let dt_base = std::path::Path::new("/sys/firmware/devicetree/base");
+        if cv1835_retirement::has_exact_stock_fdt(sys_root)
+            && cv1835_retirement::cv1835_child_identity(dt_base)
+            && !std::path::Path::new("/sys/module/uart_trans").exists()
+        {
+            let board_target = std::fs::read_to_string("/etc/dcentos/board_target")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let (default_subtype, chain_count, enforce_bm1362_a6_guard) =
+                match board_target.as_str() {
+                    "cv1835-s19jpro" => ("CVCtrl_BHB42XXX", 3u8, true),
+                    "cv1835-s19kpro" | "cv1835-s19xp" | "cv1835-s19jxp" => {
+                        ("CVCtrl_BHB56XXX", 3u8, false)
+                    }
+                    "cv1835-t21" => ("CVCtrl_BHB6870X", 3u8, false),
+                    "cv1835-s21plus-hydro" => ("CVCtrl_H6HB70701", 3u8, false),
+                    other => {
+                        return Err(HalError::Platform(format!(
+                            "CV1835 host detected (stock FDT 5b62a37d) but board_target {other:?} is not an admitted CV1835 target"
+                        )));
+                    }
+                };
+            let subtype = std::fs::read_to_string("/etc/subtype")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_subtype.to_string());
+            let cfg = cv1835_mining::Cv1835PlatformConfig::for_system(
+                board_target.clone(),
+                subtype,
+                chain_count,
+                enforce_bm1362_a6_guard,
+            );
+            let admission_input = cv1835_mining::safety_guard::HardwareAdmissionInput {
+                board_target: board_target.as_str(),
+                loader_field_authorized: false,
+                independent_rail_off_readback: false,
+                wp16_release_abort_receipt: false,
+                wp23_three_shares_with_roll: false,
+                a6_zero_0x2c_and_0x34: enforce_bm1362_a6_guard,
+                eeprom_write_deny_verified: true,
+            };
+            let platform = cv1835_mining::Cv1835Platform::new(cfg, admission_input)?;
+            return finalize_detection(Box::new(platform), &cpuinfo, &compatible);
+        }
     }
 
     // 4. Amlogic UART. Unsupported/unknown uart_trans identities were refused
@@ -1257,6 +1314,12 @@ mod soc_evidence_tests {
         // STM32MP15 — via the Device-Tree `compatible` list (procfs empty).
         assert_eq!(
             classify_soc_evidence("", "st,stm32mp157c-ii1 st,stm32mp157"),
+            Some(BoardType::Stm32Mp15)
+        );
+        // The ePIC UMC Linux DT also reports STM32MP15 silicon. Only the
+        // separate board identity gate may select the BCB100 HAL.
+        assert_eq!(
+            classify_soc_evidence("", "st,stm32mp153a-gpio-only-mx st,stm32mp153"),
             Some(BoardType::Stm32Mp15)
         );
     }

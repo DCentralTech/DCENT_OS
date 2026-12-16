@@ -1,3 +1,4 @@
+import { MiningOwnerRisk } from '../common/MiningOwnerRisk';
 // DCENT_OS Setup Wizard — Review step.
 //
 // Structural recreation of the kit `ReviewStep` (ui_kits/wizard): the
@@ -7,11 +8,11 @@
 //
 // Real wiring preserved: onEditStep jumps to the real step id; onApply runs
 // the real applyConfig() chain (setupSafety/skipSafety, setupCircuit,
-// setupMode, setupPool, updateDonationConfig, skipPassword, completeSetup,
-// reboot) — UNCHANGED. The safety-acknowledgement checkbox stays a GENUINE
+// setupMode, setupPool, updateDonationConfig, skipPassword, completeSetup). The safety-acknowledgement checkbox stays a GENUINE
 // gate (Apply disabled until checked). The honest "still idle until
 // commissioned" framing is preserved (no fabricated mining-started claim).
 
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
 import React, { useState } from 'react';
 import type { OperatingMode } from '../../api/types';
 import type { PoolConfig } from './PoolStep';
@@ -37,11 +38,6 @@ interface ReviewStepProps {
   onEditStep?: (stepId: StepId) => void;
 }
 
-const MODE_LABEL: Record<OperatingMode, string> = {
-  heater: 'Basic / Heating',
-  standard: 'Standard / Mining',
-  hacker: 'Advanced / Hacking',
-};
 const POWER_SOURCE_LABELS: Record<string, string> = {
   grid: 'Grid AC',
   direct_dc: 'Direct DC',
@@ -75,8 +71,6 @@ export function ReviewStep({
   const [error, setError] = useState<string | null>(null);
 
   const hasPool = pool.url.length > 0 && pool.worker.trim().length > 0;
-  const hasPowerCommissioning = Boolean(circuitVoltage && circuitAmperage);
-  const canStartMining = hasPool && hasPowerCommissioning;
   const isQuickStart = setupPath === 'quick';
 
   async function handleApply() {
@@ -93,7 +87,7 @@ export function ReviewStep({
   const rows: { k: string; v: string; to: StepId }[] = [
     { k: 'Network', v: network ? (NETWORK_LABELS[network] ?? network) : 'Auto-detected', to: 'network' },
     { k: 'Password', v: password ? `••• set (${password.length} chars)` : 'not set', to: 'password' },
-    { k: 'Mode', v: MODE_LABEL[mode], to: 'mode' },
+    { k: 'Mode', v: MODE_DESCRIPTIONS[mode].title, to: 'mode' },
     { k: 'Pool', v: pool.url ? `${pool.url}${pool.worker ? ` · ${pool.worker}` : ''}` : 'Not configured', to: 'pool' },
     {
       k: 'Circuit',
@@ -121,16 +115,15 @@ export function ReviewStep({
     <div className="wiz-step-body wizard-step-pane">
       <h2 className="wiz-h2">Review</h2>
       <p className="wiz-lede">
-        Take a last look. Anything wrong? Tap a row to jump back. Apply writes the
-        config and reboots the daemon. Mining only starts after setup explicitly
-        enables it.
+        Take a last look. Anything wrong? Tap a row to jump back. Apply saves these settings. Your saved pool, risk acknowledgement and
+        the miner’s safety interlocks determine when hashing can start.
       </p>
 
-      {!canStartMining && (
+      <MiningOwnerRisk />
+      {!hasPool && (
         <div className="wiz-info amber">
-          <strong>Still missing mining commissioning.</strong> The miner will stay in
-          dashboard-ready idle mode until you finish owner auth, pool setup, and the
-          required power commissioning for your deployment. You can do this later.
+          This form has no complete pool configuration. A miner without a saved owner pool
+          stays idle. You can add a pool later from the dashboard.
         </div>
       )}
 
@@ -153,20 +146,15 @@ export function ReviewStep({
       {isQuickStart && (
         <div className="wiz-info">
           <strong>Deferred - finish later:</strong> power source, circuit check,
-          calibration, miner name, and home comfort. Mode is saved as Standard.
+          calibration, miner name, and home comfort.
           Donation stays at the miner default until you change it.
         </div>
       )}
 
       <div className="wiz-info">
-        <strong>What happens next:</strong> settings are saved to the miner → the
-        miner reboots (~60 s) →{' '}
-        {canStartMining
-          ? (mode === 'heater'
-              ? 'mining starts with your pool config while keeping heater-mode UX'
-              : 'mining starts automatically with your pool config')
-          : 'the dashboard returns in safe idle mode — finish pool/power commissioning when you are ready'}{' '}
-        → reconnect at the same address.
+        The dashboard shows whether
+        the miner is waiting for a pool, needs a risk acknowledgement, has tripped a
+        safety interlock or is hashing.
       </div>
 
       {error && (
@@ -183,7 +171,7 @@ export function ReviewStep({
         />
         <span>
           I confirm the miner has safe airflow, the power source and circuit details
-          are correct for this install, and it is okay to save settings and reboot now.
+          are correct for this install, and it is okay to save these settings.
         </span>
       </label>
 
@@ -194,14 +182,8 @@ export function ReviewStep({
         disabled={applying || !safetyConfirmed}
       >
         {applying
-          ? 'Applying… restarting daemon…'
-          : !canStartMining
-            ? 'Save idle setup & reboot'
-            : mode === 'heater'
-              ? 'Start mining in Heater mode'
-              : mode === 'hacker'
-                ? 'Apply & restart'
-                : 'Start mining'}
+          ? 'Saving settings…'
+          : hasPool ? 'Apply configuration' : 'Save idle setup'}
       </button>
 
       {!applying && !safetyConfirmed && (

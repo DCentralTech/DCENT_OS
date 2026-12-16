@@ -78,7 +78,7 @@ class ReceiptFixture(unittest.TestCase):
         (self.root / "DCENT_OS_Antminer/configs").mkdir(parents=True)
         (self.root / "DCENT_OS_Antminer/scripts/hw-acceptance").mkdir(parents=True)
         (self.root / "DCENT_OS_Antminer/docs/architecture").mkdir(parents=True)
-        (self.root / "").mkdir(parents=True)
+        (self.root / "vendor-inputs/firmware-archive").mkdir(parents=True)
         self.release.mkdir(parents=True)
         self.stage_parent.mkdir(parents=True)
         self.metadata.parent.mkdir(parents=True)
@@ -106,12 +106,12 @@ class ReceiptFixture(unittest.TestCase):
             self.root
             / "DCENT_OS_Antminer/docs/architecture/hardware_enablement_matrix.json"
         ).write_text('{"schema":1,"targets":[]}\n', encoding="utf-8")
-        (self.root / "").write_text(
+        (self.root / "vendor-inputs/firmware-archive/stock-bitmain-manifest.json").write_text(
             '{"fixture":true}\n', encoding="utf-8"
         )
         (
             self.root
-            / ""
+            / "vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig"
         ).write_bytes(b"fixture-signature")
         (self.root / "DCENT_OS_Antminer/scripts/build-dcentrald.sh").write_text(
             "#!/bin/sh\n# fixture build driver\n", encoding="utf-8"
@@ -127,7 +127,7 @@ class ReceiptFixture(unittest.TestCase):
         )
         self.external_root = self.root.parent / f"{self.root.name}-external-inputs"
         self.external_s9_kernel = (
-            self.external_root / ""
+            self.external_root / "vendor-inputs/extractions/s9/kernel.bin"
         )
         self.external_s9_kernel.parent.mkdir(parents=True)
         self.external_s9_kernel.write_bytes(b"fixture-s9-kernel")
@@ -136,7 +136,7 @@ class ReceiptFixture(unittest.TestCase):
         ).hexdigest()
         (self.root / "DCENT_OS_Antminer/scripts/build_inputs.manifest").write_text(
             f"{self.external_s9_kernel_sha256}  "
-            "\n",
+            "vendor-inputs/extractions/s9/kernel.bin\n",
             encoding="utf-8",
         )
         (self.root / "DCENT_OS_Antminer/dcentrald/dcentrald_s21xp.toml").write_text(

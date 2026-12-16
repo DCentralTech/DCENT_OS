@@ -199,6 +199,7 @@ pub(super) fn pool_fixture_index(
     let header = job.header;
     job.pool = Some(MiningWork {
         work_generation: generation,
+        pool_target_difficulty: 1.0,
         midstates: Vec::new(),
         merkle4: header[64..68].try_into().unwrap(),
         ntime: u32::from_le_bytes(header[68..72].try_into().unwrap()),

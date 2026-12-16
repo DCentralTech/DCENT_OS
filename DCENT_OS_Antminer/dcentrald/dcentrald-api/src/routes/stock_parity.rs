@@ -340,16 +340,34 @@ fn primary_interface() -> String {
     "eth0".to_string()
 }
 
-fn read_ipv4_cidr(iface: &str) -> Option<String> {
-    let output = std::process::Command::new("ip")
-        .args(["-4", "addr", "show", iface])
+pub(crate) fn read_ipv4_cidr(iface: &str) -> Option<String> {
+    // Native PID 1 can start the daemon without PATH. The packaged BusyBox
+    // applet lives in /sbin, outside the default executable search path.
+    let executable = ["/sbin/ip", "/usr/sbin/ip"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .unwrap_or("ip");
+    let output = std::process::Command::new(executable)
+        .args(["-4", "addr", "show", "dev", iface])
         .output()
         .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    ipv4_cidr_from_ip_output(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn ipv4_cidr_from_ip_output(text: &str) -> Option<String> {
     text.lines()
-        .find(|line| line.contains("inet "))
-        .and_then(|line| line.split_whitespace().nth(1))
-        .map(|s| s.to_string())
+        .filter_map(|line| line.trim_start().strip_prefix("inet "))
+        .filter_map(|line| line.split_whitespace().next())
+        .find(|cidr| {
+            cidr.split_once('/').is_some_and(|(address, prefix)| {
+                address.parse::<std::net::Ipv4Addr>().is_ok()
+                    && prefix.parse::<u8>().is_ok_and(|bits| bits <= 32)
+            })
+        })
+        .map(str::to_string)
 }
 
 fn read_ipv6_list(iface: &str) -> Vec<String> {
@@ -704,19 +722,7 @@ fn pvt_grade_for_sku(sku: dcentrald_silicon_profiles::bm1362::Bm1362HashboardSku
 }
 
 fn derive_model_label(hw: &crate::HardwareInfo) -> String {
-    // Light, dependency-free heuristic. A fuller mapping lives in
-    // `MinerProfile::for_chip` (used by `/api/system/info`); we deliberately
-    // don't import it here to keep this module decoupled.
-    match hw.chip_type.as_str() {
-        "BM1387" => "Antminer S9".to_string(),
-        "BM1397" => "Antminer S17".to_string(),
-        "BM1398" => "Antminer S19 Pro".to_string(),
-        "BM1362" => "Antminer S19j Pro".to_string(),
-        "BM1366" => "Antminer S19k Pro".to_string(),
-        "BM1368" => "Antminer S21".to_string(),
-        _ if hw.chip_type.trim().is_empty() => "Antminer (unknown)".to_string(),
-        other => format!("Antminer ({other})"),
-    }
+    crate::rest::fleet_model_label(hw)
 }
 
 fn derive_soc_label(control_board: &str) -> String {
@@ -884,6 +890,37 @@ async fn kernel_log_tail() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_reader_accepts_static_and_dynamic_addresses() {
+        for (line, expected) in [
+            (
+                "    inet 192.0.2.19/24 scope global eth0",
+                "192.0.2.19/24",
+            ),
+            (
+                "    inet 192.0.2.85/25 brd 192.0.2.127 scope global dynamic eth0",
+                "192.0.2.85/25",
+            ),
+            ("    inet 127.0.0.1/8 scope host lo", "127.0.0.1/8"),
+        ] {
+            assert_eq!(ipv4_cidr_from_ip_output(line).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn ipv4_reader_ignores_ipv6_missing_and_invalid_addresses() {
+        assert_eq!(ipv4_cidr_from_ip_output(""), None);
+        assert_eq!(
+            ipv4_cidr_from_ip_output(concat!(
+                "2: eth0: <BROADCAST,MULTICAST>\n",
+                "    inet6 fe80::1/64 scope link\n",
+                "    inet 192.0.2.19/33 scope global eth0\n",
+                "    inet 192.0.2.999/24 scope global eth0\n",
+            )),
+            None
+        );
+    }
 
     #[test]
     fn emitted_problem_bundle_bounds_real_log_reads_and_removes_credentials() {
@@ -1082,7 +1119,7 @@ mod tests {
     #[test]
     fn derive_model_empty_chip() {
         let hw = crate::HardwareInfo::default();
-        assert_eq!(derive_model_label(&hw), "Antminer (unknown)");
+        assert_eq!(derive_model_label(&hw), "Antminer (unknown ASIC)");
     }
 
     // ─── W13.D1: PVT envelope tests ──────────────────────────────────

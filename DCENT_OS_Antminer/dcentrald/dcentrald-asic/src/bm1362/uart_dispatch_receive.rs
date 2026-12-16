@@ -154,8 +154,9 @@ impl<U: CheckedChainUart> BbDispatchOwner<U> {
                     let detail = read
                         .failure
                         .unwrap_or_else(|| "checked read returned neither count nor error".into());
-                    result.reads.last_mut().expect("just recorded read").error =
-                        Some(detail.clone());
+                    if let Some(last) = result.reads.last_mut() {
+                        last.error = Some(detail.clone());
+                    }
                     result.failure = Some(ReceiveError::Read { chain, detail });
                     return result;
                 }

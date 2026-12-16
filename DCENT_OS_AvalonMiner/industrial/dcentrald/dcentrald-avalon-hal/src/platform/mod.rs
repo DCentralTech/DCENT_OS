@@ -13,6 +13,10 @@ pub mod k230;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardType {
     K230Industrial,
+    /// HOME K230 row (Avalon Nano 3S, 12x A3197S over uart3/ttyS3) —
+    /// identity data only (research-preview); added by the uart3 first-code
+    /// lane, plan NANO3S-UART3-BRINGUP §2.2.
+    K230Home,
     K210Industrial,
     Unsupported,
 }

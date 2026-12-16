@@ -29,22 +29,22 @@ class Am2BetaPolicyTests(unittest.TestCase):
             bash = shutil.which("bash")
             if not bash:
                 self.skipTest("Bash unavailable")
+        # 26213c6be removed the beta experimental-policy install (the old
+        # DCENTOS_BETA_POLICY -> etc/dcentrald-experimental.toml copy); the
+        # builder now installs the exact per-variant baked-default config with
+        # a geometry-only patch. Same contract, current mechanism.
         source = BUILDER.read_text(encoding="utf-8")
         selection = (
             'case "$VARIANT" in'
             + source.split('case "$VARIANT" in', 1)[1].split("\nesac", 1)[0]
             + "\nesac\n"
         )
-        assignment = next(
-            line
-            for line in source.splitlines()
-            if line.startswith("DCENTOS_BETA_POLICY=")
+        assignment = (
+            'DCENTOS_CONFIG="$PROJ/DCENT_OS_Antminer/dcentrald/configs/$CONFIG_NAME"\n'
         )
         install = (
-            "# This is an explicitly selected hardware beta image."
-            + source.split("# This is an explicitly selected hardware beta image.", 1)[
-                1
-            ].split("# Fix dropbear", 1)[0]
+            '[ -f "$DCENTOS_CONFIG" ]'
+            + source.split('[ -f "$DCENTOS_CONFIG" ]', 1)[1].split("# Fix dropbear", 1)[0]
         )
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
@@ -55,17 +55,24 @@ class Am2BetaPolicyTests(unittest.TestCase):
             config.write_bytes(idle_config)
             runner = work / "policy.sh"
             runner.write_text(
-                "set -eu\n" + selection + assignment + "\n" + install,
+                "set -eu\n" + selection + assignment + install,
                 encoding="utf-8",
                 newline="\n",
             )
-            for variant, target in [
-                ("s17p", "am2-s17p"),
-                ("s17plus", "am2-s17plus"),
-                ("t17", "am2-t17"),
-                ("t17plus", "am2-t17plus"),
-                ("s19pro", "am2-s19pro"),
-                ("s17", "am2-s17p"),
+
+            def pool_section(text: str) -> str:
+                _, _, tail = text.partition("\n[pool]")
+                self.assertTrue(tail, "missing [pool] section")
+                return "[pool]" + tail.split("\n[", 1)[0]
+
+            configs = ROOT / "DCENT_OS_Antminer/dcentrald/configs"
+            for variant, baked, chips, model in [
+                ("s19pro", "dcentrald_s19pro_am2_baked_default.toml", None, None),
+                ("s17p", "dcentrald_s17pro_am2_baked_default.toml", None, None),
+                ("s17", "dcentrald_s17pro_am2_baked_default.toml", None, None),
+                ("s17plus", "dcentrald_s17pro_am2_baked_default.toml", 65, "s17+"),
+                ("t17", "dcentrald_s17pro_am2_baked_default.toml", 30, "t17"),
+                ("t17plus", "dcentrald_s17pro_am2_baked_default.toml", 44, "t17+"),
             ]:
                 with self.subTest(variant=variant):
                     environment = dict(
@@ -85,16 +92,17 @@ class Am2BetaPolicyTests(unittest.TestCase):
                     self.assertEqual(
                         result.returncode, 0, result.stdout + result.stderr
                     )
-                    expected = (
-                        ROOT
-                        / f"DCENT_OS_Antminer/dcentrald/configs/beta/{target}-experimental.toml"
-                    )
-                    self.assertEqual(
-                        (etc / "dcentrald-experimental.toml").read_bytes(),
-                        expected.read_bytes(),
-                    )
-                    self.assertEqual(config.read_bytes(), idle_config)
-            before = (etc / "dcentrald-experimental.toml").read_bytes()
+                    expected = (configs / baked).read_text(encoding="utf-8")
+                    installed = config.read_text(encoding="utf-8")
+                    if chips is None:
+                        self.assertEqual(installed, expected)
+                    else:
+                        # Geometry-only patch: chip count/model change and
+                        # nothing else outside [mining].
+                        self.assertIn(f"serial_chip_count = {chips}", installed)
+                        self.assertIn(f'model = "{model}"', installed)
+                    self.assertEqual(pool_section(installed), pool_section(expected))
+            before = config.read_bytes()
             environment["VARIANT"] = "s17e"
             result = subprocess.run(
                 [bash, runner.as_posix()],
@@ -104,7 +112,7 @@ class Am2BetaPolicyTests(unittest.TestCase):
                 timeout=15,
             )
             self.assertEqual(result.returncode, 2)
-            self.assertEqual((etc / "dcentrald-experimental.toml").read_bytes(), before)
+            self.assertEqual(config.read_bytes(), before)
 
 
 if __name__ == "__main__":

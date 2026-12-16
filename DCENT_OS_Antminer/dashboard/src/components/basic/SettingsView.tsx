@@ -347,12 +347,12 @@ export function SettingsView() {
           <button
             type="button"
             className="settings-text-link"
-            onClick={() => { void startTaskHandoff('standard', 'pools', { returnLabel: 'Back to Heater Settings' }); }}
+            onClick={() => { void startTaskHandoff('standard', 'pools', { returnLabel: 'Back to Heating settings' }); }}
           >
             Open Pool Setup
           </button>
           <div className="settings-hint settings-hint--tight">
-            Jump straight into Mining mode pool controls to change pool endpoints or SV2 settings
+            Manage pool endpoints in Standard mode.
           </div>
         </div>
       </div>
@@ -423,15 +423,15 @@ export function SettingsView() {
         </div>
       <div className="settings-section">
         <div className="settings-hint settings-hint--spaced">
-          Switch between heater, mining, and hacker views without hunting through hidden menus.
+          Switch between Heating, Standard, and Advanced views without hunting through hidden menus.
         </div>
         <ModePillSwitch />
         <div className="settings-mode-actions">
-          <button className="settings-save-btn" onClick={() => { void startTaskHandoff('standard', 'pools', { returnLabel: 'Back to Heater Settings' }); }}>
-            Open Pool Setup In Mining Mode
+          <button className="settings-save-btn" onClick={() => { void startTaskHandoff('standard', 'pools', { returnLabel: 'Back to Heating settings' }); }}>
+            Open Pool Setup in Standard mode
           </button>
-          <button className="settings-save-btn" onClick={() => { void startTaskHandoff('standard', 'temperature', { returnLabel: 'Back to Heater Settings' }); }}>
-            Open Cooling Details In Mining Mode
+          <button className="settings-save-btn" onClick={() => { void startTaskHandoff('standard', 'temperature', { returnLabel: 'Back to Heating settings' }); }}>
+            Open Cooling Details in Standard mode
           </button>
           <button className="settings-save-btn settings-save-btn--ghost" onClick={() => { void switchMode('hacker', 'dashboard'); }}>
             Open Advanced Tools

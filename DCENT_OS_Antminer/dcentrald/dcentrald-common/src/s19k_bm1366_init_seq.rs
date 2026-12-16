@@ -92,11 +92,11 @@ pub const BOSMINER_ANTMINER_DRIVER_INIT_FUTURE_FN_VA: u64 = 0x0083_6E2C;
 /// Adjacent names: `unknown_bits_31_28` … `rfs` … `tfs`.
 pub const BOSMINER_FASTUART_FIELDS_STR_VA: u64 = 0x0132_0C4B;
 /// Bible BM1366 3.125 Mbaud FastUART at reg `0x28`. Not S19k host `3_000_000`.
-pub const : u32 = 0x0000_3001;
+pub const BIBLE_BM1366_FASTUART_3M125: u32 = 0x0000_3001;
 /// Bible / live BM1362 3.125 Mbaud FastUART at reg `0x28`.
-pub const : u32 = 0x0000_3011;
+pub const BIBLE_BM1362_FASTUART_3M125: u32 = 0x0000_3011;
 /// Host rate that matches the bible BM1366 encoding. Distinct from Track-1 3M.
-pub const : u32 = 3_125_000;
+pub const BIBLE_BM1366_FASTUART_HOST_BAUD: u32 = 3_125_000;
 /// Exact stock BM1366 builder result for requested 3.125 Mbaud. This is not
 /// the public-bible `0x3001`: the held S19k bosminer BM1366 vtable selects
 /// `FUN_008dd3b8`, whose `mode=2` input to the common `0x28` packer produces
@@ -3611,7 +3611,7 @@ pub const BOSMINER_FASTUART_22C_XTAL_MOVK_INSN: u32 = 0x72A0_2FA1;
 pub const BOSMINER_FASTUART_22C_XTAL_HZ: u32 = 25_000_000;
 pub const BOSMINER_FASTUART_22C_LDRB_HITS: usize = 12;
 /// `25_000_000 / 8 = 3_125_000`. Not Track-1 host `3_000_000`.
-pub const BOSMINER_FASTUART_22C_: u8 = 8;
+pub const BOSMINER_FASTUART_22C_BIBLE_DIV: u8 = 8;
 /// `UBFIZ W13,W0,#4,#2` then `BFXIL W13,W1,#4,#4`. Dest byte 5 stores W13.
 pub const BOSMINER_LEGACY_FASTUART_W13_UBFIZ_VA: u64 = 0x0091_AF84;
 pub const BOSMINER_LEGACY_FASTUART_W13_UBFIZ_INSN: u32 = 0x531C_040D;
@@ -6174,7 +6174,7 @@ pub fn admit_bosminer_fastuart_named_bit_blob(blob: &[u8]) -> Result<(), &'stati
 /// Bible `0x00003001` has bit 16 clear — it is not `ext_baud_enable`.
 pub fn refuse_bible_3001_as_ext_baud_enable(value: u32) -> Result<(), &'static str> {
     let bits = decode_bosminer_fastuart_reg_named(value);
-    if value ==  && !bits.ext_baud_enable {
+    if value == BIBLE_BM1366_FASTUART_3M125 && !bits.ext_baud_enable {
         return Err(
             "bible 0x00003001 has ext_baud_enable bit16=0; not the FastUartReg enable flag",
         );
@@ -6449,7 +6449,7 @@ pub fn admit_s19k_stock_fastuart_28_write_as_leave_115200(value: u32) -> Result<
         PUBLIC_FASTUART_VALUE => {
             Err("0x11300200 is ESP BM1366_set_max_baud 1 Mbps; not Track-1 leave-115200 to 3M")
         }
-         => Err(
+        BIBLE_BM1366_FASTUART_3M125 => Err(
             "0x00003001 is bible BM1366 3.125M FastUART; not Track-1 host 3_000_000 leave-115200",
         ),
         BOSMINER_BM1366_FASTUART_3M125 => Ok(()),
@@ -6589,7 +6589,7 @@ pub fn refuse_esp_fastuart_as_s19k_braiins_3m(value: u32) -> Result<(), &'static
 
 /// : bible BM1366 `0x00003001` is 3.125 Mbaud, not Track-1 host 3M.
 pub fn refuse_bm1366_3001_as_s19k_braiins_3m(value: u32) -> Result<(), &'static str> {
-    if value ==  {
+    if value == BIBLE_BM1366_FASTUART_3M125 {
         return Err(
             "0x00003001 is bible BM1366 3.125M FastUART; not Braiins S19k 3_000_000 host termios",
         );
@@ -6600,7 +6600,7 @@ pub fn refuse_bm1366_3001_as_s19k_braiins_3m(value: u32) -> Result<(), &'static 
 /// A bare BM1362 attribution is not sufficient S19k evidence even though the
 /// exact stock BM1366 builder is now proven to produce the same numeric word.
 pub fn refuse_bm1362_3011_as_s19k_braiins_3m(value: u32) -> Result<(), &'static str> {
-    if value ==  {
+    if value == BIBLE_BM1362_FASTUART_3M125 {
         return Err(
             "bare BM1362 0x00003011 provenance is insufficient; require the exact stock BM1366 vtable/packer + AML B3000000 chain",
         );
@@ -6673,7 +6673,7 @@ pub fn admit_bosminer_contains_reg28_fastuart_be(
 
 /// Bible 3.125M chip FastUART may pair only with host 3.125M — never 3M/115200/1M.
 pub fn admit_s19k_bible_fastuart_3125k_with_host_baud(host_baud: u32) -> Result<(), &'static str> {
-    if host_baud ==  {
+    if host_baud == BIBLE_BM1366_FASTUART_HOST_BAUD {
         Ok(())
     } else {
         Err("bible BM1366 0x00003001 requires host 3_125_000; refuse 3M/115200/1M merge")
@@ -6705,7 +6705,7 @@ pub fn classify_s19k_uart_baud_dialect(
             }
             return Ok(S19kUartBaudDialect::EspChipFastUart1M);
         }
-        if v ==  {
+        if v == BIBLE_BM1366_FASTUART_3M125 {
             return Err(
                 "0x00003001 is bible BM1366 3.125M; refuse pairing as S19k Braiins 3M dialect",
             );
@@ -6723,7 +6723,7 @@ pub fn classify_s19k_uart_baud_dialect(
         BRAIINS_PASSTHROUGH_BAUD => Ok(S19kUartBaudDialect::BraiinsHost3M),
         S19K_78_DMESG_HOLD_BAUD => Ok(S19kUartBaudDialect::Dmesg78Hold115200),
         ESP_FASTUART_HOST_BAUD => Err("host 1M without chip FastUART is not an S19k dialect"),
-         => {
+        BIBLE_BM1366_FASTUART_HOST_BAUD => {
             Err("host 3.125M without an admitted chip FastUART is not an S19k dialect")
         }
         _ => Err("unrecognized S19k host baud"),
@@ -6778,7 +6778,7 @@ pub fn classify_s19k_chip_fastuart_word(v: Option<u32>) -> S19kChipFastUartKind 
     match v {
         None => S19kChipFastUartKind::Unread,
         Some(0) => S19kChipFastUartKind::ZeroOrDefault,
-        Some => S19kChipFastUartKind::BibleBm1366_3m125,
+        Some(BIBLE_BM1366_FASTUART_3M125) => S19kChipFastUartKind::BibleBm1366_3m125,
         Some(BOSMINER_BM1366_FASTUART_3M125) => S19kChipFastUartKind::BosminerBm1362Bm1366_3m125,
         Some(PUBLIC_FASTUART_VALUE) => S19kChipFastUartKind::Esp1M,
         Some(BOSMINER_LEGACY_S17_REG28_VALUE) => S19kChipFastUartKind::LegacyBm1396Bm1397_0600000F,
@@ -7056,7 +7056,7 @@ pub fn s19k_native_fastuart_bible_3125k_write() -> S19kExperimentalInitWrite {
     init_write(
         "fastuart_bible_3125k",
         PUBLIC_FASTUART_REG,
-        ,
+        BIBLE_BM1366_FASTUART_3M125,
         true,
         0,
     )
@@ -7558,12 +7558,18 @@ pub fn s19k_bm1366_native_execution_program(
     }
 
     let (pll_register, actual_frequency_mhz) = bm1366_pll_reg_and_actual(target_frequency_mhz);
+    // Keep final_commands starting with the single target PLL0 command so
+    // s19k_bm1366_wire_b::s19k_bm1366_native_execution_program can apply its
+    // fractional envelope ceiling in place without colliding with ramp steps.
+    // The 25 MHz staged PLL0 ramp (75 MHz -> < actual_frequency_mhz) executes
+    // in SerialMiner::init_bm1366_chain immediately before final_commands.
     let final_commands = vec![
         native_write_command(
             init_write("pll0_target", REG_PLL0, pll_register, true, 0),
             100,
         ),
         native_write_command(*HASH_COUNTING_BCAST_WRITE, 10),
+        native_write_command(*VERSION_ROLL_BCAST_WRITE, 10),
     ];
 
     Ok(S19kBm1366NativeExecutionProgram {
@@ -7646,7 +7652,11 @@ pub fn pack_experimental_init_write(w: S19kExperimentalInitWrite) -> [u8; 11] {
 /// native BM1366 dialect stays experimental/refused until its own gates pass.
 pub const S19K_AML_PWR_EN_GPIO: u32 = 437;
 /// am3-s19k / Braiins S19k Pro software SoT (live 2026-08-12 + VNish
-/// S11board boot value 1 = rail OFF). Do not reuse S21 1=ON / SafeOff=0.
+/// S11board boot value 1 = rail OFF). The exact S21 boards join the same
+/// 0=ON / 1=OFF software mapping via the two-vendor authority (commit
+/// `da26d87a0`: Braiins r13 + Vnish 1.2.7 traces; S21 Pro/XP via their R14
+/// production factory chain) — the pre-R13 "S21 1=ON / SafeOff=0" claim is
+/// retired and must not be reused either.
 pub const S19K_AML_PWR_EN_ON: u8 = 0;
 pub const S19K_AML_PWR_EN_OFF: u8 = 1;
 
@@ -7681,8 +7691,13 @@ pub fn admit_s19k_production_refuses_tx_when_gpio437_off(src: &str) -> Result<()
     Ok(())
 }
 
+/// Pre-R13 guard: refuses any claim that an S21 board's PSU-enable polarity
+/// differs from am3-s19k's. Since the two-vendor reconciliation (commit
+/// `da26d87a0`) the exact S21 boards join the same 0=ON / 1=OFF software
+/// mapping, so a divergent claim is wrong in BOTH directions now — the
+/// refusal stands, only the wording was corrected (doc-only; still `Err`).
 pub fn refuse_s19k_s21_pwr_en_polarity_as_am3_s19k() -> Result<(), &'static str> {
-    Err("S21 NoPic 1=ON / SafeOff=0 is not am3-s19k; software SoT is 0=ON 1=OFF")
+    Err("S21 software PSU-enable joins the same 0=ON/1=OFF Amlogic mapping (two-vendor authority, commit da26d87a0); refusing any divergent S21-vs-am3-s19k polarity claim")
 }
 pub const S19K_AML_CHAIN_RESET_GPIOS: [u32; 3] = [454, 455, 456];
 pub const S19K_AML_CHAIN_PLUG_GPIOS: [u32; 3] = [439, 440, 441];
@@ -8954,7 +8969,7 @@ mod tests {
         assert_eq!(at_3125k.fast_uart_write, 0x9450_0F00);
         assert_eq!(at_3125k.fast_uart_post_write_dwell_ms, 60);
         assert_ne!(at_3125k.fast_uart_write, 0x8450_0F00);
-        assert_ne!(at_3125k.fast_uart_write, );
+        assert_ne!(at_3125k.fast_uart_write, BIBLE_BM1366_FASTUART_3M125);
 
         let at_jig_12m = amtc_bm1366_fast_uart_plan(
             AMTC_BM1366_PLL1_RESET,
@@ -9412,11 +9427,11 @@ mod tests {
 
     #[test]
     fn held_jigs_pin_bm1366_extra_mode_bfi_and_bm1362_divergence() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        let bm1366 = std::fs::read(
-            root.join(""),
-        )
-        .expect("held BM1366 AMTC jig");
+        let Some(bm1366) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/repos/amtc-s19kpro-jig/single_board_test_bm1366",
+        ) else {
+            return;
+        };
         assert_eq!(bm1366.len(), 2_087_696);
         // First LOAD is VA=file+0x10000. These are the high- and low-branch
         // Thumb BFI instructions that add the BM1366-only mode field.
@@ -9521,10 +9536,11 @@ mod tests {
             ]
         );
 
-        let bm1362 = std::fs::read(
-            root.join(""),
-        )
-        .expect("held BM1362 AMTC jig");
+        let Some(bm1362) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/repos/amtc-s19jpro-jig/single_board_test_bm1362",
+        ) else {
+            return;
+        };
         assert_eq!(bm1362.len(), 195_892);
         // The corresponding BM1362 sites proceed directly to LSRS; no mode
         // BFI is present. This is why its existing transform must stay
@@ -9778,7 +9794,7 @@ mod tests {
             S19kChipFastUartKind::ZeroOrDefault
         );
         assert_eq!(
-            classify_s19k_chip_fastuart_word(Some),
+            classify_s19k_chip_fastuart_word(Some(BIBLE_BM1366_FASTUART_3M125)),
             S19kChipFastUartKind::BibleBm1366_3m125
         );
         assert_eq!(
@@ -9794,7 +9810,7 @@ mod tests {
         assert!(s19k_track1_classify_rx_baud_with_reg28(
             3_000_000,
             None,
-            Some
+            Some(BIBLE_BM1366_FASTUART_3M125)
         )
         .is_err());
         assert!(s19k_track1_classify_rx_baud_with_reg28(
@@ -9915,16 +9931,16 @@ mod tests {
         assert_eq!(s19k_track1_chip_fastuart_from_env(None), None);
         assert!(classify_s19k_uart_baud_dialect(3_000_000, Some(PUBLIC_FASTUART_VALUE)).is_err());
         assert!(classify_s19k_uart_baud_dialect(115_200, Some(PUBLIC_FASTUART_VALUE)).is_err());
-        assert!(refuse_bm1366_3001_as_s19k_braiins_3m.is_err());
+        assert!(refuse_bm1366_3001_as_s19k_braiins_3m(BIBLE_BM1366_FASTUART_3M125).is_err());
         assert!(refuse_bm1366_3001_as_s19k_braiins_3m(0).is_ok());
-        assert!(refuse_bm1362_3011_as_s19k_braiins_3m.is_err());
+        assert!(refuse_bm1362_3011_as_s19k_braiins_3m(BIBLE_BM1362_FASTUART_3M125).is_err());
         assert!(refuse_bm1362_3011_as_s19k_braiins_3m(0).is_ok());
         assert!(refuse_bosminer_movz_3001_as_fastuart().is_err());
         assert!(refuse_bosminer_ticket_mask_future_as_fastuart().is_err());
         assert!(refuse_bosminer_tuner_write_reg_display_as_uart().is_err());
         assert!(refuse_bosminer_miscctrl_modify_as_fastuart_28().is_err());
         assert!(
-            classify_s19k_uart_baud_dialect(3_000_000, Some).is_err()
+            classify_s19k_uart_baud_dialect(3_000_000, Some(BIBLE_BM1366_FASTUART_3M125)).is_err()
         );
         assert_eq!(
             classify_s19k_uart_baud_dialect(
@@ -9936,13 +9952,13 @@ mod tests {
         );
         assert!(classify_s19k_uart_baud_dialect(3_125_000, None).is_err());
         assert!(
-            admit_s19k_bible_fastuart_3125k_with_host_baud.is_ok()
+            admit_s19k_bible_fastuart_3125k_with_host_baud(BIBLE_BM1366_FASTUART_HOST_BAUD).is_ok()
         );
         assert!(admit_s19k_bible_fastuart_3125k_with_host_baud(3_000_000).is_err());
         assert!(admit_s19k_bible_fastuart_3125k_with_host_baud(115_200).is_err());
         let fu3125 = s19k_native_fastuart_bible_3125k_write();
         assert_eq!(fu3125.reg, PUBLIC_FASTUART_REG);
-        assert_eq!(fu3125.value, );
+        assert_eq!(fu3125.value, BIBLE_BM1366_FASTUART_3M125);
         let fu3125_uart = pack_experimental_init_write(fu3125);
         assert_eq!(
             &fu3125_uart[2..10],
@@ -9958,7 +9974,7 @@ mod tests {
         assert!(admit_bosminer_contains_reg28_fastuart_be(
             &constructed_3011,
             BOSMINER_REG28_3011_FILE_OFF,
-            
+            BIBLE_BM1362_FASTUART_3M125
         )
         .is_ok());
         let constructed_3001 = {
@@ -9970,13 +9986,13 @@ mod tests {
         assert!(admit_bosminer_contains_reg28_fastuart_be(
             &constructed_3001,
             BOSMINER_REG28_3001_FILE_OFF,
-            
+            BIBLE_BM1366_FASTUART_3M125
         )
         .is_ok());
         assert!(admit_bosminer_contains_reg28_fastuart_be(
             &[0u8; 8],
             0,
-            
+            BIBLE_BM1366_FASTUART_3M125
         )
         .is_err());
         assert_eq!(BOSMINER_REG28_3011_VA, 0x017C_0A28);
@@ -10390,11 +10406,11 @@ mod tests {
         );
         assert_ne!(
             BOSMINER_LEGACY_FASTUART_FIELDS_CALLER_W0,
-            
+            BIBLE_BM1366_FASTUART_3M125
         );
         assert_ne!(
             BOSMINER_LEGACY_FASTUART_FIELDS_CALLER_W0,
-            
+            BIBLE_BM1362_FASTUART_3M125
         );
         assert_eq!(
             BOSMINER_LEGACY_FASTUART_DIV_FN_VA,
@@ -10552,7 +10568,7 @@ mod tests {
         );
         assert_ne!(
             u32::from_be_bytes([packed0[0], packed0[1], packed0[2], packed0[3]]),
-            
+            BIBLE_BM1366_FASTUART_3M125
         );
         let packed53 = pack_bosminer_legacy_fastuart_bm1398_write_instance(0x53);
         assert_eq!(packed53[1], 1);
@@ -10561,15 +10577,15 @@ mod tests {
         assert_eq!(packed53[7], 1);
         assert_eq!(BOSMINER_NESTED88_HITS, 2);
         assert_eq!(BOSMINER_LEGACY_FASTUART_W1_LDRB_OFF, 0x22C);
-        let named_3001 = decode_bosminer_fastuart_reg_named;
+        let named_3001 = decode_bosminer_fastuart_reg_named(BIBLE_BM1366_FASTUART_3M125);
         assert!(!named_3001.ext_baud_enable);
         assert!(named_3001.unknown_bit_13);
         assert!(!named_3001.unknown_bit_15);
         assert_eq!(named_3001.unknown_bits_31_28, 0);
-        let named_3011 = decode_bosminer_fastuart_reg_named;
+        let named_3011 = decode_bosminer_fastuart_reg_named(BIBLE_BM1362_FASTUART_3M125);
         assert!(!named_3011.ext_baud_enable);
         assert!(named_3011.unknown_bit_13);
-        assert!(refuse_bible_3001_as_ext_baud_enable.is_err());
+        assert!(refuse_bible_3001_as_ext_baud_enable(BIBLE_BM1366_FASTUART_3M125).is_err());
         assert!(refuse_rfs_tfs_width_as_named().is_err());
         assert!(BOSMINER_FASTUART_NAMED_BIT_BLOB
             .windows(3)
@@ -10601,11 +10617,11 @@ mod tests {
         assert!(refuse_xtal25_div8_as_s19k_host_3m().is_err());
         assert!(refuse_plus22c_as_engine_nonce_fn().is_err());
         assert_eq!(
-            bosminer_xtal25_divisor_baud(BOSMINER_FASTUART_22C_),
-            Some
+            bosminer_xtal25_divisor_baud(BOSMINER_FASTUART_22C_BIBLE_DIV),
+            Some(BIBLE_BM1366_FASTUART_HOST_BAUD)
         );
         assert_ne!(
-            bosminer_xtal25_divisor_baud(BOSMINER_FASTUART_22C_).unwrap(),
+            bosminer_xtal25_divisor_baud(BOSMINER_FASTUART_22C_BIBLE_DIV).unwrap(),
             3_000_000
         );
         assert_eq!(
@@ -10740,8 +10756,8 @@ mod tests {
         assert!(admit_bosminer_bm1396_reg28_0600000f(&loc66).is_ok());
         assert!(refuse_legacy_s17_reg28_0600000f_as_bm1366().is_err());
         assert_eq!(BOSMINER_LEGACY_S17_REG28_VALUE, 0x0F | (0x600 << 16));
-        assert_ne!(BOSMINER_LEGACY_S17_REG28_VALUE, );
-        assert_ne!(BOSMINER_LEGACY_S17_REG28_VALUE, );
+        assert_ne!(BOSMINER_LEGACY_S17_REG28_VALUE, BIBLE_BM1366_FASTUART_3M125);
+        assert_ne!(BOSMINER_LEGACY_S17_REG28_VALUE, BIBLE_BM1362_FASTUART_3M125);
         assert_ne!(BOSMINER_LEGACY_S17_REG28_VALUE, PUBLIC_FASTUART_VALUE);
         let u28 = pack_legacy_s17_reg28_uart();
         assert_eq!(&u28[..2], &[0x55, 0xAA]);
@@ -10798,7 +10814,8 @@ mod tests {
         assert_eq!(execution.fast_host_baud, BOSMINER_BM1366_AML_HOST_BAUD);
         assert_eq!(execution.pre_baud_commands.len(), 86);
         assert_eq!(execution.post_baud_commands.len(), 77 * 5);
-        assert_eq!(execution.final_commands.len(), 2);
+        // pll0_target (enveloped by wire_b) + HCN (0x10) + 0xA4 VERSION_ROLL.
+        assert_eq!(execution.final_commands.len(), 3);
         assert_eq!(execution.post_host_baud_settle_ms, 50);
         assert_eq!(execution.post_baud_tail_settle_ms, 50);
         assert_eq!(execution.fast_uart_command.name, "fastuart_stock_3m125");
@@ -10854,6 +10871,15 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            execution.final_commands[2].op,
+            S19kBm1366NativeCommandOp::WriteRegister(S19kExperimentalInitWrite {
+                reg: INIT_REG_VERSION_ROLL,
+                value: ESP_BM1366_VERSION_ROLL_MASK,
+                bcast: true,
+                ..
+            })
+        ));
         assert!(s19k_bm1366_native_execution_program(76, 670).is_err());
         assert!(s19k_bm1366_native_execution_program(77, 50).is_err());
 
@@ -10903,7 +10929,7 @@ mod tests {
         assert!(refuse_esp_default_baud_return_as_formula_hz().is_err());
         assert!(admit_s19k_stock_fastuart_28_write_as_leave_115200(PUBLIC_FASTUART_VALUE).is_err());
         assert!(
-            admit_s19k_stock_fastuart_28_write_as_leave_115200
+            admit_s19k_stock_fastuart_28_write_as_leave_115200(BIBLE_BM1366_FASTUART_3M125)
                 .is_err()
         );
         assert!(

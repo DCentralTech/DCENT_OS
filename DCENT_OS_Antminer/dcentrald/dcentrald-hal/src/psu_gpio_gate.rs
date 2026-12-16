@@ -5,10 +5,8 @@
 //! `0x10`. Without that gate, every PSU opcode EIOs even when the frame bytes
 //! and retry strategy are otherwise correct.
 //!
-//! Prefer the explicit `pwr_control_gpio` from the am2 production config.
-//! Device-tree labels are useful when present, but `a lab unit` bring-up showed
-//! stale or absent labels can point at the wrong line; fail closed if the
-//! label cannot be resolved.
+//! Production binds PWR_CONTROL to GPIO907 and its admitted wiring recipe.
+//! Other GPIO numbers and device-tree labels are for lab builds.
 
 use std::fs;
 use std::path::Path;
@@ -147,11 +145,11 @@ impl GpioIo for SysfsGpioIo {
     }
 
     fn read_direction(&self, gpio: u32) -> Result<String> {
-        read_trimmed(&direction_path(gpio))
+        read_gpio_attribute(direction_path(gpio))
     }
 
     fn read_value(&self, gpio: u32) -> Result<bool> {
-        read_value(gpio)
+        read_value(Path::new(&gpio_dir(gpio)))
     }
 
     fn write_direction(&self, gpio: u32, direction: &str) -> Result<()> {
@@ -159,7 +157,7 @@ impl GpioIo for SysfsGpioIo {
     }
 
     fn write_value(&self, gpio: u32, high: bool) -> Result<()> {
-        write_value(gpio, high)
+        write_value(Path::new(&gpio_dir(gpio)), high)
     }
 
     fn unexport(&self, gpio: u32) -> Result<()> {
@@ -171,13 +169,44 @@ impl GpioIo for SysfsGpioIo {
 impl PsuGpioGate {
     /// Assert the am2 PSU hardware gate before any PSU I2C access.
     ///
-    /// `spec` accepts:
-    /// - `None` -> lookup `label:PWR_CONTROL`
-    /// - `label:PWR_CONTROL`
-    /// - `gpio:901`
-    /// - `901`
+    /// An absent or empty spec, `PWR_CONTROL`, `label:PWR_CONTROL`, `907`
+    /// and `gpio:907` name the same recipe-qualified line.
     pub fn assert(spec: Option<&str>) -> Result<Self> {
         Self::assert_with_io(spec, Arc::new(SysfsGpioIo))
+    }
+
+    /// Explicit retail APW12 am2-s19j active-LOW (0=ON, 1=OFF) entry point for
+    /// call sites that have already validated a clean retail APW12 config
+    /// (without Loki APW3 override). Refuses if a conflicting non-ActiveLow
+    /// recipe polarity is installed or if the spec targets a different pin.
+    pub fn assert_for_retail_apw12(spec: Option<&str>) -> Result<Self> {
+        Self::assert_for_retail_apw12_with_io(spec, Arc::new(SysfsGpioIo))
+    }
+
+    fn assert_for_retail_apw12_with_io(spec: Option<&str>, io: Arc<dyn GpioIo>) -> Result<Self> {
+        let gpio = resolve_gpio(spec)?;
+        if gpio != crate::board_control::AM2_PSU_ENABLE_GPIO {
+            return Err(HalError::Gpio(format!(
+                "retail APW12 PWR_CONTROL requires gpio{}, got gpio{}",
+                crate::board_control::AM2_PSU_ENABLE_GPIO,
+                gpio
+            )));
+        }
+        let declared = dcentrald_common::runtime_hardware_recipe::gpio907_polarity()
+            .unwrap_or(dcentrald_common::runtime_hardware_recipe::PowerControlPolarity::ActiveLow);
+        if declared != dcentrald_common::runtime_hardware_recipe::PowerControlPolarity::ActiveLow {
+            return Err(HalError::Gpio(
+                "installed hardware recipe contradicts retail APW12 active-LOW gpio907 polarity"
+                    .into(),
+            ));
+        }
+        tracing::info!(
+            gpio,
+            active_low = true,
+            dmm_verified = dcentrald_common::runtime_hardware_recipe::gpio907_dmm_verified(),
+            "Asserting AM2 retail APW12 PWR_CONTROL gate (carrier-convention active-LOW)"
+        );
+        Self::assert_resolved_with_io(gpio, true, io)
     }
 
     fn assert_with_io(spec: Option<&str>, io: Arc<dyn GpioIo>) -> Result<Self> {
@@ -185,6 +214,12 @@ impl PsuGpioGate {
         // Resolve polarity before exporting or mutating the line, then retain
         // it immutably for the full RAII session and terminal closeout.
         let active_low = pwr_control_active_low(gpio)?;
+        tracing::debug!(
+            gpio,
+            active_low,
+            dmm_verified = dcentrald_common::runtime_hardware_recipe::gpio907_dmm_verified(),
+            "Resolved AM2 PWR_CONTROL polarity for PsuGpioGate"
+        );
         Self::assert_resolved_with_io(gpio, active_low, io)
     }
 
@@ -225,8 +260,9 @@ impl PsuGpioGate {
         // setting output direction and the initial latch as one operation.
         // Establish electrical OFF before attempting ON so changing an input
         // to an output cannot expose an inherited ON latch even transiently.
-        let off_direction = if off_level { "high" } else { "low" };
-        if let Err(error) = gate.io.write_direction(gpio, off_direction) {
+        if let Err(error) = gate.io.write_direction(gpio, raw_direction(off_level))
+            .and_then(|()| gate.require_output())
+        {
             let rollback = gate.force_safe_off_verified();
             return Err(HalError::Gpio(format!(
                 "PWR_CONTROL gpio{} failed to establish terminal-OFF output before assert: {}; terminal OFF rollback={:?}",
@@ -291,6 +327,15 @@ impl PsuGpioGate {
         self.asserted
     }
 
+    fn require_output(&self) -> Result<()> {
+        if self.io.read_direction(self.gpio)? != "out" {
+            return Err(HalError::Gpio(format!(
+                "PWR_CONTROL gpio{} direction is not output", self.gpio
+            )));
+        }
+        Ok(())
+    }
+
     /// Test-only constructor: builds a guard for a fake line without touching
     /// `/sys`. `Drop`/`deassert` will fail their sysfs writes (swallowed by
     /// `Drop`), so don't rely on them in tests beyond "must not panic".
@@ -327,27 +372,10 @@ impl PsuGpioGate {
             return Ok(());
         }
 
-        match self.restore_direction.as_str() {
-            "in" => self.io.write_direction(self.gpio, "in")?,
-            "out" => {
-                self.io.write_direction(self.gpio, "out")?;
-                if let Some(prev) = self.restore_value {
-                    self.io.write_value(self.gpio, prev)?;
-                }
-            }
-            other => {
-                tracing::warn!(
-                    gpio = self.gpio,
-                    direction = other,
-                    "Unexpected GPIO direction while restoring PWR_CONTROL; falling back to stored value"
-                );
-                if let Some(prev) = self.restore_value {
-                    self.io.write_direction(self.gpio, "out")?;
-                    self.io.write_value(self.gpio, prev)?;
-                } else {
-                    self.io.write_direction(self.gpio, "in")?;
-                }
-            }
+        match (self.restore_direction.as_str(), self.restore_value) {
+            ("in", _) => self.io.write_direction(self.gpio, "in")?,
+            ("out", Some(previous)) => self.io.write_direction(self.gpio, raw_direction(previous))?,
+            _ => return self.force_safe_off_verified().map(|_| ()),
         }
 
         if self.exported_by_us {
@@ -377,8 +405,9 @@ impl PsuGpioGate {
         let off_level = self.off_level;
         self.terminal_off_retry = Some(off_level);
 
-        self.io.write_direction(self.gpio, "out")?;
+        self.io.write_direction(self.gpio, raw_direction(off_level))?;
         self.io.write_value(self.gpio, off_level)?;
+        self.require_output()?;
         let observed = self.io.read_value(self.gpio)?;
         if observed != off_level {
             return Err(HalError::Gpio(format!(
@@ -411,54 +440,42 @@ impl PsuGpioGate {
 
 impl Drop for PsuGpioGate {
     fn drop(&mut self) {
-        if self.terminal_restore_retired {
-            if let Some(off_level) = self.terminal_off_retry {
-                let result = self
-                    .io
-                    .write_direction(self.gpio, "out")
-                    .and_then(|()| self.io.write_value(self.gpio, off_level))
-                    .and_then(|()| {
-                        let observed = self.io.read_value(self.gpio)?;
-                        if observed == off_level {
-                            Ok(())
-                        } else {
-                            Err(HalError::Gpio(format!(
-                                "PWR_CONTROL gpio{} terminal OFF retry readback mismatch: expected {}, read {}",
-                                self.gpio, off_level as u8, observed as u8
-                            )))
-                        }
-                    });
-                match result {
-                    Ok(()) => tracing::warn!(
-                        gpio = self.gpio,
-                        off_level,
-                        "PWR_CONTROL terminal safe-off retry succeeded during Drop"
-                    ),
-                    Err(error) => tracing::error!(
-                        gpio = self.gpio,
-                        off_level,
-                        error = %error,
-                        "PWR_CONTROL terminal safe-off retry failed during Drop; inherited state remains retired"
-                    ),
-                }
+        if !self.terminal_restore_retired {
+            if let Err(e) = self.deassert() {
+                tracing::warn!(gpio = self.gpio, error = %e, "Failed to restore PWR_CONTROL on drop");
             }
-            return;
         }
-        if let Err(e) = self.deassert() {
-            tracing::warn!(gpio = self.gpio, error = %e, "Failed to restore PWR_CONTROL on drop");
+        if let Some(off_level) = self.terminal_off_retry {
+            match self.force_safe_off_verified() {
+                Ok(_) => tracing::warn!(
+                    gpio = self.gpio,
+                    off_level,
+                    "PWR_CONTROL terminal safe-off retry succeeded during Drop"
+                ),
+                Err(error) => tracing::error!(
+                    gpio = self.gpio,
+                    off_level,
+                    error = %error,
+                    "PWR_CONTROL terminal safe-off retry failed during Drop; inherited state remains retired"
+                ),
+            }
         }
     }
 }
 
 fn pwr_control_active_low(gpio: u32) -> Result<bool> {
     let active_low = env_flag("DCENT_AM2_PWR_CONTROL_ACTIVE_LOW");
-    if gpio != crate::board_control::AM2_PSU_ENABLE_GPIO {
-        return Ok(active_low);
-    }
     let lab_declared = dcentrald_common::lab_env::var_os("DCENT_AM2_PWR_CONTROL_ACTIVE_LOW").is_some()
         || dcentrald_common::lab_env::var_os("DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH").is_some();
+    let declared = if gpio == crate::board_control::AM2_PSU_ENABLE_GPIO {
+        dcentrald_common::runtime_hardware_recipe::gpio907_polarity()
+    } else if dcentrald_common::lab_env::compiled() {
+        Some(dcentrald_common::runtime_hardware_recipe::PowerControlPolarity::ActiveHigh)
+    } else {
+        return Err(HalError::Gpio(format!("GPIO {gpio} is outside the AM2 PWR_CONTROL recipe")));
+    };
     dcentrald_common::runtime_hardware_recipe::resolve_power_control_polarity(
-        dcentrald_common::runtime_hardware_recipe::gpio907_polarity(),
+        declared,
         lab_declared.then(|| (active_low, env_flag("DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH"))),
     )
     .map(|polarity| polarity.active_low())
@@ -475,17 +492,18 @@ fn resolve_gpio(spec: Option<&str>) -> Result<u32> {
         // spec. Previously this label went to DT `gpio-line-names`, which a unit
         // test pins to gpio901 for the 0x41210000 bank — a teardown/assert
         // divergence that could leave the rail energized. Only a NON-canonical
-        // label still falls through to DT lookup (the `a lab unit` bring-up fallback).
+        // label in a lab build can use the DT bring-up fallback.
         ParsedSpec::Label(label) if label.eq_ignore_ascii_case(DEFAULT_LABEL) => {
             Ok(crate::board_control::AM2_PSU_ENABLE_GPIO)
         }
-        ParsedSpec::Label(label) => match find_gpio_by_dt_label(label)? {
-            Some(gpio) => Ok(gpio),
-            None => Err(HalError::Gpio(format!(
-                "failed to resolve GPIO label '{}' from DT gpio-line-names",
-                label
-            ))),
-        },
+        ParsedSpec::Label(label) if dcentrald_common::lab_env::compiled() => {
+            find_gpio_by_dt_label(label)?.ok_or_else(|| HalError::Gpio(format!(
+                "failed to resolve GPIO label '{}' from DT gpio-line-names", label
+            )))
+        }
+        ParsedSpec::Label(label) => Err(HalError::Gpio(format!(
+            "GPIO label '{label}' is outside the AM2 PWR_CONTROL recipe"
+        ))),
     }
 }
 
@@ -561,10 +579,6 @@ fn direction_path(gpio: u32) -> String {
     format!("{}/direction", gpio_dir(gpio))
 }
 
-fn value_path(gpio: u32) -> String {
-    format!("{}/value", gpio_dir(gpio))
-}
-
 fn ensure_exported(gpio: u32) -> Result<ExportOutcome> {
     let dir = gpio_dir(gpio);
     if Path::new(&dir).exists() {
@@ -596,15 +610,36 @@ fn ensure_exported(gpio: u32) -> Result<ExportOutcome> {
     }
 }
 
-fn read_trimmed(path: &str) -> Result<String> {
-    Ok(fs::read_to_string(path)
-        .map_err(|e| HalError::Gpio(format!("read {}: {}", path, e)))?
-        .trim()
-        .to_string())
+fn read_gpio_attribute(path: impl AsRef<Path>) -> Result<String> {
+    let path = path.as_ref();
+    let mut value = fs::read_to_string(path)
+        .map_err(|e| HalError::Gpio(format!("read {}: {}", path.display(), e)))?;
+    // Sysfs terminates its record with LF. Extra records or other whitespace
+    // must not turn a malformed attribute into a valid cut receipt.
+    if value.ends_with('\n') {
+        value.pop();
+    }
+    Ok(value)
 }
 
-fn read_value(gpio: u32) -> Result<bool> {
-    Ok(read_trimmed(&value_path(gpio))? == "1")
+fn read_value(dir: &Path) -> Result<bool> {
+    require_raw_mode(dir)?;
+    match read_gpio_attribute(dir.join("value"))?.as_str() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        value => Err(HalError::Gpio(format!("{} invalid value '{value}'", dir.display()))),
+    }
+}
+
+fn require_raw_mode(dir: &Path) -> Result<()> {
+    if read_gpio_attribute(dir.join("active_low"))? != "0" {
+        return Err(HalError::Gpio(format!("{} logical value is not raw", dir.display())));
+    }
+    Ok(())
+}
+
+fn raw_direction(high: bool) -> &'static str {
+    if high { "high" } else { "low" }
 }
 
 fn write_direction(gpio: u32, dir: &str) -> Result<()> {
@@ -612,132 +647,23 @@ fn write_direction(gpio: u32, dir: &str) -> Result<()> {
         .map_err(|e| HalError::Gpio(format!("GPIO {} direction {}: {}", gpio, dir, e)))
 }
 
-fn write_value(gpio: u32, high: bool) -> Result<()> {
-    fs::write(value_path(gpio), if high { "1" } else { "0" })
-        .map_err(|e| HalError::Gpio(format!("GPIO {} value {}: {}", gpio, high as u8, e)))
+fn write_value(dir: &Path, high: bool) -> Result<()> {
+    require_raw_mode(dir)?;
+    fs::write(dir.join("value"), if high { "1" } else { "0" })
+        .map_err(|e| HalError::Gpio(format!("{} value {}: {}", dir.display(), high as u8, e)))
 }
+
+#[cfg(test)]
+#[path = "psu_gpio_gate_tests.rs"]
+mod tests_powercut;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeSet, VecDeque};
+    use super::tests_powercut::{FakeGpioIo, FakeOp};
     use std::sync::Mutex;
 
     static POLARITY_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum FakeOp {
-        EnsureExported,
-        ReadDirection,
-        ReadValue,
-        WriteDirection(String),
-        WriteValue(bool),
-        Unexport,
-    }
-
-    #[derive(Debug)]
-    struct FakeGpioState {
-        operations: Vec<FakeOp>,
-        direction: String,
-        value: bool,
-        fail_calls: BTreeSet<usize>,
-        read_overrides: VecDeque<bool>,
-    }
-
-    #[derive(Debug)]
-    struct FakeGpioIo {
-        state: Mutex<FakeGpioState>,
-    }
-
-    impl FakeGpioIo {
-        fn inherited(direction: &str, value: bool) -> Arc<Self> {
-            Arc::new(Self {
-                state: Mutex::new(FakeGpioState {
-                    operations: Vec::new(),
-                    direction: direction.to_string(),
-                    value,
-                    fail_calls: BTreeSet::new(),
-                    read_overrides: VecDeque::new(),
-                }),
-            })
-        }
-
-        fn fail_call(&self, call_index: usize) {
-            self.state.lock().unwrap().fail_calls.insert(call_index);
-        }
-
-        fn override_next_read(&self, value: bool) {
-            self.state.lock().unwrap().read_overrides.push_back(value);
-        }
-
-        fn snapshot(&self) -> (Vec<FakeOp>, String, bool) {
-            let state = self.state.lock().unwrap();
-            (
-                state.operations.clone(),
-                state.direction.clone(),
-                state.value,
-            )
-        }
-
-        fn record(state: &mut FakeGpioState, operation: FakeOp) -> Result<()> {
-            let call_index = state.operations.len();
-            state.operations.push(operation);
-            if state.fail_calls.remove(&call_index) {
-                return Err(HalError::Gpio(format!(
-                    "injected GPIO failure at call {call_index}"
-                )));
-            }
-            Ok(())
-        }
-    }
-
-    impl GpioIo for FakeGpioIo {
-        fn ensure_exported(&self, _gpio: u32) -> Result<ExportOutcome> {
-            let mut state = self.state.lock().unwrap();
-            Self::record(&mut state, FakeOp::EnsureExported)?;
-            Ok(ExportOutcome::Existed)
-        }
-
-        fn read_direction(&self, _gpio: u32) -> Result<String> {
-            let mut state = self.state.lock().unwrap();
-            Self::record(&mut state, FakeOp::ReadDirection)?;
-            Ok(state.direction.clone())
-        }
-
-        fn read_value(&self, _gpio: u32) -> Result<bool> {
-            let mut state = self.state.lock().unwrap();
-            Self::record(&mut state, FakeOp::ReadValue)?;
-            Ok(state.read_overrides.pop_front().unwrap_or(state.value))
-        }
-
-        fn write_direction(&self, _gpio: u32, direction: &str) -> Result<()> {
-            let mut state = self.state.lock().unwrap();
-            Self::record(&mut state, FakeOp::WriteDirection(direction.to_string()))?;
-            state.direction = if matches!(direction, "high" | "low") {
-                "out".to_string()
-            } else {
-                direction.to_string()
-            };
-            if direction == "high" {
-                state.value = true;
-            } else if direction == "low" {
-                state.value = false;
-            }
-            Ok(())
-        }
-
-        fn write_value(&self, _gpio: u32, high: bool) -> Result<()> {
-            let mut state = self.state.lock().unwrap();
-            Self::record(&mut state, FakeOp::WriteValue(high))?;
-            state.value = high;
-            Ok(())
-        }
-
-        fn unexport(&self, _gpio: u32) -> Result<()> {
-            let mut state = self.state.lock().unwrap();
-            Self::record(&mut state, FakeOp::Unexport)
-        }
-    }
 
     #[test]
     fn parse_numeric_gpio_specs() {
@@ -781,6 +707,40 @@ mod tests {
         assert!(receipt.off_level());
     }
 
+    fn check_sysfs_raw_values() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = format!("/tmp/wp15-gpio-value-{}-{nonce}", std::process::id());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mode = Path::new(&dir).join("active_low");
+        let value = Path::new(&dir).join("value");
+        let attributes = Path::new(&dir);
+        let mut refused = true;
+
+        for inversion in [None, Some("1\n"), Some("invalid\n"), Some("0\n\n")] {
+            if let Some(contents) = inversion {
+                fs::write(&mode, contents).unwrap();
+            }
+            fs::write(&value, "1\n").unwrap();
+            refused &= read_value(attributes).is_err();
+            refused &= write_value(attributes, false).is_err();
+            refused &= fs::read_to_string(&value).unwrap() == "1\n";
+        }
+        fs::write(&mode, "0\n").unwrap();
+        for invalid in ["", "junk", "2\n", "0\n1\n", "1\n\n", " 1\n"] {
+            fs::write(&value, invalid).unwrap();
+            refused &= read_value(attributes).is_err();
+        }
+        for raw in [true, false] {
+            assert!(write_value(attributes, raw).is_ok());
+            assert_eq!(read_value(attributes).ok(), Some(raw));
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert!(refused);
+    }
+
     #[test]
     fn injected_gpio_lifecycle_establishes_off_before_on_and_never_restores_inherited_on() {
         let fake = FakeGpioIo::inherited("out", true);
@@ -802,10 +762,12 @@ mod tests {
                 FakeOp::ReadDirection,
                 FakeOp::ReadValue,
                 FakeOp::WriteDirection("low".to_string()),
+                FakeOp::ReadDirection,
                 FakeOp::WriteValue(true),
                 FakeOp::ReadValue,
-                FakeOp::WriteDirection("out".to_string()),
+                FakeOp::WriteDirection("low".to_string()),
                 FakeOp::WriteValue(false),
+                FakeOp::ReadDirection,
                 FakeOp::ReadValue,
             ]
         );
@@ -813,20 +775,28 @@ mod tests {
 
     #[test]
     fn injected_assertion_failures_are_bounded_and_post_mutation_failures_end_off() {
+        check_sysfs_raw_values();
 
-        for failure_call in [0usize, 1, 3, 4, 5] {
+        for (failure_op, skip, after_mutation) in [
+            (FakeOp::EnsureExported, 0, false),
+            (FakeOp::ReadDirection, 0, false),
+            (FakeOp::WriteDirection("low".into()), 0, true),
+            (FakeOp::ReadDirection, 1, true),
+            (FakeOp::WriteValue(true), 0, true),
+            (FakeOp::ReadValue, 1, true),
+        ] {
             let fake = FakeGpioIo::inherited("out", true);
-            fake.fail_call(failure_call);
+            fake.fail_on(failure_op.clone(), skip);
             let result = PsuGpioGate::assert_resolved_with_io(907, false, fake.clone());
             assert!(
                 result.is_err(),
-                "failure call {failure_call} must reject assert"
+                "failure at {failure_op:?} must reject assert"
             );
             let (_, _, value) = fake.snapshot();
-            if failure_call >= 3 {
+            if after_mutation {
                 assert!(
                     !value,
-                    "post-mutation failure call {failure_call} must finish electrically OFF"
+                    "post-mutation failure at {failure_op:?} must finish electrically OFF"
                 );
             }
         }
@@ -835,7 +805,7 @@ mod tests {
         // for safe assertion. Losing that read must remain explicit in the
         // trace and terminal closeout must still prove OFF.
         let fake = FakeGpioIo::inherited("out", true);
-        fake.fail_call(2);
+        fake.fail_on(FakeOp::ReadValue, 0);
         let mut gate = PsuGpioGate::assert_resolved_with_io(907, false, fake.clone()).unwrap();
         assert_eq!(gate.restore_value, None);
         gate.force_safe_off_verified().unwrap();
@@ -846,11 +816,15 @@ mod tests {
     #[test]
     fn injected_terminal_failures_are_retried_by_drop_without_inherited_restore() {
 
-        for terminal_failure_offset in 0usize..=2 {
+        for failure_op in [
+            FakeOp::WriteDirection("low".into()),
+            FakeOp::WriteValue(false),
+            FakeOp::ReadDirection,
+            FakeOp::ReadValue,
+        ] {
             let fake = FakeGpioIo::inherited("out", true);
             let mut gate = PsuGpioGate::assert_resolved_with_io(907, false, fake.clone()).unwrap();
-            let first_terminal_call = fake.snapshot().0.len();
-            fake.fail_call(first_terminal_call + terminal_failure_offset);
+            fake.fail_on(failure_op, 0);
             assert!(gate.force_safe_off_verified().is_err());
             assert!(gate.terminal_restore_retired);
             assert_eq!(gate.terminal_off_retry, Some(false));
@@ -876,7 +850,7 @@ mod tests {
         let fake = FakeGpioIo::inherited("out", false);
         let mut gate = PsuGpioGate::assert_resolved_with_io(907, true, fake.clone()).unwrap();
         assert!(!fake.snapshot().2, "active-low ON is low");
-        fake.fail_call(fake.snapshot().0.len());
+        fake.fail_on(FakeOp::WriteDirection("high".into()), 0);
         assert!(gate.force_safe_off_verified().is_err());
         assert_eq!(gate.terminal_off_retry, Some(true));
         drop(gate);
@@ -902,6 +876,33 @@ mod tests {
         let fake = FakeGpioIo::inherited("out", true);
         assert!(PsuGpioGate::assert_with_io(Some("gpio:907"), fake.clone()).is_err());
         assert!(fake.snapshot().0.is_empty(), "unknown polarity must not export or write");
+        for spec in [None, Some(""), Some("PWR_CONTROL"), Some("label:PWR_CONTROL"), Some("907")] {
+            assert_eq!(resolve_gpio(spec).unwrap(), 907);
+            assert!(PsuGpioGate::assert_with_io(spec, fake.clone()).is_err());
+            assert!(fake.snapshot().0.is_empty());
+        }
+        if dcentrald_common::lab_env::compiled() {
+            // This child runs this one test, with both inherited markers cleared.
+            for (low, high, off) in [
+                ("1", "0", Some(true)), ("0", "1", Some(false)),
+                ("1", "1", None), ("0", "0", None),
+            ] {
+                std::env::set_var("DCENT_AM2_PWR_CONTROL_ACTIVE_LOW", low);
+                std::env::set_var("DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH", high);
+                for spec in ["gpio:907", "gpio:901"] {
+                    let io = FakeGpioIo::inherited("out", false);
+                    let result = PsuGpioGate::assert_with_io(Some(spec), io.clone());
+                    if let Some(off_level) = off {
+                        let mut gate = result.unwrap();
+                        assert_eq!(io.snapshot().2, !off_level);
+                        assert_eq!(gate.force_safe_off_verified().unwrap().off_level(), off_level);
+                    } else {
+                        assert!(result.is_err());
+                        assert!(io.snapshot().0.is_empty());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -942,5 +943,24 @@ mod tests {
             Some(value) => std::env::set_var(high_key, value),
             None => std::env::remove_var(high_key),
         }
+    }
+
+    #[test]
+    fn retail_apw12_entry_point_asserts_active_low_and_safe_off_drives_high() {
+        let io = FakeGpioIo::inherited("in", false);
+        let mut gate = PsuGpioGate::assert_for_retail_apw12_with_io(Some("gpio:907"), io.clone())
+            .expect("retail APW12 active-LOW assert should succeed on gpio907");
+        assert!(gate.active_low);
+        assert!(gate.off_level);
+        // Active-LOW asserted ON means raw value == false (0).
+        assert!(!io.snapshot().2);
+        let receipt = gate
+            .force_safe_off_verified()
+            .expect("retail APW12 safe-off should drive raw HIGH (1)");
+        assert!(receipt.off_level());
+        assert!(io.snapshot().2);
+        // Non-907 pins are refused by the retail APW12 entry point before any sysfs I/O.
+        assert!(PsuGpioGate::assert_for_retail_apw12_with_io(Some("gpio:901"), io).is_err());
+        assert!(PsuGpioGate::assert_for_retail_apw12(Some("gpio:901")).is_err());
     }
 }

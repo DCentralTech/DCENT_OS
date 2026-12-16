@@ -65,7 +65,20 @@ dual-UART proof (ttyS1+ttyS2, 77-chip ladders both boards); stock topol \
 BHB56902 (default) = 77/chain (11 dom x 7), interval 2, PIC1704 @ i2c 0x20, \
 APW12 @ i2c 0x10 gpio 907 (s19k-pro-merge-20240409 zynq7007 record, \
 extraction tree \
-); \
+vendor-inputs/extractions/asicminingsupplies/s19k-pro-merge-20240409/); \
+HAL parity S19K_NATIVE_EXPECTED_CHIPS_PER_UART = 77";
+
+/// Stock topol S19k Pro NoPic 7-MTD geometry citation (distinct from 6-MTD
+/// `am3-s19k`): BHB5690x NoPic family (BHB56901/02/03/06/07; BHB56902/03
+/// two-vendor GPIO437 0=ON/1=OFF traced, 77/chain, 3 chains, interval 2,
+/// NoPic PSU control APW12/APW17 via /dev/i2c-1 + GPIO437; 7-MTD NAND
+/// `mtd5=config`, `mtd6=nvdata` UBIFS).
+pub const AM3_S19KPRO_NOPIC_STOCK_BASIS: &str = "am3-s19kpro: exact 7-MTD Amlogic A113D \
+NoPic S19k Pro target (distinct from 6-MTD am3-s19k); BHB5690x family \
+(BHB56901/BHB56902/BHB56903/BHB56906/BHB56907, 77/chain, 11 dom x 7, 3 chains, \
+interval 2, Has_Pic=false, CtrlBoard LM75A before ASIC probe); two-vendor traced \
+GPIO437 0=ON/1=OFF for BHB56902/BHB56903 with APW12/APW17 PSU control @ i2c 0x10; \
+7-MTD storage mtd5=config + mtd6=nvdata UBIFS (ubi0:nvdada_log); \
 HAL parity S19K_NATIVE_EXPECTED_CHIPS_PER_UART = 77";
 
 /// S19 XP stock-contract citation (Phase A §3.8, verified B8 desk-side).
@@ -101,9 +114,9 @@ per-chain PIC1704 @ 0x20 + 4x LM75A @ 0x48-0x4B, hashboard EEPROM AT24C02D @ \
 mV, mix_levels 515..400 MHz; merge also ships AMLCtrl (sealed ANDROID! \
 code-9, 15,086,080 B) and CVCtrl records";
 
-/// The per-platform BM1366 serial table. One admitted row (am3-s19k) + the
-/// two evidence-only XP rows.
-pub const BM1366_SERIAL_PLATFORMS: [Bm1366SerialPlatformProfile; 3] = [
+/// The per-platform BM1366 serial table: 6-MTD `am3-s19k`, 7-MTD NoPic
+/// `am3-s19kpro`, and the two 110-chip XP rows (`am3-s19xp`, `am3-s19jxp`).
+pub const BM1366_SERIAL_PLATFORMS: [Bm1366SerialPlatformProfile; 4] = [
     Bm1366SerialPlatformProfile {
         board_target: "am3-s19k",
         expected_chips_per_uart: BM1366_S19K_EXPECTED_CHIPS_PER_UART,
@@ -111,6 +124,14 @@ pub const BM1366_SERIAL_PLATFORMS: [Bm1366SerialPlatformProfile; 3] = [
         dispatch_admitted: true,
         dispatch_gate: "",
         stock_basis: S19K_STOCK_BASIS,
+    },
+    Bm1366SerialPlatformProfile {
+        board_target: "am3-s19kpro",
+        expected_chips_per_uart: BM1366_S19K_EXPECTED_CHIPS_PER_UART,
+        stock_chain_count: 3,
+        dispatch_admitted: true,
+        dispatch_gate: "",
+        stock_basis: AM3_S19KPRO_NOPIC_STOCK_BASIS,
     },
     Bm1366SerialPlatformProfile {
         board_target: "am3-s19xp",
@@ -168,21 +189,52 @@ mod tests {
         targets.sort_unstable();
         targets.dedup();
         assert_eq!(targets.len(), BM1366_SERIAL_PLATFORMS.len());
-        for expected in ["am3-s19k", "am3-s19xp", "am3-s19jxp"] {
+        for expected in ["am3-s19k", "am3-s19kpro", "am3-s19xp", "am3-s19jxp"] {
             assert!(targets.contains(&expected), "missing {expected}");
         }
     }
 
     #[test]
-    fn three_native_routes_keep_s19k_geometry_separate() {
+    fn four_native_routes_keep_s19k_and_s19kpro_geometry_separate_from_xp() {
         let admitted: Vec<_> = BM1366_SERIAL_PLATFORMS
             .iter()
             .filter(|profile| profile.dispatch_admitted)
             .collect();
-        assert_eq!(admitted.len(), 3);
+        assert_eq!(admitted.len(), 4);
         assert_eq!(admitted[0].board_target, "am3-s19k");
         assert_eq!(admitted[0].expected_chips_per_uart, 77);
         assert!(admitted[0].dispatch_gate.is_empty());
+        assert_eq!(admitted[1].board_target, "am3-s19kpro");
+        assert_eq!(admitted[1].expected_chips_per_uart, 77);
+        assert_eq!(admitted[1].stock_chain_count, 3);
+        assert!(admitted[1].dispatch_gate.is_empty());
+    }
+
+    #[test]
+    fn s19kpro_nopic_row_is_dispatch_admitted_and_distinct_from_s19k() {
+        let s19k = bm1366_dispatch_admitted_serial_platform("am3-s19k").unwrap();
+        let s19kpro = bm1366_dispatch_admitted_serial_platform("am3-s19kpro").unwrap();
+        assert_ne!(s19k.board_target, s19kpro.board_target);
+        assert_eq!(s19kpro.expected_chips_per_uart, 77);
+        assert_eq!(s19kpro.stock_chain_count, 3);
+        assert!(s19kpro.dispatch_admitted);
+        assert!(s19kpro.dispatch_gate.is_empty());
+        for needle in [
+            "BHB56901",
+            "BHB56902",
+            "BHB56903",
+            "BHB56906",
+            "BHB56907",
+            "7-MTD",
+            "Has_Pic=false",
+            "GPIO437 0=ON/1=OFF",
+            "S19K_NATIVE_EXPECTED_CHIPS_PER_UART",
+        ] {
+            assert!(
+                s19kpro.stock_basis.contains(needle),
+                "am3-s19kpro basis missing {needle}"
+            );
+        }
     }
 
     #[test]

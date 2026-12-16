@@ -360,7 +360,7 @@ pub const TMP1075_ADDR_SECONDARY: u8 = 0x4B;
 const TMP1075_REG_TEMP: u8 = 0x00;
 /// TMP1075 register: Configuration (R/W)
 const TMP1075_REG_CONFIG: u8 = 0x01;
-/// TMP1075 register: Device ID (read-only, should be 0x0075)
+/// TMP1075 register: Device ID (read-only, big-endian 0x7500 per TI datasheet Table 7-11)
 const TMP1075_REG_DEVICE_ID: u8 = 0x0F;
 
 /// TMP1075 digital temperature sensor (TI).

@@ -95,8 +95,16 @@ fn logging_filter(level: &str, dcent: Option<&str>, rust: Option<&str>) -> (EnvF
     let level = level
         .parse::<tracing::level_filters::LevelFilter>()
         .unwrap_or(tracing::level_filters::LevelFilter::INFO);
+    // release-hygiene 2026-10-14 (S19-JOURNEY-OUTCOME §4.4/2, twin-proven
+    // by the s19-census lane): the `firstlight` target (the
+    // DCENT_FIRSTLIGHT_CENSUS / DCENT_FIRSTLIGHT_WORK install receipts)
+    // was introduced by c4a32ef30 without a defaults entry — with no
+    // global fallback directive EnvFilter DISABLES unmatched targets, so
+    // the receipts were filtered at log_level=info even though the
+    // publish executed. It rides the configured level exactly like the
+    // other first-class local targets.
     let defaults = format!(
-        "dcentrald={level},dcentrald_hal={level},dcentrald_asic={level},dcentrald_stratum={level},dcentrald_thermal={level},dcentrald_diagnostics={level},dcentrald_api={level},boot={level},hyper=warn,tower=warn,axum=warn"
+        "dcentrald={level},dcentrald_hal={level},dcentrald_asic={level},dcentrald_stratum={level},dcentrald_thermal={level},dcentrald_diagnostics={level},dcentrald_api={level},boot={level},firstlight={level},hyper=warn,tower=warn,axum=warn"
     );
     let fallback = || EnvFilter::new(&defaults);
     if let Some(value) = dcent.filter(|v| !v.trim().is_empty()) {
@@ -227,6 +235,13 @@ mod tests {
             assert!(tracing::enabled!(target: "dcentrald_stratum", tracing::Level::DEBUG));
             assert!(!tracing::enabled!(target: "dcentrald_hal", tracing::Level::DEBUG));
             assert!(!tracing::enabled!(target: "hyper", tracing::Level::INFO));
+            // release-hygiene 2026-10-14 (§4.4/2): the firstlight install
+            // receipts (DCENT_FIRSTLIGHT_CENSUS / DCENT_FIRSTLIGHT_WORK)
+            // must be visible at the DEFAULT level — the census lane proved
+            // they were filtered at log_level=info before the target was
+            // added to the defaults (introduced c4a32ef30, omission fixed
+            // here). A shorthand override must not drop them either.
+            assert!(tracing::enabled!(target: "firstlight", tracing::Level::INFO));
         });
     }
 
@@ -239,6 +254,62 @@ mod tests {
             assert!(tracing::enabled!(target: "boot", tracing::Level::DEBUG));
             assert!(tracing::enabled!(target: "dcentrald_stratum", tracing::Level::DEBUG));
             assert!(!tracing::enabled!(target: "hyper", tracing::Level::DEBUG));
+            // release-hygiene 2026-10-14 (§4.4/2): same attribution as the
+            // shorthand test — firstlight rides the configured level.
+            assert!(tracing::enabled!(target: "firstlight", tracing::Level::DEBUG));
+        });
+    }
+
+    /// release-hygiene 2026-10-14 (S19-JOURNEY-OUTCOME §4.4/2): the exact
+    /// defaults TEMPLATE is pinned. The only change vs the pre-fix string
+    /// is the inserted `firstlight` directive (c4a32ef30 emitted the
+    /// target without a defaults entry; the s19-census lane's twin run
+    /// proved the receipts were filtered at log_level=info). Every other
+    /// byte must stay identical — reordering, dropping or renaming any
+    /// directive is a regression this pin exists to catch.
+    ///
+    /// Self-match law (wave-11): the needle is ASSEMBLED at runtime from
+    /// fragments so its literal never appears in this scanned file.
+    #[test]
+    fn default_filter_template_is_pinned_with_firstlight_at_configured_level() {
+        let level_token: String = ["{lev", "el}"].concat();
+        let targets = [
+            "dcentrald",
+            "dcentrald_hal",
+            "dcentrald_asic",
+            "dcentrald_stratum",
+            "dcentrald_thermal",
+            "dcentrald_diagnostics",
+            "dcentrald_api",
+            "boot",
+            "firstlight",
+        ];
+        let quiet_tail: String = ["hyper=w", "arn,tower=w", "arn,axum=w", "arn"].concat();
+        let expected = format!(
+            "\"{},{}\"",
+            targets
+                .iter()
+                .map(|t| format!("{t}={level_token}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            quiet_tail
+        );
+        let source = include_str!("logging.rs");
+        assert!(
+            source.contains(&expected),
+            "logging_filter defaults template drifted from the pin (attribution: \
+             release-hygiene 2026-10-14 §4.4/2; the only intended change was \
+             inserting the firstlight directive after boot)"
+        );
+        // And it behaves: the firstlight target rides the configured level
+        // while unmatched noisy deps stay quiet.
+        let (filter, invalid) = logging_filter("info", None, None);
+        assert!(!invalid);
+        let subscriber = tracing_subscriber::fmt().with_env_filter(filter).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "firstlight", tracing::Level::INFO));
+            assert!(!tracing::enabled!(target: "firstlight", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "unmatched_target_xyz", tracing::Level::ERROR));
         });
     }
 

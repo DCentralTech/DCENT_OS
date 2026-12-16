@@ -325,7 +325,7 @@ export function PsuControlModal({ onClose }: { onClose: () => void }) {
             borderRadius: 8, padding: 12, marginBottom: 16, fontSize: '0.8rem',
             color: 'var(--text-dim)', lineHeight: 1.5,
           }}>
-            Live PSU actions are restricted to Hacker mode. Switch the dashboard to Hacker mode before enabling output,
+            Live PSU actions are restricted to Advanced mode. Switch the dashboard to Advanced mode before enabling output,
             feeding the watchdog, or changing APW voltage.
           </div>
         )}
@@ -523,8 +523,8 @@ function PsuStatusSummary({
           fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: 10, lineHeight: 1.5,
         }}>
           {mode === 'hacker'
-            ? 'For live PSU actions, use Hacker mode and open PSU Lab.'
-            : 'This view is read-only in Standard mode. Switch to Hacker mode to access live PSU controls.'}
+            ? 'For live PSU actions, use Advanced mode and open PSU Lab.'
+            : 'This view is read-only in Standard mode. Switch to Advanced mode to access live PSU controls.'}
         </div>
       </div>
     </div>
@@ -715,7 +715,7 @@ export function HardwareInfoPanel() {
           <button
             className="btn btn-secondary hardware-override-btn"
             onClick={() => setShowControl(true)}
-            title={mode === 'hacker' ? 'Live PSU control' : 'Switch to Hacker mode for live PSU control'}
+            title={mode === 'hacker' ? 'Live PSU control' : 'Switch to Advanced mode for live PSU control'}
           >
             <LightningIcon size={14} />
             PSU Control

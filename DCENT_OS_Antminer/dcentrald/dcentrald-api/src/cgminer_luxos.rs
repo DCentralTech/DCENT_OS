@@ -273,15 +273,30 @@ fn error_envelope(code: CgminerStatusCode, msg: impl Into<String>) -> serde_json
 /// Split a LuxOS comma parameter into `(session_id, rest_args)`. The
 /// session id is ALWAYS the first comma token for mutating commands.
 fn split_param(param: &Option<String>) -> (Option<String>, Vec<String>) {
+    split_command_param("", param)
+}
+
+/// Pool passwords occupy the entire final field, including commas and spaces.
+/// Other command arguments retain their existing comma-token normalization.
+fn split_command_param(command: &str, param: &Option<String>) -> (Option<String>, Vec<String>) {
     match param {
         None => (None, vec![]),
         Some(p) => {
-            let mut it = p.split(',');
+            let mut it = p.splitn(if command == "addpool" { 4 } else { usize::MAX }, ',');
             let sid = it
                 .next()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let rest: Vec<String> = it.map(|s| s.trim().to_string()).collect();
+            let rest: Vec<String> = it
+                .enumerate()
+                .map(|(index, value)| {
+                    if command == "addpool" && index == 2 {
+                        value.to_string()
+                    } else {
+                        value.trim().to_string()
+                    }
+                })
+                .collect();
             (sid, rest)
         }
     }
@@ -307,7 +322,7 @@ pub fn is_luxos_command(name: &str) -> bool {
         // networking / led / lifecycle-ish
         | "netset" | "ledset"
         // telemetry in LuxOS JSON shape
-        | "metrics" | "events" | "systemaudit" | "limits" | "healthchipget"
+        | "metrics" | "events" | "systemaudit" | "limits" | "healthchipget" | "temps"
     )
 }
 
@@ -338,6 +353,7 @@ fn luxos_command_for(name: &str) -> Option<LuxosCommand> {
         "netset" => Netset,
         "ledset" => Ledset,
         "metrics" => Metrics,
+        "temps" => Temps,
         "events" => Events,
         "systemaudit" => Systemaudit,
         "limits" => Limits,
@@ -493,7 +509,7 @@ pub async fn handle_luxos_command(
     }
 
     // ── Session gate for mutating commands ───────────────────────────
-    let (sid, rest) = split_param(&cmd.parameter);
+    let (sid, rest) = split_command_param(name, &cmd.parameter);
     if requires_session(name) {
         match mgr.check(sid.as_deref()) {
             SessionCheck::Valid => {}
@@ -599,6 +615,9 @@ pub async fn handle_luxos_command(
         // -- Telemetry in LuxOS JSON shape (read existing DCENT telemetry;
         //    no mutation, no session needed).
         "metrics" => telemetry_metrics(state),
+        "temps" => crate::s21_board_temps::readback(
+            state.s21_board_temperature_rx.as_ref(), cmd.parameter.as_deref(),
+        ),
         "events" => telemetry_events(state),
         "systemaudit" => telemetry_systemaudit(state),
         "limits" => telemetry_limits(state),
@@ -877,30 +896,52 @@ async fn delegate_ledset(state: &Arc<AppState>, rest: &[String]) -> serde_json::
     from_delegated("LED", ok, json, CgminerStatusCode::MineConfig)
 }
 
-async fn delegate_tempctrl(state: &Arc<AppState>, rest: &[String]) -> serde_json::Value {
-    // LuxOS `tempctrlset <sid>,target=<c>,hot=<c>,...` → the [thermal]
-    // config section via the SAME gated rest::post_config path.
+fn tempctrl_update(rest: &[String]) -> Result<serde_json::Value, &'static str> {
+    const BOARD_KEYS: [&str; 3] = ["target_temp_c", "hot_temp_c", "dangerous_temp_c"];
+    const EXPECTED: &str = "expected target, hot, and dangerous temperatures in order, or named board temperature fields";
+    if rest.is_empty() {
+        return Err(EXPECTED);
+    }
+
+    // The legacy numeric tuple covers all three board settings. The named
+    // form can update a subset of those settings.
+    let positional = rest.len() == BOARD_KEYS.len() && rest.iter().all(|part| !part.contains('='));
     let mut thermal = serde_json::Map::new();
-    for kv in rest {
-        if let Some((k, v)) = kv.split_once('=') {
-            let key = match k.trim() {
-                "target" => "target_temp_c",
-                "hot" => "hot_temp_c",
-                "panic" | "dangerous" => "dangerous_temp_c",
-                other => other,
+    for (index, part) in rest.iter().enumerate() {
+        let (key, value) = if positional {
+            (BOARD_KEYS[index], part.as_str())
+        } else {
+            let (name, value) = part.split_once('=').ok_or(EXPECTED)?;
+            let key = match name.trim() {
+                "target" | "target_temp" | "target_temp_c" => BOARD_KEYS[0],
+                "hot" | "hot_temp" | "hot_temp_c" => BOARD_KEYS[1],
+                "panic" | "dangerous" | "dangerous_temp" | "dangerous_temp_c" => BOARD_KEYS[2],
+                _ => return Err("supported fields are board target, hot, and dangerous temperatures"),
             };
-            if let Ok(n) = v.trim().parse::<i64>() {
-                thermal.insert(key.to_string(), serde_json::json!(n));
-            }
+            (key, value)
+        };
+        // All three temperatures are bounded by the existing residential
+        // ceiling. The writer checks strict order on the merged config.
+        let value = value
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|value| *value <= 90)
+            .ok_or("board temperatures must be whole degrees Celsius from 0 to 90")?;
+        if thermal.insert(key.to_string(), serde_json::json!(value)).is_some() {
+            return Err("duplicate board temperature field");
         }
     }
-    if thermal.is_empty() {
-        return error_envelope(
-            CgminerStatusCode::MissingValue,
-            "tempctrlset: expected <sid>,target=<c>[,hot=<c>,panic=<c>]",
-        );
-    }
-    let body = serde_json::json!({ "thermal": thermal });
+    Ok(serde_json::json!({ "thermal": thermal }))
+}
+
+async fn delegate_tempctrl(state: &Arc<AppState>, rest: &[String]) -> serde_json::Value {
+    let body = match tempctrl_update(rest) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_envelope(CgminerStatusCode::MissingValue, format!("tempctrlset: {error}"));
+        }
+    };
     let resp = crate::rest::post_config(State(state.clone()), Json(body))
         .await
         .into_response();
@@ -1214,6 +1255,126 @@ mod tests {
         // empty first token ⇒ no sid (Missing path)
         let (sid, _) = split_param(&Some(",foo".into()));
         assert_eq!(sid, None);
+    }
+
+    #[test]
+    fn addpool_password_preserves_complete_final_field() {
+        for password in [
+            "x",
+            "first,second,",
+            " leading and trailing ",
+            " , ",
+            "",
+            "comma, space,✓",
+        ] {
+            let parameter = Some(format!(
+                "  abc12345  , stratum+tcp://pool.example:3333 , worker ,{password}"
+            ));
+            let (sid, rest) = split_command_param("addpool", &parameter);
+            assert_eq!(sid.as_deref(), Some("abc12345"));
+            assert_eq!(
+                rest,
+                vec!["stratum+tcp://pool.example:3333", "worker", password]
+            );
+        }
+    }
+
+    #[test]
+    fn addpool_missing_fields_and_session_remain_missing() {
+        for parameter in [
+            None,
+            Some("sid".into()),
+            Some("sid,url".into()),
+            Some("sid,url,worker".into()),
+        ] {
+            let (_, rest) = split_command_param("addpool", &parameter);
+            assert!(rest.len() < 3);
+        }
+        let (sid, rest) = split_command_param("addpool", &Some(" ,url,worker,a,b".into()));
+        assert!(sid.is_none());
+        assert_eq!(rest, vec!["url", "worker", "a,b"]);
+    }
+
+    #[test]
+    fn other_commands_keep_individual_trimmed_arguments() {
+        let parameter = Some("  sid , a , b , c , d  ".into());
+        for command in ["", "logoff", "fanset", "netset", "profilenew"] {
+            let (sid, rest) = split_command_param(command, &parameter);
+            assert_eq!(sid.as_deref(), Some("sid"));
+            assert_eq!(rest, vec!["a", "b", "c", "d"]);
+        }
+    }
+
+    #[test]
+    fn tempctrlset_accepts_documented_board_forms_and_existing_aliases() {
+        let expected = serde_json::json!({
+            "thermal": { "target_temp_c": 60, "hot_temp_c": 65, "dangerous_temp_c": 70 }
+        });
+        for input in [
+            "60,65,70",
+            "target_temp = 60,hot_temp=65,dangerous_temp=70",
+            "dangerous=70,target=60,hot=65",
+            "target=60,hot=65,panic=70",
+            "target_temp_c=60,hot_temp_c=65,dangerous_temp_c=70",
+        ] {
+            let (_, fields) = split_command_param("tempctrlset", &Some(format!("sid,{input}")));
+            assert_eq!(tempctrl_update(&fields).unwrap(), expected, "{input}");
+        }
+        assert_eq!(
+            tempctrl_update(&["hot_temp=66".to_string()]).unwrap(),
+            serde_json::json!({ "thermal": { "hot_temp_c": 66 } })
+        );
+    }
+
+    #[test]
+    fn tempctrlset_rejects_ambiguous_or_unsupported_parameters_as_a_whole() {
+        assert!(tempctrl_update(&[]).is_err());
+        for input in [
+            "60,65",
+            "60,,70",
+            "60,hot_temp=65,70",
+            "60,65,70,75",
+            "target=60,",
+            "target=60,target_temp=60",
+            "panic=70,dangerous_temp_c=75",
+            "target=60,hot_temp=",
+            "target=-1",
+            "target_temp=60.5",
+            "hot=65,dangerous_temp=91",
+            "hot=65536",
+            "target_temp=60,chip_hot_temp=65",
+            "target=60,water_inlet_startup_temp=5",
+            "target=60,fan_max_pwm=100",
+        ] {
+            let (_, fields) = split_command_param("tempctrlset", &Some(format!("sid,{input}")));
+            assert!(tempctrl_update(&fields).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn addpool_wire_parse_preserves_complete_password() {
+        for password in [
+            "x",
+            "first,second,",
+            " leading and trailing ",
+            " , ",
+            "",
+            "comma, space,✓",
+        ] {
+            let parameter = format!("sid,url,worker,{password}");
+            let json = serde_json::json!({"command":"addpool", "parameter":parameter}).to_string();
+            let mut requests = vec![json];
+            for ending in ["", "\n", "\0", "\r\n"] {
+                requests.push(format!("  ADDPOOL|{parameter}{ending}"));
+            }
+            for raw in requests {
+                let command = crate::cgminer::CgMinerCommand::parse(&raw).unwrap();
+                assert_eq!(command.command, "addpool");
+                let (sid, rest) = split_command_param(&command.command, &command.parameter);
+                assert_eq!(sid.as_deref(), Some("sid"));
+                assert_eq!(rest, vec!["url", "worker", password]);
+            }
+        }
     }
 
     #[test]

@@ -31,7 +31,8 @@ rm -f "${TARGET_DIR}/etc/init.d/S50telnet" "${TARGET_DIR}/usr/sbin/telnetd"
 rm -f "${TARGET_DIR}/usr/sbin/in.telnetd" "${TARGET_DIR}/usr/bin/telnet"
 rm -f "${TARGET_DIR}/etc/default/telnet" 2>/dev/null || true
 
-chmod +x "${TARGET_DIR}"/etc/dcentos-early-init.sh 2>/dev/null || true
+install -m 0755 "${BR2_EXTERNAL_DCENTOS_PATH}/board/amlogic/rootfs-overlay/etc/dcentos-early-init.sh" \
+    "${TARGET_DIR}/etc/dcentos-early-init.sh"
 chmod +x "${TARGET_DIR}"/root/tools/*.py 2>/dev/null || true
 chmod +x "${TARGET_DIR}"/root/tools/*.sh 2>/dev/null || true
 chmod +x "${TARGET_DIR}"/usr/bin/dcent-shell 2>/dev/null || true
@@ -174,7 +175,7 @@ fi
 
 #  W12-B: also ship the stock-Bitmain manifest (parity with
 # zynq board post-build). The daemon probes /etc/dcentos/ first.
-MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../knowledge-base/firmware-archive/stock-bitmain-manifest.json"
+MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
 if [ -f "$MANIFEST_SRC" ]; then
     cp "$MANIFEST_SRC" "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json"
     chmod 644 "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json" 2>/dev/null || true
@@ -186,7 +187,13 @@ if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
         echo "DCENTos post-build (am3-s21pro): ERROR: release public key not found at ${DCENT_RELEASE_PUBKEY_FILE}" >&2
         exit 1
     fi
+    # A2 (round-5 v2 revision): the anchor prefers the registry-derived
+# multi-block PEM (all listed keys, current first) when composed.
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "${DCENT_RELEASE_ANCHOR_FILE}" ]; then
+    cp "${DCENT_RELEASE_ANCHOR_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+else
     cp "${DCENT_RELEASE_PUBKEY_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+fi
     chmod 644 "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
 elif [ "${DCENT_REQUIRE_RELEASE_KEY:-0}" = "1" ]; then
     echo "DCENTos post-build (am3-s21pro): ERROR: DCENT_REQUIRE_RELEASE_KEY=1 but DCENT_RELEASE_PUBKEY_FILE is not set" >&2

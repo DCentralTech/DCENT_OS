@@ -39,8 +39,9 @@ impl PsuBypassGate {
     /// Assert the `PWR_CONTROL` gate for a Loki-bypass (non-smart PSU) unit.
     ///
     /// `gate_spec` is the same `[psu].pwr_control_gpio` value the `Apw121215a`
-    /// path uses — `None` -> `label:PWR_CONTROL` (fall back to gpio901),
-    /// `label:NAME`, `gpio:N`, or bare `N`. Fails closed if the line cannot be
+    /// path uses. In production an absent or empty spec, `PWR_CONTROL`,
+    /// `label:PWR_CONTROL`, `gpio:907`, and `907` require the exact wiring
+    /// recipe. Fails closed if the line cannot be
     /// driven via sysfs (e.g. kernel-claimed / EBUSY), exactly like
     /// `Apw121215a::cold_boot_sequence_gated`.
     ///

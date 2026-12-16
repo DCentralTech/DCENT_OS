@@ -82,6 +82,30 @@ rm -f "$TARGET_DIR/usr/sbin/switch_firmware.py" \
 # research/debug executor, not a product surface. BR2_PACKAGE_STRACE
 # remains enabled in dcentos-common.fragment so DEV builds keep the tool.
 if dcent_release_posture_is_release; then
+    # Python's venv package also installs a Windows activation template whose
+    # example paths are unused on target Linux. Keep native activation files.
+    # Validate every new deletion-path component before traversing it.
+    if [ -L "$TARGET_DIR/usr/lib" ]; then
+        echo "refusing TARGET_DIR with symlinked delete-path component: 'usr/lib'" >&2
+        exit 1
+    fi
+    for _dcent_python_dir in "$TARGET_DIR"/usr/lib/python3.*; do
+        [ -d "$_dcent_python_dir" ] || [ -L "$_dcent_python_dir" ] || continue
+        for _dcent_python_component in \
+            "$_dcent_python_dir" \
+            "$_dcent_python_dir/venv" \
+            "$_dcent_python_dir/venv/scripts" \
+            "$_dcent_python_dir/venv/scripts/common"
+        do
+            if [ -L "$_dcent_python_component" ]; then
+                echo "refusing TARGET_DIR with symlinked delete-path component: '${_dcent_python_component#"$TARGET_DIR/"}'" >&2
+                exit 1
+            fi
+        done
+        rm -f "$_dcent_python_dir/venv/scripts/common/Activate.ps1"
+    done
+    unset _dcent_python_dir _dcent_python_component
+
     for tool in \
         usr/bin/strace \
         usr/bin/strace-log-merge \

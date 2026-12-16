@@ -7,7 +7,8 @@
 //!
 //! Event types cover the full safety surface: temperature sensor failures,
 //! fan failures, emergency shutdowns, power limit hits, voltage changes,
-//! tuning completions, post-tune rollbacks, and chip masking.
+//! tuning completions, post-tune rollbacks, chip masking, and power-target
+//! V-actuation failsafes (W4-D4).
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -26,7 +27,7 @@ const MAX_LOG_SIZE: u64 = 50 * 1024;
 const FSYNC_INTERVAL_S: u64 = 60;
 
 /// Safety event types logged to persistent storage.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum SafetyEventType {
     /// Temperature sensor stopped providing data.
@@ -64,6 +65,37 @@ pub enum SafetyEventType {
         chip_index: u8,
         reason: String,
     },
+    /// W4-D4: power-target V actuation permanently disabled for the session
+    /// (readback lie, unverifiable rail, dispatch fault, or watt-loop
+    /// divergence). The loop reverted the affected rail to
+    /// `last_verified_mv` (when one differs) and continues frequency-only.
+    PowerTargetVoltageDisabled {
+        chain_id: u8,
+        attempted_mv: u16,
+        last_verified_mv: Option<u16>,
+        measured_mv: Option<u16>,
+        reason: String,
+    },
+    /// W6d-F2: a self-calibration session COMMISSIONED (store generation
+    /// persisted; the board continues from the commissioned profile/model
+    /// truth). Provisional rows carry the residual-watch window.
+    SelfCalCommissioned {
+        generation: u64,
+        tier: String,
+        c_eff: f64,
+        divergence_pct: f64,
+    },
+    /// W6d-F2: a self-calibration session refused (any doubt -> safe-stock
+    /// + refusal; the frequency-only TABS lifecycle is NOT blocked). The
+    /// reason string is the surfaced `RefusalReason` verbatim.
+    SelfCalRefused { reason: String },
+    /// W6d-F2: a power feed was marked suspect during calibration
+    /// (stuck/lag/lie verdicts — E2 §2.4 adversarial set).
+    SelfCalFeedSuspect { verdict: String },
+    /// W6d-F2: a recalibration (R) session was scheduled (aging EMA,
+    /// thermal drift, c_eff residual breach, divergence watchdog,
+    /// cooling-medium change, operator REST).
+    SelfCalRecalTriggered { cause: String },
 }
 
 /// A single safety event with timestamp.

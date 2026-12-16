@@ -108,18 +108,25 @@ fn admitted_model_cutoff_c(config: &DcentraldConfig, model: Model) -> Result<i16
         Model::T17e => config.mining.frequency_mhz == 300,
         Model::S17e => (55..=530).contains(&config.mining.frequency_mhz),
     };
+    let industrial_cooling_mode = config.mode.active.trim().eq_ignore_ascii_case("hacker");
+    let cooling_admitted = if industrial_cooling_mode {
+        config.thermal.fan_min_pwm >= 10
+            && config.thermal.fan_max_pwm >= config.thermal.fan_min_pwm
+            && config.thermal.fan_max_pwm <= dcentrald_hal::fan::PWM_INDUSTRIAL_MAX
+    } else {
+        config.thermal.fan_min_pwm == 30 && config.thermal.fan_max_pwm == 30
+    };
     if !frequency_admitted
-        || config.mining.voltage_mv != 20_000
+        || config.mining.voltage_mv != 0
         || config.mining.version_rolling
-        || config.thermal.fan_min_pwm != 30
-        || config.thermal.fan_max_pwm != 30
+        || !cooling_admitted
         || config.autotuner.enabled
         || config.hash_on_disconnect.enabled
         || config.donation.enabled
         || config.pool.protocol.as_deref() != Some("sv1")
         || !(16..=80).contains(&config.thermal.dangerous_temp_c)
     {
-        return Err("BM1396 requires its source frequency profile/20000mV, quiet30, single-version V1 work, cutoff16..80C and disabled autotuning, disconnect hashing and donation".into());
+        return Err("BM1396 requires its source frequency profile, automatic factory voltage, admitted cooling envelope (quiet30 default or hacker <=80), single-version V1 work, cutoff16..80C and disabled autotuning, disconnect hashing and donation".into());
     }
     Ok(i16::from(config.thermal.dangerous_temp_c))
 }
@@ -134,7 +141,11 @@ mod tests {
             "../../configs/beta/am2-s17e-baked-default.toml"
         ))
         .unwrap();
-        assert!(!config.mining.enabled);
+        assert!(config.mining.enabled);
+        assert!(config.pool.url.is_empty());
+        assert!(config.pool.worker.is_empty());
+        assert!(!config.mining_start_enabled());
+        config.mining.voltage_mv = 0;
         config.mining.enabled = true;
         config.pool.url = "stratum+tcp://127.0.0.1:3333".into();
         config.pool.worker = "offline.source.profile".into();
@@ -147,6 +158,11 @@ mod tests {
         assert!(admitted_model_cutoff_c(&config, Model::S17e).is_err());
         config.mining.frequency_mhz = 530;
         config.thermal.fan_max_pwm = 31;
+        assert!(admitted_model_cutoff_c(&config, Model::S17e).is_err());
+        config.mode.active = "hacker".into();
+        config.thermal.fan_max_pwm = 80;
+        assert_eq!(admitted_model_cutoff_c(&config, Model::S17e).unwrap(), 75);
+        config.thermal.fan_max_pwm = 81;
         assert!(admitted_model_cutoff_c(&config, Model::S17e).is_err());
     }
     fn identity(target: &str) -> PlatformIdentitySnapshot {
@@ -165,6 +181,7 @@ mod tests {
             "../../configs/beta/am2-t17e-baked-default.toml"
         ))
         .unwrap();
+        config.mining.voltage_mv = 0;
         config.validate().unwrap();
         assert!(admitted_cutoff_c(&config).is_err());
         config.pool.url = "stratum+tcp://127.0.0.1:3333".into();
@@ -197,7 +214,7 @@ mod tests {
         assert_eq!(admitted.board_target(), "am2-t17e");
         assert_eq!(admitted.cutoff_c(), 75);
         let descriptor = exact.board_desc.unwrap();
-        assert!(!descriptor.mining_default_enabled);
+        assert!(descriptor.mining_default_enabled);
         assert!(matches!(
             descriptor.release_channel,
             dcentrald_common::ReleaseChannel::Beta
@@ -264,7 +281,7 @@ mod tests {
         assert!(admit(&exact, &config, foreign_protocol)
             .unwrap_err()
             .contains("consumed protocol authority"));
-        for defect in 0..16 {
+        for defect in 0..17 {
             let mut defective = configured();
             match defect {
                 0 => defective.mining.model = Some("s17e".into()),
@@ -283,6 +300,7 @@ mod tests {
                 13 => defective.donation.enabled = true,
                 14 => defective.pool.protocol = Some("sv2".into()),
                 15 => defective.mining.enabled = false,
+                16 => defective.mining.voltage_mv = 20_000,
                 _ => unreachable!(),
             }
             assert!(

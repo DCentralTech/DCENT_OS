@@ -4,6 +4,8 @@ use super::*;
 use dcentrald_stratum::work::MiningWork;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
+const MAX_TICKETS_PER_WORK_ID: usize = 1024;
+
 struct Entry {
     work: MiningWork,
     header_key: [u8; 80],
@@ -32,6 +34,17 @@ impl PreparedWork {
         &self.frame
     }
 }
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct TicketHashRejectForTest {
+    pub(super) slot: u8,
+    pub(super) nonce: u32,
+    pub(super) job_id: u8,
+    pub(super) work_generation: dcentrald_stratum::WorkGeneration,
+    pub(super) header: [u8; 80],
+    pub(super) ticket_target: [u8; 32],
+    pub(super) share_target: [u8; 32],
+}
 pub(super) struct Ledger {
     issuer: Arc<()>,
     epoch: u64,
@@ -39,6 +52,8 @@ pub(super) struct Ledger {
     chains: BTreeMap<u8, Chain>,
     headers: HashSet<[u8; 80]>,
     ticket_target: [u8; 32],
+    #[cfg(test)]
+    ticket_hash_reject_for_test: Option<TicketHashRejectForTest>,
 }
 pub(super) struct VerifiedNonce {
     pub(super) share: Option<dcentrald_stratum::types::ValidShare>,
@@ -76,9 +91,13 @@ impl Ledger {
             chains,
             headers: HashSet::new(),
             ticket_target: dcentrald_stratum::work::difficulty_to_target(256.0),
+            #[cfg(test)]
+            ticket_hash_reject_for_test: None,
         })
     }
     pub(super) fn invalidate(&mut self) {
+        #[cfg(test)]
+        { self.ticket_hash_reject_for_test = None; }
         self.epoch = self.epoch.wrapping_add(1);
         self.generation = None;
         self.headers.clear();
@@ -177,6 +196,8 @@ impl Ledger {
         body: &[u8],
         worker: &str,
     ) -> Result<Option<VerifiedNonce>> {
+        #[cfg(test)]
+        { self.ticket_hash_reject_for_test = None; }
         if body.len() != 9 || dcentrald_asic::protocol::crc5(body) != 0 {
             return Ok(None);
         }
@@ -198,9 +219,18 @@ impl Ledger {
         if self.generation != Some(entry.work.work_generation) {
             return Ok(None);
         }
+        let (version, _) = dcentrald_asic::bm1362::bip320_reconstruct_rolled_version(
+            entry.work.version,
+            parsed.version_bits_raw,
+        );
+        let ticket = (parsed.nonce, version);
+        if entry.seen.contains(&ticket) {
+            return Ok(None);
+        }
         let meta = WorkEntry {
             generation: self.epoch,
             work_generation: entry.work.work_generation,
+            pool_target_difficulty: entry.work.pool_target_difficulty,
             job_id: entry.work.job_id.clone(),
             extranonce2: entry.work.extranonce2.clone(),
             ntime: entry.work.ntime,
@@ -211,10 +241,6 @@ impl Ledger {
             prev_block_hash: entry.work.prev_block_hash,
             merkle_root: entry.work.merkle_root,
         };
-        let (version, _) = dcentrald_asic::bm1362::bip320_reconstruct_rolled_version(
-            entry.work.version,
-            parsed.version_bits_raw,
-        );
         // The response is the complete rolled field, not an XOR delta. Pool
         // authorization must account for cleared base bits as well as set
         // bits. A hardware-valid ticket still proves liveness when its version
@@ -226,15 +252,25 @@ impl Ledger {
         let header = serial_build_header(&meta, version, parsed.nonce);
         // A valid CRC and an occupied ID are insufficient mining liveness.
         if !dcentrald_stratum::share_pipeline::validate_full_header(&header, &self.ticket_target) {
+            #[cfg(test)]
+            {
+                self.ticket_hash_reject_for_test = Some(TicketHashRejectForTest {
+                    slot,
+                    nonce: parsed.nonce,
+                    job_id: parsed.job_id,
+                    work_generation: entry.work.work_generation,
+                    header,
+                    ticket_target: self.ticket_target,
+                    share_target: entry.work.share_target,
+                });
+            }
             return Ok(None);
         }
         anyhow::ensure!(
-            entry.seen.len() < 1024,
+            entry.seen.len() < MAX_TICKETS_PER_WORK_ID,
             "classic ticket dedup capacity exceeded"
         );
-        if !entry.seen.insert((parsed.nonce, version)) {
-            return Ok(None);
-        }
+        entry.seen.insert(ticket);
         let now = Instant::now();
         chain.tickets = chain.tickets.saturating_add(1);
         chain.last_ticket = Some(now);
@@ -246,6 +282,7 @@ impl Ledger {
             ) {
             Some(dcentrald_stratum::types::ValidShare {
                 work_generation: entry.work.work_generation,
+                pool_target_difficulty: entry.work.pool_target_difficulty,
                 worker_name: worker.into(),
                 job_id: entry.work.job_id.clone(),
                 extranonce2: entry.work.extranonce2.clone(),
@@ -262,6 +299,10 @@ impl Ledger {
             None
         };
         Ok(Some(VerifiedNonce { share }))
+    }
+    #[cfg(test)]
+    pub(super) fn take_ticket_hash_reject_for_test(&mut self) -> Option<TicketHashRejectForTest> {
+        self.ticket_hash_reject_for_test.take()
     }
     pub(super) fn hashrates(&mut self, slot: u8, elapsed: Duration) -> (f64, f64) {
         let chain = self
@@ -305,6 +346,7 @@ mod tests {
         ];
         MiningWork {
             work_generation: dcentrald_stratum::WorkGeneration { session: 1, job: 1 },
+            pool_target_difficulty: 1.0,
             midstates: vec![],
             merkle4: merkle[28..].try_into().unwrap(),
             ntime: 1231006505,
@@ -459,6 +501,38 @@ mod tests {
         ledger.invalidate();
         assert!(ledger.commit(pending).is_err());
     }
+
+    #[test]
+    fn replay_at_dedup_capacity_does_not_fault_or_refresh_classic_ticket_liveness() {
+        let mut ledger = Ledger::new(&[0]).unwrap();
+        let work = genesis();
+        ledger.select_generation(work.work_generation);
+        let prepared = ledger.prepare(0, work).unwrap();
+        ledger.commit(prepared).unwrap();
+        let replay = response(0, 2083236893);
+        assert!(ledger
+            .validate(0, &replay, "worker")
+            .unwrap()
+            .unwrap()
+            .share
+            .is_some());
+        let chain = ledger.chains.get_mut(&0).unwrap();
+        let last_ticket = chain.last_ticket;
+        let entries = &mut chain.entries.get_mut(&0).unwrap().seen;
+        entries.extend((0..MAX_TICKETS_PER_WORK_ID as u32 - 1).map(|nonce| (nonce, 1)));
+        assert_eq!(entries.len(), MAX_TICKETS_PER_WORK_ID);
+
+        assert!(ledger.validate(0, &replay, "worker").unwrap().is_none());
+        assert_eq!(ledger.chains[&0].last_ticket, last_ticket);
+        assert_eq!(ledger.chains[&0].tickets, 1);
+
+        ledger.ticket_target = [u8::MAX; 32];
+        let error = ledger
+            .validate(0, &response(0, u32::MAX), "worker")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("dedup capacity exceeded"));
+    }
     #[test]
     fn invalid_crc_flags_midstate_and_nonwinning_nonce_never_feed_ticket_liveness() {
         let work = genesis();
@@ -508,4 +582,26 @@ mod tests {
             assert!(ledger.require_liveness().is_err());
         }
     }
+    #[test]
+    fn hash_reject_test_receipt_is_fresh_and_cannot_mask_later_crc_or_generation_drop() {
+        let work = genesis();
+        let mut ledger = Ledger::new(&[0]).unwrap();
+        ledger.select_generation(work.work_generation);
+        let prepared = ledger.prepare(0, work).unwrap();
+        ledger.commit(prepared).unwrap();
+        let body = response(0, u32::MAX);
+        assert!(ledger.validate(0, &body, "worker").unwrap().is_none());
+        let rejected = ledger.take_ticket_hash_reject_for_test().expect("real ticket hash gate");
+        assert_eq!((rejected.slot, rejected.job_id, rejected.nonce), (0, 0, u32::MAX));
+        assert!(ledger.validate(0, &body, "worker").unwrap().is_none());
+        let mut corrupt = body;
+        corrupt[8] ^= 1;
+        assert!(ledger.validate(0, &corrupt, "worker").unwrap().is_none());
+        assert!(ledger.take_ticket_hash_reject_for_test().is_none());
+        assert!(ledger.validate(0, &body, "worker").unwrap().is_none());
+        ledger.invalidate();
+        assert!(ledger.take_ticket_hash_reject_for_test().is_none());
+        assert_eq!(ledger.hashrates(0, Duration::from_secs(1)), (0.0, 0.0));
+    }
+
 }

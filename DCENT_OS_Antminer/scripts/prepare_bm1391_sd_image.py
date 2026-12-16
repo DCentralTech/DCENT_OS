@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from removable_media_tools import remove_environment_writer
 import shutil
 import struct
 import uuid
@@ -199,7 +200,7 @@ def prepare_root(root: Path, target: str, binaries: Path, root_uuid: str, data_u
         path = checked_path(root, "etc/init.d/" + name)
         if path.exists():
             path.unlink()
-    foreign_files = ("etc/default/dcentrald-am2-xil-env", "etc/dcentrald/xil_override.toml",
+    foreign_files = ("etc/dcentrald-experimental.toml", "etc/default/dcentrald-am2-xil-env", "etc/dcentrald/xil_override.toml",
                      "etc/dcentos/rail_gpio", "etc/dcentos/psu_config", "etc/dcentos/partial_yield_floor",
                      "usr/libexec/dcentos/am2-fabric-identity.sh", "usr/libexec/dcentos/am2-native-ota.sh")
     for relative in foreign_files:
@@ -208,6 +209,7 @@ def prepare_root(root: Path, target: str, binaries: Path, root_uuid: str, data_u
             if not path.is_file():
                 raise ValueError("foreign image override is not a regular file")
             path.unlink()
+    remove_environment_writer(root)
     # The audited base has no active XIL seed directory. Reject one rather than
     # permitting an unknown baked payload to affect this image composition.
     if checked_path(root, "etc/dcentos/xil-seed").exists():
@@ -272,6 +274,12 @@ def assemble(output: Path, target: str) -> Path:
     if (filesystem_ids["data.ext4"] != DATA_UUIDS[target]
             or filesystem_ids["rootfs.ext2"] == DATA_UUIDS[target]):
         raise ValueError("native SD filesystem UUIDs do not bind this target/layout")
+    # SD-ADV-L2: record the boot FAT VBR serial beside the UUIDs so the
+    # independent reader can claim-check it (build_sd_bm1391.sh pins it at
+    # mkfs time; held historical manifests without the field stay valid).
+    with (output / "boot.vfat").open("rb") as stream:
+        stream.seek(67)
+        boot_fat_serial = f"0x{struct.unpack('<I', stream.read(4))[0]:08x}"
     image = output / "dcentos-sd.img"
     mbr = bytearray(512)
     for index, (_, start, sectors, kind) in enumerate(parts):
@@ -296,6 +304,7 @@ def assemble(output: Path, target: str) -> Path:
     manifest = {"schema": "dcentos.bm1391_sd_image_manifest.v1", "target": target + "-sd-standalone",
                 "board_target": target, "install_scope": "external_media_boot", "requires_sd_present": True,
                 "root_uuid":filesystem_ids["rootfs.ext2"], "data_uuid":DATA_UUIDS[target],
+                "boot_fat_serial":boot_fat_serial,
                 "image": image.name, "image_size_bytes": image.stat().st_size, "image_sha256": digest.hexdigest(),
                 "boot_artifacts_complete": True, "artifacts": artifacts,
                 "partitions": [{"index": index + 1, "start_sector": start, "sectors": sectors, "type": kind}

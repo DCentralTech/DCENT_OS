@@ -34,16 +34,64 @@ expect_failure() {
     fi
 }
 
-TMPDIR_TEST="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_TEST"' EXIT
+TMPDIR_TEST="$(mktemp -d "${TMPDIR:-/tmp}/dcent-source-closure-test.XXXXXXXXXX")"
+TMPDIR_TEST_IDENTITY="$(stat -c '%d:%i:%u' "$TMPDIR_TEST")"
+cleanup_fixture() {
+    original_status=$?
+    trap - EXIT
+    # Only this invocation's newly created ordinary fixture tree. Never chmod
+    # production sources or an earlier failed invocation's retained tree.
+    if python3 - "$TMPDIR_TEST" "$TMPDIR_TEST_IDENTITY" <<'CLEANUP_PY'
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+
+root = Path(sys.argv[1])
+if not root.is_absolute() or not root.name.startswith("dcent-source-closure-test."):
+    raise ValueError("exact newly created fixture root required")
+expected = tuple(int(value) for value in sys.argv[2].split(":"))
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+fd = os.open(root, flags)
+try:
+    info = os.fstat(fd)
+    if (info.st_dev, info.st_ino, info.st_uid) != expected or info.st_uid != os.geteuid():
+        raise ValueError("fixture root owner/identity changed")
+    for _path, _directories, _files, directory_fd in os.fwalk(
+            ".", topdown=True, follow_symlinks=False, dir_fd=fd):
+        current = os.fstat(directory_fd)
+        if not stat.S_ISDIR(current.st_mode) or current.st_uid != os.geteuid():
+            raise ValueError("foreign cleanup directory")
+        os.fchmod(directory_fd, stat.S_IMODE(current.st_mode) | 0o700)
+    named = root.lstat()
+    if (named.st_dev, named.st_ino, named.st_uid) != expected:
+        raise ValueError("fixture root name changed before removal")
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("descriptor-based fixture cleanup required")
+    shutil.rmtree(root)
+finally:
+    os.close(fd)
+CLEANUP_PY
+    then
+        cleanup_status=0
+    else
+        cleanup_status=$?
+    fi
+    if [ "$original_status" -ne 0 ]; then
+        exit "$original_status"
+    fi
+    exit "$cleanup_status"
+}
+trap cleanup_fixture EXIT
 REPO="$TMPDIR_TEST/repo"
 ARTIFACT_DIR="$TMPDIR_TEST/artifacts"
 mkdir -p \
     "$REPO/dcentrald" \
     "$REPO/scripts" \
     "$REPO/DCENT_OS_Antminer/scripts" \
-    "$REPO/knowledge-base/extractions/s9" \
-    "$REPO/knowledge-base/extractions/s19j" \
+    "$REPO/vendor-inputs/extractions/s9" \
+    "$REPO/vendor-inputs/extractions/s19j" \
     "$REPO/DCENT_OS_Antminer/br2_external_dcentos/configs" \
     "$REPO/DCENT_OS_Antminer/br2_external_dcentos/board/example" \
     "$ARTIFACT_DIR/stage/sysupgrade-test"
@@ -60,25 +108,30 @@ printf 'BR2_arm=y\n' > "$REPO/DCENT_OS_Antminer/br2_external_dcentos/configs/dce
 printf 'BR2_arm=y\n' > "$REPO/DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos_am2_s19pro_defconfig"
 printf 'overlay fixture\n' > "$REPO/DCENT_OS_Antminer/br2_external_dcentos/board/example/overlay.txt"
 printf 'FROM scratch\n' > "$REPO/Dockerfile.build"
-printf 's9 kernel fixture\n' > "$REPO/knowledge-base/extractions/s9/kernel.bin"
-printf 's9 dtb fixture\n' > "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb"
-printf 'am2 kernel fixture\n' > "$REPO/knowledge-base/extractions/s19j/kernel.bin"
-printf 'am2 bitstream fixture\n' > "$REPO/knowledge-base/extractions/s19j/fpga_bitstream.bit"
+printf 's9 kernel fixture\n' > "$REPO/vendor-inputs/extractions/s9/kernel.bin"
+printf 's9 dtb fixture\n' > "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb"
+printf 'am2 kernel fixture\n' > "$REPO/vendor-inputs/extractions/s19j/kernel.bin"
+printf 'am2 bitstream fixture\n' > "$REPO/vendor-inputs/extractions/s19j/fpga_bitstream.bit"
 cat > "$REPO/.gitignore" <<'EOF'
-knowledge-base/extractions/
+vendor-inputs/extractions/
 EOF
 write_build_input_manifest() {
     : > "$REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest"
     for input in \
-        knowledge-base/extractions/s9/kernel.bin \
-        knowledge-base/extractions/s9/s9_devicetree.dtb \
-        knowledge-base/extractions/s19j/kernel.bin \
-        knowledge-base/extractions/s19j/fpga_bitstream.bit; do
+        vendor-inputs/extractions/s9/kernel.bin \
+        vendor-inputs/extractions/s9/s9_devicetree.dtb \
+        vendor-inputs/extractions/s19j/kernel.bin \
+        vendor-inputs/extractions/s19j/fpga_bitstream.bit; do
         printf '%s  %s\n' "$(sha256sum "$REPO/$input" | awk '{print $1}')" "$input" \
             >> "$REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest"
     done
 }
 write_build_input_manifest
+# Tracked maintenance definitions are source inputs, not a vendor checkout.
+cp "$SCRIPT_DIR/buildroot_maintenance.py" "$REPO/DCENT_OS_Antminer/scripts/"
+mkdir -p "$REPO/DCENT_OS_Antminer/scripts/buildroot-maintenance"
+cp -R "$SCRIPT_DIR/buildroot-maintenance/openssl-3.6.5" "$REPO/DCENT_OS_Antminer/scripts/buildroot-maintenance/"
+cp -R "$SCRIPT_DIR/buildroot-maintenance/openssl-3.6.5-ncurses-6.5-20250720" "$REPO/DCENT_OS_Antminer/scripts/buildroot-maintenance/"
 
 git init -q "$REPO"
 git -C "$REPO" config user.name source-closure-test
@@ -302,6 +355,53 @@ verify_closure \
     --artifact-dir "$ARTIFACT_DIR" \
     "$ARTIFACT_DIR/one.json" >/dev/null
 
+# Explicit maintenance receipts bind base+patch+helper+postimages from the
+# authenticated source snapshot, rather than claiming clean upstream.
+python3 "$GENERATOR" generate "${COMMON_ARGS[@]}" --buildroot-maintenance \
+    --buildroot-config "$SOURCE_TREE/DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos-common.fragment" \
+    --buildroot-config "$SOURCE_TREE/DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos_s9_defconfig" \
+    --output "$ARTIFACT_DIR/maintenance.json" >/dev/null
+verify_closure --repo-root "$REPO" --artifact-dir "$ARTIFACT_DIR" "$ARTIFACT_DIR/maintenance.json" >/dev/null
+python3 - "$SCRIPT_DIR" "$ARTIFACT_DIR/maintenance.json" "$ARTIFACT_DIR/maintenance-forged.json" <<'MAINTENANCE_PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import source_closure
+value = json.loads(pathlib.Path(sys.argv[2]).read_bytes())
+assert value["build"]["buildroot"]["checkout_policy"] == source_closure.MAINTENANCE_POLICY
+assert len(value["build"]["buildroot"]["maintenance"]["files"]) == 5
+value["build"]["buildroot"]["maintenance"]["patch_sha256"] = "0" * 64
+pathlib.Path(sys.argv[3]).write_bytes(source_closure.canonical_bytes(value))
+MAINTENANCE_PY
+expect_failure forged-maintenance verify_closure --repo-root "$REPO" --artifact-dir "$ARTIFACT_DIR" "$ARTIFACT_DIR/maintenance-forged.json"
+
+# The composed profile is distinct: four actions/six source evidence files.
+python3 "$GENERATOR" generate "${COMMON_ARGS[@]}" --buildroot-maintenance \
+    --buildroot-maintenance-profile openssl-3.6.5-ncurses-6.5-20250720 \
+    --buildroot-config "$SOURCE_TREE/DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos-common.fragment" \
+    --buildroot-config "$SOURCE_TREE/DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos_s9_defconfig" \
+    --output "$ARTIFACT_DIR/composed-maintenance.json" >/dev/null
+verify_closure --repo-root "$REPO" --artifact-dir "$ARTIFACT_DIR" "$ARTIFACT_DIR/composed-maintenance.json" >/dev/null
+python3 - "$SCRIPT_DIR" "$ARTIFACT_DIR/composed-maintenance.json" "$ARTIFACT_DIR" <<'COMPOSED_PY'
+import copy, json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import source_closure
+value = json.loads(pathlib.Path(sys.argv[2]).read_bytes())
+assert value["build"]["buildroot"]["checkout_policy"] == source_closure.COMPOSED_MAINTENANCE_POLICY
+assert value["build"]["buildroot"]["maintenance"]["profile"] == source_closure.COMPOSED_MAINTENANCE_PROFILE
+files = value["build"]["buildroot"]["maintenance"]["files"]
+assert len(files) == 6 and files[-1]["path"].endswith("/ncurses.mk")
+assert files[-1]["sha256"] == "056704515d1a812fe4d91b9fecf401adbc90e830a64615bd63310c75e89d64d0"
+for name in ("forged-composed-ncurses", "cross-profile-composed"):
+    changed = copy.deepcopy(value)
+    if name == "forged-composed-ncurses":
+        changed["build"]["buildroot"]["maintenance"]["files"][-1]["sha256"] = "0" * 64
+    else:
+        changed["build"]["buildroot"]["checkout_policy"] = source_closure.MAINTENANCE_POLICY
+    (pathlib.Path(sys.argv[3]) / (name + ".json")).write_bytes(source_closure.canonical_bytes(changed))
+COMPOSED_PY
+expect_failure forged-composed-ncurses verify_closure --repo-root "$REPO" --artifact-dir "$ARTIFACT_DIR" "$ARTIFACT_DIR/forged-composed-ncurses.json"
+expect_failure cross-profile-composed verify_closure --repo-root "$REPO" --artifact-dir "$ARTIFACT_DIR" "$ARTIFACT_DIR/cross-profile-composed.json"
+
 # Schema v3 remains historical verification-only. Build one canonical fixture
 # from the v4 bytes without exposing any schema-v3 generation CLI.
 V3_DIR="$TMPDIR_TEST/historical-v3"
@@ -430,6 +530,8 @@ MISMATCH_SELECTION_ROOT="$TMPDIR_TEST/mismatched-selection-root"
 mkdir -p "$MISMATCH_SELECTION_ROOT/DCENT_OS_Antminer/scripts"
 cp "$SOURCE_TREE/DCENT_OS_Antminer/scripts/build_inputs.manifest" \
     "$MISMATCH_SELECTION_ROOT/DCENT_OS_Antminer/scripts/build_inputs.manifest"
+# This is an authored mutable negative, not the sealed source authority.
+chmod u+w "$MISMATCH_SELECTION_ROOT/DCENT_OS_Antminer/scripts/build_inputs.manifest"
 printf '# independently modified selection authority\n' >> \
     "$MISMATCH_SELECTION_ROOT/DCENT_OS_Antminer/scripts/build_inputs.manifest"
 MISMATCH_BUILD_INPUT_RESULT="$(python3 "$BUILD_INPUT_SNAPSHOT_HELPER" create \
@@ -1188,8 +1290,8 @@ assert manifest["build"]["cargo"]["dependency_resolution"] == "--locked-required
 inputs = manifest["build"]["out_of_band_inputs"]
 assert inputs["selection_policy"] == "org.dcentral.dcentos.release-build-input-selection.v1"
 assert [item["path"] for item in inputs["files"]] == [
-    "knowledge-base/extractions/s9/kernel.bin",
-    "knowledge-base/extractions/s9/s9_devicetree.dtb",
+    "vendor-inputs/extractions/s9/kernel.bin",
+    "vendor-inputs/extractions/s9/s9_devicetree.dtb",
 ]
 assert len(inputs["snapshot"]["snapshot_id"]) == 64
 assert inputs["snapshot"]["target"] == "s9"
@@ -1264,32 +1366,32 @@ for blocked in "${BLOCKED_TARGETS[@]}"; do
         --target "$blocked"
 done
 
-cp "$REPO/knowledge-base/extractions/s19j/kernel.bin" "$TMPDIR_TEST/s19j-kernel.saved"
-printf 'mutated alias kernel\n' > "$REPO/knowledge-base/extractions/s19j/kernel.bin"
+cp "$REPO/vendor-inputs/extractions/s19j/kernel.bin" "$TMPDIR_TEST/s19j-kernel.saved"
+printf 'mutated alias kernel\n' > "$REPO/vendor-inputs/extractions/s19j/kernel.bin"
 for alias in am2-s19jpro am2-s19jpro-sd; do
     expect_failure "changed-kernel-$alias" python3 "$GENERATOR" verify-inputs \
         --repo-root "$REPO" \
         --build-input-manifest "$REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest" \
         --target "$alias"
 done
-cp "$TMPDIR_TEST/s19j-kernel.saved" "$REPO/knowledge-base/extractions/s19j/kernel.bin"
+cp "$TMPDIR_TEST/s19j-kernel.saved" "$REPO/vendor-inputs/extractions/s19j/kernel.bin"
 
-cp "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb" "$TMPDIR_TEST/s9-dtb.saved"
-printf 'mutated dtb\n' > "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb"
+cp "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb" "$TMPDIR_TEST/s9-dtb.saved"
+printf 'mutated dtb\n' > "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb"
 expect_failure changed-s9-dtb python3 "$GENERATOR" verify-inputs \
     --repo-root "$REPO" \
     --build-input-manifest "$REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest" \
     --target s9
-cp "$TMPDIR_TEST/s9-dtb.saved" "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb"
+cp "$TMPDIR_TEST/s9-dtb.saved" "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb"
 
-rm "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb"
-ln -s kernel.bin "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb"
+rm "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb"
+ln -s kernel.bin "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb"
 expect_failure symlinked-s9-dtb python3 "$GENERATOR" verify-inputs \
     --repo-root "$REPO" \
     --build-input-manifest "$REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest" \
     --target s9
-rm "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb"
-cp "$TMPDIR_TEST/s9-dtb.saved" "$REPO/knowledge-base/extractions/s9/s9_devicetree.dtb"
+rm "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb"
+cp "$TMPDIR_TEST/s9-dtb.saved" "$REPO/vendor-inputs/extractions/s9/s9_devicetree.dtb"
 
 cp "$REPO/DCENT_OS_Antminer/scripts/build_inputs.manifest" "$TMPDIR_TEST/build-inputs.saved"
 grep -v 's9_devicetree.dtb$' "$TMPDIR_TEST/build-inputs.saved" \
@@ -1437,8 +1539,8 @@ expect_failure symlink-input python3 "$SOURCE_SNAPSHOT_HELPER" create \
 # The persistent Buildroot checkout is ephemeral and cannot be re-inspected by
 # the receipt verifier. Pin the builder's exact fail-closed command and prove
 # that it detects an otherwise clean checkout with one untracked source file.
-grep -Fq 'git -C buildroot status --porcelain --untracked-files=normal' \
-    "$SCRIPT_DIR/build_in_docker.sh"
+grep -Fq 'buildroot_maintenance.py apply --buildroot-root' "$SCRIPT_DIR/build_in_docker.sh"
+grep -Fq 'buildroot_maintenance.py verify --buildroot-root' "$SCRIPT_DIR/build_in_docker.sh"
 WARM_BUILDROOT="$TMPDIR_TEST/warm-buildroot"
 git init -q "$WARM_BUILDROOT"
 git -C "$WARM_BUILDROOT" config user.name source-closure-test
@@ -1765,6 +1867,8 @@ expect_failure portable-wrong-git python3 "$GENERATOR" verify-portable \
     "$SIGNED_RECEIPT"
 cp "$PORTABLE_PROJECTIONS/release-invocation.json" \
     "$PORTABLE_PROJECTIONS/noncanonical-invocation.json"
+# Only the new malformed copy is writable; retain the original projection.
+chmod u+w "$PORTABLE_PROJECTIONS/noncanonical-invocation.json"
 printf ' ' >> "$PORTABLE_PROJECTIONS/noncanonical-invocation.json"
 expect_failure portable-noncanonical-invocation python3 "$GENERATOR" verify-portable \
     --repo-root "$REPO" --artifact-dir "$ARTIFACT_DIR" \

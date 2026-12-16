@@ -1,5 +1,27 @@
 # Renode feasibility for K210 bare-metal host-testing — w1-renode research spike
 
+## Native execution update, 2026-11-20
+
+The [headless replay](../../scripts/k210_renode_boot.py) runs the exact
+`riscv64gc-unknown-none-elf` Phase A and console ELFs in Renode 1.17.0 with the
+distributed `kendryte_k210.repl`. Both harts run the firmware, including its
+secondary-hart park. The model resets to its generic reset vector, so the
+test reloads the ELF after each reset. This exercises the firmware's RAM entry
+and repeatable startup. It leaves the physical boot ROM and flash out of scope.
+
+Each replay also injects a machine-mode `ECALL` on hart 0 in simulator RAM
+outside the loaded ELF. It restores the trap vector observed during the first
+boot, then checks `mcause` 11, `mepc` at the injected instruction, cleared `mie`,
+and execution reaching the firmware park loop. No hardware inputs, watchdog
+faults, power controls, or physical timing are modeled by this test.
+
+| ELF | PC when waiting on hart 0 / hart 1, before and after model reset | Hart 0 after injected trap | UART over two normal boots and one trap test |
+|---|---|---|---|
+| `dcent-k210-safe-idle-runtime` | `0x8000004c` / `0x80000054` | `0x80000054` | 0 bytes |
+| `dcent-k210-renode-console` | `0x8000007a` / `0x8000007a` | `0x8000007a` | 62 bytes, two complete startup lines |
+
+The original design investigation follows. [Renode K210 platform](https://github.com/renode/renode/blob/master/platforms/cpus/kendryte_k210.repl)
+
 **Author:** DCENT_CE (w1-renode lane), from research by the exploration spike
 **Date:** 2026-08-23
 **Scope:** HOST-ONLY desk verification of Renode (antmicro's open-source simulator) as a pre-hardware host-test lane for the `dcentos-avalon` K210 firmware (`riscv64gc-unknown-none-elf`, linked at `0x80000000`). The separate `dcent-k210-renode-console` ELF has now been built and audited, but Renode itself has not been installed or run. No hardware was contacted and no probe/flash/ISP action was taken or authorized. Web research plus workspace anchors (`BSP_PLAN.md`, `K210_SOC_BOOT_FLASH_ISP_CONTRACT.md`, `src/bin/renode_console.rs`).

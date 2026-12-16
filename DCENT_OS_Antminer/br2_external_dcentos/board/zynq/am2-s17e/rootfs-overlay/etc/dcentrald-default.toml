@@ -1,0 +1,70 @@
+# Exact S17e / 135-chip BM1396 per-chip factory source profile.
+# frequency_mhz is a ceiling: factory targets must fit and are never rewritten.
+# Mining intent is armed (A7) and waits for owner pool setup and native runtime admission.
+# Support development: https://d-central.tech/fund/
+[general]
+hostname = "dcentos-s17e"
+log_level = "info"
+
+[pool]
+url = ""
+worker = ""
+password = "x"
+protocol = "sv1"
+
+[mining]
+enabled = true
+model = "s17e"
+frequency_mhz = 530
+# The native runtime uses factory voltage calibration.
+voltage_mv = 0
+version_rolling = false
+passthrough = false
+suggest_difficulty = 256
+serial_chip_count = 135
+serial_chip_type = "BM1396"
+
+[power]
+mode = "bypass"
+target_watts = 0
+
+[thermal]
+target_temp_c = 55
+hot_temp_c = 65
+dangerous_temp_c = 75
+fan_min_pwm = 30
+fan_max_pwm = 30
+
+[api]
+cgminer_port = 4028
+http_port = 8080
+websocket = true
+cgminer_bind_lan = true
+cgminer_lan_writes = false
+metrics_require_auth = true
+
+[donation]
+enabled = false
+percent = 0.0
+pool_url = ""
+worker = ""
+password = "x"
+cycle_duration_s = 3600
+
+[watchdog]
+enabled = true
+kick_interval_s = 5
+
+[hash_on_disconnect]
+enabled = false
+
+[mode]
+active = "standard"
+
+[autotuner]
+enabled = false
+
+[led]
+enabled = true
+heartbeat_on_ms = 100
+heartbeat_off_ms = 900

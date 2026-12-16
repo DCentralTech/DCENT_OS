@@ -4,36 +4,39 @@ import { MODE_DESCRIPTIONS } from '../../utils/constants';
 import { useModeNavigation } from '../../hooks/useModeNavigation';
 import type { OperatingMode } from '../../api/types';
 
-const MODES: { id: OperatingMode; label: string }[] = [
-  { id: 'heater', label: 'Heat' },
-  { id: 'standard', label: 'Mining' },
-  { id: 'hacker', label: 'Hacker' },
-];
+import { effectiveMode, heatingAvailability, heatingBlockReason } from '../../utils/platformCapabilities';
+
+const MODES: OperatingMode[] = ['heater', 'standard', 'hacker'];
 
 export function ModePillSwitch() {
-  const currentMode = useMinerStore(s => s.mode);
+  const currentMode = useMinerStore(effectiveMode);
+  const heating = useMinerStore(heatingAvailability);
+  const blockReason = useMinerStore(heatingBlockReason);
+  const reasonId = React.useId();
   const { switchMode, switchingMode } = useModeNavigation();
 
   return (
     <div className="mode-pill-switch" role="group" aria-label="Dashboard mode switcher">
       {MODES.map(mode => {
-        const isActive = currentMode === mode.id;
-        const info = MODE_DESCRIPTIONS[mode.id];
-        const isBusy = switchingMode === mode.id;
+        const isActive = currentMode === mode;
+        const info = MODE_DESCRIPTIONS[mode];
+        const isBusy = switchingMode === mode;
 
         return (
           <button
-            key={mode.id}
+            key={mode}
             className={`mode-pill-btn ${isActive ? 'active' : ''}`}
-            onClick={() => { void switchMode(mode.id); }}
+            onClick={() => { void switchMode(mode); }}
             aria-pressed={isActive}
-            disabled={switchingMode !== null}
+            disabled={switchingMode !== null || (mode === 'heater' && heating !== 'available')}
+            aria-describedby={mode === 'heater' && heating === 'unavailable' ? reasonId : undefined}
             title={`${info.title}: ${info.subtitle}`}
           >
-            {isBusy ? '...' : mode.label}
+            {isBusy ? '...' : info.title}
           </button>
         );
       })}
+      {heating === 'unavailable' && <small id={reasonId} style={{ flexBasis: '100%', textAlign: 'center' }}>{blockReason}</small>}
     </div>
   );
 }

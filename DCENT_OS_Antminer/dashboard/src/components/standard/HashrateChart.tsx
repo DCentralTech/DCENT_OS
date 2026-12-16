@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { useMinerStore } from '../../store/miner';
 import { api } from '../../api/client';
 import type { RollingMetricsResponse } from '../../api/types';
@@ -120,6 +120,7 @@ const ROLLING_METRICS_POLL_MS = 10_000;
 const MAX_ROLLING_POINTS = 720;
 
 type ChartPoint = { time: number; value: number };
+type SharesPoint = ChartPoint & { acceptedTotal: number };
 
 export function rollingHashratePoint(metrics: RollingMetricsResponse): ChartPoint | null {
   if (metrics.w1m.sample_count <= 0) return null;
@@ -176,25 +177,25 @@ export function HashrateChart({ compact = false }: HashrateChartProps = {}) {
   // Local in-component history for accepted shares (the store doesn't track
   // accepted-share delta). Snapshot the running total alongside each new
   // hashrate sample and emit a delta-per-minute series.
-  type SharesPoint = { time: number; value: number; _accepted: number };
-  const sharesHistoryRef = useRef<SharesPoint[]>([]);
-  const lastHashrateLenRef = useRef(0);
+  const [sharesHistory, setSharesHistory] = useState<SharesPoint[]>([]);
+  const latestHashrateTime = hashrateHistory[hashrateHistory.length - 1]?.time;
   useEffect(() => {
-    if (hashrateHistory.length === lastHashrateLenRef.current) return;
-    lastHashrateLenRef.current = hashrateHistory.length;
-    const lastPoint = hashrateHistory[hashrateHistory.length - 1];
-    if (!lastPoint) return;
-    const prev = sharesHistoryRef.current[sharesHistoryRef.current.length - 1];
-    let rate = 0;
-    if (prev) {
-      const dt = Math.max(1, lastPoint.time - prev.time);
-      const dShares = Math.max(0, accepted - prev._accepted);
-      rate = (dShares / dt) * 60; // shares per minute
-    }
-    const next = [...sharesHistoryRef.current,
-      { time: lastPoint.time, value: rate, _accepted: accepted }];
-    sharesHistoryRef.current = next.length > 1440 ? next.slice(-1440) : next;
-  }, [hashrateHistory, accepted]);
+    if (latestHashrateTime === undefined) return;
+    setSharesHistory(history => {
+      const previous = history[history.length - 1];
+      // The store replaces the oldest sample once its ring fills. Use the
+      // sample time so rollover can keep advancing the share series.
+      if (previous && latestHashrateTime <= previous.time) return history;
+      let rate = 0;
+      if (previous) {
+        const intervalSeconds = Math.max(1, latestHashrateTime - previous.time);
+        const acceptedDelta = Math.max(0, accepted - previous.acceptedTotal);
+        rate = (acceptedDelta / intervalSeconds) * 60;
+      }
+      const next = [...history, { time: latestHashrateTime, value: rate, acceptedTotal: accepted }];
+      return next.length > 1440 ? next.slice(-1440) : next;
+    });
+  }, [latestHashrateTime, accepted]);
 
   // Responsive chart height — kept compact so the plot hugs its data
   // instead of floating in a tall empty band.
@@ -210,8 +211,8 @@ export function HashrateChart({ compact = false }: HashrateChartProps = {}) {
   const hasTempData = useMemo(() => tempHistory.some(p => p.value > 0), [tempHistory]);
   const hasPowerData = useMemo(() => powerHistory.some(p => p.value > 0), [powerHistory]);
   const hasShareData = useMemo(
-    () => accepted > 0 || sharesHistoryRef.current.some(p => p.value > 0),
-    [accepted, hashrateHistory.length]
+    () => accepted > 0 || sharesHistory.some(p => p.value > 0),
+    [accepted, sharesHistory]
   );
 
   const rangeSeconds = CHART_TIME_RANGES[timeRange].seconds;
@@ -268,7 +269,7 @@ export function HashrateChart({ compact = false }: HashrateChartProps = {}) {
     }
 
     if (toggles.shares && hasShareData) {
-      const filtered = sharesHistoryRef.current.filter(p => p.time >= cutoff);
+      const filtered = sharesHistory.filter(p => p.time >= cutoff);
       if (filtered.length > 0) {
         result.push({
           data: filtered,
@@ -281,7 +282,7 @@ export function HashrateChart({ compact = false }: HashrateChartProps = {}) {
     }
 
     return result;
-  }, [hashrateHistory, rollingHashrateHistory, tempHistory, powerHistory, cutoff, toggles,
+  }, [hashrateHistory, rollingHashrateHistory, tempHistory, powerHistory, sharesHistory, cutoff, toggles,
       hasTempData, hasPowerData, hasShareData]);
 
   const formatValue = useCallback((value: number, seriesIndex: number) => {

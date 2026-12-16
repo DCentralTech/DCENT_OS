@@ -73,6 +73,7 @@ struct MountProof {
 enum StorageProfile {
     Classic,
     S19k,
+    S21,
     A126,
     Plus120,
     NativeSd(&'static str),
@@ -82,6 +83,7 @@ impl StorageProfile {
     fn from_target(target: &[u8]) -> Checked<Self> {
         match target {
             b"am3-s19k\n" => Ok(Self::S19k),
+            b"am3-s21\n" => Ok(Self::S21),
             b"am3-s19jpro-aml\n" => Ok(Self::Classic),
             b"am3-s19jproa\n" => Ok(Self::A126),
             b"am3-s19jproplus\n" => Ok(Self::Plus120),
@@ -101,6 +103,7 @@ impl StorageProfile {
     fn target(self) -> &'static str {
         match self {
             Self::S19k => "am3-s19k",
+            Self::S21 => "am3-s21",
             Self::Classic => "am3-s19jpro-aml",
             Self::A126 => "am3-s19jproa",
             Self::Plus120 => "am3-s19jproplus",
@@ -111,6 +114,7 @@ impl StorageProfile {
     fn helper(self) -> &'static str {
         match self {
             Self::S19k => "/usr/sbin/dcent-s19k-data-mount",
+            Self::S21 => "/usr/sbin/dcent-s21-data-mount",
             Self::Classic => "/usr/libexec/dcentos/classic-aml-storage.py",
             Self::A126 | Self::Plus120 => "/usr/libexec/dcentos/bm1362-nopic-storage.py",
             Self::NativeSd(_) => "/usr/libexec/dcentos/native-zynq-sd-storage.py",
@@ -119,7 +123,7 @@ impl StorageProfile {
 
     fn receipt(self) -> &'static str {
         match self {
-            Self::S19k => "",
+            Self::S19k | Self::S21 => "",
             Self::Classic => "classic-storage-ready.json",
             Self::A126 | Self::Plus120 => "nopic-bm1362-storage-ready.json",
             Self::NativeSd(_) => "native-zynq-sd-ready",
@@ -129,6 +133,7 @@ impl StorageProfile {
     fn scope(self) -> &'static str {
         match self {
             Self::S19k => "s19k_mtd4_overlay",
+            Self::S21 => "s21_mtd4_overlay",
             Self::Classic => "classic_aml_nvdata",
             Self::A126 | Self::Plus120 => "nopic_aml_nvdata",
             Self::NativeSd(_) => "native_zynq_sd_data",
@@ -147,7 +152,10 @@ fn parse_storage_proof(
     bytes: &[u8],
     boot_id: &str,
 ) -> Checked<StorageProof> {
-    if matches!(profile, StorageProfile::NativeSd(_) | StorageProfile::S19k) {
+    if matches!(
+        profile,
+        StorageProfile::NativeSd(_) | StorageProfile::S19k | StorageProfile::S21
+    ) {
         return Err(refused(
             "Storage readiness requires current namespace verification",
         ));
@@ -613,6 +621,46 @@ fn s19k_storage_proof(root: &Path, boot_id: &str) -> Checked<StorageProof> {
     })
 }
 
+fn s21_storage_proof(root: &Path, boot_id: &str) -> Checked<StorageProof> {
+    if uuid::Uuid::parse_str(boot_id)
+        .map(|value| value.to_string())
+        .ok()
+        .as_deref()
+        != Some(boot_id)
+    {
+        return Err(refused("S21 storage boot identity is invalid"));
+    }
+    // The fixed S21 shell owner has just checked the complete six-MTD map,
+    // exact mtd4 identity, sole dynamic overlay UBI volume and rw/nosuid/nodev/
+    // noexec UBIFS mount. Bind held directory descriptors to that same mount;
+    // no Classic/NoPIC receipt or another target's helper can substitute.
+    let volume = secure_dir(root, "data")?;
+    let data = secure_dir(root, "data/dcent")?;
+    let keys = secure_dir(root, "data/dcent/dropbear")?;
+    let volume_mount = mount_id(&volume)?;
+    let data_mount = mount_id(&data)?;
+    let keys_mount = mount_id(&keys)?;
+    if volume_mount != data_mount || volume_mount != keys_mount {
+        return Err(refused(
+            "S21 application or SSH keys changed persistent mount",
+        ));
+    }
+    Ok(StorageProof {
+        profile: StorageProfile::S21,
+        mounts: MountProof {
+            schema: 1,
+            boot_id: boot_id.to_owned(),
+            volume_mount_id: volume_mount,
+            data_mount_id: data_mount,
+            keys_mount_id: keys_mount,
+            device: format!(
+                "s21-mtd4-overlay:{}",
+                volume.metadata().map_err(io_error)?.dev()
+            ),
+        },
+    })
+}
+
 fn check_storage(
     root: &Path,
     check_helper: impl FnOnce(&str) -> Checked<()>,
@@ -623,7 +671,7 @@ fn check_storage(
     let profile = StorageProfile::from_target(&target)?;
     let helpers = secure_dir(
         root,
-        if profile == StorageProfile::S19k {
+        if matches!(profile, StorageProfile::S19k | StorageProfile::S21) {
             "usr/sbin"
         } else {
             "usr/libexec/dcentos"
@@ -645,6 +693,9 @@ fn check_storage(
     if profile == StorageProfile::S19k {
         return s19k_storage_proof(root, boot_id.trim());
     }
+    if profile == StorageProfile::S21 {
+        return s21_storage_proof(root, boot_id.trim());
+    }
     let run = secure_dir(root, "run/dcentos")?;
     let bytes = read_at(&run, profile.receipt(), Some(0o600), 4096)?
         .ok_or_else(|| refused("Current storage readiness is missing"))?;
@@ -661,7 +712,10 @@ impl Owner for AmlogicOwner {
     }
     fn check(&self) -> Checked<StorageProof> {
         check_storage(self.root(), |helper| {
-            if helper == "/usr/sbin/dcent-s19k-data-mount" {
+            if matches!(
+                helper,
+                "/usr/sbin/dcent-s19k-data-mount" | "/usr/sbin/dcent-s21-data-mount"
+            ) {
                 return fixed_command("/bin/sh", &[helper, "verify"]);
             }
             let action = if helper == "/usr/libexec/dcentos/native-zynq-sd-storage.py" {
@@ -699,7 +753,7 @@ fn namespace(owner: &dyn Owner) -> Checked<(StorageProof, File)> {
     }
     let keys = secure_dir(
         owner.root(),
-        if proof.profile == StorageProfile::S19k {
+        if matches!(proof.profile, StorageProfile::S19k | StorageProfile::S21) {
             "data/dcent/dropbear"
         } else {
             "etc/dropbear"

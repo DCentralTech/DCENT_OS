@@ -137,6 +137,31 @@ def _default_output_name(board_target: str, version: str) -> str:
     return pattern.replace("<version>", version)
 
 
+def _source_selection(source_layout: str, extras=None) -> tuple[str, tuple[str, ...], dict[str, dict]]:
+    """Retain one primary source; additional admission is the exact dual pair."""
+    if not isinstance(source_layout, str):
+        _fail("source layout must be a string")
+    if extras is None:
+        extras = ()
+    elif not isinstance(extras, (list, tuple)) or not all(isinstance(item, str) for item in extras):
+        _fail("additional source layouts must be a list or tuple of strings")
+    try:
+        source = canonical_first_install_source(source_layout)
+        sources = tuple(dict.fromkeys(
+            (source, *(canonical_first_install_source(item) for item in extras))))
+    except ValueError as exc:
+        _fail(str(exc))
+    facts = {item: first_install_source_facts(item) for item in sources}
+    if len(sources) > 1:
+        from dcent_toolbox.core.am2_first_install_executor import EXECUTABLE_SOURCES
+        if (len(sources) != 2 or set(sources) != EXECUTABLE_SOURCES
+                or {item["transition_mechanism"] for item in facts.values()} != {"inactive_slot_write"}):
+            _fail("multiple sources require the exact Braiins/LuxOS dual-UBI pair")
+        sources = tuple(sorted(sources))
+        facts = {item: facts[item] for item in sources}
+    return source, sources, facts
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description=(
@@ -146,8 +171,12 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--board-target", required=True,
                         help="am2-s19pro | am2-s19jpro-zynq | am2-s17p | am2-s17plus | am2-t17 | am2-t17plus (aliases accepted)")
+    result.add_argument("--hardware-recipe", choices=("am2-s19j-xil-loki",),
+                        help="Bind the exact versioned XIL first-install product and its signed inner runtime.")
     result.add_argument("--source-layout", required=True,
                         help="one source storage dialect (see `dcent am2-first-install contract`)")
+    result.add_argument("--also-accept-source-layout", action="append", default=[],
+                        help="also accept the other registered Braiins/LuxOS dual-UBI source (repeatable)")
     result.add_argument("--version", required=True,
                         help="capsule version string ([A-Za-z0-9._+:-])")
     result.add_argument("--post-install-artifact", required=True,
@@ -189,11 +218,9 @@ def build(args: argparse.Namespace) -> int:
         board_target = canonical_first_install_target(args.board_target)
     except ValueError as exc:
         raise _fail(str(exc))
-    try:
-        source = canonical_first_install_source(args.source_layout)
-    except ValueError as exc:
-        raise _fail(str(exc))
-    facts = first_install_source_facts(source)
+    source, sources, source_facts = _source_selection(
+        args.source_layout, getattr(args, "also_accept_source_layout", None))
+    facts = source_facts[source]
     mechanism = facts["transition_mechanism"]
     needs_stage1 = mechanism == MECHANISM_BOOT_CHAIN_REPARTITION
 
@@ -325,6 +352,15 @@ def build(args: argparse.Namespace) -> int:
         validate_rootfs_image(payloads["payload/rootfs"])
         validate_fpga_image(payloads[FPGA_MEMBER])
         validate_static_arm_writer(payloads[WRITER_MEMBER])
+    from dcent_toolbox.core.am2_first_install_policy import V2_CAPSULE, capsule_recipe, verified_starter
+    declared_recipe = getattr(args, "hardware_recipe", None)
+    schema = V2_CAPSULE if declared_recipe is not None else CAPSULE_SCHEMA
+    try:
+        recipe = capsule_recipe(schema, board_target, args.version, sources, declared_recipe)
+    except ValueError as error:
+        raise _fail(str(error))
+    if declared_recipe is not None and "payload/rootfs" not in payloads:
+        raise _fail("versioned XIL first install requires the executable source-bound payload")
     if "payload/rootfs" in payloads:
         if not args.pubkey:
             raise _fail("executable capsule requires an explicit trusted runtime public key, including --plan")
@@ -332,21 +368,24 @@ def build(args: argparse.Namespace) -> int:
         from dcent_toolbox.core.am2_first_install_executor import runtime_board_target
         board = runtime_board_target(board_target)
         runtime.registry_channel(board, "beta")
-        runtime.signed_runtime.verify_files(
-            runtime.signed_runtime.squashfs_files(payloads["payload/rootfs"]),
-            runtime.public_key_bytes(Path(args.pubkey).expanduser()), board, "beta", args.version, "board-default")
+        files = runtime.signed_runtime.squashfs_files(payloads["payload/rootfs"])
+        document = runtime.signed_runtime.verify_files(
+            files, runtime.public_key_bytes(Path(args.pubkey).expanduser()), board, "beta", args.version, recipe)
+        verified_starter(document, files, recipe)
 
     manifest = {
-        "schema": CAPSULE_SCHEMA,
+        "schema": schema,
         "package_type": CAPSULE_PACKAGE_TYPE,
         "version": args.version,
         "board_target": board_target,
-        "accepted_source_layouts": [source],
+        "accepted_source_layouts": list(sources),
         "transition_mechanism": mechanism,
         "post_install_artifact": args.post_install_artifact,
         "migration_scope": args.migration_scope.strip(),
         "checksums": checksums,
     }
+    if declared_recipe is not None:
+        manifest["hardware_recipe"] = declared_recipe
     manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
     output = (args.output or Path(_default_output_name(board_target, args.version))).expanduser()
 
@@ -369,6 +408,10 @@ def build(args: argparse.Namespace) -> int:
                 "signer": str(SCRIPT_DIR / "sign_release_artifact.py"),
             },
         }
+        if len(sources) > 1:
+            plan.update(source_layout="multiple_accepted", accepted_source_layouts=list(sources),
+                        source_facts=source_facts,
+                        dialect_proven=all(item["dialect_proven"] for item in source_facts.values()))
         print(json.dumps(plan, indent=2) if args.json else json.dumps(plan, indent=2))
         return 0
 
@@ -440,9 +483,15 @@ def build(args: argparse.Namespace) -> int:
         "members": sorted(payloads),
         "verify_command": f"dcent am2-first-install inspect --capsule {output}",
     }
+    if len(sources) > 1:
+        payload.update(source_layout="multiple_accepted", accepted_source_layouts=list(sources),
+                       source_facts=source_facts,
+                       dialect_proven=all(item["dialect_proven"] for item in source_facts.values()))
+    source_summary = ("accepted sources: " + ", ".join(sources)
+                      if len(sources) > 1 else f"source: {source}")
     print(json.dumps(payload, indent=2) if args.json else (
         f"Built capsule: {output}\n"
-        f"  board: {board_target} | source: {source} | mechanism: {mechanism}\n"
+        f"  board: {board_target} | {source_summary} | mechanism: {mechanism}\n"
         f"  version: {args.version} | members: {', '.join(sorted(payloads)) or '(manifest-only)'}\n"
         f"  size: {len(capsule_bytes)} bytes | sha256: {payload['sha256']}\n"
         f"  verify: dcent am2-first-install inspect --capsule {output}"

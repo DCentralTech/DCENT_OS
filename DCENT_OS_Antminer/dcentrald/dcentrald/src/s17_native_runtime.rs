@@ -7,6 +7,8 @@
 //! authorities; stock AXI register offsets are never used on the s17io fabric.
 
 use super::*;
+use crate::native_crash_cut::NativeCrashCut;
+use crate::native_router_stall::RouterStall;
 use anyhow::{bail, ensure};
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,21 +19,28 @@ use dcentrald_hal::fan::{Am2FanModePolicy, FanController, FanVariant};
 use dcentrald_hal::fpga_chain::FpgaChain;
 use dcentrald_hal::gpio::{GpioController, GpioLayout};
 use dcentrald_hal::i2c::{I2cMutationLabel, I2cServiceHandle, I2cTransactionStep};
-use dcentrald_stratum::types::{JobTemplate, StratumStatus, ValidShare};
+use dcentrald_stratum::types::{JobTemplate, StratumState, StratumStatus, ValidShare};
 use dcentrald_stratum::work::WorkBuilder;
+use dcentrald_stratum::work_domain::WorkBuildError;
 use serde::Deserialize;
 
 use crate::runtime::safety_watchdog::{S17WatchdogShutdownManifest, WatchdogDisarmPermit};
 use crate::runtime::teardown_budget::{TeardownBudgetView, TeardownDisarmAuthority, TeardownStage};
+use crate::runtime::watchdog_feed_gate::WatchdogFeedStopSignal;
 
 #[path = "s17_fabric_identity.rs"]
 mod fabric;
 #[path = "s17_factory_profile.rs"]
 mod factory;
+#[cfg(test)]
+#[path = "s17_native_runtime_voltage_tests.rs"]
+mod voltage_tests;
 pub(super) use fabric::FabricIdentity as S17FabricIdentity;
 
 const PROFILE_PATH: &str = "/etc/dcent/s17-runtime.json";
 const GPIO_ROOT: &str = "/sys/class/gpio";
+const GPIO907_OFF_HIGH: bool = S17_HASHBOARD_POWER_OFF == 1;
+
 // REGISTER_WAIT now lives in the `wire` leaf (re-exported by super::*).
 const PROFILE_MAX_BYTES: u64 = 32 * 1024;
 
@@ -72,6 +81,17 @@ pub(super) struct S17RuntimeProfile {
     /// Constructed from the compiled held-source profile, never from JSON.
     #[serde(skip)]
     factory_defaults: bool,
+}
+
+fn s17_mode_cooling_cap_pwm(mode_active: &str, configured_max_pwm: u8) -> u8 {
+    let ceiling = match mode_active.trim().to_ascii_lowercase().as_str() {
+        "standard" | "advanced" | "industrial" | "hacker" | "performance" | "balanced"
+        | "mining" => dcentrald_hal::fan::PWM_INDUSTRIAL_MAX,
+        // Fail closed: empty, home/quiet/silent/heater/heating, and any unknown mode
+        // stay strictly capped at Home PWM-30 (`PWM_SAFETY_MAX`).
+        _ => dcentrald_hal::fan::PWM_SAFETY_MAX,
+    };
+    configured_max_pwm.min(ceiling)
 }
 
 impl S17RuntimeProfile {
@@ -148,19 +168,15 @@ impl S17RuntimeProfile {
             self.chains.len() == S17_CHAIN_COUNT as usize,
             "S17 profile must describe all three physical slots"
         );
-        // APW9 conversion's held envelope is 14.5–21 V. A profile must select
-        // its SKU voltage within it; the S17e/BM1396 clamp is not an authority.
-        ensure!(
-            (1450..=2100).contains(&self.psu_voltage_cv),
-            "S17 APW9 target outside held transfer-law envelope"
-        );
+        clamp_pic_voltage_cv(self.psu_voltage_cv)?;
         ensure!(
             (50..=500).contains(&self.frequency_mhz),
             "initial S17 beta frequency must be 50..500 MHz"
         );
         ensure!(
-            (1..=30).contains(&self.fan_pwm),
-            "S17 beta home fan PWM must be 1..30"
+            (1..=dcentrald_hal::fan::PWM_INDUSTRIAL_MAX).contains(&self.fan_pwm),
+            "S17 fan PWM must be 1..={}",
+            dcentrald_hal::fan::PWM_INDUSTRIAL_MAX
         );
         ensure!(
             (40..=85).contains(&self.max_temperature_c),
@@ -285,6 +301,7 @@ struct NativeChain {
 }
 
 struct NativeHardware {
+    feed: WatchdogFeedStopSignal,
     profile: S17RuntimeProfile,
     i2c: I2cServiceHandle,
     psu_i2c: I2cServiceHandle,
@@ -299,7 +316,7 @@ struct NativeHardware {
 trait ChainResetIo {
     fn read_data(&self) -> u32;
     fn assert_all(&self);
-    fn release_slot(&self, slot: u8);
+    fn release_slot(&self, slot: u8) -> Result<()>;
 }
 
 impl ChainResetIo for GpioController {
@@ -309,8 +326,11 @@ impl ChainResetIo for GpioController {
     fn assert_all(&self) {
         self.enter_reset_all();
     }
-    fn release_slot(&self, slot: u8) {
-        self.exit_reset(slot);
+    fn release_slot(&self, slot: u8) -> Result<()> {
+        CRASH_CUT.while_energizing(|| {
+            self.exit_reset(slot);
+            Ok(())
+        })
     }
 }
 
@@ -332,7 +352,7 @@ fn release_chain_reset(io: &impl ChainResetIo, slot: u8) -> Result<()> {
         before & bit == 0,
         "S17 chain was not held in reset before release"
     );
-    io.release_slot(slot);
+    io.release_slot(slot)?;
     ensure!(
         io.read_data() == before | bit,
         "S17 reset release or unrelated GPIO preservation failed"
@@ -364,33 +384,27 @@ fn uio_number(name: &str) -> Result<u8> {
     Ok(matches[0])
 }
 
-/// Active-low GPIO907 is established by stock S17 power_api.c, not the
-/// incorrectly active-high generic BoardControl::psu_enable wrapper.
+/// Stock S17 power_api.c establishes the GPIO907 levels: low enables hash
+/// power and high cuts it.
 fn set_psu_gpio(enabled: bool) -> Result<()> {
-    set_psu_gpio_at(Path::new(GPIO_ROOT), enabled)
+    set_psu_gpio_at(Path::new(GPIO_ROOT), enabled, &CRASH_CUT)
 }
 
-fn set_psu_gpio_at(root: &Path, enabled: bool) -> Result<()> {
+fn set_psu_gpio_at(root: &Path, enabled: bool, cut: &NativeCrashCut) -> Result<()> {
     let gpio = root.join("gpio907");
     if !gpio.exists() {
         std::fs::write(root.join("export"), b"907")?;
     }
-    // Atomic initial output value avoids direction=out briefly enabling power.
-    std::fs::write(
-        gpio.join("direction"),
-        if enabled {
-            b"low".as_slice()
-        } else {
-            b"high".as_slice()
-        },
-    )?;
-    let expected = if enabled { "0" } else { "1" };
-    std::fs::write(gpio.join("value"), expected)?;
-    ensure!(
-        std::fs::read_to_string(gpio.join("value"))?.trim() == expected,
-        "S17 GPIO907 readback mismatch"
-    );
-    Ok(())
+    if !std::fs::read_to_string(gpio.join("active_low")).is_ok_and(|v| v.trim() == "0") {
+        // Preserve the raw OFF attempt even if the logical value view changed.
+        // A logical write/readback under inversion cannot certify SafeOff.
+        if !enabled {
+            std::fs::write(gpio.join("direction"), "high")?;
+        }
+        bail!("S17 GPIO907 requires a raw value view");
+    }
+    let high = if enabled { S17_HASHBOARD_POWER_ON == 1 } else { GPIO907_OFF_HIGH };
+    cut.drive_checked(&gpio, high, enabled)
 }
 
 fn apw9_transaction_steps(dac: u8) -> Vec<I2cTransactionStep> {
@@ -404,6 +418,12 @@ fn apw9_transaction_steps(dac: u8) -> Vec<I2cTransactionStep> {
     steps.push(I2cTransactionStep::SleepMs(500));
     steps.extend((0..8).map(|_| I2cTransactionStep::Read(1)));
     steps
+}
+
+/// Recheck the effective BM1397 target after profile or factory selection.
+fn program_selected_apw9<T>(cv: u16, program: impl FnOnce(u8) -> Result<T>) -> Result<T> {
+    let admitted = clamp_pic_voltage_cv(cv)?;
+    program(apw9_dac_for_bitmain_cv(u32::from(admitted)))
 }
 
 fn apw9_reply(bytes: &[u8], command: u8) -> Result<()> {
@@ -420,7 +440,11 @@ fn apw9_reply(bytes: &[u8], command: u8) -> Result<()> {
 }
 
 impl NativeHardware {
-    fn open(profile: S17RuntimeProfile, mut fabric: S17FabricIdentity) -> Result<Self> {
+    fn open(
+        profile: S17RuntimeProfile,
+        mut fabric: S17FabricIdentity,
+        feed: WatchdogFeedStopSignal,
+    ) -> Result<Self> {
         let i2c = dcentrald_hal::i2c::spawn_i2c_service_no_register_touch_with_denylist(
             0,
             S17_EEPROM_WRITE_DENYLIST.to_vec(),
@@ -435,7 +459,7 @@ impl NativeHardware {
             discovery.variant == FanVariant::Am2Uio16,
             "S17 requires exact AM2 fan register layout"
         );
-        fan.set_profile_cap(30);
+        fan.set_profile_cap(profile.fan_pwm);
         let gpio = GpioController::new_with_layout(GpioLayout::Am2)?;
         let mut chains = Vec::new();
         for profile in &profile.chains {
@@ -461,6 +485,7 @@ impl NativeHardware {
             });
         }
         Ok(Self {
+            feed,
             profile,
             i2c,
             psu_i2c,
@@ -613,33 +638,47 @@ impl NativeHardware {
         );
         // The GPIO is prepared off before the command that can energize rails.
         set_psu_gpio(false)?;
-        let dac = apw9_dac_for_bitmain_cv(u32::from(self.profile.psu_voltage_cv));
-        let reads = self.psu_i2c.transaction_mutating(
-            I2cMutationLabel::Energize,
-            S17_APW9_I2C_ADDR,
-            apw9_transaction_steps(dac),
+        CRASH_CUT.arm(
+            &Path::new(GPIO_ROOT).join("gpio907"),
+            GPIO907_OFF_HIGH,
+            self.feed.clone(),
         )?;
+        let reads = program_selected_apw9(self.profile.psu_voltage_cv, |dac| {
+            CRASH_CUT.require_live()?;
+            Ok(self.psu_i2c.transaction_mutating(
+                I2cMutationLabel::Energize,
+                S17_APW9_I2C_ADDR,
+                apw9_transaction_steps(dac),
+            )?)
+        })?;
         apw9_reply(&reads.into_iter().flatten().collect::<Vec<_>>(), 0x83)?;
         for chain in &self.chains {
             // Production init_working_voltage -> set_to_voltage owns the
             // APW9 DAC; PIC 0x15 controls the board enable. No arbitrary PIC
             // voltage-code prerequisite is imported from the factory jig.
+            CRASH_CUT.require_live()?;
             let reply = self.pic(chain.profile.slot, 0x15, &[1], 2)?;
             ensure!(reply == [0x15, 1], "S17 PIC enable ACK mismatch");
         }
         set_psu_gpio(true)?;
         tokio::time::sleep(Duration::from_secs(1)).await;
+        // The census rows are only as fresh as this run's per-address
+        // verification (c4a32ef30 law; restored 2026-10-13 — the R05 move
+        // dropped both the measurement and the census-only short path).
+        let census_only = crate::firstlight_census::requested();
         for index in 0..self.chains.len() {
             self.heartbeat()?;
             let chain = &mut self.chains[index];
-            cold_chain::initialize_cold_chain(
+            let verified = cold_chain::initialize_cold_chain(
                 &mut chain.io,
                 &self.gpio,
                 &self.profile,
                 &mut chain.profile,
                 self.fabric.work_time(self.profile.frequency_mhz),
+                census_only,
                 shutdown,
             ).await?;
+            chain.measured_census_chips = Some(u16::from(verified));
         }
         self.sample_temperatures().await?;
         Ok(())
@@ -821,7 +860,21 @@ pub(super) async fn run(
         .runtime_fabric
         .take()
         .context("S17 fabric admission was already consumed")
-        .and_then(|fabric| NativeHardware::open(safety.runtime_profile.clone(), fabric))
+        .and_then(|fabric| {
+            let mut runtime_profile = safety.runtime_profile.clone();
+            let mode_cap = s17_mode_cooling_cap_pwm(
+                &miner.config.mode.active,
+                miner.config.thermal.fan_max_pwm,
+            );
+            if mode_cap > 0 {
+                runtime_profile.fan_pwm = mode_cap;
+            }
+            NativeHardware::open(
+                runtime_profile,
+                fabric,
+                safety.watchdog.feed_stop_signal(),
+            )
+        })
     {
         Ok(hardware) => hardware,
         Err(error) => {
@@ -883,6 +936,7 @@ pub(super) async fn run(
     let teardown_request = safety.watchdog.request_teardown_budget();
     // Stop physical power first, even if API drain/actor observation fails.
     let cutoff_started = Instant::now();
+    CRASH_CUT.fence();
     let gpio_off = set_psu_gpio(false).is_ok();
     let resets_asserted = assert_chain_resets(&hardware.gpio).is_ok();
     let cutoff_finished = Instant::now();
@@ -955,6 +1009,7 @@ pub(super) async fn run(
                 .watchdog
                 .disarm_and_join(permit, Duration::from_secs(2))
                 .await?;
+            CRASH_CUT.disarm_after_closeout();
             match result {
                 Ok(()) => crate::daemon::publish_orderly_software_closeout(
                     software_closeout_run,
@@ -975,6 +1030,70 @@ pub(super) async fn run(
                 ),
             )
         }
+    }
+}
+
+fn clear_chain_work(io: &mut impl ChainIo, ledger: &mut WorkLedger, reset_ticket_liveness: bool) {
+    io.flush_work();
+    ledger.invalidate();
+    if reset_ticket_liveness {
+        ledger.reset_ticket_liveness();
+    }
+}
+
+fn clear_committed_work(
+    chains: &mut [NativeChain],
+    pending_share: &mut Option<(ValidShare, Instant)>,
+    reset_ticket_liveness: bool,
+) {
+    let pause = pending_share
+        .take()
+        .map(|(_, since)| since.elapsed())
+        .unwrap_or_default();
+    for chain in chains {
+        chain.ledger.record_ticket_poll_pause(pause);
+        clear_chain_work(&mut chain.io, &mut chain.ledger, reset_ticket_liveness);
+    }
+}
+
+fn accept_pool_template(
+    builder: &mut WorkBuilder,
+    session: &mut Option<u64>,
+    next: JobTemplate,
+    clear: impl FnOnce(bool),
+) -> Option<JobTemplate> {
+    let flush_only = next.is_flush_only();
+    // A new subscription also retires old work if its Connecting status was
+    // dropped or the route used Donating and the pool omitted clean_jobs.
+    let session_changed = session.is_some_and(|session| session != next.work_generation.session);
+    if next.clean_jobs || session_changed {
+        clear(flush_only || session_changed);
+    }
+    if flush_only {
+        *session = None;
+        return None;
+    }
+    *session = Some(next.work_generation.session);
+    builder.set_version_mask(next.version_mask);
+    Some(next)
+}
+
+fn pool_status_revokes_work(state: &StratumState) -> bool {
+    // V1 can authorize and admit a buffered notify before publishing Authorized.
+    matches!(
+        state,
+        StratumState::Connecting | StratumState::Disconnected | StratumState::AuthFailed
+    )
+}
+
+fn handle_work_build_error(error: WorkBuildError, clear: impl FnOnce()) {
+    if matches!(error, WorkBuildError::SupersededV1WorkGeneration { .. }) {
+        // This allocator rotates before the replacement reaches job_rx. Its
+        // clean flag determines whether the work already on the chain survives.
+        tracing::debug!(%error, "S17 V1 template superseded; waiting for the next pool template");
+    } else {
+        tracing::warn!(%error, "S17 V1 work domain unavailable; pausing dispatch until a fresh generation arrives");
+        clear();
     }
 }
 
@@ -1004,6 +1123,8 @@ async fn mining_loop(
     ));
     let mut builder = WorkBuilder::new();
     let mut current: Option<JobTemplate> = None;
+    let mut pool_session = None;
+    let mut pending_share = None;
     let mut poll = tokio::time::interval(Duration::from_millis(2));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut safety_tick = tokio::time::interval(Duration::from_secs(2));
@@ -1011,9 +1132,26 @@ async fn mining_loop(
     let started = Instant::now();
     let mut accepted = 0;
     let mut rejected = 0;
+    let mut awaiting_template = false;
+    let mut stall = RouterStall::new(Duration::from_secs(60));
     loop {
+        CRASH_CUT.require_live()?;
+        stall.observe(
+            pending_share.is_some(),
+            awaiting_template,
+            tokio::time::Instant::now(),
+        );
         tokio::select! {
             biased;
+            _ = stall.expired() => bail!("S17 Stratum router stalled with committed work"),
+            // Arm ORDER is load-bearing (s17-journey lane finding, 2026-10-13):
+            // the safety arm (heartbeat + thermal sampling) contains SYNC
+            // blocking I2C/FIFO calls and can exceed its own 2 s tick period
+            // (2.8 s+ on slow I/O — first observed on the emu-twin, where it
+            // STARVED the status/job/poll arms forever: pool jobs arrived but
+            // no work was ever dispatched). Check the pool-facing arms before
+            // safety. Under share pressure the FIFO arm is disabled and the
+            // capacity waiter only wakes when it can send the held share.
             _ = miner.shutdown.cancelled() => {
                 let elapsed = started.elapsed().as_secs_f64().max(1.0);
                 let ticket_gh = 256.0 * 4294967296.0 / 1e9;
@@ -1026,6 +1164,73 @@ async fn mining_loop(
                 )?;
                 return Ok(());
             },
+            status = status_rx.recv() => match status {
+                Some(StratumStatus::ShareAccepted { .. }) => accepted += 1,
+                Some(StratumStatus::ShareRejected { .. }) => rejected += 1,
+                Some(StratumStatus::DifficultyChanged(value)) => {
+                    if let Some(tx)=&miner.state_tx {tx.send_modify(|state| state.pool.difficulty=value);}
+                },
+                Some(StratumStatus::StateChanged(state)) => {
+                    if pool_status_revokes_work(&state) {
+                        current = None;
+                        awaiting_template = false;
+                        stall.clear();
+                        pool_session = None;
+                        clear_committed_work(&mut hardware.chains, &mut pending_share, true);
+                    }
+                    if let Some(tx)=&miner.state_tx {tx.send_modify(|snapshot| snapshot.pool.status=format!("{state:?}").to_lowercase());}
+                },
+                Some(status) => tracing::debug!(?status,"S17 pool status"),
+                None => bail!("S17 Stratum status owner exited"),
+            },
+            job = job_rx.recv() => {
+                let job = job.context("S17 Stratum job owner exited")?;
+                awaiting_template = false;
+                current = accept_pool_template(&mut builder, &mut pool_session, job, |reset_ticket_liveness| {
+                    stall.clear();
+                    clear_committed_work(&mut hardware.chains, &mut pending_share, reset_ticket_liveness);
+                });
+            }
+            _ = poll.tick(), if pending_share.is_none() => {
+                if !awaiting_template {
+                    stall.clear();
+                }
+                for chain in &mut hardware.chains {
+                    if let Some(share) = chain.ledger.poll_shares(&mut chain.io, &worker, &share_tx)? {
+                        pending_share = Some((share, Instant::now()));
+                        break;
+                    }
+                    if current.is_some() && !chain.io.work_full() {
+                        let built = builder.next_work(current.as_ref().expect("checked Some"));
+                        match built {
+                            Ok(work) => { chain.ledger.dispatch(&mut chain.io, work)?; }
+                            Err(error) => {
+                                current = None;
+                                handle_work_build_error(error, || {
+                                    stall.clear();
+                                    pool_session = None;
+                                    clear_committed_work(&mut hardware.chains, &mut pending_share, true);
+                                });
+                                // Only a superseded generation can retain FIFO commitments.
+                                // Inspect the slots once at handoff, never on the 2 ms poll.
+                                awaiting_template = hardware.chains.iter().any(|chain| {
+                                    chain.ledger.slots.iter().any(Option::is_some)
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            permit = share_tx.reserve(), if pending_share.is_some() => {
+                let permit = permit.context("S17 share queue unavailable")?;
+                let (share, since) = pending_share.take().expect("guarded S17 pending share");
+                permit.send(share);
+                let pause = since.elapsed();
+                for chain in &mut hardware.chains {
+                    chain.ledger.record_ticket_poll_pause(pause);
+                }
+            }
             _ = safety_tick.tick() => {
                 hardware.heartbeat()?;
                 let maximum = hardware.sample_temperatures().await?;
@@ -1036,9 +1241,13 @@ async fn mining_loop(
                     while chain.ledger.ticket_window.front().is_some_and(|at| now.duration_since(*at)>Duration::from_secs(5)) {
                         chain.ledger.ticket_window.pop_front();
                     }
-                    if current.is_some() {
-                        if let Some(last)=chain.ledger.last_ticket.or(chain.ledger.first_dispatch) {
-                            ensure!(now.duration_since(last)<Duration::from_secs(60),"S17 slot {} produced no validated difficulty-256 ticket for 60 seconds",chain.profile.slot);
+                    if current.is_some() && pending_share.is_none() {
+                        if let Some(polled) = chain.ledger.polled_time_since_ticket(now) {
+                            ensure!(
+                                polled < Duration::from_secs(60),
+                                "S17 slot {} produced no validated difficulty-256 ticket for 60 unblocked seconds",
+                                chain.profile.slot,
+                            );
                         }
                     }
                 }
@@ -1065,55 +1274,47 @@ async fn mining_loop(
                     });
                 }
             }
-            status = status_rx.recv() => match status {
-                Some(StratumStatus::ShareAccepted { .. }) => accepted += 1,
-                Some(StratumStatus::ShareRejected { .. }) => rejected += 1,
-                Some(StratumStatus::DifficultyChanged(value)) => {
-                    if let Some(tx)=&miner.state_tx {tx.send_modify(|state| state.pool.difficulty=value);}
-                },
-                Some(StratumStatus::StateChanged(state)) => {
-                    if !matches!(state,dcentrald_stratum::types::StratumState::Mining|dcentrald_stratum::types::StratumState::Donating) {
-                        current=None;
-                        for chain in &mut hardware.chains {
-                            chain.io.flush_work(); chain.ledger.invalidate();
-                            chain.ledger.first_dispatch=None; chain.ledger.last_ticket=None;
-                        }
-                    }
-                    if let Some(tx)=&miner.state_tx {tx.send_modify(|snapshot| snapshot.pool.status=format!("{state:?}").to_lowercase());}
-                },
-                Some(status) => tracing::debug!(?status,"S17 pool status"),
-                None => bail!("S17 Stratum status owner exited"),
-            },
-            job = job_rx.recv() => {
-                let job = job.context("S17 Stratum job owner exited")?;
-                // Every new notify invalidates hardware work. This conservative
-                // policy also prevents reused pool job IDs crossing sessions.
-                for chain in &mut hardware.chains { chain.io.flush_work(); chain.ledger.invalidate(); }
-                builder.set_version_mask(job.version_mask);
-                current = Some(job);
-            }
-            _ = poll.tick() => {
-                for chain in &mut hardware.chains {
-                    for _ in 0..128 {
-                        let Some(raw) = chain.io.nonce() else { break };
-                        if let Some(share) = chain.ledger.validate(raw,&worker)? {
-                            share_tx.try_send(share).context("S17 share queue unavailable")?;
-                        }
-                    }
-                    if let Some(job) = &current {
-                        if !chain.io.work_full() {
-                            let work = builder.next_work(job)?;
-                            chain.ledger.dispatch(&mut chain.io,work)?;
-                        }
-                    }
-                }
-            }
+            
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn s17_initialize_records_the_census_measurement_after_cold_verification() {
+        // Regression pin (2026-10-13 s17-journey lane): the R05 cold-chain
+        // move dropped the c4a32ef30 census measurement, making the
+        // S17-family firstlight census structurally unprintable ("S17
+        // census has no fresh address verification" — every publish path
+        // read a field nothing assigned). The runtime must keep recording
+        // the verified count from every cold-chain initialization, and the
+        // census-only cold path must stay bound to the census request.
+        let source = include_str!("s17_native_runtime.rs");
+        assert!(
+            source.contains("measured_census_chips = Some(u16::from(verified))"),
+            "the S17 census measurement wiring is missing again"
+        );
+        assert!(
+            source.contains("let census_only = crate::firstlight_census::requested();"),
+            "the census-only cold-chain binding is missing again"
+        );
+        // s19-journey lane (wave 11) addition: a superseded V1 work
+        // generation must pause dispatch, never kill the mining loop.
+        assert!(
+            source.contains(
+                "S17 V1 work domain unavailable; pausing dispatch until a fresh generation arrives"
+            ),
+            "the S17 superseded-generation pause is missing again"
+        );
+        assert!(
+            // Concatenated at runtime so this pin's own literal can never
+            // satisfy/trip the include_str! scan of this file.
+            !source.contains(&["let work = builder.next_work(job)", "?;"].concat()),
+            "the fatal `?` on next_work is back"
+        );
+    }
+
     use super::*;
     use dcentrald_stratum::work::MiningWork;
     use std::collections::VecDeque;
@@ -1139,7 +1340,14 @@ mod tests {
                 candidate.chains[slot].pic_application = Some(1);
                 candidate.validate(board).unwrap();
             }
+            assert_eq!(profile.fan_pwm, 30);
         }
+        assert_eq!(s17_mode_cooling_cap_pwm("home", 80), 30);
+        assert_eq!(s17_mode_cooling_cap_pwm("quiet", 80), 30);
+        assert_eq!(s17_mode_cooling_cap_pwm("heating", 80), 30);
+        assert_eq!(s17_mode_cooling_cap_pwm("unknown_mode", 80), 30);
+        assert_eq!(s17_mode_cooling_cap_pwm("standard", 70), 70);
+        assert_eq!(s17_mode_cooling_cap_pwm("hacker", 100), 80);
     }
 
     #[test]
@@ -1158,10 +1366,11 @@ mod tests {
                     self.data.set(self.data.get() & !7);
                 }
             }
-            fn release_slot(&self, slot: u8) {
+            fn release_slot(&self, slot: u8) -> Result<()> {
                 if !self.ignore_writes.get() {
                     self.data.set(self.data.get() | (1 << slot));
                 }
+                Ok(())
             }
         }
         let registers = Registers {
@@ -1189,6 +1398,7 @@ mod tests {
         divisor: u32,
         full: bool,
         fail_write: bool,
+        flushes: usize,
         writes: Vec<[u32; 36]>,
         commands: Vec<Vec<u8>>,
         replies: VecDeque<[u8; 8]>,
@@ -1271,6 +1481,7 @@ mod tests {
             None
         }
         fn flush_work(&mut self) {
+            self.flushes += 1;
             self.replies.clear();
         }
     }
@@ -1354,6 +1565,7 @@ mod tests {
         let prefix: [u8; 64] = header[..64].try_into().unwrap();
         MiningWork {
             work_generation: dcentrald_stratum::work_domain::WorkGeneration { session: 1, job: 1 },
+            pool_target_difficulty: 1.0,
             midstates: vec![dcentrald_stratum::work::compute_midstate_from_prefix(
                 &prefix,
             )],
@@ -1368,6 +1580,150 @@ mod tests {
             merkle_root: merkle,
             prev_block_hash: [0; 32],
         }
+    }
+
+    fn flush_template_for_test() -> JobTemplate {
+        JobTemplate {
+            work_generation: dcentrald_stratum::work_domain::WorkGeneration::UNTRACKED,
+            v1_work_domain: None,
+            job_id: String::new(),
+            prev_block_hash: [0; 32],
+            coinbase1: Vec::new(),
+            coinbase2: Vec::new(),
+            merkle_branches: Vec::new(),
+            version: 0,
+            nbits: 0,
+            ntime: 0,
+            clean_jobs: true,
+            share_target: [0; 32],
+            extranonce1: Vec::new(),
+            extranonce2_size: 0,
+            version_mask: 0,
+            merkle_root: [0; 32],
+            pool_difficulty: 1.0,
+        }
+    }
+
+    fn replacement_template() -> JobTemplate {
+        let genesis = genesis_work();
+        let mut next = flush_template_for_test();
+        next.work_generation = dcentrald_stratum::work_domain::WorkGeneration { session: 1, job: 2 };
+        next.job_id = "replacement".into();
+        next.clean_jobs = false;
+        next.version = 0x2000_2000;
+        next.version_mask = 0x6000;
+        next.nbits = genesis.nbits;
+        next.ntime = genesis.ntime;
+        next.merkle_root = genesis.merkle_root;
+        next
+    }
+
+    #[test]
+    fn s17_native_nonclean_template_and_positive_authorization_preserve_dispatched_work() {
+        let mut builder = WorkBuilder::new();
+        let mut io = RecordingChain::default();
+        let mut ledger = WorkLedger::new();
+        ledger.dispatch(&mut io, genesis_work()).unwrap();
+        let mut session = Some(1);
+
+        let next = accept_pool_template(
+            &mut builder,
+            &mut session,
+            replacement_template(),
+            |reset| clear_chain_work(&mut io, &mut ledger, reset),
+        )
+        .unwrap();
+        let next_work = builder.next_work(&next).unwrap();
+        assert_eq!(next_work.version_mask, 0x6000);
+        ledger.dispatch(&mut io, next_work).unwrap();
+
+        for status in [
+            StratumState::Mining,
+            StratumState::Donating,
+            StratumState::Authorized,
+        ] {
+            assert!(!pool_status_revokes_work(&status));
+        }
+        assert_eq!(io.flushes, 0);
+        assert_eq!(io.writes.len(), 2);
+        let share = ledger
+            .validate([2083236893, 0], "tester.s17")
+            .unwrap()
+            .unwrap();
+        assert_eq!(share.job_id, "genesis-fixture");
+        assert_eq!(share.work_generation, genesis_work().work_generation);
+        for status in [
+            StratumState::Connecting,
+            StratumState::Disconnected,
+            StratumState::AuthFailed,
+        ] {
+            assert!(pool_status_revokes_work(&status));
+        }
+    }
+
+    #[test]
+    fn s17_native_clean_flush_and_session_transition_retire_dispatched_work() {
+        let mut clean = replacement_template();
+        clean.clean_jobs = true;
+        let flush = flush_template_for_test();
+        assert!(flush.is_flush_only());
+        let mut new_session = replacement_template();
+        new_session.work_generation.session = 2;
+        for (next, expected_session, reset_liveness) in [
+            (clean, Some(1), false),
+            (flush, None, true),
+            (new_session, Some(2), true),
+        ] {
+            let mut io = RecordingChain::default();
+            let mut ledger = WorkLedger::new();
+            ledger.dispatch(&mut io, genesis_work()).unwrap();
+            let original_dispatch = ledger.first_dispatch;
+            ledger.last_ticket = original_dispatch;
+            let mut builder = WorkBuilder::new();
+            let mut session = Some(1);
+
+            let next = accept_pool_template(&mut builder, &mut session, next, |reset| {
+                assert_eq!(reset, reset_liveness);
+                clear_chain_work(&mut io, &mut ledger, reset);
+            });
+
+            assert_eq!(next.is_some(), expected_session.is_some());
+            assert_eq!(session, expected_session);
+            assert_eq!(io.flushes, 1);
+            assert_eq!(io.writes.len(), 1);
+            assert!(ledger
+                .validate([2083236893, 0], "tester.s17")
+                .unwrap()
+                .is_none());
+            let expected_dispatch = original_dispatch.filter(|_| !reset_liveness);
+            assert_eq!(ledger.first_dispatch, expected_dispatch);
+            assert_eq!(ledger.last_ticket, expected_dispatch);
+        }
+    }
+
+    #[test]
+    fn s17_native_superseded_work_domain_preserves_existing_fifo_custody() {
+        let mut io = RecordingChain::default();
+        let mut ledger = WorkLedger::new();
+        let work = genesis_work();
+        let requested = work.work_generation;
+        let active = replacement_template().work_generation;
+        ledger.dispatch(&mut io, work).unwrap();
+
+        let error = WorkBuildError::SupersededV1WorkGeneration { requested, active };
+        handle_work_build_error(error, || clear_chain_work(&mut io, &mut ledger, true));
+        assert_eq!(io.flushes, 0);
+        let share = ledger
+            .validate([2083236893, 0], "tester.s17")
+            .unwrap()
+            .unwrap();
+        assert_eq!(share.work_generation, requested);
+
+        let error = WorkBuildError::MissingV1WorkDomain(active);
+        handle_work_build_error(error, || clear_chain_work(&mut io, &mut ledger, true));
+        assert_eq!(io.flushes, 1);
+        assert!(ledger.slots[0].is_none());
+        assert!(ledger.last_ticket.is_none());
     }
 
     #[test]
@@ -1543,6 +1899,18 @@ mod tests {
 
     #[test]
     fn s17_native_apw9_wire_plan_and_reply_have_stock_bus_protocol() {
+        let mut writes = Vec::new();
+        for cv in [1450, 1799, 2101] {
+            assert!(program_selected_apw9(cv, |dac| Ok(writes.push(dac))).is_err());
+        }
+        assert!(writes.is_empty());
+        for cv in [1800, 2100] {
+            program_selected_apw9(cv, |dac| Ok(writes.push(dac))).unwrap();
+        }
+        assert_eq!(
+            writes,
+            [apw9_dac_for_bitmain_cv(1800), apw9_dac_for_bitmain_cv(2100)]
+        );
         let steps = apw9_transaction_steps(0x9c);
         let writes: Vec<_> = steps
             .iter()
@@ -1652,18 +2020,66 @@ mod tests {
         ));
         let gpio = root.join("gpio907");
         std::fs::create_dir_all(&gpio).unwrap();
-        set_psu_gpio_at(&root, true).unwrap();
+        std::fs::write(gpio.join("active_low"), "0").unwrap();
+        // A panic before publication performs no GPIO I/O and fences a
+        // subsequent admission before its first ON.
+        let unarmed = NativeCrashCut::new();
+        unarmed.panic_cut();
+        assert!(!gpio.join("direction").exists());
+        set_psu_gpio_at(&root, false, &unarmed).unwrap();
+        let early_feed = crate::runtime::watchdog_feed_gate::WatchdogFeedGateOwner::new();
+        assert!(unarmed.arm(&gpio, GPIO907_OFF_HIGH, early_feed.stop_signal()).is_err());
+        assert!(set_psu_gpio_at(&root, true, &unarmed).is_err());
+        assert_eq!(std::fs::read_to_string(gpio.join("direction")).unwrap(), "high");
+        let cut = NativeCrashCut::new();
+        set_psu_gpio_at(&root, false, &cut).unwrap();
+        let feed = crate::runtime::watchdog_feed_gate::WatchdogFeedGateOwner::new();
+        cut.arm(&gpio, GPIO907_OFF_HIGH, feed.stop_signal()).unwrap();
+        set_psu_gpio_at(&root, true, &cut).unwrap();
         assert_eq!(std::fs::read_to_string(gpio.join("value")).unwrap(), "0");
-        set_psu_gpio_at(&root, false).unwrap();
+        set_psu_gpio_at(&root, false, &cut).unwrap();
         assert_eq!(std::fs::read_to_string(gpio.join("value")).unwrap(), "1");
         assert_eq!(
             std::fs::read_to_string(gpio.join("direction")).unwrap(),
             "high"
         );
+        set_psu_gpio_at(&root, true, &cut).unwrap();
+        // Replace the path. Emergency writes must still reach the retained inode.
+        let original = gpio.join("owned-direction");
+        std::fs::rename(gpio.join("direction"), &original).unwrap();
+        std::fs::write(gpio.join("direction"), "replacement").unwrap();
+        // Hold a published writer across the hook's bounded wait. It must
+        // compensate even if the mutating syscall finishes after that wait.
+        std::thread::scope(|scope| {
+            let (entered, in_flight) = std::sync::mpsc::sync_channel(0);
+            let (resume, waiting) = std::sync::mpsc::sync_channel(0);
+            let cut = &cut;
+            let direction = &original;
+            let writer = scope.spawn(move || {
+                cut.while_energizing(|| {
+                    entered.send(()).unwrap();
+                    waiting.recv().unwrap();
+                    std::fs::write(direction, "low")?;
+                    Ok(())
+                })
+            });
+            in_flight.recv().unwrap();
+            cut.panic_cut();
+            let first_cut = std::fs::read_to_string(&original);
+            resume.send(()).unwrap();
+            assert!(writer.join().unwrap().is_err());
+            assert_eq!(first_cut.unwrap(), "high");
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "high");
+        });
+        cut.panic_cut();
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "high");
+        assert_eq!(std::fs::read_to_string(gpio.join("direction")).unwrap(), "replacement");
+        assert!(feed.is_terminally_closed());
+        assert!(set_psu_gpio_at(&root, true, &cut).is_err());
         std::fs::remove_file(gpio.join("value")).unwrap();
         std::fs::create_dir(gpio.join("value")).unwrap();
         assert!(
-            set_psu_gpio_at(&root, false).is_err(),
+            set_psu_gpio_at(&root, false, &cut).is_err(),
             "failed physical write must not report successful cutoff"
         );
         std::fs::remove_dir_all(root).unwrap();

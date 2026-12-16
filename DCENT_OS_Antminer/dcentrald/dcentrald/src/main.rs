@@ -27,6 +27,7 @@ mod active_capacity;
 mod am1_t15;
 mod am2_bm1362_serial_admission;
 mod am2_chain_plan;
+mod am2_cut_custody;
 mod am3_bb_mining;
 mod asic_identity_publication;
 mod autotune;
@@ -59,6 +60,8 @@ pub mod history;
 mod logging;
 mod metrics_export;
 mod model;
+mod native_crash_cut;
+mod native_router_stall;
 mod persistent_log_ring;
 mod pic_firmware_snapshot;
 mod restart;
@@ -66,6 +69,11 @@ mod runtime;
 mod runtime_execution;
 mod runtime_policy;
 mod runtime_image_admission;
+#[cfg(target_os = "linux")]
+mod s23e_u2h_memory_evidence;
+// Test-only captured-return CPU qualification until the S23e owner qualifies.
+#[cfg(test)]
+mod s23e_u2h_mining_work;
 mod s17_hybrid_admission;
 mod s17_hybrid_mining;
 mod s19_bm1398_native_mining;
@@ -79,11 +87,14 @@ mod sim_runtime;
 mod solar;
 mod stock_mining;
 mod stratum_proxy;
+mod t9plus_bm1387_mining;
 mod terminal_io_owner;
+mod thermal_hydro;
 mod voltage_mailbox;
 mod wave55a_recipe_guard;
 mod work_dispatcher;
 mod work_ledger;
+mod zynq_hydro_mining;
 
 use anyhow::{Context, Result};
 use tokio::signal;
@@ -215,7 +226,9 @@ fn classify_s19j_hybrid_auto(platform: &str, board_target: &str) -> (bool, Strin
 
 fn is_s19j_am2_board_target(board_target: &str) -> bool {
     let board_target = board_target.trim();
-    board_target == "am2-s19j" || board_target.starts_with("am2-s19jpro")
+    board_target == "am2-s19j"
+        || board_target == "am2-s19j-classic"
+        || board_target.starts_with("am2-s19jpro")
 }
 
 /// Auto-route classifier for the S17 hybrid lane (2026-08-27 promotion).
@@ -237,6 +250,37 @@ fn is_s17_am2_board_target(board_target: &str) -> bool {
         board_target,
         "am2-s17p" | "am2-s17" | "am2-s17plus" | "am2-t17" | "am2-t17plus"
     )
+}
+
+fn is_bm1398_am2_board_target(board_target: &str) -> bool {
+    matches!(
+        board_target.trim(),
+        "am2-s19pro" | "am2-s19" | "am2-t19" | "am2-s19a" | "am2-s19plus" | "am2-s19apro"
+    )
+}
+
+/// Auto-route classifier for the AM2 BM1398 native serial lane
+/// (`am2-s19pro`, `am2-s19`, `am2-t19`, `am2-s19a`, `am2-s19plus`, `am2-s19apro`).
+fn classify_am2_bm1398_serial_auto(platform: &str, board_target: &str) -> bool {
+    matches!(platform.trim(), "zynq-bm3-am2") && is_bm1398_am2_board_target(board_target)
+}
+
+fn am2_safe_off_dispatch_label(board_target: &str) -> &'static str {
+    let target = board_target.trim();
+    if is_s17_am2_board_target(target) {
+        "s17-hybrid"
+    } else if is_bm1398_am2_board_target(target) {
+        "serial"
+    } else {
+        "s19j-hybrid"
+    }
+}
+
+fn is_am2_s19j_retail_apw12_host() -> bool {
+    let psu_override_mode = std::fs::read_to_string("/etc/dcentos/psu_config")
+        .map(|s| s.trim().eq_ignore_ascii_case("override"))
+        .unwrap_or(false);
+    !psu_override_mode && !std::path::Path::new("/etc/dcentrald/xil_override.toml").exists()
 }
 
 /// R1 (2026-05-17): compute the am2 low-idle fan command tuple for the
@@ -337,6 +381,8 @@ const KNOWN_CLI_BOOL_FLAGS: &[&str] = &[
     "--am3-bb-mining",
     "--stock-fpga",
     "--safe-off",
+    "--prepare-drop1-primary",
+    "--check-reset-default",
     "--s19k-track1-recovery-safeoff",
     "--s19k-install-custody-safeoff",
     "--s19k-track1-no-work",
@@ -349,6 +395,8 @@ const KNOWN_CLI_VALUE_FLAGS: &[&str] = &[
     "--firstlight-seconds",
     "--check-firstlight-idle-config",
     "--check-software-closeout",
+    "--check-native-sd-idle-closeout",
+    "--consume-native-sd-idle-stop",
     "--set-fan",
     "--hold-fan",
     "--fan-sweep",
@@ -576,6 +624,21 @@ fn cli_help_text() -> String {
     )
 }
 
+/// Generic fan/PSU one-shots lack an S23e U2H hardware mapping.
+/// This exact marker is a refusal condition, never hardware admission for
+/// any other target. Keep the check before discovery, mapping or power cuts.
+/// On S23e, even a successful generic write would not prove a rail cut.
+/// The one-shot must report failure and preserve inherited fan ownership.
+fn refuse_unqualified_s23e_fan_psu(board_target: &str, operation: &str) -> bool {
+    if board_target.trim() != "am2-s23e-u2h" {
+        return false;
+    }
+    eprintln!(
+        "dcentrald {operation}: no qualified S23e U2H fan/PSU owner; hardware left unchanged"
+    );
+    true
+}
+
 /// R2: discover the fan-control UIO device by NAME.
 ///
 /// Scans `/sys/class/uio/uio*/name`. Returns `(uio_number, variant)`:
@@ -720,6 +783,11 @@ fn run_set_fan_oneshot(pwm_arg: Option<&str>, allow_loud: bool) -> i32 {
         );
     }
 
+    let board_target = std::fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default();
+    if refuse_unqualified_s23e_fan_psu(&board_target, "--set-fan") {
+        return 1;
+    }
+
     let Some((uio, variant)) = discover_fan_uio() else {
         eprintln!(
             "dcentrald --set-fan: no 'fan-control' UIO found under /sys/class/uio — cannot set fan PWM"
@@ -727,7 +795,6 @@ fn run_set_fan_oneshot(pwm_arg: Option<&str>, allow_loud: bool) -> i32 {
         return 1;
     };
 
-    let board_target = std::fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default();
     let mode_policy = am2_fan_mode_policy_for_board_target(&board_target);
     match dcentrald_hal::fan::FanController::open_with_variant_and_mode_policy(
         uio,
@@ -831,6 +898,11 @@ async fn run_hold_fan(pwm_arg: Option<&str>, allow_loud: bool) -> i32 {
         );
     }
 
+    let board_target = std::fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default();
+    if refuse_unqualified_s23e_fan_psu(&board_target, "--hold-fan") {
+        return 1;
+    }
+
     let Some((uio, variant)) = discover_fan_uio() else {
         eprintln!(
             "dcentrald --hold-fan: no 'fan-control' UIO found under /sys/class/uio — cannot hold fan PWM"
@@ -839,7 +911,6 @@ async fn run_hold_fan(pwm_arg: Option<&str>, allow_loud: bool) -> i32 {
     };
 
     let is_am2 = matches!(variant, dcentrald_hal::fan::FanVariant::Am2Uio16);
-    let board_target = std::fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default();
     let mode_policy = am2_fan_mode_policy_for_board_target(&board_target);
 
     // Initial park (open → write → dual-channel readback). On a clean open
@@ -1094,9 +1165,16 @@ fn am2_fan_mode_policy_for_board_target(
     use dcentrald_hal::fan::Am2FanModePolicy;
 
     match board_target.trim() {
-        "am2-s19" | "am2-s19j" | "am2-s19jpro" | "am2-s19jpro-zynq" | "am2-s19pro" | "am2-t19" => {
-            Am2FanModePolicy::EnableC52
-        }
+        "am2-s19"
+        | "am2-s19a"
+        | "am2-s19apro"
+        | "am2-s19plus"
+        | "am2-s19j"
+        | "am2-s19j-classic"
+        | "am2-s19jpro"
+        | "am2-s19jpro-zynq"
+        | "am2-s19pro"
+        | "am2-t19" => Am2FanModePolicy::EnableC52,
         _ => Am2FanModePolicy::Preserve,
     }
 }
@@ -1111,6 +1189,9 @@ fn am2_fan_mode_policy_for_board_target(
 async fn run_safe_off_oneshot() -> i32 {
     let platform = std::fs::read_to_string("/etc/dcentos/platform").unwrap_or_default();
     let board_target = std::fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default();
+    if refuse_unqualified_s23e_fan_psu(&board_target, "--safe-off") {
+        return 1;
+    }
     let cut = safe_off_cut_for_platform(&platform);
     let platform_disp = platform.trim();
     eprintln!(
@@ -1128,17 +1209,27 @@ async fn run_safe_off_oneshot() -> i32 {
                 use dcentrald_common::runtime_hardware_recipe::{HardwareRecipeProfile, RuntimeHardwareRecipe};
                 let identity = crate::daemon::capture_system_platform_identity()?;
                 let board = identity.board_desc.context("SafeOff requires an exact AM2 board target")?;
-                let s17 = matches!(board.board_target, "am2-s17p" | "am2-s17plus" | "am2-t17" | "am2-t17plus");
-                let profile = if dcentrald_common::lab_env::compiled() {
+                let mut profile = if dcentrald_common::lab_env::compiled() {
                     HardwareRecipeProfile::BoardDefault
                 } else {
                     dcentrald_api::runtime_image::verify_installed_runtime_image(
                         board.board_target, env!("CARGO_PKG_VERSION"))
                         .await.map_err(anyhow::Error::msg)?.hardware_recipe()
                 };
-                let recipe = RuntimeHardwareRecipe::resolve(board, &identity.observed_control_board,
-                    if s17 { "s17-hybrid" } else { "s19j-hybrid" }, profile)
-                    .map_err(anyhow::Error::msg)?;
+                if matches!(board.board_target, "am2-s19j" | "am2-s19j-classic")
+                    && profile == HardwareRecipeProfile::BoardDefault
+                    && is_am2_s19j_retail_apw12_host()
+                {
+                    profile = HardwareRecipeProfile::Am2S19jRetailApw12;
+                }
+                let dispatch_label = am2_safe_off_dispatch_label(board.board_target);
+                let recipe = RuntimeHardwareRecipe::resolve(
+                    board,
+                    &identity.observed_control_board,
+                    dispatch_label,
+                    profile,
+                )
+                .map_err(anyhow::Error::msg)?;
                 dcentrald_common::runtime_hardware_recipe::install(recipe).map_err(anyhow::Error::msg)
             }.await;
             if let Err(error) = recipe {
@@ -1164,9 +1255,18 @@ async fn run_safe_off_oneshot() -> i32 {
             }
         }
         SafeOffCut::ZynqDisablePsu => {
-            if let Err(e) = dcentrald_hal::platform::zynq::disable_psu_output() {
+            let trimmed_target = board_target.trim();
+            if matches!(trimmed_target, "am1-s9se" | "am1-s9k") {
+                if let Err(e) = c43_bm1393_mining::safe_off_oneshot().await {
+                    eprintln!(
+                        "dcentrald --safe-off: C43 ({}) dsPIC/reset cut failed: {:#}",
+                        trimmed_target, e
+                    );
+                    rc = 1;
+                }
+            } else if let Err(e) = dcentrald_hal::platform::zynq::safe_off_s9_hashboards() {
                 eprintln!(
-                    "dcentrald --safe-off: zynq disable_psu_output failed: {}",
+                    "dcentrald --safe-off: S9 PIC16F1704/AXI-GPIO cut failed: {}",
                     e
                 );
                 rc = 1;
@@ -1286,6 +1386,30 @@ fn run_verify_bundle_oneshot(path_arg: Option<&str>) -> i32 {
 }
 
 fn run_get_fan_oneshot() -> i32 {
+    let board_target = std::fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default();
+    if refuse_unqualified_s23e_fan_psu(&board_target, "--get-fan") {
+        return 1;
+    }
+    match dcentrald_hal::platform::stm32mp15::read_bmm_fan_snapshot(&board_target) {
+        Ok(Some(snapshot)) => {
+            println!(
+                "dcentrald --get-fan: backend=stm32-pwmfan board_target={} input_pwm_raw={} output_pwm_raw={} input_tach_rpm=[{},{}] output_tach_rpm=[{},{}]",
+                snapshot.board_target,
+                snapshot.input.pwm_raw,
+                snapshot.output.pwm_raw,
+                snapshot.input.tach_rpm[0],
+                snapshot.input.tach_rpm[1],
+                snapshot.output.tach_rpm[0],
+                snapshot.output.tach_rpm[1],
+            );
+            return 0;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("dcentrald --get-fan: Braiins Mini Miner fan readback unavailable: {error}");
+            return 1;
+        }
+    }
     let Some((uio, variant)) = discover_fan_uio() else {
         eprintln!("dcentrald --get-fan: no 'fan-control' UIO found under /sys/class/uio");
         return 1;
@@ -1353,6 +1477,11 @@ fn run_fan_sweep_oneshot(list_arg: Option<&str>, dwell_ms: u64, allow_loud: bool
             return 2;
         }
     };
+
+    let board_target = std::fs::read_to_string("/etc/dcentos/board_target").unwrap_or_default();
+    if refuse_unqualified_s23e_fan_psu(&board_target, "--fan-sweep") {
+        return 1;
+    }
 
     let Ok((discovery, fan)) = dcentrald_hal::fan::FanController::open_discovered() else {
         eprintln!("dcentrald --fan-sweep: failed to discover/open fan-control UIO");
@@ -1437,6 +1566,9 @@ enum RuntimeDispatchKind {
     Bm1396Native,
     Bm1391Native,
     C43Native,
+    T9PlusNative,
+    ZynqHydro,
+    Cv1835Serial,
     Am3BeagleBone,
     StratumProxy,
     Tap,
@@ -1448,10 +1580,13 @@ enum RuntimeDispatchKind {
 }
 
 impl RuntimeDispatchKind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 14] = [
         Self::Bm1396Native,
         Self::Bm1391Native,
         Self::C43Native,
+        Self::T9PlusNative,
+        Self::ZynqHydro,
+        Self::Cv1835Serial,
         Self::Am3BeagleBone,
         Self::StratumProxy,
         Self::Tap,
@@ -1467,6 +1602,9 @@ impl RuntimeDispatchKind {
             Self::Bm1396Native => "bm1396-native",
             Self::Bm1391Native => "bm1391-native",
             Self::C43Native => "c43-bm1393-native",
+            Self::T9PlusNative => "t9plus-native",
+            Self::ZynqHydro => "zynq-hydro",
+            Self::Cv1835Serial => "cv1835-serial",
             Self::Am3BeagleBone => "am3-beaglebone",
             Self::StratumProxy => "stratum-proxy",
             Self::Tap => "tap",
@@ -1493,6 +1631,18 @@ impl RuntimeDispatchKind {
             Self::Bm1396Native | Self::Bm1391Native | Self::C43Native => (
                 Some(ChainTransportKind::StockFpga),
                 Some(WorkEngineKind::FpgaWorkFifo),
+            ),
+            Self::T9PlusNative => (
+                Some(ChainTransportKind::FpgaUio),
+                Some(WorkEngineKind::FpgaWorkFifo),
+            ),
+            Self::ZynqHydro => (
+                Some(ChainTransportKind::ZynqHybrid),
+                Some(WorkEngineKind::SerialWork),
+            ),
+            Self::Cv1835Serial => (
+                Some(ChainTransportKind::Serial),
+                Some(WorkEngineKind::SerialWork),
             ),
             // These arms have exact, non-overlapping composition contracts.
             Self::Am3BeagleBone => (
@@ -1533,9 +1683,15 @@ impl RuntimeDispatchKind {
             }
             Self::S17Hybrid => Some(AsicProtocolIdentity::Bm1397),
             Self::C43Native => Some(AsicProtocolIdentity::Bm1393),
+            Self::T9PlusNative => Some(AsicProtocolIdentity::Bm1387),
             Self::Bm1391Native => Some(AsicProtocolIdentity::Bm1391),
             Self::Bm1396Native => Some(AsicProtocolIdentity::Bm1396),
-            Self::StratumProxy | Self::Serial | Self::StockFpga | Self::StandardDaemon => None,
+            Self::ZynqHydro
+            | Self::Cv1835Serial
+            | Self::StratumProxy
+            | Self::Serial
+            | Self::StockFpga
+            | Self::StandardDaemon => None,
         }
     }
 }
@@ -1846,6 +2002,60 @@ fn admit_board_desc_runtime_dispatch(
     {
         return Err("BM1391 runtime requires exact S15/T15 native lifecycle identity".into());
     }
+    if dispatch == RuntimeDispatchKind::T9PlusNative
+        && (board_desc.board_target != "am1-t9plus"
+            || board_desc.work_engine == WorkEngineKind::ManagementOnly)
+    {
+        return Err("T9+ native runtime requires exact promoted am1-t9plus BoardDesc".into());
+    }
+    if dispatch == RuntimeDispatchKind::ZynqHydro {
+        if !zynq_hydro_mining::is_zynq_hydro_target(board_desc.board_target)
+            || board_desc.work_engine == WorkEngineKind::ManagementOnly
+            || board_desc.cooling_medium != Some(dcentrald_common::cooling_medium::CoolingMedium::Hydro)
+        {
+            return Err(format!(
+                "Zynq hydro runtime requires one of the 14 promoted Zynq-7007S hydro targets, refusing {}",
+                board_desc.board_target
+            ));
+        }
+    }
+    if dispatch == RuntimeDispatchKind::Cv1835Serial {
+        if !serial_mining::cv1835::is_cv1835_serial_target(board_desc.board_target)
+            || board_desc.work_engine == WorkEngineKind::ManagementOnly
+        {
+            return Err(format!(
+                "CV1835 serial runtime requires one of the 6 promoted CV1835 targets, refusing {}",
+                board_desc.board_target
+            ));
+        }
+    }
+    if dispatch == RuntimeDispatchKind::Serial
+        && board_desc.family == dcentrald_common::BoardFamily::Cvitek
+    {
+        return Err(format!(
+            "BoardDesc {} is a Sophgo CV1835 target and must use cv1835-serial dispatch, not generic Amlogic serial",
+            board_desc.board_target
+        ));
+    }
+    if matches!(
+        dispatch,
+        RuntimeDispatchKind::S19jHybrid | RuntimeDispatchKind::Serial
+    ) && zynq_hydro_mining::is_zynq_hydro_target(board_desc.board_target)
+    {
+        return Err(format!(
+            "BoardDesc {} is a Zynq-7007S Hydro target and must use zynq-hydro dispatch (preserving HydroCoolingOwner SafeStop interlocks), refusing {}",
+            board_desc.board_target,
+            dispatch.label()
+        ));
+    }
+    if dispatch == RuntimeDispatchKind::Am3BeagleBone
+        && board_desc.family != dcentrald_common::BoardFamily::BeagleBone
+    {
+        return Err(format!(
+            "BoardDesc {} is not an AM335x BeagleBone target, refusing am3-beaglebone dispatch",
+            board_desc.board_target
+        ));
+    }
     // Exact BM1366 platform profiles keep S19k and XP geometry/PSU dialects
     // separate. The current table admits S19k and both XP compositions.
     if dispatch == RuntimeDispatchKind::Serial
@@ -1886,7 +2096,12 @@ fn admit_board_desc_runtime_dispatch(
     // its hardware-owning constructor. Bind that configured identity to the
     // complete BoardDesc here; a RuntimeDiscovered descriptor is not enough to
     // authorize pre-discovery mutations.
-    let serial_asic_protocol_admission = if dispatch == RuntimeDispatchKind::Serial {
+    let serial_asic_protocol_admission = if matches!(
+        dispatch,
+        RuntimeDispatchKind::Serial
+            | RuntimeDispatchKind::ZynqHydro
+            | RuntimeDispatchKind::Cv1835Serial
+    ) {
         let configured = configured_asic_protocol.ok_or_else(|| {
             format!(
                 "runtime dispatch {} requires an explicit ASIC identity before hardware construction",
@@ -1895,8 +2110,9 @@ fn admit_board_desc_runtime_dispatch(
         })?;
         if board_desc.asic_protocol == dcentrald_common::AsicProtocolIdentity::RuntimeDiscovered {
             return Err(format!(
-                "BoardDesc {} leaves ASIC protocol runtime-discovered; serial hardware construction requires passive identity refinement first",
-                board_desc.board_target
+                "BoardDesc {} leaves ASIC protocol runtime-discovered; {} hardware construction requires passive identity refinement first",
+                board_desc.board_target,
+                dispatch.label()
             ));
         }
         Some(board_desc.admit_asic_protocol(Some(configured), board_desc.asic_protocol)?)
@@ -1936,22 +2152,10 @@ fn admit_board_desc_runtime_dispatch(
     } else if dispatch == RuntimeDispatchKind::StandardDaemon
         && board_desc.board_target == "am1-t9plus"
     {
-        // R02 PROPOSED (Lead review pending): am1-t9plus is the only
-        // registered board whose held production bytes drive the framed
-        // dsPIC33EP16GS202 controller protocol — see
-        // dcentrald_common::am1_dspic_adapter (desk-validated codec,
-        // evidence/r02). Its control-board GPIO map and NAND slot layout
-        // remain unconfirmed and no T9+ has ever been contacted, so dispatch
-        // MUST keep failing closed; this arm names the exact missing
-        // evidence instead of a generic facet mismatch (the generic check
-        // below would refuse on ChainTransportKind::None /
-        // WorkEngineKind::ManagementOnly anyway).
+        // T9+ drives the framed dsPIC33EP16GS202 controller protocol
+        // (`t9plus-native`), NEVER the S9 bare PIC16 standard-daemon lane.
         return Err(format!(
-            "BoardDesc am1-t9plus is CaptureFirst: the framed dsPIC33EP \
-             controller adapter (dcentrald_common::am1_dspic_adapter) is \
-             desk-validated only; control-board GPIO map and NAND slot layout \
-             remain unconfirmed (AM1_T9PLUS_UNCONFIRMED_DATUMS) and no unit \
-             has been contacted. Refusing {dispatch:?} dispatch."
+            "BoardDesc am1-t9plus uses framed dsPIC33EP16GS202 (t9plus-native), not S9 bare PIC16; refusing {dispatch:?} dispatch."
         ));
     } else {
         dispatch.required_facets()
@@ -2186,11 +2390,13 @@ mod board_desc_runtime_dispatch_tests {
                     );
                     continue;
                 }
-                if board_desc.board_target == "am3-s19k" && dispatch == RuntimeDispatchKind::Serial
+                if matches!(board_desc.board_target, "am3-s19k" | "am3-s19kpro")
+                    && dispatch == RuntimeDispatchKind::Serial
                 {
                     assert!(
                         result.is_ok(),
-                        "am3-s19k serial BM1366 is Track-1 leftover, not native"
+                        "{} serial BM1366 must be admitted",
+                        board_desc.board_target
                     );
                     continue;
                 }
@@ -2210,10 +2416,33 @@ mod board_desc_runtime_dispatch_tests {
                         matches!(board_desc.board_target, "am1-s15" | "am1-t15")),
                     RuntimeDispatchKind::C43Native => assert_eq!(result.is_ok(),
                         matches!(board_desc.board_target, "am1-s9se" | "am1-s9k")),
+                    RuntimeDispatchKind::T9PlusNative => assert_eq!(
+                        result.is_ok(),
+                        board_desc.board_target == "am1-t9plus"
+                            && board_desc.chain_transport == ChainTransportKind::FpgaUio
+                            && board_desc.work_engine == WorkEngineKind::FpgaWorkFifo
+                    ),
+                    RuntimeDispatchKind::ZynqHydro => assert_eq!(
+                        result.is_ok(),
+                        zynq_hydro_mining::is_zynq_hydro_target(board_desc.board_target)
+                            && board_desc.chain_transport == ChainTransportKind::ZynqHybrid
+                            && board_desc.work_engine == WorkEngineKind::SerialWork
+                            && board_desc.cooling_medium
+                                == Some(dcentrald_common::cooling_medium::CoolingMedium::Hydro),
+                        "{}",
+                        board_desc.board_target
+                    ),
+                    RuntimeDispatchKind::Cv1835Serial => assert_eq!(
+                        result.is_ok(),
+                        serial_mining::cv1835::is_cv1835_serial_target(board_desc.board_target)
+                            && board_desc.chain_transport == ChainTransportKind::Serial
+                            && board_desc.work_engine == WorkEngineKind::SerialWork
+                    ),
                     RuntimeDispatchKind::Am3BeagleBone => {
                         assert_eq!(
                             result.is_ok(),
-                            board_desc.chain_transport == ChainTransportKind::Serial
+                            board_desc.family == dcentrald_common::BoardFamily::BeagleBone
+                                && board_desc.chain_transport == ChainTransportKind::Serial
                                 && board_desc.work_engine == WorkEngineKind::SerialWork
                                 && board_desc.asic_protocol
                                     == dcentrald_common::AsicProtocolIdentity::Bm1362,
@@ -2224,7 +2453,8 @@ mod board_desc_runtime_dispatch_tests {
                     RuntimeDispatchKind::S19jHybrid => {
                         assert_eq!(
                             result.is_ok(),
-                            board_desc.chain_transport == ChainTransportKind::ZynqHybrid
+                            !zynq_hydro_mining::is_zynq_hydro_target(board_desc.board_target)
+                                && board_desc.chain_transport == ChainTransportKind::ZynqHybrid
                                 && board_desc.work_engine == WorkEngineKind::SerialWork
                                 && board_desc.asic_protocol
                                     == dcentrald_common::AsicProtocolIdentity::Bm1362,
@@ -2248,12 +2478,14 @@ mod board_desc_runtime_dispatch_tests {
                     RuntimeDispatchKind::Serial => {
                         assert_eq!(
                             result.is_ok(),
-                            (board_desc.work_engine == WorkEngineKind::SerialWork
-                                || (s19_bm1398_native_mining::platform::Bm1398Platform::from_admission(
-                                        board_desc.board_target, board_desc.asic_protocol,
-                                    ).is_ok()
-                                    && board_desc.chain_transport == ChainTransportKind::FpgaUio
-                                    && board_desc.work_engine == WorkEngineKind::FpgaWorkFifo))
+                            board_desc.family != dcentrald_common::BoardFamily::Cvitek
+                                && !zynq_hydro_mining::is_zynq_hydro_target(board_desc.board_target)
+                                && (board_desc.work_engine == WorkEngineKind::SerialWork
+                                    || (s19_bm1398_native_mining::platform::Bm1398Platform::from_admission(
+                                            board_desc.board_target, board_desc.asic_protocol,
+                                        ).is_ok()
+                                        && board_desc.chain_transport == ChainTransportKind::FpgaUio
+                                        && board_desc.work_engine == WorkEngineKind::FpgaWorkFifo))
                                 && board_desc.asic_protocol
                                     != dcentrald_common::AsicProtocolIdentity::RuntimeDiscovered,
                             "{}",
@@ -2807,7 +3039,25 @@ mod board_desc_runtime_dispatch_tests {
         }
         for board_target in ["am2-s17p", "am2-s17plus", "am2-t17", "am2-t17plus"] {
             assert!(!is_s19j_am2_board_target(board_target));
+            assert!(!is_bm1398_am2_board_target(board_target));
+            assert_eq!(am2_safe_off_dispatch_label(board_target), "s17-hybrid");
         }
+        for board_target in [
+            "am2-s19pro",
+            "am2-s19",
+            "am2-t19",
+            "am2-s19a",
+            "am2-s19plus",
+        ] {
+            assert!(classify_am2_bm1398_serial_auto("zynq-bm3-am2", board_target));
+            assert!(!classify_am2_bm1398_serial_auto("am1-s9", board_target));
+            assert_eq!(am2_safe_off_dispatch_label(board_target), "serial");
+            assert_eq!(
+                am2_fan_mode_policy_for_board_target(board_target),
+                dcentrald_hal::fan::Am2FanModePolicy::EnableC52
+            );
+        }
+        assert_eq!(am2_safe_off_dispatch_label("am2-s19j"), "s19j-hybrid");
     }
 
     #[test]
@@ -2991,19 +3241,16 @@ fn tokio_pool_for_board_target_marker(target: &str) -> (Option<usize>, Option<us
 
 /// Install the process-wide cut-hash-on-crash panic hook (W24-CRASH-1).
 ///
-/// On a `panic = "abort"` build, `Drop` impls do not run, so the
-/// `Am2HomeHardStopGuard` RAII teardown is bypassed on a panic. This hook is
-/// the software backstop: it runs the same best-effort cut-hash-before-noise
-/// teardown the guard would have (drive PWR_CONTROL low FIRST, then command
-/// fans to quiet idle, capped at PWM 30), but ONLY if an am2 hybrid run armed
-/// the process-global teardown params (i.e. it actually energized hardware).
-/// If nothing was armed, the teardown is a no-op. After the best-effort
-/// teardown the previous (default) hook is invoked so the panic message is
-/// still emitted, then the runtime aborts as configured.
+/// Release builds abort after this hook. Each energized owner attempts its
+/// own cutoff before diagnostics. GPIO OFF follows the admitted board wiring.
 fn install_cut_hash_on_crash_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Best-effort cut-hash-before-noise FIRST. This only touches sysfs
+        // Native GPIO owners have an independent retained descriptor. Cut before
+        // invoking older peers that may consult a registry lock.
+        crate::s17_hybrid_mining::panic_teardown();
+        crate::s19_bm1398_native_mining::panic_teardown();
+        // Best-effort hybrid cut-hash-before-noise. This only touches sysfs
         // GPIO + the fan UIO via helpers that swallow their own errors and do
         // not allocate in the no-op path; it never re-panics on its own.
         crate::s19j_hybrid_mining::panic_hook_best_effort_teardown();
@@ -3034,6 +3281,11 @@ fn install_cut_hash_on_crash_panic_hook() {
         // The exact T17e custodian likewise stops publication/feed before its
         // independent terminal attempt; no-op until that route owns hardware.
         crate::bm1396_mining_work::runtime::panic_teardown();
+        //  native owners: Zynq-7007S hydro GPIO907 cut (zero fan raises),
+        // AM1 T9+ framed dsPIC safe-off, and CV1835 serial safe-off backstop.
+        crate::zynq_hydro_mining::panic_teardown();
+        crate::t9plus_bm1387_mining::panic_teardown();
+        crate::serial_mining::cv1835::panic_teardown();
         // All existing emergency cutoff owners run before best-effort disk IO.
         dcentrald_api::diagnostics::record_panic(info);
         // Chain to the default hook so the panic location/message is logged,
@@ -3126,6 +3378,18 @@ fn main() -> Result<()> {
     // Reject conflicting diagnostic/custody flags before an inherited custody
     // environment can arm its parent-lifetime signal or acquire its J3 lease.
     let args = std::env::args().collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--prepare-drop1-primary") {
+        anyhow::ensure!(args.len() == 2, "usage: dcentrald --prepare-drop1-primary");
+        anyhow::ensure!(std::env::var_os("DCENT_S19K_STARTUP_BOOTSTRAP").is_none(), "config preparation refuses custody bootstrap");
+        anyhow::ensure!(["/data/.dcent-deploy-recovery", "/data/dcentrald"].iter().all(|p|
+            std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)),
+            "config preparation requires an unbound primary");
+        return DcentraldConfig::load_with_board_identity(DEFAULT_CONFIG_PATH, std::path::Path::new("/etc/dcentos"))
+            .map(|_| ()).map_err(|err| anyhow::anyhow!("{:?}", config::startup_config_reason(&err)));
+    }
+    if runtime::mining_risk::owner_command(&args)? {
+        return Ok(());
+    }
     let native_no_work_requested = serial_mining::bm1366_native_no_work::requested(&args)?;
     anyhow::ensure!(
         !native_no_work_requested || std::env::var_os("DCENT_S19K_STARTUP_BOOTSTRAP").is_none(),
@@ -3141,6 +3405,33 @@ fn main() -> Result<()> {
         let checked = runtime.block_on(dcentrald_api::reset_default::verify_installed_reset_default())
             .map_err(anyhow::Error::msg)?;
         println!("{}", serde_json::to_string(&checked)?);
+        return Ok(());
+    }
+    // Distinct exact-child native initial-idle consumer. This performs only
+    // compiled-key signature, filesystem and owner-death validation; it cannot
+    // borrow an inherited S19k bootstrap or construct a hardware owner.
+    if args.iter().any(|arg| matches!(arg.as_str(), "--check-native-sd-idle-closeout" | "--consume-native-sd-idle-stop")) {
+        anyhow::ensure!(args.len() == 6 && matches!(args[1].as_str(), "--check-native-sd-idle-closeout" | "--consume-native-sd-idle-stop"),
+            "usage: dcentrald NATIVE-IDLE-CONSUMER PID START BOOT SESSION");
+        let stopped_consumer = args[1] == "--consume-native-sd-idle-stop";
+        anyhow::ensure!(std::env::var_os("DCENT_S19K_STARTUP_BOOTSTRAP").is_none(),
+            "native idle consumer refuses inherited custody bootstrap");
+        let pid: u32 = args[2].parse().context("invalid native idle child PID")?;
+        let start: u64 = args[3].parse().context("invalid native idle process start")?;
+        let boot = args[4].clone(); let session = args[5].clone();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async move {
+            let preflight_boot = boot.clone(); let preflight_session = session.clone();
+            tokio::task::spawn_blocking(move || {
+                if stopped_consumer { dcentrald_common::mutation_disposition::native_sd_idle::preflight_stopped(pid,start,&preflight_boot,&preflight_session) }
+                else { dcentrald_common::mutation_disposition::native_sd_idle::preflight(pid,start,&preflight_boot,&preflight_session) }
+            }).await?.map_err(anyhow::Error::msg)?;
+            let (profile,custody) = crate::runtime::native_s19j_sd_idle::consumer_context().await?;
+            tokio::task::spawn_blocking(move || {
+                if stopped_consumer { dcentrald_common::mutation_disposition::native_sd_idle::consume_stopped(pid,start,&boot,&session,&profile,&custody) }
+                else { dcentrald_common::mutation_disposition::native_sd_idle::consume(pid,start,&boot,&session,&profile,&custody) }
+            }).await?.map_err(anyhow::Error::msg)
+        })?;
         return Ok(());
     }
     // Track-1 bootstrap is the first action for custody roles. Publisher and daemon
@@ -3224,24 +3515,30 @@ fn main() -> Result<()> {
             "usage: dcentrald --check-software-closeout PID START BOOT SESSION");
         let pid: u32 = closeout_args[2].parse().context("invalid closeout PID")?;
         let start: u64 = closeout_args[3].parse().context("invalid closeout process start")?;
-        dcentrald_common::mutation_disposition::consume_orderly_software_closeout(
-            pid, start, &closeout_args[4], &closeout_args[5]).map_err(anyhow::Error::msg)?;
+        match std::fs::symlink_metadata(dcentrald_common::mutation_disposition::native_sd_idle::OWNER_PATH) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                dcentrald_common::mutation_disposition::consume_orderly_software_closeout(
+                    pid, start, &closeout_args[4], &closeout_args[5]).map_err(anyhow::Error::msg)?;
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                // The original V1 receipt must validate before its exact
+                // activation-handoff owner can be retired. No standalone
+                // identity-only retirement command exists.
+                let boot = closeout_args[4].clone(); let session = closeout_args[5].clone();
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                runtime.block_on(async move {
+                    let (profile,custody) = crate::runtime::native_s19j_sd_idle::consumer_context().await?;
+                    tokio::task::spawn_blocking(move || dcentrald_common::mutation_disposition::consume_orderly_software_closeout_for_native_sd(
+                        pid,start,&boot,&session,&profile,&custody)).await?.map_err(anyhow::Error::msg)
+                })?;
+            }
+        }
         return Ok(());
     }
-    // W24-CRASH-1 (w24-thermal-safety F-1): install the cut-hash-on-crash
-    // backstop BEFORE the tokio runtime starts. The release profile sets
-    // `panic = "abort"` (see `Cargo.toml [profile.release]`), so on a Rust
-    // panic the process aborts and NO `Drop` impl runs — including the
-    // `Am2HomeHardStopGuard::Drop` run-scope safety net that drives PWR_CONTROL
-    // low + fans to quiet idle. Without this hook the only remaining backstop
-    // on a panic is the ~30 s hardware PIC/PSU heartbeat watchdog, leaving an
-    // am2 home unit's chains energized for up to ~30 s. This hook reads the
-    // process-global teardown params the am2 hybrid run-scope arms when it
-    // energizes PWR_CONTROL and performs a best-effort cut-hash-before-noise
-    // teardown, then chains to the default hook so the panic message is still
-    // printed and the process still aborts (`panic = "abort"` is preserved —
-    // the hook only runs first). The hook is intentionally tiny and
-    // allocation-free in its hot path; it is a no-op if no run armed it.
+    // Release panics abort without running the ordinary hardware guards.
+    // Install the owner-specific cuts after the S19k stock handoff bootstrap
+    // and before constructing the mining runtime.
     install_cut_hash_on_crash_panic_hook();
 
     let (worker_threads, max_blocking) = tokio_pool_for_board_target();
@@ -3497,10 +3794,10 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
     }
 
     let stock_fpga_mode = args.iter().any(|a| a == "--stock-fpga");
-    let serial_mining_mode = args.iter().any(|a| a == "--serial-mining");
+    let serial_mining_cli = args.iter().any(|a| a == "--serial-mining");
     let explicit_loud_fan_authority = args.iter().any(|a| a == "--allow-loud");
     anyhow::ensure!(
-        s19k_stock_handoff_identity.is_none() || serial_mining_mode,
+        s19k_stock_handoff_identity.is_none() || serial_mining_cli,
         "S19k stock custody handoff identity requires --serial-mining"
     );
     let s19j_hybrid_cli = args.iter().any(|a| a == "--s19j-hybrid");
@@ -3544,15 +3841,24 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
         platform_identity.platform_marker(),
         platform_identity.board_target(),
     );
+    let auto_bm1398_serial = classify_am2_bm1398_serial_auto(
+        platform_identity.platform_marker(),
+        platform_identity.board_target(),
+    );
     anyhow::ensure!(
-        !(auto_hybrid && auto_s17_hybrid),
-        "board target matched both the BM1362 and BM1397 hybrid auto-routes; \
-         refusing ambiguous promotion"
+        !(auto_hybrid && auto_s17_hybrid)
+            && !(auto_hybrid && auto_bm1398_serial)
+            && !(auto_s17_hybrid && auto_bm1398_serial),
+        "board target matched multiple AM2 auto-routes; refusing ambiguous promotion"
     );
     anyhow::ensure!(
         !(s19j_hybrid_cli && s17_hybrid_cli),
         "--s19j-hybrid and --s17-hybrid are mutually exclusive engines"
     );
+    let explicit_non_serial_mode =
+        stock_fpga_mode || tap_mode || stratum_proxy_mode || am3_bb_mode || s19j_hybrid_cli || s17_hybrid_cli;
+    let serial_mining_mode =
+        serial_mining_cli || (auto_bm1398_serial && !explicit_non_serial_mode);
     let explicit_non_hybrid_mode =
         stock_fpga_mode || serial_mining_mode || tap_mode || stratum_proxy_mode || am3_bb_mode;
     let s19j_hybrid_mode = s19j_hybrid_cli || (auto_hybrid && !explicit_non_hybrid_mode);
@@ -3571,6 +3877,22 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
         && !explicit_non_hybrid_mode
         && !s19j_hybrid_cli
         && !s17_hybrid_cli;
+
+    let t9plus_native_mode = platform_identity.board_target() == "am1-t9plus"
+        && !explicit_non_hybrid_mode
+        && !s19j_hybrid_cli
+        && !s17_hybrid_cli;
+
+    let zynq_hydro_mode = zynq_hydro_mining::is_zynq_hydro_target(platform_identity.board_target())
+        && !explicit_non_hybrid_mode
+        && !s19j_hybrid_cli
+        && !s17_hybrid_cli;
+
+    let cv1835_serial_mode =
+        serial_mining::cv1835::is_cv1835_serial_target(platform_identity.board_target())
+            && !explicit_non_hybrid_mode
+            && !s19j_hybrid_cli
+            && !s17_hybrid_cli;
 
     // Find --config <path> argument
     let config_path = args
@@ -3591,8 +3913,17 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
     //   * primary present+INVALID -> fail CLOSED to management-only defaults
     //                                (do NOT revert to /etc)
     // management_only_default() forces mining.enabled=false => management-only.
-    let (mut config, resolved_config_path) = match DcentraldConfig::load(&config_path) {
-        Ok(cfg) => (cfg, config_path.clone()),
+    use dcentrald_api::StartupConfig;
+    let primary = if config_path == DEFAULT_CONFIG_PATH
+        && std::fs::symlink_metadata("/data/.dcent-deploy-recovery").is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && std::fs::symlink_metadata("/data/dcentrald").is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        DcentraldConfig::load_with_board_identity(&config_path, std::path::Path::new("/etc/dcentos"))
+    } else {
+        DcentraldConfig::load(&config_path)
+    };
+    let (mut config, resolved_config_path, startup_config) = match primary {
+        Ok(cfg) => (cfg, config_path.clone(), StartupConfig::Primary),
         Err(primary_err) => {
             // Only an exact NotFound from the bounded/no-follow loader grants
             // fallback authority. `Path::exists()` follows symlinks and turns a
@@ -3601,13 +3932,14 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
             // fallback. Permission, type, size, symlink, parse, validation, and
             // every other indeterminate error remain management-only.
             if !load_error_is_definitely_absent(&primary_err) {
+                let reason = config::startup_config_reason(&primary_err);
                 eprintln!(
-                    "dcentrald: config at {} is PRESENT but INVALID ({:#}) — NOT reverting to the baked default; entering MANAGEMENT-ONLY with safe defaults (mining disabled)",
-                    config_path, primary_err
+                    "dcentrald: config is PRESENT but INVALID ({reason:?}) — NOT reverting to the baked default; entering MANAGEMENT-ONLY with safe defaults (mining disabled)",
                 );
                 (
                     DcentraldConfig::management_only_default(),
                     "<management-only-default:invalid-primary>".to_string(),
+                    StartupConfig::SafeDefaults(reason),
                 )
             } else {
                 match DcentraldConfig::load(FALLBACK_CONFIG_PATH) {
@@ -3616,22 +3948,38 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
                             "dcentrald: config {} absent — using fallback {}",
                             config_path, FALLBACK_CONFIG_PATH
                         );
-                        (cfg, FALLBACK_CONFIG_PATH.to_string())
+                        (cfg, FALLBACK_CONFIG_PATH.to_string(), StartupConfig::BakedFallback)
                     }
                     Err(fallback_err) => {
+                        let reason = config::startup_config_reason(&fallback_err);
                         eprintln!(
-                            "dcentrald: no usable config — {} absent and {} failed ({:#}) — entering MANAGEMENT-ONLY with safe defaults (mining disabled) instead of crashing",
-                            config_path, FALLBACK_CONFIG_PATH, fallback_err
+                            "dcentrald: no usable config — primary absent and fallback failed ({reason:?}) — entering MANAGEMENT-ONLY with safe defaults (mining disabled) instead of crashing",
                         );
                         (
                             DcentraldConfig::management_only_default(),
                             "<management-only-default:no-config>".to_string(),
+                            StartupConfig::SafeDefaults(reason),
                         )
                     }
                 }
             }
         }
     };
+    dcentrald_api::record_startup_config(startup_config);
+    // S82 selects the persistent XIL recipe for its explicit hybrid route.
+    // An absent or invalid primary is never authority to seed owner settings.
+    let persistent_xil = platform_identity.board_target() == "am2-s19j"
+        && s19j_hybrid_cli && !explicit_non_hybrid_mode && !s17_hybrid_cli
+        && matches!(resolved_config_path.as_str(), "/etc/dcentrald/xil_override.toml" | "/data/dcentrald.toml")
+        && std::fs::symlink_metadata("/etc/dcentrald/xil_override.toml")
+            .is_ok_and(|meta| meta.file_type().is_file());
+    if persistent_xil {
+        dcentrald_api::rest::select_initial_setup_template("/etc/dcentrald/xil_override.toml");
+    }
+    if dcentrald_api::rest::onboarding_commissioning_pending() {
+        config.mining.enabled = false;
+        eprintln!("dcentrald: setup commissioning is pending, keeping mining disabled");
+    }
     if s19k_track1_recovery_safeoff_mode {
         if s19k_stock_handoff_identity.is_some() || serial_mining_mode {
             eprintln!("dcentrald: S19k Track-1 recovery SafeOff refuses mining/handoff flags");
@@ -3706,6 +4054,34 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
         platform = %detected_platform,
         "dcentrald starting — loading configuration and preparing hardware"
     );
+
+    #[cfg(target_os = "linux")]
+    if platform_identity.board_target() == s23e_u2h_memory_evidence::BOARD_TARGET {
+        use s23e_u2h_memory_evidence::{observe, DeclaredIdentity, LinuxKernelProcfs, BOARD_TARGET};
+
+        // Inspect the declared S23e route before any owner is constructed.
+        let platform_marker = platform_identity.platform_marker().to_owned();
+        let observation = tokio::task::spawn_blocking(move || {
+            observe(
+                DeclaredIdentity {
+                    board_target: BOARD_TARGET,
+                    platform_marker: &platform_marker,
+                },
+                &mut LinuxKernelProcfs,
+            )
+        })
+        .await;
+        match observation {
+            Ok(Ok(evidence)) => info!(
+                board_target = BOARD_TARGET,
+                linux_ram_end_exclusive = evidence.system_ram_half_open().1,
+                candidate_ddr_end_exclusive = evidence.candidate_ddr_half_open().1,
+                "S23e stock memory profile observed"
+            ),
+            Ok(Err(error)) => warn!(%error, "S23e stock memory profile could not be verified"),
+            Err(error) => warn!(%error, "S23e stock memory profile observation interrupted"),
+        }
+    }
 
     // wf_c00e5d9e OTA follow-up: self-attest `--verify-bundle` capability. Drop a
     // marker file so install scripts (e.g. install_amlogic_persistent.sh) can
@@ -3858,21 +4234,89 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
     if firstlight_census::operation_requested() {
         anyhow::ensure!(resolved_config_path == config_path,
             "firstlight census refuses missing/invalid config fallback");
-        let selected = selected_runtime_dispatch(
+        let mut selected = selected_runtime_dispatch(
             am3_bb_mode, stratum_proxy_mode, tap_mode, s19j_hybrid_mode,
             s17_hybrid_mode, serial_mining_mode, stock_fpga_mode,
         );
+        // The BM1398 family's census checkpoint (S19-journey §4.1, drop-2)
+        // rides its REAL dispatch kind — the native Serial executor. The
+        // census CLI is option-exclusive (parse_request refuses every route
+        // flag), so the family's route is selected from the exact board
+        // target, exactly like the S19j/S17 hybrid checkpoints reach theirs
+        // through their auto-routes. Only the default no-flag selection is
+        // replaced; any explicitly requested path keeps its kind and
+        // firstlight_census::run() refuses the mismatch.
+        if selected == RuntimeDispatchKind::StandardDaemon
+            && firstlight_census::expects_serial_dispatch(platform_identity.board_target())
+        {
+            selected = RuntimeDispatchKind::Serial;
+        }
         return firstlight_census::run(config, resolved_config_path,
             platform_identity, selected, shutdown_token).await;
+    }
+
+    let cold_dispatch = if c43_native_mode {
+        RuntimeDispatchKind::C43Native
+    } else if bm1391_native_mode {
+        RuntimeDispatchKind::Bm1391Native
+    } else if bm1396_native_mode {
+        RuntimeDispatchKind::Bm1396Native
+    } else if t9plus_native_mode {
+        RuntimeDispatchKind::T9PlusNative
+    } else if zynq_hydro_mode {
+        RuntimeDispatchKind::ZynqHydro
+    } else if cv1835_serial_mode {
+        RuntimeDispatchKind::Cv1835Serial
+    } else {
+        selected_runtime_dispatch(
+            am3_bb_mode,
+            stratum_proxy_mode,
+            tap_mode,
+            s19j_hybrid_mode,
+            s17_hybrid_mode,
+            serial_mining_mode,
+            stock_fpga_mode,
+        )
+    };
+    runtime::mining_risk::select_cold_dispatch(cold_dispatch.label())?;
+    dcentrald_api::mining_owner::register(dcentrald_api::mining_owner::OwnerControl {
+        describe: runtime::mining_risk::describe,
+        change: runtime::mining_risk::change,
+    })?;
+    // Only the exact signed current S19j SD profile and its same-boot storage
+    // custody can enter the new initial-idle owner. Legacy NAND/.25 and every
+    // explicit alternate route retain their existing dispatch/admission.
+    // Configured units start mining by default once pool + Ed25519 runtime +
+    // boot handoff pass; crash-cut receipt status stays exposed as advisory
+    // telemetry rather than forcing mining.enabled = false.
+    if let Some(initial_idle) = crate::runtime::native_s19j_sd_idle::admit(
+        platform_identity.board_target(), &config, &resolved_config_path,
+        s19j_hybrid_mode && !explicit_non_hybrid_mode && !s19j_hybrid_cli && !s17_hybrid_cli,
+        s19k_track1_j3_lease.is_some() || s19k_stock_handoff_identity.is_some(),
+        crate::runtime_policy::ephemeral_runtime_enabled(),
+    ).await? {
+        tracing::info!("Signed native S19j SD initial-idle child admitted; hardware remains unopened and rail state unmeasured");
+        return crate::runtime::native_s19j_sd_idle::run(config, initial_idle, shutdown_token.clone()).await;
     }
 
     // The initial native idle process has never acquired hardware. Its
     // API may save configuration and self-exec with the same PID to activate
     // mining. This branch is deliberately before every server/hardware route;
     // it is unavailable after bring-up, a route failure, or inherited custody.
-    let cold_native_route = c43_native_mode
+    // Generic S9 rechecks its exact supervised child before activation. Idle
+    // owns no rail or fan and never reduces inherited cooling.
+    let retail_am2_s19j_nand =
+        matches!(platform_identity.board_target(), "am2-s19j" | "am2-s19j-classic")
+            && s19j_hybrid_mode
+            && !explicit_non_hybrid_mode
+            && !s17_hybrid_cli
+            && !persistent_xil;
+    let cold_native_route = persistent_xil || retail_am2_s19j_nand || c43_native_mode
         || bm1391_native_mode
         || bm1396_native_mode
+        || t9plus_native_mode
+        || zynq_hydro_mode
+        || cv1835_serial_mode
         || (s17_hybrid_mode && !explicit_non_hybrid_mode && !s19j_hybrid_cli)
         || (serial_mining_mode
             && matches!(
@@ -3882,9 +4326,13 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
                     | "am2-t19"
                     | "am2-s19a"
                     | "am2-s19plus"
+                    | "am2-s19apro"
                     | "am3-s21"
+                    | "am3-t21"
                     | "am3-s21pro"
                     | "am3-s21xp"
+                    | "am3-s19k"
+                    | "am3-s19kpro"
                     | "am3-s19xp"
                     | "am3-s19jxp"
                     | "am3-s19jproa"
@@ -3897,10 +4345,14 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
             && !am3_bb_mode
             && !s19j_hybrid_cli
             && !s17_hybrid_cli)
-        || (matches!(platform_identity.board_target(), "am1-s9i" | "am1-s9j")
-            && !explicit_non_hybrid_mode
-            && !s19j_hybrid_cli
-            && !s17_hybrid_cli);
+        || crate::runtime::cold_activation::am1_bm1387_native_route(
+            platform_identity.board_target(),
+            explicit_non_hybrid_mode,
+            s19j_hybrid_cli,
+            s17_hybrid_cli,
+        );
+    // A previously configured owner may have upgraded into a newly disclosed
+    // gap. Stay on the cold API so fresh consent can wake the ordinary route.
     if crate::runtime::cold_activation::eligible(
         platform_identity.board_target(),
         &config,
@@ -3918,66 +4370,10 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
         return crate::daemon::publish_never_started_software_closeout(closeout);
     }
 
-    // Default-off gRPC telemetry/control server. Reads use daemon snapshots;
-    // writes use the installed delegate to the same safety-gated REST handlers.
-    // Server admission refuses a release image without a valid root-only token
-    // and refuses unauthenticated non-loopback development binds.
-    if config.api.grpc.enabled {
-        let grpc_addr_str = format!("{}:{}", config.api.grpc.bind, config.api.grpc.port);
-        match grpc_addr_str.parse::<std::net::SocketAddr>() {
-            Ok(addr) => {
-                let home_mode =
-                    dcentrald_api::OperatingMode::from_config_str(&config.mode.active).is_home();
-                // CE-122: resolve the chip family so GetConstraints returns a
-                // family-honest envelope instead of always BM1362. Fail-closed
-                // chain: configured serial_chip_type -> model label -> stamped
-                // board_target file. Empty -> BM1362 default (byte-identical).
-                let grpc_chip_family = config
-                    .mining
-                    .serial_chip_type
-                    .clone()
-                    .or_else(|| {
-                        config
-                            .mining
-                            .model
-                            .as_deref()
-                            .and_then(model::model_chip_label)
-                            .map(str::to_string)
-                    })
-                    .or_else(|| {
-                        model::board_target_chip_label(platform_identity.board_target())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
-                let grpc_reflection_enabled = config.api.grpc.reflection;
-                tokio::spawn(async move {
-                    if let Err(err) = dcentrald_api_grpc::serve(
-                        addr,
-                        home_mode,
-                        grpc_chip_family,
-                        grpc_reflection_enabled,
-                    )
-                    .await
-                    {
-                        error!(error = %err, "dcentrald-api-grpc server exited with error");
-                    }
-                });
-                info!(
-                    addr = %grpc_addr_str,
-                    reflection = grpc_reflection_enabled,
-                    "scheduled dcentrald-api-grpc startup (listener admission runs inside task)"
-                );
-            }
-            Err(err) => {
-                error!(
-                    bind = config.api.grpc.bind.as_str(),
-                    port = config.api.grpc.port,
-                    error = %err,
-                    "invalid [api.grpc] bind/port — gRPC server NOT started"
-                );
-            }
-        }
-    }
+    // WP-37: Default-off gRPC telemetry/control listener + read snapshot
+    // publisher are now owned by the single shared `runtime::api::start_runtime_api_stack`
+    // composition so cold activation, idle, standard, proxy/hybrid, serial,
+    // BM1391, BM1396, and classic AML all share one listener and one snapshot owner.
 
     #[cfg(feature = "sim-hal")]
     if dcentrald_hal::platform::sim::sim_environment_is_mentioned() {
@@ -3990,23 +4386,7 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
     // arm constructs hardware. Unknown and unresolved hardware ownership now
     // parks management-only; safe-direction cleanup remains independently
     // available and does not require mining admission.
-    let runtime_dispatch = if bm1396_native_mode {
-        RuntimeDispatchKind::Bm1396Native
-    } else if bm1391_native_mode {
-        RuntimeDispatchKind::Bm1391Native
-    } else if c43_native_mode {
-        RuntimeDispatchKind::C43Native
-    } else {
-        selected_runtime_dispatch(
-            am3_bb_mode,
-            stratum_proxy_mode,
-            tap_mode,
-            s19j_hybrid_mode,
-            s17_hybrid_mode,
-            serial_mining_mode,
-            stock_fpga_mode,
-        )
-    };
+    let runtime_dispatch = cold_dispatch;
     let runtime_board_desc = platform_identity.board_desc;
     let runtime_board_target = platform_identity.board_target().to_string();
     let image_authority = if s19k_install_custody_safeoff {
@@ -4035,6 +4415,11 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
         mut s17_hybrid_route_admission,
         mut am2_bm1362_serial_route_admission,
     ) = match image_authority.and_then(|image| configured_asic_protocol_identity(&config).and_then(|configured_asic_protocol| {
+        if config.mining_start_enabled() && !s19k_install_custody_safeoff {
+            runtime::mining_risk::authorize(&runtime_board_target, runtime_dispatch.label(), "mining")
+                .map_err(|error| format!("mining owner requires admission: {error}"))?;
+            runtime::mining_risk::monitor(&runtime_board_target, runtime_dispatch.label(), "mining", shutdown_token.clone());
+        }
         let runtime_admission = admit_board_desc_runtime_dispatch(
             runtime_board_desc,
             runtime_dispatch,
@@ -4080,8 +4465,16 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
         } else {
             None
         };
-        if let Some(profile) = recipe_profile {
+        if let Some(mut profile) = recipe_profile {
             let board = runtime_board_desc.ok_or("hardware recipe requires an exact BoardDesc")?;
+            if matches!(board.board_target, "am2-s19j" | "am2-s19j-classic")
+                && profile
+                    == dcentrald_common::runtime_hardware_recipe::HardwareRecipeProfile::BoardDefault
+                && !config.power.psu_override.as_ref().is_some_and(|o| o.enabled)
+                && !config.power.psu_bypass
+            {
+                profile = dcentrald_common::runtime_hardware_recipe::HardwareRecipeProfile::Am2S19jRetailApw12;
+            }
             let recipe = dcentrald_common::runtime_hardware_recipe::RuntimeHardwareRecipe::resolve(
                 board, &platform_identity.observed_control_board, runtime_dispatch.label(), profile)?;
             dcentrald_common::runtime_hardware_recipe::install(recipe).map_err(str::to_string)?;
@@ -4117,6 +4510,20 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
             )
         }
         Err(reason) => {
+            #[cfg(target_os = "linux")]
+            if platform_identity.board_target() == s23e_u2h_memory_evidence::BOARD_TARGET
+                && platform_identity.platform_marker() == s23e_u2h_memory_evidence::PLATFORM
+            {
+                let _api = crate::runtime::api::spawn_s23e_idle_api(
+                    config,
+                    shutdown_token.clone(),
+                )
+                .await?;
+                info!(%reason, "S23e management ready with passive control-board temperature");
+                shutdown_token.cancelled().await;
+                info!("S23e management stopped cleanly");
+                return Ok(());
+            }
             tracing::warn!(
                 board_target = %runtime_board_target.trim(),
                 dispatch = runtime_dispatch.label(),
@@ -4616,7 +5023,7 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
         }
     } else if s17_hybrid_mode {
         // S17-family (BM1397) hybrid mining: 2026-08-27 promotion
-        // (`2026-08-27-antminer17-unlock-armada`, agent B1). Mirrors the S19j
+        // (`2026-08-27-antminer17-unlock-armada`). Mirrors the S19j
         // hybrid launcher shape: minimal AppState so :8080/:4028 stay reachable,
         // management-only park when mining cannot start, and the pre-bench
         // energize gate adjudicated BEFORE the watchdog is armed so a refusal
@@ -4881,6 +5288,180 @@ async fn run_main(mut s19k_track1_j3_lease: Option<S19kTrack1J3Lease>) -> Result
             }
             Err(error) => {
                 Err(error.context("C43 terminal disposition is reset-pending or unproven"))
+            }
+        }
+    } else if t9plus_native_mode {
+        if !config.mining_start_enabled() {
+            let _api = crate::runtime::api::spawn_initial_idle_api(
+                config.clone(),
+                platform_identity.board_target(),
+                shutdown_token.clone(),
+            )
+            .await?;
+            return enter_management_only_idle(
+                "t9plus-native",
+                config.mining.enabled,
+                config.has_configured_pool(),
+                shutdown_token.clone(),
+            )
+            .await;
+        }
+        let _protocol = runtime_dispatch_admission
+            .require_asic_protocol(
+                RuntimeDispatchKind::T9PlusNative,
+                platform_identity.board_target(),
+                dcentrald_common::AsicProtocolIdentity::Bm1387,
+            )
+            .map_err(anyhow::Error::msg)?;
+        let (state_tx, state_rx) = tokio::sync::watch::channel(dcentrald_api::MinerState::empty(
+            dcentrald_api::OperatingMode::Standard,
+        ));
+        let (_runtime_health_tx, runtime_health_rx) =
+            tokio::sync::watch::channel(dcentrald_api::RuntimeHealthSnapshot::for_mode(
+                dcentrald_api::RuntimeHealthMode::Native,
+            ));
+        let _api_handles =
+            crate::runtime::api::spawn_proxy_mode_api_with_state_and_hardware_mutation_gate(
+                config.clone(),
+                dcentrald_api::RuntimeHealthMode::Native,
+                Some(runtime_health_rx),
+                Some(state_rx),
+                dcentrald_hal::platform::HardwareMutationGate::new_closed(),
+                shutdown_token.clone(),
+            )
+            .await?;
+        let t9_cfg = t9plus_bm1387_mining::T9PlusMiningConfig {
+            board_target: platform_identity.board_target().to_string(),
+            operating_mode: config.mode.active.clone(),
+            frequency_mhz: if config.mining.frequency_mhz == 0 {
+                t9plus_bm1387_mining::T9PLUS_DEFAULT_FREQ_MHZ
+            } else {
+                config.mining.frequency_mhz
+            },
+            target_voltage_cv: if config.mining.voltage_mv == 0 {
+                t9plus_bm1387_mining::T9PLUS_DEFAULT_VOLTAGE_CV
+            } else {
+                config.mining.voltage_mv / 10
+            },
+            ramp_start_voltage_cv: t9plus_bm1387_mining::T9PLUS_SAFE_RAMP_START_CV,
+            fan_min_pwm: config.thermal.fan_min_pwm,
+            fan_max_pwm: config.thermal.fan_max_pwm,
+            dangerous_temp_c: f32::from(config.thermal.dangerous_temp_c),
+            heartbeat_interval: std::time::Duration::from_millis(u64::from(
+                dcentrald_common::am1_dspic_adapter::STOCK_SWEEP_INTERVAL_MS,
+            )),
+            poll_interval: std::time::Duration::from_millis(250),
+            chain_mask_override: None,
+            max_iterations: None,
+        };
+        let result = t9plus_bm1387_mining::run_t9plus_mining(
+            t9_cfg,
+            shutdown_token.child_token(),
+            Some(state_tx),
+        )
+        .await;
+        crate::daemon::persist_unresolved_mutation_dispositions(
+            &crate::daemon::terminal_mutation_disposition_path(),
+        );
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                enter_management_only("t9plus-native", error, shutdown_token.clone(), None).await
+            }
+        }
+    } else if zynq_hydro_mode {
+        if !config.mining_start_enabled() {
+            let _api = crate::runtime::api::spawn_initial_idle_api(
+                config.clone(),
+                platform_identity.board_target(),
+                shutdown_token.clone(),
+            )
+            .await?;
+            return enter_management_only_idle(
+                "zynq-hydro",
+                config.mining.enabled,
+                config.has_configured_pool(),
+                shutdown_token.clone(),
+            )
+            .await;
+        }
+        let (state_tx, state_rx) = tokio::sync::watch::channel(dcentrald_api::MinerState::empty(
+            dcentrald_api::OperatingMode::Standard,
+        ));
+        let (_runtime_health_tx, runtime_health_rx) =
+            tokio::sync::watch::channel(dcentrald_api::RuntimeHealthSnapshot::for_mode(
+                dcentrald_api::RuntimeHealthMode::Native,
+            ));
+        let _api_handles =
+            crate::runtime::api::spawn_proxy_mode_api_with_state_and_hardware_mutation_gate(
+                config.clone(),
+                dcentrald_api::RuntimeHealthMode::Native,
+                Some(runtime_health_rx),
+                Some(state_rx),
+                dcentrald_hal::platform::HardwareMutationGate::new_closed(),
+                shutdown_token.clone(),
+            )
+            .await?;
+        let _ = runtime_dispatch_admission;
+        let result = zynq_hydro_mining::run_zynq_hydro_mining(
+            config,
+            platform_identity.board_target(),
+            shutdown_token.child_token(),
+            Some(state_tx),
+        )
+        .await;
+        crate::daemon::persist_unresolved_mutation_dispositions(
+            &crate::daemon::terminal_mutation_disposition_path(),
+        );
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                enter_management_only("zynq-hydro", error, shutdown_token.clone(), None).await
+            }
+        }
+    } else if cv1835_serial_mode {
+        if !config.mining_start_enabled() {
+            let _api = crate::runtime::api::spawn_initial_idle_api(
+                config.clone(),
+                platform_identity.board_target(),
+                shutdown_token.clone(),
+            )
+            .await?;
+            return enter_management_only_idle(
+                "cv1835-serial",
+                config.mining.enabled,
+                config.has_configured_pool(),
+                shutdown_token.clone(),
+            )
+            .await;
+        }
+        let (_runtime_health_tx, runtime_health_rx) =
+            tokio::sync::watch::channel(dcentrald_api::RuntimeHealthSnapshot::for_mode(
+                dcentrald_api::RuntimeHealthMode::Native,
+            ));
+        let _api_handles =
+            crate::runtime::api::spawn_proxy_mode_api_with_hardware_mutation_gate(
+                config.clone(),
+                dcentrald_api::RuntimeHealthMode::Native,
+                Some(runtime_health_rx),
+                dcentrald_hal::platform::HardwareMutationGate::new_closed(),
+                shutdown_token.clone(),
+            )
+            .await?;
+        let _ = runtime_dispatch_admission;
+        let result = serial_mining::cv1835::run_cv1835_daemon(
+            config.pool.worker.clone(),
+            platform_identity.board_target(),
+            shutdown_token.child_token(),
+        )
+        .await;
+        crate::daemon::persist_unresolved_mutation_dispositions(
+            &crate::daemon::terminal_mutation_disposition_path(),
+        );
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                enter_management_only("cv1835-serial", error, shutdown_token.clone(), None).await
             }
         }
     } else if serial_mining_mode {
@@ -5781,8 +6362,10 @@ mod tests {
         assert!(!branch.contains("enter_management_only(\"daemon\""));
         assert!(DAEMON_RS.contains("standard_api_tasks:"));
         assert!(DAEMON_RS.contains(
-            "self.standard_api_tasks = match dcentrald_api::start_api_servers(app_state).await"
+            "self.standard_api_tasks = match crate::runtime::api::start_runtime_api_stack("
         ));
+        let runtime_api_rs = include_str!("runtime/api.rs");
+        assert!(runtime_api_rs.contains("dcentrald_api::start_api_servers_with_auxiliary("));
     }
 
     /// no-brick #6: the typed standard lifecycle attempts its one-shot shutdown
@@ -6463,6 +7046,94 @@ mod tests {
         am2_low_pwm_floor_present, clamp_set_fan_pwm, format_fan_raw_registers,
         parse_fan_sweep_list, run_set_fan_oneshot,
     };
+
+    #[test]
+    fn s23e_fan_psu_refusal_requires_exact_declared_target() {
+        for operation in ["--safe-off", "--set-fan", "--hold-fan", "--fan-sweep", "--get-fan"] {
+            for target in ["am2-s23e-u2h", "am2-s23e-u2h\n", " am2-s23e-u2h\r\n"] {
+                assert!(super::refuse_unqualified_s23e_fan_psu(target, operation));
+            }
+            for target in [
+                "",
+                "am1-s9",
+                "am2-s17p",
+                "am2-s19",
+                "am2-s19j",
+                "am2-s19jpro-zynq",
+                "am3-s21",
+                "am3-bb-s19jpro",
+                "am2-s23e-u2h-other",
+                "AM2-S23E-U2H",
+            ] {
+                assert!(!super::refuse_unqualified_s23e_fan_psu(target, operation));
+            }
+        }
+    }
+
+    #[test]
+    fn s23e_fan_psu_guards_precede_generic_hardware_access() {
+        for (name, operation, hardware) in [
+            ("run_get_fan_oneshot", "--get-fan", "discover_fan_uio()"),
+            ("run_set_fan_oneshot", "--set-fan", "discover_fan_uio()"),
+            ("run_hold_fan", "--hold-fan", "discover_fan_uio()"),
+            (
+                "run_safe_off_oneshot",
+                "--safe-off",
+                "safe_off_cut_for_platform(",
+            ),
+            (
+                "run_fan_sweep_oneshot",
+                "--fan-sweep",
+                "FanController::open_discovered()",
+            ),
+        ] {
+            let marker = format!("fn {name}(");
+            let start = MAIN_RS.find(&marker).unwrap();
+            let tail = &MAIN_RS[start..];
+            let body = &tail[..first_function_end_offset(tail)];
+            let read = body
+                .find("std::fs::read_to_string(\"/etc/dcentos/board_target\")")
+                .expect("one-shot must capture its declared target before hardware access");
+            let guard = body.find(&format!(
+                "if refuse_unqualified_s23e_fan_psu(&board_target, \"{operation}\") {{\n        return 1;\n    }}"
+            )).expect("exact S23e must return before generic hardware access");
+            assert!(
+                read < guard && guard < body.find(hardware).unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                body.matches("/etc/dcentos/board_target").count(),
+                1,
+                "{name} must use one captured target for refusal and mode selection"
+            );
+        }
+    }
+
+    #[test]
+    fn s23e_fan_psu_guard_preserves_argument_parsing_and_idle_routing() {
+        for name in [
+            "run_set_fan_oneshot",
+            "run_hold_fan",
+            "run_fan_sweep_oneshot",
+        ] {
+            let marker = format!("fn {name}(");
+            let tail = &MAIN_RS[MAIN_RS.find(&marker).unwrap()..];
+            let body = &tail[..first_function_end_offset(tail)];
+            assert!(
+                body.find("return 2;").unwrap()
+                    < body.find("refuse_unqualified_s23e_fan_psu(").unwrap()
+            );
+        }
+        for name in ["run_main"] {
+            let marker = format!("fn {name}(");
+            let tail = &MAIN_RS[MAIN_RS.find(&marker).unwrap()..];
+            let body = &tail[..first_function_end_offset(tail)];
+            assert!(
+                !body.contains("refuse_unqualified_s23e_fan_psu("),
+                "{name}"
+            );
+        }
+    }
 
     /// Wave-B `--safe-off`: the pure platform→power-cut mapping must route each
     /// platform to its AUDITED cut, and the am2 fingerprint must NOT fall

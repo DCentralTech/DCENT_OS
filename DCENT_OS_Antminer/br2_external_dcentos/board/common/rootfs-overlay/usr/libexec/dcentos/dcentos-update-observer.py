@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Join a checked native boot commit to its exact saved browser update job."""
+"""Join a checked native boot outcome to its exact saved browser update job."""
 
 import argparse
 import hashlib
@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 import uuid
 
-from am2_ota_boot import parse_environment, verify_committed
+from am2_ota_boot import parse_environment, verify_boot_outcome
 
 
 def private_directory(path):
@@ -62,11 +62,12 @@ def observe(
     cmdline,
     boot_id,
     *,
+    running_mtd,
     journal_root=Path("/data/dcent/update-jobs"),
     receipt_root=Path("/data/dcent/ota-native"),
 ):
     """Consume S99's CRC-valid complete readback without writing boot state."""
-    if not journal_root.exists() or not receipt_root.exists():
+    if running_mtd not in ("7", "8") or not journal_root.exists() or not receipt_root.exists():
         return []
     if not private_directory(journal_root) or not private_directory(receipt_root):
         raise ValueError("update evidence roots must remain private directories")
@@ -98,7 +99,7 @@ def observe(
             matches = []
             for receipt, digest in receipts:
                 try:
-                    observation = verify_committed(
+                    observation = verify_boot_outcome(
                         receipt,
                         environment,
                         cmdline,
@@ -107,6 +108,8 @@ def observe(
                         expected_package_sha256=job["package_sha256"],
                         expected_source_boot_id=job["source_boot_id"],
                     )
+                    if running_mtd != str(6 + observation["firmware"]):
+                        continue
                     observation["receipt_sha256"] = digest
                     matches.append(observation)
                 except (ValueError, KeyError, TypeError):
@@ -131,6 +134,7 @@ def main():
         environment,
         Path("/proc/cmdline").read_text(),
         Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        running_mtd=Path("/sys/class/ubi/ubi0/mtd_num").read_text().strip(),
     )
     print(json.dumps({"observed_update_jobs": len(observations)}))
 

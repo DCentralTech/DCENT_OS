@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Emit a standard-format CycloneDX SBOM from a Buildroot legal-info manifest.
+# SPDX-FileCopyrightText: 2026 D-Central Technologies <dev@d-central.tech>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Standalone Buildroot legal-info CSV-to-CycloneDX-1.5 converter.
+
+NOTE FOR RELEASE USERS: This script is a standalone Buildroot manifest.csv
+converter (scope: ``buildroot-packages-only``). For signed per-artifact release
+SBOMs (CycloneDX 1.6 + SPDX 2.3 bound to final firmware SHA-256, Rust crates,
+Buildroot legal-info, and boot/kernel source lineages under RG-26), use the
+release SBOM generator ``tools/trust/sbom_from_drop.py`` (invoked inside the
+signed release train via ``scripts/release_sbom.py``).
 
 Motivated by arXiv:2605.03770 recommendation #5 (ship an SBOM for tracked
 dependencies). DCENT_OS already runs `make legal-info` and hash-inventories its

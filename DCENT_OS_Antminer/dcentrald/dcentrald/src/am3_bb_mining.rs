@@ -141,7 +141,7 @@ use dcentrald_hal::i2c::{
     I2cServiceHandle, I2cTransactionStep,
 };
 use dcentrald_hal::platform::beaglebone::{
-    authorize_am3_bb_identity, read_active_board_target_name, BeagleBonePlatform,
+    authorize_am3_bb_identity, read_active_board_target_name, BeagleBoneFanAccess, BeagleBonePlatform,
 };
 use dcentrald_hal::platform::beaglebone_psu::BbPsuControllerBinding;
 use dcentrald_hal::platform::{
@@ -427,6 +427,56 @@ fn rolled_version_checked(
         return None;
     }
     Some(rolled)
+}
+
+/// WP-22: Check whether a reconstructed version is wire-expressible on the
+/// pool connection under the delivered job's base version and rolling mask.
+/// Keeps physical decoding (`rolled_version_checked`) independent of pool
+/// admission so raw nonce reconstruction never drops chips on nonzero vbits.
+fn am3_bb_is_pool_admissible_version(
+    base_version: u32,
+    version_mask: u32,
+    rolled_version: u32,
+) -> bool {
+    ((rolled_version ^ base_version) & !version_mask) == 0
+}
+
+/// WP-22: Write the negotiated `0xA4` version-mask register through the
+/// `Am335xUartTransport` owner's control path before dependent `Serial88` work
+/// is sent on `chain_idx`. On write failure, invalidates the chain's cached
+/// register state so no dependent work or synthetic work ID is emitted.
+fn am3_bb_sync_chain_version_mask<U: dcentrald_asic::bm1362::ChainUart>(
+    transport: &mut Am335xUartTransport<U>,
+    chain_version_mask_reg: &mut [Option<u32>],
+    chain_idx: usize,
+    stratum_version_mask: u32,
+) -> Result<bool, UartTransportError> {
+    let desired_reg =
+        dcentrald_common::chain_transport::version_rolling_reg_value(stratum_version_mask);
+    if chain_version_mask_reg
+        .get(chain_idx)
+        .copied()
+        .flatten()
+        == Some(desired_reg)
+    {
+        return Ok(false);
+    }
+    let cmd = bm1362_command_wire_frame(&build_broadcast_write_frame(
+        BM1362_REG_VERSION_MASK,
+        desired_reg,
+    ));
+    for _ in 0..dcentrald_common::chain_transport::VERSION_ROLLING_TRIPLE_COUNT {
+        if let Err(err) = transport.write_control_frame(chain_idx, &cmd) {
+            if let Some(slot) = chain_version_mask_reg.get_mut(chain_idx) {
+                *slot = None;
+            }
+            return Err(err);
+        }
+    }
+    if let Some(slot) = chain_version_mask_reg.get_mut(chain_idx) {
+        *slot = Some(desired_reg);
+    }
+    Ok(true)
 }
 
 /// The job-id value the BM1362 echoes back in its nonce frame for a given
@@ -2258,7 +2308,7 @@ fn run_am3_bb_blocking(
         let run_guard = _run_safety_guard
             .as_mut()
             .context("am3-bb: run safety guard disappeared before mining loop")?;
-        let pid_fan = run_guard.capped_fan();
+        let pid_fan = run_guard.capped_fan_for_mode(&config.mode.active);
         let mut runtime_cutoff = run_guard.runtime_cutoff();
         let heartbeat = dspic_heartbeat_guard
             .as_mut()
@@ -3216,6 +3266,7 @@ struct Am3BbThermalSnapshot {
     covered_chains: usize,
     expected_chains: usize,
     max_temp_c: f32,
+    chain_max_temp_c: [Option<f32>; 3],
     /// True only when this exact poll produced acceptable sensor coverage for
     /// every expected chain. A tolerated last-known-good value may guide
     /// logging but must not drive a new fan command or advance watchdog safety
@@ -3238,6 +3289,7 @@ fn am3_bb_thermal_snapshot_from_chain_samples(
         covered_chains,
         expected_chains,
         max_temp_c,
+        chain_max_temp_c: [None; 3],
         fresh: expected_chains > 0 && covered_chains == expected_chains && max_temp_c.is_finite(),
     }
 }
@@ -3247,17 +3299,63 @@ fn am3_bb_poll_dspic_temps(
     active_addrs: &[u8],
     stage: &'static str,
 ) -> Am3BbThermalSnapshot {
+    am3_bb_thermal_snapshot_from_readings(active_addrs, |chain_idx, addr| {
+        am3_bb_dspic_read_lm75_temps(i2c, chain_idx, addr, stage)
+    })
+}
+
+fn am3_bb_thermal_snapshot_from_readings(
+    active_addrs: &[u8],
+    mut read: impl FnMut(usize, u8) -> Vec<(u8, f32)>,
+) -> Am3BbThermalSnapshot {
     let mut samples_per_chain = Vec::with_capacity(active_addrs.len());
     let mut max_temp_c = f32::NEG_INFINITY;
+    let mut chain_max_temp_c = [None; 3];
     for &addr in active_addrs {
         let chain_idx = addr.saturating_sub(AM3_BB_DSPIC_BASE_ADDR) as usize;
-        let chain_temps = am3_bb_dspic_read_lm75_temps(i2c, chain_idx, addr, stage);
+        let chain_temps = read(chain_idx, addr);
         samples_per_chain.push(chain_temps.len());
-        for (_sensor, temp_c) in chain_temps {
-            max_temp_c = max_temp_c.max(temp_c);
+        if let Some(chain_max) = chain_temps
+            .into_iter()
+            .map(|(_, temp_c)| temp_c)
+            .reduce(f32::max)
+        {
+            max_temp_c = max_temp_c.max(chain_max);
+            if let Some(slot) = addr
+                .checked_sub(AM3_BB_DSPIC_BASE_ADDR)
+                .and_then(|slot| chain_max_temp_c.get_mut(usize::from(slot)))
+            {
+                *slot = Some(chain_max);
+            }
         }
     }
-    am3_bb_thermal_snapshot_from_chain_samples(&samples_per_chain, max_temp_c)
+    Am3BbThermalSnapshot {
+        chain_max_temp_c,
+        ..am3_bb_thermal_snapshot_from_chain_samples(&samples_per_chain, max_temp_c)
+    }
+}
+
+fn am3_bb_publish_chain_temperatures(
+    chains: &mut [dcentrald_api::ChainState],
+    snapshot: &Am3BbThermalSnapshot,
+) {
+    for chain in chains {
+        let sample = snapshot
+            .chain_max_temp_c
+            .get(usize::from(chain.id))
+            .copied()
+            .flatten()
+            .filter(|_| snapshot.fresh);
+        chain.temp_c = sample.unwrap_or(0.0);
+        chain.temp_source =
+            sample.map(|_| dcentrald_api::ChainTempSource::BOARD_SENSOR.to_string());
+        chain.status = if sample.is_some() {
+            "temperature_observed_population_unproven"
+        } else {
+            "population_unproven"
+        }
+        .to_string();
+    }
 }
 
 fn am3_bb_poll_thermal_attempts<F>(
@@ -4795,26 +4893,69 @@ fn am3_bb_thermal_action(max_temp_c: f32, dangerous_temp_c: f32) -> Am3BbThermal
 /// exceed the quiet cap even if a caller passes a bogus value. There is no
 /// uncapped setter and no `set_speed_override` — by construction the PID can
 /// only move the fan inside `[floor, min(fan_max_pwm, 30)]`.
+/// Industrial/Standard/Advanced cooling ceiling for AM3-BB when the operator
+/// explicitly selects non-Home cooling. Home/Quiet stays hard-capped at
+/// `AM3_BB_FAN_HARD_CAP_PWM` (30).
+const AM3_BB_FAN_INDUSTRIAL_CAP_PWM: u8 = dcentrald_hal::fan::PWM_INDUSTRIAL_MAX;
+
+fn am3_bb_mode_fan_ceiling_pwm(mode_active: &str) -> u8 {
+    match mode_active.trim().to_ascii_lowercase().as_str() {
+        "standard" | "advanced" | "industrial" | "hacker" | "performance" | "balanced"
+        | "mining" => AM3_BB_FAN_INDUSTRIAL_CAP_PWM,
+        // Fail closed: empty, home/quiet/silent/heater/heating, and any unknown mode
+        // stay strictly capped at `AM3_BB_FAN_HARD_CAP_PWM` (30).
+        _ => AM3_BB_FAN_HARD_CAP_PWM,
+    }
+}
+
+fn am3_bb_bound_pid_pwm_with_ceiling(
+    config_min_pwm: u8,
+    config_max_pwm: u8,
+    ceiling_pwm: u8,
+    requested: u8,
+) -> u8 {
+    if ceiling_pwm <= AM3_BB_FAN_HARD_CAP_PWM {
+        return am3_bb_clamp_pid_pwm(
+            config_min_pwm,
+            config_max_pwm.min(ceiling_pwm),
+            requested,
+        );
+    }
+    let cap = config_max_pwm.min(ceiling_pwm);
+    let floor = if cap >= AM3_BB_FAN_SAFE_FLOOR_PWM {
+        config_min_pwm.max(AM3_BB_FAN_SAFE_FLOOR_PWM).min(cap)
+    } else {
+        cap
+    };
+    requested.max(floor).min(cap)
+}
+
 #[derive(Clone)]
 struct Am3BbCappedFan {
-    fan: Arc<dyn FanAccess>,
+    fan: Arc<dyn BeagleBoneFanAccess>,
     fan_min_pwm: u8,
     fan_max_pwm: u8,
+    ceiling_pwm: u8,
 }
 
 impl Am3BbCappedFan {
     fn cap(&self) -> u8 {
-        self.fan_max_pwm.min(AM3_BB_FAN_HARD_CAP_PWM)
+        self.fan_max_pwm.min(self.ceiling_pwm)
     }
 
     fn floor(&self) -> u8 {
         am3_bb_quiet_safe_pwm(self.fan_min_pwm, self.fan_max_pwm)
     }
 
-    /// Apply a PID-requested PWM, clamped to the quiet envelope. Returns the
-    /// PWM actually written so the caller can log/track it.
+    /// Apply a PID-requested PWM, bounded to the active mode's cooling envelope.
+    /// Returns the PWM actually written so the caller can log/track it.
     fn apply(&self, requested: u8) -> Result<u8> {
-        let pwm = am3_bb_clamp_pid_pwm(self.fan_min_pwm, self.fan_max_pwm, requested);
+        let pwm = am3_bb_bound_pid_pwm_with_ceiling(
+            self.fan_min_pwm,
+            self.fan_max_pwm,
+            self.ceiling_pwm,
+            requested,
+        );
         let receipt = self.fan.set_speed_checked(pwm)?;
         Ok(receipt.observed_pwm())
     }
@@ -4846,6 +4987,10 @@ struct Am3BbFanPid {
     pid: dcentrald_thermal::controller::PidController,
     fan: Am3BbCappedFan,
     commanded_pwm: u8,
+    observed_motion: [bool; 4],
+    observed_complete_tach: bool,
+    last_fan_window: u32,
+    motion_misses: u32,
 }
 
 impl Am3BbFanPid {
@@ -4855,11 +5000,72 @@ impl Am3BbFanPid {
         // climbs from here on measured need, and only within the cap.
         let floor = fan.floor();
         let commanded_pwm = fan.apply(floor)?;
+        let (last_fan_window, _) = fan.fan.observed_slot_rpms();
         Ok(Self {
             pid,
             fan,
             commanded_pwm,
+            observed_motion: [false; 4],
+            observed_complete_tach: false,
+            last_fan_window,
+            motion_misses: 0,
         })
+    }
+
+    // Once a slot has shown motion on this owner, require it to continue
+    // moving while commanded on. A never-wired slot cannot qualify itself
+    // from an available GPIO level or a positive PWM command.
+    fn supervise_runtime_motion(&mut self, cut: impl FnOnce()) -> Result<()> {
+        use dcentrald_thermal::controller::{
+            FanTachSafety, FanTachSafetyState, DEFAULT_FAN_BELOW_MINIMUM_FAILURE_TICKS,
+        };
+        if self.commanded_pwm == 0 {
+            self.motion_misses = 0;
+            return Ok(());
+        }
+        // Each slot distinguishes a completed zero window from unavailable
+        // hardware. A permanently unwired sibling cannot mask a measured fan.
+        // An owner that established complete evidence must retain it.
+        let available_before = self.fan.tach_available();
+        let (window, readings) = self.fan.fan.observed_slot_rpms();
+        let available_after = self.fan.tach_available();
+        let complete = readings.iter().all(Option::is_some);
+        let fresh = window != self.last_fan_window;
+        self.last_fan_window = window;
+        let usable = fresh && available_before == available_after
+            && complete == available_after && (complete || !self.observed_complete_tach);
+        let mut rpms = Vec::new();
+        if usable {
+            for (reading, observed) in readings.into_iter().zip(&mut self.observed_motion) {
+                *observed |= reading.is_some_and(|rpm| rpm > 0);
+                if *observed {
+                    rpms.extend(reading);
+                }
+            }
+        }
+        let required = self.observed_motion.iter().filter(|&&seen| seen).count();
+        self.observed_complete_tach |= usable && available_after && required > 0;
+        if required == 0 {
+            return Ok(());
+        }
+        // Classify this observation, then debounce across both a measured
+        // stall and a failed read. Alternating failures cannot renew grace.
+        let evidence = FanTachSafety::new(1).observe_required_airflow(
+            usable,
+            self.commanded_pwm,
+            required,
+            &rpms,
+        );
+        if evidence == FanTachSafetyState::Healthy {
+            self.motion_misses = 0;
+        } else {
+            self.motion_misses = self.motion_misses.saturating_add(1);
+            if self.motion_misses >= DEFAULT_FAN_BELOW_MINIMUM_FAILURE_TICKS {
+                cut();
+                anyhow::bail!("am3-bb: required runtime fan motion absent for {} samples", self.motion_misses);
+            }
+        }
+        Ok(())
     }
 
     /// Feed the supervisor's just-validated snapshot to the PID and move the
@@ -4888,9 +5094,10 @@ impl Am3BbFanPid {
         let target = self.pid.update(snapshot.max_temp_c);
         // The PID output is 0..=100; clamp into the quiet envelope first, then
         // rate-limit the slew so the fan never audibly jumps.
-        let capped = am3_bb_clamp_pid_pwm(
+        let capped = am3_bb_bound_pid_pwm_with_ceiling(
             self.fan.fan_min_pwm,
             self.fan.fan_max_pwm,
+            self.fan.ceiling_pwm,
             target.round() as u8,
         );
         let next = if capped > self.commanded_pwm {
@@ -5081,7 +5288,7 @@ struct Am3BbRunSafetyGuard {
     /// PID can only ever drive this fan inside the quiet cap; the guard always
     /// re-asserts the quiet `safe_pwm` on teardown regardless of where the PID
     /// left it.
-    fan: Option<Arc<dyn FanAccess>>,
+    fan: Option<Arc<dyn BeagleBoneFanAccess>>,
     fan_min_pwm: u8,
     fan_max_pwm: u8,
     safe_pwm: u8,
@@ -5136,9 +5343,9 @@ impl Am3BbRunSafetyGuard {
         let mut board_cutoffs = am3_bb_prepare_board_cutoff_set(psu_binding.gpio(), true)?;
         board_cutoffs.runtime.psu_binding = Some(psu_binding);
         let safe_pwm = am3_bb_quiet_safe_pwm(fan_min_pwm, fan_max_pwm);
-        let fan: Arc<dyn FanAccess> = Arc::from(
+        let fan: Arc<dyn BeagleBoneFanAccess> = Arc::from(
             platform
-                .open_fan()
+                .open_fan_with_tach_slots()
                 .context("am3-bb: checked cooling admission could not open BeagleBone PWM")?,
         );
         let fan_receipt = fan
@@ -5213,11 +5420,20 @@ impl Am3BbRunSafetyGuard {
     /// fan must NOT block the fail-closed teardown). The guard keeps ownership
     /// and always re-asserts the quiet `safe_pwm` on teardown, so the worst the
     /// PID can do is move the fan inside the quiet cap during the run.
+    /// Home/Quiet default capped fan view (called by non-test
+    /// `retained_gpio::RetainedGpioLifecycle::capped_fan` at
+    /// `am3_bb_retained_gpio.rs:878`).
     fn capped_fan(&self) -> Option<Am3BbCappedFan> {
+        self.capped_fan_for_mode("home")
+    }
+
+    fn capped_fan_for_mode(&self, mode_active: &str) -> Option<Am3BbCappedFan> {
+        let ceiling_pwm = am3_bb_mode_fan_ceiling_pwm(mode_active);
         self.fan.as_ref().map(|fan| Am3BbCappedFan {
             fan: Arc::clone(fan),
             fan_min_pwm: self.fan_min_pwm,
             fan_max_pwm: self.fan_max_pwm,
+            ceiling_pwm,
         })
     }
 
@@ -6188,11 +6404,20 @@ fn bm1362_chip_init_one_chain(
 
     // Ticket/IO/analog are broadcast after the per-chip block in the canonical
     // driver. Keep the same broadcast values for the legacy escape hatch.
+    // FIX-M01: ticket difficulty is adaptive-policy-resolvable (default OFF =
+    // difficulty 256 / 0xFF, byte-identical to BM1362_TICKET_MASK_256).
+    let am3bb_ticket_mask = dcentrald_common::resolve_ticket_mask(
+        0x1362,
+        dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+            &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+            256,
+        ),
+    );
     bm1362_bcast(
         uart,
         chain_idx,
         BM1362_REG_TICKET_MASK,
-        BM1362_TICKET_MASK_256,
+        am3bb_ticket_mask,
         10,
         "TicketMask(0x14)",
     )?;
@@ -6560,6 +6785,9 @@ fn bm1362_chip_init_one_chain(
 #[derive(Clone)]
 struct DispatchedWork {
     work_generation: dcentrald_stratum::WorkGeneration,
+    /// Raw pool target for this exact job, independent of achieved difficulty
+    /// and effective hash-target clamping.
+    pool_target_difficulty: f64,
     job_id: String,
     extranonce2: String,
     ntime: u32,
@@ -6837,6 +7065,8 @@ impl Am3BbTerminalStatePublisher {
             state.pool.latency_ms = 0;
             for chain in &mut state.chains {
                 chain.hashrate_ghs = 0.0;
+                chain.temp_c = 0.0;
+                chain.temp_source = None;
                 chain.status = chain_status.to_string();
             }
         });
@@ -7159,6 +7389,72 @@ fn run_mining_loop<U: ChainUart>(
     ))
 }
 
+const AM3_BB_MAX_PENDING_SHARES: usize = 4096;
+const AM3_BB_SHARE_DRAIN_BUDGET: usize = 32;
+
+#[derive(Default)]
+struct Am3BbShareOutbox {
+    session: Option<u64>,
+    pending: VecDeque<dcentrald_stratum::types::ValidShare>,
+    retired: u64,
+    handed_to_router: u64,
+}
+
+impl Am3BbShareOutbox {
+    // A flush-only notification has no session. Older non-clean jobs in the
+    // same session can still have shares queued for the pool.
+    fn on_job(&mut self, session: Option<u64>, clean_jobs: bool) -> bool {
+        let retire_work = clean_jobs
+            || session.is_none()
+            || self.session.is_some_and(|prior| Some(prior) != session);
+        self.session = session;
+        if retire_work {
+            self.retired += self.pending.len() as u64;
+            self.pending.clear();
+        }
+        retire_work
+    }
+
+    fn stage(&mut self, share: dcentrald_stratum::types::ValidShare) -> Result<()> {
+        anyhow::ensure!(
+            self.pending.len() < AM3_BB_MAX_PENDING_SHARES,
+            "am3-bb: qualified share queue exhausted at {} pending shares",
+            self.pending.len()
+        );
+        self.pending.push_back(share);
+        Ok(())
+    }
+
+    fn drain(
+        &mut self,
+        output: &mpsc::Sender<dcentrald_stratum::types::ValidShare>,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        for _ in 0..AM3_BB_SHARE_DRAIN_BUDGET {
+            if self.pending.is_empty() || shutdown.is_cancelled() {
+                break;
+            }
+            match output.try_reserve() {
+                Ok(permit) => {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    permit.send(self.pending.pop_front().expect("pending share checked above"));
+                    self.handed_to_router += 1;
+                }
+                Err(mpsc::error::TrySendError::Full(())) => break,
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    anyhow::bail!(
+                        "am3-bb: Stratum share channel closed with {} pending shares",
+                        self.pending.len()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Started AM3 mining phase.
 ///
 /// This function is deliberately infallible at its top level: once it owns a
@@ -7433,6 +7729,7 @@ fn run_started_mining_loop<U: ChainUart>(
         let start = Instant::now();
         let mut last_heartbeat = Instant::now();
         let mut last_thermal_poll = Instant::now();
+        let mut last_fan_poll = Instant::now();
         let mut last_dispatch_attempt = Instant::now();
         // Per-chain ~one frame every dispatch_interval_us; loop-tick ~= the
         // interval / chain_count so all chains stay fed without flooding.
@@ -7443,7 +7740,7 @@ fn run_started_mining_loop<U: ChainUart>(
         let mut total_nonces: u64 = 0;
         let mut non_job_frames: u64 = 0;
         let mut assumed_job_response_frames: u64 = 0;
-        let mut shares_submitted: u64 = 0;
+        let mut shares = Am3BbShareOutbox::default();
         let mut dup_nonces: u64 = 0;
         let mut bad_nonces: u64 = 0;
         let mut target_miss_nonces: u64 = 0;
@@ -7451,6 +7748,9 @@ fn run_started_mining_loop<U: ChainUart>(
         let mut alternate_decode_pool_hits: u64 = 0;
         let mut version_metadata_rejects: u64 = 0;
         let mut best_target_miss_difficulty: Option<f64> = None;
+        let mut chain_version_mask_reg: Vec<Option<u32>> =
+            vec![Some(BM1362_VERSION_MASK_VALUE); transport.chain_count()];
+        let mut last_pool_session: Option<u64> = None;
 
         loop {
             // Observe terminal heartbeat failure/panic before interpreting the
@@ -7465,7 +7765,9 @@ fn run_started_mining_loop<U: ChainUart>(
                     total_nonces,
                     non_job_frames,
                     assumed_job_response_frames,
-                    shares_submitted,
+                    shares_handed_to_router = shares.handed_to_router,
+                    shares_pending = shares.pending.len(),
+                    shares_retired = shares.retired,
                     dup_nonces,
                     bad_nonces,
                     target_miss_nonces,
@@ -7478,7 +7780,7 @@ fn run_started_mining_loop<U: ChainUart>(
                 return Ok(());
             }
             {
-                if last_thermal_poll.elapsed() >= Duration::from_millis(thermal_poll_ms) {
+                let snapshot = if last_thermal_poll.elapsed() >= Duration::from_millis(thermal_poll_ms) {
                     last_thermal_poll = Instant::now();
                     // INVARIANT #2 + #4 ORDERING: `?` fires FIRST. If the
                     // supervisor decides dangerous temp or lost-thermal-proof, it
@@ -7488,8 +7790,8 @@ fn run_started_mining_loop<U: ChainUart>(
                     // can only ever see a snapshot the supervisor already deemed
                     // safe and fresh — it never "out-cools" a dangerous temp by
                     // ramping the fan; hash power is cut first, by construction.
-                    let snapshot = match thermal_supervisor.poll_and_check("runtime") {
-                        Ok(snapshot) => snapshot,
+                    match thermal_supervisor.poll_and_check("runtime") {
+                        Ok(snapshot) => Some(snapshot),
                         Err(error) => {
                             am3_bb_force_runtime_board_enable_off(
                                 board_cutoff,
@@ -7497,7 +7799,19 @@ fn run_started_mining_loop<U: ChainUart>(
                             );
                             return Err(error);
                         }
-                    };
+                    }
+                } else {
+                    None
+                };
+                // A due temperature cut has priority over tach. Keep checking
+                // the one-second BB tach windows between slower PID updates.
+                if last_fan_poll.elapsed() >= Duration::from_secs(1) {
+                    last_fan_poll = Instant::now();
+                    fan_pid.supervise_runtime_motion(|| {
+                        am3_bb_force_runtime_board_enable_off(board_cutoff, "runtime-fan-motion-loss");
+                    })?;
+                }
+                if let Some(snapshot) = snapshot {
                     if snapshot.fresh {
                         if let Err(error) =
                             fan_pid.step(&snapshot, f32::from(config.thermal.dangerous_temp_c))
@@ -7508,23 +7822,20 @@ fn run_started_mining_loop<U: ChainUart>(
                             );
                             return Err(error);
                         }
-                        let observed_temp_c = snapshot.max_temp_c;
                         let fan_pwm = fan_pid.commanded_pwm();
                         let fan_rpm = fan_pid.fan.get_rpm();
                         state_tx.send_modify(|state| {
                             state.fans.pwm = fan_pwm;
                             state.fans.rpm = fan_rpm;
-                            for chain in &mut state.chains {
-                                chain.temp_c = observed_temp_c;
-                                chain.temp_source =
-                                    Some("max_across_current_lm75_chain_coverage".to_string());
-                                chain.status =
-                                    "temperature_observed_population_unproven".to_string();
-                            }
+                            am3_bb_publish_chain_temperatures(&mut state.chains, &snapshot);
                         });
                         // One tick proves fresh thermal sensing plus a checked fan
                         // policy iteration; loop activity alone is not liveness.
                         watchdog_liveness.mark_progress();
+                    } else {
+                        state_tx.send_modify(|state| {
+                            am3_bb_publish_chain_temperatures(&mut state.chains, &snapshot);
+                        });
                     }
                 }
             }
@@ -7533,14 +7844,22 @@ fn run_started_mining_loop<U: ChainUart>(
             loop {
                 match job_rx.try_recv() {
                     Ok(job) => {
-                        if job.clean_jobs {
-                            info!(job_id = %job.job_id, "am3-bb: NEW BLOCK — flush stale work + dedup set");
+                        let flush_only = job.is_flush_only();
+                        let session = (!flush_only).then_some(job.work_generation.session);
+                        if shares.on_job(session, job.clean_jobs) {
+                            info!(job_id = %job.job_id, "am3-bb: retiring previous work and queued shares");
                             work_builder.reset_extranonce2();
                             transport.clean_work();
                             bookkeeping.on_clean_jobs();
                         }
+                        if session != last_pool_session {
+                            // Session/reconnect boundary: force an explicit 0xA4
+                            // write on every chain before dependent work resumes.
+                            chain_version_mask_reg.fill(None);
+                            last_pool_session = session;
+                        }
                         work_builder.set_version_mask(job.version_mask);
-                        if job.is_flush_only() {
+                        if flush_only {
                             info!(job_id = %job.job_id, "am3-bb: pool-switch flush — dispatch paused until next notify");
                             current_job = None;
                         } else {
@@ -7579,6 +7898,20 @@ fn run_started_mining_loop<U: ChainUart>(
                     let asic_job_id = bookkeeping.job_ids.current();
                     let send_result = match work_codec {
                         Am3BbWorkCodec::Serial88 => {
+                            if let Err(err) = am3_bb_sync_chain_version_mask(
+                                transport,
+                                &mut chain_version_mask_reg,
+                                chain,
+                                job.version_mask,
+                            ) {
+                                warn!(
+                                    chain,
+                                    ?err,
+                                    version_mask = format_args!("0x{:08X}", job.version_mask),
+                                    "am3-bb: 0xA4 version-mask control write failed — withholding dependent work"
+                                );
+                                continue;
+                            }
                             let frame_bytes = build_bm1362_serial_work_frame(&work, asic_job_id);
                             transport.try_send_raw(chain, &frame_bytes, asic_job_id, now)
                         }
@@ -7598,6 +7931,7 @@ fn run_started_mining_loop<U: ChainUart>(
                                 job_slot,
                                 DispatchedWork {
                                     work_generation: work.work_generation,
+                                    pool_target_difficulty: work.pool_target_difficulty,
                                     job_id: work.job_id.clone(),
                                     extranonce2: work.extranonce2.clone(),
                                     ntime: work.ntime,
@@ -7696,6 +8030,13 @@ fn run_started_mining_loop<U: ChainUart>(
                                     candidate.version_mask,
                                     nr.version_bits_raw,
                                 )?;
+                                if !am3_bb_is_pool_admissible_version(
+                                    candidate.version,
+                                    candidate.version_mask,
+                                    rv,
+                                ) {
+                                    return None;
+                                }
                                 let header = candidate.full_header(rv, nr.nonce);
                                 if validate_full_header(&header, &candidate.share_target) {
                                     Some((candidate.clone(), rv, header))
@@ -7792,6 +8133,7 @@ fn run_started_mining_loop<U: ChainUart>(
                     let achieved_difficulty = am3_bb_achieved_difficulty_from_header(&header);
                     let share = dcentrald_stratum::types::ValidShare {
                         work_generation: dw.work_generation,
+                        pool_target_difficulty: dw.pool_target_difficulty,
                         worker_name: worker_name.clone(),
                         job_id: dw.job_id.clone(),
                         extranonce2: dw.extranonce2.clone(),
@@ -7804,11 +8146,7 @@ fn run_started_mining_loop<U: ChainUart>(
                         version: rv,
                         achieved_difficulty,
                     };
-                    if share_tx.blocking_send(share).is_err() {
-                        warn!("am3-bb: Stratum share channel closed — exiting mining loop");
-                        return Ok(());
-                    }
-                    shares_submitted += 1;
+                    shares.stage(share)?;
                     info!(
                         chain = chain_idx,
                         job_id = %dw.job_id,
@@ -7816,7 +8154,7 @@ fn run_started_mining_loop<U: ChainUart>(
                         nonce = format_args!("0x{:08X}", nr.nonce),
                         version = format_args!("0x{:08X}", rv),
                         achieved_difficulty,
-                        "am3-bb: VALID SHARE submitted to pool"
+                        "am3-bb: VALID SHARE queued"
                     );
                 }
             } else {
@@ -7874,6 +8212,7 @@ fn run_started_mining_loop<U: ChainUart>(
                     let achieved_difficulty = am3_bb_achieved_difficulty_from_header(&header);
                     let share = dcentrald_stratum::types::ValidShare {
                         work_generation: dw.work_generation,
+                        pool_target_difficulty: dw.pool_target_difficulty,
                         worker_name: worker_name.clone(),
                         job_id: dw.job_id.clone(),
                         extranonce2: dw.extranonce2.clone(),
@@ -7883,11 +8222,7 @@ fn run_started_mining_loop<U: ChainUart>(
                         version: dw.version,
                         achieved_difficulty,
                     };
-                    if share_tx.blocking_send(share).is_err() {
-                        warn!("am3-bb: Stratum share channel closed - exiting mining loop");
-                        return Ok(());
-                    }
-                    shares_submitted += 1;
+                    shares.stage(share)?;
                     info!(
                         chain = chain_idx,
                         response_chain = nr.chain_id,
@@ -7895,10 +8230,14 @@ fn run_started_mining_loop<U: ChainUart>(
                         nonce = format_args!("0x{:08X}", nr.nonce),
                         version = format_args!("0x{:08X}", dw.version),
                         achieved_difficulty,
-                        "am3-bb: VALID asic86 SHARE submitted to pool"
+                        "am3-bb: VALID asic86 SHARE queued"
                     );
                 }
             }
+
+            // Router backpressure must leave thermal, watchdog and shutdown
+            // supervision free to run on the next mining turn.
+            shares.drain(&share_tx, shutdown)?;
 
             if last_heartbeat.elapsed() >= Duration::from_secs(15) {
                 let rx_counters = transport.bm1362_serial_rx_counters();
@@ -7923,7 +8262,9 @@ fn run_started_mining_loop<U: ChainUart>(
                     total_nonces,
                     non_job_frames,
                     assumed_job_response_frames,
-                    shares_submitted,
+                    shares_handed_to_router = shares.handed_to_router,
+                    shares_pending = shares.pending.len(),
+                    shares_retired = shares.retired,
                     dup_nonces,
                     bad_nonces,
                     target_miss_nonces,
@@ -9962,10 +10303,14 @@ mod tests {
             .split_once("    fn set_dspic(")
             .expect("AM3 run guard constructor boundary")
             .0;
-        assert!(
-            guard_new.find("am3_bb_prepare_board_cutoff_set(").unwrap()
-                < guard_new.find(".open_fan()").unwrap()
-        );
+        let cutoff = guard_new.find("am3_bb_prepare_board_cutoff_set(").unwrap();
+        let fan_open = guard_new.find(".open_fan_with_tach_slots()").unwrap();
+        let fan_write = guard_new.find(".set_speed_checked(safe_pwm)").unwrap();
+        assert!(cutoff < fan_open && fan_open < fan_write);
+        let hal = include_str!("../../dcentrald-hal/src/platform/beaglebone.rs");
+        let compatibility_open = hal.split_once("fn open_fan(&self)").unwrap().1
+            .split_once("fn open_gpio(").unwrap().0;
+        assert!(compatibility_open.contains("self.open_fan_with_tach_slots()?"));
 
         let blocking = production
             .split_once("fn run_am3_bb_blocking(")
@@ -10041,6 +10386,10 @@ mod tests {
             .find("watchdog_liveness.mark_progress()")
             .unwrap();
         assert!(thermal < fresh && fresh < fan && fan < progress);
+        let tach = mining_loop.find("fan_pid.supervise_runtime_motion(").unwrap();
+        let cut = mining_loop.find("board_cutoff, \"runtime-fan-motion-loss\"").unwrap();
+        let dispatch = mining_loop.find("job_rx.try_recv()").unwrap();
+        assert!(thermal < tach && tach < cut && cut < fresh && cut < dispatch);
 
         let stub_end = source[stub_start..]
             .find("//  Tests (host-safe")
@@ -10556,6 +10905,7 @@ mod tests {
         //              over frame[2..86] (the 84 bytes from 0x21)
         let work = dcentrald_stratum::share_pipeline::MiningWork {
             work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             midstates: vec![[0u8; 32]],
             merkle4: [0u8; 4],
             ntime: 0x1122_3344,
@@ -10631,6 +10981,7 @@ mod tests {
         }
         let work = dcentrald_stratum::share_pipeline::MiningWork {
             work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             midstates: vec![midstate],
             merkle4: [0u8; 4],
             ntime: 0x1122_3344,
@@ -10792,6 +11143,7 @@ mod tests {
         // uses + validate_full_header hashes.
         let dw = DispatchedWork {
             work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             job_id: "deadbeef".to_string(),
             extranonce2: "00000000".to_string(),
             ntime: 0x1122_3344,
@@ -10889,8 +11241,12 @@ mod tests {
     /// Records every PWM the PID writes so tests can assert the clamp + slew.
     struct RecordingFan {
         pwm_log: Mutex<Vec<u8>>,
-        rpm: u32,
-        tach: bool,
+        rpms: Mutex<[u32; 4]>,
+        partial_slots: Mutex<[bool; 4]>,
+        window: std::sync::atomic::AtomicU32,
+        frozen_window: AtomicBool,
+        tach: AtomicBool,
+        change_availability_on_read: AtomicBool,
     }
 
     impl FanAccess for RecordingFan {
@@ -10902,13 +11258,34 @@ mod tests {
             FanCommandReceipt::from_matching_readback(pwm, self.get_speed_pwm())
         }
         fn get_rpm(&self) -> u32 {
-            self.rpm
+            self.rpms.lock().unwrap().iter().sum::<u32>() / 4
+        }
+        fn get_per_fan_rpm(&self) -> Vec<(u8, u32)> {
+            self.rpms.lock().unwrap().iter().enumerate()
+                .map(|(slot, &rpm)| (slot as u8, rpm))
+                .collect()
         }
         fn get_speed_pwm(&self) -> u8 {
             self.pwm_log.lock().unwrap().last().copied().unwrap_or(0)
         }
         fn tach_available(&self) -> bool {
-            self.tach
+            self.tach.load(Ordering::SeqCst)
+        }
+    }
+
+    impl BeagleBoneFanAccess for RecordingFan {
+        fn observed_slot_rpms(&self) -> (u32, [Option<u32>; 4]) {
+            if self.change_availability_on_read.swap(false, Ordering::SeqCst) {
+                self.tach.fetch_xor(true, Ordering::SeqCst);
+            }
+            let all = self.tach.load(Ordering::SeqCst);
+            let slots = *self.partial_slots.lock().unwrap();
+            let rpms = *self.rpms.lock().unwrap();
+            if !self.frozen_window.load(Ordering::SeqCst) {
+                self.window.fetch_add(2, Ordering::SeqCst);
+            }
+            let measured = std::array::from_fn(|i| (all || slots[i]).then_some(rpms[i]));
+            (self.window.load(Ordering::SeqCst), measured)
         }
     }
 
@@ -10918,13 +11295,18 @@ mod tests {
     ) -> (Am3BbCappedFan, Arc<RecordingFan>) {
         let rec = Arc::new(RecordingFan {
             pwm_log: Mutex::new(Vec::new()),
-            rpm: 1260,
-            tach: true,
+            rpms: Mutex::new([1260; 4]),
+            partial_slots: Mutex::new([false; 4]),
+            window: std::sync::atomic::AtomicU32::new(0),
+            frozen_window: AtomicBool::new(false),
+            tach: AtomicBool::new(true),
+            change_availability_on_read: AtomicBool::new(false),
         });
         let fan = Am3BbCappedFan {
-            fan: rec.clone() as Arc<dyn FanAccess>,
+            fan: rec.clone() as Arc<dyn BeagleBoneFanAccess>,
             fan_min_pwm,
             fan_max_pwm,
+            ceiling_pwm: AM3_BB_FAN_HARD_CAP_PWM,
         };
         (fan, rec)
     }
@@ -10995,6 +11377,116 @@ mod tests {
         assert!(!missing_middle.fresh);
     }
 
+    #[tokio::test]
+    async fn retained_am3_bb_thermal_poll_preserves_chain_identity_in_devs() {
+        use dcentrald_api::cgminer::{handle_command_from_peer, CgMinerCommand};
+        use dcentrald_api::{build_minimal_app_state, ApiConfig, MinimalAppStateInputs};
+
+        // May 14 unit .79, complete runtime poll ending at line 588 in
+        // dcentos-am3bb-thermal-supervisor-accepted-79-20260514T0005Z.log.
+        let chain_zero = [
+            [0x07, 0x3C, 0x01, 0x27, 0x20, 0x00, 0x8B],
+            [0x07, 0x3C, 0x01, 0x26, 0x20, 0x00, 0x8A],
+            [0x07, 0x3C, 0x01, 0x2A, 0x60, 0x00, 0xCE],
+            [0x07, 0x3C, 0x01, 0x2C, 0x10, 0x00, 0x80],
+        ];
+        let chain_two = [
+            [0x07, 0x3C, 0x01, 0x25, 0xB0, 0x01, 0x19],
+            [0x07, 0x3C, 0x01, 0x26, 0x20, 0x00, 0x8A],
+            [0x07, 0x3C, 0x01, 0x29, 0x80, 0x00, 0xED],
+            [0x07, 0x3C, 0x01, 0x29, 0xC0, 0x01, 0x2D],
+        ];
+        // Reverse the poll order as an indexing control.
+        let snapshot = am3_bb_thermal_snapshot_from_readings(&[0x22, 0x20], |slot, addr| {
+            let frames = match (slot, addr) {
+                (0, 0x20) => &chain_zero,
+                (2, 0x22) => &chain_two,
+                _ => panic!("unexpected slot {slot} from dsPIC {addr:#x}"),
+            };
+            AM3_BB_LM75_SENSOR_ADDRS
+                .into_iter()
+                .zip(frames)
+                .filter_map(|(sensor, frame)| {
+                    am3_bb_decode_lm75_bridge_reply(frame).map(|temp| (sensor, temp))
+                })
+                .collect()
+        });
+        assert_eq!(snapshot.samples, 6);
+        assert_eq!(snapshot.covered_chains, 2);
+        assert!(snapshot.fresh);
+        assert_eq!(snapshot.max_temp_c, 44.0625);
+        assert_eq!(snapshot.chain_max_temp_c, [Some(44.0625), None, Some(41.5)]);
+
+        let mut miner = dcentrald_api::MinerState::empty(dcentrald_api::OperatingMode::Standard);
+        miner.chains = (0..3)
+            .map(|id| dcentrald_api::ChainState {
+                id,
+                chips: 0,
+                frequency_mhz: 0,
+                voltage_mv: 0,
+                temp_c: 74.0,
+                temp_source: Some("stale_fixture".into()),
+                hashrate_ghs: 0.0,
+                errors: 0,
+                status: "temperature_observed_population_unproven".into(),
+            })
+            .collect();
+        let (state_tx, state_rx) = watch::channel(miner);
+        let api = build_minimal_app_state(MinimalAppStateInputs {
+            api_config: ApiConfig::default(),
+            pool_url: String::new(),
+            pool_protocol: "sv1".into(),
+            mode: dcentrald_api::OperatingMode::Standard,
+            firmware_version: "test".into(),
+            fan_pwm: 30,
+            network_block: Default::default(),
+            profile_path: "test-profiles".into(),
+            control_board_label: "S19j Pro BeagleBone".into(),
+            chip_type_label: "BM1362".into(),
+            external_state_rx: Some(state_rx.clone()),
+        });
+        let request = CgMinerCommand {
+            command: "devs".into(),
+            parameter: None,
+        };
+        let peer = "192.0.2.20:4028".parse().unwrap();
+        state_tx
+            .send_modify(|state| am3_bb_publish_chain_temperatures(&mut state.chains, &snapshot));
+        let reply = handle_command_from_peer(&api, &request, peer).await;
+        assert_eq!(reply["DEVS"][0]["Temperature"], 44.0625);
+        assert_eq!(reply["DEVS"][1]["Temperature"], 0.0);
+        assert_eq!(reply["DEVS"][2]["Temperature"], 41.5);
+        assert_eq!(state_rx.borrow().chains[1].temp_source, None);
+        assert_eq!(
+            state_rx.borrow().chains[2].temp_source.as_deref(),
+            Some(dcentrald_api::ChainTempSource::BOARD_SENSOR)
+        );
+        let stale = Am3BbThermalSnapshot {
+            fresh: false,
+            ..snapshot
+        };
+        state_tx.send_modify(|state| am3_bb_publish_chain_temperatures(&mut state.chains, &stale));
+        assert!(state_rx
+            .borrow()
+            .chains
+            .iter()
+            .all(|chain| chain.temp_c == 0.0 && chain.temp_source.is_none()));
+
+        state_tx
+            .send_modify(|state| am3_bb_publish_chain_temperatures(&mut state.chains, &snapshot));
+        let terminal = Am3BbTerminalStatePublisher::new(state_tx);
+        terminal.begin_stopping();
+        assert!(state_rx
+            .borrow()
+            .chains
+            .iter()
+            .all(|chain| chain.temp_c == 0.0 && chain.temp_source.is_none()));
+        assert_eq!(
+            state_rx.borrow().chains[2].status,
+            "stopping_population_unproven"
+        );
+    }
+
     #[test]
     fn dangerous_incomplete_first_poll_cannot_be_hidden_by_cooler_retry() {
         let dangerous_incomplete = am3_bb_thermal_snapshot_from_chain_samples(&[4, 0, 4], 80.0);
@@ -11055,6 +11547,7 @@ mod tests {
                 covered_chains: 3,
                 expected_chains: 3,
                 max_temp_c: 80.0,
+                chain_max_temp_c: [None; 3],
                 fresh: true,
             },
             75.0,
@@ -11065,6 +11558,79 @@ mod tests {
             writes_after_init,
             "PID issued a fan write on a dangerous-temp sample — it must defer to cut-hash-first"
         );
+
+        for unavailable in [false, true] {
+            let (fan, rec) = recording_capped_fan(0, 30);
+            let mut pid = Am3BbFanPid::new(fan, 55).unwrap();
+            let before = rec.pwm_log.lock().unwrap().clone();
+            let cuts = std::cell::Cell::new(0);
+            let cut = || cuts.set(cuts.get() + 1);
+            // No observed cooling contract exists on a never-wired unit.
+            *rec.rpms.lock().unwrap() = [0; 4];
+            rec.tach.store(false, Ordering::SeqCst);
+            for _ in 0..4 {
+                pid.supervise_runtime_motion(cut).unwrap();
+            }
+            // Becoming available partway through a read does not turn a
+            // partial sample into a new required fan.
+            *rec.rpms.lock().unwrap() = [1200; 4];
+            rec.change_availability_on_read.store(true, Ordering::SeqCst);
+            pid.supervise_runtime_motion(cut).unwrap();
+            *rec.rpms.lock().unwrap() = [1200, 0, 1100, 0];
+            for _ in 0..4 {
+                pid.supervise_runtime_motion(cut).unwrap();
+            }
+            // A single miss recovers. A moving sibling cannot hide the later
+            // sustained stall or loss of this owner's established evidence.
+            rec.rpms.lock().unwrap()[0] = 0;
+            pid.supervise_runtime_motion(cut).unwrap();
+            rec.rpms.lock().unwrap()[0] = 1200;
+            pid.supervise_runtime_motion(cut).unwrap();
+            if unavailable {
+                rec.change_availability_on_read.store(true, Ordering::SeqCst);
+            } else {
+                rec.rpms.lock().unwrap()[0] = 0;
+            }
+            pid.supervise_runtime_motion(cut).unwrap();
+            pid.supervise_runtime_motion(cut).unwrap();
+            assert_eq!(cuts.get(), 0);
+            assert!(pid.supervise_runtime_motion(cut).is_err());
+            assert_eq!(cuts.get(), 1);
+            assert_eq!(*rec.pwm_log.lock().unwrap(), before);
+        }
+
+        // An unwired sibling keeps aggregate availability false throughout.
+        // Preserve its exclusion and still supervise each proven moving fan.
+        let (fan, rec) = recording_capped_fan(0, 30);
+        let mut pid = Am3BbFanPid::new(fan, 55).unwrap();
+        let before = rec.pwm_log.lock().unwrap().clone();
+        *rec.partial_slots.lock().unwrap() = [true, false, true, false];
+        rec.tach.store(false, Ordering::SeqCst);
+        *rec.rpms.lock().unwrap() = [1200, 0, 1100, 0];
+        for _ in 0..4 {
+            pid.supervise_runtime_motion(|| panic!("healthy wired channels")).unwrap();
+        }
+        rec.rpms.lock().unwrap()[0] = 0;
+        for _ in 0..2 {
+            pid.supervise_runtime_motion(|| panic!("cut before the third miss")).unwrap();
+        }
+        let cut = std::cell::Cell::new(false);
+        assert!(pid.supervise_runtime_motion(|| cut.set(true)).is_err());
+        assert!(cut.get());
+        assert_eq!(*rec.pwm_log.lock().unwrap(), before);
+
+        let (fan, rec) = recording_capped_fan(0, 30);
+        let mut pid = Am3BbFanPid::new(fan, 55).unwrap();
+        pid.supervise_runtime_motion(|| panic!("fresh fan motion")).unwrap();
+        let before = rec.pwm_log.lock().unwrap().clone();
+        rec.frozen_window.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            pid.supervise_runtime_motion(|| panic!("cut before the third stale window")).unwrap();
+        }
+        let cut = std::cell::Cell::new(false);
+        assert!(pid.supervise_runtime_motion(|| cut.set(true)).is_err());
+        assert!(cut.get(), "unchanged positive RPM from a stalled sampler cannot renew motion");
+        assert_eq!(*rec.pwm_log.lock().unwrap(), before);
     }
 
     /// INVARIANT #3: an EMPTY thermal sample must NOT drive the fan — the PID
@@ -11081,6 +11647,7 @@ mod tests {
                 covered_chains: 0,
                 expected_chains: 3,
                 max_temp_c: f32::NEG_INFINITY,
+                chain_max_temp_c: [None; 3],
                 fresh: false,
             },
             75.0,
@@ -11107,6 +11674,7 @@ mod tests {
                 covered_chains: 3,
                 expected_chains: 3,
                 max_temp_c: 68.0,
+                chain_max_temp_c: [None; 3],
                 fresh: false,
             },
             75.0,
@@ -11133,6 +11701,7 @@ mod tests {
                     covered_chains: 3,
                     expected_chains: 3,
                     max_temp_c: 45.0,
+                    chain_max_temp_c: [None; 3],
                     fresh: true,
                 },
                 75.0,
@@ -11155,6 +11724,7 @@ mod tests {
                     covered_chains: 3,
                     expected_chains: 3,
                     max_temp_c: 68.0,
+                    chain_max_temp_c: [None; 3],
                     fresh: true,
                 },
                 75.0,
@@ -11192,6 +11762,26 @@ mod tests {
         assert_eq!(written, AM3_BB_FAN_HARD_CAP_PWM);
         assert_eq!(*rec.pwm_log.lock().unwrap().last().unwrap(), 30);
         assert_eq!(fan.apply(0).unwrap(), AM3_BB_FAN_SAFE_FLOOR_PWM);
+    }
+
+    #[test]
+    fn standard_and_hacker_modes_allow_industrial_fan_ceiling_while_home_stays_capped_at_30() {
+        assert_eq!(am3_bb_mode_fan_ceiling_pwm("home"), AM3_BB_FAN_HARD_CAP_PWM);
+        assert_eq!(am3_bb_mode_fan_ceiling_pwm("quiet"), AM3_BB_FAN_HARD_CAP_PWM);
+        assert_eq!(am3_bb_mode_fan_ceiling_pwm("heating"), AM3_BB_FAN_HARD_CAP_PWM);
+        assert_eq!(am3_bb_mode_fan_ceiling_pwm("unknown_mode"), AM3_BB_FAN_HARD_CAP_PWM);
+        assert_eq!(am3_bb_mode_fan_ceiling_pwm(""), AM3_BB_FAN_HARD_CAP_PWM);
+        assert_eq!(
+            am3_bb_mode_fan_ceiling_pwm("standard"),
+            AM3_BB_FAN_INDUSTRIAL_CAP_PWM
+        );
+        assert_eq!(
+            am3_bb_mode_fan_ceiling_pwm("hacker"),
+            AM3_BB_FAN_INDUSTRIAL_CAP_PWM
+        );
+        assert_eq!(am3_bb_bound_pid_pwm_with_ceiling(10, 80, 30, 100), 30);
+        assert_eq!(am3_bb_bound_pid_pwm_with_ceiling(10, 80, 80, 100), 80);
+        assert_eq!(am3_bb_bound_pid_pwm_with_ceiling(10, 65, 80, 100), 65);
     }
 }
 

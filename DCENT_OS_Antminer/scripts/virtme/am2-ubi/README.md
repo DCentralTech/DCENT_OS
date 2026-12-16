@@ -101,3 +101,5 @@ The host-safe verifier is wired into the ordinary offline gate. The expensive
 Linux builder and privileged guest runner are intentionally not scheduled in
 ordinary CI; they require the pinned package cache, exact kernel, generated
 external module bundle, virtme/QEMU, and root-capable nandsim guest.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

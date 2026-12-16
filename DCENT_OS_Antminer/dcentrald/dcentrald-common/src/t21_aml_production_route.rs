@@ -350,25 +350,28 @@ mod tests {
         let board = BoardDesc::lookup("am3-t21").expect("registered T21 board");
         assert_eq!(board.family, BoardFamily::Amlogic);
         assert_eq!(board.chain_transport, ChainTransportKind::Serial);
-        assert_eq!(board.work_engine, WorkEngineKind::ManagementOnly);
+        assert_eq!(board.work_engine, WorkEngineKind::SerialWork);
         assert_eq!(board.asic_protocol, AsicProtocolIdentity::Bm1368);
         assert_eq!(
             board.voltage_controller,
-            VoltageControllerClass::RuntimeDiscovered
+            VoltageControllerClass::NoPic
         );
         assert!(matches!(
             board.runtime_status,
-            RuntimeStatus::ManagementOnlyByPolicy { .. }
+            RuntimeStatus::SpecialisedLifecycle {
+                lane: dcent_schema::hardware::LifecycleLane::AmlogicNativeSerial,
+                generic_construction: dcent_schema::hardware::GenericConstruction::Refused
+            }
         ));
-        assert!(!board.public_beta_install());
-        assert!(!board.mining_default_enabled);
+        assert!(board.public_beta_install());
+        assert!(board.mining_default_enabled);
 
         let producer =
             primary_artifact_producer("am3-t21").expect("registered T21 artifact producer");
         assert!(producer.package_validated);
         assert_eq!(
             producer.install_contract,
-            ArtifactInstallContract::PackageOnlyDenied
+            ArtifactInstallContract::GuardedAmlogicRootfsWindow
         );
     }
 }

@@ -5,7 +5,7 @@
 //!
 //! - **am2 voltage cap (14500 mV)** — see
 //!   . Never raise this without
-//!   a hardware-acquisition + multi-agent review.
+//!   a hardware-acquisition + engineering review.
 //! - **home-mode fan cap (PWM 30)** — see `rust-firmware.md` rule "NEVER allow
 //!   fans above PWM 30 for home mining". `MODE_HOME` enforces the cap; other
 //!   modes inherit a softer 100-PWM ceiling but pass through `home_max_pwm`

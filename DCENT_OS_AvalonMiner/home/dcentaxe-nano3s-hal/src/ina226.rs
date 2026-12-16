@@ -159,6 +159,19 @@ pub fn read_sample(
     })
 }
 
+/// Read + verify identity + decode one INA226 telemetry sample over any [`crate::i2c::I2cBus`].
+pub fn read_sample_over_i2c<B: crate::i2c::I2cBus>(
+    bus: &mut B,
+    addr: u8,
+    scale: &Ina226Scale,
+) -> Result<Ina226Sample, crate::HalError> {
+    read_sample(
+        |reg| bus.read_reg_u16_be(addr, reg).map_err(|e| e.to_string()),
+        scale,
+    )
+    .map_err(crate::HalError::SensorFault)
+}
+
 /// Configuration register builder (datasheet Table 11 field packing).
 ///
 /// Kept minimal and explicit: averaging mode, bus/shunt conversion times,

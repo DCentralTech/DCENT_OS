@@ -169,7 +169,7 @@ impl DspicFrame {
     ///
     /// DESK EVIDENCE (UB-09, 2026-08-01/02): ePIC's GPL, unstripped
     /// `pic_driver.ko` emits the checksum as this BE16 pair; four independent
-    /// agents regenerated our held captures `55 AA 04 07 00 0B` (RESET, empty
+    /// analysis regenerated our held captures `55 AA 04 07 00 0B` (RESET, empty
     /// payload) and `55 AA 05 15 01 00 1B` (ENABLE, payload `[0x01]`)
     /// byte-for-byte from that rule. While `sum <= 0xFF` this encoder is
     /// byte-identical to [`encode_framed_sum`](Self::encode_framed_sum) called

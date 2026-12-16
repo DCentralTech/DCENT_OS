@@ -42,6 +42,7 @@ use dcentrald_asic::drivers::ChipDriver;
 use dcentrald_stratum::types::JobTemplate;
 use dcentrald_stratum::work::{compute_midstate_from_prefix, difficulty_to_target, WorkBuilder};
 use s17_wire::{work_queue_has_complete_frame_space, ChainIo, WorkLedger};
+use std::time::Duration;
 
 /// Genesis merkle root (internal byte order), public mainnet block 0.
 const GENESIS_MERKLE: [u8; 32] = [
@@ -99,6 +100,7 @@ fn genesis_work() -> dcentrald_stratum::work::MiningWork {
     let prefix = genesis_header_prefix();
     dcentrald_stratum::work::MiningWork {
         work_generation: dcentrald_stratum::work_domain::WorkGeneration { session: 1, job: 1 },
+        pool_target_difficulty: 1.0,
         midstates: vec![compute_midstate_from_prefix(&prefix)],
         merkle4: GENESIS_MERKLE[28..].try_into().unwrap(),
         ntime: GENESIS_NTIME,
@@ -118,6 +120,7 @@ fn genesis_work() -> dcentrald_stratum::work::MiningWork {
 struct ReplayChain {
     writes: Vec<[u32; 36]>,
     replies: std::collections::VecDeque<[u8; 8]>,
+    nonces: std::collections::VecDeque<[u32; 2]>,
     full: bool,
     fail_write: bool,
     flushed: u32,
@@ -143,11 +146,12 @@ impl ChainIo for ReplayChain {
         Ok(())
     }
     fn nonce(&mut self) -> Option<[u32; 2]> {
-        None
+        self.nonces.pop_front()
     }
     fn flush_work(&mut self) {
         self.flushed += 1;
         self.replies.clear();
+        self.nonces.clear();
     }
 }
 
@@ -155,6 +159,97 @@ impl ChainIo for ReplayChain {
 /// `nonce` (the FPGA delivers `[nonce, hw_work_id << 8]`).
 fn rx_words(nonce: u32, slot: usize, midstate: u8) -> [u32; 2] {
     [nonce, (((slot as u32) << 2) | u32::from(midstate)) << 8]
+}
+
+#[test]
+fn full_share_queue_holds_one_validated_share_before_popping_the_next_reply() {
+    let mut chain = ReplayChain::default();
+    let mut ledger = WorkLedger::new();
+    let (shares, mut routed) = tokio::sync::mpsc::channel(1);
+    for (slot, name) in ["queued", "deferred", "on-chain"].into_iter().enumerate() {
+        let mut work = genesis_work();
+        work.job_id = name.into();
+        work.work_generation.job += slot as u64;
+        assert!(ledger.dispatch(&mut chain, work).unwrap());
+        chain.nonces.push_back(rx_words(GENESIS_NONCE, slot, 0));
+    }
+
+    let pending = ledger
+        .poll_shares(&mut chain, "tester.s17", &shares)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.job_id, "deferred");
+    assert_eq!(pending.worker_name, "tester.s17");
+    assert_eq!(pending.nonce, "7c2bac1d");
+    assert_eq!(
+        pending.work_generation.job,
+        genesis_work().work_generation.job + 1,
+    );
+    assert_eq!(chain.nonces.len(), 1);
+    assert_eq!(ledger.valid_tickets(), 2);
+    assert_eq!(routed.try_recv().unwrap().job_id, "queued");
+
+    shares.try_reserve().unwrap().send(pending);
+    assert_eq!(routed.try_recv().unwrap().job_id, "deferred");
+    assert!(ledger
+        .poll_shares(&mut chain, "tester.s17", &shares)
+        .unwrap()
+        .is_none());
+    assert_eq!(routed.try_recv().unwrap().job_id, "on-chain");
+    assert!(routed.try_recv().is_err());
+    assert_eq!(ledger.valid_tickets(), 3);
+}
+
+#[test]
+fn closed_share_queue_still_reports_lost_router_ownership() {
+    let mut chain = ReplayChain::default();
+    let mut ledger = WorkLedger::new();
+    let (shares, routed) = tokio::sync::mpsc::channel(1);
+    drop(routed);
+    ledger.dispatch(&mut chain, genesis_work()).unwrap();
+    chain.nonces.push_back(rx_words(GENESIS_NONCE, 0, 0));
+    let error = ledger
+        .poll_shares(&mut chain, "tester.s17", &shares)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "S17 share queue unavailable");
+}
+
+#[test]
+fn paused_rx_time_does_not_spend_the_ticket_budget_or_renew_a_real_ticket() {
+    let mut chain = ReplayChain::default();
+    let mut ledger = WorkLedger::new();
+    let full_interval = Duration::from_secs(80);
+    ledger.record_ticket_poll_pause(full_interval);
+    ledger.dispatch(&mut chain, genesis_work()).unwrap();
+    let started = ledger.first_dispatch.unwrap();
+    assert_eq!(
+        ledger.polled_time_since_ticket(started),
+        Some(Duration::ZERO)
+    );
+
+    ledger.record_ticket_poll_pause(full_interval);
+    ledger.record_ticket_poll_pause(Duration::from_secs(1));
+    for second in [59, 60] {
+        assert_eq!(
+            ledger.polled_time_since_ticket(started + Duration::from_secs(81 + second)),
+            Some(Duration::from_secs(second)),
+        );
+    }
+
+    assert!(ledger
+        .validate(rx_words(GENESIS_NONCE, 0, 0), "tester.s17")
+        .unwrap()
+        .is_some());
+    let observed = ledger.last_ticket.unwrap();
+    ledger.record_ticket_poll_pause(full_interval);
+    assert_eq!(ledger.ticket_window.front(), Some(&observed));
+    assert_eq!(
+        ledger.polled_time_since_ticket(observed + Duration::from_secs(82)),
+        Some(Duration::from_secs(2)),
+    );
+    ledger.reset_ticket_liveness();
+    assert_eq!(ledger.polled_time_since_ticket(observed), None);
+    assert_eq!(ledger.valid_tickets(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +346,9 @@ fn work_tx_frame_layout_matches_the_four_midstate_fabric_abi() {
 fn bm1397_driver_ctrl_and_ticket_mask_match_what_the_runtime_writes() {
     let driver = Bm1397Driver::new();
     // s17_native_runtime initialize() writes driver.ctrl_reg_value() and
-    // driver.ticket_mask(256); pin them so a driver change is caught here.
+    // driver.ticket_mask(s17_ticket_difficulty()) — since FIX-M01 the
+    // difficulty resolves through the adaptive policy and defaults to 256,
+    // so the encoder pin below stays the default-difficulty contract.
     assert_eq!(driver.ctrl_reg_value(), 0x1C);
     assert_ne!(driver.ticket_mask(256), 0);
     assert_eq!(driver.chip_id(), 0x1397);
@@ -308,6 +405,54 @@ fn positive_work_nonce_share_replay_is_independently_oracle_verified() {
     // display 000000000019d668… <= pdiff1/256), so the measured-hashrate
     // counter must have counted exactly it.
     assert_eq!(ledger.valid_tickets(), 1);
+}
+
+#[test]
+fn nonce_aliases_for_the_same_header_count_once_per_dispatched_work() {
+    let mut chain = ReplayChain::default();
+    let mut ledger = WorkLedger::new();
+    assert!(ledger.dispatch(&mut chain, genesis_work()).unwrap());
+
+    // All four physical slots carry the same unrolled midstate.
+    let words = &chain.writes[0];
+    assert!(words[4..]
+        .chunks_exact(8)
+        .all(|midstate| midstate == &words[4..12]));
+    let shares: Vec<_> = (0..4)
+        .filter_map(|midstate| {
+            ledger
+                .validate(rx_words(GENESIS_NONCE, 0, midstate), "tester.s17")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!((shares.len(), ledger.valid_tickets()), (1, 1));
+    assert_eq!(shares[0].nonce, "7c2bac1d");
+    assert_eq!(shares[0].version, 1);
+
+    // The hardware ID can be reused by a later dispatch. The identical
+    // nonce and header then belong to that new pool job and work generation.
+    ledger.next = 0;
+    let mut next = genesis_work();
+    next.job_id = "another-pool-job".into();
+    next.work_generation.job += 1;
+    assert!(ledger.dispatch(&mut chain, next.clone()).unwrap());
+    let share = ledger
+        .validate(rx_words(GENESIS_NONCE, 0, 3), "tester.s17")
+        .unwrap()
+        .expect("the new dispatch owns its own version and nonce");
+    assert_eq!(share.job_id, next.job_id);
+    assert_eq!(share.work_generation, next.work_generation);
+    assert_eq!(ledger.valid_tickets(), 2);
+    assert!(ledger
+        .validate(rx_words(GENESIS_NONCE, 0, 0), "tester.s17")
+        .unwrap()
+        .is_none());
+    ledger.invalidate();
+    assert!(ledger
+        .validate(rx_words(GENESIS_NONCE, 0, 1), "tester.s17")
+        .unwrap()
+        .is_none());
+    assert_eq!(ledger.valid_tickets(), 2);
 }
 
 #[test]
@@ -530,3 +675,6 @@ fn fifo_backpressure_requires_a_complete_frame_before_any_write() {
     assert_eq!(ledger.next, 0);
     assert!(chain.writes.is_empty());
 }
+
+#[path = "../src/b2_bm1397_ledger_tests.rs"]
+mod b2_bm1397_ledger_tests;

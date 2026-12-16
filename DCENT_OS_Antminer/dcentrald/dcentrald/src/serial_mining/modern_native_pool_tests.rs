@@ -123,6 +123,8 @@ async fn independent_native_population(target: &'static str, chip_id: u16, count
 
 // The initializer and admission are supplied by each exact owner test; only
 // the independent pool/serialized work oracle is shared between native routes.
+// Both callers use tagged multi-UART AM3/S19k routes. AM2's distinct test keeps
+// its complete untagged broadcast oracle in am2_native_pool_tests.rs.
 async fn independent_retained_transport_pool(
     target: &'static str,
     count: u8,
@@ -162,6 +164,7 @@ async fn independent_retained_transport_pool(
         let entry = WorkEntry {
             generation: 1,
             work_generation: work.work_generation,
+            pool_target_difficulty: work.pool_target_difficulty,
             job_id: work.job_id.clone(),
             extranonce2: work.extranonce2.clone(),
             ntime: work.ntime,
@@ -216,6 +219,7 @@ async fn independent_retained_transport_pool(
                     share_tx
                         .send(dcentrald_stratum::types::ValidShare {
                             work_generation: entry.work_generation,
+                            pool_target_difficulty: entry.pool_target_difficulty,
                             worker_name: worker.clone(),
                             job_id: entry.job_id.clone(),
                             extranonce2: entry.extranonce2.clone(),
@@ -242,10 +246,22 @@ async fn independent_retained_transport_pool(
         let _fenced = terminal.revoke();
         assert!(transport.send_work_with_receipt(&bytes).error.is_some());
         assert!(transport.read_nonce_response().is_err());
-        for peer in peers {
+        assert_eq!(peers.len(), ROUTES.len());
+        for ((slot, _), peer) in ROUTES.iter().zip(peers) {
             let wire = peer.wire.lock().unwrap();
             assert_eq!(wire.works.len(), 1);
-            assert_eq!(&wire.works[0][..84], bytes);
+            let mut expected = literal.clone();
+            // Independent fixed starting-nonce bytes at body[4..8], after
+            // command/length/job-id/midstate-count. Do not reuse the producer's
+            // retagger to compute its own expected output.
+            let tag = match *slot {
+                0 => [0, 0, 0, 0],
+                1 => [0, 0, 0, 1],
+                2 => [0, 0, 0, 2],
+                _ => panic!("unexpected retained test route slot {slot}"),
+            };
+            expected[4..8].copy_from_slice(&tag);
+            assert_eq!(&wire.works[0][..84], expected.as_slice());
         }
     };
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -307,3 +323,80 @@ native_beta_pool_test!(
     0x1370,
     91
 );
+
+#[test]
+fn serial_job_mask_change_orders_register_and_work() {
+    let queue: Mutex<VecDeque<SerialQueuedTx>> = Mutex::new(VecDeque::new());
+    let mut applied: Option<u32> = None;
+
+    // Seed stale queued work + a PLL control frame before mask transition.
+    {
+        let mut q = queue.lock().unwrap();
+        q.push_back(SerialQueuedTx::control(serial_night_pll_queue_frame(0x40A8_0265)));
+        q.push_back(SerialQueuedTx::control(vec![0x21, 0x56, 0x00, 0x01]));
+    }
+
+    // Full-header BM1368 (S21): sparse mask 0x2000 -> 0x9000_0001 (4x quad writes),
+    // stale 0x21 work frame drained while PLL control survives.
+    let reg = serial_enqueue_version_mask_transition(
+        &queue,
+        &mut applied,
+        0x1368,
+        false,
+        false,
+        0x0000_2000,
+    );
+    assert_eq!(reg, Some(0x9000_0001));
+    assert_eq!(applied, Some(0x9000_0001));
+    {
+        let q = queue.lock().unwrap();
+        assert_eq!(q.len(), 1 + 4, "1 PLL control + 4 BM1368 0xA4 writes, stale work dropped");
+        assert_eq!(serial_decode_night_pll_queue_frame(&q[0].frame), Some(0x40A8_0265));
+        for item in q.iter().skip(1) {
+            assert_eq!(serial_decode_version_mask_queue_frame(&item.frame), Some(0x9000_0001));
+        }
+    }
+
+    // Transition to zero mask -> 0x9000_0000.
+    assert_eq!(
+        serial_enqueue_version_mask_transition(&queue, &mut applied, 0x1368, false, false, 0),
+        Some(0x9000_0000)
+    );
+    // Idempotent repeat emits nothing.
+    assert_eq!(
+        serial_enqueue_version_mask_transition(&queue, &mut applied, 0x1368, false, false, 0),
+        None
+    );
+
+    // Packed S19k BM1366 Track-1 passthrough route MUST emit ZERO 0xA4 traffic.
+    let s19k_queue: Mutex<VecDeque<SerialQueuedTx>> = Mutex::new(VecDeque::new());
+    let mut s19k_applied: Option<u32> = None;
+    assert_eq!(
+        serial_enqueue_version_mask_transition(
+            &s19k_queue,
+            &mut s19k_applied,
+            0x1366,
+            true,
+            false,
+            0x1FFF_E000,
+        ),
+        None
+    );
+    assert!(s19k_queue.lock().unwrap().is_empty());
+
+    // Native S19k BM1366 (!passthrough) MUST enqueue dynamic 0xA4 transitions.
+    let native_s19k_queue: Mutex<VecDeque<SerialQueuedTx>> = Mutex::new(VecDeque::new());
+    let mut native_s19k_applied: Option<u32> = None;
+    assert_eq!(
+        serial_enqueue_version_mask_transition(
+            &native_s19k_queue,
+            &mut native_s19k_applied,
+            0x1366,
+            false,
+            false,
+            0x1FFF_E000,
+        ),
+        Some(0x9000_FFFF)
+    );
+    assert_eq!(native_s19k_queue.lock().unwrap().len(), 3);
+}

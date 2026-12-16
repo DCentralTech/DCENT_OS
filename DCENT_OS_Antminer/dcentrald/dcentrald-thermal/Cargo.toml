@@ -18,6 +18,9 @@ serde.workspace = true
 [dev-dependencies]
 # Property testing for the load-bearing home-mining fan-PWM cap (controller.rs).
 proptest = { workspace = true }
+# Round-5 lane L-O: [thermal.hydro] additive-key migration matrix pins in
+# hydro_config.rs (same locked workspace crate dcentrald-hal already uses).
+toml = { workspace = true }
 
 [features]
 # Hardware environment overrides; excluded from signed Beta/Stable builds.

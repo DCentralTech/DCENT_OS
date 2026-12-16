@@ -1,1 +1,3 @@
-hardware-enabled
+boot-safeoff
+daemon-hardware
+ota-storage

@@ -1,6 +1,6 @@
 {
 "schema": "dcent-vnish-thermal-matrix-v1",
-"source_csv": "",
+"source_csv": "vendor-inputs/research/re-armada-2026-04-25/_thermal-matrix.csv",
 "source_matrix_doc": "",
 "roster_scope": "VNish 1.2.7 firmware model JSONs (hwscan --gen-model-info), 18 images x 77 models; THIRD-PARTY TRANSCRIPTION of Bitmain data by VNish; NOT a complete Bitmain roster; never outranks a DCENT live measurement",
 "firmware_images": ["l7-xil-1.2.7", "l9-aml-1.2.7", "l9-cv-1.2.7", "s19-xil-1.2.7", "s19jpro-aml-1.2.7", "s19jpro-bb-1.2.7", "s19jpro-cv-1.2.7", "s19jpro-xil-1.2.7", "s19kpro-aml-1.2.7", "s19kpro-cv-1.2.7", "s19kpro-xil-1.2.7", "s19xp-aml-1.2.7", "s21-aml-1.2.7", "s21plus-aml-1.2.7", "s21pro-aml-1.2.7", "s21xp-aml-1.2.7", "t19-xil-1.2.7", "t21-aml-1.2.7"],

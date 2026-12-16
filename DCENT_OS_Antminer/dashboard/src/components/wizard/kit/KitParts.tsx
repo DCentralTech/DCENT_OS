@@ -181,6 +181,7 @@ interface RebootOverlayProps {
   phase: RebootPhase;
   reconnectAttempts: number;
   modeLabel: string;
+  completionMessage?: string;
   /** Honest "what to finish next" rows, already computed by the shell. */
   todo?: string[];
 }
@@ -196,6 +197,7 @@ export function RebootReconnectOverlay({
   phase,
   reconnectAttempts,
   modeLabel,
+  completionMessage,
   todo,
 }: RebootOverlayProps) {
   const activeIdx = Math.max(0, REBOOT_PHASES.findIndex(p => p.id === phase));
@@ -213,6 +215,7 @@ export function RebootReconnectOverlay({
           about a minute. This page returns to the dashboard automatically once
           telemetry is back.
         </p>
+        {completionMessage && <p role="status">{completionMessage}</p>}
         <ol className="wiz-reboot-steps">
           {REBOOT_PHASES.map((p, i) => (
             <li key={p.id} className={i < activeIdx ? 'done' : i === activeIdx ? 'now' : 'pending'}>

@@ -41,6 +41,10 @@ build_one() {
         ESP_IDF_SDKCONFIG_DEFAULTS="$sdkconfig_defaults" \
         cargo build --locked --release -p dcentaxe --no-default-features --features "$feature"
 
+    if [ "$4" = "compile-only" ]; then
+        printf '%s\n' "DS4432U: $board_target compile-only"
+        return
+    fi
     printf '%s\n' "==> Packaging $board_target"
     TARGET_DIR="$release_dir" \
         BOARD_TARGET="$board_target" \
@@ -51,9 +55,12 @@ build_one() {
 
 build_scope() {
     scope=$1
+    eligible=$("$PYTHON" "$TARGET_MATRIX_TOOL" list --scope "$scope" --package-eligible --format lines)
     "$PYTHON" "$TARGET_MATRIX_TOOL" list --scope "$scope" --format tsv |
         while IFS="$(printf '\t')" read -r feature board_target _device_model flash_layout _package_policy; do
-            build_one "$feature" "$board_target" "$flash_layout"
+            action=compile-only
+            if printf '%s\n' "$eligible" | grep -Fxq "$board_target"; then action=package; fi
+            build_one "$feature" "$board_target" "$flash_layout" "$action"
         done
 }
 

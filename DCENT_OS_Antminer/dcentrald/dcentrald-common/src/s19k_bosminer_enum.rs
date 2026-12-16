@@ -1,6 +1,6 @@
 //! `a lab unit` bosminer enum fault — live `read_register(reg=0x0)` contract.
 //!
-//! Does not open UART. Pins what Braiins *expected* vs what it *got* on
+//! Does not open UART. Pins the expected and observed Braiins enumeration on
 //! this SKU so 8/77 is not confused with parser silence or a 3M FastUART miss.
 
 /// BHB56902 / S19k AML chip count Braiins demands on `a lab unit`.

@@ -1,19 +1,28 @@
 //! BM1362 silicon characterization table.
 //!
-//! 21 discrete steps from `-16` to `+4`. Source: live `cgminer-API profiles`
-//! capture from LUXminer 2026.4.3.192353 on Antminer S19j Pro at 203.0.113.79
-//! (BHB42601 hashboard, 126 chips/board, 3 boards). Reference document:
-//! .
+//! 21 discrete steps from `-16` to `+4`. Source: verbatim `cgminer-API profiles`
+//! target table captured from LUXminer 2026.4.3.192353 on Antminer S19j Pro at
+//! 203.0.113.79 (BHB42601 hashboard, 126 chips/board, 3 boards). Reference
+//! document: .
 //!
-//! Cadence proven from the 12 live-confirmed rows: each step is exactly
+//! Provenance note (WP-38): the `wall_watts` and `hashrate_ths` columns in the
+//! captured LuxOS table are **LuxOS expected wall power** and **expected nameplate
+//! hashrate** (`K-autotuner-profiles.md` lines 207–208), NOT first-party DCENT_OS
+//! wall-meter measurements. Rows `-16..=-5` and `0` are verbatim vendor-observed
+//! targets (`EvidenceClass::VendorObserved`); rows `-4..=-1` and `+1..=+4` are
+//! linear extrapolations (`EvidenceClass::ModeledReconstructed`).
+//!
+//! Cadence across the 12 verbatim vendor-observed rows: each step is exactly
 //! +25 MHz. Voltage clamps at 11.880 V for the four lowest steps (silicon
-//! voltage floor), then climbs +0.150 V per step. Wall watts +~150 W per
-//! step, hashrate +~4.9 TH/s per step. The same linear cadence extrapolates
-//! cleanly through Step 0 (live-confirmed at 545 MHz / 13.800 V / 3126 W /
-//! 105.8 TH/s) to land Step +4 at 645 MHz / 14.400 V.
+//! voltage floor), then climbs +0.150 V per step. Expected wall watts rise
+//! ~150 W per step and expected hashrate rises ~4.9 TH/s per step. Linear
+//! extrapolation bridges Step `-5` through Step `0` (545 MHz / 13.800 V /
+//! 3126 W expected / 105.8 TH/s expected) to Step `+4` at 645 MHz / 14.400 V.
 //!
-//! Efficiency sweet spot: Step -9 (320 MHz / 12.45 V) at **27.60 J/TH** â€”
-//! 6.6% better than the nameplate `default` profile (29.55 J/TH).
+//! Lowest ratio in the captured vendor profile table: Step -9 (320 MHz / 12.45 V)
+//! computes to **27.60 J/TH** (1714 W / 62.1 TH/s) — 6.6% below the vendor
+//! `default` profile arithmetic (29.55 J/TH). This is vendor-table arithmetic,
+//! not a DCENT_OS wall-meter measurement.
 
 use crate::{Profile, ProfileSource, SiliconTable};
 use serde::{Deserialize, Serialize};
@@ -202,9 +211,10 @@ pub const BM1362_TABLE: SiliconTable = SiliconTable {
     live_status: crate::ChipStatus::LiveConfirmed,
 };
 
-/// Open-core voltage required to start all 514 cores per chip during
-/// chip enumeration. Held during the open-core sweep; chain steps down to
-/// the configured operating voltage immediately after.
+/// Open-core voltage required to start all 514 small cores per chip
+/// (stock `asic_small_core_num`) during chip enumeration. Held during the
+/// open-core sweep; chain steps down to the configured operating voltage
+/// immediately after.
 ///
 /// Source: live LUXminer log `Ramping board voltage hashboard_id=N voltage=14.92`
 /// on cold boot, separate from the steady-state target voltage of 13.800 V.
@@ -262,33 +272,65 @@ pub mod chip {
     /// prefix protocol.
     pub const MISC_CTRL_REG_FULL: u32 = 0x00C1_00B0;
 
-    /// Cores per BM1362 die (small "cores", "big cores", "small-cores").
-    /// **Reconciliation note (W11.5)**: dev-kit hardware catalog and
-    /// porting plan §10 list **65 cores/die, 514 small-cores/core**.
-    /// `dcentrald-asic::drivers::bm1362::BM1362_BIG_CORES = 4` (live-
-    /// probed on .139 from bosminer crate `bosminer_am2_s17`) is the
-    /// number of FPGA-visible *big cores* per die — distinct from the
-    /// die-internal core count. Both numbers are real and apply at
-    /// different layers:
-    ///   - 4 big cores: FPGA-visible cores per die (hashrate
-    ///     accounting on the chain side).
-    ///   - 65 cores/die × 514 small-cores/core: die-internal SHA-256
-    ///     compute units (silicon characterization, not visible
-    ///     through the wire protocol).
+    /// Big (hashing) cores per BM1362 die — **65**, first-party stock
+    /// `topol.conf` `asic_core_num`.
     ///
-    /// Reference: `dev-kit hardware-catalog §10 line 49` and
-    /// `MASTER_DOCS/S19J_PRO_PORTING_PLAN.md` line 49.
-    pub const CORES_PER_DIE: u16 = 65;
+    /// **2026-10-12 re-derivation (E15 stock evidence, lane
+    /// `prod-ready/bm1362-cores-20261012`)**: the W11.5 reconciliation note
+    /// that read the dev-kit catalog's "65 cores/die, 514 small-cores/core"
+    /// as 65 × 514 = 33,410 small cores per die was a mis-parse of the same
+    /// stock schema. The stock fields are three separate per-CHIP totals:
+    /// `asic_core_num: 65` (big cores), `asic_small_core_num: 514` (small
+    /// cores per chip), `core_small_core_num: 8` (small cores per big core);
+    /// 65 × 8 = 520 ≈ 514 — Bitmain's own accounting subtracts a small
+    /// constant, so the JSON totals are authoritative-but-off-by-a-few and
+    /// are NEVER recomputed from each other (E15 nonce doc §3). Family
+    /// context: BM1366 112/894/8, BM1368 80/1276/16, BM1370 128/2040/16 —
+    /// 65 fits the family pattern; the retired "4 big cores" was the
+    /// extreme outlier. Independent in-house corroboration: the factory jig
+    /// skips non-hashing cores `0x25/0x26/0x27` for BM1362
+    /// ([`DUMMY_CORE_INDICES`]) — core indices 37..39 cannot exist in a
+    /// 4-big-core chip.
+    ///
+    /// The "4 big cores (live-probed on .139)" claim traced to the
+    /// ChipAddress readback byte `0x03`, which is NOT `core_count - 1`
+    /// (65 − 1 = 0x40): see
+    /// `dcentrald-asic::bm1362::assigned_address::
+    /// BM1362_CORE_COUNT_ENCODING` for the reinterpretation (a wire
+    /// discrimination invariant, not a core census).
+    ///
+    /// Source:
+    /// s19j-pro-merge-20221226/…/components/minerfs.image.gz.tree/etc/
+    /// topol.conf` (sha256
+    /// `61a6404ba73cbd81a178656f3677ecd111283984c8ce88d46e83614396d0ffe8`,
+    /// both zynq7007 records byte-identical) —
+    ///
+    /// 2026-10-11-e15-stock-topol-registry-crosscheck-re.md` §3 +
+    ///
+    /// 2026-10-11-e15-bm1362-stock-nonce-decode-re.md` §2/§5.1. Cross-pinned
+    /// against [`crate::s19_family_stock_topol::BM1362_BIG_CORES`] (test
+    /// below).
+    pub const CORES_PER_DIE: u16 = crate::s19_family_stock_topol::BM1362_BIG_CORES as u16;
 
-    /// Small-cores per "core" inside a BM1362 die. Per dev-kit porting
-    /// plan: `65 cores/die, 514 small-cores/core`. Total small-cores per
-    /// die = `CORES_PER_DIE * SMALL_CORES_PER_CORE` = 33,410.
-    pub const SMALL_CORES_PER_CORE: u16 = 514;
+    /// Small cores per BM1362 **chip** (die total) — **514**, first-party
+    /// stock `asic_small_core_num` (same topol.conf / evidence as
+    /// [`CORES_PER_DIE`]). NOT a per-core figure: the per-big-core count is
+    /// [`SMALL_CORES_PER_CORE`] = 8, and 65 × 8 = 520 ≈ 514 (stock's own
+    /// rounding; never recompute).
+    pub const SMALL_CORES_PER_DIE: u16 =
+        crate::s19_family_stock_topol::BM1362_SMALL_CORES as u16;
 
-    /// FPGA-visible big cores per die (live-probed on .139). Held here
-    /// for cross-reference; consumers should also look at
-    /// `dcentrald_asic::drivers::bm1362::BM1362_BIG_CORES`.
-    pub const FPGA_VISIBLE_BIG_CORES: u32 = 4;
+    /// Small cores per big core inside a BM1362 die — **8**, first-party
+    /// stock `core_small_core_num` (same topol.conf / evidence as
+    /// [`CORES_PER_DIE`]). The W11.5 value `514` here was the mis-parse —
+    /// 514 is the per-chip total ([`SMALL_CORES_PER_DIE`]).
+    ///
+    /// This constant also pins the serial nonce RESULT-byte small-core
+    /// lane width: 8 small cores = 3 bits (`result & 0x07`), with bit 3 of
+    /// the low nibble a separate, not-yet-live-captured field (E15 nonce
+    /// doc §5.2; the decode fix lives in `dcentrald-asic::
+    /// bm1362::uart_transport`).
+    pub const SMALL_CORES_PER_CORE: u16 = 8;
 
     /// Hashboard chips per chain (live-pinned on .139 / .133).
     /// 126 × stride 2 = 252 < 256 ✓.
@@ -1499,16 +1541,33 @@ mod tests {
     }
 
     #[test]
-    fn cores_geometry_documents_both_die_internal_and_fpga_visible() {
-        // Pin: dev-kit says 65 cores/die × 514 small-cores/core. The
-        // FPGA-visible big-core count from the live driver is 4. Both
-        // numbers are real and live at different layers — see the
-        // module doc-comment for reconciliation.
+    fn cores_geometry_pins_the_stock_census() {
+        // Pin (E15 stock evidence, 2026-10-12): first-party S19j Pro
+        // topol.conf declares 65 big / 514 small / 8-per-core per CHIP —
+        // the W11.5 "65 × 514 = 33,410" story and the "4 FPGA-visible big
+        // cores" layer were both mis-readings of the same source (see the
+        // chip::CORES_PER_DIE doc block for the full re-derivation).
         assert_eq!(chip::CORES_PER_DIE, 65);
-        assert_eq!(chip::SMALL_CORES_PER_CORE, 514);
-        assert_eq!(chip::FPGA_VISIBLE_BIG_CORES, 4);
-        let total_small_cores = chip::CORES_PER_DIE as u32 * chip::SMALL_CORES_PER_CORE as u32;
-        assert_eq!(total_small_cores, 33_410);
+        assert_eq!(chip::SMALL_CORES_PER_DIE, 514);
+        assert_eq!(chip::SMALL_CORES_PER_CORE, 8);
+        // 65 × 8 = 520 ≈ 514: stock's own totals are off by a small
+        // constant and are NEVER recomputed from each other (E15 §3).
+        // The wide bounds pin that the mis-parse cannot return.
+        assert!(chip::CORES_PER_DIE * chip::SMALL_CORES_PER_CORE >= 510);
+        assert!(chip::CORES_PER_DIE * chip::SMALL_CORES_PER_CORE <= 520);
+        // Same-crate SSOT agreement with the byte-exact stock transcription.
+        assert_eq!(
+            u32::from(chip::CORES_PER_DIE),
+            crate::s19_family_stock_topol::BM1362_BIG_CORES
+        );
+        assert_eq!(
+            u32::from(chip::SMALL_CORES_PER_DIE),
+            crate::s19_family_stock_topol::BM1362_SMALL_CORES
+        );
+        assert_eq!(
+            crate::s19_family_stock_topol::S19J_CLASSIC_BHB42701_STOCK.core_small_core_num,
+            Some(u32::from(chip::SMALL_CORES_PER_CORE))
+        );
     }
 
     #[test]

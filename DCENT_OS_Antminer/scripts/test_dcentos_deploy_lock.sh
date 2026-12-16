@@ -219,4 +219,7 @@ if "$LOCK_BIN" -- /bin/true >/dev/null 2>&1; then
     exit 1
 fi
 
+PYTHONDONTWRITEBYTECODE=1 python3 -I -B "$ROOT/scripts/test_session_latch_supervisor_term.py" --parent-death-helper "$LOCK_BIN"
+
 printf 'dcentos deploy lock lifecycle: passed\n'
+printf 'PASS\n'

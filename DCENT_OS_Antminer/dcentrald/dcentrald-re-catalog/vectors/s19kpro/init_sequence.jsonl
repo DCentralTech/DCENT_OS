@@ -1,4 +1,4 @@
-{"schema":"dcent-init-trace-v1","model":"s19kpro","strictness":"structural","provenance":["","",""]}
+{"schema":"dcent-init-trace-v1","model":"s19kpro","strictness":"structural","provenance":["","vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked","vendor-inputs/ARCTesterHashboardCaptures/S19kPro902_AdvTest_Cap2.sal"]}
 {"event":"baud_changed","chain_id":0,"baud":114678}
 {"event":"command","chain_id":0,"bytes":[88,9,0,8]}
 {"event":"command","chain_id":0,"bytes":[64,161,2,32]}

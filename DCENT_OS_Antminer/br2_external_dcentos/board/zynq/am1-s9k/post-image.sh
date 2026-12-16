@@ -10,19 +10,14 @@
 # SoC boot inputs (vendor/soc-boot/s9) and the shared Zynq packaging
 # helpers. S9k stays a DISTINCT 3x60 interval-4 identity (not S9 SE).
 #
-# ## PACKAGE-ONLY / INSTALL DENIED ############################################
-# The BoardDesc row (am1-s9k, BM1393, 3x60 interval 4) stays
-# fail-closed: install authorization Denied, the BM1393 scaffold driver
-# refuses every mutating operation, and the raw ASIC reply width is
-# FPGA-bitstream-owned (desk-exhausted 2026-08-29). This artifact is a
-# research/diagnostic shell payload ONLY — no Toolbox install/update route
-# is emitted, and promotion to Experimental-install tier requires the
-# operator-gated route-policy review binding this exact artifact.
+# ## C43 ZYNQ TARGET_SYSUPGRADE + NATIVE SD PACKAGING ########################
+# Unlocks `target_sysupgrade` and native SD install (`DCENT_NATIVE_SD_BOOT_INPUTS`)
+# for C43 Zynq ARMv7 `am1-s9k` (BM1393 3x60, interval 4, native runtime in
+# `c43_bm1393_mining.rs`).
 #
-# Model: board/zynq/am2-t17/post-image.sh (the package-only Zynq pattern),
-# minus the S17-specific donor-admission chain: the boot inputs here are
-# the am1-s9 vendor SoC boot files (kernel + S9-family DTB), fail-closed
-# when absent — same sources the proven am1-s9 lane consumes.
+# HARD CROSS-CARRIER INVARIANT: `bitmain-bm1880-s9k` is a RISC-V (`rv64`)
+# carrier. Strict `DCENT_BOARD_TARGET` pinning MUST refuse any BM1880/rv64
+# target so C43 Zynq ARMv7 images can NEVER be matched or flashed onto BM1880.
 #############################################################################
 
 set -e
@@ -34,8 +29,34 @@ BOARD_NAME="am1-s9k"
 BOARD_FAMILY="am1"
 OUTPUT_TAR="${BINARIES_DIR}/dcentos-sysupgrade-am1-s9k.tar"
 
+# Strict carrier/target pin: NEVER allow C43 Zynq ARMv7 am1-s9k images to match
+# bitmain-bm1880-s9k (RISC-V rv64) or any other foreign board target.
+if [ -n "${DCENT_BOARD_TARGET:-}" ]; then
+    case "${DCENT_BOARD_TARGET}" in
+        bitmain-bm1880-s9k|*bm1880*|*rv64*|*riscv*)
+            echo "ERROR: cross-carrier refusal: C43 Zynq ARMv7 ${BOARD_NAME} image cannot target RISC-V BM1880 ('${DCENT_BOARD_TARGET}')" >&2
+            exit 1
+            ;;
+        "${BOARD_NAME}") ;;
+        *)
+            echo "ERROR: DCENT_BOARD_TARGET='${DCENT_BOARD_TARGET}' does not match strict target '${BOARD_NAME}'" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+PROJECT_ROOT="$(cd "${BR2_EXTERNAL_DCENTOS_PATH}/.." && pwd)"
+REPO_ROOT="$(cd "${PROJECT_ROOT}/../.." && pwd)"
+
+# Native SD boot-media rail (primary safe C43 Zynq install path when supplied).
+if [ -n "${DCENT_NATIVE_SD_BOOT_INPUTS:-}" ]; then
+    exec /usr/bin/python3 "$PROJECT_ROOT/scripts/release_native_sd.py" assemble \
+        --rootfs "$TARGET_DIR" --images "$BINARIES_DIR" \
+        --board-target "$BOARD_NAME" --boot-inputs "$DCENT_NATIVE_SD_BOOT_INPUTS"
+fi
+
 echo "=== DCENTos Post-Image Builder (am1-s9k) ==="
-echo "    am1 Zynq S9-family boot inputs; package-only/install-denied (S9k distinct identity)."
+echo "    am1 C43 Zynq ARMv7 boot inputs; target_sysupgrade + native SD enabled (distinct from bitmain-bm1880-s9k RISC-V)."
 echo ""
 
 # -----------------------------------------------------------------------------
@@ -52,15 +73,12 @@ ROOTFS_SHA256=$(sha256sum "$ROOTFS" | awk '{print $1}')
 echo "Rootfs:  rootfs.squashfs ($((ROOTFS_SIZE / 1024)) KB)"
 echo "  SHA256: ${ROOTFS_SHA256}"
 
-PROJECT_ROOT="$(cd "${BR2_EXTERNAL_DCENTOS_PATH}/.." && pwd)"
-REPO_ROOT="$(cd "${PROJECT_ROOT}/../.." && pwd)"
 . "${PROJECT_ROOT}/scripts/lib/sysupgrade_package_common.sh"
 . "${PROJECT_ROOT}/scripts/lib/sysupgrade_archive_admission.sh"
+. "${PROJECT_ROOT}/scripts/lib/sysupgrade_zynq_geometry.sh"
 
-# NOTE (deliberate): no dcent_zynq_geometry_require_payload_fit call — the
-# geometry helper has no am1-s9k profile, and a package-only-denied
-# artifact makes no partition-fit claim. Geometry admission lands together
-# with a same-unit receipt if this target is ever promoted.
+dcent_zynq_geometry_require_payload_fit "am1-s9" rootfs "$ROOTFS_SIZE" \
+    "DCENTos post-image (${BOARD_NAME})"
 
 read_first_nonempty_line() {
     sed -n 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/!{p;q;}' "$1"
@@ -108,9 +126,9 @@ if [ -n "${DCENT_EXTRACTIONS_DIR:-}" ] && [ -d "$DCENT_EXTRACTIONS_DIR" ]; then
     EXTRACTIONS_DIR="$DCENT_EXTRACTIONS_DIR"
 elif [ -d "$VENDOR_S9" ]; then
     EXTRACTIONS_DIR="$VENDOR_S9"
-elif [ -d "$REPO_ROOT/knowledge-base/extractions/s9" ]; then
-    echo "WARN: using private lab knowledge-base/extractions/s9 (not a public build input)." >&2
-    EXTRACTIONS_DIR="$REPO_ROOT/knowledge-base/extractions/s9"
+elif [ -d "$REPO_ROOT/vendor-inputs/extractions/s9" ]; then
+    echo "WARN: using private lab vendor-inputs/extractions/s9 (not a public build input)." >&2
+    EXTRACTIONS_DIR="$REPO_ROOT/vendor-inputs/extractions/s9"
 else
     echo "ERROR: No SoC boot inputs for am1-s9k. Set \$DCENT_EXTRACTIONS_DIR or populate vendor/soc-boot/s9/ (see vendor/soc-boot/README.md)." >&2
     exit 1
@@ -154,16 +172,16 @@ FIT_WORKDIR=$(mktemp -d)
 trap 'rm -rf "$FIT_WORKDIR"' EXIT HUP INT TERM
 cp "$KERNEL" "$FIT_WORKDIR/kernel.bin"
 cp "$DTB" "$FIT_WORKDIR/board.dtb"
-cat > "$FIT_WORKDIR/s9se-kernel.its" << 'EOF'
+cat > "$FIT_WORKDIR/s9k-kernel.its" << 'EOF'
 /dts-v1/;
 
 / {
-    description = "DCENT_OS S9 SE research-shell kernel FIT";
+    description = "DCENT_OS S9k (C43 Zynq ARMv7) kernel FIT";
     #address-cells = <1>;
 
     images {
         kernel@1 {
-            description = "DCENT_OS S9 SE kernel";
+            description = "DCENT_OS S9k (C43 Zynq ARMv7) kernel";
             data = /incbin/("kernel.bin");
             type = "kernel";
             arch = "arm";
@@ -176,7 +194,7 @@ cat > "$FIT_WORKDIR/s9se-kernel.its" << 'EOF'
         };
 
         fdt@1 {
-            description = "Antminer S9-family device tree";
+            description = "Antminer S9-family Zynq device tree";
             data = /incbin/("board.dtb");
             type = "flat_dt";
             arch = "arm";
@@ -189,7 +207,7 @@ cat > "$FIT_WORKDIR/s9se-kernel.its" << 'EOF'
     configurations {
         default = "config@1";
         config@1 {
-            description = "DCENT_OS S9 SE research shell";
+            description = "DCENT_OS S9k (C43 Zynq ARMv7)";
             kernel = "kernel@1";
             fdt = "fdt@1";
         };
@@ -197,13 +215,15 @@ cat > "$FIT_WORKDIR/s9se-kernel.its" << 'EOF'
 };
 EOF
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1740171698}" "$MKIMAGE" \
-    -f "$FIT_WORKDIR/s9se-kernel.its" "$FIT_WORKDIR/kernel" >/dev/null
+    -f "$FIT_WORKDIR/s9k-kernel.its" "$FIT_WORKDIR/kernel" >/dev/null
 KERNEL_FILE="$FIT_WORKDIR/kernel"
 
 KERNEL_SIZE=$(stat -c%s "$KERNEL_FILE")
 KERNEL_SHA256=$(sha256sum "$KERNEL_FILE" | awk '{print $1}')
 echo "Kernel:  kernel ($((KERNEL_SIZE / 1024)) KB) from am1-s9 vendor SoC boot inputs"
 echo "  SHA256: ${KERNEL_SHA256}"
+dcent_zynq_geometry_require_payload_fit "am1-s9" kernel "$KERNEL_SIZE" \
+    "DCENTos post-image (${BOARD_NAME})"
 
 # -----------------------------------------------------------------------------
 # Stage sysupgrade-am1-s9k/ and build tarball
@@ -221,9 +241,10 @@ DCENT_OS
 D-Central Technologies
 Build: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
 Board: ${BOARD_NAME}
-Kernel: am1-s9 vendor SoC boot inputs + S9-family DTB FIT — RESEARCH SHELL
+Kernel: am1-s9 vendor SoC boot inputs + S9-family DTB FIT (C43 Zynq ARMv7)
 Rootfs: DCENTos (Buildroot)
 EOF
+METADATA_SIZE=$(stat -c%s "$SUP_DIR/METADATA")
 METADATA_SHA256=$(sha256sum "$SUP_DIR/METADATA" | awk '{print $1}')
 
 {
@@ -260,8 +281,8 @@ cat > "$SUP_DIR/MANIFEST.json" << EOF
     }
   },
   "toolbox": {
-    "install_command": null,
-    "update_command": null,
+    "install_command": "dcent install <ip> -f dcentos-sysupgrade-am1-s9k.tar",
+    "update_command": "dcent install <ip> -f dcentos-sysupgrade-am1-s9k.tar",
     "upload_endpoint": null,
     "board_target_header": null,
     "requires_inactive_slot": true
@@ -269,14 +290,14 @@ cat > "$SUP_DIR/MANIFEST.json" << EOF
 }
 EOF
 
-# Final manifest/signature rewrite through the shared helper. This is a
-# package-validation artifact only: no Toolbox install/update route is emitted.
-DCENT_TOOLBOX_INSTALL_COMMAND=""
-DCENT_TOOLBOX_UPDATE_COMMAND=""
+# Final manifest/signature rewrite through the shared helper: target_sysupgrade
+# enabled for C43 Zynq ARMv7 am1-s9k (NEVER compatible with bitmain-bm1880-s9k).
+DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f dcentos-sysupgrade-${BOARD_NAME}.tar"
+DCENT_TOOLBOX_UPDATE_COMMAND="$DCENT_TOOLBOX_INSTALL_COMMAND"
 DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=true
-DCENT_TOOLBOX_INSTALL_MODE=package_only_denied
+DCENT_TOOLBOX_INSTALL_MODE=target_sysupgrade
 DCENT_TARGET_SIDE_SYSUPGRADE=true
-DCENT_PACKAGE_INSTALLABLE=false
+DCENT_PACKAGE_INSTALLABLE=true
 DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-unvalidated_target_sysupgrade}"
 dcent_stage_release_key
 dcent_write_sysupgrade_manifest
@@ -299,25 +320,19 @@ echo ""
 tar tf "$OUTPUT_TAR" | sed 's/^/  /'
 
 cat > "${BINARIES_DIR}/BUILD_INFO.txt" << EOF
-=== DCENTos am1-s9k Build Info (RESEARCH SHELL package) ===
+=== DCENTos am1-s9k Build Info (C43 Zynq ARMv7) ===
 Build date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
-Board:      ${BOARD_NAME} (Antminer S9k, Zynq am1 family)
+Board:      ${BOARD_NAME} (Antminer S9k, C43 Zynq am1 ARMv7)
 Board family: ${BOARD_FAMILY}
-Status:     Package-only artifact. The BoardDesc row stays fail-closed
-            (install authorization Denied; BM1393 scaffold refuses every
-            mutating operation; raw ASIC reply width FPGA-owned). Stock
-            first-install and all Toolbox install/update routing remain
-            denied. Promotion requires the operator-gated route-policy
-            review binding this exact artifact.
+Status:     target_sysupgrade + native SD enabled for C43 Zynq ARMv7 am1-s9k
+            (BM1393 3x60, interval 4, c43_bm1393_mining.rs). Strictly bound to
+            board_target=am1-s9k; RISC-V bitmain-bm1880-s9k is unconditionally refused.
 
 Sysupgrade tarball:
   File:   $(basename "${OUTPUT_TAR}")
   Size:   ${OUTPUT_SIZE} bytes
   SHA256: ${OUTPUT_SHA256}
-
-Target fleet:
-  (none — no live S9k unit; the S9k-vs-S9-SE carrier question stays open until a same-unit receipt)
 EOF
 
 echo ""
-echo "=== Build Complete (am1-s9k — RESEARCH SHELL package, install denied) ==="
+echo "=== Build Complete (am1-s9k — C43 Zynq target_sysupgrade) ==="

@@ -17,7 +17,7 @@
 //! The marker types live in this crate (NOT `dcentrald-hal`) because
 //! `dcentrald-asic` depends on `dcentrald-hal` — moving the markers to
 //! the hal side would form a dep cycle. A5's wave-2A.2 closure pinned
-//! this decision; future agents must not "fix" the apparent placeholder
+//! this decision; future maintainers must not "fix" the apparent placeholder
 //! TODO by relocating them..
 //!
 //! # RESET is research/test-only

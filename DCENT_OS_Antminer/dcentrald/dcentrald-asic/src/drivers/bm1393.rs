@@ -23,7 +23,8 @@
 //!
 //! Evidence base:
 //! - Held S9k `cgminer.dec` (1,223 files; anchors cited inline below).
-//! - Issue #2 live capture `0xC4 = 42 05 78 1c` (27-bit CRC5, addr 0x78).
+//! - Issue #2 reported BC words `0x4205781c` and zero. The favoured VIL
+//!   read and a four-byte frame ending in CRC5/27 both fit (FU-49).
 //! - Campaign
 //!   (stock-tw-machine-code-vectors.json, s9se-tw-machine-code-vectors.json).
 //! - F02 tuple rows `R-am1-s9se` / `R-am1-s9k` (3x60 BM1393, 208 cores/chip).
@@ -371,7 +372,9 @@ mod tests {
 
     #[test]
     fn crc5_reproduces_the_issue2_capture_and_stock_bit_counts() {
-        // Issue #2 live BC word0: 42 05 78 1c (27-bit CRC5).
+        // The VIL interpretation places register 0x1c in word 0 and CRC5 0 in word 1.
+        let read = dcentrald_common::s9se_vil::ISSUE2_CAPTURED_REGISTER_READ;
+        assert_eq!(Bm1393Driver::crc5(&read[..4], 32), read[4]);
         assert_eq!(Bm1393Driver::crc5(&[0x42, 0x05, 0x78], 27), 0x1c);
         // chain_inactive@132F0.c: CRC5 over 32 bits of [0x53, 0x05, 0, 0].
         let inactive = dcentrald_common::s9se_vil::pack_chain_inactive_vil();

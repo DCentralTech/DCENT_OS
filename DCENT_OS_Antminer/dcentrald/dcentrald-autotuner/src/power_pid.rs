@@ -2,15 +2,22 @@
 //!
 //! Reference behavior studied (NOT yet matched): **LuxOS power-targeting PID** /
 //! **BraiinsOS power-target mode**. Both actuate frequency *and* per-domain
-//! voltage along silicon characterization curves with PSU-measured feedback; this
-//! module is a **closed-loop building block** toward that goal, not parity with
-//! it. Given a watt setpoint it reads `error = target − measured`, drives a PID
+//! voltage along silicon characterization curves with PSU-measured feedback; the
+//! frequency axis here is a **closed-loop building block** toward that goal.
+//! Given a watt setpoint it reads `error = target − measured`, drives a PID
 //! whose output is a commanded power budget, and converges within a bounded error
-//! band *without* violating the operating-point / PVT envelope — but it trims
-//! **frequency only at a fixed voltage**. `AutoTuner::apply_target_mode`
-//! (`TuneTarget::Power`) now drives [`allocate_power_target_step`]: estimate-only
-//! samples HOLD to the derated feed-forward; a PMBus/ADC sample closes the PID.
-//! Voltage actuation along silicon curves remains a follow-on (gauntlet #2).
+//! band *without* violating the operating-point / PVT envelope.
+//! `AutoTuner::apply_target_mode` (`TuneTarget::Power`) now drives
+//! [`allocate_power_target_step`]: estimate-only samples HOLD to the derated
+//! feed-forward; a PMBus/ADC sample closes the PID. The **voltage axis**
+//! (gauntlet #2, W4-D4 2026-10-06) is now coordinated in-loop behind the
+//! default-OFF `power_target_voltage_actuation` opt-in
+//! ([`WattVoltageActuator`] below): one bounded, tune_guard-validated,
+//! readback-verified chain-rail step at a time, alternating with the frequency
+//! allocation — never simultaneous, single-writer against `voltage_search`,
+//! failsafe to frequency-only. Full silicon-curve parity (allocating the PID
+//! budget across (domain, freq, volt) preset-step triples) remains a follow-on
+//! for the emulation-twin evidence bundle.
 //!
 //! # What was missing before this module
 //!
@@ -328,6 +335,16 @@ impl WattTargetPid {
         if watts.is_finite() {
             self.prev_command = Some(watts);
         }
+    }
+
+    /// W15-D4 (watts-anchor): re-seed the slew-ramp origin from a known
+    /// plant state — after a thermal-yield park or a frequency-anchored
+    /// fallback moved the board off the last commanded budget. Does NOT
+    /// touch the integral; the caller decides whether the learned bias is
+    /// still valid (the watts-anchor controller resets it on telemetry
+    /// re-arm and keeps it on thermal resume).
+    pub(crate) fn reseed_slew_origin(&mut self, watts: f64) {
+        self.set_prev_command(watts);
     }
 
     /// Current integral accumulator (watt·ticks).
@@ -1044,6 +1061,472 @@ pub fn watt_pid_should_step(
         && sample
             .map(|s| s.kind.is_control_authoritative())
             .unwrap_or(false)
+}
+
+// =====================================================================
+// W4-D4 (2026-10-06): per-domain VOLTAGE actuation inside the power-target
+// loop — the parity fight (a3-tuner-design §1.5 / §3.1.2).
+//
+// Pure, deterministic, host-testable coordinator. It DECIDES when the watt
+// loop may move a chain rail; it never touches hardware. The tuner executes
+// each decision through the existing guarded + readback-verified dispatcher
+// path (`guarded_set_voltage` → `FreqCommand::SetVoltage` ack →
+// `verify_voltage_checked` → `FreqCommand::VerifyVoltage` ack) and reports
+// the outcome back. Safety posture (a3-tuner-design §3.2, rules 6-7):
+//
+// - **One writer, one domain, one tick.** At most ONE rail move is in flight
+//   board-wide; a move is proposed only when no rail awaits readback, and the
+//   frequency allocation holds on a V-move tick (never simultaneous V and F).
+// - **Every move is guard-gated BEFORE execution** (tune_guard chain-rail
+//   envelope + PVT where a SKU table exists) — the coordinator's bounds are a
+//   rate limit, the guard is the safety band.
+// - **Every move is readback-verified before the next**: a readback that
+//   reads neither the new rail (nor anything near it) is a LIE → revert to
+//   the last verified rail, permanently disable V actuation for the session,
+//   emit a `SafetyEvent`, continue frequency-only. A MISSING readback is LAG
+//   → hold and re-verify next tick (bounded; past the bound the rail is
+//   unverifiable → same failsafe).
+// - **Measured-only.** No V move is proposed unless a measured (PMBus/ADC)
+//   power sample is flowing — stricter than `is_control_authoritative`
+//   (C1-F4: a wall-calibrated estimate may steer frequency, never a rail).
+// - **Divergence → frequency-only**: a tripped watt-loop watchdog also
+//   permanently disables V actuation (the rails stay at their last verified
+//   values — the divergence is in the loop, not the rail).
+// - Descent-only first version (voltage_search semantics): the loop trims
+//   frequency up/down while the rails walk DOWN toward their guard floor in
+//   bounded verified steps. Bidirectional rail moves along silicon preset
+//   curves require the emulation-twin evidence bundle (plan §11 C1-F4).
+// =====================================================================
+
+/// W4-D4: readback tolerance (mV) — a rail counts as verified when the
+/// measured readback sits within this of the commanded target AND is nearer
+/// the new rail than the old one (a stale reading of the pre-move rail must
+/// not pass as verification). The daemon-side verify already compares within
+/// its own tolerance; this is the autotuner-side belt-and-suspenders.
+pub const WATT_V_READBACK_TOLERANCE_MV: i32 = 50;
+
+/// W4-D4: how many watt ticks a pending move may stay unverified (readback
+/// LAG — late or missing samples) before the rail is declared unverifiable
+/// and the failsafe (revert + permanent disable) fires.
+pub const WATT_V_MAX_READBACK_LAG_TICKS: u8 = 3;
+
+/// W4-D4: frequency-only ticks required between two verified V moves — the
+/// loop alternates axes so the watt PID re-converges (and the next
+/// measurement window observes the new rail) before the next rail step.
+pub const WATT_V_SETTLE_TICKS: u8 = 3;
+
+/// W4-D4: hard rate bounds for in-loop rail moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WattVoltageActuationLimits {
+    /// Maximum per-move step magnitude (mV). From the validated config.
+    pub step_mv: u16,
+    /// Absolute chain-rail floor (mV) — the tighter of the config
+    /// `min_voltage_mv` and the variant guard's declared chain-rail band.
+    pub rail_min_mv: u16,
+    /// Absolute chain-rail ceiling (mV) — the variant guard's declared
+    /// chain-rail band ceiling.
+    pub rail_max_mv: u16,
+}
+
+/// W4-D4: per-rail coordinator state.
+#[derive(Debug, Clone)]
+struct WattRailState {
+    chain_id: u8,
+    /// Last readback-VERIFIED rail (the seed is the operator's current
+    /// commanded rail, the pre-existing baseline we may revert to).
+    verified_mv: u16,
+    /// In-flight commanded target awaiting a verified readback.
+    pending_mv: Option<u16>,
+    /// Consecutive ticks the pending move stayed unverified (LAG budget).
+    readback_lag_ticks: u8,
+    /// Envelope floor reached (guard refused further descent) — rail stops
+    /// participating; not a fault.
+    reached_floor: bool,
+}
+
+/// W4-D4: one tick's V-axis decision for the power-target loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WattVoltageDecision {
+    /// No V action this tick — the frequency allocation owns it. (Also the
+    /// permanent answer once the actuator is disabled.)
+    FrequencyTick,
+    /// Execute ONE bounded rail move now (guard-validate, SET, VERIFY) and
+    /// HOLD the frequency allocation for this tick.
+    MoveVoltage {
+        chain_id: u8,
+        from_mv: u16,
+        target_mv: u16,
+    },
+    /// A move is in flight — verify its rail readback now (SET already
+    /// succeeded on a previous tick; the readback is late).
+    VerifyReadback {
+        chain_id: u8,
+        target_mv: u16,
+    },
+    /// Failsafe fired: revert executed/committed state per the payload,
+    /// permanently disable V actuation for the session, log the
+    /// `SafetyEvent`, continue frequency-only.
+    Failsafe(WattVoltageFailsafe),
+}
+
+/// W4-D4: the failsafe payload (one per incident).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WattVoltageFailsafe {
+    pub chain_id: u8,
+    /// The rail value the failed move commanded (for the event log).
+    pub attempted_mv: u16,
+    /// Rail to revert to — the last VERIFIED value (`None` when the rail was
+    /// already at its verified value and only the loop diverged; nothing to
+    /// revert).
+    pub revert_to_mv: Option<u16>,
+    /// Stable reason string for logs/telemetry.
+    pub reason: &'static str,
+    /// The `SafetyEvent` to log (typed; the tuner forwards it to the
+    /// installed `EventLogger` or `tracing` when none is installed).
+    pub safety_event: crate::event_log::SafetyEventType,
+}
+
+impl WattVoltageFailsafe {
+    fn readback_lie(
+        chain_id: u8,
+        attempted_mv: u16,
+        revert_to_mv: u16,
+        measured_mv: Option<u16>,
+    ) -> Self {
+        Self {
+            chain_id,
+            attempted_mv,
+            revert_to_mv: Some(revert_to_mv),
+            reason: "voltage readback mismatch",
+            safety_event: crate::event_log::SafetyEventType::PowerTargetVoltageDisabled {
+                chain_id,
+                attempted_mv,
+                last_verified_mv: Some(revert_to_mv),
+                measured_mv,
+                reason: "readback_lie".to_string(),
+            },
+        }
+    }
+
+    fn readback_timeout(chain_id: u8, attempted_mv: u16, revert_to_mv: u16) -> Self {
+        Self {
+            chain_id,
+            attempted_mv,
+            revert_to_mv: Some(revert_to_mv),
+            reason: "voltage readback unverifiable (lag budget exhausted)",
+            safety_event: crate::event_log::SafetyEventType::PowerTargetVoltageDisabled {
+                chain_id,
+                attempted_mv,
+                last_verified_mv: Some(revert_to_mv),
+                measured_mv: None,
+                reason: "readback_lag_exhausted".to_string(),
+            },
+        }
+    }
+
+    fn apply_failed(chain_id: u8, attempted_mv: u16, revert_to_mv: u16) -> Self {
+        Self {
+            chain_id,
+            attempted_mv,
+            revert_to_mv: Some(revert_to_mv),
+            reason: "voltage apply failed in dispatch",
+            safety_event: crate::event_log::SafetyEventType::PowerTargetVoltageDisabled {
+                chain_id,
+                attempted_mv,
+                last_verified_mv: Some(revert_to_mv),
+                measured_mv: None,
+                reason: "apply_failed".to_string(),
+            },
+        }
+    }
+
+    fn divergence() -> Self {
+        Self {
+            chain_id: 0,
+            attempted_mv: 0,
+            revert_to_mv: None,
+            reason: "watt-loop divergence watchdog tripped — frequency-only fallback",
+            safety_event: crate::event_log::SafetyEventType::PowerTargetVoltageDisabled {
+                chain_id: 0,
+                attempted_mv: 0,
+                last_verified_mv: None,
+                measured_mv: None,
+                reason: "divergence_watchdog".to_string(),
+            },
+        }
+    }
+}
+
+/// W4-D4: single-writer V-step coordinator for the power-target loop.
+/// See the module-level block above for the full safety contract.
+#[derive(Debug, Clone)]
+pub struct WattVoltageActuator {
+    limits: WattVoltageActuationLimits,
+    rails: Vec<WattRailState>,
+    next_rail: usize,
+    settle_ticks_remaining: u8,
+    disabled_reason: Option<&'static str>,
+}
+
+impl WattVoltageActuator {
+    /// New coordinator over the run's chains. `initial_rails` are the
+    /// operator-current commanded rails (treated as the verified baseline —
+    /// they are the state the loop found the board in, and the revert target
+    /// for the first move).
+    pub fn new(limits: WattVoltageActuationLimits, initial_rails: &[(u8, u16)]) -> Self {
+        let rails = initial_rails
+            .iter()
+            .map(|&(chain_id, mv)| WattRailState {
+                chain_id,
+                verified_mv: mv,
+                pending_mv: None,
+                readback_lag_ticks: 0,
+                reached_floor: false,
+            })
+            .collect();
+        Self {
+            limits,
+            rails,
+            next_rail: 0,
+            settle_ticks_remaining: 0,
+            disabled_reason: None,
+        }
+    }
+
+    /// True once a failsafe permanently disabled V actuation this session.
+    pub fn disabled(&self) -> bool {
+        self.disabled_reason.is_some()
+    }
+
+    /// The surfaced disable reason, if disabled.
+    pub fn disable_reason(&self) -> Option<&'static str> {
+        self.disabled_reason
+    }
+
+    /// Last readback-verified rail for a chain (None if not tracked).
+    pub fn verified_rail_mv(&self, chain_id: u8) -> Option<u16> {
+        self.rails
+            .iter()
+            .find(|r| r.chain_id == chain_id)
+            .map(|r| r.verified_mv)
+    }
+
+    /// Whether a rail move is in flight board-wide (at most one ever is).
+    pub fn has_pending_move(&self) -> bool {
+        self.rails.iter().any(|r| r.pending_mv.is_some())
+    }
+
+    fn fail(&mut self, failsafe: WattVoltageFailsafe) -> WattVoltageFailsafe {
+        // Clear any in-flight state so `decide` can never propose again.
+        for rail in &mut self.rails {
+            rail.pending_mv = None;
+            rail.readback_lag_ticks = 0;
+        }
+        self.disabled_reason = Some(failsafe.reason);
+        failsafe
+    }
+
+    /// One decision per watt tick. Pure (no I/O). `measured_sample` is
+    /// whether the live power sample is a measured PMBus/ADC reading (NOT
+    /// merely wall-calibrated — C1-F4); `watchdog_diverged` is the watt
+    /// loop's divergence-watchdog state this tick.
+    pub fn decide(
+        &mut self,
+        measured_sample: bool,
+        watchdog_diverged: bool,
+    ) -> WattVoltageDecision {
+        if self.disabled_reason.is_some() {
+            return WattVoltageDecision::FrequencyTick;
+        }
+        // Divergence in the LOOP (not the rail): keep the verified rails,
+        // permanently go frequency-only. Failsafe is one-shot: once
+        // disabled, decide() always answers FrequencyTick.
+        if watchdog_diverged {
+            let failsafe = self.fail(WattVoltageFailsafe::divergence());
+            return WattVoltageDecision::Failsafe(failsafe);
+        }
+        // An in-flight move owns the tick: verify its readback. This is
+        // independent of the power sample — rail verification is a dispatch
+        // readback, not the watt measurement.
+        if let Some(rail) = self.rails.iter().find(|r| r.pending_mv.is_some()) {
+            return WattVoltageDecision::VerifyReadback {
+                chain_id: rail.chain_id,
+                target_mv: rail.pending_mv.unwrap_or(rail.verified_mv),
+            };
+        }
+        // Estimate-HOLD semantics extend to the V axis: no measured watts ⇒
+        // no rail move (a wall-calibrated estimate may steer frequency — it
+        // already does — but never a rail).
+        if !measured_sample {
+            return WattVoltageDecision::FrequencyTick;
+        }
+        // Alternation: after a verified move the next moves wait out the
+        // settle window while the frequency allocation re-converges.
+        if self.settle_ticks_remaining > 0 {
+            self.settle_ticks_remaining -= 1;
+            return WattVoltageDecision::FrequencyTick;
+        }
+        // Propose the next descent (round-robin over rails not at floor).
+        for _ in 0..self.rails.len() {
+            if self.next_rail >= self.rails.len() {
+                self.next_rail = 0;
+            }
+            let idx = self.next_rail;
+            self.next_rail += 1;
+            let (chain_id, verified_mv) = {
+                let rail = &self.rails[idx];
+                (rail.chain_id, rail.verified_mv)
+            };
+            let rail = &mut self.rails[idx];
+            if rail.reached_floor || rail.pending_mv.is_some() {
+                continue;
+            }
+            // Descent-only, bounded by the configured step and the absolute
+            // rail floor. The guard re-validates the exact target before any
+            // execution; a guard refusal marks the rail at floor (a normal
+            // stop, not a fault).
+            let target_mv = verified_mv
+                .saturating_sub(self.limits.step_mv)
+                .max(self.limits.rail_min_mv)
+                .min(self.limits.rail_max_mv);
+            if target_mv >= verified_mv {
+                rail.reached_floor = true;
+                continue;
+            }
+            rail.pending_mv = Some(target_mv);
+            rail.readback_lag_ticks = 0;
+            return WattVoltageDecision::MoveVoltage {
+                chain_id,
+                from_mv: verified_mv,
+                target_mv,
+            };
+        }
+        WattVoltageDecision::FrequencyTick
+    }
+
+    /// Report the readback outcome for a pending move.
+    ///
+    /// * `Some(actual_mv)` — the dispatcher's verified reading. The
+    ///   coordinator independently checks the reading against BOTH the new
+    ///   rail and the old one; a reading nearer the OLD rail (or far from
+    ///   both) is a LIE/stale-read → failsafe.
+    /// * `None` — no fresh reading this tick (LAG). The move holds and is
+    ///   re-verified next tick, up to [`WATT_V_MAX_READBACK_LAG_TICKS`];
+    ///   past that the rail is unverifiable → failsafe.
+    ///
+    /// Returns the failsafe payload when one fires (the caller must execute
+    /// the revert, log the event, and treat actuation as disabled).
+    pub fn on_readback(
+        &mut self,
+        chain_id: u8,
+        actual_mv: Option<u16>,
+    ) -> Option<WattVoltageFailsafe> {
+        if self.disabled() {
+            return None;
+        }
+        let idx = self.rails.iter().position(|r| r.chain_id == chain_id)?;
+        let rail = &mut self.rails[idx];
+        let Some(target_mv) = rail.pending_mv else {
+            // Spurious readback (no pending move) — nothing to verify.
+            return None;
+        };
+        match actual_mv {
+            Some(actual) => {
+                let diff_target = (actual as i32 - target_mv as i32).abs();
+                let diff_old = (actual as i32 - rail.verified_mv as i32).abs();
+                if diff_target <= WATT_V_READBACK_TOLERANCE_MV && diff_target < diff_old {
+                    // Verified: the commanded rail is now the verified rail.
+                    rail.verified_mv = target_mv;
+                    rail.pending_mv = None;
+                    rail.readback_lag_ticks = 0;
+                    self.settle_ticks_remaining = WATT_V_SETTLE_TICKS;
+                    None
+                } else {
+                    let revert_to = rail.verified_mv;
+                    let attempted = target_mv;
+                    Some(self.fail(WattVoltageFailsafe::readback_lie(
+                        chain_id,
+                        attempted,
+                        revert_to,
+                        Some(actual),
+                    )))
+                }
+            }
+            None => {
+                rail.readback_lag_ticks += 1;
+                if rail.readback_lag_ticks > WATT_V_MAX_READBACK_LAG_TICKS {
+                    let revert_to = rail.verified_mv;
+                    let attempted = target_mv;
+                    Some(self.fail(WattVoltageFailsafe::readback_timeout(
+                        chain_id, attempted, revert_to,
+                    )))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Report that the dispatcher-side VERIFICATION errored for a pending
+    /// move (after its own transient-retry budget). A persistent error is a
+    /// NON-confirmation of the commanded rail — treat as a mismatch
+    /// (lie-class: revert + permanent disable), distinct from the bounded
+    /// LAG path ([`Self::on_readback`] with `None`).
+    pub fn on_readback_error(&mut self, chain_id: u8) -> Option<WattVoltageFailsafe> {
+        if self.disabled() {
+            return None;
+        }
+        let rail = self.rails.iter_mut().find(|r| r.chain_id == chain_id)?;
+        let Some(target_mv) = rail.pending_mv else {
+            return None;
+        };
+        let revert_to = rail.verified_mv;
+        Some(self.fail(WattVoltageFailsafe::readback_lie(
+            chain_id,
+            target_mv,
+            revert_to,
+            None,
+        )))
+    }
+
+    /// Report that the SET_VOLTAGE dispatch itself failed for a pending move
+    /// (transport/refusal after the guard passed). The rail state is now
+    /// unknown → revert + permanent disable.
+    pub fn on_apply_failed(&mut self, chain_id: u8, attempted_mv: u16) -> WattVoltageFailsafe {
+        let revert_to = self
+            .rails
+            .iter()
+            .find(|r| r.chain_id == chain_id)
+            .map(|r| r.verified_mv)
+            .unwrap_or(attempted_mv);
+        self.fail(WattVoltageFailsafe::apply_failed(
+            chain_id,
+            attempted_mv,
+            revert_to,
+        ))
+    }
+
+    /// Report that the variant guard REFUSED the proposed target (out of
+    /// envelope / axis undeclared). This is the envelope floor — a normal
+    /// terminal stop for that rail, not a fault. The rail keeps its verified
+    /// value; no move is in flight (the guard refusal precedes execution).
+    pub fn on_guard_refusal(&mut self, chain_id: u8) {
+        if let Some(rail) = self.rails.iter_mut().find(|r| r.chain_id == chain_id) {
+            rail.pending_mv = None;
+            rail.readback_lag_ticks = 0;
+            rail.reached_floor = true;
+        }
+    }
+
+    /// Abandon a proposed move before execution (e.g. the dispatcher SET
+    /// path refused before any rail write, or the PVT check snapped the
+    /// tuple). No rail state changed — just clear the proposal.
+    pub fn on_move_abandoned(&mut self, chain_id: u8) {
+        if let Some(rail) = self.rails.iter_mut().find(|r| r.chain_id == chain_id) {
+            rail.pending_mv = None;
+            rail.readback_lag_ticks = 0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2442,5 +2925,348 @@ mod tests {
             "finite-slew loop must still converge under a 2-tick delay"
         );
         assert!(finite.peak_freq <= finite.max_ceiling);
+    }
+
+    // ------------------------------------------------------------------
+    // W4-D4: in-loop power-target V actuation (WattVoltageActuator).
+    // Deterministic dt-style simulation — no clock, no I/O. The readback
+    // "plant" is an injected Option<u16> per on_readback call.
+    // ------------------------------------------------------------------
+
+    /// Standard W4-D4 test fixture: S9-shaped rails (9100 mV seed), 20 mV
+    /// step, [8400, 9400] mV guard-derived rail window.
+    fn watt_v_actuator() -> WattVoltageActuator {
+        WattVoltageActuator::new(
+            WattVoltageActuationLimits {
+                step_mv: 20,
+                rail_min_mv: 8400,
+                rail_max_mv: 9400,
+            },
+            &[(6, 9100), (7, 9100)],
+        )
+    }
+
+    #[test]
+    fn watt_voltage_refuses_move_without_measured_sample() {
+        // Estimate-only / wall-calibrated samples may steer frequency, never
+        // a rail (C1-F4) — decide() must answer FrequencyTick.
+        let mut actuator = watt_v_actuator();
+        for _ in 0..10 {
+            assert_eq!(
+                actuator.decide(false, false),
+                WattVoltageDecision::FrequencyTick,
+                "no V move without a measured PMBus/ADC sample"
+            );
+        }
+        assert!(!actuator.has_pending_move());
+    }
+
+    #[test]
+    fn watt_voltage_moves_only_when_all_gates_pass_then_verifies() {
+        // Happy path: measured sample + no divergence + no pending → one
+        // bounded descent proposed; correct readback verifies it; the next
+        // ticks are frequency-only (settle alternation).
+        let mut actuator = watt_v_actuator();
+        let decision = actuator.decide(true, false);
+        match decision {
+            WattVoltageDecision::MoveVoltage {
+                chain_id,
+                from_mv,
+                target_mv,
+            } => {
+                assert_eq!(chain_id, 6, "round-robin starts at the first rail");
+                assert_eq!(from_mv, 9100);
+                assert_eq!(target_mv, 9080, "bounded 20 mV descent");
+            }
+            other => panic!("expected MoveVoltage, got {:?}", other),
+        }
+        assert!(actuator.has_pending_move(), "move is in flight");
+        // Readback confirms the commanded rail.
+        assert!(actuator.on_readback(6, Some(9080)).is_none());
+        assert_eq!(actuator.verified_rail_mv(6), Some(9080));
+        assert!(!actuator.has_pending_move());
+        // Settle window: the frequency allocation owns the next ticks.
+        for _ in 0..WATT_V_SETTLE_TICKS {
+            assert_eq!(
+                actuator.decide(true, false),
+                WattVoltageDecision::FrequencyTick
+            );
+        }
+        // Next move goes to the second rail (round-robin), from its seed.
+        match actuator.decide(true, false) {
+            WattVoltageDecision::MoveVoltage {
+                chain_id, target_mv, ..
+            } => {
+                assert_eq!(chain_id, 7);
+                assert_eq!(target_mv, 9080);
+            }
+            other => panic!("expected MoveVoltage on rail 7, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn watt_voltage_readback_lie_reverts_disables_and_emits_event() {
+        // READBACK-LIE: the reading is the OLD rail (nearer the pre-move
+        // value than the commanded one). Failsafe: revert to the seed,
+        // permanent disable, typed SafetyEvent.
+        let mut actuator = watt_v_actuator();
+        match actuator.decide(true, false) {
+            WattVoltageDecision::MoveVoltage { target_mv, .. } => assert_eq!(target_mv, 9080),
+            other => panic!("expected MoveVoltage, got {:?}", other),
+        }
+        let failsafe = actuator
+            .on_readback(6, Some(9100))
+            .expect("stale readback must trip the failsafe");
+        assert_eq!(failsafe.chain_id, 6);
+        assert_eq!(failsafe.attempted_mv, 9080);
+        assert_eq!(failsafe.revert_to_mv, Some(9100), "revert to last verified");
+        assert!(matches!(
+            failsafe.safety_event,
+            crate::event_log::SafetyEventType::PowerTargetVoltageDisabled { .. }
+        ));
+        assert!(actuator.disabled());
+        // Permanently: every later decide() is frequency-only.
+        for _ in 0..10 {
+            assert_eq!(
+                actuator.decide(true, false),
+                WattVoltageDecision::FrequencyTick
+            );
+        }
+        assert_eq!(
+            actuator.verified_rail_mv(6),
+            Some(9100),
+            "rail never advanced"
+        );
+    }
+
+    #[test]
+    fn watt_voltage_far_off_readback_is_also_a_lie() {
+        // A reading far from BOTH rails is a mismatch, not a verification.
+        let mut actuator = watt_v_actuator();
+        assert!(matches!(
+            actuator.decide(true, false),
+            WattVoltageDecision::MoveVoltage { .. }
+        ));
+        assert!(
+            actuator.on_readback(6, Some(8700)).is_some(),
+            "8700 is 380 mV off the 9080 target"
+        );
+        assert!(actuator.disabled());
+    }
+
+    #[test]
+    fn watt_voltage_readback_lag_holds_then_proceeds_safely() {
+        // READBACK-LAG: missing readings hold the pending move (re-verify
+        // next tick) up to the bounded budget, then verify and proceed.
+        let mut actuator = watt_v_actuator();
+        assert!(matches!(
+            actuator.decide(true, false),
+            WattVoltageDecision::MoveVoltage { .. }
+        ));
+        for _ in 0..WATT_V_MAX_READBACK_LAG_TICKS {
+            // LAG: no fresh reading — no failsafe yet, move stays in flight.
+            assert!(actuator.on_readback(6, None).is_none());
+            assert!(actuator.has_pending_move());
+            assert!(matches!(
+                actuator.decide(true, false),
+                WattVoltageDecision::VerifyReadback {
+                    chain_id: 6,
+                    target_mv: 9080,
+                }
+            ));
+        }
+        // The late sample finally verifies — proceed safely.
+        assert!(actuator.on_readback(6, Some(9080)).is_none());
+        assert_eq!(actuator.verified_rail_mv(6), Some(9080));
+        assert!(!actuator.disabled(), "lag within budget is not a fault");
+    }
+
+    #[test]
+    fn watt_voltage_readback_lag_budget_exhaustion_failsafes() {
+        // LAG past the bound → the rail is unverifiable → revert + disable.
+        let mut actuator = watt_v_actuator();
+        assert!(matches!(
+            actuator.decide(true, false),
+            WattVoltageDecision::MoveVoltage { .. }
+        ));
+        let mut failsafe = None;
+        for _ in 0..=WATT_V_MAX_READBACK_LAG_TICKS {
+            failsafe = actuator.on_readback(6, None);
+            if failsafe.is_some() {
+                break;
+            }
+        }
+        let failsafe =
+            failsafe.expect("lag budget exhaustion must trip the failsafe");
+        assert_eq!(failsafe.revert_to_mv, Some(9100));
+        assert!(actuator.disabled());
+    }
+
+    #[test]
+    fn watt_voltage_readback_error_is_lie_class() {
+        // A persistent dispatcher-side verify ERROR (after its own retries)
+        // is a NON-confirmation — immediate failsafe, no lag budget.
+        let mut actuator = watt_v_actuator();
+        assert!(matches!(
+            actuator.decide(true, false),
+            WattVoltageDecision::MoveVoltage { .. }
+        ));
+        let failsafe = actuator
+            .on_readback_error(6)
+            .expect("verify error must trip the failsafe immediately");
+        assert_eq!(failsafe.revert_to_mv, Some(9100));
+        assert!(actuator.disabled());
+    }
+
+    #[test]
+    fn watt_voltage_divergence_disables_to_freq_only() {
+        // A tripped watt-loop watchdog permanently parks the V axis. The
+        // rails stay at their last VERIFIED values (revert_to None — the
+        // divergence is in the loop, not the rail).
+        let mut actuator = watt_v_actuator();
+        match actuator.decide(true, true) {
+            WattVoltageDecision::Failsafe(failsafe) => {
+                assert_eq!(failsafe.revert_to_mv, None);
+                assert!(matches!(
+                    failsafe.safety_event,
+                    crate::event_log::SafetyEventType::PowerTargetVoltageDisabled { .. }
+                ));
+            }
+            other => panic!("expected Failsafe, got {:?}", other),
+        }
+        assert!(actuator.disabled());
+        for _ in 0..10 {
+            assert_eq!(
+                actuator.decide(true, false),
+                WattVoltageDecision::FrequencyTick
+            );
+        }
+    }
+
+    #[test]
+    fn watt_voltage_guard_refusal_is_floor_not_fault() {
+        // A guard refusal (envelope floor) is a normal terminal stop: the
+        // rail keeps its verified value, actuation stays enabled, other
+        // rails continue.
+        let mut actuator = watt_v_actuator();
+        assert!(matches!(
+            actuator.decide(true, false),
+            WattVoltageDecision::MoveVoltage { chain_id: 6, .. }
+        ));
+        actuator.on_guard_refusal(6);
+        assert!(!actuator.disabled());
+        assert_eq!(actuator.verified_rail_mv(6), Some(9100), "no move executed");
+        assert!(!actuator.has_pending_move(), "proposal cleared");
+        match actuator.decide(true, false) {
+            WattVoltageDecision::MoveVoltage { chain_id: 7, .. } => {}
+            other => panic!("rail 7 must still move after 6 hit its floor, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn watt_voltage_descent_respects_rail_floor_and_terminates() {
+        // With the floor one step below the seed, the descent stops at the
+        // floor and the actuator goes idle (FrequencyTick forever, still
+        // enabled).
+        let mut actuator = WattVoltageActuator::new(
+            WattVoltageActuationLimits {
+                step_mv: 20,
+                rail_min_mv: 9080,
+                rail_max_mv: 9400,
+            },
+            &[(6, 9100)],
+        );
+        match actuator.decide(true, false) {
+            WattVoltageDecision::MoveVoltage { target_mv, .. } => assert_eq!(target_mv, 9080),
+            other => panic!("expected MoveVoltage, got {:?}", other),
+        }
+        assert!(actuator.on_readback(6, Some(9080)).is_none());
+        for _ in 0..10 {
+            assert_eq!(
+                actuator.decide(true, false),
+                WattVoltageDecision::FrequencyTick,
+                "floor reached — no further descent, no fault"
+            );
+        }
+        assert!(!actuator.disabled());
+    }
+
+    #[test]
+    fn watt_voltage_property_never_two_moves_without_verified_readback() {
+        // THE W4-D4 property: V never moves two steps without an intervening
+        // verified readback. Drive a long adversarial schedule (deterministic
+        // pseudo-random lag/lie/verify mix) and assert the invariant holds
+        // on every emitted MoveVoltage.
+        let mut actuator = WattVoltageActuator::new(
+            WattVoltageActuationLimits {
+                step_mv: 20,
+                rail_min_mv: 8400,
+                rail_max_mv: 9400,
+            },
+            &[(6, 9100)],
+        );
+        let mut moves_since_last_verification: u32 = 0;
+        let mut total_moves = 0u32;
+        for tick in 0..600 {
+            let measured = det_noise(tick) > -0.9; // almost always measured
+            let decision = actuator.decide(measured, false);
+            match decision {
+                WattVoltageDecision::MoveVoltage {
+                    target_mv, from_mv, ..
+                } => {
+                    total_moves += 1;
+                    assert_eq!(
+                        moves_since_last_verification, 0,
+                        "tick {tick}: a second V move was proposed without an intervening verified readback"
+                    );
+                    assert!(target_mv < from_mv, "descent-only");
+                    assert!(from_mv - target_mv <= 20, "step bounded");
+                    assert!(
+                        target_mv >= 8400 && target_mv <= 9400,
+                        "inside the rail clamp"
+                    );
+                    moves_since_last_verification = 1;
+                    // Adversarial plant: lag most ticks, occasionally lie,
+                    // eventually tell the truth.
+                    let roll = det_noise(tick + 7777);
+                    if roll > 0.45 {
+                        // LIE: report the pre-move rail.
+                        if actuator.on_readback(6, Some(from_mv)).is_some() {
+                            // Failsafe fired — actuator disabled; the
+                            // property is vacuously safe from here on.
+                            assert!(actuator.disabled());
+                            break;
+                        }
+                    } else if roll > -0.35 {
+                        // LAG: hold (no failsafe within budget).
+                        let _ = actuator.on_readback(6, None);
+                    } else {
+                        // Truthful late readback: verify, clearing the gate.
+                        let _ = actuator.on_readback(6, Some(target_mv));
+                        if !actuator.has_pending_move() {
+                            moves_since_last_verification = 0;
+                        }
+                    }
+                }
+                WattVoltageDecision::VerifyReadback { target_mv, .. } => {
+                    // Re-verify with a truthful sample after some lag.
+                    let roll = det_noise(tick + 4242);
+                    if roll > -0.6 {
+                        let _ = actuator.on_readback(6, Some(target_mv));
+                        if !actuator.has_pending_move() {
+                            moves_since_last_verification = 0;
+                        }
+                    } else {
+                        let _ = actuator.on_readback(6, None);
+                    }
+                }
+                WattVoltageDecision::Failsafe(_) => {
+                    assert!(actuator.disabled());
+                    break;
+                }
+                WattVoltageDecision::FrequencyTick => {}
+            }
+        }
+        assert!(total_moves > 0, "schedule must exercise at least one move");
     }
 }

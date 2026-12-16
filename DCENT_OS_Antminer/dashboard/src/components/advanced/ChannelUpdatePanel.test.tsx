@@ -98,4 +98,40 @@ describe('Channel update operator flow', () => {
     expect(api.discardChannelDownload).toHaveBeenCalledWith('old-stage');
     expect(api.applyChannelUpdate).not.toHaveBeenCalled();
   });
+
+  it('presents RG-V 0.9.0-beta.1 -> 0.11.0 upgrade and refuses replayed 0.10.0 without auto-install', async () => {
+    const v0110Candidate = {
+      board_target: 'am1-s9',
+      version: '0.11.0',
+      minimum_version: '0.9.0-beta.1',
+      release_channel: 'beta',
+      sha256: 'c'.repeat(64),
+      size: 2048,
+    };
+    const v0110Checked = {
+      status: 'available',
+      board_target: 'am1-s9',
+      current_version: '0.9.0-beta.1',
+      release_channel: 'beta',
+      feed_sha256: 'd'.repeat(64),
+      candidate: v0110Candidate,
+      update_started: false,
+    };
+    vi.mocked(api.checkChannelUpdate).mockResolvedValueOnce(v0110Checked as never);
+    render(<ChannelUpdatePanel />);
+    fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
+    expect(await screen.findByRole('button', { name: 'Download and verify' })).toBeTruthy();
+    expect(api.applyChannelUpdate).not.toHaveBeenCalled();
+
+    cleanup();
+    vi.mocked(api.checkChannelUpdate).mockRejectedValueOnce(
+      new Error('This signed release is older than the installed version; a replayed channel cannot downgrade.'),
+    );
+    render(<ChannelUpdatePanel />);
+    fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('cannot downgrade');
+    expect(screen.queryByRole('button', { name: 'Download and verify' })).toBeNull();
+    expect(api.fetchChannelUpdate).not.toHaveBeenCalled();
+    expect(api.applyChannelUpdate).not.toHaveBeenCalled();
+  });
 });

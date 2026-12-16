@@ -12,6 +12,9 @@
 mod chain;
 mod fan;
 mod gpio;
+// Round-5 lane L-O: the sim hydro board (clock-injected sensor schedules
+// + failure knobs for the cooling-custody platform sources).
+mod hydro;
 mod model_state;
 mod psu_dspic;
 
@@ -26,8 +29,12 @@ use crate::platform::{
 use crate::{HalError, Result};
 
 pub use chain::{SimBm1397PlusBackend, SimBm1398WireFault, SimChain, SimChainObserver, SimNoncePolicy, SimPic16Operation, TraceEvent};
+pub use hydro::{HydroSimSlot, SimHydroBoard};
 pub use model_state::SimSiliconState;
-pub use psu_dspic::{SimControllerKind, SimI2cBackend, SimPic16Fault, SimPic16Snapshot};
+pub use psu_dspic::{
+    SimControllerKind, SimI2cBackend, SimPic16CutProbe, SimPic16Fault, SimPic16RailSample, SimPic16ReadbackFaults,
+    SimPic16Snapshot,
+};
 
 pub const SIM_ALLOW_ENV: &str = "DCENT_SIM_HAL";
 pub const SIM_ACK_ENV: &str = "DCENT_CONFIRM_SIM_HAL_IS_NOT_REAL_HARDWARE";
@@ -313,7 +320,14 @@ impl SimPlatform {
             scaffold_allow.as_deref(),
             scaffold_ack.as_deref(),
         )?;
-        Ok(Self::new(selected))
+        let platform = Self::new(selected);
+        // W4-D4 readback fault knobs (wave6d F3): simulator-only
+        // diagnostics honored on the daemon path. Strict parse — a
+        // refused value keeps injection OFF, is retained queryable, and
+        // warns into the daemon log.
+        let (faults, env_error) = SimPic16ReadbackFaults::from_env();
+        platform.i2c.set_readback_faults(faults, env_error)?;
+        Ok(platform)
     }
 
     pub const fn profile(&self) -> SimBoardProfile {
@@ -372,6 +386,28 @@ impl SimPlatform {
 
     pub fn pic16_snapshot(&self, bus: u8, address: u8) -> Result<SimPic16Snapshot> {
         self.i2c.pic16_snapshot(bus, address)
+    }
+
+    /// Attach independent continuously sampled fixture inputs to this endpoint.
+    /// A cached rail sample alone cannot certify a later cut.
+    pub fn configure_pic16_cut_probe(
+        &self,
+        bus: u8,
+        address: u8,
+        probe: Option<SimPic16CutProbe>,
+    ) -> Result<()> {
+        self.i2c.configure_pic16_cut_probe(bus, address, probe)
+    }
+
+    /// Publish a simulated sensor sample at the current virtual time, or
+    /// withdraw it. PIC commands and watchdog expiry never publish samples.
+    pub fn set_pic16_rail_feedback(
+        &self,
+        bus: u8,
+        address: u8,
+        powered: Option<bool>,
+    ) -> Result<()> {
+        self.i2c.set_pic16_rail_feedback(bus, address, powered)
     }
 
     /// Explicitly establish simulator-only ASIC-chain liveness for one powered

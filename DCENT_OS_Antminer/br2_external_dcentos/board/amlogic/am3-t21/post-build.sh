@@ -49,7 +49,7 @@ rm -f "${TARGET_DIR}/etc/init.d/S50telnet" "${TARGET_DIR}/usr/sbin/telnetd"
 rm -f "${TARGET_DIR}/usr/sbin/in.telnetd" "${TARGET_DIR}/usr/bin/telnet"
 rm -f "${TARGET_DIR}/etc/default/telnet" 2>/dev/null || true
 
-chmod +x "${TARGET_DIR}"/etc/dcentos-early-init.sh 2>/dev/null || true
+chmod 0755 "${TARGET_DIR}/etc/dcentos-early-init.sh"
 chmod +x "${TARGET_DIR}"/root/tools/*.py 2>/dev/null || true
 chmod +x "${TARGET_DIR}"/root/tools/*.sh 2>/dev/null || true
 chmod +x "${TARGET_DIR}"/usr/bin/dcent-shell 2>/dev/null || true
@@ -99,7 +99,8 @@ if [ -f "$DCENTOS_INIT" ]; then
     chmod 755 "${TARGET_DIR}/sbin/init"
     echo "DCENTos post-build (am3-t21): installed dcentos-init as /sbin/init"
 else
-    echo "DCENTos post-build (am3-t21): WARNING: dcentos-init not found at $DCENTOS_INIT"
+    echo "DCENTos post-build (am3-t21): ERROR: dcentos-init not found at $DCENTOS_INIT" >&2
+    exit 1
 fi
 
 DCENTRALD_BIN="${BR2_EXTERNAL_DCENTOS_PATH}/../dcentrald/target/aarch64-unknown-linux-musl/release/dcentrald"
@@ -149,8 +150,9 @@ echo "am3-aml-t21"  > "${TARGET_DIR}/etc/dcentos/platform"
 
 python3 "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/provision_runtime_policy.py" "$TARGET_DIR"
 MUTATION_POLICY=$(tr -d ' \t\r\n' < "${TARGET_DIR}/etc/dcentos/mutation_policy" 2>/dev/null || true)
-if [ "$MUTATION_POLICY" != management-only ]; then
-    echo "DCENTos post-build (am3-t21): ERROR: missing management-only mutation policy" >&2
+if ! grep -Fx daemon-hardware "${TARGET_DIR}/etc/dcentos/mutation_policy" >/dev/null \
+    || ! grep -Fx boot-safeoff "${TARGET_DIR}/etc/dcentos/mutation_policy" >/dev/null; then
+    echo "DCENTos post-build (am3-t21): ERROR: missing required runtime policy capabilities (got: $MUTATION_POLICY)" >&2
     exit 1
 fi
 
@@ -160,7 +162,7 @@ fi
 # write/readback, boot, and rollback evidence.
 
 # Stock-Bitmain manifest (parity with zynq board post-build).
-MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../knowledge-base/firmware-archive/stock-bitmain-manifest.json"
+MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
 if [ -f "$MANIFEST_SRC" ]; then
     cp "$MANIFEST_SRC" "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json"
     chmod 644 "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json" 2>/dev/null || true
@@ -172,7 +174,13 @@ if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
         echo "DCENTos post-build (am3-t21): ERROR: release public key not found at ${DCENT_RELEASE_PUBKEY_FILE}" >&2
         exit 1
     fi
+    # A2 (round-5 v2 revision): the anchor prefers the registry-derived
+# multi-block PEM (all listed keys, current first) when composed.
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "${DCENT_RELEASE_ANCHOR_FILE}" ]; then
+    cp "${DCENT_RELEASE_ANCHOR_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+else
     cp "${DCENT_RELEASE_PUBKEY_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+fi
     chmod 644 "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
 elif [ "${DCENT_REQUIRE_RELEASE_KEY:-0}" = "1" ]; then
     echo "DCENTos post-build (am3-t21): ERROR: DCENT_REQUIRE_RELEASE_KEY=1 but DCENT_RELEASE_PUBKEY_FILE is not set" >&2

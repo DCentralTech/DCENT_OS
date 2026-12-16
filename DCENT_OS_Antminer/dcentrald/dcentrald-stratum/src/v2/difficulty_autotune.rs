@@ -78,6 +78,7 @@ impl Sv2DifficultyState {
         let channel_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
         let mut share_target = [0u8; 32];
         share_target.copy_from_slice(&payload[4..36]);
+        share_target.reverse(); // Wire U256 is LE; internal targets are numeric BE.
         Ok(self.apply_target(channel_id, share_target))
     }
 }
@@ -144,7 +145,7 @@ mod tests {
 
         let mut payload = Vec::new();
         payload.extend_from_slice(&7u32.to_le_bytes());
-        payload.extend_from_slice(&difficulty_to_target(4096.0));
+        payload.extend(difficulty_to_target(4096.0).iter().rev());
         let second = state.apply_set_target_payload(&payload).unwrap();
 
         assert_eq!(second.channel_id, 7);
@@ -318,7 +319,7 @@ mod tests {
 
         let mut payload = Vec::new();
         payload.extend_from_slice(&5u32.to_le_bytes());
-        payload.extend_from_slice(&target);
+        payload.extend(target.iter().rev());
         payload.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // trailing garbage
 
         let update = state.apply_set_target_payload(&payload).unwrap();

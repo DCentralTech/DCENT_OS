@@ -87,8 +87,18 @@ pub const BM1368_TABLE: SiliconTable = SiliconTable {
     live_status: crate::ChipStatus::LiveConfirmed,
 };
 
-/// Per-chip cores per chip-init-sequences.md.
-pub const BM1368_CORES_PER_CHIP: u32 = 1280;
+/// Small cores per chip. RE-ADJUDICATED 2026-11-05 (round-5
+/// MODEL-MATRIX-DIFF): four independent sources declare **1276** — the
+/// t21-merge stock topol (BHB68701, `asic_small_core_num: 1276`, 80 big ×
+/// 16/core), the s21-hydro stock record (HHB68601, "BM1368 80+1276
+/// cores"), the Bitmain topology DB, and the ePIC DB — the same
+/// totals-authoritative-never-recomputed shape that retired BM1370's
+/// copied `1280` fixture product on 2026-10-12 (see
+/// `hashboard_topology.rs` divergence note #2). The former `1280` was the
+/// 80×16 recomputation Bitmain's own DB arithmetic contradicts (their
+/// 1276 is the shipped silicon count, an off-by-a-few total in the
+/// BM1370-2048−8 class). No runtime consumer existed at the flip.
+pub const BM1368_CORES_PER_CHIP: u32 = 1276;
 
 /// Standard Antminer S21 chips per chain (108).
 pub const BM1368_CHIPS_PER_CHAIN_S21: u32 = 108;
@@ -119,7 +129,7 @@ pub const BM1368_VOLTAGE_DOMAINS: u32 = 12;
 // from the in-repo RE corpus — NO fabricated values:
 //   -  §6
 //     (BM1368) + §13 cheat-sheet + §6.3 cores + §14 coverage table.
-//
+//   -
 //     "## BM1368 (S21 Amlogic)" SPEC BLOCK (chip ID, cores, stride, baud,
 //     NoPic, HASHCOUNTING) + RESET / MISCCTRL / TICKETMASK steps.
 //   -  §1 chip
@@ -155,16 +165,16 @@ pub mod chip {
     /// CRC5 command-CRC init value (`DCENT_OS_Antminer/).
     pub const CRC5_CMD_INIT: u8 = 0x1F;
 
-    /// Per-chip core count. Source: `chip-init-sequences.md` BM1368
-    /// SPEC BLOCK (`Cores per chip: 1024`) — NOTE the canonical
-    /// silicon-profile value used elsewhere in this module is **1280**
-    /// (80 big × 16 small, S21 fixture-RE confirmed 2026-04-12, PLL
-    /// bible §6.3 + ). The 1024 in the older
-    /// init-sequence SPEC BLOCK is the *small-core matrix* count; 1280
-    /// is the fixture-RE total. We pin **1280** to stay consistent with
-    /// the long-standing [`BM1368_CORES_PER_CHIP`] constant and the
-    /// fixture-RE source of truth.
-    pub const CORES_PER_CHIP: u32 = 1280;
+    /// Per-chip core count, following [`BM1368_CORES_PER_CHIP`].
+    /// RE-ADJUDICATED 2026-11-05 (round-5 MODEL-MATRIX-DIFF): **1276**,
+    /// the total four independent sources declare (t21-merge + s21-hydro
+    /// stock topols, the Bitmain DB, the ePIC DB) — totals authoritative,
+    /// never recomputed, per the BM1370-2040 precedent. The former 1280
+    /// was the 80×16 recomputation (fixture-RE 2026-04-12); the older
+    /// `chip-init-sequences.md` SPEC BLOCK's 1024 is the small-core
+    /// matrix count. See the [`BM1368_CORES_PER_CHIP`] doc for the full
+    /// provenance.
+    pub const CORES_PER_CHIP: u32 = 1276;
 
     /// Address stride / interval between sequential chips on a chain.
     /// Source: driver `bm1368.rs:49`
@@ -497,7 +507,9 @@ mod tests {
 
     #[test]
     fn s21_hardware_constants_match_re_doc() {
-        assert_eq!(BM1368_CORES_PER_CHIP, 1280);
+        // Re-adjudicated 1280 -> 1276 (2026-11-05): stock topols x2 + DBs x2
+        // agree on 1276; the 80x16 product retires (BM1370 precedent).
+        assert_eq!(BM1368_CORES_PER_CHIP, 1276);
         assert_eq!(BM1368_CHIPS_PER_CHAIN_S21, 108);
         assert_eq!(BM1368_CHAIN_COUNT_S21, 3);
         // 108 Ã— 3 = 324 chips total per S21.
@@ -595,10 +607,11 @@ mod tests {
     }
 
     #[test]
-    fn cores_per_chip_is_1280_fixture_re() {
-        // PLL bible §6.3 + MASTER_CHIP_CATALOG (80 big × 16 small).
-        assert_eq!(chip::CORES_PER_CHIP, 1280);
-        // Must agree with the long-standing module constant.
+    fn cores_per_chip_is_1276_stock_totals() {
+        // Re-adjudicated 2026-11-05 (round-5): the 80x16 fixture product
+        // (1280) retired; stock totals x2 + DBs x2 pin 1276 (BM1370 shape).
+        assert_eq!(chip::CORES_PER_CHIP, 1276);
+        // Must agree with the module constant (both re-adjudicated together).
         assert_eq!(chip::CORES_PER_CHIP, BM1368_CORES_PER_CHIP);
     }
 

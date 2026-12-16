@@ -28,6 +28,7 @@ pub mod aging_tracker;
 /// only — gates the AT-3..13 DVFS efficiency build; adds no closed-loop voltage
 /// adjustment and the autotuner stays default-disabled.
 pub mod chain_voltage;
+pub mod chain_field_guard;
 // Wave E (RE-004 closure, 2026-05-19): clean-room cross-firmware bad-chip
 // supervisor (4-state per-chip FSM Healthy/Degraded/Bad/Missing) layered on
 // top of the existing chip_stats / chip_health surfaces. Compiled always;
@@ -54,6 +55,7 @@ pub mod error_model;
 pub mod event_log;
 pub mod fleet;
 pub mod mcr_fit;
+pub mod mcr_online;
 pub mod power_budget;
 /// Closed-loop watt-anchored power-target controller (PID). Opt-in, default-inert
 /// (not wired into the live tuner runtime); complements the feed-forward-only
@@ -75,9 +77,23 @@ pub mod profitability;
 /// - `~/
 pub mod pvt_envelope;
 pub mod schedule;
+/// W6d-F2 (2026-10-07, wave6/e2-selfcal-design.md): bounded first-contact
+/// SELF-CALIBRATION supervisor FSM — pure, injected-tick, host-testable.
+/// Default-off (`[autotuner] selfcal_enabled` / `DCENT_SELFCAL_ENABLED`):
+/// no session is ever constructed until the operator opts in. Widen-only-
+/// downward-in-risk, [0.5, 2.0]x CMOS-prior plausibility clamp,
+/// command-epoch contract, 45-min global safe-stock watchdog, per-UNIT
+/// calibration store (`<profile_path>/selfcal.json`, fingerprint +
+/// cooling-medium keyed, durable_json discipline). Wired in `tuner.rs`
+/// immediately after the first-boot gate park loop; actuation reuses the
+/// W4-D4 guarded SET -> readback VERIFY substrate verbatim.
+pub mod selfcal;
 pub mod silicon_profile_select;
 pub mod silicon_report;
 pub mod state_persistence;
+pub mod measured_efficiency;
+pub mod efficiency_replay;
+pub mod verified_profile_ladder;
 pub mod telemetry;
 pub mod thermal_comp;
 pub mod tuner;
@@ -110,6 +126,15 @@ pub mod tuner_stability;
 pub mod vnish_phase_fsm;
 pub mod voltage_domain;
 pub mod voltage_search;
+/// W15-D4 (2026-10-15): watts-anchored power targeting — the service-layer
+/// control loop closing superiority-matrix row D4. Wraps the W4-D4 watt-PID
+/// core with the operator-grade rails: thermal-guard yield, telemetry-
+/// freshness fallback to the frequency-anchored mode, deadband +
+/// min-actuation-interval hysteresis, per-chip frequency slew, a four-state
+/// machine and a decision-audit trail. Default OFF
+/// (`[autotuner.watts_anchor]`); the tuner's Power path stays byte-identical
+/// until the operator opts in.
+pub mod watts_anchor;
 
 use thiserror::Error;
 
@@ -133,14 +158,19 @@ use thiserror::Error;
 ///   — distinct nonce slots the FPGA can attribute back to a chip. This
 ///   is what `expected_nps_for_chip` and `cores_for_chip` return.
 ///
-/// For BM1387/BM1366/BM1368 the two values are identical. BM1362 is the
-/// split case: 4 big engines vs 894 declared (514 SG-1-corrected) slots.
+/// For BM1387/BM1366/BM1368 the two values are identical. BM1362 and
+/// BM1370 are the split cases: 65 big (hashing) cores vs 514 declared
+/// small-core nonce slots, and 128 big vs 2040 slots respectively (all
+/// first-party stock `topol.conf` facts since the 2026-10-12 graduations —
+/// E15 stock evidence).
 ///
 /// SG-1 (rank 24, 2026-08-02): `cores_for_chip` and `expected_nps_for_chip`
 /// honour the default-OFF `DCENT_SG1_CORRECTED_NONCE_CORES=1` flag via
-/// `MinerProfile::nonce_attribution_cores_effective` — flag unset, they
-/// return exactly the declared values (BM1362=894, BM1370=1280); flag set,
-/// the corrected BM1362=514 / BM1370=2040. See
+/// `MinerProfile::nonce_attribution_cores_effective`. Both corrected chips
+/// have since GRADUATED on first-party stock `topol.conf` evidence (BM1362
+/// → 514 and BM1370 → 2040 are now the DECLARED defaults, 2026-10-12), so
+/// the flag is a NO-OP in every mode and the correction table is empty;
+/// the flag plumbing is retained as the rank-24 audit trail. See
 /// `dcentrald_asic::drivers::sg1_corrected_nonce_attribution_cores` for the
 /// evidence chain.
 ///
@@ -560,6 +590,29 @@ pub enum AutoTunerCommand {
         policy: config::NightPowerPolicy,
         ack_tx: tokio::sync::oneshot::Sender<AutoTunerNightPowerResult>,
     },
+    ///  / R1 §2.4: the EFFECTIVE cooling medium changed (operator
+    /// redeclaration, or the fail-safe external-loop → air fallback from
+    /// the cooling-switch arbiter). The tuner reacts with the medium-change
+    /// choreography: (1) re-resolve the variant guard under the new medium,
+    /// (2) CLEAR the `FrequencyLimitSource::AtmStep` ceiling (no stale
+    /// ceiling from the previous profile), and (3) trigger a selfcal **full
+    /// COLD recal** with `RecalCause::CoolingMediumChange` — the selfcal
+    /// store keys on the medium label, so medium-fitted parameters NEVER
+    /// warm-transfer (F2/E2; `load_warm_start_eligible` already forces a
+    /// cold start on label mismatch). Idempotent: a command carrying the
+    /// already-effective medium is acknowledged without side effects.
+    CoolingMediumChanged {
+        medium: dcentrald_common::cooling_medium::CoolingMedium,
+        ack_tx: tokio::sync::oneshot::Sender<AutoTunerCommandResult>,
+    },
+    /// Thermal actor already owns a retained AtmStep reset for every active
+    /// chain. Re-arm the medium/variant guard and cold recalibration without
+    /// emitting a second delayed clear from this independent producer.
+    /// Legacy CoolingMediumChanged retains its existing clear contract.
+    CoolingMediumChangedWithThermalReset {
+        medium: dcentrald_common::cooling_medium::CoolingMedium,
+        ack_tx: tokio::sync::oneshot::Sender<AutoTunerCommandResult>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -698,29 +751,63 @@ pub use chain_voltage::{
     RailVoltageSource, RAIL_MAX_MV,
 };
 pub use chip_health::{ChipHealthLevel, ChipHealthStatus, ChipHealthTracker};
-pub use chip_stats::ChipStatsSnapshot;
+pub use chip_stats::{ChainAttributionView, ChipStatsSnapshot};
+pub use chain_field_guard::{
+    ChainFieldGuard, ChainFieldGuardConfig, ChainFieldGuardEvent, ChainFieldGuardStatus,
+};
 pub use config::{
     am2_bm1362_max_freq_for_sku, am2_voltage_autotune_enabled, autotuner_capabilities_for_chip,
     autotuner_capabilities_for_chip_with_voltage_autotune,
     autotuner_capabilities_for_mixed_families, autotuner_preset_display_name,
     clamp_am2_dspic_autotune_voltage_mv, is_supported_autotuner_preset,
     is_supported_autotuner_preset_for_capabilities, night_mode_read_truth,
-    resolve_autotuner_policy, AutoTunerConfig, AutotunerCapabilityStatus, AutotunerPresetDef,
-    Bm1362SkuClass, NightModeReadTruth, NightPowerPolicy, ResolvedAutotunerPolicy,
-    AM2_DSPIC_VOLTAGE_AUTOTUNE_MAX_MV, AM2_DSPIC_VOLTAGE_AUTOTUNE_MIN_MV, AM2_VOLTAGE_AUTOTUNE_ENV,
-    AUTOTUNER_PRESETS,
+    power_target_voltage_actuation_effective, resolve_autotuner_policy, AutoTunerConfig,
+    AutotunerCapabilityStatus, AutotunerPresetDef, Bm1362SkuClass, NightModeReadTruth,
+    NightPowerPolicy, PowerTargetVoltageActuationStatus, ResolvedAutotunerPolicy,
+    ShippingTuningPermission, AM2_DSPIC_VOLTAGE_AUTOTUNE_MAX_MV, AM2_DSPIC_VOLTAGE_AUTOTUNE_MIN_MV,
+    AM2_VOLTAGE_AUTOTUNE_ENV, AUTOTUNER_PRESETS, POWER_TARGET_VOLTAGE_ACTUATION_ENV,
+    POWER_TARGET_VOLTAGE_STEP_DEFAULT_MV, POWER_TARGET_VOLTAGE_STEP_MAX_MV,
+    POWER_TARGET_VOLTAGE_STEP_MIN_MV,
 };
 pub use event_log::{EventLogger, SafetyEvent, SafetyEventType};
+pub use selfcal::{
+    selfcal_enabled_effective, ProbeOutcome, RecalCause, RefusalReason, SelfCalAction,
+    SelfCalBounds, SelfCalStatus, SelfCalTier, SelfCalTick, Session as SelfCalSession,
+    UnitCalibrationStore, WidenProbe, WarmStartDecision,
+};
 pub use fleet::ChipBinningDatabase;
 pub use fleet::FleetProfile;
+pub use mcr_online::{
+    McrDomainProposal, McrOnlineEstimator, McrOnlineFitConfig, McrOnlineFitEngine,
+    McrOnlineSample,
+};
+pub use bad_chip_actuation::{
+    plan_throttle_neighbor_compensation, NeighborBoostIntent, NeighborChipCandidate,
+    NeighborCompensationPolicy,
+};
+pub use binary_search::{
+    evaluate_sequential_confidence, wilson_error_bounds, ConfidenceVerdict,
+    FinePllBisectionState, FinePllRefinementConfig, DEFAULT_SEQUENTIAL_SIGMA,
+};
+pub use measured_efficiency::{
+    ClosedLoopAction, ClosedLoopEfficiencyConfig, ClosedLoopEfficiencyController,
+    MeteredPowerProvenance,
+};
 pub use power_budget::{
     btu_from_watts, LivePowerEstimate, PowerAuthorityKind, PowerAuthoritySample, PowerCalibration,
-    PowerEnvelope,
+    PowerEnvelope, PsuBudgetCeiling, DEFAULT_CONSERVATIVE_AC_TO_DC_EFFICIENCY,
+    DEFAULT_PSU_CONTINUOUS_MARGIN,
 };
 pub use power_pid::{
     allocate_power_target_step, estimated_power_sample, pmbus_power_sample,
     resolve_power_mode_target_watts, watt_pid_should_step, PidGains, WattCommand, WattControlStep,
-    WattTargetController, WattTargetPid,
+    WattTargetController, WattTargetPid, WattVoltageActuationLimits, WattVoltageActuator,
+    WattVoltageDecision, WattVoltageFailsafe,
+};
+pub use watts_anchor::{
+    watts_anchor_enabled_effective, WattsAnchorAction, WattsAnchorAuditEntry,
+    WattsAnchorController, WattsAnchorSettings, WattsAnchorState, WattsAnchorStatus,
+    WattsAnchorTick, WATTS_ANCHOR_AUDIT_RING_CAP, WATTS_ANCHOR_ENV,
 };
 pub use profile::{ChipProfile, TuningProfile};
 pub use profitability::{
@@ -731,12 +818,16 @@ pub use profitability::{
 pub use schedule::PowerSchedule;
 pub use silicon_report::SiliconReport;
 pub use state_persistence::{
-    AutotunerHardwareFingerprint, AutotunerResumeState, LastKnownGoodChainState,
-    LastKnownGoodChipState,
+    inspect_resume_state_for_api, is_valid_sha256_hex, AutotunerFirmwareIdentity,
+    AutotunerHardwareFingerprint, AutotunerResumeState, AutotunerResumeStateV2,
+    LastKnownGoodChainState, LastKnownGoodChipState, ResumeStateEvaluation,
+    ResumeStateRejectionReason, VerifiedTargetAnchorRef, AUTOTUNER_STATE_VERSION,
+    AUTOTUNER_STATE_VERSION_V1,
 };
 pub use telemetry::{
-    build_efficiency_snapshot, export_runs_csv, AcceptedWorkSignal, EfficiencySnapshot,
-    TelemetryExportState, TelemetryRecorder, TuningRun,
+    build_efficiency_snapshot, export_runs_csv, AcceptedWorkSignal, BelowNominalCoverage,
+    ConvergencePhaseDurations, EfficiencySnapshot, TelemetryExportState, TelemetryRecorder,
+    TuningRun,
 };
 pub use tuner::AutoTuner;
 pub use tuner::{
@@ -859,19 +950,26 @@ mod tests {
         );
     }
 
-    /// W6.8: BM1362 is the canonical "split" chip — 4 big SHA-256 engines
-    /// per chip vs a much larger nonce-attribution slot count. The
-    /// autotuner must see slots, the driver must see 4 (engines). This test
-    /// pins both and proves they live in distinct `MinerProfile` fields.
+    /// W6.8: BM1362 is the canonical "split" chip — big (hashing) cores
+    /// per chip vs a different nonce-attribution slot count. The autotuner
+    /// must see slots, the driver must see big cores (engine-state). This
+    /// test pins both and proves they live in distinct `MinerProfile`
+    /// fields.
     ///
-    /// SG-1 rank-24 edit (2026-08-02, deliberate — NOT a deletion): the
-    /// W6.8 894 pin is kept, but re-scoped to what it truly proves — the
-    /// DECLARED flag-off default. 894 is inconsistent with BM1362's own
-    /// ghs_per_mhz (0.550 → ~550 implied slots; +63% over-prediction that
-    /// throttles healthy S19j Pro silicon, SG-1). The corrected value 514
-    /// ships behind the default-OFF `DCENT_SG1_CORRECTED_NONCE_CORES` flag
-    /// and is pinned here through the PURE correction path so this test
-    /// stays env-independent. The env wiring itself is proven by
+    /// SG-1 rank-24 edit (2026-08-02) → GRADUATED 2026-10-12 (lane
+    /// `prod-ready/bm1362-cores-20261012`, deliberate edit): the corrected
+    /// value 514 — previously behind the default-OFF
+    /// `DCENT_SG1_CORRECTED_NONCE_CORES` flag — is now the DECLARED
+    /// default, promoted by first-party stock `topol.conf`
+    /// `asic_small_core_num: 514` (S19j/S19j Pro zynq images, sha256
+    /// `61a6404b…`; E15 stock-topol crosscheck §3 + E15 nonce doc §2).
+    /// The same evidence re-derived `cores_per_chip` 4 → 65 big cores
+    /// (`asic_core_num`, 8 small per core). The retired 894 was borrowed
+    /// from BM1366, sat 38.5% off the profile's own ghs_per_mhz (0.550 →
+    /// ~550 implied slots), and over-predicted hashrate by 63% (permanent
+    /// step_down_freq throttling of healthy S19j Pro silicon). The
+    /// correction-table arm, the rank-3 consistency-gate allowlist entry,
+    /// and this pin moved in ONE commit. The env wiring remains proven by
     /// `sg1_flag_default_off_then_env_wires_production_path` in
     /// dcentrald-asic's consistency-gate binary (single env-mutating test).
     #[test]
@@ -879,42 +977,48 @@ mod tests {
         let profile = dcentrald_asic::drivers::MinerProfile::for_chip(0x1362)
             .expect("BM1362 profile should exist");
         assert_eq!(
-            profile.cores_per_chip, 4,
-            "BM1362 must keep the 4 big-engine count for engine-state bookkeeping",
+            profile.cores_per_chip, 65,
+            "BM1362 must carry the stock-proven 65-big-core count (asic_core_num) \
+             for engine-state bookkeeping",
         );
         assert_eq!(
-            profile.nonce_attribution_cores, 894,
-            "BM1362's DECLARED slot count stays 894 (the flag-off legacy default; \
-             SG-1 rank 24 ships 514 behind DCENT_SG1_CORRECTED_NONCE_CORES). If \
-             the default has deliberately flipped, update this pin, the SG-1 \
-             correction table, and the rank-3 consistency gate in ONE commit.",
+            profile.nonce_attribution_cores, 514,
+            "BM1362's DECLARED slot count is the stock-proven 514 (SG-1 graduated \
+             2026-10-12; asic_small_core_num). If this changes again, update the \
+             SG-1 correction table, the rank-3 consistency gate, and this pin in \
+             ONE commit with corpus evidence.",
         );
         assert_ne!(
             profile.cores_per_chip, profile.nonce_attribution_cores,
             "BM1362 is the split chip — engine count and slot count must differ",
         );
-        // SG-1 corrected slot count (pure path, env-independent): 514,
-        // admitted by BM1362's own ghs_per_mhz (0.550 → ~550, 7.0% off).
+        // Graduated: the pure correction path is identical to the declared
+        // field for BM1362 (no SG-1 arm remains — flag is a no-op).
         assert_eq!(
             profile.nonce_attribution_cores_with_correction(true),
             514,
-            "BM1362 SG-1 corrected slot count must be 514 (rank 24)",
+            "BM1362 correction path must equal the declared 514 (graduated 2026-10-12)",
+        );
+        assert_eq!(
+            dcentrald_asic::drivers::sg1_corrected_nonce_attribution_cores(0x1362),
+            None,
+            "BM1362 must carry no SG-1 correction arm after graduation",
         );
 
         // Autotuner public surface returns the slot count, not the engine
         // count. `cores_for_chip` consumes the effective (flag-aware)
-        // accessor; under the default flag-off CI environment that is the
-        // declared 894 — and never the 4-engine count.
+        // accessor; under every flag mode that is the declared 514 — and
+        // never the 65-big-core count.
         let cores = crate::chip_geometry::cores_for_chip(0x1362).expect("BM1362 cores");
         assert_eq!(
             cores,
             profile.nonce_attribution_cores_effective(),
             "autotuner chip_geometry::cores_for_chip(0x1362) must return the \
-             effective nonce-attribution slot count, not cores_per_chip (4)",
+             effective nonce-attribution slot count, not cores_per_chip (65)",
         );
         assert_ne!(
             cores, profile.cores_per_chip,
-            "cores_for_chip must never return the 4-engine count for BM1362",
+            "cores_for_chip must never return the big-engine count for BM1362",
         );
 
         // BM1387 control: both fields agree at 114.
@@ -929,7 +1033,8 @@ mod tests {
     /// XIL enumerates 28..110 of 126 BM1362 chips across AC cycles. The
     /// autotuner's expected nonce-rate for the chain must scale with
     /// the ACTUAL enumerated chip count using the W6.8 split-chip slot
-    /// value (894), NOT the 4-engine count and NOT a fixed 126. A
+    /// value (514 since the 2026-10-12 graduation), NOT the 65-big-core
+    /// count and NOT a fixed 126. A
     /// mid-run chip-count change therefore changes expected NPS — the
     /// daemon treats that as a StepUpGate-blocking event (the
     /// `StepUpGateSignal` machinery in this crate already gates step-up
@@ -952,7 +1057,7 @@ mod tests {
             );
         }
 
-        // The 894-slot geometry is what drives it: doubling chips
+        // The 514-slot geometry is what drives it: doubling chips
         // doubles expected NPS (a fixed-126 assumption would NOT).
         let n28 = per_chip * 28.0;
         let n56 = per_chip * 56.0;
@@ -961,12 +1066,14 @@ mod tests {
             "expected NPS must be linear in the enumerated chip count",
         );
 
-        // Pin: per-chip NPS uses 894 slots, not the 4-engine count.
-        let nps_894 = (525.0_f64 * 894.0 * 1e6) / (256.0 * 4.294_967_296e9);
+        // Pin: per-chip NPS uses the 514 stock-proven slots, not the
+        // 65-big-core count (asic_small_core_num, E15 stock evidence
+        // 2026-10-12; retired: the borrowed-from-BM1366 894).
+        let nps_514 = (525.0_f64 * 514.0 * 1e6) / (256.0 * 4.294_967_296e9);
         assert!(
-            (per_chip - nps_894).abs() / nps_894 < 0.01,
-            "BM1362 per-chip NPS must derive from 894 nonce-attribution slots \
-             (got {per_chip}, expected ≈ {nps_894})",
+            (per_chip - nps_514).abs() / nps_514 < 0.01,
+            "BM1362 per-chip NPS must derive from 514 nonce-attribution slots \
+             (got {per_chip}, expected ≈ {nps_514})",
         );
     }
 

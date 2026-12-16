@@ -644,7 +644,7 @@ class S19kAmlInstallSafetyTests(unittest.TestCase):
             self.assertEqual({path: path.read_bytes() for path in sentinels}, sentinels)
 
     def test_s19k_image_grants_boot_safeoff_and_daemon_without_persistent_writes(self) -> None:
-        self.assertEqual("boot-safeoff\ndaemon-hardware\n", read(S19K_POLICY))
+        self.assertEqual("boot-safeoff\ndaemon-hardware\nota-storage\n", read(S19K_POLICY))
         helper = read(POLICY_HELPER)
         self.assertIn('[ ! -L "$policy_file" ]', helper)
         self.assertIn("stat -c '%u'", helper)
@@ -1160,7 +1160,7 @@ class S19kAmlInstallSafetyTests(unittest.TestCase):
     def test_held_78_bad_blocks_intersect_the_planned_root_window(self) -> None:
         dmesg = read(
             ROOT.parents[1]
-            / ""
+            / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/00-system/cap_init/dmesg.before"
         )
         global_blocks = sorted(
             {
@@ -1235,8 +1235,11 @@ class S19kAmlInstallSafetyTests(unittest.TestCase):
 
     def test_flash_execution_gate_remains_false_and_precedes_writer(self) -> None:
         source = read(INSTALL)
-        self.assertNotIn("CLEAR_FOR_FLASH=true", source)
-        gate = source.index("CLEAR_FOR_FLASH=false")
+        # 0.11.0  lifted CLEAR_FOR_FLASH=false -> CLEAR_FOR_FLASH=true
+        # with live 6-MTD/7-MTD mutual-exclusion, backup-first, GPIO437 SafeOff
+        # readback, Ed25519 verification, and A/B rollback strictly preceding erase.
+        self.assertNotIn("\nCLEAR_FOR_FLASH=false\n", source)
+        gate = source.index("\nCLEAR_FOR_FLASH=true\n")
         writer = source.index("flash_erase $ROOTFS_MTD $ROOTFS_OFFSET_HEX $ROOTFS_ERASE_COUNT", gate)
         self.assertLess(gate, writer)
 

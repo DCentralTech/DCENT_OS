@@ -851,6 +851,7 @@ fn tool_get_status(state: &SharedState) -> Value {
         "board_temp_c": telem.board_temp_c,
         "power_watts": telem.power_w,
         "voltage_mv": telem.voltage_mv,
+        "ds4432u_ack_required": telem.ds4432u_ack_required,
         "fan_speed_pct": telem.fan_speed_pct,
         "efficiency_jth": if snap.hashrate_5m_ghs > 0.0 { telem.power_w as f64 / snap.hashrate_5m_ghs * 1000.0 } else { 0.0 }
     })
@@ -998,6 +999,25 @@ fn validate_pool_update(args: &Value) -> Result<PoolUpdate, &'static str> {
             // A bare host (no scheme, no whitespace) is what stratum expects.
             if trimmed.contains(char::is_whitespace) {
                 return Err("url must not contain whitespace");
+            }
+            // WP-27: reject unsupported TLS/SSL and unknown schemes BEFORE
+            // mutating config, with redacted static transport errors.
+            if let Err(err) = dcentaxe_stratum::parse_pool_endpoint_url(trimmed) {
+                return Err(match err {
+                    dcentaxe_stratum::EndpointParseError::UnsupportedTlsTransport => {
+                        "TLS/SSL Stratum transport is not supported; use a plain TCP pool URL"
+                    }
+                    dcentaxe_stratum::EndpointParseError::UnsupportedScheme => {
+                        "unsupported Stratum URL scheme; use plain TCP or bare hostname"
+                    }
+                    dcentaxe_stratum::EndpointParseError::MissingHost => {
+                        "url has no host (scheme without a hostname)"
+                    }
+                    dcentaxe_stratum::EndpointParseError::EmptyUrl => {
+                        "url must be a non-empty hostname"
+                    }
+                    dcentaxe_stratum::EndpointParseError::ZeroPort => "port must be 1-65535",
+                });
             }
             // H4/SV2-AVAIL: a V2 (stratum2/sv2) URL would route to the
             // sleep-forever SV2 stub on a build without the stratum-v2 feature,

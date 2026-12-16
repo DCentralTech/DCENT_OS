@@ -1,0 +1,89 @@
+# Current native S19j SD management defaults. No inherited stock process,
+# per-unit identity, .25 Loki wiring or PSU-bypass authority is supplied.
+# Mining awaits the owner pool. Work still requires the unchanged exact runtime
+# recipe, observed carrier/ASIC and per-unit admission gates. The existing
+# dcentrald_s19jpro_xil_baked_default.toml and its APW3 invariant are separate.
+[general]
+hostname = "dcentos-s19jpro-sd"
+log_level = "info"
+
+[pool]
+url = ""
+worker = ""
+password = "x"
+protocol = "sv1"
+
+[mining]
+enabled = true
+model = "s19jpro"
+serial_chip_type = "BM1362"
+serial_chip_count = 126
+am2_boot_origin = "native_cold"
+frequency_mhz = 525
+# Per-chain BM1362 chip-rail target (regulated by dsPIC <= 14500 mV ceiling);
+# distinct from [psu].voltage_mv (15200 mV upstream APW121215a bus rail).
+voltage_mv = 13700
+am2_pll_ramp = false
+am2_no_nonce_timeout_s = 90
+passthrough = false
+# BIP320 ASICBoost version rolling is required for AM2 BM1362 serial work dispatch.
+version_rolling = true
+serial_device = "/dev/ttyS1"
+fpga_chain_base = "0x43C00000"
+fpga_chain_id = 1
+skip_fifo_reset = false
+skip_board_temp = false
+
+[power]
+psu_bypass = false
+max_watts = 1200
+
+[power.psu_override]
+enabled = false
+
+[psu]
+# Upstream APW121215a PSU bus rail (15.2 V); feeds the hashboard dsPIC DC-DC stages
+# which regulate per-chain chip rail voltage to [mining].voltage_mv (13.7 V).
+voltage_mv = 15200
+heartbeat_hz = 1
+watchdog_enabled = true
+i2c_address = 16
+transport = "gpio_bitbang"
+pwr_control_gpio = "gpio:907"
+
+[thermal]
+target_temp_c = 60
+hot_temp_c = 70
+dangerous_temp_c = 80
+fan_min_pwm = 10
+fan_max_pwm = 30
+fan_idle_pwm = 10
+
+[thermal.supervisor]
+enabled = true
+min_fans = 3
+
+[api]
+cgminer_port = 4028
+http_port = 8080
+websocket = true
+cgminer_bind_lan = true
+cgminer_lan_writes = false
+metrics_require_auth = true
+
+[watchdog]
+enabled = true
+kick_interval_s = 5
+
+[hash_on_disconnect]
+enabled = false
+
+[autotuner]
+enabled = false
+
+[donation]
+enabled = false
+percent = 0.0
+
+[mode]
+active = "standard"

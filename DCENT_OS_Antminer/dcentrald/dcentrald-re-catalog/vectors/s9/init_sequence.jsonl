@@ -1,4 +1,4 @@
-{"schema":"dcent-init-trace-v1","model":"s9","strictness":"exact","provenance":["","",""]}
+{"schema":"dcent-init-trace-v1","model":"s9","strictness":"exact","provenance":["","","vendor-inputs/extractions/s9/logs/bosminer_init_sequence.log"]}
 {"event":"baud_changed","chain_id":0,"baud":114678}
 {"event":"command","chain_id":0,"bytes":[88,9,0,12]}
 {"event":"command","chain_id":0,"bytes":[0,104,2,33]}

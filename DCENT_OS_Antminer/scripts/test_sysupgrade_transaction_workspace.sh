@@ -200,11 +200,26 @@ for _caller_spec in \
     expect_success "$_ws_caller_label derives fw_setenv input inside the workspace" \
         grep -Fq 'FW_SETENV_SCRIPT=$(dcent_sysupgrade_workspace_path fw-setenv.env)' "$_ws_caller_path"
     # shellcheck disable=SC2016
-    expect_success "$_ws_caller_label streams bounded readback bytes instead of storing images" \
-        grep -Fq '| head -c "$_size" | sha256sum' "$_ws_caller_path"
+    case "$_ws_caller_label" in
+        am1-s9)
+            expect_success "$_ws_caller_label streams bounded readback bytes instead of storing images" \
+                grep -Fq '| head -c "$_size" | sha256sum' "$_ws_caller_path"
+            ;;
+        *)
+            expect_success "$_ws_caller_label streams bounded readback bytes instead of storing images" \
+                sh -c 'grep -Fq '\''am2_ota_verify_payload_bytes "$2" "$3" "$4" --volume-prefix'\'' "$1" && grep -Fq "min(remaining, 256 * 1024)" "$2"' _ "$_ws_caller_path" "$PROJECT_ROOT/scripts/lib/am2_ota_boot.py"
+            ;;
+    esac
     expect_failure "$_ws_caller_label contains no historical predictable scratch path" \
         grep -E '(/tmp/(inactive_data|kernel[.]bin|dcent_preflip|uboot_env_pre|dcent_fw_setenv)|_FW_SETENV_SCRIPT)' "$_ws_caller_path"
 done
+
+# The archive stays descriptor-pinned on /data; the one extraction belongs
+# on the independent 64 MiB /tmp tmpfs. Putting both on the 95 MiB source
+# slot's UBIFS refuses a full stock95 payload even with no operator data.
+expect_failure "authenticated S9 capsule does not redirect extraction onto source data" \
+    grep -Eq '^[[:space:]]*SYSUPGRADE_WORKSPACE_ROOT=.*[/]data' \
+        "$PROJECT_ROOT/br2_external_dcentos/board/zynq/rootfs-overlay/usr/sbin/sysupgrade"
 
 if [ "$failures" -ne 0 ]; then
     printf '\nsysupgrade transaction-workspace tests failed: %s/%s failed\n' \

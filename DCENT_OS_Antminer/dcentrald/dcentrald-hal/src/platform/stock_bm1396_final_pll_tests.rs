@@ -374,8 +374,18 @@ async fn adapted_and_final_contended_completion_service_finite_fifo_before_gener
             } else {
                 *hw.adapted_completion_gate.lock().unwrap() = Some(entry.clone());
             }
+            // The hot-deadline variant must expire while the task is parked at
+            // the completion service gate, not abort the startup earlier.
+            // Measured on the 2.0 GHz production host (cargo -j2, 2026-11-01):
+            // the three-chain adapted startup parks at its entry gate after
+            // 2.38-2.78 s and at the service gate ~150 ms later, so the
+            // original 2 s deadline always elapsed mid-startup and the entry
+            // gate was never entered (deterministic Elapsed at wait_gate).
+            // 6 s clears the worst measured park time (~2.9 s) with ~2x
+            // margin and stays below the fixture's 10 s service-gate park
+            // limit, so the resumed task still refuses with a deadline error.
             let until = if defect == 3 {
-                Instant::now() + Duration::from_secs(2)
+                Instant::now() + Duration::from_secs(6)
             } else {
                 deadline()
             };

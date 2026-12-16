@@ -18,7 +18,7 @@
 # To be added in a follow-up plan; Linux/CI uses the distro
 # `riscv64-linux-gnu-gcc` package.
 #
-#:
+# Per :
 #   - Target tier: Tier 2 with host tools (per rustc target-tier docs)
 #   - Known Rust gotchas on K230: mtime MMIO returns garbage (use rdtime),
 #     mhartid non-compliant (both harts return 0), FPU mstatus.FS not auto-init

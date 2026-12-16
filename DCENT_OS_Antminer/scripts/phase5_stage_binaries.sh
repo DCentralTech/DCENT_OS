@@ -79,19 +79,51 @@
         # the hex string when the env var was set during `cargo build`. If
         # the build host did not export the same hex used here, the binary
         # silently falls back to fail-open. `strings | grep` catches that.
+        # S22-1 (ADV-OTA-1 producer close, wave-23): the pin may be the
+        # bounded rotation try-list current[,previous]; EVERY listed key
+        # must be embedded (same law as the xil pin below). Shape is
+        # pre-validated by build-dcentrald.sh / build_in_docker.sh —
+        # hex+commas only, so the word split below is safe.
         if [ -n "${DCENT_MANIFEST_PUBLIC_KEY_HEX:-}" ]; then
             BIN_PATH="/build/DCENT_OS_Antminer/dcentrald/target/$BUILD_ARCH/release/dcentrald"
-            if strings "$BIN_PATH" | grep -qF "$DCENT_MANIFEST_PUBLIC_KEY_HEX"; then
-                echo "  manifest pubkey pin embedded in dcentrald binary (verified via strings)"
-            else
-                echo "ERROR: DCENT_MANIFEST_PUBLIC_KEY_HEX is set in this build environment" >&2
-                echo "       but the prebuilt dcentrald binary does NOT contain that hex" >&2
-                echo "       string — the binary was likely cargo-built without the env" >&2
-                echo "       var exported. Re-run cargo build with the pin set:" >&2
-                echo "       export DCENT_MANIFEST_PUBLIC_KEY_HEX=<hex64>" >&2
-                echo "       cargo build --release --target $BUILD_ARCH" >&2
-                exit 1
-            fi
+            for pinned_key in ${DCENT_MANIFEST_PUBLIC_KEY_HEX//,/ }; do
+                if strings "$BIN_PATH" | grep -qF "$pinned_key"; then
+                    echo "  manifest pubkey pin embedded in dcentrald binary: ${pinned_key}"
+                else
+                    echo "ERROR: DCENT_MANIFEST_PUBLIC_KEY_HEX is set in this build environment" >&2
+                    echo "       but the prebuilt dcentrald binary does NOT contain that hex" >&2
+                    echo "       string — the binary was likely cargo-built without the env" >&2
+                    echo "       var exported. Re-run cargo build with the pin set:" >&2
+                    echo "       export DCENT_MANIFEST_PUBLIC_KEY_HEX=<hex64[,hex64]>" >&2
+                    echo "       cargo build --release --target $BUILD_ARCH" >&2
+                    exit 1
+                fi
+            done
+        fi
+        # ADV-S20-07 (2026-11-07): the same embed proof for the `a lab unit`
+        # unit-identity stamp operator key(s). The pin rides
+        # option_env!("DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX") in
+        # wave55a_recipe_guard.rs at cargo time; if the prebuilt dcentrald
+        # does not contain EVERY pinned key, the stamp verifier compiled
+        # keyless and the `a lab unit` grandfather would fail closed for every
+        # unit after upgrade — refuse the stage. (Shape pre-validated by
+        # build-dcentrald.sh / build_in_docker.sh; hex+commas only, so the
+        # word split below is safe.)
+        if [ -n "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" ]; then
+            BIN_PATH="/build/DCENT_OS_Antminer/dcentrald/target/$BUILD_ARCH/release/dcentrald"
+            for pinned_key in ${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX//,/ }; do
+                if strings "$BIN_PATH" | grep -qF "$pinned_key"; then
+                    echo "  xil25 unit-identity stamp pin embedded in dcentrald binary: ${pinned_key}"
+                else
+                    echo "ERROR: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX is set in this build" >&2
+                    echo "       environment but the prebuilt dcentrald binary does NOT contain" >&2
+                    echo "       the pinned key ${pinned_key} — it was likely cargo-built" >&2
+                    echo "       without the env var exported. Re-run the cargo build with" >&2
+                    echo "       the pin set:" >&2
+                    echo "       export DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX=<hex64[,hex64]>" >&2
+                    exit 1
+                fi
+            done
         fi
         # W13.C4: variant TARGET arms (W10) need version-stamp dispatch.
         # Without these, dcentrald version stamp is silently skipped on

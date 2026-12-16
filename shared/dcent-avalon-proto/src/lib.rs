@@ -7,9 +7,9 @@
 //
 // Reverse-engineered from:
 //   -  (BSD-2, safe to translate)
-//   - / (BUSL-1.1 — RE notes only, no verbatim copy)
+//   -  (BUSL-1.1 — RE notes only, no verbatim copy)
 //   -  (Apache-2.0 Kaitai schema)
-//
+//   -
 //   -  §5
 //   -  §1-3
 //   -  §1
@@ -21,6 +21,10 @@
 //   board    — declarative Avalon industrial board registry (8 SKUs, 3 silicon
 //              families). Describes hardware; deliberately cannot energize it.
 //   nano3_profile - explicit identity-only non-S Nano 3 target profile
+//   nano3s_profile - identity-only DEVELOPMENT-STAGE Nano 3S profile
+//              (2026-11-03 campaign, T-11): admitted-for-development on the
+//              strength of the desk-recovered TNA-OS register map; never
+//              energizable, no native TX authority, fail-closed mining gates
 //   nano3_uart / nano3_uart_rx - non-S Nano 3 native UART receive codec,
 //              bounded stream recovery, and structural nonce admission
 //   nano3_uart_tx - pure, bounded held-binary-proven TX serialization plus
@@ -37,6 +41,8 @@
 pub mod ascset;
 pub mod aup;
 pub mod board;
+#[cfg(feature = "k230-capsule")]
+pub mod k230_install;
 pub mod mm_pkg;
 pub mod mm_work;
 pub mod nano3_profile;
@@ -46,6 +52,7 @@ pub mod nano3_uart_rx;
 pub mod nano3_uart_transcript;
 #[cfg(feature = "nano3-native-tx-research")]
 pub mod nano3_uart_tx;
+pub mod nano3s_profile;
 
 #[cfg(unix)]
 pub mod transport;
@@ -61,6 +68,10 @@ pub enum AvalonProtoError {
 
     #[error("ascset: {0}")]
     Ascset(#[from] ascset::AscsetError),
+
+    #[cfg(feature = "k230-capsule")]
+    #[error("k230_install: {0}")]
+    K230Install(#[from] k230_install::K230InstallError),
 
     #[cfg(unix)]
     #[error("transport: {0}")]

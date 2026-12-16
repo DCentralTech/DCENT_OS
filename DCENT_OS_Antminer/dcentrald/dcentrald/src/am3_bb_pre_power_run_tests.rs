@@ -94,6 +94,14 @@ impl FanAccess for Fan {
         self.writes.lock().unwrap().last().copied().unwrap_or(0)
     }
 }
+
+impl BeagleBoneFanAccess for Fan {
+    // This fixture exercises output and teardown. It has no GPIO tach sampler.
+    fn observed_slot_rpms(&self) -> (u32, [Option<u32>; 4]) {
+        (0, [None; 4])
+    }
+}
+
 fn platform() -> BeagleBonePlatform {
     let mut target = BeagleBoneBoardTarget::hardcoded_v2_0_defaults();
     target.platform = Some(BoardTargetPlatformSection {

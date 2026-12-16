@@ -1,6 +1,6 @@
 # Exact held S15 / 72-chip BM1391 native SD candidate.
 # Source command profile; physical hashing and rail qualification remain pending.
-# Configure a pool and enable mining through dashboard setup.
+# Configure your pool and worker through dashboard setup.
 # Support development: https://d-central.tech/fund/
 [general]
 hostname = "dcentos-s15"
@@ -13,7 +13,7 @@ password = "x"
 protocol = "sv1"
 
 [mining]
-enabled = false
+enabled = true
 model = "s15"
 frequency_mhz = 100
 voltage_mv = 18000

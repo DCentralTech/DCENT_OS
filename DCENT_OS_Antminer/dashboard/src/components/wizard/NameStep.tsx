@@ -11,6 +11,7 @@
 // mining" — the kit's own words); production has no room endpoint, so it
 // is local-state-only and NOT sent through a fabricated call.
 
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
 import React, { useState, useEffect, useRef } from 'react';
 import type { OperatingMode } from '../../api/types';
 import { NetworkInfoPreview } from './NetworkStep';
@@ -82,7 +83,7 @@ export function NameStep({ value, mode, onChange }: NameStepProps) {
       </div>
 
       <div className="wiz-fld">
-        <label>Suggestions{mode ? ` for ${mode === 'heater' ? 'Heating' : mode === 'standard' ? 'Mining' : 'Advanced'} mode` : ''}</label>
+        <label>Suggestions{mode ? ` for ${MODE_DESCRIPTIONS[mode].title} mode` : ''}</label>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           {suggestions.map(s => (
             <button
@@ -108,7 +109,7 @@ export function NameStep({ value, mode, onChange }: NameStepProps) {
           placeholder="Living room, basement, garage…"
         />
         <small className="wiz-fld-hint">
-          Shown on the dashboard and in Heater mode. Doesn&apos;t affect mining and
+          Shown on the dashboard and in Heating mode. Doesn&apos;t affect mining and
           isn&apos;t sent anywhere.
         </small>
       </div>

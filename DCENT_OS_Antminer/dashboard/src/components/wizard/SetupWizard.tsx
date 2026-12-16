@@ -35,8 +35,12 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { OperatingMode, SetupStatusResponse } from '../../api/types';
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
+import { savedDashboardMode } from '../../utils/modeMigration';
 import type { DeviceFamily } from '../../api/generated/capability';
-import { api } from '../../api/client';
+import { useMinerStore } from '../../store/miner';
+import { heatingAvailability, heatingBlockReason, miningActivity } from '../../utils/platformCapabilities';
+import { api, parseApiError } from '../../api/client';
 import {
   getSessionToken,
   setSessionToken,
@@ -88,6 +92,8 @@ interface WizardState {
   // P2-4 (§4.E): heater/home-only economics + quiet-hours captured at setup.
   homeComfort: HomeComfortStepValue;
   pool: PoolConfig;
+  poolEdited: boolean;
+  poolPasswordPending: boolean;
   donation: DonationStepValue;
   password: string;
   confirmPassword: string;
@@ -137,7 +143,9 @@ const DEFAULT_STATE: WizardState = {
   circuitDerate: CIRCUIT_DEFAULT_DERATE,
   calibration: DEFAULT_CALIBRATION_STEP_VALUE,
   homeComfort: DEFAULT_HOME_COMFORT_STEP_VALUE,
-  pool: { url: '', worker: '', password: 'x' },
+  pool: { url: '', worker: '', password: '' },
+  poolEdited: false,
+  poolPasswordPending: false,
   donation: { enabled: false, percent: 0 },
   password: '',
   confirmPassword: '',
@@ -163,13 +171,25 @@ function loadWizardState(): WizardState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<WizardState>;
-      const setupPath: SetupPath = parsed.setupPath === 'quick' ? 'quick' : 'guided';
+      const { password, confirmPassword, ownerPasswordPending, pool, ...saved } = JSON.parse(raw) as
+        Partial<WizardState> & { ownerPasswordPending?: boolean };
+      const setupPath: SetupPath = saved.setupPath === 'quick' ? 'quick' : 'guided';
       const parsedStepId =
-        typeof parsed.currentStepId === 'string' && ANTMINER_STEPS.some(s => s.id === parsed.currentStepId)
-          ? parsed.currentStepId as StepId
-          : ANTMINER_STEPS[parsed.currentStep ?? DEFAULT_STATE.currentStep]?.id ?? DEFAULT_STATE.currentStepId;
-      const parsedStepIndex = stepIndex(parsedStepId);
+        typeof saved.currentStepId === 'string' && ANTMINER_STEPS.some(s => s.id === saved.currentStepId)
+          ? saved.currentStepId as StepId
+          : ANTMINER_STEPS[saved.currentStep ?? DEFAULT_STATE.currentStep]?.id ?? DEFAULT_STATE.currentStepId;
+      const hadOwnerPassword = ownerPasswordPending === true
+        || (typeof password === 'string' && password.length > 0)
+        || (typeof confirmPassword === 'string' && confirmPassword.length > 0);
+      const poolPasswordPending = saved.poolPasswordPending === true
+        || (typeof pool?.password === 'string' && pool.password !== '' && pool.password !== 'x');
+      let currentStepId = hadOwnerPassword && stepIndex(parsedStepId) > stepIndex('password')
+        ? 'password'
+        : parsedStepId;
+      if (poolPasswordPending && stepIndex(currentStepId) > stepIndex('pool')) {
+        currentStepId = 'pool';
+      }
+      const currentStep = stepIndex(currentStepId);
       // :  persisted state lacks the PSU-override fields. Spread
       // DEFAULT_STATE first so missing keys (psuOverrideEnabled,
       // psuHardwareVariant) default to `null` and never block wizard advance.
@@ -177,15 +197,23 @@ function loadWizardState(): WizardState {
       // regression mitigation).
       return {
         ...DEFAULT_STATE,
-        ...parsed,
+        ...saved,
+        mode: savedDashboardMode(saved.mode),
         setupPath,
-        currentStep: parsedStepIndex >= 0 ? parsedStepIndex : DEFAULT_STATE.currentStep,
-        currentStepId: parsedStepId,
-        donation: normalizeDonationStepValue(parsed.donation),
-        calibration: parsed.calibration ?? DEFAULT_CALIBRATION_STEP_VALUE,
-        homeComfort: { ...DEFAULT_HOME_COMFORT_STEP_VALUE, ...(parsed.homeComfort ?? {}) },
-        psuOverrideEnabled: parsed.psuOverrideEnabled ?? null,
-        psuHardwareVariant: parsed.psuHardwareVariant ?? null,
+        currentStep: currentStep >= 0 ? currentStep : DEFAULT_STATE.currentStep,
+        currentStepId,
+        pool: {
+          url: (saved.poolEdited === true || poolPasswordPending) && typeof pool?.url === 'string' ? pool.url : '',
+          worker: (saved.poolEdited === true || poolPasswordPending) && typeof pool?.worker === 'string' ? pool.worker : '',
+          password: '',
+        },
+        poolEdited: saved.poolEdited === true,
+        poolPasswordPending,
+        donation: normalizeDonationStepValue(saved.donation),
+        calibration: saved.calibration ?? DEFAULT_CALIBRATION_STEP_VALUE,
+        homeComfort: { ...DEFAULT_HOME_COMFORT_STEP_VALUE, ...(saved.homeComfort ?? {}) },
+        psuOverrideEnabled: saved.psuOverrideEnabled ?? null,
+        psuHardwareVariant: saved.psuHardwareVariant ?? null,
       };
     }
   } catch { /* ignore */ }
@@ -193,11 +221,25 @@ function loadWizardState(): WizardState {
 }
 
 function saveWizardState(state: WizardState) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  const { password, confirmPassword, pool, ...draft } = state;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      ...draft,
+      pool: { url: pool.url.replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?)[^/?#]*@/i, '$1'), worker: pool.worker },
+      ownerPasswordPending: Boolean(password || confirmPassword),
+      poolPasswordPending: state.poolPasswordPending || (pool.password !== '' && pool.password !== 'x'),
+    }));
+  } catch {
+    // Setup can continue when the browser does not allow draft persistence.
+  }
 }
 
 function clearWizardState() {
-  localStorage.removeItem(STORAGE_KEY);
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Draft storage is optional.
+  }
 }
 
 // ─── Step Definitions ──────────────────────────────────────
@@ -305,7 +347,11 @@ interface SetupWizardProps {
     password: string;
     apiToken?: string | null;
   }) => void;
-  setupStatus: SetupStatusResponse | null;
+  setupStatus: (SetupStatusResponse & {
+    upgrade_notices?: string[];
+    psu_confirmation?: { action: 'confirm_bare_apw3_no_peer'; model: string; voltage_v: number }
+      | { action: 'review_psu_settings' } | null;
+  }) | null;
 }
 
 function loadSavedDashboardAuth(): { apiToken: string | null; password: string | null } {
@@ -363,6 +409,27 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
   ensureKitStyles();
 
   const [state, setState] = useState<WizardState>(loadWizardState);
+  const psuRecovery = setupStatus?.psu_confirmation;
+  const [psuRecoveryState, setPsuRecoveryState] = useState<'ready' | 'saving' | 'saved' | 'checking' | 'error'>('ready');
+  const confirmHistoricalPsu = async () => {
+    if (psuRecovery?.action !== 'confirm_bare_apw3_no_peer') return;
+    setPsuRecoveryState('saving');
+    try {
+      const result = await api.updatePsuOverride({
+        enabled: true, model: psuRecovery.model, voltage_v: psuRecovery.voltage_v,
+        psu_hardware_variant: 'bare-apw3',
+      });
+      if (!result.persisted || result.status !== 'ok' || result.variant_surfaces_agree !== true) {
+        throw new Error('PSU confirmation failed');
+      }
+      // The initial-idle owner can validate and activate the saved config
+      // in place. A live hardware owner keeps its normal restart interlock.
+      const activation = await api.restart().catch(() => null);
+      setPsuRecoveryState(activation?.status === 'activation_requested' ? 'checking' : 'saved');
+    } catch {
+      setPsuRecoveryState('error');
+    }
+  };
   const [phase, setPhase] = useState<'editing' | 'rebooting'>('editing');
   // BUG 5: the daemon-reported board id (e.g. "am1-s9" / "am2-s19jpro"). Used
   // to board-gate the PSU Override step. `null` until /api/system/info
@@ -379,6 +446,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
   const navDirRef = useRef(1);
   const [pendingCompletion, setPendingCompletion] = useState<CompletedSetupConfig | null>(null);
   const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
+  const [completionMessage, setCompletionMessage] = useState('');
   const [skipBusy, setSkipBusy] = useState(false);
   const [skipError, setSkipError] = useState<string | null>(null);
   const [reconnectAttempts, setReconnectAttempts] = useState(0);
@@ -391,6 +459,51 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
   const hasSavedAuth = Boolean(savedAuth.apiToken || savedAuth.password);
   const resumeRequiresPassword = Boolean(setupStatus?.resume_requires_auth) && !hasSavedAuth;
   const passwordAlreadyVerified = Boolean(setupStatus?.auth?.password_set) && hasSavedAuth;
+
+  const heating = useMinerStore(heatingAvailability);
+  const reportedMode = useMinerStore(s => s.telemetryOnly ? null : s.status?.mode);
+  const setupMode = fromSetupMode(setupStatus?.current?.mode ?? '');
+  const savedMode = reportedMode ?? setupMode;
+  const explicitChoice = useRef<OperatingMode | null>(null);
+  const requestedMode = state.mode ?? savedMode ?? 'standard';
+  const quickMode = savedMode ?? requestedMode;
+  const blockReason = useMinerStore(heatingBlockReason);
+  const activity = useMinerStore(miningActivity);
+  const imageCanMine = useMinerStore(s => s.status?.mining_capable === true && !s.telemetryOnly);
+  const shortcutMode = quickMode === 'heater' && heating === 'unavailable' ? 'standard' : quickMode;
+
+  // Validate the reviewed choice now and again after asynchronous setup steps.
+  // A resumed home-mode miner can leave its home fan policy only by consent.
+  function prepareModeWrite(mode: OperatingMode, shortcut: boolean) {
+    const initial = useMinerStore.getState();
+    const readSaved = () => {
+      const { status, telemetryOnly } = useMinerStore.getState();
+      return (!telemetryOnly && status?.mode) || setupMode;
+    };
+    const previous = readSaved();
+    const priorMode = previous ?? (shortcut ? quickMode : null);
+    if (priorMode && mode !== priorMode && (shortcut || explicitChoice.current !== mode)) {
+      const names = { heater: 'Heating (home)', standard: 'Standard', hacker: 'Advanced' };
+      if (!window.confirm(`Change the saved operating mode from ${names[priorMode]} to ${names[mode]}?`)) {
+        throw new Error('Operating mode change cancelled.');
+      }
+    }
+    const validate = () => {
+      const current = useMinerStore.getState();
+      if (current.statusEpoch !== initial.statusEpoch) {
+        throw new Error('Miner status changed. Review the operating mode again.');
+      }
+      const availability = heatingAvailability(current);
+      if (mode === 'heater' && availability !== 'available') {
+        throw new Error(heatingBlockReason(current) ?? 'Waiting for miner status.');
+      }
+      if (readSaved() !== previous) {
+        throw new Error('Miner status changed. Review the operating mode again.');
+      }
+    };
+    validate();
+    return validate;
+  }
 
   // Persist on every change.
   useEffect(() => {
@@ -559,7 +672,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
       }
     };
 
-    setRebootPhase('rebooting');
+    setRebootPhase('reconnecting');
     const initialTimer = setTimeout(() => {
       void pollReconnect();
       timer = setInterval(() => { void pollReconnect(); }, 3000);
@@ -586,10 +699,10 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
         powerSource: prev.powerSource ?? current?.power_source ?? setupStatus.power_source ?? null,
         circuitVoltage: prev.circuitVoltage ?? current?.circuit_voltage_v ?? null,
         circuitAmperage: prev.circuitAmperage ?? current?.circuit_amperage_a ?? null,
-        pool: {
-          url: prev.pool.url || current?.pool?.url || '',
-          worker: prev.pool.worker || current?.pool?.worker || '',
-          password: prev.pool.password || 'x',
+        pool: prev.poolEdited || prev.poolPasswordPending ? prev.pool : {
+          url: current?.pool?.url ?? '',
+          worker: current?.pool?.worker ?? '',
+          password: '',
         },
         // P2-4 (§4.E): prefill the Home step's rate/currency draft once, from a
         // daemon-confirmed rate, when the operator hasn't drafted one yet.
@@ -605,7 +718,9 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
             : prev.homeComfort,
       };
 
-      if (setupStatus.resume_requires_auth && !hasSavedAuth) {
+      if (next.poolPasswordPending) {
+        next.currentStep = stepIndex('pool');
+      } else if (setupStatus.resume_requires_auth && !hasSavedAuth) {
         next.currentStep = stepIndex('password');
       } else if (prev.currentStep === DEFAULT_STATE.currentStep) {
         if (!next.mode) {
@@ -683,21 +798,36 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
     navDirRef.current = canonicalIndex > currentStep ? 1 : -1;
     update({ setupPath: 'guided', currentStepId: id });
   }, [activeSteps, currentStep, goToStep, update]);
+  useEffect(() => {
+    if (phase === 'editing' && state.setupPath === 'guided' && state.mode === 'heater'
+        && heating === 'unavailable' && currentStep > stepIndex('mode')) {
+      goToStepId('mode');
+    }
+  }, [phase, state.setupPath, state.mode, heating, currentStep, goToStepId]);
+
   const handleSkip = useCallback(() => {
+    if (step.id === 'pool') {
+      const saved = setupStatus?.current?.pool;
+      update({
+        pool: { url: saved?.url ?? '', worker: saved?.worker ?? '', password: '' },
+        poolEdited: false,
+        poolPasswordPending: false,
+      });
+    }
     goNext();
-  }, [goNext]);
+  }, [goNext, setupStatus, step.id, update]);
   const startSetupPath = useCallback((setupPath: SetupPath) => {
     navDirRef.current = 1;
     if (setupPath === 'quick') {
       update({
         setupPath: 'quick',
-        mode: state.mode ?? 'standard',
+        mode: requestedMode,
         currentStepId: 'pool',
       });
       return;
     }
     update({ setupPath: 'guided', currentStepId: 'network' });
-  }, [state.mode, update]);
+  }, [requestedMode, update]);
 
   async function applyConfig(config: {
     setupPath: SetupPath;
@@ -714,6 +844,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
     psuHardwareVariant: PsuHardwareVariant | null;
     homeComfort: HomeComfortStepValue;
   }): Promise<CompletedSetupConfig> {
+    const validateMode = prepareModeWrite(config.mode, config.setupPath === 'quick');
     let apiToken: string | null = null;
     let existingToken: string | null = null;
     const shouldPersistHostname =
@@ -740,7 +871,8 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
         body: JSON.stringify({ password: config.password }),
       });
       if (!res.ok && res.status !== 409) {
-        throw new Error(await res.text() || 'Failed to configure authentication');
+        const error = await parseApiError(res);
+        throw new Error(error.detail ?? error.message);
       }
       if (res.ok) {
         const data = await res.json();
@@ -777,35 +909,18 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
 
     //  (2026-05-22): persist the operator's PSU hardware declaration
     // BEFORE setupCircuit so the daemon picks up [power.psu_override] on the
-    // same reboot that finalizes the wizard. The Rust block is byte-identical
-    // for `loki` and `bare-apw3` (enabled=true, model="APW3", voltage_v=12.8);
-    // stock-apw12 sets enabled=false so the daemon runs the canonical
-    // smart-APW12 SMBus handshake instead. The variant tag is a fleet-
-    // inventory record, included as a non-standard request field that older
-    // daemons ignore. Failures here are logged but non-fatal (a daemon that
-    // doesn't accept the request should not block setup completion; the
-    // operator can re-issue via dashboard PSU settings post-boot).
-    // Agent 1F enablement (2026-05-22): stock-apw12 is now selectable.
+    // same reboot that finalizes the wizard. Both the configuration and the
+    // hardware-variant stamp must agree before commissioning continues.
     if (config.psuOverrideEnabled !== null) {
-      try {
-        await api.updatePsuOverride({
-          enabled: Boolean(config.psuOverrideEnabled),
-          // model/voltage_v are required by the PsuOverrideRequest type. For
-          // stock-apw12 (enabled=false) the daemon ignores them and uses the
-          // canonical smart-APW12 path; passing them keeps the request shape
-          // stable across all three scenarios.
-          model: 'APW3',
-          voltage_v: 12.8,
-          // psu_hardware_variant is an optional fleet-inventory tag that
-          // Agent 1B () extends the /api/config/psu-override request
-          // shape with.  daemons that don't understand the field
-          // serde-ignore it; backward-compatible by construction.
-          ...(config.psuHardwareVariant
-            ? { psu_hardware_variant: config.psuHardwareVariant }
-            : {}),
-        } as Parameters<typeof api.updatePsuOverride>[0]);
-      } catch (err) {
-        console.warn('PSU override declaration was not persisted during setup', err);
+      const result = await api.updatePsuOverride({
+        enabled: config.psuOverrideEnabled,
+        model: 'APW3',
+        voltage_v: 12.8,
+        ...(config.psuHardwareVariant ? { psu_hardware_variant: config.psuHardwareVariant } : {}),
+      });
+      if (result.status !== 'ok' || result.persisted !== true
+        || (config.psuHardwareVariant && result.variant_surfaces_agree !== true)) {
+        throw new Error(result.message || 'Could not verify the saved PSU configuration. Review your PSU choice and try again.');
       }
     }
 
@@ -820,12 +935,13 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
       }
     }
 
+    validateMode();
     const modeResult = await api.setupMode(config.mode, hostname || undefined);
     if (typeof modeResult === 'object' && modeResult && 'persisted' in modeResult && modeResult.persisted === false) {
       throw new Error('Failed to save operating mode settings');
     }
 
-    if (config.pool.url && config.pool.worker) {
+    if (state.poolEdited && config.pool.url.trim() && config.pool.worker.trim()) {
       const poolResult = await api.setupPool({
         url: config.pool.url,
         worker: config.pool.worker,
@@ -905,7 +1021,8 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
       }
     }
 
-    await api.completeSetup();
+    const completion = await api.completeSetup();
+    setCompletionMessage(completion?.message || '');
 
     clearWizardState();
     return {
@@ -928,7 +1045,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
     setSkipBusy(true);
     setSkipError(null);
 
-    const chosenMode: OperatingMode = state.mode ?? 'standard';
+    const chosenMode = shortcutMode;
     const minerName = state.minerName.trim() || 'My Miner';
     const hostname = minerName
       .toLowerCase()
@@ -936,12 +1053,14 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
       .replace(/^-|-$/g, '');
 
     try {
+      const validateMode = prepareModeWrite(chosenMode, true);
       try {
         await api.skipSafety();
       } catch (err) {
         const status = (err as { status?: number } | null)?.status;
         if (status !== 409) throw err;
       }
+      validateMode();
       const modeResult = await api.setupMode(chosenMode, hostname || undefined);
       if (typeof modeResult === 'object' && modeResult && 'persisted' in modeResult && modeResult.persisted === false) {
         throw new Error('Failed to save operating mode settings');
@@ -952,12 +1071,13 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
         const status = (err as { status?: number } | null)?.status;
         if (status !== 409) throw err;
       }
-      await api.completeSetup();
+      const completion = await api.completeSetup();
+      if (completion?.message) useMinerStore.getState().addToast(completion.message, 'info');
       clearWizardState();
       onComplete({
         minerName,
         mode: chosenMode,
-        pool: state.pool,
+        pool: { url: setupStatus?.current?.pool?.url ?? '', worker: setupStatus?.current?.pool?.worker ?? '', password: '' },
         donation: normalizeDonationStepValue(state.donation),
         password: '',
         apiToken: null,
@@ -976,7 +1096,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
     switch (step.id) {
       case 'welcome': return true; // Welcome owns its own CTA
       case 'network': return true; // optional/informational
-      case 'mode': return state.mode !== null;
+      case 'mode': return state.mode !== null && (state.mode !== 'heater' || heating === 'available');
       case 'power':
         if (state.powerSource === 'grid' || state.powerSource === 'hybrid') {
           return state.circuitVoltage !== null && state.circuitAmperage !== null;
@@ -985,7 +1105,9 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
       case 'circuit':
         if (state.circuitVoltage === null && state.circuitAmperage === null) return true;
         return state.circuitVoltage !== null && state.circuitAmperage !== null;
-      case 'pool': return true;
+      case 'pool': return !state.poolPasswordPending && (!state.poolEdited
+        || Boolean(state.pool.url.trim() && state.pool.worker.trim())
+        || (!state.pool.url && !state.pool.worker));
       case 'psu_override': return true; // step is skippable; choice is optional fleet-inventory metadata
       case 'donation': return true;
       case 'home': return true; // skippable; rate/quiet-hours are optional home comfort settings
@@ -1009,18 +1131,26 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
   }, [
     passwordAlreadyVerified,
     resumeRequiresPassword,
+    heating,
     state.circuitAmperage,
     state.circuitVoltage,
     state.confirmPassword,
     state.minerName,
     state.mode,
     state.password,
+    state.poolPasswordPending,
+    state.poolEdited,
+    state.pool,
     state.powerSource,
     step.id,
   ]);
 
   async function handleApply() {
-    const mode = state.mode || 'standard';
+    if (state.poolPasswordPending) {
+      goToStepId('pool');
+      throw new Error('Re-enter the pool password before applying setup.');
+    }
+    const mode = state.setupPath === 'quick' ? shortcutMode : requestedMode;
     const config = {
       setupPath: state.setupPath,
       minerName: state.minerName.trim() || 'My Miner',
@@ -1044,12 +1174,6 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
     setReconnectAttempts(0);
     disconnectObservedRef.current = false;
     setPhase('rebooting');
-
-    try {
-      await api.reboot();
-    } catch {
-      // Expected once the miner begins rebooting.
-    }
   }
 
   // Keyboard: Enter advances when valid; Esc blurs. UNCHANGED semantics.
@@ -1084,7 +1208,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
   if (phase === 'rebooting' && pendingCompletion) {
     const todo: string[] = [];
     if (!state.pool.url || !state.pool.worker) {
-      todo.push('Open Pool Setup in Mining mode and add your payout worker.');
+      todo.push('Open Pool Setup in Standard mode and add your payout worker.');
     }
     if ((state.powerSource === 'grid' || state.powerSource === 'hybrid') && (!state.circuitVoltage || !state.circuitAmperage)) {
       todo.push('Review Circuit Check so DCENT_OS has a safe power ceiling for this install.');
@@ -1094,7 +1218,8 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
         <RebootReconnectOverlay
           phase={rebootPhase}
           reconnectAttempts={reconnectAttempts}
-          modeLabel={pendingCompletion.mode}
+          modeLabel={MODE_DESCRIPTIONS[pendingCompletion.mode].title}
+          completionMessage={completionMessage}
           todo={todo}
         />
       </div>
@@ -1115,7 +1240,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
       case 'network':
         return <NetworkStep value={state.network} onChange={network => update({ network })} />;
       case 'mode':
-        return <ModeStep value={state.mode} onChange={mode => update({ mode })} />;
+        return <ModeStep value={state.mode} onChange={mode => { explicitChoice.current = mode; update({ mode }); }} />;
       case 'power':
         return (
           <PowerSourceStep
@@ -1153,13 +1278,18 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
             value={state.pool}
             mode={state.mode}
             minerName={state.minerName}
-            onChange={pool => update({ pool })}
+            passwordRequired={state.poolPasswordPending}
+            onChange={pool => update({
+              poolEdited: true,
+              pool,
+              poolPasswordPending: state.poolPasswordPending && !pool.password,
+            })}
           />
         );
       case 'psu_override':
         //  (2026-05-22): visibility gate handled by the auto-advance
         // useEffect above; we render the step only when grid/hybrid was chosen.
-        // Agent 1F (2026-05-22): stock-apw12 is now a real selectable option
+        // 2026-05-22: stock-apw12 is now a real selectable option
         // that sets psu_override.enabled=FALSE so the daemon runs the canonical
         // smart-APW12 SMBus handshake. Loki / bare-apw3 stay on
         // psu_override.enabled=TRUE per the EE-LOKI three-scenario contract.
@@ -1171,14 +1301,14 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
                 psuHardwareVariant: next.psuHardwareVariant,
                 // loki / bare-apw3  → psu_override.enabled = true
                 // stock-apw12      → psu_override.enabled = false
-                // null (cleared)   → leave previous value
+                // null (cleared)   → keep the existing device policy
                 psuOverrideEnabled:
                   next.psuHardwareVariant === 'loki' ||
                   next.psuHardwareVariant === 'bare-apw3'
                     ? true
                     : next.psuHardwareVariant === 'stock-apw12'
                       ? false
-                      : state.psuOverrideEnabled,
+                      : null,
               })
             }
           />
@@ -1236,11 +1366,14 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
           />
         );
       case 'review':
+        if ((state.setupPath === 'quick' ? quickMode : requestedMode) === 'heater' && heating === 'pending') {
+          return <div role="status">Waiting for miner status. <button type="button" onClick={() => goToStepId('mode')}>Choose mode</button></div>;
+        }
         return (
           <ReviewStep
             setupPath={state.setupPath}
             minerName={state.minerName}
-            mode={state.mode || 'standard'}
+            mode={state.setupPath === 'quick' ? shortcutMode : requestedMode}
             network={state.network}
             powerSource={state.powerSource}
             circuitVoltage={state.circuitVoltage}
@@ -1264,6 +1397,39 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
 
   return (
     <div className="wiz-shell mode-standard wizard-shell">
+      {psuRecovery?.action === 'confirm_bare_apw3_no_peer' && (
+        <InfoBanner tone="warn">
+          {psuRecoveryState === 'checking'
+            ? 'PSU declaration saved. The daemon is checking your pool and startup settings.'
+            : psuRecoveryState === 'saved'
+            ? 'PSU declaration saved. Use the dashboard reboot control to apply it when ready.'
+            : <>Hashing is paused. The previous PSU declaration lacks verified source evidence.
+              Confirm only if this miner has a bare APW3 with no SMBus peer at the PSU address.
+              <button type="button" disabled={psuRecoveryState === 'saving'} onClick={() => void confirmHistoricalPsu()}>
+                Confirm bare APW3 with no SMBus peer
+              </button>
+              {psuRecoveryState === 'error' && <span role="alert">Confirmation failed. Check your owner session and try again.</span>}
+            </>}
+        </InfoBanner>
+      )}
+      {setupStatus?.upgrade_notices?.includes('mqtt_per_device') && (
+        <InfoBanner tone="warn">MQTT now uses this miner’s full device ID. Review older Home Assistant automations and shared records.</InfoBanner>
+      )}
+      {setupStatus?.upgrade_notices?.includes('inactive_equal_hours') && (
+        <InfoBanner tone="warn">Equal-hour power slots stayed inactive on upgrade. Add a new slot to apply a full-day cap.</InfoBanner>
+      )}
+      {setupStatus?.upgrade_notices?.includes('crash_cut_ack_required') && (
+        <InfoBanner tone="warn">Your saved pool is available. Review the crash-cut risk and acknowledge it for this device, revision, route and image before mining.</InfoBanner>
+      )}
+      {setupStatus?.upgrade_notices?.includes('confirm_pool') && (
+        <InfoBanner tone="warn">Confirm your pool and worker in the Pool step to enable mining.</InfoBanner>
+      )}
+      {psuRecovery?.action === 'review_psu_settings' && (
+        <InfoBanner tone="warn">Hashing is paused. Review the saved PSU variant in the PSU Override step.</InfoBanner>
+      )}
+      {setupStatus?.upgrade_notices?.includes('sv1_fallback') && (
+        <InfoBanner tone="warn">The upgraded pool uses Stratum V1. Experimental V2 requires a separate protocol acknowledgement.</InfoBanner>
+      )}
       {/* Freedom-first inline skip-confirm — real terminal-skip path. */}
       {skipConfirmOpen && (
         <OverlayDialog
@@ -1283,7 +1449,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
             </h2>
             <p id="wizard-skip-confirm-body" className="wizard-skip-confirm-body">
               We&apos;ll finish setup with safe defaults
-              ({state.mode ? state.mode : 'Standard'} mode) and take you straight to
+              ({MODE_DESCRIPTIONS[shortcutMode].title} mode) and take you straight to
               the dashboard. No owner password and no circuit check will be set —
               that&apos;s your call.
             </p>
@@ -1302,7 +1468,7 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
               <button
                 type="button"
                 className="wiz-btn primary"
-                disabled={skipBusy}
+                disabled={skipBusy || (quickMode === 'heater' && heating === 'pending')}
                 onClick={() => { void runTerminalSkip(); }}
               >
                 {skipBusy ? 'Opening…' : 'Skip — open dashboard'}
@@ -1344,6 +1510,11 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
       </header>
 
       {/* Kit main: centered step body */}
+      {boardTarget === 'avalon-nano3s' && (
+        <p role="note">Nano 3S rehearsal. Saving a pool requests work. The safety controller
+          must confirm that hashboard power can be cut before mining starts. Pool submission
+          was simulated. Stock recovery for this route remains unverified.</p>
+      )}
       <main className="wiz-main">
         <div
           key={step.id}
@@ -1352,6 +1523,9 @@ export function SetupWizard({ onComplete, setupStatus }: SetupWizardProps) {
           className="wizard-step-content"
           style={{ outline: 'none', width: '100%', display: 'flex', justifyContent: 'center' }}
         >
+          {((imageCanMine && blockReason) || activity) && (
+            <p role="status">{[imageCanMine && blockReason, activity].filter(Boolean).join(' ')}</p>
+          )}
           {renderStep()}
         </div>
       </main>

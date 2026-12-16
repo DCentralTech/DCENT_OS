@@ -12,7 +12,7 @@
 //! CKSUM] frame format but is reached via kernel `/dev/i2c-0` (xiic-i2c) at slave
 //! 0x10. Unlike S9 GPIO bit-bang, **no echo-as-ACK** is performed (kernel I2C
 //! handles per-byte ack). The `Apw121215a` struct in this module implements that
-//! variant..
+//! variant. See .
 
 use crate::i2c::{
     I2cBus, I2cMutationLabel, I2cOperationIntent, I2cServiceHandle, I2cTransactionStep,
@@ -452,7 +452,7 @@ impl PsuController {
 //   - NEVER `set_voltage()` before 5 stable heartbeat ticks
 //     ( — same rule as PIC).
 //   - Calibration CRC failure is non-fatal — fall back to linear formula
-//     V = 15.1084 − 0.013046·dac (Agent A found this on unprogrammed EEPROM).
+//     V = 15.1084 − 0.013046·dac (measured on unprogrammed EEPROM).
 //   - NEVER unbind/SOFTR xiic-i2c.
 //   - NO I2C_RDWR ioctl. We use
 //     `set_slave() + write() + sleep + read()` exclusively.
@@ -567,14 +567,14 @@ fn run_apw_write_only_boot_plan(
     execute(ApwWriteOnlyBootStep::Heartbeat, is_cancelled, sleep)
 }
 
-/// NAK byte that aborts a read phase (per BIBLE and Agent A spec).
+/// NAK byte that aborts a read phase (per BIBLE and the PSU protocol spec).
 const APW12_NAK_BYTE: u8 = 0xF5;
 
 /// Delay between TX and reply poll (bosminer uses 50 ms on am2).
 const APW12_REPLY_DELAY_MS: u64 = 50;
 
 // Opcodes — disambiguated against APW121215a-Good.dis firmware disassembly
-// ( 2026-05-24): the original "Agent A's spec" had GetFwVersion/
+// ( 2026-05-24): the original "the initial PSU spec" had GetFwVersion/
 // GetHwVersion swapped. The PIC handler at label_029 (line 778, opcode 0x02)
 // literally returns `0x71` (the FW version byte); label_028 (line 751,
 // opcode 0x01) returns `0x10` (the HW version byte). The handler-vs-name
@@ -838,7 +838,7 @@ impl PsuModel {
 /// Build an APW framed-I2C request frame.
 ///
 /// Frame = `[0x55, 0xAA, LEN, CMD, payload…, CKSUM]` where
-///   `LEN   = 1(LEN) + 1(CMD) + payload_len + 1(CKSUM)` (Agent A §Example
+///   `LEN   = 1(LEN) + 1(CMD) + payload_len + 1(CKSUM)` (PSU protocol spec §Example
 ///   explicitly counts LEN itself: "3 bytes after LEN including itself = 4"
 ///   for SetVoltage DAC=0xC8 → LEN=0x04).  So `LEN = 3 + payload_len`.
 ///   `CKSUM = (LEN + CMD + Σpayload) & 0xFF`  (SUM — **NOT XOR**).
@@ -925,7 +925,7 @@ pub fn parse_apw12_reply(expected_cmd: u8, reply: &[u8]) -> Result<Vec<u8>> {
     }
     let cmd = reply[3];
     // Queries: PSU echoes CMD with bit-7 cleared. Writes: echoed verbatim.
-    // Accept either — bosminer is lenient here (Agent A flagged both forms).
+    // Accept either — bosminer is lenient here (both forms observed).
     if cmd != expected_cmd && cmd != (expected_cmd & 0x7F) {
         return Err(HalError::PsuProtocol("wrong reply CMD echo"));
     }
@@ -1250,7 +1250,7 @@ impl Apw121215a {
         // Default OFF for backward compatibility with kernel-i2c and
         // non-Loki gpio_bitbang paths.
         //
-        // ** HIGH-1 (2026-05-24, DCENT_EE swarm finding):** the
+        // ** HIGH-1 (2026-05-24, hardware review finding):** the
         // Loki spoof's stuck-state-from--bytes is recoverable only
         // by AC-cycle (
         // forbidden-env-var list). Requiring a paired
@@ -1357,7 +1357,7 @@ impl Apw121215a {
     ///   primitives only exist on `GpioBitBangI2c`; calling on a kernel
     ///   or service transport is meaningless and the cold-wake helpers
     ///   would error anyway. Returns an error if transport isn't GPIO.
-    /// - Emits a loud `tracing::warn!` so the operator + future agent
+    /// - Emits a loud `tracing::warn!` so the operator + future maintainer
     ///   reading logs sees that the -forbidden transport was
     ///   engaged for a bounded cold-wake window only.
     /// - The bit STAYS set after the cold-wake cycle (mirroring the open-
@@ -1536,8 +1536,8 @@ impl Apw121215a {
     ///
     /// Symptom if skipped: EIO on the first real command (GetFwVersion /
     /// SetVoltage) in a fresh dcentrald session after bosminer or a prior
-    /// dcentrald exited uncleanly. Fix per Phase 5 investigation Agent 20
-    ///.
+    /// dcentrald exited uncleanly. Fix per Phase 5 hardware investigation
+    /// (see ).
     ///
     /// Best-effort: up to 8 × 32-byte reads with 10 ms between drains. Ordinary
     /// wire errors are swallowed (we're DRAINING, not reading for content), but
@@ -2585,7 +2585,7 @@ impl Apw121215a {
 
     /// BYPASS the 5-tick gate (init ramp to 15.200 V before the heartbeat loop
     /// has started).  Use **only** from the opening belt-and-suspenders init
-    /// described in Agent A's spec: `3× Disable → Ramping → Enable` — never
+    /// described in the PSU protocol spec: `3× Disable → Ramping → Enable` — never
     /// from the runtime autotuner. Logged at WARN so it's visible in logs.
     pub fn set_voltage_init_bypass(&mut self, voltage_v: f64) -> Result<()> {
         let mut never_cancelled = || false;
@@ -2691,7 +2691,7 @@ impl Apw121215a {
     /// Caller normally does `open() → probe() → disable()*3 → init-ramp →
     /// enable() → spawn heartbeat 1 Hz → wait 5 ticks → set_voltage(target)`.
     pub fn probe(&mut self) -> Result<PsuModel> {
-        // Drain stale buffer bytes first (Agent 20 Phase 5 investigation):
+        // Drain stale buffer bytes first (Phase 5 hardware investigation):
         // without this, PSU NACKs first real command after unclean prior-daemon exit.
         self.flush_buffer()?;
 
@@ -3263,9 +3263,9 @@ impl Apw121215a {
                                                // spoof MCU explicit wake windows. Default 500 ms.
                                                //
                                                //  Patch 7 (2026-05-26): clamp upper bound bumped from
-                                               // 2000 → 60000 ms. RE Agent 2 found wave50 log shows bosminer
+                                               // 2000 → 60000 ms. RE analysis found wave50 log shows bosminer
                                                // sends calibration probes 7.6 s apart before the spoof escalates;
-                                               // RE Agent 3 found bosminer-psu-log.txt shows `Version '0x71'
+                                               // RE analysis found bosminer-psu-log.txt shows `Version '0x71'
                                                // detected` log entries ~70 s apart across distinct runs. Both
                                                // imply the empirical-success gap is >>2 s. Operators can now
                                                // set GAP_MS=7600 to match wave50's measured 7.6 s cadence or
@@ -3429,7 +3429,7 @@ impl Apw121215a {
         // Loki spoof MCU ~30 s cold-boot watchdog window. Env override
         // was clamped 1..=16 — bumped to 1..=128 by  Patch 7.
         //
-        //  Patch 7 (2026-05-26): RE agents 2+3 cross-confirmed
+        //  Patch 7 (2026-05-26): RE analysis cross-confirmed
         // that bosminer cycles for ~70 s total (per `bosminer-psu-log.txt`
         // showing `Version '0x71' detected` log entries ~70 s apart across
         // distinct runs) AND that wave50 log shows 4× calibration-table-
@@ -4819,7 +4819,7 @@ mod tests {
 
     #[test]
     fn apw12_checksum_sum_not_xor() {
-        // From Agent A's spec §Example (SetVoltage DAC=0xC8):
+        // From the PSU protocol spec §Example (SetVoltage DAC=0xC8):
         //   55 AA 04 83 C8 4F   — LEN=4 (LEN counts itself + CMD + payload +
         //   CKSUM = 1+1+1+1=4), cksum = (0x04 + 0x83 + 0xC8) & 0xFF = 0x4F.
         let frame = build_apw12_frame(APW12_CMD_SET_VOLTAGE, &[0xC8]);
@@ -5052,7 +5052,7 @@ mod tests {
 
     #[test]
     fn apw12_voltage_dac_roundtrip_linear() {
-        // Anchor values from Agent A's spec: 15.20 V → 0x00, 13.70 V → 0x6C,
+        // Anchor values from the PSU protocol spec: 15.20 V → 0x00, 13.70 V → 0x6C,
         // 12.50 V → 0xC8, 11.96 V → 0xF1.
         assert_eq!(Apw121215a::voltage_to_dac_linear(15.2000), 0x00);
         assert_eq!(Apw121215a::voltage_to_dac_linear(13.7000), 0x6C);

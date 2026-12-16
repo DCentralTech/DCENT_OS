@@ -74,7 +74,7 @@
 #   #   ./dcentrald --s19j-hybrid --config dcentrald_s19jpro_xil.toml
 #
 # Schema: this file only uses keys that exist in dcentrald/src/config.rs Serde
-# structs. (Same constraint + Agent δ TODO list as dcentrald_s19jpro_am2.toml.)
+# structs. (Same constraint + pending schema TODO list as dcentrald_s19jpro_am2.toml.)
 
 [general]
 hostname = "dcentos-s19jpro-xil"

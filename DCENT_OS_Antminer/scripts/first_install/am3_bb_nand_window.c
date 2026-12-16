@@ -4,7 +4,15 @@
  * write only mtd11 nvdata and the single mtd5 environment, from a RAM root.
  * No bad-block skipping: the physical boot addresses may not move.
  */
+/* Guarded: glibc >= 2.41 force-(re)defines _POSIX_C_SOURCE (202405L, a
+ * superset) before this TU can be #included by the test shim after its own
+ * glibc includes; an unguarded redefinition trips -Werror under GCC 15.
+ * Standalone builds are unchanged (the define applies exactly as before).
+ * wave-11 test-debt: unblocks the two documented root-baseline helper
+ * integration failures of 2026-10-10. */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <mtd/mtd-user.h>
@@ -40,6 +48,20 @@ static void transfer(int fd, void *data, size_t size, off_t offset, int writing)
         p+=got; offset+=got; size-=(size_t)got;
     }
 }
+/* mtdchar_read may return a full page on uncorrectable ECC. Check the
+ * partition's failed counter around every device read, including before-image
+ * and post-close readback. A counter wrap/change or unavailable stats fails;
+ * corrected bitflips alone remain usable. Regular-file reads stay separate. */
+static void nand_read_page(int fd, void *data, off_t offset) {
+    struct mtd_ecc_stats before,after;
+    if(ioctl(fd,ECCGETSTATS,&before)) die("NAND ECC status unavailable before read");
+    transfer(fd,data,PAGE,offset,0);
+    if(ioctl(fd,ECCGETSTATS,&after)) die("NAND ECC status unavailable after read");
+    if(after.failed!=before.failed) {
+        errno=EIO;
+        die("NAND uncorrectable ECC; capture/readback invalid");
+    }
+}
 static void text_file(const char *path,char *out,size_t size) {
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     ssize_t got=fd<0 ? -1 : read(fd,out,size-1);
@@ -62,6 +84,17 @@ static void property(const char *path,const unsigned char *expected,size_t size)
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     ssize_t got=fd<0 ? -1 : read(fd,value,sizeof(value));
     if(got!=(ssize_t)size || memcmp(value,expected,size) || close(fd)) die("exact NAND controller property differs");
+}
+static int property_matches(const char *path,const unsigned char *expected,size_t size) {
+    unsigned char value[64];
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0) {
+        if(errno==ENOENT) return 0;
+        die("recovery identity property unavailable");
+    }
+    ssize_t got=read(fd,value,sizeof(value));
+    if(got<0 || close(fd)) die("recovery identity property read failed");
+    return got==(ssize_t)size && !memcmp(value,expected,size);
 }
 static void physical_layout_check(void) {
     /* Linux v5.4 mtdpart.c exports the actual registered parent-relative
@@ -86,10 +119,19 @@ static void physical_layout_check(void) {
         snprintf(path,sizeof(path),"/sys/class/mtd/mtd%u/device/of_node",i);
         same_directory(node,directory_identity(path));
     }
-    static const unsigned char nand_reg[12]={0};
+    static const unsigned char legacy_nand_reg[12]={0};
+    static const unsigned char recovery_nand_reg[12]={0,0,0,0,0,0,0,0,0,0,0,4};
+    static const unsigned char recovery_model[]="DCENT BBCtrl S19j NAND RAM recovery";
+    static const unsigned char recovery_compatible[]="ti,am335x-bone\0ti,am33xx";
     static const unsigned char gpmc_reg[8]={0x50,0,0,0,1,0,0,0};
     static const unsigned char ranges[16]={0,0,0,0,0,0,0,0,8,0,0,0,0x10,0,0,0};
-    property("/sys/firmware/devicetree/base/ocp/gpmc@50000000/nand@0,0/reg",nand_reg,sizeof(nand_reg));
+    /* The distinct Linux5.4 RAM recovery DTB normalizes the donor's zero-size
+       NAND I/O resource to four bytes. Admit that tuple only for its exact
+       recovery identity; preserve the inherited zero-size legacy contract. */
+    int recovery=property_matches("/sys/firmware/devicetree/base/model",recovery_model,sizeof(recovery_model));
+    if(recovery) property("/sys/firmware/devicetree/base/compatible",recovery_compatible,sizeof(recovery_compatible));
+    property("/sys/firmware/devicetree/base/ocp/gpmc@50000000/nand@0,0/reg",
+             recovery ? recovery_nand_reg : legacy_nand_reg,sizeof(legacy_nand_reg));
     property("/sys/firmware/devicetree/base/ocp/gpmc@50000000/reg",gpmc_reg,sizeof(gpmc_reg));
     property("/sys/firmware/devicetree/base/ocp/gpmc@50000000/ranges",ranges,sizeof(ranges));
     property("/sys/firmware/devicetree/base/ocp/gpmc@50000000/compatible",
@@ -206,7 +248,7 @@ int main(int argc,char **argv) {
         /* Reserved capture never truncates, unlinks or frees extents. All
            logical lengths remain the exact selected partition size. */
         for(uint32_t pos=0;pos<info.size;pos+=PAGE) {
-            transfer(fd,page,PAGE,pos,0); transfer(out,page,PAGE,pos,1);
+            nand_read_page(fd,page,pos); transfer(out,page,PAGE,pos,1);
         }
         if(fsync(out) || close(out)) die("backup durability failed");
     }
@@ -225,7 +267,7 @@ int main(int argc,char **argv) {
         /* Compare the whole captured partition while holding its owner lock.
            A stale/wrong-unit backup never becomes write authority. */
         for(uint32_t pos=0;pos<info.size;pos+=PAGE) {
-            transfer(before,expected,PAGE,pos,0); transfer(fd,page,PAGE,pos,0);
+            transfer(before,expected,PAGE,pos,0); nand_read_page(fd,page,pos);
             if(memcmp(page,expected,PAGE)) die("destination differs from expected before-image");
         }
         if(close(before)) die("before-image close");
@@ -244,7 +286,7 @@ int main(int argc,char **argv) {
         /* MTD close syncs its NAND controller; fsync is not an MTD operation. */
         if(close(writer)) die("NAND close/sync failed; recovery required");
         for(uint32_t pos=0;pos<info.size;pos+=PAGE) {
-            transfer(fd,page,PAGE,pos,0);
+            nand_read_page(fd,page,pos);
             if(pos<padded) {
                 if(memcmp(page,payload+pos,PAGE)) die("readback differs; recovery required");
             } else for(unsigned i=0;i<PAGE;i++)

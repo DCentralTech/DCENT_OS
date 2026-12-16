@@ -75,19 +75,23 @@ pub fn check_mode_access(
     if allowed {
         Ok(())
     } else {
-        let required = match access_level {
-            AccessLevel::AllModes => "any",
-            AccessLevel::StandardOrHigher => "standard",
-            AccessLevel::HackerOnly => "hacker",
+        let (required, title) = match access_level {
+            AccessLevel::AllModes => ("any", "any"),
+            AccessLevel::StandardOrHigher => ("standard", OperatingMode::Standard.display_title()),
+            AccessLevel::HackerOnly => ("hacker", OperatingMode::Hacker.display_title()),
         };
 
         let denied = ModeAccessDenied {
-            error: format!("Endpoint {} is not available in {} mode", path, mode),
+            error: format!(
+                "Endpoint {} is not available in {} mode",
+                path,
+                mode.display_title()
+            ),
             current_mode: mode.to_string(),
             required_mode: required.to_string(),
             suggestion: format!(
                 "Switch to {} mode via POST /api/config {{ \"mode\": {{ \"active\": \"{}\" }} }}",
-                required, required
+                title, required
             ),
         };
 
@@ -125,6 +129,10 @@ fn classify_endpoint(path: &str) -> AccessLevel {
     } else if path.starts_with("/api/stats")
         || path.starts_with("/api/profiles")
         || path.starts_with("/api/history")
+        //  H5 (R3 §2.2): per-hashboard telemetry history —
+        // Standard-or-higher, same operator-forensics class as
+        // `/api/stats` (kept out of the minimal Home surface).
+        || path.starts_with("/api/metrics/chain-history")
         // GROUP C (W8 parity): the persistent audit-log read-back is operator
         // forensics, classified the same as the volatile `/api/history/audit`
         // ring snapshot — Standard-or-higher (kept out of the minimal Home
@@ -158,7 +166,7 @@ pub fn check_hacker_confirmation(
         Ok(())
     } else {
         let error = serde_json::json!({
-            "error": "Hacker mode write operation requires confirmation",
+            "error": "Advanced mode write operation requires confirmation",
             "detail": "Include { \"confirm\": true } in the request body to proceed",
             "warning": "This operation may modify hardware registers or ASIC configuration. Incorrect values can damage hardware."
         });
@@ -266,6 +274,22 @@ impl SafetyEnvelope {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn d11_mode_denial_preserves_device_ids() {
+        let path = "/api/debug/registers";
+        let response = check_mode_access(path, OperatingMode::Home).unwrap_err();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let denied: ModeAccessDenied = serde_json::from_slice(&body).unwrap();
+        assert_eq!(denied.error, "Endpoint /api/debug/registers is not available in Heating mode");
+        assert_eq!(denied.current_mode, "home");
+        assert_eq!(denied.required_mode, "hacker");
+        assert_eq!(
+            denied.suggestion,
+            r#"Switch to Advanced mode via POST /api/config { "mode": { "active": "hacker" } }"#
+        );
+    }
+
     #[test]
     fn home_mode_blocks_autotuner_control_routes() {
         for path in AUTOTUNER_CONTROL_PATHS {
@@ -317,5 +341,21 @@ mod tests {
         assert!(check_mode_access("/api/debug/registers", OperatingMode::Home).is_err());
         assert!(check_mode_access("/api/debug/registers", OperatingMode::Standard).is_err());
         assert!(check_mode_access("/api/debug/registers", OperatingMode::Hacker).is_ok());
+    }
+
+    #[test]
+    fn chain_history_is_standard_or_higher_but_rolling_stays_all_modes() {
+        //  H5: the per-hashboard history route is operator-depth
+        // telemetry (Standard+Hacker, same class as /api/stats); the
+        // aggregate rolling-metrics surface stays Home-readable.
+        for path in ["/api/metrics/chain-history", "/api/metrics/chain-history.csv"] {
+            assert!(
+                check_mode_access(path, OperatingMode::Home).is_err(),
+                "{path} should be blocked in Home mode"
+            );
+            assert!(check_mode_access(path, OperatingMode::Standard).is_ok());
+            assert!(check_mode_access(path, OperatingMode::Hacker).is_ok());
+        }
+        assert!(check_mode_access("/api/metrics/rolling", OperatingMode::Home).is_ok());
     }
 }

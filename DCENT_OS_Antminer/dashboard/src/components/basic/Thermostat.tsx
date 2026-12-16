@@ -19,9 +19,8 @@ interface ThermostatProps {
  * HONESTY CONTRACT (HEATER-1): the daemon exposes NO room-temperature
  * setpoint endpoint. The only backed warmth target is preset/watts via
  * `api.setHeaterTarget` (driven by the preset tiles / PowerPresets). The
- * `/api/home/room-temp` endpoint is the MEASURED ambient INPUT channel (fed
- * by HeaterSensorSource so the daemon can compute heat delivery) — NOT a
- * setpoint. The prior dial wrote its "target temperature" into that measured
+ * `/api/home/room-temp` endpoint records an ambient observation for display.
+ * The prior dial wrote its "target temperature" into that measured
  * channel, which INVERTS the daemon's power factor (raising the target made
  * the heater run LESS) and also showed a fabricated hardcoded 21° default.
  *
@@ -123,7 +122,9 @@ export function Thermostat({ onToggle, isMining: isMiningProp, toggling, powerCo
     roomDisplay != null ? 'room' : chipDisplay != null ? 'chip' : 'none';
   const centerValue = roomDisplay != null ? roomDisplay : chipDisplay;
   const centerEyebrow =
-    centerKind === 'room' ? 'Room temp' : centerKind === 'chip' ? 'Chip temp' : 'Temperature';
+    centerKind === 'room'
+      ? (heaterStatus?.room_temp_source === 'manual' ? 'Room input' : 'Room temp')
+      : centerKind === 'chip' ? 'Chip temp' : 'Temperature';
 
   const handleTempToggle = () => {
     updateSettings({ temperatureUnit: tempUnit === 'C' ? 'F' : 'C' });

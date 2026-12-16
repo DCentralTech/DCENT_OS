@@ -27,6 +27,15 @@ members = [
     # transaction.  It is a standalone release artifact, not part of the
     # normal daemon/rootfs build.
     "s19k-stage1-authorizer",
+    # D5 (2026-10-06, wave4 fleet scaffold): no-cloud fleet host tools —
+    # controller + device simulator. Host-side only (operator LAN / dev
+    # boxes), NOT firmware: deliberately std-threads + std::net (mission
+    # scope), so these crates do not pull tokio/axum into their trees.
+    # Members-only, NOT default-members (pic-recovery pattern): unqualified
+    # workspace builds stay untouched; test explicitly with
+    # `cargo test -p dcent-fleet-controller -p dcent-fleet-sim`.
+    "dcent-fleet-controller",
+    "dcent-fleet-sim",
 ]
 
 # Normal workspace builds intentionally omit the standalone controller tools.
@@ -63,7 +72,7 @@ default-members = [
 # `br2_external_dcentos/board/zynq/rootfs-overlay/etc/dcentos-version` is bumped
 # in lockstep so REST `/api/system/health` (rest.rs:7305 reads from disk) agrees.
 [workspace.package]
-version = "0.9.0"
+version = "0.11.0"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -80,10 +89,13 @@ anyhow = "1"
 hmac = "0.12"
 nix = { version = "0.29", features = ["mman", "ioctl", "fs", "term"] }
 sha2 = "0.10"
+# PEM bodies for the fleet mTLS X.509 profile + the release-feed mirror's
+# public-key fingerprint pin ( / E4-D2, D6). base64 0.22.x is already
+# in Cargo.lock (tonic/axum transitive) — this is lock reuse, not a new dep.
+base64 = "0.22"
 axum = { version = "0.7", features = ["multipart", "ws"] }
 tokio-tungstenite = "0.24"
 bytes = "1"
-askama = "0.12"
 uuid = { version = "1", features = ["v4", "serde"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 # Default firmware keeps MQTT TLS off. The explicit mqtt-tls feature uses
@@ -117,7 +129,7 @@ codegen-units = 1
 # per-nonce share-difficulty double-SHA) is kept at opt-level 3 via the
 # [profile.release.package.sha2] override below. If a live soak ever shows
 # control-plane CPU regression, fall back to "s" before touching anything else.
-# opt-level = "z"  # RE-ENABLED 2026-09-15 for hermetic/producer builds per the original Agent-2 binary-size rec (am1-s9 rootfs 4.72 MiB over window, run urcjsmd8). Interactive builds may override via config.env.
+# opt-level = "z"  # RE-ENABLED 2026-09-15 for hermetic/producer builds per binary-size analysis (am1-s9 rootfs 4.72 MiB over window, run urcjsmd8). Interactive builds may override via config.env.
 opt-level = "z"
 # debug/overflow-checks are the release-profile defaults; pinned explicitly so
 # a future profile edit can't silently regress binary size or hot-path perf.

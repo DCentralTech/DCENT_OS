@@ -4,7 +4,7 @@
 //! Round 15 recorded BM1390 geometry as *"genuinely unmoved; nothing in the
 //! drop mentions it"* and carried it forward as an **acquisition ask**. An
 //! exhaustive, ignore-blind, gzip-aware sweep of every held corpus
-//! (`knowledge-base/{extractions,repos,firmware-archive,…}`, the
+//! (`vendor-inputs/{extractions,repos,firmware-archive,…}`, the
 //! `DCENT_OS_DEVELOPMENT_KITRE2` tree, `Latest Bitmain FW`,
 //! `HammerFirmwares`, `NEW WAVE VNISH SD CARDS`) found that the negative is
 //! **wrong**: we hold three independent BM1390 sources, and one of them
@@ -157,7 +157,7 @@
 //! ```text
 //! rg -a --no-ignore -z --no-messages -o -n -H -i \
 //!    '(BM[-_ ]?1390|0x1390|chip1390|1390P|1390_|_1390)' \
-//!    knowledge-base/{extractions,repos,firmware-archive,ARCTesterHashboardCaptures,Hashboard-Captures,digests,esp-miner-src} \
+//!     \
 //!    DCENT_OS_DEVELOPMENT_KITRE2 'Latest Bitmain FW' HammerFirmwares 'NEW WAVE VNISH SD CARDS'
 //! ```
 //!
@@ -204,30 +204,30 @@
 
 /// `Config.ini-V11-S` — the only held Bitmain config that names the S11 and
 /// BM1390 together.
-pub const V11_S_CONFIG_PATH: &str = "";
+pub const V11_S_CONFIG_PATH: &str = "vendor-inputs/extractions/amtc-testing/s9/Config.ini-V11-S";
 
 /// `Config.ini-single-BM1390P` — the single-chip BM1390P functional test.
 pub const SINGLE_BM1390P_CONFIG_PATH: &str =
-    "";
+    "vendor-inputs/extractions/amtc-testing/s9/Config.ini-single-BM1390P";
 
 /// The AMTC jig SD filesystem that Round 15's sweep missed.
 pub const JIG_SD_IMAGE_PATH: &str = concat!(
-    "",
+    "vendor-inputs/extractions/antminer-stock/l3plus/sd-recover-nand-201904231425/",
     "201904231425-L3++-SD-recover-NAND.img"
 );
 
 /// Bitmain's first-party S11 maintenance guide (S5).
 pub const S11_MAINTENANCE_GUIDE_PATH: &str =
-    " Guide.pdf";
+    "vendor-inputs/extractions/maintenance-guides/misc/S11Maintenance Guide.pdf";
 
 /// Bitmain's first-party S9k / S9 SE maintenance guide (S6).
 pub const S9K_S9SE_MAINTENANCE_GUIDE_PATH: &str =
-    " S9SE Maintenance Guide.pdf";
+    "vendor-inputs/extractions/maintenance-guides/s9/S9k S9SE Maintenance Guide.pdf";
 
 /// The two held binaries carrying a BM1390-**named** function (§4).
 pub const BM1390_NAMED_FUNCTION_BINARIES: &[&str] = &[
-    "",
-    "",
+    "vendor-inputs/repos/bitmain-antminer-binaries/S9SES9KTestJig/bmminer",
+    "vendor-inputs/repos/HashSource/bitmain_antminer_binaries/S9k/cgminer",
 ];
 
 // ---------------------------------------------------------------------------
@@ -752,11 +752,11 @@ mod tests {
             S11_MAINTENANCE_GUIDE_PATH,
             S9K_S9SE_MAINTENANCE_GUIDE_PATH,
         ] {
-            assert!(p.starts_with("knowledge-base/"), "{p} must be a held path");
+            assert!(p.starts_with("vendor-inputs/"), "{p} must be a held path");
         }
         assert_eq!(BM1390_NAMED_FUNCTION_BINARIES.len(), 2);
         for p in BM1390_NAMED_FUNCTION_BINARIES {
-            assert!(p.starts_with(""));
+            assert!(p.starts_with("vendor-inputs/repos/"));
         }
     }
 }

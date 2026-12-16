@@ -387,7 +387,7 @@ fn test_tar_slip_rejected() {
 /// the broken `sysupgrade -f` invocation in the destructive path.
 ///
 /// This is a defense-in-depth test: it pins the W9-A fix so a
-/// future agent can't silently regress R1-C1 by re-introducing the
+/// future maintainer can't silently regress R1-C1 by re-introducing the
 /// sysupgrade dispatch.
 #[test]
 fn test_flash_dispatch_uses_revert_to_stock_logic() {
@@ -550,7 +550,7 @@ fn test_lock_only_admits_one_holder() {
 
 /// W9-C R4-H5: the RestoreState enum has all the documented phases
 /// and round-trips through serde. This pins the dashboard contract
-/// so a future agent can't silently rename a phase tag.
+/// so a future maintainer can't silently rename a phase tag.
 #[test]
 fn test_restore_state_serializes_all_phases() {
     use std::path::PathBuf;
@@ -826,7 +826,7 @@ fn test_spawned_task_uses_setsid_detach() {
 
 /// W9-C R4-C1 — the source must contain the lock acquisition guard
 /// at the top of the destructive path. Pins the W9-C fix so a
-/// future agent doesn't silently regress C1.
+/// future maintainer doesn't silently regress C1.
 #[test]
 fn test_destructive_path_acquires_restore_lock() {
     let src = std::fs::read_to_string("src/routes/restore_to_stock.rs")
@@ -1153,7 +1153,7 @@ fn test_s9_recovery_profile_uses_correct_backup_mtds() {
 //   3. Peak per-call allocation stays bounded as file size grows. We can
 //      not measure RSS from inside cargo-test, but we CAN assert the
 //      streaming code's exposed `IOC_SCAN_CHUNK_BYTES` constant matches
-//      its design value (so a future agent can't silently bloat the
+//      its design value (so a future maintainer can't silently bloat the
 //      buffer to e.g. 64 MiB).
 //
 // Source-pin tests for the surface (constants + helper presence) are at
@@ -1450,7 +1450,7 @@ fn test_scan_extracted_dir_uses_streaming_scanner() {
 // with the Python wave-5 detector
 // (`projects/dcent-toolbox/src/dcent_toolbox/exploits/vnish_security_audit.py`).
 //
-// These tests pin the parity contract so a future agent can't silently
+// These tests pin the parity contract so a future maintainer can't silently
 // regress the W9-D fix back to the wave-8 narrow detector list. They
 // drive the public scan_extracted_dir surface against synthetic
 // fixtures so each finding is observable through the
@@ -1856,7 +1856,7 @@ fn test_clean_tree_produces_zero_iocs() {
 
 /// W9-D source-pin — the parity-reference Python file:line citations
 /// listed in the `scan_extracted_dir` doc comment must remain present
-/// so a future agent can't silently drop the audit trail.
+/// so a future maintainer can't silently drop the audit trail.
 #[test]
 fn test_w9d_source_cites_python_parity() {
     let src = read_module_source();
@@ -2237,7 +2237,7 @@ fn test_concurrent_dry_runs_serialize() {
 }
 
 /// W10-B A1-HIGH-1: pin the new MAX_EXTRACTED_BYTES constant in
-/// source so a future agent can't silently drop the bomb cap.
+/// source so a future maintainer can't silently drop the bomb cap.
 #[test]
 fn test_decompression_bomb_cap_constant_pinned() {
     let src = std::fs::read_to_string("src/routes/restore_to_stock.rs")
@@ -2380,7 +2380,7 @@ async fn test_relative_symlink_escape_rejected() {
 }
 
 /// W10-B A1-MEDIUM-4: STATUS lock type-pin. The static must be a
-/// `RwLock`, not a `Mutex`. Source-pinned so a future agent can't
+/// `RwLock`, not a `Mutex`. Source-pinned so a future maintainer can't
 /// silently regress to the old shared-mutex contention pattern.
 #[test]
 fn test_status_uses_rwlock() {
@@ -2768,7 +2768,7 @@ fn test_acknowledgement_cannot_bypass_manifest_image_admission() {
 }
 
 /// W10-G: source-pin the manifest-lookup integration into
-/// `run_preflight` so a future agent can't silently drop the gate.
+/// `run_preflight` so a future maintainer can't silently drop the gate.
 #[test]
 fn test_run_preflight_calls_manifest_lookup() {
     let src = std::fs::read_to_string("src/routes/restore_to_stock.rs")
@@ -3283,7 +3283,7 @@ async fn test_tar_entry_count_cap_rejects_inode_bomb() {
 }
 
 /// W11-A bonus: source-pin sweep_orphan_partial_backups call site so a
-/// future agent can't silently regress R3''-Q12 by removing the
+/// future maintainer can't silently regress R3''-Q12 by removing the
 /// startup sweep before nand_backup runs.
 #[test]
 fn test_sweep_orphan_partial_backups_wired_into_handler() {

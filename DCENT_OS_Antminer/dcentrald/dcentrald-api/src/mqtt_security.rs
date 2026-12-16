@@ -6,8 +6,11 @@
 /// transport. `mqtt.rs::parse_broker_url` strips the scheme, so connect sites
 /// check this separately and fail closed rather than silently downgrade.
 pub fn broker_url_requires_tls(url: &str) -> bool {
-    let t = url.trim();
-    t.starts_with("mqtts://") || t.starts_with("ssl://") || t.starts_with("tls://")
+    url.trim().split_once("://").is_some_and(|(scheme, _)| {
+        ["mqtts", "ssl", "tls"]
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known))
+    })
 }
 
 /// Token files that admit MQTT *command* writes on a RELEASE image.
@@ -37,6 +40,7 @@ mod tests {
             "mqtts://broker.example:8883",
             "ssl://broker.example:8883",
             "tls://broker.example:8883",
+            "MQTTS://broker.example",
             "  mqtts://broker.example:8883  ",
         ] {
             assert!(

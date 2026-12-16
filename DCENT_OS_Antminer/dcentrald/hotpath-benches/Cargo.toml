@@ -1,0 +1,78 @@
+[package]
+name = "hotpath-benches"
+version = "0.1.0"
+edition = "2021"
+description = "Desk code-path microbenchmarks for dcentrald hot paths (criterion). NOT firmware, NOT a workspace member —"
+license = "GPL-3.0"
+publish = false
+
+# DELIBERATELY A SEPARATE WORKSPACE (lane prod-ready/bench-harness-20261013).
+#
+# The dcentrald workspace compile gate (`scripts/run_dcentrald_tests.sh`,
+# `make test`) builds `--workspace` for armv7 musl and the offline battery
+# pattern-matches `dcentrald/Cargo.toml`. Making this a member would drag
+# criterion (+ plotters + rayon + ~90 crates) into that gate and into the
+# release boundary. Instead this directory is its own workspace root with its
+# own Cargo.lock; the production workspace never sees it (it is not listed in
+# `members`, and this manifest declares `[workspace]` so cargo treats it as a
+# root, not a nested package).
+#
+# The path dependencies below are members of the *other* workspace; cargo
+# resolves their `workspace = true` inheritance against their own root
+# (`dcentrald/Cargo.toml`), which is what keeps the versions in lockstep.
+[workspace]
+
+[dependencies]
+dcentrald-asic = { path = "../dcentrald-asic" }
+dcentrald-api-types = { path = "../dcentrald-api-types" }
+dcentrald-common = { path = "../dcentrald-common" }
+dcentrald-autotuner = { path = "../dcentrald-autotuner" }
+dcentrald-stratum = { path = "../dcentrald-stratum" }
+
+[dev-dependencies]
+criterion = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Fixed-seed, reproducible inputs only. No `rand` dependency: every bench
+# derives its inputs from a documented xorshift64* stream seeded with a
+# constant written in the bench source.
+
+[[bench]]
+name = "nonce_decode"
+harness = false
+
+[[bench]]
+name = "interval_ssot"
+harness = false
+
+[[bench]]
+name = "attribution_guard"
+harness = false
+
+[[bench]]
+name = "share_validation"
+harness = false
+
+[[bench]]
+name = "stratum_parsers"
+harness = false
+
+# bench-finale lane (2026-10-13): the interval-4 dense_index cost probe and
+# the two wave-9 addition paths. See
+# DCENT_OS_Antminer/ for the
+# baseline these append to.
+[[bench]]
+name = "dense_index_interval4"
+harness = false
+
+[[bench]]
+name = "jd_block_found"
+harness = false
+
+[[bench]]
+name = "install_evidence_readout"
+harness = false
+
+[profile.bench]
+debug = false

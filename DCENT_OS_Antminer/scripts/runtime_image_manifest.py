@@ -75,7 +75,8 @@ def public_key_bytes(path: Path) -> bytes:
 def registry_channel(board: str, channel: str) -> None:
     # Keep the parser shared with the release train/exporter.
     from release_train import load_admissions
-    if channel not in ("beta", "stable") or load_admissions().get(board) != channel.title():
+    labels = {"beta": "Beta", "stable": "Stable", "experimental": "Experimental", "lab-preview": "LabPreview"}
+    if channel not in labels or load_admissions().get(board) != labels[channel]:
         raise ManifestError(f"board/channel is not publishable: {board}/{channel}")
 
 
@@ -101,21 +102,78 @@ def verify(rootfs: Path, board: str, channel: str, version: str, pubkey: Path, h
     return signed_runtime.verify_files(files, public_key_bytes(pubkey), board, channel, version, hardware_recipe)
 
 
-def prepare(rootfs: Path, board: str, channel: str, version: str, key: Path, pubkey: Path, hardware_recipe: str = "board-default") -> dict:
-    registry_channel(board, channel)
-    validate_hardware_recipe(board, hardware_recipe)
-    daemon = regular_bytes(rootfs / DAEMON, MAX_DAEMON, single_link=False)
-    identity = build_identity(daemon)
-    expected_machine = 183 if board.startswith("am3-") and not board.startswith("am3-bb") else 40
-    if identity["machine"] != expected_machine:
-        raise ManifestError("daemon architecture does not match exact board target")
-    if identity["version"] != version or identity["public_key"] != public_key_bytes(pubkey):
-        raise ManifestError("compiled daemon version/key mismatch")
-    document = dict(manifest_profile=PROFILE, board_target=board, channel=channel, version=version,
-                    daemon_sha256=hashlib.sha256(daemon).hexdigest(), daemon_size=len(daemon), hardware_recipe=hardware_recipe)
-    if (rootfs / SETTINGS_DEFAULT).exists() or (rootfs / SETTINGS_DEFAULT).is_symlink():
-        content = regular_bytes(rootfs / SETTINGS_DEFAULT, signed_runtime.MAX_SETTINGS)
-        document["settings_default_sha256"] = signed_runtime.settings_default_digest(content)
+def _trial_channels() -> tuple[str, ...]:
+    return tuple(getattr(signed_runtime, "TRIAL_CHANNELS", ("experimental", "lab-preview")))
+
+
+def _expected_machine(board: str, b6_profile: dict = None) -> int:
+    fn = getattr(signed_runtime, "expected_machine", None)
+    if fn is not None:
+        return fn(board, b6_profile)
+    return 183 if board.startswith("am3-") and not board.startswith("am3-bb") else 40
+
+
+def prepare(rootfs: Path, board: str, channel: str, version: str, key: Path, pubkey: Path, hardware_recipe: str = "board-default", *, native_sd_profile: bool = False, b6_profile: dict = None, a7_defaults: bool = False) -> dict:
+    try:
+        from release_runtime_subject import unsigned_subject
+    except ImportError:
+        unsigned_subject = None
+    if unsigned_subject is not None:
+        document, daemon = unsigned_subject(rootfs, board, channel, version, pubkey, hardware_recipe,
+                                            native_sd_profile=native_sd_profile,
+                                            b6_profile=b6_profile, a7_defaults=a7_defaults)
+    else:
+        registry_channel(board, channel)
+        validate_hardware_recipe(board, hardware_recipe)
+        daemon = regular_bytes(rootfs / DAEMON, MAX_DAEMON, single_link=False)
+        identity = build_identity(daemon)
+        a7 = a7_defaults or version.split("+", 1)[0].split("-", 1)[0] == "0.11.0" or b6_profile is not None
+        if channel in _trial_channels() and b6_profile is None:
+            raise ManifestError("trial production requires an exact B6 member profile")
+        if identity["machine"] != _expected_machine(board, b6_profile):
+            raise ManifestError("daemon architecture does not match exact board target")
+        if identity["version"] != version or identity["public_key"] != public_key_bytes(pubkey):
+            raise ManifestError("compiled daemon version/key mismatch")
+        document = dict(manifest_profile=PROFILE, board_target=board, channel=channel, version=version,
+                        daemon_sha256=hashlib.sha256(daemon).hexdigest(), daemon_size=len(daemon), hardware_recipe=hardware_recipe)
+        if a7 and hasattr(signed_runtime, "PROFILE_A7") and hasattr(signed_runtime, "a7_config_digest"):
+            document["manifest_profile"] = signed_runtime.PROFILE_A7
+            document["first_boot_config_sha256"] = signed_runtime.a7_config_digest(
+                regular_bytes(rootfs / (signed_runtime.XIL_CONFIG if board == "am2-s19j" and hardware_recipe == "am2-s19j-xil-loki" and not native_sd_profile else signed_runtime.FIRST_BOOT_CONFIG), signed_runtime.MAX_SETTINGS), require_disconnect_off=b6_profile is not None)
+            document["settings_default_sha256"] = signed_runtime.a7_config_digest(
+                regular_bytes(rootfs / SETTINGS_DEFAULT, signed_runtime.MAX_SETTINGS), require_disconnect_off=b6_profile is not None)
+        if b6_profile is not None:
+            document["b6_mining"] = b6_profile
+        if native_sd_profile:
+            signed_runtime.require_native_sd_idle_capability(daemon)
+            if board != "am2-s19j" or hardware_recipe != "board-default":
+                raise ManifestError("signed native SD profile requires exact S19j board-default producer")
+            content = regular_bytes(rootfs / signed_runtime.NATIVE_SD_PROFILE,
+                                    signed_runtime.MAX_NATIVE_SD_PROFILE)
+            # The caller is the explicit media producer. Mere presence of a profile
+            # in an ordinary NAND/root carrier never requests this authority.
+            from native_zynq_sd.current_release import profile
+            selected = profile(board)
+            expected = {"schema": "dcentos.native_zynq_sd_storage.v1", **{
+                name: selected[name] for name in (
+                    "board_target", "board_family", "platform", "root_source", "root_fstype",
+                    "data_device", "data_uuid", "data_bytes", "data_label")},
+                "data_start_sector": selected["partitions"][-1][0]}
+            def unique(pairs):
+                result = {}
+                for name, value in pairs:
+                    if name in result:
+                        raise ManifestError("duplicate native SD profile field")
+                    result[name] = value
+                return result
+            observed = json.loads(content, object_pairs_hook=unique)
+            if (observed != expected or any(type(observed[name]) is not type(value)
+                                            for name, value in expected.items())):
+                raise ManifestError("exact native S19j media profile required")
+            document["native_sd_profile_sha256"] = hashlib.sha256(content).hexdigest()
+        if not (a7 and hasattr(signed_runtime, "PROFILE_A7")) and ((rootfs / SETTINGS_DEFAULT).exists() or (rootfs / SETTINGS_DEFAULT).is_symlink()):
+            content = regular_bytes(rootfs / SETTINGS_DEFAULT, signed_runtime.MAX_SETTINGS)
+            document["settings_default_sha256"] = signed_runtime.settings_default_digest(content)
     directory = rootfs / "etc/dcentos"
     if not directory.is_dir() or directory.is_symlink():
         raise ManifestError("runtime metadata directory must be a real directory")
@@ -143,13 +201,28 @@ def prepare(rootfs: Path, board: str, channel: str, version: str, key: Path, pub
         raise
 
 
+def read_b6_profile(path: Path) -> dict:
+    def unique(pairs):
+        data = {}
+        for key, value in pairs:
+            if key in data:
+                raise ManifestError("duplicate B6 profile field")
+            data[key] = value
+        return data
+    value = json.loads(regular_bytes(path, 4096), object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ManifestError("B6 profile must be an object")
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "verify"))
     parser.add_argument("--rootfs", required=True, type=Path)
     parser.add_argument("--board-target", required=True)
-    parser.add_argument("--channel", required=True, choices=("beta", "stable"))
+    parser.add_argument("--channel", required=True, choices=("beta", "stable", *_trial_channels()))
     parser.add_argument("--version", required=True)
+    parser.add_argument("--b6-profile", type=Path, help="prepare the exact signed B6 stock association")
     parser.add_argument("--hardware-recipe", choices=("board-default", "am2-s19j-xil-loki"))
     parser.add_argument("--pubkey", default=os.environ.get("DCENT_RELEASE_PUBKEY_FILE"), type=Path)
     parser.add_argument("--key", default=os.environ.get("DCENT_RELEASE_SIGNING_KEY"), type=Path)
@@ -158,7 +231,13 @@ def main() -> int:
         if not args.pubkey or (args.action == "prepare" and not args.key):
             raise ManifestError("explicit signing key and trusted public key are required for release preparation")
         arguments = (args.rootfs, args.board_target, args.channel, args.version)
-        document = prepare(*arguments, args.key, args.pubkey, args.hardware_recipe or "board-default") if args.action == "prepare" else verify(*arguments, args.pubkey, args.hardware_recipe)
+        if args.b6_profile is not None and args.action != "prepare":
+            raise ManifestError("--b6-profile is a producer input")
+        if args.action == "prepare":
+            profile = read_b6_profile(args.b6_profile) if args.b6_profile is not None else None
+            document = prepare(*arguments, args.key, args.pubkey, args.hardware_recipe or "board-default", b6_profile=profile)
+        else:
+            document = verify(*arguments, args.pubkey, args.hardware_recipe)
         print(json.dumps(document, sort_keys=True))
         return 0
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:

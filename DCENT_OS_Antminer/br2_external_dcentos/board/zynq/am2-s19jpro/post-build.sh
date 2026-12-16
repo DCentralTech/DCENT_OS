@@ -103,7 +103,7 @@ else
 fi
 
 # Restore-to-stock manifest parity with the shared zynq/amlogic images.
-MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../knowledge-base/firmware-archive/stock-bitmain-manifest.json"
+MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
 if [ -f "$MANIFEST_SRC" ]; then
     cp "$MANIFEST_SRC" "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json"
     chmod 644 "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json" 2>/dev/null || true
@@ -306,7 +306,7 @@ echo "DCENTos post-build (am2-s19jpro): sha256 $(cat "${TARGET_DIR}/etc/dcentos/
 # sanitized for first-boot of an unconfigured unit:
 #
 #   * pool.url / pool.worker = "" (operator configures via dashboard)
-#   * mining.enabled = false (idle-first until pool configured)
+#   * mining.enabled = true (idle until pool configured)
 #   * watchdog.enabled = true (HW watchdog ON by default — workspace safety rule)
 #   * donation.enabled = false (0% mandatory-fee posture; opt-in transparent
 #     donation of 1-5% is available in Settings — C6, operator 2026-09-01)
@@ -339,15 +339,8 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# W0.1 / D7-1 (2026-06-13): build-time FIRST-BOOT AUTO-MINE guard.
-# The voltage/fan/psu re-verification blocks below catch those regressions, but
-# the single most important first-boot invariant — that a baked image is
-# management-only (no auto-mine, no baked pool) — was left unguarded. The
-# runtime F5 gate only parks the unit when [mining] enabled=false, so an
-# enabled=true (or baked pool.url) regression would auto-mine on first boot with
-# NO build- OR run-time catch. That is exactly the "stale gate-less daemon
-# auto-mining + fan-blast" class the SD-boot pass caught. Fail the BUILD instead.
-# ---------------------------------------------------------------------------
+# First boot waits for an owner pool. Check both product templates before
+# packing the filesystem, including S82's preferred XIL configuration.
 extract_toml_value() { # $1=file  $2=section (no brackets)  $3=key
     awk -v sect="[$2]" -v key="$3" '
         /^[[:space:]]*\[/ {
@@ -369,22 +362,17 @@ assert_first_boot_idle() { # $1=file  $2=human-label
     _f="$1"; _label="$2"
     [ -f "$_f" ] || return 0
     _en=$(extract_toml_value "$_f" mining enabled)
-    if [ "$_en" != "false" ]; then
-        echo "DCENTos post-build (am2-s19jpro): ERROR: ${_label} [mining] enabled='${_en:-unset}', expected 'false'" >&2
-        echo "  A baked image MUST be management-only at first boot (idle until pool configured)." >&2
-        echo "  D7-1: the runtime F5 gate only parks the unit when enabled=false — enabled=true would auto-mine uncaught." >&2
+    if [ "$_en" != "true" ]; then
+        echo "DCENTos post-build: ${_label} must explicitly enable mining" >&2
         exit 1
     fi
-    _url=$(extract_toml_value "$_f" pool url)
-    case "$_url" in
-        ""|'""'|"''") : ;;
-        *)
-            echo "DCENTos post-build (am2-s19jpro): ERROR: ${_label} [pool] url is non-empty ('${_url}'); a baked image must ship NO pool" >&2
-            echo "  Operator configures the pool via the wizard/dashboard before enabling mining." >&2
-            exit 1
-            ;;
-    esac
-    echo "DCENTos post-build (am2-s19jpro): ${_label} first-boot idle invariant OK ([mining] enabled=false, [pool] url empty)"
+    for key in url worker; do
+        case "$(extract_toml_value "$_f" pool "$key")" in
+            '""'|"''") ;;
+            *) echo "DCENTos post-build: ${_label} requires a blank pool.$key" >&2; exit 1 ;;
+        esac
+    done
+    echo "DCENTos post-build: ${_label} waits for an owner pool"
 }
 
 # Phase 4B safety re-verification — refuse to ship a baked /etc/dcentrald.toml
@@ -477,73 +465,77 @@ fi
 # is the override (Loki-IN) bake. That stays "override" because the baked
 # default keeps [power.psu_override] enabled=true.
 # -----------------------------------------------------------------------------
-S19J_XIL_BAKED_CFG="${BR2_EXTERNAL_DCENTOS_PATH}/../dcentrald/configs/dcentrald_s19jpro_xil_baked_default.toml"
-if [ ! -f "$S19J_XIL_BAKED_CFG" ]; then
-    echo "DCENTos post-build (am2-s19jpro): ERROR: F4 baked XIL default missing at:" >&2
-    echo "  $S19J_XIL_BAKED_CFG" >&2
-    echo "  Refusing to fall back to dcentrald_s19jpro_xil_override.toml; that is a .109 runtime profile, not a safe first-boot bake." >&2
-    exit 1
-fi
-S19J_XIL_LEGACY_CFG="${BR2_EXTERNAL_DCENTOS_PATH}/../dcentrald/configs/dcentrald_s19jpro_xil_override.toml"
-if [ -f "$S19J_XIL_BAKED_CFG" ]; then
+# -----------------------------------------------------------------------------
+# Retail APW12 default vs opt-in Loki lab (.25 / APW3 12.8V) split:
+#   - Default (DCENT_AM2_S19JPRO_LOKI_LAB!=1 and recipe!=am2-s19j-xil-loki):
+#     clean retail APW12 NAND image. Do NOT ship /etc/dcentrald/xil_override.toml
+#     and stamp /etc/dcentos/psu_config = "default".
+#   - Opt-in Loki lab variant (DCENT_AM2_S19JPRO_LOKI_LAB=1 or
+#     DCENT_RELEASE_HARDWARE_RECIPE=am2-s19j-xil-loki): install F4
+#     dcentrald_s19jpro_xil_baked_default.toml as /etc/dcentrald/xil_override.toml,
+#     verify [power.psu_override] enabled = true, and stamp psu_config = "override".
+# -----------------------------------------------------------------------------
+if [ "${DCENT_AM2_S19JPRO_LOKI_LAB:-0}" = "1" ] \
+    || [ "${DCENT_RELEASE_HARDWARE_RECIPE:-}" = "am2-s19j-xil25-loki" ]; then
+    S19J_XIL_BAKED_CFG="${BR2_EXTERNAL_DCENTOS_PATH}/../dcentrald/configs/dcentrald_s19jpro_xil_baked_default.toml"
+    if [ ! -f "$S19J_XIL_BAKED_CFG" ]; then
+        echo "DCENTos post-build (am2-s19jpro): ERROR: F4 baked XIL default missing at:" >&2
+        echo "  $S19J_XIL_BAKED_CFG" >&2
+        echo "  Refusing to fall back to dcentrald_s19jpro_xil_override.toml; that is a .109 runtime profile, not a safe first-boot bake." >&2
+        exit 1
+    fi
     mkdir -p "${TARGET_DIR}/etc/dcentrald"
     cp "$S19J_XIL_BAKED_CFG" "${TARGET_DIR}/etc/dcentrald/xil_override.toml"
     chmod 644 "${TARGET_DIR}/etc/dcentrald/xil_override.toml"
-    echo "DCENTos post-build (am2-s19jpro): installed dcentrald_s19jpro_xil_baked_default.toml as /etc/dcentrald/xil_override.toml (F4 conservative first-boot default: mining DISABLED until configured, [power.psu_override] enabled=true brick-safe)"
-elif [ -f "$S19J_XIL_LEGACY_CFG" ]; then
-    # Pre-F4 fallback. WARN loudly: this re-introduces the .25 first-boot
-    # crash-loop class on any non-.109 am2 unit (F1 keeps the daemon alive
-    # in management-only mode, but the unit still cold-boots + crash-restarts
-    # the mining path until F1's degraded handler catches it).
-    mkdir -p "${TARGET_DIR}/etc/dcentrald"
-    cp "$S19J_XIL_LEGACY_CFG" "${TARGET_DIR}/etc/dcentrald/xil_override.toml"
-    chmod 644 "${TARGET_DIR}/etc/dcentrald/xil_override.toml"
-    echo "DCENTos post-build (am2-s19jpro): WARNING: F4 baked default missing at $S19J_XIL_BAKED_CFG; fell back to .109-runtime dcentrald_s19jpro_xil_override.toml — fresh non-.109 units will attempt a cold-boot PIC preflight at first boot (F1 keeps the daemon alive management-only, but this is NOT the intended first-boot config)" >&2
+    echo "DCENTos post-build (am2-s19jpro): Loki lab opt-in — installed dcentrald_s19jpro_xil_baked_default.toml as /etc/dcentrald/xil_override.toml"
+
+    BAKED_XIL_CFG="${TARGET_DIR}/etc/dcentrald/xil_override.toml"
+    BAKED_PSU_OVERRIDE_ENABLED=$(awk '
+        /^[[:space:]]*\[/ {
+            in_psu_override = ($0 ~ /^[[:space:]]*\[power\.psu_override\][[:space:]]*$/) ? 1 : 0
+            next
+        }
+        in_psu_override && /^[[:space:]]*enabled[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "", $0); sub(/[[:space:]]*#.*$/, "", $0)
+            gsub(/[[:space:]]/, "", $0)
+            print $0; exit
+        }
+    ' "$BAKED_XIL_CFG")
+    if [ "$BAKED_PSU_OVERRIDE_ENABLED" != "true" ]; then
+        echo "DCENTos post-build (am2-s19jpro): ERROR: baked xil_override.toml [power.psu_override] enabled='${BAKED_PSU_OVERRIDE_ENABLED:-unset}', expected 'true'" >&2
+        echo "  Loki lab opt-in requires enabled=true model=APW3 voltage_v=12.8." >&2
+        exit 1
+    fi
+    echo "DCENTos post-build (am2-s19jpro): baked xil_override.toml [power.psu_override] enabled=true (Loki lab opt-in)"
+
+    assert_first_boot_idle "$BAKED_XIL_CFG" "baked xil_override.toml"
+
+    echo "override" > "${TARGET_DIR}/etc/dcentos/psu_config"
+    chmod 644 "${TARGET_DIR}/etc/dcentos/psu_config"
+    echo "DCENTos post-build (am2-s19jpro): stamped /etc/dcentos/psu_config = override (Loki lab opt-in)"
 else
-    echo "DCENTos post-build (am2-s19jpro): ERROR: neither F4 baked default nor legacy .109 override config found at:" >&2
-    echo "  $S19J_XIL_BAKED_CFG" >&2
-    echo "  $S19J_XIL_LEGACY_CFG" >&2
-    exit 1
+    rm -f "${TARGET_DIR}/etc/dcentrald/xil_override.toml"
+    if [ -f "$BAKED_RUNTIME_CFG" ]; then
+        RETAIL_PSU_OVERRIDE_ENABLED=$(awk '
+            /^[[:space:]]*\[/ {
+                in_psu_override = ($0 ~ /^[[:space:]]*\[power\.psu_override\][[:space:]]*$/) ? 1 : 0
+                next
+            }
+            in_psu_override && /^[[:space:]]*enabled[[:space:]]*=/ {
+                sub(/^[^=]*=[[:space:]]*/, "", $0); sub(/[[:space:]]*#.*$/, "", $0)
+                gsub(/[[:space:]]/, "", $0)
+                print $0; exit
+            }
+        ' "$BAKED_RUNTIME_CFG")
+        if [ "$RETAIL_PSU_OVERRIDE_ENABLED" = "true" ]; then
+            echo "DCENTos post-build (am2-s19jpro): ERROR: retail APW12 default /etc/dcentrald.toml must not enable [power.psu_override]" >&2
+            exit 1
+        fi
+    fi
+    echo "default" > "${TARGET_DIR}/etc/dcentos/psu_config"
+    chmod 644 "${TARGET_DIR}/etc/dcentos/psu_config"
+    echo "DCENTos post-build (am2-s19jpro): clean retail APW12 default — omitted /etc/dcentrald/xil_override.toml and stamped /etc/dcentos/psu_config = default"
 fi
-
-# Brick-safety re-verification — the baked /etc/dcentrald/xil_override.toml
-# MUST have [power.psu_override] enabled = true. With the Loki board installed
-# (campaign-wide operator decision) an enabled=false bake takes the
-# Apw121215a smart-PSU path and self-disables the rail in ~30 s on first cold
-# boot. Fail the BUILD before a brick-class image can leave CI. This mirrors
-# the existing voltage_mv / fan_max_pwm EE-envelope re-verification above.
-BAKED_XIL_CFG="${TARGET_DIR}/etc/dcentrald/xil_override.toml"
-BAKED_PSU_OVERRIDE_ENABLED=$(awk '
-    /^[[:space:]]*\[/ {
-        in_psu_override = ($0 ~ /^[[:space:]]*\[power\.psu_override\][[:space:]]*$/) ? 1 : 0
-        next
-    }
-    in_psu_override && /^[[:space:]]*enabled[[:space:]]*=/ {
-        sub(/^[^=]*=[[:space:]]*/, "", $0); sub(/[[:space:]]*#.*$/, "", $0)
-        gsub(/[[:space:]]/, "", $0)
-        print $0; exit
-    }
-' "$BAKED_XIL_CFG")
-if [ "$BAKED_PSU_OVERRIDE_ENABLED" != "true" ]; then
-    echo "DCENTos post-build (am2-s19jpro): ERROR: baked xil_override.toml [power.psu_override] enabled='${BAKED_PSU_OVERRIDE_ENABLED:-unset}', expected 'true'" >&2
-    echo "  The .109 milestone path requires enabled=true model=APW3 voltage_v=12.8 with the Loki board installed." >&2
-    echo "  enabled=false + Loki present + APW3 => Apw121215a path => ~30 s rail self-disable brick on first cold boot." >&2
-    echo "  Source must be dcentrald_s19jpro_xil_override.toml (the G1-proven config), NOT dcentrald_s19jpro_xil.toml." >&2
-    exit 1
-fi
-echo "DCENTos post-build (am2-s19jpro): baked xil_override.toml [power.psu_override] enabled=true (brick-safe milestone path)"
-
-assert_first_boot_idle "$BAKED_XIL_CFG" "baked xil_override.toml"
-
-# Brick-safety PSU-config declaration — toolbox XIL install gate G5 reads
-# /etc/dcentos/psu_config (TARGET_PSU_CONFIG_PATH) and the sysupgrade
-# MANIFEST.json psu_config_mode hint, and BLOCKS unless the operator's
-# --psu-config={loki,override} matches. The baked config above is the
-# override (Loki-IN milestone) path, so declare "override" here. The
-# matching MANIFEST.json psu_config_mode is stamped by post-image.sh.
-echo "override" > "${TARGET_DIR}/etc/dcentos/psu_config"
-chmod 644 "${TARGET_DIR}/etc/dcentos/psu_config"
-echo "DCENTos post-build (am2-s19jpro): stamped /etc/dcentos/psu_config = override (G5 target hint matches enabled=true bake)"
 
 # -----------------------------------------------------------------------------
 # Board identity (overrides shared overlay's am1-s9 values).
@@ -572,7 +564,13 @@ if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
         echo "DCENTos post-build (am2-s19jpro): ERROR: release public key not found at ${DCENT_RELEASE_PUBKEY_FILE}" >&2
         exit 1
     fi
+    # A2 (round-5 v2 revision): the anchor prefers the registry-derived
+# multi-block PEM (all listed keys, current first) when composed.
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "${DCENT_RELEASE_ANCHOR_FILE}" ]; then
+    cp "${DCENT_RELEASE_ANCHOR_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+else
     cp "${DCENT_RELEASE_PUBKEY_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+fi
     chmod 644 "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
     echo "DCENTos post-build (am2-s19jpro): embedded release public key"
 elif [ "${DCENT_REQUIRE_RELEASE_KEY:-0}" = "1" ]; then
@@ -588,39 +586,18 @@ fi
 # NO-OP on an explicit DEV/LAB opt-out (DCENT_DEV_IMAGE=1).
 . "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/release_image_provision.sh"
 python3 "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/provision_runtime_policy.py" "$TARGET_DIR"
-dcent_provision_release_image "$TARGET_DIR" "am2-s19jpro"
+if [ "${DCENT_AM2_S19JPRO_LOKI_LAB:-0}" = "1" ] \
+    || [ "${DCENT_RELEASE_HARDWARE_RECIPE:-}" = "am2-s19j-xil25-loki" ]; then
+    dcent_provision_release_image "$TARGET_DIR" "am2-s19jpro"
+else
+    dcent_provision_release_image "$TARGET_DIR" "am2-s19jpro-retail"
+fi
 
 strip_sysupgrade_offline_harness() {
     _sysupgrade="${TARGET_DIR}/usr/sbin/sysupgrade"
     [ -f "$_sysupgrade" ] || return 0
-    _tmp="${_sysupgrade}.strip.$$"
-    awk '
-        !skip && $0 ~ /^if[[:space:]]/ && index($0, "DCENT_SYSUPGRADE_OFFLINE_HARNESS") {
-            skip = 1
-            depth = 1
-            next
-        }
-        skip {
-            if ($0 ~ /^[[:space:]]*if[[:space:]].*;[[:space:]]*then$/) {
-                depth++
-            }
-            if ($0 ~ /^[[:space:]]*fi[[:space:]]*$/) {
-                depth--
-                if (depth == 0) {
-                    skip = 0
-                }
-            }
-            next
-        }
-        { print }
-    ' "$_sysupgrade" > "$_tmp"
-    mv "$_tmp" "$_sysupgrade"
-    chmod 0755 "$_sysupgrade"
-    if grep -Eq 'DCENT_SYSUPGRADE_OFFLINE_HARNESS|DCENT_SYSUPGRADE_OFFLINE_MARKER|dcent-sysupgrade-offline-nandsim-harness-v1|offline harness overrides are disabled' "$_sysupgrade"; then
-        echo "DCENTos post-build (am2-s19jpro): ERROR: deployed sysupgrade still contains offline harness hooks" >&2
-        exit 1
-    fi
-    echo "DCENTos post-build (am2-s19jpro): stripped offline harness hooks from deployed sysupgrade"
+    python3 "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/sysupgrade_release_render.py" "$_sysupgrade"
+    echo "DCENTos post-build (am2-s19jpro): rendered production sysupgrade with deploy guards preserved"
 }
 
 strip_sysupgrade_offline_harness

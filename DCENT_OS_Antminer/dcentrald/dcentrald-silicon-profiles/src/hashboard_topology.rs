@@ -50,14 +50,27 @@
 //! `chips_per_chain` agree exactly (pinned by test). The divergences are at
 //! the per-chip core-count level and one unit-level field:
 //!
-//! 1. **BM1368 small-cores**: DB says `1276`; DCENT fixture-RE ground truth is
-//!    `1280` ([`crate::bm1368::BM1368_CORES_PER_CHIP`], 80×16). The DB value
-//!    is also internally inconsistent with its own `80 big × 16 = 1280`.
-//!    Registry stores the DB value verbatim (desk provenance); drivers keep
-//!    1280.
-//! 2. **BM1370 core counts**: DB says `128 big / 2040 small`; DCENT pins
-//!    `1280` ([`crate::bm1370::BM1370_CORES_PER_CHIP`], fixture-total ground
-//!    truth). DB is again internally inconsistent (128×16 = 2048 ≠ 2040).
+//! 1. **BM1368 small-cores — RESOLVED 2026-11-05 (round-5
+//!    MODEL-MATRIX-DIFF)**: DCENT follows the DB's `1276`
+//!    ([`crate::bm1368::BM1368_CORES_PER_CHIP`]), now corroborated by TWO
+//!    independent stock topols (t21-merge BHB68701 + s21-hydro HHB68601)
+//!    plus the ePIC DB — the same totals-authoritative shape as the BM1370
+//!    resolution below. The former fixture-RE `1280` (the 80×16
+//!    recomputation) retired; the DB's own 80×16 product remains recorded
+//!    verbatim as desk provenance of Bitmain's off-by-a-few arithmetic.
+//! 2. **BM1370 core counts — RESOLVED 2026-10-12 (SG-1 graduation)**:
+//!    the DB's `128 big / 2040 small` is now DCENT's value too, promoted
+//!    by first-party stock `topol.conf` (S21-XP-Hydro Zynq image, sha256
+//!    `d765e8ef…`; every machine record declares
+//!    `asic_core_num: 128 / asic_small_core_num: 2040 /
+//!    core_small_core_num: 16`) — three sources agree (stock, our own
+//!    live ESP tree, the ePIC DB). The former DCENT pin `1280`
+//!    ([`crate::bm1370::BM1370_CORES_PER_CHIP`], "fixture-total ground
+//!    truth") was BM1368's 80×16 geometry copied across and never measured
+//!    on BM1370 silicon; it retired with the graduation. The DB's
+//!    128×16 = 2048 ≠ 2048−8 arithmetic is Bitmain's own off-by-a-few
+//!    accounting (see the E15 nonce doc §3 note) — the totals are
+//!    authoritative, never recomputed.
 //! 3. **BM1398P small-cores**: DB says `623`; that is the **max small-core
 //!    index**, not the count — DCENT pins the count `624`
 //!    ([`crate::bm1398::BM1398_CORES_PER_CHIP`] =
@@ -104,8 +117,10 @@
 //!    controller-routing authority. DCENT platform code remains the sole
 //!    authority for which voltage controller a live platform drives.
 //!
-//! Agreements worth noting: BM1362 `65 cores/die × 514 small-cores/core`
-//! matches [`crate::bm1362::chip`]; BM1366 `894` small-cores matches
+//! Agreements worth noting: BM1362 `65 big cores` + `514 small cores per
+//! chip` + `8 small cores per core` (the ePIC DB and the first-party stock
+//! topol agree on all three; see [`crate::bm1362::chip`]) matches; BM1366
+//! `894` small-cores matches
 //! [`crate::bm1366::BM1366_CORES_PER_CHIP`]; all 50 rows DECLARE
 //! `AT24C02D@0x50` EEPROM + `PIC1704@0x20` (7-bit addresses — but the PIC
 //! claim is contradicted on S21, divergence #6); LM75A sensors sit at 7-bit
@@ -305,6 +320,16 @@ pub enum DescriptorProvenance {
     /// Bitmain-derived, ePIC-transcribed, never outranks a DCENT
     /// measurement, never presented as live-verified.
     DeskJigDbV124Experimental,
+    /// Identity-only geometry from the exact ePIC UMC OS v1.28.4 DB-A.
+    /// No topology, power, GPIO or runtime permission follows from this source.
+    DeskJigDbV1284Experimental,
+    /// Explicit model binding in ePIC's published v1.28.4 release notes.
+    /// A publisher's support claim is not a measured electrical identity.
+    EpicPublishedReleaseV1284,
+    /// Exact SKU/product name in Luxor's official compatibility table,
+    /// observed 2026-11-18. Published support attribution only; never a
+    /// measured chip/controller identity or electrical/runtime authority.
+    LuxorPublishedCompatibility20261118,
     /// Derived offline from VNish 1.2.7 firmware model JSONs
     /// (`hwscan --gen-model-info`, re-armada 2026-04-25 corpus) — a
     /// **THIRD-PARTY TRANSCRIPTION** of Bitmain data by VNish, distinct from
@@ -1106,7 +1131,7 @@ mod tests {
     /// UB-25 adjudication, pinned across the whole 61-row roster.
     ///
     /// Partitions every SKU into exactly one of: agrees-everywhere (fallback),
-    /// declared (jig + ePIC beat the formula), ePIC-is-the-outlier (fallback,
+    /// declared (jig and ePIC observations take precedence over the formula), ePIC-is-the-outlier (fallback,
     /// already equals the jig), unresolved three-way split (fallback,
     /// corroborated by nobody), or — v1.24.0 delta rows only — PENDING
     /// adjudication (see below). If any bucket drifts, re-adjudicate — do
@@ -1326,20 +1351,23 @@ mod tests {
     /// re-adjudicate — do not "fix" one side to match the other blindly.
     #[test]
     fn known_core_count_divergences_are_pinned_not_reconciled() {
-        // BM1368: DB 1276 vs DCENT fixture-RE 1280 (also internally
-        // inconsistent with the DB's own 80 × 16).
+        // BM1368: RESOLVED 2026-11-05 — stock topols x2 (t21-merge
+        // BHB68701 + s21-hydro HHB68601) + the DB + the ePIC DB all say
+        // 1276; DCENT follows (the 80x16 product retires, BM1370 shape).
         let d = descriptor_by_sku("BHB68606").unwrap();
         assert_eq!(d.chip.small_cores, 1276);
         assert_eq!(
             d.chip.big_cores as u32 * d.chip.small_cores_per_core as u32,
             1280
         );
-        assert_eq!(crate::bm1368::BM1368_CORES_PER_CHIP, 1280);
+        assert_eq!(crate::bm1368::BM1368_CORES_PER_CHIP, 1276);
 
-        // BM1370: DB 128/2040 vs DCENT fixture-total 1280.
+        // BM1370: RESOLVED (SG-1 graduation, 2026-10-12) — stock topol
+        // (d765e8ef…) agrees with the DB 128/2040; DCENT follows
+        // (bm1370::BM1370_CORES_PER_CHIP = 128 = asic_core_num).
         let d = descriptor_by_sku("A3HB70501").unwrap();
         assert_eq!((d.chip.big_cores, d.chip.small_cores), (128, 2040));
-        assert_eq!(crate::bm1370::BM1370_CORES_PER_CHIP, 1280);
+        assert_eq!(crate::bm1370::BM1370_CORES_PER_CHIP, 128);
 
         // BM1398P: DB 623 is the max small-core INDEX; DCENT count is 624.
         let d = descriptor_by_sku("NBP1901").unwrap();
@@ -1350,12 +1378,16 @@ mod tests {
         );
         assert_eq!(crate::bm1398::BM1398_CORES_PER_CHIP, 624);
 
-        // Agreements (no divergence): BM1362 65 × 514, BM1366 894.
+        // Agreements (no divergence): BM1362 65 big / 514 small / 8 per
+        // core (stock census, E15), BM1366 894. The ePIC DB's `small_cores`
+        // column is the per-chip small-core TOTAL (514) — equal to
+        // `bm1362::chip::SMALL_CORES_PER_DIE`, not the per-core figure 8
+        // (2026-10-12 re-derivation).
         let d = descriptor_by_sku("BHB42601").unwrap();
         assert_eq!(d.chip.big_cores, crate::bm1362::chip::CORES_PER_DIE);
         assert_eq!(
             d.chip.small_cores,
-            crate::bm1362::chip::SMALL_CORES_PER_CORE
+            crate::bm1362::chip::SMALL_CORES_PER_DIE
         );
         let d = descriptor_by_sku("BHB56902").unwrap();
         assert_eq!(

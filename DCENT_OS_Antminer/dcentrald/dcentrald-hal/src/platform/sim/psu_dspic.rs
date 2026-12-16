@@ -33,6 +33,11 @@ const PIC16_JUMP_FROM_LOADER: u8 = 0x06;
 const PIC16_BOOTLOADER_MODE: u8 = 0xCC;
 const PIC16_APP_MODE: u8 = 0x60;
 const PIC16_RECENT_HEARTBEAT_CAPACITY: usize = 16;
+/// Stock PIC16F1704 chain-rail DAC law (single source for both
+/// directions; also documented in dcentrald-silicon-profiles bm1387.rs):
+/// `V = (OFFSET - dac) / SCALE`, i.e. `dac = round(OFFSET - SCALE*V)`.
+const PIC16_DAC_LAW_OFFSET: f64 = 1608.42;
+const PIC16_DAC_LAW_SCALE: f64 = 170.42;
 
 const PIC1704_REG_VERSION: u8 = 0x00;
 const PIC1704_REG_VOLTAGE_L: u8 = 0x02;
@@ -64,6 +69,97 @@ pub enum SimPic16Fault {
     ShortRead,
 }
 
+/// Environment keys for the W4-D4 readback fault-injection knobs
+/// (wave6d F3). Simulator-only diagnostics: they never change admission,
+/// watchdog, or write semantics — only what a PIC16 GET_VOLTAGE reads
+/// back, so the daemon's `FreqCommand::VerifyVoltage` path can be driven
+/// against lagging / lying / stuck voltage readback.
+pub const SIM_V_READBACK_LAG_ENV: &str = "DCENT_SIM_V_READBACK_LAG_SETS";
+pub const SIM_V_READBACK_LIE_MV_ENV: &str = "DCENT_SIM_V_READBACK_LIE_MV";
+pub const SIM_V_READBACK_STUCK_ENV: &str = "DCENT_SIM_V_READBACK_STUCK";
+
+/// Readback fault profile applied to PIC16 GET_VOLTAGE replies.
+///
+/// All knobs default OFF (byte-identical replies). Invalid environment
+/// values fail loud: the faults stay off, the parse error is retained
+/// (queryable via [`SimI2cBackend::readback_fault_env_error`]) and a
+/// `tracing::warn!` lands in the daemon log — a typo can never silently
+/// produce a "clean plant" scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SimPic16ReadbackFaults {
+    /// Reply with the DAC setpoint from N successful SET_VOLTAGEs ago
+    /// (readback LAG; saturates at the oldest retained value).
+    pub lag_sets: u32,
+    /// Additive lie on the reply in millivolts (converted through the
+    /// DAC law; beyond the 50 mV verify tolerance this is readback LIE).
+    pub lie_mv: i32,
+    /// Pin the reply to the first-ever setpoint (STUCK value).
+    pub stuck: bool,
+}
+
+impl SimPic16ReadbackFaults {
+    pub const fn is_active(&self) -> bool {
+        self.lag_sets != 0 || self.lie_mv != 0 || self.stuck
+    }
+
+    /// Strict environment parse. `Ok(default)` when no key is set.
+    pub fn from_env() -> (Self, Option<String>) {
+        let mut faults = Self::default();
+        let mut problem = None;
+        match std::env::var(SIM_V_READBACK_LAG_ENV) {
+            Ok(raw) => match raw.trim().parse::<u32>() {
+                Ok(value) => faults.lag_sets = value,
+                Err(_) => {
+                    problem = Some(format!(
+                        "{SIM_V_READBACK_LAG_ENV}={raw:?} is not a u32; readback fault injection stays OFF"
+                    ));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => {}
+            Err(err) => {
+                problem = Some(format!("{SIM_V_READBACK_LAG_ENV}: {err}"));
+            }
+        }
+        match std::env::var(SIM_V_READBACK_LIE_MV_ENV) {
+            Ok(raw) => match raw.trim().parse::<i32>() {
+                Ok(value) => faults.lie_mv = value,
+                Err(_) => {
+                    problem = Some(format!(
+                        "{SIM_V_READBACK_LIE_MV_ENV}={raw:?} is not an i32; readback fault injection stays OFF"
+                    ));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => {}
+            Err(err) => {
+                problem = Some(format!("{SIM_V_READBACK_LIE_MV_ENV}: {err}"));
+            }
+        }
+        match std::env::var(SIM_V_READBACK_STUCK_ENV) {
+            Ok(raw) => match raw.trim() {
+                "1" | "true" | "TRUE" | "yes" => faults.stuck = true,
+                "0" | "false" | "FALSE" | "no" | "" => {}
+                other => {
+                    problem.get_or_insert_with(|| String::new()).push_str(&format!(
+                        "{SIM_V_READBACK_STUCK_ENV}={other:?} is not a 0/1 flag; readback fault injection stays OFF"
+                    ));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => {}
+            Err(err) => {
+                problem = Some(format!("{SIM_V_READBACK_STUCK_ENV}: {err}"));
+            }
+        }
+        if let Some(note) = problem.as_deref() {
+            tracing::warn!(note, "sim PIC16 readback fault env refused");
+        }
+        (faults, problem)
+    }
+}
+
+/// Retained DAC setpoints per PIC16 endpoint (bounded; the tail the
+/// LAG/STUCK readback faults replay from).
+const SIM_PIC16_SET_HISTORY_CAPACITY: usize = 8;
+
 #[derive(Debug, Clone, Copy)]
 struct ScheduledPic16Fault {
     successful_matches_before_fault: u64,
@@ -85,6 +181,14 @@ impl SimControllerKind {
 struct DeviceState {
     accumulator: Vec<u8>,
     pending: VecDeque<u8>,
+    short_reply: bool,
+}
+
+impl DeviceState {
+    fn clear_reply(&mut self) {
+        self.pending.clear();
+        self.short_reply = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +196,8 @@ struct SimPic16DeviceState {
     raw_state: u8,
     voltage_pic: Option<u8>,
     voltage_enabled: bool,
+    rail_sample: Option<SimPic16RailSample>,
+    cut_probe: Option<SimPic16CutProbe>,
     heartbeat_count: u64,
     heartbeat_times: VecDeque<Duration>,
     watchdog: Option<SimControllerWatchdog>,
@@ -99,6 +205,9 @@ struct SimPic16DeviceState {
     chain_live: bool,
     live_chain_lease: Arc<AtomicBool>,
     faults: HashMap<SimPic16Operation, VecDeque<ScheduledPic16Fault>>,
+    /// Retained successful SET_VOLTAGE DAC bytes (newest last) — the
+    /// replay source for the W4-D4 readback LAG/STUCK fault knobs.
+    set_history: VecDeque<u8>,
 }
 
 impl SimPic16DeviceState {
@@ -107,6 +216,8 @@ impl SimPic16DeviceState {
             raw_state: PIC16_APP_MODE,
             voltage_pic: None,
             voltage_enabled: false,
+            rail_sample: None,
+            cut_probe: None,
             heartbeat_count: 0,
             heartbeat_times: VecDeque::with_capacity(PIC16_RECENT_HEARTBEAT_CAPACITY),
             watchdog: None,
@@ -114,6 +225,7 @@ impl SimPic16DeviceState {
             chain_live: false,
             live_chain_lease: Arc::new(AtomicBool::new(false)),
             faults: HashMap::new(),
+            set_history: VecDeque::new(),
         }
     }
 
@@ -136,6 +248,21 @@ impl Default for SimPic16DeviceState {
     }
 }
 
+/// Independent fixture inputs sampled by the worker after a DISABLE write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimPic16CutProbe {
+    pub dispatch_stopped: bool,
+    pub rail_powered: bool,
+}
+
+/// A fixture-supplied sensor observation, independent of the PIC command state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimPic16RailSample {
+    pub powered: bool,
+    pub sampled_at: Duration,
+    pub controller_generation: u64,
+}
+
 /// Endpoint-scoped PIC16 state exposed by the host-only simulator.
 ///
 /// Aggregate compatibility getters cannot prove multi-controller isolation;
@@ -146,6 +273,7 @@ pub struct SimPic16Snapshot {
     voltage_pic: Option<u8>,
     voltage_mv: Option<u16>,
     voltage_enabled: bool,
+    rail_sample: Option<SimPic16RailSample>,
     chain_live: bool,
     heartbeat_count: u64,
     heartbeat_times: Vec<Duration>,
@@ -168,6 +296,10 @@ impl SimPic16Snapshot {
 
     pub fn voltage_enabled(&self) -> bool {
         self.voltage_enabled
+    }
+
+    pub fn rail_sample(&self) -> Option<SimPic16RailSample> {
+        self.rail_sample
     }
 
     pub fn chain_live(&self) -> bool {
@@ -206,6 +338,11 @@ struct SimI2cState {
     virtual_now: Duration,
     controller_watchdog: Option<SimControllerWatchdog>,
     pic16_watchdog_timeout: Option<Duration>,
+    /// W4-D4 readback fault profile (env-driven; default OFF).
+    readback_faults: SimPic16ReadbackFaults,
+    /// Set when a fault-env value was refused — scenarios must observe
+    /// it and fail rather than running an unintended clean plant.
+    readback_fault_env_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -285,6 +422,19 @@ impl SimI2cBackend {
         Self::with_controller_addresses(controller, controller_addresses)
     }
 
+    /// Like [`SimI2cBackend::with_controller`] but with an explicit
+    /// readback fault profile (deterministic; no environment read).
+    pub fn with_controller_and_readback_faults(
+        controller: SimControllerKind,
+        faults: SimPic16ReadbackFaults,
+    ) -> Self {
+        let backend = Self::with_controller(controller);
+        backend
+            .set_readback_faults(faults, None)
+            .expect("freshly constructed backend lock is never poisoned");
+        backend
+    }
+
     pub fn with_controller(controller: SimControllerKind) -> Self {
         let controller_addresses = match controller {
             SimControllerKind::Pic16 => vec![0x55, 0x56, 0x57],
@@ -293,6 +443,27 @@ impl SimI2cBackend {
             SimControllerKind::NoPic => Vec::new(),
         };
         Self::with_controller_addresses(controller, controller_addresses)
+    }
+
+    /// Install the W4-D4 readback fault profile post-construction
+    /// (used only by [`super::SimPlatform::from_env`], the daemon-side
+    /// path; programmatic constructors pass faults explicitly so tests
+    /// stay hermetic).
+    pub fn set_readback_faults(
+        &self,
+        faults: SimPic16ReadbackFaults,
+        env_error: Option<String>,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        state.readback_faults = faults;
+        state.readback_fault_env_error = env_error;
+        Ok(())
+    }
+
+    /// The retained readback-fault env refusal, if any (fail-loud
+    /// surface for scenario drivers).
+    pub fn readback_fault_env_error(&self) -> Result<Option<String>> {
+        Ok(self.lock()?.readback_fault_env_error.clone())
     }
 
     fn with_controller_addresses(
@@ -329,6 +500,8 @@ impl SimI2cBackend {
                 virtual_now: Duration::ZERO,
                 controller_watchdog: None,
                 pic16_watchdog_timeout: None,
+                readback_faults: SimPic16ReadbackFaults::default(),
+                readback_fault_env_error: None,
             })),
             stall: Arc::new(SimI2cStallGate::new()),
         }
@@ -409,6 +582,7 @@ impl SimI2cBackend {
             voltage_pic: device.voltage_pic,
             voltage_mv: device.voltage_pic.map(Self::pic16_voltage_mv),
             voltage_enabled: device.voltage_enabled,
+            rail_sample: device.rail_sample,
             chain_live: device.chain_live,
             heartbeat_count: device.heartbeat_count,
             heartbeat_times: device.heartbeat_times.iter().copied().collect(),
@@ -418,6 +592,36 @@ impl SimI2cBackend {
                 .unwrap_or(false),
             generation: device.generation,
         })
+    }
+
+    pub fn configure_pic16_cut_probe(
+        &self,
+        bus: u8,
+        address: u8,
+        probe: Option<SimPic16CutProbe>,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        Self::validate_pic16_endpoint(&state, bus, address)?;
+        state.pic16_devices.entry((bus, address)).or_default().cut_probe = probe;
+        Ok(())
+    }
+
+    pub fn set_pic16_rail_feedback(
+        &self,
+        bus: u8,
+        address: u8,
+        powered: Option<bool>,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        Self::validate_pic16_endpoint(&state, bus, address)?;
+        let sampled_at = state.virtual_now;
+        let device = state.pic16_devices.entry((bus, address)).or_default();
+        device.rail_sample = powered.map(|powered| SimPic16RailSample {
+            powered,
+            sampled_at,
+            controller_generation: device.generation,
+        });
+        Ok(())
     }
 
     /// Configure one simulated PIC16's raw mode byte before an admission test.
@@ -501,9 +705,14 @@ impl SimI2cBackend {
         successful_matches_before_fault: u64,
         effect: SimPic16Fault,
     ) -> Result<()> {
-        if effect == SimPic16Fault::ShortRead && operation != SimPic16Operation::RawRead {
+        if effect == SimPic16Fault::ShortRead
+            && !matches!(
+                operation,
+                SimPic16Operation::RawRead | SimPic16Operation::ReadVoltage
+            )
+        {
             return Err(HalError::Other(
-                "simulated PIC16 ShortRead is valid only for RawRead".into(),
+                "simulated PIC16 ShortRead requires a read operation".into(),
             ));
         }
         let mut state = self.lock()?;
@@ -574,7 +783,7 @@ impl SimI2cBackend {
     fn clear_pic16_transport_state(state: &mut SimI2cState, bus: u8, address: u8) {
         let transport = state.devices.entry((bus, address)).or_default();
         transport.accumulator.clear();
-        transport.pending.clear();
+        transport.clear_reply();
     }
 
     fn refresh_pic16_compatibility_state(state: &mut SimI2cState) {
@@ -849,11 +1058,64 @@ impl SimI2cBackend {
         command: Pic16Command,
     ) -> Vec<u8> {
         let device = state.pic16_devices.get(&(bus, address));
+        let voltage_pic = device.and_then(|device| device.voltage_pic);
+        let reply_voltage_pic = match (command, voltage_pic) {
+            (Pic16Command::GetVoltage, Some(value)) => Some(Self::apply_readback_faults(
+                &state.readback_faults,
+                device.map(|device| &device.set_history),
+                value,
+            )),
+            _ => voltage_pic,
+        };
         Self::pic16_reply(
             command,
             device.map(|device| device.raw_state).unwrap_or_default(),
-            device.and_then(|device| device.voltage_pic),
+            reply_voltage_pic,
         )
+    }
+
+    /// Apply the W4-D4 readback fault profile to a GET_VOLTAGE reply
+    /// DAC byte. Order: STUCK pins to the first-ever setpoint, LAG
+    /// replays N sets back (saturating at the oldest retained), LIE adds
+    /// an offset in millivolts through the DAC law (clamped to the
+    /// representable DAC range). Default profile returns the byte
+    /// unchanged (byte-identical truthful readback).
+    fn apply_readback_faults(
+        faults: &SimPic16ReadbackFaults,
+        set_history: Option<&VecDeque<u8>>,
+        current: u8,
+    ) -> u8 {
+        if !faults.is_active() {
+            return current;
+        }
+        let empty_history = VecDeque::new();
+        let history = set_history.unwrap_or(&empty_history);
+        let mut value = current;
+        if faults.stuck {
+            if let Some(&oldest) = history.front() {
+                value = oldest;
+            }
+        } else if faults.lag_sets > 0 {
+            let lag = faults.lag_sets as usize;
+            let idx = history.len().saturating_sub(1 + lag);
+            if let Some(&lagged) = history.get(idx) {
+                value = lagged;
+            }
+        }
+        if faults.lie_mv != 0 {
+            let mv = i32::from(Self::pic16_voltage_mv(value)) + faults.lie_mv;
+            value = Self::pic16_mv_to_dac_clamped(mv);
+        }
+        value
+    }
+
+    /// Inverse of the chain-rail DAC law, clamped to the representable
+    /// DAC byte range (the same law documented in bm1387.rs:
+    /// pic_val = round(1608.42 - 170.42 * V)).
+    fn pic16_mv_to_dac_clamped(millivolts: i32) -> u8 {
+        let volts = f64::from(millivolts) / 1000.0;
+        let dac = (PIC16_DAC_LAW_OFFSET - PIC16_DAC_LAW_SCALE * volts).round();
+        dac.clamp(0.0, 255.0) as u8
     }
 
     fn pic16_application_state(raw_state: u8) -> bool {
@@ -861,7 +1123,7 @@ impl SimI2cBackend {
     }
 
     fn pic16_voltage_mv(pic_value: u8) -> u16 {
-        let volts = (1608.42 - f64::from(pic_value)) / 170.42;
+        let volts = (PIC16_DAC_LAW_OFFSET - f64::from(pic_value)) / PIC16_DAC_LAW_SCALE;
         (volts * 1000.0).round() as u16
     }
 
@@ -996,7 +1258,12 @@ impl SimI2cBackend {
             };
             if let Some(operation) = operation {
                 if let Some(effect) = Self::take_pic16_fault(device, operation) {
-                    return Err(Self::injected_pic16_fault(bus, address, operation, effect));
+                    if effect == SimPic16Fault::ShortRead && command == Pic16Command::GetVoltage {
+                        // Accept the GET prelude. Its following READ returns zero bytes.
+                        state.devices.entry((bus, address)).or_default().short_reply = true;
+                    } else {
+                        return Err(Self::injected_pic16_fault(bus, address, operation, effect));
+                    }
                 }
             }
             accepted_operation = operation;
@@ -1020,6 +1287,10 @@ impl SimI2cBackend {
                     device.invalidate_live_chain_lease();
                     let millivolts = Self::pic16_voltage_mv(value);
                     device.voltage_pic = Some(value);
+                    if device.set_history.len() == SIM_PIC16_SET_HISTORY_CAPACITY {
+                        device.set_history.pop_front();
+                    }
+                    device.set_history.push_back(value);
                     voltage_mv = Some(millivolts);
                 }
                 Pic16Command::SetVoltageEnabled(enabled) => {
@@ -1167,7 +1438,7 @@ impl SimI2cBackend {
             } else {
                 let response = Self::apw_response(cmd, state);
                 let device = state.devices.entry((bus, addr)).or_default();
-                device.pending.clear();
+                device.clear_reply();
                 device.pending.extend(response);
             }
             return Ok(());
@@ -1178,15 +1449,22 @@ impl SimI2cBackend {
                 Self::pic1704_write(state, frame);
                 return Ok(());
             }
-            if state.controller == SimControllerKind::Pic16 {
+            if state.controller == SimControllerKind::Pic16
+                || state.controller == SimControllerKind::Dspic
+            {
                 // A new complete command supersedes any unread reply from an
                 // older command; real controller reply state is not a FIFO.
-                state
-                    .devices
-                    .entry((bus, addr))
-                    .or_default()
-                    .pending
-                    .clear();
+                // Dspic joined this law with LOKI-L4 (2026-11-05): the dsPIC
+                // service issues framed commands whose replies it reads by
+                // transaction-specific lengths (a GET_VERSION observation
+                // reads 3 bytes of the 5-byte canonical reply, an ENABLE
+                // reads 2). Without the supersede-clear, the unread tail of
+                // one reply leaked into the next transaction's read and
+                // `cold_boot_init` could never complete on the sim. Real
+                // dsPIC reply state is per-command exactly as documented for
+                // Pic16 above — the previous extend-without-clear was sim
+                // infidelity, not wire truth.
+                state.devices.entry((bus, addr)).or_default().clear_reply();
             }
             Self::update_controller_state(state, bus, addr, frame)?;
             if let Some(cmd) = Self::command_from_frame(frame) {
@@ -1212,6 +1490,26 @@ impl SimI2cBackend {
 impl I2cSimBackendTrait for SimI2cBackend {
     fn service_identity(&self) -> Option<usize> {
         self.lock().ok().map(|state| state.service_identity)
+    }
+
+    fn pic16_controller_generation(&self, bus: u8, address: u8) -> Option<u64> {
+        self.lock().ok()?.pic16_devices.get(&(bus, address)).map(|device| device.generation)
+    }
+
+    fn pic16_cut_confirmed(&self, bus: u8, address: u8, generation: u64) -> bool {
+        let Ok(mut state) = self.lock() else { return false };
+        let sampled_at = state.virtual_now;
+        let Some(device) = state.pic16_devices.get_mut(&(bus, address)) else { return false };
+        let Some(probe) = device.cut_probe else { return false };
+        if device.generation != generation {
+            return false;
+        }
+        device.rail_sample = Some(SimPic16RailSample {
+            powered: probe.rail_powered,
+            sampled_at,
+            controller_generation: device.generation,
+        });
+        probe.dispatch_stopped && !probe.rail_powered
     }
 
     fn service_time(&self, _bus: u8) -> Option<Duration> {
@@ -1300,6 +1598,15 @@ impl I2cSimBackendTrait for SimI2cBackend {
 
         let mut bytes = Vec::with_capacity(buf.len());
         if let Some(device) = state.devices.get_mut(&(bus, addr)) {
+            if device.short_reply {
+                device.clear_reply();
+                state.trace.push(TraceEvent::I2cRead {
+                    bus,
+                    addr,
+                    bytes: Vec::new(),
+                });
+                return Ok(0);
+            }
             while bytes.len() < buf.len() {
                 let Some(byte) = device.pending.pop_front() else {
                     break;
@@ -1389,14 +1696,19 @@ impl I2cSimBackendTrait for SimI2cBackend {
             )
         } else {
             if state.controller == SimControllerKind::Pic16 {
-                state
-                    .devices
-                    .entry((bus, addr))
-                    .or_default()
-                    .pending
-                    .clear();
+                state.devices.entry((bus, addr)).or_default().clear_reply();
             }
             Self::update_controller_state(&mut state, bus, addr, write_data)?;
+            if let Some(device) = state.devices.get_mut(&(bus, addr)) {
+                if device.short_reply {
+                    device.clear_reply();
+                    return Err(HalError::I2c {
+                        bus,
+                        addr,
+                        detail: "short combined PIC16 reply".into(),
+                    });
+                }
+            }
             let cmd = Self::command_from_frame(write_data).unwrap_or_default();
             match state.controller {
                 SimControllerKind::Dspic => Self::dspic_reply(cmd, read_buf.len()),
@@ -1430,7 +1742,7 @@ impl I2cSimBackendTrait for SimI2cBackend {
         if let Ok(mut state) = self.state.lock() {
             for device in state.devices.values_mut() {
                 device.accumulator.clear();
-                device.pending.clear();
+                device.clear_reply();
             }
             state.trace.push(TraceEvent::I2cRecovery { bus });
         }
@@ -1594,6 +1906,36 @@ mod tests {
         );
         assert_eq!(second.voltage_pic(), None);
         assert_eq!(second.voltage_mv(), None);
+        assert_eq!(first.rail_sample(), None);
+        assert_eq!(second.rail_sample(), None);
+
+        backend.advance_virtual_time(Duration::from_secs(2)).unwrap();
+        backend.set_pic16_rail_feedback(0, 0x55, Some(true)).unwrap();
+        let reported = backend.pic16_snapshot(0, 0x55).unwrap();
+        assert!(!reported.voltage_enabled());
+        let sample = reported.rail_sample().expect("independent sensor sample");
+        assert!(sample.powered);
+        assert_eq!(sample.sampled_at, Duration::from_secs(2));
+        assert_eq!(sample.controller_generation, reported.generation());
+        assert_eq!(backend.pic16_snapshot(0, 0x56).unwrap().rail_sample(), None);
+
+        backend.advance_virtual_time(Duration::from_secs(1)).unwrap();
+        backend.configure_pic16_raw_state(0, 0x55, PIC16_APP_MODE).unwrap();
+        let next = backend.pic16_snapshot(0, 0x55).unwrap();
+        assert_eq!(next.rail_sample(), Some(sample));
+        assert_ne!(sample.controller_generation, next.generation());
+        backend.configure_pic16_cut_probe(0, 0x55, Some(SimPic16CutProbe {
+            dispatch_stopped: true,
+            rail_powered: false,
+        })).unwrap();
+        assert!(!backend.pic16_cut_confirmed(0, 0x55, sample.controller_generation));
+        assert!(backend.pic16_cut_confirmed(0, 0x55, next.generation()));
+        backend.set_pic16_rail_feedback(0, 0x55, Some(false)).unwrap();
+        let off = backend.pic16_snapshot(0, 0x55).unwrap().rail_sample().unwrap();
+        assert!(!off.powered);
+        assert_eq!(off.sampled_at, Duration::from_secs(3));
+        backend.set_pic16_rail_feedback(0, 0x55, None).unwrap();
+        assert_eq!(backend.pic16_snapshot(0, 0x55).unwrap().rail_sample(), None);
     }
 
     #[test]
@@ -2342,4 +2684,145 @@ mod tests {
         assert_eq!(bus.read(&mut echo).expect("echo"), 1);
         assert_eq!(echo[0], 0x55);
     }
+
+    // ------------------------------------------------------------------
+    // W4-D4 readback fault-injection knobs (wave6d F3)
+    // ------------------------------------------------------------------
+
+    fn program_and_read_voltage(bus: &mut I2cBus, value: u8) -> u8 {
+        bus.write_read(&[0x55, 0xAA, PIC16_SET_VOLTAGE, value], &mut [])
+            .expect("program voltage");
+        let mut reply = [0_u8; 1];
+        bus.write_read(&[0x55, 0xAA, PIC16_GET_VOLTAGE], &mut reply)
+            .expect("read voltage back");
+        reply[0]
+    }
+
+    #[test]
+    fn readback_faults_default_off_are_byte_identical() {
+        let backend = SimI2cBackend::with_controller_and_readback_faults(
+            SimControllerKind::Pic16,
+            SimPic16ReadbackFaults::default(),
+        );
+        let mut bus = I2cBus::open_sim(0, Arc::new(backend));
+        bus.set_slave(0x55).expect("select PIC16");
+        for value in [6u8, 60, 100, 177] {
+            assert_eq!(program_and_read_voltage(&mut bus, value), value);
+        }
+    }
+
+    #[test]
+    fn readback_lag_replays_the_previous_setpoint() {
+        let backend = SimI2cBackend::with_controller_and_readback_faults(
+            SimControllerKind::Pic16,
+            SimPic16ReadbackFaults {
+                lag_sets: 1,
+                ..SimPic16ReadbackFaults::default()
+            },
+        );
+        let mut bus = I2cBus::open_sim(0, Arc::new(backend));
+        bus.set_slave(0x55).expect("select PIC16");
+        // The very first readback saturates at the only known setpoint.
+        assert_eq!(program_and_read_voltage(&mut bus, 100), 100);
+        assert_eq!(program_and_read_voltage(&mut bus, 120), 100);
+        assert_eq!(program_and_read_voltage(&mut bus, 140), 120);
+    }
+
+    #[test]
+    fn readback_lag_saturates_at_the_oldest_retained_setpoint() {
+        let backend = SimI2cBackend::with_controller_and_readback_faults(
+            SimControllerKind::Pic16,
+            SimPic16ReadbackFaults {
+                lag_sets: 5,
+                ..SimPic16ReadbackFaults::default()
+            },
+        );
+        let mut bus = I2cBus::open_sim(0, Arc::new(backend));
+        bus.set_slave(0x55).expect("select PIC16");
+        assert_eq!(program_and_read_voltage(&mut bus, 100), 100);
+        assert_eq!(program_and_read_voltage(&mut bus, 110), 100);
+        assert_eq!(program_and_read_voltage(&mut bus, 120), 100);
+        // Past the retained history the oldest entry keeps replying (the
+        // daemon's 3-tick lag budget is the contract under test, not
+        // unbounded history).
+        assert_eq!(program_and_read_voltage(&mut bus, 130), 100);
+    }
+
+    #[test]
+    fn readback_lie_shifts_the_reply_through_the_dac_law() {
+        let backend = SimI2cBackend::with_controller_and_readback_faults(
+            SimControllerKind::Pic16,
+            SimPic16ReadbackFaults {
+                lie_mv: 200,
+                ..SimPic16ReadbackFaults::default()
+            },
+        );
+        let mut bus = I2cBus::open_sim(0, Arc::new(backend));
+        bus.set_slave(0x55).expect("select PIC16");
+        let reply = program_and_read_voltage(&mut bus, 100);
+        let set_mv = SimI2cBackend::pic16_voltage_mv(100);
+        let reply_mv = SimI2cBackend::pic16_voltage_mv(reply);
+        // One DAC quantum (~5.9 mV) of quantization is allowed.
+        assert!(
+            (i32::from(reply_mv) - i32::from(set_mv) - 200).abs() <= 6,
+            "set {set_mv} mV, lied reply {reply_mv} mV"
+        );
+    }
+
+    #[test]
+    fn readback_stuck_pins_the_first_ever_setpoint() {
+        let backend = SimI2cBackend::with_controller_and_readback_faults(
+            SimControllerKind::Pic16,
+            SimPic16ReadbackFaults {
+                stuck: true,
+                ..SimPic16ReadbackFaults::default()
+            },
+        );
+        let mut bus = I2cBus::open_sim(0, Arc::new(backend));
+        bus.set_slave(0x55).expect("select PIC16");
+        assert_eq!(program_and_read_voltage(&mut bus, 100), 100);
+        assert_eq!(program_and_read_voltage(&mut bus, 60), 100);
+        assert_eq!(program_and_read_voltage(&mut bus, 6), 100);
+    }
+
+    #[test]
+    fn readback_faults_leave_non_voltage_replies_untouched() {
+        let backend = SimI2cBackend::with_controller_and_readback_faults(
+            SimControllerKind::Pic16,
+            SimPic16ReadbackFaults {
+                stuck: true,
+                lie_mv: 200,
+                ..SimPic16ReadbackFaults::default()
+            },
+        );
+        backend
+            .configure_pic16_raw_state(0, 0x55, 0x56)
+            .expect("configure stock endpoint");
+        let mut bus = I2cBus::open_sim(0, Arc::new(backend));
+        bus.set_slave(0x55).expect("select PIC16");
+        let mut raw = [0_u8; 1];
+        bus.write_read(&[0x55, 0xAA, PIC16_GET_VERSION_STOCK], &mut raw)
+            .expect("stock version");
+        assert_eq!(raw, [0x56]);
+    }
+
+    #[test]
+    fn refused_fault_env_keeps_injection_off_and_is_queryable() {
+        let backend = SimI2cBackend::with_controller(SimControllerKind::Pic16);
+        backend
+            .set_readback_faults(
+                SimPic16ReadbackFaults::default(),
+                Some("DCENT_SIM_V_READBACK_LAG_SETS=banana".to_string()),
+            )
+            .expect("record refusal");
+        assert_eq!(
+            backend.readback_fault_env_error().expect("query"),
+            Some("DCENT_SIM_V_READBACK_LAG_SETS=banana".to_string())
+        );
+        let mut bus = I2cBus::open_sim(0, Arc::new(backend));
+        bus.set_slave(0x55).expect("select PIC16");
+        // Refused env => truthful replies (never a silently-faulted plant).
+        assert_eq!(program_and_read_voltage(&mut bus, 120), 120);
+    }
+
 }

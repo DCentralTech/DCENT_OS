@@ -217,7 +217,7 @@ pub struct GpioEntry {
 /// Active HIGH. `gpio_write(437, 1)` = PSU ON; `gpio_write(437, 0)` =
 /// PSU OFF. Confirmed by direct extract of VNish v1.2.7 `S11board` init
 /// script (`echo out > direction`, `echo 1 > value`, no `active_low`
-/// written).
+/// written). See
 /// "PWR_EN active level — RESOLVED 2026-05-10 ( Q10)" subsection
 /// + W15.A6 stock am3-aml platform doc correction.
 pub const GPIO_PWR_EN: u32 = 437;

@@ -97,7 +97,7 @@ struct DomainState {
     exhaustion_signaled: bool,
 }
 
-/// One shared, finite extranonce2 domain for one V1 subscription namespace.
+/// One shared, finite extranonce domain for one upstream namespace.
 ///
 /// Its active job generation rotates monotonically without rewinding the
 /// cursor, invalidating stale builders while retaining global uniqueness.
@@ -105,7 +105,7 @@ struct DomainState {
 pub struct V1WorkDomain {
     extranonce2_size: usize,
     state: Mutex<DomainState>,
-    control_tx: mpsc::UnboundedSender<V1WorkControl>,
+    control_tx: Option<mpsc::UnboundedSender<V1WorkControl>>,
 }
 
 impl V1WorkDomain {
@@ -113,6 +113,22 @@ impl V1WorkDomain {
         generation: WorkGeneration,
         extranonce2_size: usize,
         control_tx: mpsc::UnboundedSender<V1WorkControl>,
+    ) -> Result<Arc<Self>, WorkBuildError> {
+        Self::new_with_control(generation, extranonce2_size, Some(control_tx))
+    }
+
+    #[cfg(feature = "sv2")]
+    pub(crate) fn new_sv2(
+        generation: WorkGeneration,
+        extranonce_size: usize,
+    ) -> Result<Arc<Self>, WorkBuildError> {
+        Self::new_with_control(generation, extranonce_size, None)
+    }
+
+    fn new_with_control(
+        generation: WorkGeneration,
+        extranonce2_size: usize,
+        control_tx: Option<mpsc::UnboundedSender<V1WorkControl>>,
     ) -> Result<Arc<Self>, WorkBuildError> {
         if !is_valid_v1_extranonce2_size(extranonce2_size) {
             return Err(WorkBuildError::InvalidExtranonce2Size(extranonce2_size));
@@ -177,10 +193,8 @@ impl V1WorkDomain {
                     Some(exhausted)
                 };
                 drop(state);
-                if let Some(exhausted) = signal {
-                    let _ = self
-                        .control_tx
-                        .send(V1WorkControl::Extranonce2Exhausted(exhausted));
+                if let (Some(exhausted), Some(control)) = (signal, &self.control_tx) {
+                    let _ = control.send(V1WorkControl::Extranonce2Exhausted(exhausted));
                 }
                 return Err(exhausted.into());
             };
@@ -194,6 +208,25 @@ impl V1WorkDomain {
 
         let bytes = value.to_le_bytes();
         Ok(hex::encode(&bytes[..self.extranonce2_size]))
+    }
+
+    #[cfg(feature = "sv2")]
+    pub(crate) fn resume_sv2(&self, generation: WorkGeneration) -> Result<bool, WorkBuildError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = state.generation;
+        if self.control_tx.is_some()
+            || (generation.session, generation.job) <= (previous.session, previous.job)
+        {
+            return Err(WorkBuildError::InvalidV1WorkGenerationRotation {
+                current: previous,
+                requested: generation,
+            });
+        }
+        state.generation = generation;
+        Ok(state.next.is_some())
     }
 
     /// Rotate the share-validity epoch while retaining the one linear EN2
@@ -284,7 +317,7 @@ mod tests {
                     max,
                     exhaustion_signaled: false,
                 }),
-                control_tx: tx,
+                control_tx: Some(tx),
             };
             let generation = domain.generation();
             let expected = hex::encode(&max.to_le_bytes()[..width]);

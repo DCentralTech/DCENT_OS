@@ -24,12 +24,11 @@
 //!   with. See [`LOADED_FABRIC_IDENTITY_IS_UNDETERMINED`] — that remains an
 //!   open negative, and the honest answer is `UNKNOWN`.
 //!
-//! # Why "no installer" is a deliberate refusal, not an omission
+//! # Optional signed sysupgrade bitstream
 //!
 //! The signed sysupgrade package admits an `fpga_bitstream.bit` payload leaf,
 //! validates it (exactly-one/zero bidirectional consistency, manifest hash
-//! binding), and then **installs nothing**. That is correct and must stay
-//! correct:
+//! binding), and leaves that artifact unused after validation.
 //!
 //! 1. A package-directed write target is exactly the blast-radius expansion the
 //!    campaign's blocked-items section forbids.
@@ -37,8 +36,10 @@
 //!    bitstream write is a **brick vector with no software route back** — the
 //!    boot chain is `BootROM -> FSBL(RSA) -> FPGA(RSA) -> U-Boot(RSA) -> ...`.
 //!
-//! The source contract in this module's test section pins that no-op so it
-//! stays deliberate and greppable.
+//! The source contract pins that no-op. The S9 stock95 route separately
+//! authenticates a fixed `system.bit.gz` for repair of the inactive NAND bank.
+//! The common writer carries seven fixed U-Boot recipes for loading stored
+//! fabric at boot. The six AM2 writers have no recipe exemption.
 //!
 //! # Held artifacts (measured 2026-08-03, desk only, no hardware)
 //!
@@ -375,7 +376,7 @@ pub const HELD_BITSTREAM_ARTIFACTS: &[HeldBitstreamArtifact] = &[
                  in-tree build recipe and no attribution note.",
     },
     HeldBitstreamArtifact {
-        path: "\
+        path: "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226/unpacked/inner/\
                zynq_boot_parts/FPGA_Zynq7007_miner.bit",
         len: 2_083_744,
         sha256: "894471e307aa3fc652614a4200718fe9f745ba9526e52f887aeb56c543d88ee7",
@@ -390,7 +391,7 @@ pub const HELD_BITSTREAM_ARTIFACTS: &[HeldBitstreamArtifact] = &[
                  Cite it as a held artifact, never as a readable stock bitstream.",
     },
     HeldBitstreamArtifact {
-        path: "\
+        path: "vendor-inputs/extractions/epic-umcos/v1.22.0/fs-xilinx/lib/firmware/\
                xilinx/base/z007_xilinx.bit.bin",
         len: 2_083_744,
         sha256: "7e858f9230609d02c3545cd7e8c5f2ee5eb4932fe55425954f2acc2876b88af2",
@@ -403,7 +404,7 @@ pub const HELD_BITSTREAM_ARTIFACTS: &[HeldBitstreamArtifact] = &[
                  PL addresses are in THEIR bitstream and must never enter our tables.",
     },
     HeldBitstreamArtifact {
-        path: "",
+        path: "vendor-inputs/extractions/s19j/fpga_bitstream.bit",
         len: 2_097_152,
         sha256: "f9317611efc031705af33d1b595db20c62802f7aa45a3afc64cedbb62527d005",
         kind: BitstreamArtifactKind::Unknown,
@@ -498,7 +499,7 @@ pub const CPLD_INTERFACE_CAPABILITIES: &[CpldInterfaceCapability] = &[CpldInterf
 /// This identifies an artifact at rest. It still does **not** tell us what a
 /// running unit has loaded — see [`LOADED_FABRIC_IDENTITY_IS_UNDETERMINED`].
 pub const AM2_BITSTREAM_INSIDE_S19J_PARTITION: HeldBitstreamArtifact = HeldBitstreamArtifact {
-    path: " (inflated GZIP member)",
+    path: "vendor-inputs/extractions/s19j/fpga_bitstream.bit (inflated GZIP member)",
     len: 2_083_859,
     sha256: "4e2f7a0bb5d65b8f7ad43bea1290c8646c5f7b49321c768418bdfdc9e04afe22",
     kind: BitstreamArtifactKind::BitWithHeader,
@@ -773,16 +774,26 @@ mod tests {
 
     // ---------------------------------------------------------------------
     // GAP-C2-2 source contract: the signed-package bitstream slot is admitted
-    // and validated, and NO installer path writes it.
+    // and validated, and NO installer path writes that artifact.
     //
     // Self-match note:
     // the haystack below is the *sysupgrade shell script*, never this file, so
     // the banned literals in these assertions are not part of what is searched.
-    // Line handling is CRLF-tolerant by construction (`trim_end`).
+    // str::lines removes either LF or CRLF, preserving all assignment bytes.
     // ---------------------------------------------------------------------
 
     const SYSUPGRADE_SRC: &str =
         include_str!("../../../br2_external_dcentos/board/zynq/rootfs-overlay/usr/sbin/sysupgrade");
+
+    const WRITERS: &[(&str, &str)] = &[
+        ("common", SYSUPGRADE_SRC),
+        ("am2-s17plus", include_str!("../../../br2_external_dcentos/board/zynq/am2-s17plus/rootfs-overlay/usr/sbin/sysupgrade")),
+        ("am2-s17pro", include_str!("../../../br2_external_dcentos/board/zynq/am2-s17pro/rootfs-overlay/usr/sbin/sysupgrade")),
+        ("am2-t17", include_str!("../../../br2_external_dcentos/board/zynq/am2-t17/rootfs-overlay/usr/sbin/sysupgrade")),
+        ("am2-t17plus", include_str!("../../../br2_external_dcentos/board/zynq/am2-t17plus/rootfs-overlay/usr/sbin/sysupgrade")),
+        ("am2-s19jpro", include_str!("../../../br2_external_dcentos/board/zynq/am2-s19jpro/rootfs-overlay/usr/sbin/sysupgrade")),
+        ("am2-s19pro", include_str!("../../../br2_external_dcentos/board/zynq/am2-s19pro/rootfs-overlay/usr/sbin/sysupgrade")),
+    ];
 
     /// Every command in the installer that can persistently mutate flash.
     const FLASH_WRITE_VERBS: &[&str] = &[
@@ -795,7 +806,7 @@ mod tests {
         "dcent_ubi_update_volume",
     ];
 
-    /// Every mechanism by which a Zynq fabric can be programmed.
+    /// Command and device names associated with live fabric programming.
     const FABRIC_PROGRAMMING_MECHANISMS: &[&str] = &[
         "fpga load",
         "fpga_manager",
@@ -804,37 +815,120 @@ mod tests {
         "program_bitstream",
     ];
 
-    fn sysupgrade_lines() -> Vec<(usize, String)> {
-        SYSUPGRADE_SRC
-            .split('\n')
-            .enumerate()
-            .map(|(i, l)| (i + 1, l.trim_end_matches('\r').to_string()))
-            .collect()
+    const TABLE_BEGIN: &str = "# BEGIN stock_ladder_shell (generated; executable anti-drift test)";
+    const TABLE_END: &str = "# END stock_ladder_shell";
+
+    // W1-D28. Independent SHA-256 of the complete assignment, including
+    // name, quotes and spaces. Offsets are relative to BEGIN, so a row moved
+    // into classifier code cannot inherit an exemption. Never derive these
+    // expectations from the Toolbox renderer or the writer under test.
+    const REVIEWED_ROWS: &[(&str, usize, &str)] = &[
+        ("_LEGACY_AM2_VENDOR_NANDBOOT", 6, "d5fcc30c65cc54416c1e40bbfe1dea27fac4cce70475776d59965856cd7b5e43"),
+        ("_MIG_AM2_VENDOR_NANDBOOT", 7, "391e08fbbc0a437244c65a6091b49e35b12f69a28891af6755718486bddc041e"),
+        ("_LEGACY_S9_VENDOR_NANDBOOT", 8, "4ab2a3539fc768efcad2edd1ccfc56b33f5114441a0129f5070f864930525312"),
+        ("_MIG_S9_VENDOR_NANDBOOT", 9, "73534c79921fcf523990897a3e48ae006ecc19eae43cbd77f7a46d4e1c2cfa84"),
+        ("_MIG_MINIMAL_NAND_BOOT", 12, "b7ef56fad84c32f414a73e99ded6e3426631fec2f5d4652f3084519294f65beb"),
+        ("_MINIMAL_RECOVERY", 15, "f5e9f4ecfc291959c98f3dece71e90c5d5d18cdc0e6fa9393370ede2d32218b3"),
+        ("_PARTITION_RECOVERY", 16, "dc107c3ce8ca847edcb8ece50688a17743c5cd6ab7aa5425fb629699ac71aa83"),
+    ];
+
+    fn fabric_programming_hits(source: &str, common: bool) -> Vec<(usize, &'static str)> {
+        use dcentrald_common::s19k_braiins_tmp_deploy::s19k_sha256_hex;
+
+        let mut markers = Vec::new();
+        let mut counts = [0; REVIEWED_ROWS.len()];
+        let mut hits = Vec::new();
+        for (index, line) in source.lines().enumerate() {
+            let number = index + 1;
+            if line == TABLE_BEGIN || line == TABLE_END {
+                markers.push((line, number));
+            } else if line.trim_start().starts_with("# BEGIN stock_ladder_shell")
+                || line.trim_start().starts_with(TABLE_END)
+            {
+                hits.push((number, "malformed stock ladder marker"));
+            }
+            if let Some((name, _)) = line.split_once('=') {
+                if let Some(slot) = REVIEWED_ROWS.iter().position(|row| row.0 == name) {
+                    counts[slot] += 1;
+                    let (_, offset, digest) = REVIEWED_ROWS[slot];
+                    let in_reviewed_position =
+                        matches!(markers.as_slice(), [(TABLE_BEGIN, begin)] if number == begin + offset);
+                    if common && in_reviewed_position
+                        && s19k_sha256_hex(line.as_bytes()) == digest
+                    {
+                        continue;
+                    }
+                    hits.push((number, REVIEWED_ROWS[slot].0));
+                }
+            }
+            let code = line.to_ascii_lowercase();
+            let tokens = code.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            for &mechanism in FABRIC_PROGRAMMING_MECHANISMS {
+                if tokens.contains(mechanism) {
+                    hits.push((number, mechanism));
+                }
+            }
+        }
+        if common {
+            if !matches!(markers.as_slice(), [(TABLE_BEGIN, _), (TABLE_END, _)]) {
+                hits.push((0, "expected one ordered stock ladder marker pair"));
+            }
+            for (i, count) in counts.iter().enumerate() {
+                if *count != 1 {
+                    hits.push((0, REVIEWED_ROWS[i].0));
+                }
+            }
+        } else if !markers.is_empty() {
+            hits.push((0, "unexpected stock ladder in AM2 writer"));
+        }
+        hits
     }
 
     #[test]
     fn sysupgrade_source_is_present_and_anchored() {
-        // If this count drifts, the bitstream admission logic changed and every
-        // contract below must be re-read, not silently re-anchored.
-        let hits = SYSUPGRADE_SRC.matches("fpga_bitstream.bit").count();
-        assert_eq!(
-            hits, 6,
-            "fpga_bitstream.bit occurrence count changed ({hits}); \
-             re-read the bitstream admission logic before touching this contract"
-        );
+        // Three inventory mentions (including the early stock95 archive
+        // allowlist), the pathname, both mismatch diagnostics, and hash binding.
+        for &(writer, source) in WRITERS {
+            let hits = source.matches("fpga_bitstream.bit").count();
+            assert_eq!(
+                hits,
+                if writer == "common" { 7 } else { 6 },
+                "{writer}: fpga_bitstream.bit occurrence count changed ({hits}); \
+                 re-read the bitstream admission logic before touching this contract"
+            );
+            let pathname_references: Vec<_> = source
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| word == "PACKAGE_BITSTREAM")
+                })
+                .collect();
+            assert_eq!(
+                pathname_references,
+                [
+                    r#"PACKAGE_BITSTREAM="$PACKAGE_SUBDIR/fpga_bitstream.bit""#,
+                    r#"if [ -e "$PACKAGE_BITSTREAM" ] || [ -L "$PACKAGE_BITSTREAM" ]; then"#,
+                    r#"validate_manifest_payload_binding bitstream fpga_bitstream.bit "$PACKAGE_BITSTREAM" || exit 1"#,
+                ],
+                "{writer}"
+            );
+        }
     }
 
     #[test]
     fn no_installer_line_mentioning_a_bitstream_performs_a_flash_write() {
         let mut offenders = Vec::new();
-        for (lineno, line) in sysupgrade_lines() {
-            let lower = line.to_ascii_lowercase();
-            if !lower.contains("bitstream") {
-                continue;
-            }
-            for verb in FLASH_WRITE_VERBS {
-                if lower.contains(verb) {
-                    offenders.push(format!("{lineno}: {line}"));
+        for &(writer, source) in WRITERS {
+            for (index, line) in source.lines().enumerate() {
+                let lower = line.to_ascii_lowercase();
+                if !lower.contains("bitstream") {
+                    continue;
+                }
+                for verb in FLASH_WRITE_VERBS {
+                    if lower.contains(verb) {
+                        offenders.push(format!("{writer}:{}: {line}", index + 1));
+                    }
                 }
             }
         }
@@ -849,48 +943,135 @@ mod tests {
     }
 
     #[test]
-    fn installer_contains_no_fabric_programming_mechanism_at_all() {
-        let lower = SYSUPGRADE_SRC.to_ascii_lowercase();
-        for mechanism in FABRIC_PROGRAMMING_MECHANISMS {
+    fn installer_contains_no_live_fabric_programming_mechanism() {
+        for &(writer, source) in WRITERS {
+            let hits = fabric_programming_hits(source, writer == "common");
             assert!(
-                !lower.contains(mechanism),
-                "installer gained a fabric-programming mechanism ({mechanism}); \
-                 the bitstream slot must stay a validated no-op"
+                hits.is_empty(),
+                "{writer}: fabric contract violations at {hits:?}"
             );
         }
     }
 
     #[test]
-    fn the_only_flash_writes_target_kernel_and_rootfs() {
-        let writes: Vec<String> = sysupgrade_lines()
-            .into_iter()
-            .filter(|(_, l)| {
-                let t = l.trim_start();
-                // Skip comments and the refusal/diagnostic `echo` lines that
-                // deliberately NAME the banned raw-write path.
-                !t.starts_with('#')
-                    && !t.starts_with("echo")
-                    && FLASH_WRITE_VERBS.iter().any(|v| l.contains(v))
-            })
-            .map(|(n, l)| format!("{n}: {}", l.trim()))
-            .collect();
-        for w in &writes {
-            let lower = w.to_ascii_lowercase();
-            assert!(
-                !lower.contains("bitstream"),
-                "a flash-write site now references a bitstream: {w}"
+    fn programming_guard_rejects_live_commands_and_executable_assignments() {
+        for injected in [
+            "fpga load 0 /tmp/staged.bit",
+            "fpga\tloadb 0 /tmp/staged.bit",
+            "_MINIMAL_RECOVERY=$(fpga loadb 0 /tmp/staged.bit)",
+            "_MINIMAL_RECOVERY='a && fpga loadb 0 0x100000 ${filesize} && b'; fpga load 0 /tmp/staged.bit",
+            "_MINIMAL_RECOVERY='a && fpga loadb 0 0x100000 ${filesize} && b && fpga load 0 /tmp/staged.bit'",
+            "_MINIMAL_RECOVERY='a && fpga loadb 0 0x100000 ${filesize} && b && xdevcfg'",
+        ] {
+            let mutated = SYSUPGRADE_SRC.replace(
+                "# END stock_ladder_shell",
+                &format!("{injected}\n# END stock_ladder_shell"),
+            );
+            assert_ne!(mutated, SYSUPGRADE_SRC);
+            let hits = fabric_programming_hits(&mutated, true);
+            assert!(hits.iter().any(|(_, reason)| FABRIC_PROGRAMMING_MECHANISMS.contains(reason)),
+                    "missed {injected}: {hits:?}");
+        }
+
+        let source = SYSUPGRADE_SRC;
+        assert!(fabric_programming_hits(source, true).is_empty());
+        let reject = |changed: String| {
+            assert_ne!(changed, source);
+            assert!(!fabric_programming_hits(&changed, true).is_empty());
+        };
+        let mut rows = Vec::new();
+        for &(name, _, _) in REVIEWED_ROWS {
+            let prefix = format!("{name}=");
+            let row = source
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap();
+            rows.push(row);
+            // A whitespace byte before the operation, without changing its shape.
+            reject(source.replacen(row, &row.replacen(' ', "\t", 1), 1));
+            reject(source.replacen(row, &format!("{row}\n{row}"), 1));
+            reject(source.replacen(row, "", 1));
+            reject(source.replacen(row, "", 1) + "\n" + row);
+            // Count assignments outside the table even if they contain no loadb.
+            reject(format!("{source}\n{name}=''"));
+        }
+        let (name_a, value_a) = rows[0].split_once('=').unwrap();
+        let (name_b, value_b) = rows[1].split_once('=').unwrap();
+        reject(
+            source
+                .replace(rows[0], &format!("{name_a}={value_b}"))
+                .replace(rows[1], &format!("{name_b}={value_a}")),
+        );
+        reject(source.replace(
+            &format!("{}\n{}", rows[0], rows[1]),
+            &format!("{}\n{}", rows[1], rows[0]),
+        ));
+        let extra = rows[0].replacen(REVIEWED_ROWS[0].0, "_OTHER_RECIPE", 1);
+        reject(source.replace(TABLE_END, &format!("{extra}\n{TABLE_END}")));
+        for marker in [TABLE_BEGIN, TABLE_END] {
+            reject(source.replace(marker, "# missing marker"));
+            reject(source.replace(marker, &format!("{marker}\n{marker}")));
+            reject(format!("{source}\n {marker}"));
+        }
+        let (before, region) = source.split_once(TABLE_BEGIN).unwrap();
+        let (body, after) = region.split_once(TABLE_END).unwrap();
+        reject(format!("{before}{TABLE_END}{body}{TABLE_BEGIN}{after}"));
+        reject(format!("{source}\n{TABLE_BEGIN}\n{TABLE_END}"));
+        reject(format!("{source}\n# xdevcfg"));
+
+        // The six AM2 scripts have no recipe exception, even for exact bytes.
+        for &(writer, am2) in &WRITERS[1..] {
+            assert!(fabric_programming_hits(am2, false).is_empty(), "{writer}");
+            let with_table = format!("{am2}\n{TABLE_BEGIN}{body}{TABLE_END}");
+            let hits = fabric_programming_hits(&with_table, false);
+            assert_eq!(
+                hits.iter()
+                    .filter(|(_, reason)| *reason == "fpga load")
+                    .count(),
+                7,
+                "{writer}"
             );
         }
-        // Positive half: the kernel and rootfs writes must still be there, so
-        // this contract cannot pass by the installer having lost its writes.
-        assert!(
-            writes.iter().any(|w| w.contains("dcent_ubi_update_volume 1 0 \"$KERNEL_SOURCE\"")),
-            "kernel volume write vanished; contract is no longer meaningful"
-        );
-        assert!(
-            writes.iter().any(|w| w.contains("dcent_ubi_update_volume 1 1 \"$ROOTFS\"")),
-            "rootfs volume write vanished; contract is no longer meaningful"
-        );
+    }
+
+    #[test]
+    fn kernel_and_rootfs_write_sites_exclude_the_optional_bitstream() {
+        for &(writer, source) in WRITERS {
+            let writes: Vec<String> = source
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| {
+                    let t = l.trim_start();
+                    // Skip comments and the refusal/diagnostic `echo` lines that
+                    // deliberately NAME the banned raw-write path.
+                    !t.starts_with('#')
+                        && !t.starts_with("echo")
+                        && FLASH_WRITE_VERBS.iter().any(|v| l.contains(v))
+                })
+                .map(|(n, l)| format!("{writer}:{}: {}", n + 1, l.trim()))
+                .collect();
+            for w in &writes {
+                let lower = w.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("bitstream"),
+                    "a flash-write site now references a bitstream: {w}"
+                );
+            }
+            // Positive half: the kernel and rootfs writes must still be there, so
+            // this contract cannot pass by the installer having lost its writes.
+            assert!(
+                writes
+                    .iter()
+                    .any(|w| w.contains("dcent_ubi_update_volume 1 0 \"$KERNEL_SOURCE\"")),
+                "kernel volume write vanished; contract is no longer meaningful"
+            );
+            assert!(
+                writes
+                    .iter()
+                    .any(|w| w.contains("dcent_ubi_update_volume 1 1 \"$ROOTFS\"")),
+                "rootfs volume write vanished; contract is no longer meaningful"
+            );
+        }
     }
 
     #[test]
@@ -898,22 +1079,25 @@ mod tests {
         // The refusal is "validate and ignore", not "ignore". If the validation
         // is deleted, an unsigned bitstream could ride along in a signed
         // package — so the no-op must stay a *checked* no-op.
-        assert_eq!(
-            SYSUPGRADE_SRC
-                .matches("validate_manifest_payload_binding bitstream fpga_bitstream.bit")
-                .count(),
-            1,
-            "the bitstream payload/manifest hash binding must remain exactly once"
-        );
-        assert!(
-            SYSUPGRADE_SRC
-                .contains("Package contains fpga_bitstream.bit without exactly one signed bitstream declaration"),
-            "present-payload-without-declaration refusal must remain"
-        );
-        assert!(
-            SYSUPGRADE_SRC
-                .contains("Package manifest declares bitstream but fpga_bitstream.bit is absent"),
-            "declared-without-payload refusal must remain"
-        );
+        for &(_, source) in WRITERS {
+            assert_eq!(
+                source
+                    .matches("validate_manifest_payload_binding bitstream fpga_bitstream.bit")
+                    .count(),
+                1,
+                "the bitstream payload/manifest hash binding must remain exactly once"
+            );
+            assert!(
+                source
+                    .contains("Package contains fpga_bitstream.bit without exactly one signed bitstream declaration"),
+                "present-payload-without-declaration refusal must remain"
+            );
+            assert!(
+                source.contains(
+                    "Package manifest declares bitstream but fpga_bitstream.bit is absent"
+                ),
+                "declared-without-payload refusal must remain"
+            );
+        }
     }
 }

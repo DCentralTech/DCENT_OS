@@ -376,8 +376,12 @@ impl AsicChip {
                 // `used_in` is catalog metadata only (grep-confirmed: it
                 // is not consumed by ChipID dispatch), so this is a
                 // documentation-correctness fix, not a routing change.
-                // "S19i" retained — no corpus evidence contradicts it.
-                used_in: &["S21", "S21 Pro", "S21 XP", "S19i"],
+                // "S19i" removed 2026-11-05 (round-5 MODEL-MATRIX-DIFF,
+                // same F-5 class): the NBS2003 stock topol settled the
+                // S19i as BM1360 80/ch (model.rs NBS2003 row +
+                // s19_legacy_zynq_profiles.rs) — the retention note below
+                // predates that landing.
+                used_in: &["S21", "S21 Pro", "S21 XP"],
             },
             AsicChip::Bm1362 => AsicCatalogEntry {
                 name: "BM1362",
@@ -391,10 +395,13 @@ impl AsicChip {
                 crc: CrcAlgorithm::Crc8Poly31,
                 work_id_width: WorkIdWidth::Bits16,
                 nonce_bits: 32,
-                // Per `bm1362::chip::FPGA_VISIBLE_BIG_CORES`. Internal
-                // die geometry is 65 cores * 514 small-cores; the
-                // catalog reports the FPGA-visible big-core count.
-                cores: 4,
+                // Big (hashing) cores per die per `bm1362::chip::CORES_PER_DIE`
+                // — stock topol `asic_core_num: 65` (E15 stock evidence,
+                // 2026-10-12; sha 61a6404b…). The catalog previously
+                // reported 4 "FPGA-visible big cores", a mis-reading of the
+                // ChipAddress readback byte 0x03 (not core_count−1; 65−1
+                // = 0x40) — retired by the same re-derivation.
+                cores: 65,
                 used_in: &["S19j Pro", "S19j Pro+", "S19j Pro-A"],
             },
             AsicChip::Bm1370 => AsicCatalogEntry {
@@ -414,8 +421,10 @@ impl AsicChip {
                 crc: CrcAlgorithm::Crc8Poly31,
                 work_id_width: WorkIdWidth::Bits16,
                 nonce_bits: 32,
-                // Catalog-only (0). Per-SKU die geometry (1280 cores =
-                // 80 domains × 16 small per S21 Pro) lives in the bm1370
+                // Catalog-only (0). Per-SKU die geometry (128 big
+                // engines / 2040 small-core slots, stock asic_core_num /
+                // asic_small_core_num since the 2026-10-12 SG-1 graduation)
+                // lives in the bm1370
                 // silicon profile + `dcentrald-asic::drivers::bm1370`.
                 // findings/s3-bm1370-s21pro.md F60-F61: the jig computes
                 // core count at runtime from JSON config, not a hard const.
@@ -814,8 +823,10 @@ mod tests {
             crate::bm1362::Bm1362HashboardSku::Bhb42801.asics_per_chain(),
             88
         );
-        // D3: BM1370 cores reconciled to 1280 (operating_points + driver).
-        assert_eq!(crate::bm1370::BM1370_CORES_PER_CHIP, 1280);
+        // D3 (re-derived 2026-10-12, SG-1 graduation): BM1370 big cores
+        // = 128, the stock asic_core_num census (S21-XP-Hydro topol sha256
+        // d765e8ef…; operating_points + driver follow the same SSOT).
+        assert_eq!(crate::bm1370::BM1370_CORES_PER_CHIP, 128);
     }
 
     #[test]

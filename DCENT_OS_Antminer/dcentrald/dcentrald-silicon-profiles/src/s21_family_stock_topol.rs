@@ -48,7 +48,7 @@
 //! acquisitions). All SHA-256s below were (re)computed by lane B10 against
 //! the on-disk bytes.
 //!
-//! | artifact | path (under `knowledge-base/`) | SHA-256 |
+//! | artifact | path (under `vendor-inputs/`) | SHA-256 |
 //! |---|---|---|
 //! | S21 air sealed payload | `extractions/asicminingsupplies/s21-aml-20241011/components/unknown_09` | [`S21_AIR_PAYLOAD_SHA256`] |
 //! | S21 Pro air sealed payload | `extractions/asicminingsupplies/s21-pro-aml-20240828/components/unknown_09` | [`S21PRO_AIR_PAYLOAD_SHA256`] |
@@ -87,7 +87,7 @@
 //!   datum this lane) — a second Bitmain-origin source (after the
 //!   ePIC-transcribed hashboard DB) supporting PIC1704 presence on the
 //!   A3HB7-generation air boards. Air stock record sealed; no live unit.
-//!   The ePIC-PIC1704 vs VNish-NoPic vs TAS5782M-DTB three-way
+//!   The ePIC-PIC1704, VNish-NoPic and TAS5782M-DTB three-way
 //!   disagreement stays open exactly as `model.rs` records it — the new
 //!   datum only STRENGTHENS the pending promotion-time DCENT_EE review.
 //! * **S21 XP (BM1370, A3HB705xx):** identical adjudication to the Pro —
@@ -405,7 +405,7 @@ pub const S21PRO_AIR_CONTROLLER_ADJUDICATION: S21AirControllerAdjudication =
         aml_runtime_pic_idle_live_evidence: false,
         stock_air_record_sealed: true,
         open_questions: &[
-            "ePIC PIC1704@0x20 vs VNish direct-NoPic vs TAS5782M kernel-DTB \
+            "conflicting ePIC PIC1704@0x20, VNish direct-NoPic and TAS5782M kernel-DTB evidence \
              three-way disagreement — unchanged, now with factory-jig \
              presence support (promotion-time DCENT_EE review)",
             "no live BM1370 unit anywhere on the fleet (first-light item)",
@@ -425,7 +425,7 @@ pub const S21XP_AIR_CONTROLLER_ADJUDICATION: S21AirControllerAdjudication =
         stock_air_record_sealed: true,
         open_questions: &[
             "same three-way controller disagreement as the Pro (ePIC PIC1704 \
-             vs VNish NoPic vs TAS5782M DTB); factory jig adds presence \
+             alongside VNish NoPic and TAS5782M DTB); factory jig adds presence \
              support — DCENT_EE promotion-scope",
             "no live unit; exact ttyS3/ttyS2/ttyS1 route never exercised",
             "PSU dialect unknown (sealed record; TOML APW12 label is a \
@@ -444,7 +444,7 @@ pub const S21_CONTROLLER_VERDICTS: &[(&str, &str)] = &[
     (
         "S21 Pro",
         "PIC1704 presence supported by two Bitmain-origin sources (factory \
-         jig + ePIC DB) vs NoPic runtime sources; unresolved — DCENT_EE \
+         jig + ePIC DB) and conflicting NoPic runtime sources; unresolved — DCENT_EE \
          promotion-scope, no flip",
     ),
     (
@@ -513,6 +513,50 @@ pub const S21_FAMILY_CHIP_TOPOLOGY_DIVERGENCE: &[(&str, &str, &str)] = &[
     ("BM1370", "S21 Pro air 65 = 13x5 (Lane J)", "XP hydro 160 = 20x8 (topol)"),
     ("BM1370", "S21 XP air 91 = 13x7 (Lane J)", "XP hydro 160 = 20x8 (topol)"),
 ];
+
+// ---------------------------------------------------------------------------
+// 5b. The BM1370 stock core census (SG-1 graduation, 2026-10-12)
+// ---------------------------------------------------------------------------
+
+/// **BM1370 big (hashing) cores per chip — 128**, first-party stock
+/// `asic_core_num` in the S21-XP-Hydro Zynq `topol.conf`
+/// ([`S21_XP_HYDRO_TOPOL_SHA256`], sha256 `d765e8ef…`): every machine
+/// record (H6HB70601/H6HB70602/H6HB70501/H1HB70601) declares
+/// `asic_core_num: 128, asic_small_core_num: 2040,
+/// core_small_core_num: 16, asic_addr_interval: 1`.
+///
+/// Three independent sources agree: (1) these stock bytes, (2) our own
+/// live-mining ESP tree (Bitaxe Gamma BM1370 declares 2040 small cores in
+/// `dcentos-esp/dcentaxe/src/{api.rs:992, capabilities.rs:237,
+/// cgminer_tcp.rs:641, main.rs:853, derived_metrics.rs:123-124}`), (3) the
+/// ePIC hashboard DB (128 big / 2040 small). Corroborated a fourth way by
+/// the U3S21EXPH `.bmu` decode (frontier doc §9.2: topol machines
+/// H1HB70601..04, `asic_id BM1370`, 128 cores, 450 MHz / 1900 mV levels).
+///
+/// This is the SSOT the 2026-10-12 SG-1 graduation promoted into the
+/// `dcentrald-asic` MinerProfile 0x1370 row (`cores_per_chip`) and the
+/// `dcentrald-api-types` chip-init/frequency-scaling tables. The retired
+/// 1280 was copied from BM1368 ("80 domains × 16" — BM1368's own
+/// geometry) and was never measured on BM1370 silicon.
+pub const S21_HYDRO_BM1370_BIG_CORES: u32 = 128;
+
+/// **BM1370 small-core nonce slots per chip — 2040**, first-party stock
+/// `asic_small_core_num` (same topol records as
+/// [`S21_HYDRO_BM1370_BIG_CORES`]). 128 × 16 = 2048 ≠ 2040: Bitmain's own
+/// accounting subtracts 8 (the same off-by-a-few pattern as BM1362's
+/// 65×8=520≠514 — E15 nonce doc §3); the JSON totals are authoritative
+/// and are NEVER recomputed from the factors.
+pub const S21_HYDRO_BM1370_SMALL_CORES: u32 = 2040;
+
+/// **BM1370 small cores per big core — 16**, first-party stock
+/// `core_small_core_num` (same topol records). Distinct from the BM1362
+/// generation's 8.
+pub const S21_HYDRO_BM1370_SMALL_CORES_PER_CORE: u32 = 16;
+
+/// The stock chip-address interval on the hydro records (`1`). The S21
+/// air-carrier interval is NOT declared by any held stock record (the air
+/// AML payloads are sealed) — air enum keeps the `floor(256/N)` SSOT.
+pub const S21_HYDRO_BM1370_ADDR_INTERVAL: u32 = 1;
 
 /// S21-XP-hydro stock `levels.json` ladders, verbatim tokens (miner →
 /// [(freq, voltage-token)]): hydro nameplate evidence ONLY — the AIR
@@ -787,5 +831,38 @@ mod tests {
         // The in-tree formula encoder is the SSOT: bm1370's VCO clamp
         // matches the factory bounds (pinned by bm1370's own jig tests).
         assert_eq!(crate::bm1370::BM1370_TABLE.chip_family, "BM1370");
+    }
+
+    /// The BM1370 stock core census (SG-1 graduation, 2026-10-12): the
+    /// S21-XP-Hydro topol declares 128 big / 2040 small / 16 per core for
+    /// EVERY machine record, agreeing with our own live ESP tree and the
+    /// ePIC DB. The census is the SSOT behind the graduated MinerProfile
+    /// row and the chip module constant.
+    #[test]
+    fn bm1370_stock_core_census_is_three_source_agreed() {
+        assert_eq!(S21_HYDRO_BM1370_BIG_CORES, 128);
+        assert_eq!(S21_HYDRO_BM1370_SMALL_CORES, 2040);
+        assert_eq!(S21_HYDRO_BM1370_SMALL_CORES_PER_CORE, 16);
+        assert_eq!(S21_HYDRO_BM1370_ADDR_INTERVAL, 1);
+        // Off-by-a-few accounting: 128 x 16 = 2048 != 2040 (Bitmain
+        // subtracts 8; never recompute the totals from the factors —
+        // E15 nonce doc §3 note).
+        assert_ne!(
+            S21_HYDRO_BM1370_BIG_CORES * S21_HYDRO_BM1370_SMALL_CORES_PER_CORE,
+            S21_HYDRO_BM1370_SMALL_CORES
+        );
+        // The census source is the pinned topol hash (E15 nonce doc P8).
+        assert_eq!(
+            S21_XP_HYDRO_TOPOL_SHA256,
+            "d765e8ef74534ccc5bfb7b1f6a1fc8e38af10ef2b0f8d3327b0d3ef4b6b70a57"
+        );
+        // The graduated consumers follow the census (SG-1, 2026-10-12):
+        // the chip module's engine count and the retired-BM1368-geometry
+        // pin-out.
+        assert_eq!(
+            crate::bm1370::BM1370_CORES_PER_CHIP,
+            S21_HYDRO_BM1370_BIG_CORES,
+            "bm1370::BM1370_CORES_PER_CHIP must follow the stock census"
+        );
     }
 }

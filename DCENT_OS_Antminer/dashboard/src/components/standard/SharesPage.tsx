@@ -429,7 +429,7 @@ function SharesPageInner() {
           <div
             className="earn-kpi-label"
             style={{ fontSize: '0.62rem', color: 'var(--text-dim)', textTransform: 'uppercase', marginBottom: 4, overflowWrap: 'anywhere' }}
-            data-tooltip="Shares submitted to the pool that have not yet been confirmed accepted or rejected. A small transient count is normal during a pool switch or brief network blip."
+            data-tooltip="Share write attempts without a definitive pool verdict, including partial or failed writes. This count does not confirm pool receipt and can exceed confirmed submissions."
           >
             shares_unresolved
           </div>

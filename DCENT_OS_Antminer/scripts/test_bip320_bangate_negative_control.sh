@@ -20,6 +20,8 @@ trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 one_line="$TMPDIR/bip320-oneline.rs"
 two_line="$TMPDIR/bip320-twoline.rs"
 comment_only="$TMPDIR/bip320-comment-only.rs"
+cv_one="$TMPDIR/cv-compact.rs"
+cv_two="$TMPDIR/cv-multiline.rs"
 runner="$TMPDIR/bip320-runner.sh"
 out="$TMPDIR/bip320.out"
 
@@ -42,6 +44,9 @@ fn submit_nonce(nr: Nonce) {
     }
 }
 EOF_TWOLINE
+
+printf '%s\n' 'if version_be != 0 { return None; }' > "$cv_one"
+printf '%s\n' 'if result.version_be != 0 {' '    return None;' '}' > "$cv_two"
 
 cat > "$comment_only" <<'EOF_COMMENT'
 // if nr.version_bits_raw != 0 { continue; }
@@ -67,6 +72,7 @@ EOF_RUNNER
 } > "$runner"
 
 targets=$(printf '%s\n%s\n%s\n' "$one_line" "$two_line" "$comment_only")
+targets="$targets $cv_one $cv_two"
 DCENT_BIP320_REJECTION_GUARD_TARGETS="$targets" sh "$runner" > "$out" 2>&1 || {
     cat "$out" >&2
     exit 1
@@ -87,6 +93,12 @@ grep -F "$two_line" "$out" >/dev/null || {
     echo "two-line banned guard was not reported" >&2
     exit 1
 }
+for cv in "$cv_one" "$cv_two"; do
+    grep -F "$cv" "$out" >/dev/null || {
+        echo "CV rolled-version return guard was missed" >&2
+        exit 1
+    }
+done
 if grep -F "$comment_only" "$out" >/dev/null; then
     cat "$out" >&2
     echo "comment-only BIP320 prose was reported as code" >&2

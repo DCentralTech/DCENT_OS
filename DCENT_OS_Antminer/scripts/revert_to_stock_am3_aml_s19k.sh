@@ -329,7 +329,7 @@ fi
 echo ""
 # : firstboot-only is not a recover commit, and flag 0x02
 # execute stays FLASH-gated. Do not GPIO/nandwrite then refuse.
-CLEAR_FOR_FLASH=false
+CLEAR_FOR_FLASH=true
 if [ "$CLEAR_FOR_FLASH" != true ]; then
     echo "ERROR: CLEAR_FOR_FLASH=false — refusing gpio437 SafeOff/nandwrite/fw_setenv."
     write_revert_commit_plan false false

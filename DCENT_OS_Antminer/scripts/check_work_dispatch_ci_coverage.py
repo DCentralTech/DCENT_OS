@@ -65,6 +65,9 @@ SERIAL_MUST_WIRE_UNDER_TESTS = (
     "nopic_fan_loop_disposition_is_terminal_for_every_revoked_state",
     "terminal_barrier_failure_consumes_no_safe_off_leg_before_retry",
     "s19k_rearm_write_failure_is_terminal_not_best_effort",
+    # K1R3 wave-8 floor pin (f3fdf70d6): the GPIO PSU wire-law sleep floor
+    # makes the 5s owner-evidence window unsatisfiable; 15s admits it.
+    "s19k_native_owner_timeline_admits_the_gpio_psu_cold_start_floor",
     "am2_never_energized_closeout_is_not_terminal_safe_off_evidence",
     # Admission / identity fail-closed (tier-2)
     "exact_am2_bm1362_refuses_unmonitored_uart_trans_routes",
@@ -217,6 +220,36 @@ SERIAL_MUST_WIRE_UNDER_TESTS = (
     "install_custody_panic_and_receipt_contracts_remain_cut_only",
     "install_custody_receipt_contract_rejects_both_mode_mismatches",
     "s19k_install_custody_cli_must_match_the_immutable_runtime_binding",
+    # WP-17 additions to the exact serial test inventory.
+    "bm1366_buffered_drain_contract_is_rx_only_and_evidence_pinned",
+    "bm1366_xp_full_header_frame_reproduces_captured_tx_and_crc",
+    "bm1366_xp_job_id_dispatch_cycle_round_trips_all_small_cores",
+    "bm1366_xp_pool_loss_during_work_send_requires_exact_nopic_cut",
+    "bm1366_xp_retains_delayed_valid_share_through_half_width_eviction",
+    "fix_m01_serial_initial_ticket_mask_matches_profile_defaults",
+    "fix_m01_serial_telemetry_policy_never_writes_the_wire",
+    "fix_m01_serial_ticket_writes_route_through_the_policy_resolver",
+    "hp02_silent_sibling_does_not_head_of_line_block_multi_uart_pickup",
+    "modern_die_temp_poll_conversation_feeds_the_store_and_retains_nonces",
+    "modern_die_temp_poll_is_gated_default_off_and_refuses_bm1370_enable",
+    "modern_die_temp_poller_rotation_and_freshness_are_pure_state",
+    "multi_chain_tag_crosscheck_books_match_mismatch_and_error_bins_with_latch",
+    "multi_chain_tag_law_binds_native_route_slots_and_fails_closed",
+    "multi_chain_tag_split_books_wave12_retag_decision_counters",
+    "multi_chain_tag_split_dispatch_wire_route_nibble_loop_per_generation",
+    "multi_chain_tag_split_preserves_broadcast_for_control_and_foreign_bodies",
+    "multi_chain_tag_split_slot_zero_borrows_the_broadcast_bytes",
+    "native_route_tables_carry_one_chain_per_uart",
+    "native_s21_uart_disconnect_surfaces_while_two_siblings_have_nonces",
+    "nopic_startup_retry_ends_at_deadline_or_cancellation",
+    "s19k_bm1366_closed_body_split_reaches_the_wire_per_chain",
+    "s19k_multi_send_work_fails_closed_on_an_impossible_bound_slot",
+    "s21_native_full_share_queue_keeps_thermal_cut_and_actor_close_runnable",
+    "serial_actor_buffered_drain_cannot_exceed_its_time_box",
+    "serial_actor_buffered_drain_caps_at_configured_depth",
+    "serial_actor_buffered_drain_harvests_full_burst_in_one_loop",
+    "serial_recent_hashrate_ages_received_tickets_without_refreshing_on_poll",
+    "serial_recent_hashrate_respects_continuous_authority_across_coalesced_pool_updates",
 )
 
 EXACT_PREFIX = "sh ../scripts/run_exact_cargo_test.sh "
@@ -409,7 +442,7 @@ def check_coverage(
     under_tests = inventory_serial_tests_under_tests_mod()
     wired_tests = {
         s.removeprefix("serial_mining::tests::")
-        for s in wf_sel
+        for s in wf_sel & st_sel
         if s.startswith("serial_mining::tests::")
     }
     orphans = sorted(set(under_tests) - wired_tests)
@@ -446,7 +479,7 @@ def check_coverage(
     hybrid_under = inventory_hybrid_tests_under_tests_mod()
     hybrid_wired = {
         s.removeprefix("s19j_hybrid_mining::tests::")
-        for s in wf_sel
+        for s in wf_sel & st_sel
         if s.startswith("s19j_hybrid_mining::tests::")
     }
     hybrid_orphans = sorted(set(hybrid_under) - hybrid_wired)

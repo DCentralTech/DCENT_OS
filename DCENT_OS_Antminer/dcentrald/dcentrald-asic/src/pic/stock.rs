@@ -11,7 +11,7 @@
 //!   * Detection: stock PICs return version byte `0x56` / `0x5A` / `0x5E`
 //!     in app mode. Raw I²C read in app mode returns the version byte;
 //!     in bootloader mode returns `0xCC`.
-//!   * Watchdog: ~1 minute (vs ~10 s for BraiinsOS). Heartbeat cadence
+//!   * Watchdog: ~1 minute for this stock PIC. Heartbeat cadence
 //!     should still be ~1 s — the matrix cap is in
 //!     `dcentrald_silicon_profiles::pic_heartbeat::pic_heartbeat_config`.
 //!   * Detection probe: stock cmd `0x04` (GET_VERSION) is SAFE only AFTER

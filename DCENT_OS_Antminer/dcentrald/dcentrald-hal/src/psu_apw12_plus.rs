@@ -97,8 +97,12 @@ pub const POWER_LIMIT_MAX_W: u32 = 4500;
 /// this register-0x20 model is the WRONG abstraction for the actual S21 APW121215f.**
 /// The jig proves: (1) rail ENABLE is a **GPIO** (`bitmain_power_on` = `gpio_write(907,0)`
 /// active-LOW on the jig). gpio437 PWR_EN polarity is **board_target scoped**
-/// (never one Amlogic pin for all boards): S19k / am3-s19k software `0=ON`,
-/// `1=OFF`; S21-class NoPic software `1=ON` / SafeOff=`0`. Neither is DMM rail
+/// (never one Amlogic pin for all boards), and since the two-vendor
+/// reconciliation (commit `da26d87a0`: Braiins r13 + Vnish 1.2.7 traces)
+/// the software SoT for S19k/am3-s19k AND the exact S21 boards is `0=ON`,
+/// `1=OFF` active-LOW — the pre-R13 "S21-class NoPic software `1=ON` /
+/// SafeOff=`0`" reading is retired (RE2 Dir/boot-initial column misread).
+/// Neither is DMM rail
 /// proof. `PsuGpioGate` does not confer a universal gpio437 polarity.
 /// There is NO register-0x20 control word; (2) APW121215f control is the
 /// `0x55 0xAA` **frame protocol** via I2C reg `0x11` (watchdog `0x81`, set-voltage frame/DAC-N,
@@ -313,8 +317,11 @@ pub fn set_power_limit_steps(watts: u32) -> Vec<I2cTransactionStep> {
 // checksum with `LEN = payload+2`. Reusing the am2 8-bit frame on an APW121215f
 // would fail the PSU's checksum. Frames are written byte-by-byte to I2C register
 // 0x11 (`exec_power_cmd_v2`). Rail ENABLE is a GPIO, NOT a frame command.
-// gpio437 polarity is board_target scoped: S21-class NoPic 1=ON / SafeOff=0;
-// S19k / am3-s19k 0=ON / 1=OFF. Never one Amlogic pin polarity. These builders
+// gpio437 polarity is board_target scoped (never one Amlogic pin), and since
+// the two-vendor reconciliation (commit `da26d87a0`: Braiins r13 + Vnish 1.2.7
+// traces) the software SoT for S19k/am3-s19k AND the exact S21 boards is
+// 0=ON / 1=OFF active-LOW — the pre-R13 "S21-class NoPic 1=ON / SafeOff=0"
+// reading is retired (RE2 Dir/boot-initial column misread). These builders
 // are RE-exact but NOT yet wired
 // into a live S21 cold-boot path — that drives a live PSU, so an operator live-A/B
 // on `a lab unit` is owed before any default-on routing.
@@ -433,7 +440,10 @@ pub fn build_apw_float_frame(voltage_v: f32) -> Vec<u8> {
 /// → version-detect → watchdog-disable → set-voltage → enable) ships default-OFF
 /// and needs an operator live-A/B on `a lab unit` (plus the confirmed AML i2c
 /// bus/slave-addr) before any default-on routing. gpio437 is not one Amlogic
-/// polarity: S21-class 1=ON / SafeOff=0; am3-s19k 0=ON / 1=OFF. Not VerifiedRailCut.
+/// polarity claim: the two-vendor authority (commit `da26d87a0`) settles the
+/// software mapping 0=ON / 1=OFF active-LOW for am3-s19k AND the exact S21
+/// boards (the pre-R13 "S21-class 1=ON / SafeOff=0" reading is retired).
+/// Not VerifiedRailCut.
 pub fn apw121215f_reg11_transaction(frame: &[u8]) -> Vec<I2cTransactionStep> {
     frame
         .iter()

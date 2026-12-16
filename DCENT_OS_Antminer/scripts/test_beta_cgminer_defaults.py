@@ -20,7 +20,7 @@ class BetaCgminerDefaults(unittest.TestCase):
                 unsupported = any(part in {"am3-t21", "am3-s19kpro-nopic"} for part in path.parts)
                 self.assertIs(config["api"]["cgminer_bind_lan"], not unsupported)
                 self.assertIs(config["api"]["cgminer_lan_writes"], False)
-                self.assertIs(config["mining"]["enabled"], False)
+                self.assertIs(config["mining"]["enabled"], True)
                 self.assertNotIn(b"\r", raw)
 
 

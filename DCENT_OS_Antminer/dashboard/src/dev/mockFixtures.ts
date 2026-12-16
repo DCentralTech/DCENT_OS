@@ -2151,6 +2151,45 @@ export const FIXTURES: Record<string, unknown> = {
       "publisher default off"
     ]
   },
+  "/api/chains/info": {
+    "law": "e15_9_6_source_chain_index_nibble",
+    "runtime_slots": 4,
+    "share_gate": "full_header_validation_only",
+    "mismatch_policy": "hw_error_class_accounting_never_share_gate",
+    "supported_generations": ["BM1362", "BM1366", "BM1368", "BM1370"],
+    "ledger": {
+      "paths": [
+        {
+          "path": "native_multi_uart",
+          "tagged": 4102,
+          "tagged_by_slot": [1368, 1367, 1367, 0],
+          "slot0_degenerate": 1368,
+          "not_taggable": 3,
+          "refused": 0
+        },
+        {
+          "path": "am2_dual_chain",
+          "tagged": 0,
+          "tagged_by_slot": [0, 0, 0, 0],
+          "slot0_degenerate": 0,
+          "not_taggable": 0,
+          "refused": 0
+        }
+      ],
+      "retag_by_generation": [
+        { "generation": "BM1362", "tagged": 0 },
+        { "generation": "BM1366", "tagged": 4102 },
+        { "generation": "BM1368", "tagged": 0 },
+        { "generation": "BM1370", "tagged": 0 }
+      ],
+      "checks": 4094,
+      "matched": 4092,
+      "mismatched": 1,
+      "out_of_range": 1
+    },
+    "ledger_source": "serial_mining.amlogic_multi_uart",
+    "ledger_line": "chain-tags tagged=4102(slot0=1368 not_taggable=3 refused=0) checks=4094 matched=4092 mismatch=1 oor=1"
+  },
   "/api/mining/chain/presence": {
     "chains": [
       {

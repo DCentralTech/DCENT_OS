@@ -63,6 +63,7 @@ if [ "$MODE" = auto-install ]; then
     [ "$(field "$WORK/env.current" dcent_stock_stage)" = recovery_prepared ] || fail recovery_phase
     MODE=install
 fi
+if [ "$MODE" = install ]; then
 for name in kernel rootfs am2-fabric.itb dcentrald.toml env.boot ssh-authorized_keys ssh-host-rsa ssh-host-ed25519 network-static; do
     [ -f "$INPUT/$name" ] && [ ! -L "$INPUT/$name" ] || fail input_not_regular
     key=$(printf '%s' "$name" | tr '.-' '__')_sha256
@@ -71,6 +72,7 @@ done
 [ "$(bytes "$INPUT/kernel")" -gt 0 ] && [ "$(bytes "$INPUT/kernel")" -le 2920448 ] || fail kernel_window
 [ "$(bytes "$INPUT/rootfs")" -gt 0 ] && [ "$(bytes "$INPUT/rootfs")" -le 22728704 ] || fail rootfs_window
 [ "$(bytes "$INPUT/am2-fabric.itb")" -gt 0 ] && [ "$(bytes "$INPUT/am2-fabric.itb")" -le 2097152 ] || fail fpga_window
+fi
 
 # Prove the immutable recovery image's fw_setenv batch behavior on ordinary
 # records before any actual MTD change. No raw environment write is attempted.

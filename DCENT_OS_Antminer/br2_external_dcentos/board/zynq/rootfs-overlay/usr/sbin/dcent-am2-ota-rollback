@@ -64,9 +64,7 @@ dcent_zynq_uboot_env_admit "$FW_ENV_CONFIG" /proc/mtd /sys/class/mtd /dev/mtd4
 am2_ota_probe_environment_tools
 fw_printenv -c "$FW_ENV_CONFIG" > "$AM2_OTA_DIR/env.current" 2> "$AM2_OTA_DIR/env.errors"
 [ ! -s "$AM2_OTA_DIR/env.errors" ] || exit 1
-python3 "$AM2_OTA_TOOL" rollback-script --receipt "$AM2_OTA_DIR/receipt.json" \
-    --environment "$AM2_OTA_DIR/env.current" --cmdline /proc/cmdline --current "$CURRENT_FW" \
-    --previous-fpga "/dev/mtd$((PREVIOUS_FW+1))" --output "$AM2_OTA_DIR/env.rollback"
+am2_ota_plan_rollback
 if [ "$STOP_MINER" = 1 ]; then /etc/init.d/S82dcentrald stop; fi
 /bin/sh "$LIB/dcentrald-session-latch.sh" admit-update /data "$SYSUPGRADE_LOCK_DIR" "$((CURRENT_FW+6))"
 # Recheck immediately before committing; stopping the daemon must not have

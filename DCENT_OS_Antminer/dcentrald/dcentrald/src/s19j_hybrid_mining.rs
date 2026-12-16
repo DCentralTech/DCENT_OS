@@ -20,7 +20,7 @@
 //!   - **APW121215a PSU @ I2C 0x10 must be brought up FIRST** with a 1 Hz
 //!     heartbeat loop Ã¢â‚¬â€ without the heartbeat the PSU self-disables in ~30 s
 //!     and the hashboards lose their 15.2 V rail mid-enumeration
-//!.
+//!     ().
 //!
 //! am2 FPGA IP layout (per chain, 4 x 4 KiB):
 //!   chain1-common   0x43C00000 (uio0)   CTRL/BAUD/WORK_TIME/BUILD_ID
@@ -84,7 +84,10 @@ use crate::runtime::safety_watchdog::{
 use crate::runtime::teardown_budget::{TeardownBudgetView, TeardownDisarmAuthority, TeardownStage};
 use crate::runtime::thread_guard::{FixedThreadRosterGuard, ThreadRosterStop};
 use crate::runtime::watchdog_feed_gate::WatchdogFeedStopSignal;
-use dcentrald_asic::bm1362::{bip320_reconstruct_rolled_version, parse_bm1362_serial_nonce};
+use dcentrald_asic::bm1362::{
+    bip320_reconstruct_rolled_version, parse_bm1362_serial_nonce, BM1362_SERIAL_ADDR_INTERVAL,
+};
+use dcentrald_asic::HwErrTracker;
 use dcentrald_asic::drivers::bm1362::{
     build_serial_work_frame, decode_pll_reg_to_freq, jig_pll1_reclock_regs, pll_lookup_extended,
     pll_ramp_sequence as bm1362_pll_ramp_sequence, BM1362_INIT_PLAN, PLL_LOCK_BIT,
@@ -609,6 +612,7 @@ impl PreparedPwrControlCut {
             active_low = self.active_low,
             off_value = self.off_value,
             readback,
+            dmm_verified = dcentrald_common::runtime_hardware_recipe::gpio907_dmm_verified(),
             "AM2 home hard-stop forced PWR_CONTROL to the OFF level (readback confirmed)"
         );
         Ok(())
@@ -736,6 +740,14 @@ fn am2_boot_origin_runtime_preflight(config: &DcentraldConfig) -> Result<()> {
 #[path = "am2_xil_boot_origin_tests.rs"]
 mod boot_origin_tests;
 
+// Desk code-path microbenchmarks (lane prod-ready/bench-harness-20261013):
+// #[ignore]d timed tests over this module's PRIVATE attribution machinery
+// (criterion cannot link a binary crate). Run via bench_hotpaths.sh, never
+// part of the blocking battery.
+#[cfg(test)]
+#[path = "s19j_hotpath_bench_tests.rs"]
+mod hotpath_bench_tests;
+
 fn am2_wave56_override_runtime_preflight(config: &DcentraldConfig) -> Result<()> {
     if !am2_env_flag(AM2_XIL25_FINGERPRINT_OVERRIDE_ENV) {
         return Ok(());
@@ -851,14 +863,51 @@ fn am2_wave56_override_runtime_preflight(config: &DcentraldConfig) -> Result<()>
     Ok(())
 }
 
-pub fn force_pwr_control_low(spec: Option<&str>, reason: &str) {
-    if let Err(e) = force_pwr_control_low_checked(spec, reason) {
-        warn!(
-            spec = ?spec,
-            reason,
-            error = %e,
-            "AM2 home hard-stop failed to force PWR_CONTROL to the OFF level"
-        );
+pub fn force_pwr_control_low(spec: Option<&str>, reason: &str) -> bool {
+    // LOKI-L4 (2026-11-05): delegates to the custody wrapper so the
+    // readback-verified cut is recorded as an explicit
+    // `Am2CutCustodyReceipt` for the charter's cut-path enumeration. The
+    // warn-on-failure log shape is byte-identical to the pre-L4 helper (the
+    // wrapper owns the single warn!). Only a verified OFF readback permits
+    // the quiet fan command following this cut.
+    force_pwr_control_low_custody(spec, reason, crate::am2_cut_custody::CutTrigger::Other).verified
+}
+
+/// LOKI-L4 (2026-11-05, audit §5 Wave L4 watchdog/cut-custody bullet) — the
+/// receipt-minting PWR_CONTROL hard-stop cut.
+///
+/// Identical wire behavior and log shape to [`force_pwr_control_low`] (same
+/// single checked write, same warn! on failure — this is now the ONE owner
+/// of that log), but returns the explicit
+/// [`am2_cut_custody::Am2CutCustodyReceipt`] naming the charter cut trigger,
+/// the resolved gpio, and whether the OFF write was readback-CONFIRMED by
+/// [`force_pwr_control_low_checked`] (which also emits the
+/// "readback confirmed" info! on success). An unverified receipt is
+/// negative custody evidence: the cut failed and the independent backstops
+/// (kernel SoC watchdog retention, init-script fan custody) own the
+/// residual risk — callers must never treat it as success.
+fn force_pwr_control_low_custody(
+    spec: Option<&str>,
+    reason: &str,
+    trigger: crate::am2_cut_custody::CutTrigger,
+) -> crate::am2_cut_custody::Am2CutCustodyReceipt {
+    let gpio = parse_gpio_number_spec(spec);
+    let verified = match force_pwr_control_low_checked(spec, reason) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(
+                spec = ?spec,
+                reason,
+                error = %e,
+                "AM2 home hard-stop failed to force PWR_CONTROL to the OFF level"
+            );
+            false
+        }
+    };
+    crate::am2_cut_custody::Am2CutCustodyReceipt {
+        trigger,
+        gpio,
+        verified,
     }
 }
 
@@ -1008,18 +1057,28 @@ fn force_am2_fans_to_configured_cap(fan_max_pwm: u8, reason: &str) {
     }
 }
 
-fn force_am2_home_hard_stop(config: &DcentraldConfig, reason: &str) {
+fn force_am2_home_hard_stop(config: &DcentraldConfig, reason: &str) -> crate::am2_cut_custody::Am2CutCustodyReceipt {
     // P1-6: execute pure SafetyAction steps (cut-hash-before-noise), not ad-hoc order.
     // Park uses quiet idle after power cut (not the louder emergency fan cap).
     let action = PowerCut::home_panic_park_action(config.thermal.fan_max_pwm);
     let idle = config.thermal.fan_idle_pwm;
     let max_pwm = config.thermal.fan_max_pwm;
     let gpio = config.psu.pwr_control_gpio.as_deref();
+    // LOKI-L4 (2026-11-05): the shared home hard-stop serves many call
+    // sites; classify this invocation onto the charter's cut triggers so the
+    // custody receipt names which enumerated path fired ("chain-uart-rx-gate*"
+    // → the chain-death RX cut; thermal reasons → critical thermal; …).
+    let trigger = crate::am2_cut_custody::CutTrigger::from_reason(reason);
+    let mut custody_receipt = crate::am2_cut_custody::Am2CutCustodyReceipt {
+        trigger,
+        gpio: parse_gpio_number_spec(gpio),
+        verified: false,
+    };
     match apply_safety_action(
         action,
         |_cut| {
-            force_pwr_control_low(gpio, reason);
-            Ok::<(), ()>(())
+            custody_receipt = force_pwr_control_low_custody(gpio, reason, trigger);
+            custody_receipt.verified.then_some(()).ok_or(())
         },
         |_pwm| {
             // Quiet park: honor idle setpoint under home cap (not emergency cap PWM).
@@ -1039,6 +1098,11 @@ fn force_am2_home_hard_stop(config: &DcentraldConfig, reason: &str) {
             "AM2 home hard-stop SafetyAction callback failed"
         ),
     }
+    // The receipt is returned to the caller (existing call sites discard it
+    // — returning a non-must_use value is a no-op for them) so the three
+    // charter cut paths carry explicit custody evidence. A failed cut leaves
+    // inherited cooling in place and cannot authorize quiet idle.
+    custody_receipt
 }
 
 /// Dispatch synchronous sysfs/UIO terminal I/O away from Tokio workers. A
@@ -1048,7 +1112,7 @@ async fn force_am2_home_hard_stop_blocking(config: &DcentraldConfig, reason: &st
     let config = config.clone();
     let reason = reason.to_string();
     match tokio::task::spawn_blocking(move || force_am2_home_hard_stop(&config, &reason)).await {
-        Ok(()) => true,
+        Ok(custody_receipt) => custody_receipt.verified,
         Err(join_error) => {
             error!(
                 error = %join_error,
@@ -1059,17 +1123,30 @@ async fn force_am2_home_hard_stop_blocking(config: &DcentraldConfig, reason: &st
     }
 }
 
-fn force_am2_thermal_hard_stop(config: &DcentraldConfig, reason: &str) {
-    // Measured thermal failure: cut hashboard power first, then home safety
-    // cooling cap (never industrial blast). P1-6 executes SafetyAction steps.
-    let action = PowerCut::home_thermal_hard_stop_action(config.thermal.fan_max_pwm);
-    debug_assert!(dcentrald_common::power_precedes_fan_raise(&action.steps()));
+fn force_am2_thermal_hard_stop(config: &DcentraldConfig, reason: &str) -> crate::am2_cut_custody::Am2CutCustodyReceipt {
+    use crate::am2_cut_custody::CutTrigger;
     let max_pwm = config.thermal.fan_max_pwm;
+    let (trigger, action) = match CutTrigger::from_reason(reason) {
+        CutTrigger::FanFailure => {
+            let cut = PowerCut {
+                reason: dcentrald_common::PowerCutReason::FanFailure,
+                cut_hash_before_noise: true,
+            };
+            (CutTrigger::FanFailure, cut.with_emergency_fans(max_pwm))
+        }
+        _ => (CutTrigger::CriticalThermal, PowerCut::home_thermal_hard_stop_action(max_pwm)),
+    };
+    debug_assert!(dcentrald_common::power_precedes_fan_raise(&action.steps()));
     let gpio = config.psu.pwr_control_gpio.as_deref();
+    let mut custody_receipt = crate::am2_cut_custody::Am2CutCustodyReceipt {
+        trigger,
+        gpio: parse_gpio_number_spec(gpio),
+        verified: false,
+    };
     match apply_safety_action(
         action,
         |_cut| {
-            force_pwr_control_low(gpio, reason);
+            custody_receipt = force_pwr_control_low_custody(gpio, reason, trigger);
             Ok::<(), ()>(())
         },
         |_pwm| {
@@ -1080,6 +1157,8 @@ fn force_am2_thermal_hard_stop(config: &DcentraldConfig, reason: &str) {
         Ok(report) => info!(
             reason,
             steps = report.steps_attempted,
+            trigger = ?custody_receipt.trigger,
+            cut_verified = custody_receipt.verified,
             fan_pwm = ?report.fan_pwm_applied,
             "AM2 thermal hard-stop applied via SafetyAction (P1-6)"
         ),
@@ -1089,6 +1168,7 @@ fn force_am2_thermal_hard_stop(config: &DcentraldConfig, reason: &str) {
             "AM2 thermal hard-stop SafetyAction callback failed"
         ),
     }
+    custody_receipt
 }
 
 /// Pure PWM computation for the am2 low-idle command setpoint.
@@ -1479,8 +1559,9 @@ impl Am2HomeHardStopGuard {
                 );
             }
         }
-        force_pwr_control_low(self.pwr_control_gpio.as_deref(), reason);
-        force_am2_fans_to_quiet_idle(self.fan_idle_pwm, self.fan_max_pwm, reason);
+        if force_pwr_control_low(self.pwr_control_gpio.as_deref(), reason) {
+            force_am2_fans_to_quiet_idle(self.fan_idle_pwm, self.fan_max_pwm, reason);
+        }
         self.armed = false;
         self.pwr_control_gpio.take();
         self.dspic_service.take();
@@ -1558,8 +1639,9 @@ impl Drop for Am2HomeHardStopGuard {
                     );
                 }
             }
-            force_pwr_control_low(pwr_control_gpio.as_deref(), "run-scope-drop");
-            force_am2_fans_to_quiet_idle(fan_idle_pwm, fan_max_pwm, "run-scope-drop");
+            if force_pwr_control_low(pwr_control_gpio.as_deref(), "run-scope-drop") {
+                force_am2_fans_to_quiet_idle(fan_idle_pwm, fan_max_pwm, "run-scope-drop");
+            }
         });
     }
 }
@@ -1668,10 +1750,11 @@ pub fn panic_hook_best_effort_teardown() {
         return;
     }
     if let Some(params) = am2_teardown_params() {
-        // Cut hash power FIRST (cut-hash-before-noise), then ensure fans are at
+        // A verified cutoff permits the post-cut fan command to request
         // the quiet home idle setpoint Ã¢â‚¬â€ never a blast.
-        force_pwr_control_low(params.pwr_control_gpio.as_deref(), "panic-hook");
-        force_am2_fans_to_quiet_idle(params.fan_idle_pwm, params.fan_max_pwm, "panic-hook");
+        if force_pwr_control_low(params.pwr_control_gpio.as_deref(), "panic-hook") {
+            force_am2_fans_to_quiet_idle(params.fan_idle_pwm, params.fan_max_pwm, "panic-hook");
+        }
     }
 }
 
@@ -1755,6 +1838,7 @@ pub(crate) struct Am2ThermalSupervisor {
     /// observations (see `am2_fan_fault_step`). Runtime-only; any airflow / zero
     /// command / inconclusive read / cool (or non-finite) temperature resets it.
     fan_fault_strikes: u8,
+    fan_motion: Am2RuntimeFanMotion,
     /// R-13: per-chip die-temperature calibration. DEFAULT-OFF (fail-safe to
     /// raw). When enabled it captures a cold baseline at the pre-stratum poll
     /// and applies the offset to the XADC die read Ã¢â‚¬â€ but only ever RAISES the
@@ -1822,28 +1906,20 @@ impl Am2ThermalSupervisor {
             last_good: None,
             consecutive_misses: 0,
             fan_fault_strikes: 0,
+            fan_motion: Am2RuntimeFanMotion::default(),
             die_calibration: dcentrald_thermal::die_calibration::DieCalibration::new(die_cal_cfg),
         }
     }
 
-    /// THERM-1(a): runtime fan-fault poll, CORROBORATED by `temp_c` (the max
-    /// die/board temperature the supervisor measured THIS poll). `true` Ã¢â€¡â€™ the
-    /// caller MUST fail closed (cut hash; fans are NEVER raised Ã¢â‚¬â€
-    /// cut-hash-before-noise). Reads the fan tach + commanded PWM read-only (no
-    /// board-control write) and runs the conservative, temperature-corroborated
-    /// 3-strike decision (`am2_fan_fault_step`): only a confident "commanded
-    /// PWM>0 but ALL fans 0 RPM" observed WHILE the unit is at/above the hot
-    /// threshold adds a strike; airflow / zero command / an inconclusive read /
-    /// a cool (or non-finite) temperature resets it. So a healthy unit (e.g. the
-    /// `a lab unit` eco path at PWM 10 / ~2880 RPM / ~49 C) Ã¢â‚¬â€ and, crucially, any
-    /// adequately-cooled sister am2-zynq unit with an unverified / wrong-mode /
-    /// transient-zero tach Ã¢â‚¬â€ can never be false-cut while running cool.
     fn poll_fan_fault(&mut self, temp_c: f32) -> bool {
-        let reading = am2_read_fan_rpm_and_pwm();
-        let (next, faulted) =
-            am2_fan_fault_step(self.fan_fault_strikes, reading, temp_c, self.hot_temp_c);
+        let reading = am2_read_fan_motion();
+        let aggregate = reading.as_ref().map(Am2FanSample::aggregate);
+        let (next, stopped) =
+            am2_fan_fault_step(self.fan_fault_strikes, aggregate, temp_c, self.hot_temp_c);
         self.fan_fault_strikes = next;
-        faulted
+        let hot = self.consecutive_misses == 0 && temp_c.is_finite() && temp_c >= self.hot_temp_c;
+        let lost = self.fan_motion.observe(reading.as_ref(), hot);
+        stopped || lost
     }
 
     /// Read the two raw temperature sources this poll, kept SEPARATE:
@@ -2065,6 +2141,13 @@ const AM2_HYBRID_PIC_HEARTBEAT_MAX_FAILURES: u32 = 20;
 const APW12_139_ASSUMED_FW: u8 = 0x71;
 
 fn am2_slot_from_serial_device(serial_device: &str) -> Option<u8> {
+    // Twin-scope opt-in only (DCENT_TWIN_SERIAL_TTYPS=1, QEMU emulation twin,
+    // never real hardware): delegate to the canonical leaf so the twin's
+    // single-chain /dev/ttyPS1 maps to slot 0. Flag off => the legacy match
+    // below stays byte-identical.
+    if dcentrald_common::am2_topology::twin_serial_ttyps_admitted() {
+        return dcentrald_common::am2_topology::slot_for_uart(serial_device);
+    }
     match serial_device {
         "/dev/ttyS1" => Some(0),
         "/dev/ttyS2" => Some(1),
@@ -2285,7 +2368,7 @@ const MIDSTATE_CNT_LOG2: u32 = 1;
 /// Read identically on both populated chains (chain1 @0x43C00000 and
 /// chain4 @0x43C30000) while bosminer was hashing ~69 TH/s.
 ///
-/// Bit decode:
+/// Bit decode (see ):
 ///   bit  1 (0x0000_0002): IP_ENABLE / MINER_EN
 ///   bit 12 (0x0000_1000): clock-enable / midstate lsb
 ///   bit 20 (0x0010_0000): MIDSTATE_CNT=1 (2-midstate mode)
@@ -2776,6 +2859,36 @@ fn build_am2_serial_work_frame(
         prev_block_hash: work.prev_block_hash,
     };
     build_serial_work_frame(&asic_work, asic_job_id)
+}
+
+/// The §9.6 chain-tagged multi-chain dispatch form of
+/// [`build_am2_serial_work_frame`]: the 88-byte frame's starting nonce
+/// carries the dispatching hashboard slot (`chain_slot`, 0..=3) in the tag
+/// nibble, so every nonce this chain returns decodes back to it (E15 §9.6;
+/// `dcentrald_common::chain_nonce_space`). `chain_slot = 0` produces the
+/// exact bytes of the legacy builder (the proven path unchanged); slots
+/// >= 4 fail closed.
+fn build_am2_serial_work_frame_for_chain(
+    work: &dcentrald_stratum::share_pipeline::MiningWork,
+    asic_job_id: u8,
+    chain_slot: u8,
+) -> std::result::Result<[u8; 88], dcentrald_asic::AsicError> {
+    let asic_work = AsicMiningWork {
+        work_id: 0,
+        fpga_midstate_cnt: 0,
+        version: work.version,
+        nbits: work.nbits,
+        ntime: work.ntime,
+        merkle_tail: work.merkle4,
+        midstates: Vec::new(),
+        merkle_root: work.merkle_root,
+        prev_block_hash: work.prev_block_hash,
+    };
+    dcentrald_asic::drivers::bm1362::build_serial_work_frame_with_chain_tag(
+        &asic_work,
+        asic_job_id,
+        chain_slot,
+    )
 }
 
 /// G26: hybrid uses ChipDriver thin-wrap of pure BM1362 PLL table (no local fork).
@@ -3335,7 +3448,7 @@ fn am2_standalone_re_fix_enabled() -> bool {
 /// chain enum walk, so the BM1362 daisy-chain RETURN line (chip RO Ã¢â€ â€™
 /// chip-id/enum/nonce frames) reaches the PL soft-UART RX.
 ///
-/// H1 candidate for `a lab unit` standalone enum=0 (multi-agent RE + live probe
+/// H1 candidate for `a lab unit` standalone enum=0 (hardware RE + live probe
 /// 2026-06-11): the RETURN line is gated by a 2-bit AXI-GPIO at `0x41220000`
 /// (bit0 `co_relay_en`, bit1 `ro_relay_en`) Ã¢â‚¬â€ the ONLY `/dev/mem` map bosminer
 /// makes. bosminer drives it to `DATA=0x3` / `TRI=0x0` (both bits output,
@@ -3679,6 +3792,84 @@ fn am2_xil_25_fingerprint_matches() -> bool {
         Some(v) if v.eq_ignore_ascii_case("loki") => true,
         Some(_) => false,
     }
+}
+
+/// ADV-S18-02 (2026-11-05 round-5 armada red-team, HIGH) — the `a lab unit`
+/// grandfather arm's per-unit durable identity check. ADV-S19-07 (same
+/// armada, HIGH) closed the self-mint hole in the original ceremony.
+///
+/// `am2_xil_25_fingerprint_matches` is config/image identity: in production
+/// it resolves to the signed runtime image's recipe (board_target + profile
+/// — `runtime_image.rs` verifies no per-unit fact), in lab to three stamp
+/// files. A full image+config clone of `a lab unit` onto an identical-model S19j
+/// Pro Zynq unit satisfies all of it, which used to walk the ADV-S17-01
+/// grandfather arm straight past the variant-declaration refusal AND the
+/// LOKI-L4 ladder adjudication. This check adds the facts a clone — and,
+/// after ADV-S19-07, any root shell with one printf — cannot satisfy by
+/// itself: the durable stamp `/etc/dcentos/xil25_unit_identity` must be an
+/// OPERATOR-SIGNED line (Ed25519 over MAC ‖ "xil" under the fleet
+/// operator key, minted offline by `dcent xil-stamp mint` — the daemon
+/// carries only the PUBLIC half, compile-time-pinned via
+/// DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX like the OTA/manifest keys), it
+/// must be root-owned with an owner-only mode of 0400 or 0600 (ADV-S20-12:
+/// read-only 0400, the stricter convention, is lawful), and its pinned MAC
+/// must match the LIVE primary-interface MAC of the unit running this
+/// daemon. A clone
+/// carries the ORIGINAL's pin and mismatches; a fresh image install has no
+/// stamp; a sibling printing its OWN MAC holds no valid signature (the old
+/// bare-MAC ceremony no longer verifies at all); either way the grandfather
+/// refuses and the unit takes the declared-variant path.
+///
+/// Silent by construction (no logs, no wire bytes — the byte-identical law
+/// for grandfathered and refused units alike) and fail-closed on every
+/// unreadable/absent/degenerate shape, on builds compiled without the
+/// operator public key (a keyless image grandfathers no one), and on any
+/// signature failure (see the pure verifier in
+/// `wave55a_recipe_guard::xil25_unit_identity_stamp_verifies`).
+fn am2_xil_25_unit_identity_matches() -> bool {
+    let stamp_path = crate::wave55a_recipe_guard::XIL_25_UNIT_IDENTITY_STAMP_FILE;
+    let Ok(stamp) = std::fs::read_to_string(stamp_path) else {
+        return false;
+    };
+    // ADV-S19-07 convention-hardening (not enforcement): a non-root-owned
+    // or group/other-readable stamp refuses before the crypto runs — the
+    // mint ceremony writes root:root owner-only 0400/0600, and anything
+    // else is sloppy provisioning or tampering. The stat read is silent
+    // (byte-identical law).
+    match std::fs::metadata(stamp_path) {
+        Ok(metadata) => {
+            use std::os::unix::fs::MetadataExt;
+            if !crate::wave55a_recipe_guard::xil25_unit_identity_stamp_metadata_is_lawful(
+                metadata.uid(),
+                metadata.mode(),
+            ) {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let Some(live_mac) = am2_primary_interface_live_mac() else {
+        return false;
+    };
+    crate::wave55a_recipe_guard::xil25_unit_identity_stamp_verifies(&stamp, &live_mac)
+}
+
+/// The live MAC of the unit's primary interface (`eth0`, else the first
+/// non-`lo` interface under `/sys/class/net` — the same preference the API
+/// surfaces use). Reads are silent and best-effort: any failure reads as
+/// "no live MAC", which fails the unit-identity check closed.
+fn am2_primary_interface_live_mac() -> Option<String> {
+    let interface = if std::path::Path::new("/sys/class/net/eth0").exists() {
+        "eth0".to_string()
+    } else {
+        std::fs::read_dir("/sys/class/net")
+            .ok()?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| name != "lo")
+            .unwrap_or_else(|| "eth0".to_string())
+    };
+    std::fs::read_to_string(format!("/sys/class/net/{interface}/address")).ok()
 }
 
 fn am2_chip_type_hint() -> Option<String> {
@@ -4110,7 +4301,14 @@ fn bring_up_apw121215a_smart_lenient(
                 }
             }
         }
-        let _ = probe_succeeded; // logged above; write-only cold-boot runs either way
+        // LK-03 (round-5 Loki adversarial, 2026-11-05): a write-only transport
+        // cannot prove a peer — only a SUCCEEDED Detect READ can. With no
+        // confirmed peer this is a bare-APW3 (or repurposed-pin) unit: the
+        // cold-boot wake below still emits (bosminer parity + the spoof may
+        // need it; write-only is safe per the EE review), but we do NOT
+        // fabricate a smart PSU — no psu_arc, no 1 Hz heartbeat writing
+        // frames to GPIO 895/896 forever, no false "handshake SUCCEEDED"
+        // telemetry (matches the kernel_i2c branch's clean fallthrough).
 
         //  Patch 4 (2026-05-26): the smart-APW12 lenient (gpio_bitbang)
         // branch was UNCONDITIONALLY calling `cold_boot_sequence_write_only`,
@@ -4170,6 +4368,14 @@ fn bring_up_apw121215a_smart_lenient(
             }
         }
 
+        if !probe_succeeded {
+            info!(
+                "smart-APW12 lenient (gpio_bitbang): NO peer evidence after the full \
+                 probe budget — bare-APW3 posture (LK-03): no PSU object, no heartbeat, \
+                 telemetry reports the rail as declared-not-measured"
+            );
+            return Ok(SmartApw12HandshakeOutcome { psu: None });
+        }
         let psu_arc = Arc::new(Mutex::new(psu));
         let psu_hb = psu_arc.clone();
         let shutdown_hb = shutdown.clone();
@@ -4422,6 +4628,200 @@ fn am2_chain_id_for_pic_addr(pic_addr: u8) -> Option<u8> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// T1/T3/W4 follow-up 1 (competitor-diff 2026-11-01 §4.1): REAL per-chip
+// die-temperature readback for the BM1362 hybrid runtime.
+//
+// GATED, DEFAULT-OFF, READ-ONLY. `DCENT_AM2_BM1362_CHIP_TEMP_READBACK=1`
+// opts in; without it the select! arm below is never constructed and the
+// proven `a lab unit`/`a lab unit` milestone path stays byte-identical (exactly the
+// AT-3 / freq-autotuner gate pattern). Each tick performs ONE bounded
+// owner register conversation (`with_bounded_response_io`) over the chain
+// UART and correlated per-chip reads of the Synopsys die-temp data register
+// 0xB4 via the proven `dcentrald_asic::register_transaction::read_register`
+// machinery (the same correlated-read path the factory-jig PLL1 reclock
+// uses): interleaved NONCES ARE RETAINED by the conversation and re-enter
+// the normal RX path, so no share is consumed by the poll. No PLL, voltage,
+// or work write is ever issued; the BM1362 enable/control register is NOT
+// pinned by held evidence, so no enable write is attempted either
+// (`dcentrald_hal::bm13xx_die_temp` module docs carry the full evidence
+// ledger). Implemented + desk-tested; live validation remains required.
+// ---------------------------------------------------------------------------
+
+/// Opt-in env for the BM1362 die-temp poll (default OFF).
+const AM2_BM1362_CHIP_TEMP_READBACK_ENV: &str = "DCENT_AM2_BM1362_CHIP_TEMP_READBACK";
+/// Poll cadence (seconds); default 15, clamped 5..=300.
+const AM2_BM1362_CHIP_TEMP_INTERVAL_S_ENV: &str = "DCENT_AM2_BM1362_CHIP_TEMP_INTERVAL_S";
+/// Chips read per tick (rotating); default 32, clamped 1..=126.
+const AM2_BM1362_CHIP_TEMP_WINDOW_ENV: &str = "DCENT_AM2_BM1362_CHIP_TEMP_CHIPS_PER_TICK";
+/// Publisher label stamped into the HAL die-temp store.
+const AM2_BM1362_CHIP_TEMP_SOURCE: &str = "am2_hybrid_bm1362_gated_poll";
+
+fn am2_bm1362_chip_temp_readback_enabled() -> bool {
+    am2_env_flag(AM2_BM1362_CHIP_TEMP_READBACK_ENV)
+}
+
+fn am2_bm1362_chip_temp_interval_s() -> u64 {
+    am2_env_u64(AM2_BM1362_CHIP_TEMP_INTERVAL_S_ENV, 15).clamp(5, 300)
+}
+
+fn am2_bm1362_chip_temp_window_chips(chip_count: usize) -> usize {
+    (am2_env_u64(AM2_BM1362_CHIP_TEMP_WINDOW_ENV, 32) as usize).clamp(1, chip_count.max(1))
+}
+
+/// Teardown guard: clears the chain's published die-temp snapshot when the
+/// dispatch loop exits (any break path). Staleness would expire it anyway;
+/// this makes the removal immediate, explicit, and impossible to forget.
+struct DieTempStoreClearOnDrop(u8);
+
+impl Drop for DieTempStoreClearOnDrop {
+    fn drop(&mut self) {
+        dcentrald_hal::bm13xx_die_temp::clear_chain_die_temps(self.0);
+    }
+}
+
+/// Rotating per-chip die-temp poller (pure state + one conversation per
+/// tick; no I/O outside `tick`).
+struct Am2Bm1362DieTempPoller {
+    /// (wire chip address, dense slot index) pairs, enumeration order.
+    targets: Vec<(u8, usize)>,
+    /// Next rotation start into `targets`.
+    rotation: usize,
+    /// Chips read per tick.
+    window: usize,
+    /// Per-chip correlated-read deadline (ms).
+    per_chip_ms: u64,
+    /// Whole-conversation budget (ms).
+    budget_ms: u64,
+    /// Last usable reading per chip + when it was taken.
+    slots: Vec<Option<(f32, Instant)>>,
+    /// Per-slot freshness horizon (sweep time + one interval of slack).
+    slot_ttl: Duration,
+}
+
+impl Am2Bm1362DieTempPoller {
+    fn new(chip_count: usize, address_interval: u8, interval_s: u64, window: usize) -> Self {
+        let targets = (0..chip_count)
+            .filter_map(|index| {
+                let addr = index.checked_mul(address_interval as usize)?;
+                u8::try_from(addr).ok().map(|addr| (addr, index))
+            })
+            .collect();
+        let sweep_ticks = chip_count.div_ceil(window.max(1));
+        Self {
+            targets,
+            rotation: 0,
+            window,
+            per_chip_ms: 40,
+            budget_ms: 400,
+            slots: vec![None; chip_count],
+            // A full sweep takes sweep_ticks * interval_s; allow one extra
+            // interval of slack before a slot reads stale.
+            slot_ttl: Duration::from_secs(sweep_ticks as u64 * interval_s + interval_s),
+        }
+    }
+
+    /// One READ-ONLY tick: a single bounded owner conversation reading the
+    /// rotating window of chips. Nonces seen inside the conversation are
+    /// retained (re-enter the normal RX path on drop). Read failures and
+    /// cleared data-ready flags are skipped, never fabricated. Returns the
+    /// number of chips that produced a usable reading this tick.
+    fn tick(
+        &mut self,
+        serial: &mut SerialChainBackend,
+        shutdown: &CancellationToken,
+    ) -> usize {
+        let Some(spec) =
+            dcentrald_hal::bm13xx_die_temp::die_temp_spec(dcentrald_common::AsicProtocolIdentity::Bm1362)
+        else {
+            return 0;
+        };
+        if self.targets.is_empty() || shutdown.is_cancelled() {
+            return 0;
+        }
+        let rotation = self.rotation % self.targets.len();
+        self.rotation = self.rotation.wrapping_add(self.window);
+        let window: Vec<(u8, usize)> = (0..self.window.min(self.targets.len()))
+            .map(|i| self.targets[(rotation + i) % self.targets.len()])
+            .collect();
+        let budget_ms = self.budget_ms;
+        let per_chip_ms = self.per_chip_ms;
+        let mut readings: Vec<(usize, f32)> = Vec::with_capacity(window.len());
+        let acquisition_started = Instant::now();
+        let deadline = acquisition_started + Duration::from_millis(budget_ms);
+        let conversation = serial.with_bounded_response_io(
+            deadline,
+            &|| shutdown.is_cancelled(),
+            |io| {
+                use dcentrald_asic::register_transaction::{
+                    read_register, RegisterResponseLayout, RegisterTransactionError,
+                };
+                for &(chip_addr, slot_index) in &window {
+                    let sub_deadline = std::cmp::min(
+                        deadline,
+                        Instant::now() + Duration::from_millis(per_chip_ms),
+                    );
+                    match read_register(
+                        io,
+                        RegisterResponseLayout::Body9,
+                        chip_addr,
+                        spec.data_reg,
+                        sub_deadline,
+                    ) {
+                        Ok(reply) => {
+                            // Same decode path as the factory jig: valid =
+                            // bit 31, temp = (u16)value * 0.171342 - 299.5144,
+                            // plus the luxminer 200 C sanity bound (HAL module).
+                            if let Some(temp_c) =
+                                dcentrald_api_types::bm1368_temperature::bm1368_decode_synopsys_temp_c(
+                                    reply.value,
+                                )
+                                .filter(|t| {
+                                    *t < dcentrald_hal::bm13xx_die_temp::DIE_TEMP_PLAUSIBLE_MAX_C
+                                })
+                            {
+                                readings.push((slot_index, temp_c));
+                            }
+                        }
+                        Err(RegisterTransactionError::Deadline) => break,
+                        Err(_) => continue,
+                    }
+                }
+                Ok::<(), dcentrald_hal::HalError>(())
+            },
+        );
+        if let Err(error) = &conversation {
+            // Cancellation mid-conversation is a normal shutdown path; only
+            // budget/transport losses are worth a log line (bounded by the
+            // poll cadence — one line per tick worst case).
+            if !shutdown.is_cancelled() {
+                warn!(
+                    %error,
+                    window_chips = window.len(),
+                    "AM2 BM1362 die-temp poll conversation ended early (read-only; mining unaffected; nonces retained)"
+                );
+            }
+        }
+        let read_count = readings.len();
+        for (slot_index, temp_c) in readings {
+            self.slots[slot_index] = Some((temp_c, acquisition_started));
+        }
+        read_count
+    }
+
+    fn current_temperatures(&self, now: Instant) -> Option<Vec<f32>> {
+        use dcentrald_hal::bm13xx_die_temp::{fresh_die_temperatures, DIE_TEMP_STALE_TIMEOUT};
+        let temperatures: Vec<f32> = fresh_die_temperatures(
+            &self.slots,
+            self.slot_ttl.min(DIE_TEMP_STALE_TIMEOUT),
+            now,
+        )
+        .flatten()
+        .collect();
+        (!temperatures.is_empty()).then_some(temperatures)
+    }
+}
+
 /// AT-3: gated, default-OFF, READ-ONLY quiet-window dsPIC 0x3A measured-rail
 /// read. Best-effort; never blocks mining.
 ///
@@ -4482,12 +4882,8 @@ fn at3_read_measured_rail(i2c: &I2cServiceHandle, addr: u8, fw: Option<u8>) -> O
 ///   2. apply `pin_am2_bm1362_frequency_only()` Ã¢â‚¬â€ the single
 ///      load-bearing transform: `voltage_optimization=false` +
 ///      `dvfs_enabled=false` (HARD) + freq band clamped `[245, 545]`;
-///   3. apply the W1.3 mode-aware target default: if the loaded config
-///      still has the structural `Efficiency` default, resolve it via
-///      `TuneTarget::for_mode(mode)` (Heater/Mining Ã¢â€ â€™ Efficiency,
-///      Hacker Ã¢â€ â€™ Hashrate). An explicit operator `target_mode` (e.g.
-///      `"hashrate"`, `"power"`) is preserved Ã¢â‚¬â€ opting *out* of the
-///      quiet default is the operator's call, never silent.
+///   3. use the mode-aware target resolved by the config loader, which
+///      preserves an explicit target even when it equals the enum default.
 ///
 /// The QUIET HOME PROFILE (`Efficiency`) is the default: a home unit
 /// optimizes the J/TH bill, never the leaderboard, unless the operator
@@ -4512,43 +4908,401 @@ fn build_am2_freq_only_autotuner_config(
     //     mode default so `validate()` (min<=max) stays sane.
     autotune_config.pin_am2_bm1362_frequency_only();
 
-    // (3) W1.3 mode-aware quiet default. Only override the *structural*
-    //     Efficiency default Ã¢â‚¬â€ an explicit operator target_mode is
-    //     preserved (opting out of quiet is explicit, never silent).
-    if matches!(
-        autotune_config.target_mode,
-        dcentrald_autotuner::config::TuneTarget::Efficiency
-    ) {
-        let mode_str = config.mode.active.as_str();
-        let mode_default = dcentrald_autotuner::config::TuneTarget::for_mode(mode_str);
-        if mode_default != autotune_config.target_mode {
+    // (2b) LOKI-L3 (2026-11-05, audit §5 Wave L3) — the chassis-level
+    //      fixed-rail law, mirroring the BHB42803 `voltage_fixed` SKU law
+    //: on a declared
+    //      loki/bare-apw3 chassis the PSU rail is POT-SET — the V of V/F
+    //      is physically fixed, so voltage_search is a NoOp by construction
+    //      (the pin above already hard-disables the axis; this surfaces the
+    //      CHASSIS reason once, and pins it for the fixed-rail fleet).
+    //      Bouncing SetVoltage on this class is harmful-useless: the dsPIC
+    //      setpoint saturates against the ~12.8 V upstream (EE-LOKI-003)
+    //      and the W13.C1/W13.C3 short-circuit precedent is the law.
+    //      Fires only on variant-DECLARED units — variant-unset legacy
+    //      Loki-IN configs keep their byte-identical log shape.
+    if let Some(variant) = config
+        .power
+        .psu_override
+        .as_ref()
+        .and_then(|ovr| ovr.psu_hardware_variant)
+    {
+        if variant.is_fixed_rail() {
             info!(
-                operating_mode = %mode_str,
-                old = ?autotune_config.target_mode,
-                new = ?mode_default,
-                "am2 freq-only autotuner target_mode adjusted by operating-mode default \
-                 (Heater/Mining Ã¢â€ â€™ Efficiency [quiet home], Hacker Ã¢â€ â€™ Hashrate)"
+                psu_hardware_variant = %variant,
+                "LOKI-L3 fixed-rail chassis: voltage_search=NoOp (V/F without V — the PSU \
+                 rail is pot-set; SetVoltage is a courtesy NOP at best and MSSP-corrupting \
+                 at worst per the BHB42803 law)"
             );
-            autotune_config.target_mode = mode_default;
         }
     }
 
     autotune_config
 }
 
+/// Twin-gated per-chip nonce-attribution accumulator for the am2 serial
+/// path (E6 / lane A1, 2026-10-11).
+///
+/// Consumes the decoded `(chip, core, valid/hwerr)` events from
+/// `parse_bm1362_serial_nonce`'s attribution fields and keeps:
+///   * per-chip valid-nonce counts (dense index bins),
+///   * per-chip HW-error counts (full-header validation failures and other
+///     per-chip error classifications),
+///   * a per-chip EWMA of the HW-error rate via the shared
+///     [`HwErrTracker`] (the exact observable the autotuner's TABS binary
+///     search consumes — AUTOTUNER_DEEP_RESEARCH §4.2),
+///   * out-of-range / unattributed counters for frames whose chip field
+///     does not survive the `chip_index < chip_count` guard (E6 §4.4: such
+///     frames count as HW-error/misframe at the CHAIN level, never as a
+///     chip sample).
+///
+/// Boundary discipline (A1 → A2, 2026-10-11): the per-window counters are
+/// now CONSUMED by the tuner snapshot (`take_snapshot` drains this view into
+/// `ChipStatsSnapshot::attribution`, feeding chip health, the chain
+/// field-corruption guard, and telemetry export — observability only). They
+/// are still NOT a tuning decision input: the freq-only tuner keeps
+/// consuming the chain-aggregate synthetic slot, and no V/f actuation reads
+/// attribution. All chain-level accounting is additive: the aggregate
+/// counters keep their proven increments unchanged; a garbage chip field can
+/// only land in `out_of_range` / `unattributed`, never in a wrong chip's
+/// bins.
+#[derive(Debug)]
+struct Am2SerialAttribution {
+    /// Address interval the decode divides by — the RUNTIME interval the
+    /// chain was enumerated with (`bm1397plus_addr_interval(chip_count)`:
+    /// `floor(256/N)`), NOT a fixed constant. Non-126 FPGA populations
+    /// (28..110 chips on XIL) enumerate with strides other than 2, so the
+    /// division must thread the live geometry (A2 boundary item: runtime
+    /// interval threading for non-126 FPGA populations).
+    addr_interval: u8,
+    /// Live enumerated chip count for this AC cycle (0 = attribution not
+    /// configured; everything records as `unattributed` — fail safe).
+    chip_count: u8,
+    /// Per-chip valid nonces (dense index bins).
+    nonces: Vec<u64>,
+    /// Per-chip HW errors (dense index bins).
+    hw_errors: Vec<u64>,
+    /// Per-chip HW-error-rate EWMA (shared with the FPGA path's step-up gate).
+    hw_err_ewma: HwErrTracker,
+    /// Decoded job-response frames whose decoded chip index >= chip_count
+    /// (garbage/misframed nonce fields) — chain-level HW-error signal only.
+    out_of_range: u64,
+    /// Events that could not be attributed at all (attribution not
+    /// configured, non-decodable frame, non-job-response).
+    unattributed: u64,
+}
+
+impl Default for Am2SerialAttribution {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Am2SerialAttribution {
+    fn new(chip_count: u8) -> Self {
+        let addr_interval = runtime_addr_interval_for(chip_count);
+        Self {
+            addr_interval,
+            chip_count,
+            nonces: vec![0; chip_count as usize],
+            hw_errors: vec![0; chip_count as usize],
+            hw_err_ewma: HwErrTracker::new(),
+            out_of_range: 0,
+            unattributed: 0,
+        }
+    }
+
+    /// (Re)configure after chain enumeration publishes the live chip count.
+    /// The decode interval follows the live geometry (same SSOT the serial
+    /// `SET_ADDRESS` ladder enumerated with — see `bm1362_per_chip_fast_init`).
+    fn configure(&mut self, chip_count: u8) {
+        if chip_count != self.chip_count {
+            *self = Self::new(chip_count);
+        }
+    }
+
+    fn configured(&self) -> bool {
+        self.chip_count > 0
+    }
+
+    /// Live enumerated chip count the view is bound to (0 = unconfigured).
+    fn chip_count(&self) -> u8 {
+        self.chip_count
+    }
+
+    /// Runtime address interval dense indexes are divided by.
+    fn addr_interval(&self) -> u8 {
+        self.addr_interval
+    }
+
+    /// Attribute one decoded job-response frame. `chip_addr` is the RAW
+    /// 8-bit address field from `parse_bm1362_serial_nonce` (bits [24:17]
+    /// of the BE attribution word); the dense index is derived HERE under
+    /// the runtime interval so a non-126 population decodes with the stride
+    /// it was enumerated with (A2: runtime interval threading). The
+    /// `chip_index < chip_count` guard (E6 §4.4) is enforced HERE so no
+    /// caller can bin a garbage field. Returns the bin the event landed in
+    /// (diagnostics).
+    fn record_decoded(&mut self, chip_addr: u8, big_core: u8, valid: bool) -> AttributionBin {
+        let _ = big_core; // reserved: per-core histogram is A2 tuner input
+        if !self.configured() {
+            self.unattributed = self.unattributed.saturating_add(1);
+            return AttributionBin::Unattributed;
+        }
+        let chip_index = chip_addr / self.addr_interval.max(1);
+        if (chip_index as usize) < self.nonces.len() {
+            if valid {
+                self.nonces[chip_index as usize] =
+                    self.nonces[chip_index as usize].saturating_add(1);
+            } else {
+                self.hw_errors[chip_index as usize] =
+                    self.hw_errors[chip_index as usize].saturating_add(1);
+            }
+            self.hw_err_ewma.record(chip_index, !valid);
+            AttributionBin::Chip(chip_index)
+        } else {
+            self.out_of_range = self.out_of_range.saturating_add(1);
+            AttributionBin::OutOfRange
+        }
+    }
+
+    /// A full-length frame that failed to parse carries no decodable chip
+    /// field at all — never a chip sample.
+    fn record_undecodable(&mut self) {
+        self.unattributed = self.unattributed.saturating_add(1);
+    }
+
+    /// Per-chip valid-nonce counts (dense index order). Exposed for the
+    /// tuner snapshot (A2); NOT consumed by any tuning decision.
+    fn per_chip_nonces(&self) -> &[u64] {
+        &self.nonces
+    }
+
+    /// Per-chip HW-error counts (dense index order). Exposed for the tuner
+    /// snapshot (A2); NOT consumed by any tuning decision.
+    fn per_chip_hw_errors(&self) -> &[u64] {
+        &self.hw_errors
+    }
+
+    /// The per-chip HW-error-rate EWMA (shared `HwErrTracker`).
+    fn hw_err_ewma(&self) -> &HwErrTracker {
+        &self.hw_err_ewma
+    }
+
+    fn out_of_range_count(&self) -> u64 {
+        self.out_of_range
+    }
+
+    fn unattributed_count(&self) -> u64 {
+        self.unattributed
+    }
+
+    /// Drain the per-window counters, returning them as the tuner snapshot's
+    /// attribution view (A2: per-chip attribution VISIBLE in snapshot
+    /// output). The EWMA tracker is continuous state and is NOT drained.
+    /// Window semantics match `Am2SerialChainStats::take_snapshot`: the
+    /// caller drains exactly when it drains the chain aggregates.
+    fn take_window(&mut self) -> dcentrald_autotuner::ChainAttributionView {
+        let view = dcentrald_autotuner::ChainAttributionView {
+            addr_interval: self.addr_interval,
+            chip_count: self.chip_count,
+            chip_nonces: std::mem::take(&mut self.nonces),
+            chip_hw_errors: std::mem::take(&mut self.hw_errors),
+            out_of_range: self.out_of_range,
+            unattributed: self.unattributed,
+        };
+        // Re-bind the drained vecs to the same geometry.
+        self.nonces = vec![0; self.chip_count as usize];
+        self.hw_errors = vec![0; self.chip_count as usize];
+        self.out_of_range = 0;
+        self.unattributed = 0;
+        view
+    }
+}
+
+/// Runtime address interval for a live chip count — the SAME SSOT the serial
+/// enumeration ladder uses (`bm1397plus_addr_interval`, `floor(256/N)`), so
+/// the attribution decode divides by exactly the stride the chain's
+/// `SET_ADDRESS` walk assigned. Chip count 0 keeps the 126-nominal constant
+/// (attribution is unconfigured then; everything records unattributed).
+fn runtime_addr_interval_for(chip_count: u8) -> u8 {
+    if chip_count == 0 {
+        BM1362_SERIAL_ADDR_INTERVAL
+    } else {
+        bm1397plus_addr_interval(chip_count)
+    }
+}
+
+/// Resolve the exact per-chain BM1362 chip count for an admitted AM2 hybrid
+/// variant.
+///
+/// - `S19jPro` (`am2-s19j`) defaults to 126 chips/chain and preserves explicit
+///   `mining.serial_chip_count` lab overrides.
+/// - `S19jClassic` (`am2-s19j-classic`, BHB42701) is pinned to exact 108
+///   chips/chain (36 voltage domains × 3 chips, address interval 2). Any
+///   configured override other than 108 fails closed so S19j Pro 126-chip
+///   configs can never silently run on a BHB42701 classic hashboard.
+fn resolve_s19j_hybrid_chip_count(
+    variant: crate::s19j_hybrid_admission::S19jHybridVariant,
+    configured_serial_chip_count: Option<u8>,
+) -> Result<u8> {
+    let default_chips = variant.default_chips_per_chain();
+    match (variant, configured_serial_chip_count) {
+        (crate::s19j_hybrid_admission::S19jHybridVariant::S19jClassic, None) => Ok(default_chips),
+        (crate::s19j_hybrid_admission::S19jHybridVariant::S19jClassic, Some(108)) => Ok(108),
+        (crate::s19j_hybrid_admission::S19jHybridVariant::S19jClassic, Some(other)) => {
+            anyhow::bail!(
+                "am2-s19j-classic (BHB42701) requires exact serial_chip_count=108 (3x108 BM1362, interval 2); refusing configured serial_chip_count={other}"
+            )
+        }
+        (crate::s19j_hybrid_admission::S19jHybridVariant::S19jPro, Some(0)) => {
+            anyhow::bail!("am2-s19j requires non-zero serial_chip_count")
+        }
+        (crate::s19j_hybrid_admission::S19jHybridVariant::S19jPro, Some(n)) => Ok(n),
+        (crate::s19j_hybrid_admission::S19jHybridVariant::S19jPro, None) => Ok(default_chips),
+    }
+}
+
+/// Deterministic BM1362 SET_ADDRESS wire-address ladder for an admitted AM2
+/// hybrid variant (`0, interval, 2*interval, ...`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn bm1362_expected_address_ladder(
+    variant: crate::s19j_hybrid_admission::S19jHybridVariant,
+) -> Vec<u8> {
+    let count = variant.default_chips_per_chain();
+    let interval = runtime_addr_interval_for(count);
+    (0..count).map(|idx| idx.wrapping_mul(interval)).collect()
+}
+
+/// Where one decoded frame's attribution event landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttributionBin {
+    /// In-range dense chip index (valid or hw-error sample at that chip).
+    Chip(u8),
+    /// Decoded but `chip_index >= chip_count` — chain-level signal only.
+    OutOfRange,
+    /// Not attributable (unconfigured decode / undecodable frame).
+    Unattributed,
+}
+
 /// Chain-level nonce/error accumulator for the am2 serial-dispatch path.
 ///
-/// The 11-byte BM1362 serial nonce frame carries `small_core` + `job_id`
-/// but **no chip address** (`parse_bm1362_serial_nonce` /
-/// `Bm1362SerialNonce` Ã¢â‚¬â€ there is no chip field on the wire). True
-/// per-chip TABS attribution is therefore impossible on the serial path
-/// the way it is on the FPGA path. The conservative, correct choice for
-/// a home unit is **chain-level** frequency-only tuning: one synthetic
-/// chain whose single "chip" slot aggregates every enumerated chip's
-/// nonces, and a broadcast PLL applied to all chips at once (exactly the
-/// init's proven `send_write_reg_broadcast_bm1397plus(0x08, Ã¢â‚¬Â¦)`
-/// primitive). The autotuner walks the single chain frequency down
-/// toward the J/TH minimum under `Efficiency`.
+/// Per-chip attribution posture (E6, 2026-10-11 — supersedes the old "True
+/// per-chip TABS attribution is therefore impossible on the serial path"
+/// claim, which was true only about an EXPLICIT response-field carrier): the
+/// 11-byte BM1362 serial nonce frame carries no chip-address field, but the
+/// S19-generation nonce-space division law embeds the identity in the nonce
+/// bits themselves — `N = BE(nonce)`, `chip = (N >> 17) & 0xFF / stride`,
+/// `core = N >> 25` (`parse_bm1362_serial_nonce` now decodes these;
+///
+/// §4.4). The attribution channel EXISTS and is twin-validated (emu-twin
+/// lane-true capture); this struct keeps **chain-aggregate** frequency-only
+/// tuning as the live tuning input (one
+/// synthetic chain slot aggregating every chip's nonces, broadcast PLL via
+/// the proven `send_write_reg_broadcast_bm1397plus(0x08, …)` primitive)
+/// while [`Am2SerialAttribution`] feeds the per-chip view INTO the tuner
+/// snapshot (A2, 2026-10-11: drained to `ChipStatsSnapshot::attribution`
+/// for health/guard/telemetry observability — still no tuning decision
+/// consumes it).
+/// Maximum monotonic age for a measured PMBus power sample before it expires
+/// and withdraws from `ChipStatsSnapshot::psu_power_w` (A01/EA-06).
+pub const PMBUS_POWER_SAMPLE_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// Measured-only power provenance for `s19j_hybrid_mining` power feedback.
+/// Modeled/V²f estimates are deliberately excluded from this enum so they can
+/// never be assigned to `ChipStatsSnapshot::psu_power_w`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSampleSource {
+    Pmbus,
+    ExternalMeter,
+}
+
+/// Measured PSU electrical and thermal telemetry attached to a [`PowerSample`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsuPowerStats {
+    pub vin_v: Option<f64>,
+    pub vout_v: Option<f64>,
+    pub iin_a: Option<f64>,
+    pub iout_a: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub fault_flags: Option<u16>,
+}
+
+/// Typed measured power sample produced from PMBus or external meter telemetry.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerSample {
+    pub watts: f64,
+    pub source: PowerSampleSource,
+    pub monotonic_ts: Instant,
+    pub generation: u64,
+    pub psu_stats: Option<PsuPowerStats>,
+}
+
+#[allow(dead_code)]
+impl PowerSample {
+    /// Extract a strictly measured [`PowerSample`] from a read-only
+    /// [`dcentrald_hal::pmbus::PmbusTelemetry`] snapshot. Returns `None` when
+    /// no finite positive PMBus power measurement (`pout_w`, `pin_w`, or
+    /// measured `vout_v * iout_a`) is present.
+    pub fn from_pmbus_telemetry(
+        telemetry: &dcentrald_hal::pmbus::PmbusTelemetry,
+        generation: u64,
+        monotonic_ts: Instant,
+    ) -> Option<Self> {
+        let vin_v = telemetry.vin_v.known().copied().filter(|v| v.is_finite() && *v >= 0.0);
+        let vout_v = telemetry.vout_v.known().copied().filter(|v| v.is_finite() && *v >= 0.0);
+        let iin_a = telemetry.iin_a.known().copied().filter(|v| v.is_finite() && *v >= 0.0);
+        let iout_a = telemetry.iout_a.known().copied().filter(|v| v.is_finite() && *v >= 0.0);
+        let temp_c = telemetry.temperature_c.known().copied().filter(|v| v.is_finite());
+        let fault_flags = telemetry.status.known().map(|s| s.raw);
+
+        let watts = telemetry
+            .pout_w
+            .known()
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .or_else(|| {
+                telemetry
+                    .pin_w
+                    .known()
+                    .copied()
+                    .filter(|w| w.is_finite() && *w > 0.0)
+            })
+            .or_else(|| match (vout_v, iout_a) {
+                (Some(v), Some(i)) => {
+                    let product = v * i;
+                    (product.is_finite() && product > 0.0).then_some(product)
+                }
+                _ => None,
+            })?;
+
+        Some(Self {
+            watts,
+            source: PowerSampleSource::Pmbus,
+            monotonic_ts,
+            generation,
+            psu_stats: Some(PsuPowerStats {
+                vin_v,
+                vout_v,
+                iin_a,
+                iout_a,
+                temp_c,
+                fault_flags,
+            }),
+        })
+    }
+
+    /// True iff this sample carries a finite positive watt reading within
+    /// `max_age` of `now`.
+    pub fn is_fresh(&self, now: Instant, max_age: Duration) -> bool {
+        self.watts.is_finite()
+            && self.watts > 0.0
+            && now.saturating_duration_since(self.monotonic_ts) <= max_age
+    }
+}
+
 struct Am2SerialChainStats {
     chain_id: u8,
     /// Aggregate valid nonces this window.
@@ -4558,10 +5312,18 @@ struct Am2SerialChainStats {
     window_start: Instant,
     epoch: u64,
     /// Last board/die temperature handed in (best-effort; the thermal
-    /// supervisor remains the safety authority Ã¢â‚¬â€ this is informational
+    /// supervisor remains the safety authority Ã¢â‚¬â€ this is informational
     /// for the tuner's thermal refinement only).
     last_temp_c: Option<f32>,
     current_difficulty: u32,
+    /// Latest measured PMBus / external-meter power sample (strictly measured;
+    /// never populated from V²f models). Automatically expires after
+    /// `PMBUS_POWER_SAMPLE_MAX_AGE`.
+    last_power_sample: Option<PowerSample>,
+    /// Twin-gated per-chip attribution accumulator (E6 / A1). Additive only:
+    /// `take_snapshot` still emits the chain-aggregate synthetic single-chip
+    /// view the freq-only tuner consumes today.
+    attribution: Am2SerialAttribution,
 }
 
 impl Am2SerialChainStats {
@@ -4574,7 +5336,62 @@ impl Am2SerialChainStats {
             epoch: 0,
             last_temp_c: None,
             current_difficulty: 256,
+            last_power_sample: None,
+            attribution: Am2SerialAttribution::default(),
         }
+    }
+
+    /// Publish a real PMBus telemetry snapshot into this chain's measured power
+    /// producer slot. Returns `true` when a finite positive watt measurement
+    /// was accepted; unknown/unmeasured snapshots leave the slot unpopulated.
+    #[allow(dead_code)]
+    fn record_pmbus_telemetry(
+        &mut self,
+        telemetry: &dcentrald_hal::pmbus::PmbusTelemetry,
+        generation: u64,
+        observed_at: Instant,
+    ) -> bool {
+        if let Some(sample) = PowerSample::from_pmbus_telemetry(telemetry, generation, observed_at) {
+            self.last_power_sample = Some(sample);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn fresh_measured_power_w(&self, now: Instant) -> Option<f64> {
+        self.last_power_sample
+            .as_ref()
+            .filter(|sample| sample.is_fresh(now, PMBUS_POWER_SAMPLE_MAX_AGE))
+            .map(|sample| sample.watts)
+    }
+
+    #[allow(dead_code)]
+    fn fresh_power_sample(&self, now: Instant) -> Option<PowerSample> {
+        self.last_power_sample
+            .filter(|sample| sample.is_fresh(now, PMBUS_POWER_SAMPLE_MAX_AGE))
+    }
+
+    /// (Re)bind the per-chip attribution view to the LIVE enumerated chip
+    /// count (28..110 on XIL, 126 nominal). Zero keeps attribution
+    /// unconfigured (all events `unattributed`) — fail safe.
+    fn configure_attribution(&mut self, chip_count: u8) {
+        self.attribution.configure(chip_count);
+    }
+
+    /// Record one decoded job-response frame's attribution event (E6 §4.4
+    /// guard + runtime-interval division enforced inside). Additive: chain
+    /// aggregates are fed by the proven `record_nonce`/`record_error` calls,
+    /// unchanged. Takes the RAW chip address field; the dense index is
+    /// derived under the configured runtime interval.
+    fn record_attributed(&mut self, chip_addr: u8, big_core: u8, valid: bool) {
+        self.attribution.record_decoded(chip_addr, big_core, valid);
+    }
+
+    /// Record a full-length frame that failed BM1362 parse (no decodable
+    /// chip field). Pair with the proven `record_error()` call.
+    fn record_unparsed_frame(&mut self) {
+        self.attribution.record_undecodable();
     }
 
     #[inline]
@@ -4594,19 +5411,51 @@ impl Am2SerialChainStats {
         }
     }
 
+    /// Read-only view of the per-chip attribution accumulator (E6/A1).
+    fn attribution_ref(&self) -> &Am2SerialAttribution {
+        &self.attribution
+    }
+
     /// Produce a single-synthetic-chain snapshot and reset the window.
-    /// `chip_count` is the LIVE enumerated chip count for this AC cycle
-    /// (28..110 on XIL) so the autotuner's expected-NPS math
-    /// (`expected_nps_for_chip` Ãƒâ€” chip_count, 894 nonce-attribution
-    /// slots per BM1362 chip Ã¢â‚¬â€ W6.8) scales with the real chain.
-    fn take_snapshot(&mut self, chip_count: u8) -> dcentrald_autotuner::ChipStatsSnapshot {
+    ///
+    /// A2 (2026-10-11): when the per-chip attribution view is configured,
+    /// its per-window counters are drained INTO the snapshot
+    /// (`ChipStatsSnapshot::attribution`) — per-chip/per-domain attribution
+    /// is now VISIBLE in the tuner snapshot stream (consumed by chip health,
+    /// the chain field-corruption guard, and telemetry export). The
+    /// freq-only tuning input above stays the chain-aggregate synthetic
+    /// slot: attribution observability changes no tuning decision and no
+    /// V/f actuation posture.
+    ///
+    /// T2 (competitor-diff 2026-11-01) — thermal channel honesty: this path
+    /// has exactly ONE board-sensor temperature (`last_temp_c`, dsPIC LM75
+    /// or XADC SoC die via `select_am2_thermal_sample`), and previously
+    /// cloned it to every chip as `chip_temps_c` — a fabricated flat
+    /// per-chip vector mislabelled as measured chip temperatures. The
+    /// board value is published ONLY through `board_temp_c` (its honest
+    /// channel). T1/W4 follow-up 1 (2026-11-01): `chip_temps_c` may now
+    /// carry the REAL per-chip die feed — exclusively measured
+    /// register-0xB4 decodes from the gated die-temp poll. Each reading is
+    /// checked at snapshot time, between sweeps as well as immediately after one.
+    /// The live enumerated chip count is carried by
+    /// `ChainTuneInfo.chip_count` and the attribution view, not by a
+    /// temperature vector length.
+    fn take_snapshot(
+        &mut self,
+        chip_temperatures: Option<&Am2Bm1362DieTempPoller>,
+    ) -> dcentrald_autotuner::ChipStatsSnapshot {
         let now = Instant::now();
         let window_duration_s = now.duration_since(self.window_start).as_secs_f64();
         self.epoch = self.epoch.saturating_add(1);
+        let attribution = if self.attribution.configured() {
+            Some(self.attribution.take_window())
+        } else {
+            None
+        };
         let snapshot = dcentrald_autotuner::ChipStatsSnapshot {
             chain_id: self.chain_id,
             measurement_epoch: self.epoch,
-            // Single synthetic "chip" slot aggregating the whole chain.
+            // Single synthetic “chip” slot aggregating the whole chain.
             // The autotuner treats this chain as one frequency domain;
             // chip_count is carried via the ChainTuneInfo so the
             // expected-NPS prediction still scales 28..126.
@@ -4619,10 +5468,9 @@ impl Am2SerialChainStats {
             chip_timeouts: Some(vec![0]),
             chip_duplicates: Some(vec![0]),
             current_difficulty: self.current_difficulty,
-            chip_temps_c: self
-                .last_temp_c
-                .map(|t| vec![t; chip_count.max(1) as usize]),
-            psu_power_w: None,
+            chip_temps_c: chip_temperatures.and_then(|poller| poller.current_temperatures(now)),
+            psu_power_w: self.fresh_measured_power_w(now),
+            attribution,
         };
         self.nonces = 0;
         self.errors = 0;
@@ -4658,6 +5506,21 @@ struct Am2SerialChainState {
     /// Diagnostic chain index (0 = primary, 1 = second). Carried into logs +
     /// the per-chain freq-only autotuner snapshot chain_id.
     chain_id: u8,
+    /// PHYSICAL AM2 hashboard slot (0..=3) this chain's UART belongs to —
+    /// the §9.6 chain tag (E15 §9.6; `am2_chain_id_for_pic_addr` /
+    /// `am2_chain_plan::Am2ChainContext::am2_slot`). `None` until
+    /// [`Self::bind_chain_slot`] binds it (legacy/unbound chains dispatch the
+    /// historical all-zero starting nonce and skip the tag cross-check —
+    /// the proven single-chain behavior, byte-identical).
+    chain_slot: Option<u8>,
+    /// §9.6 chain-tag accounting ledger (decode nibble vs dispatching slot).
+    /// Only consulted while `chain_slot` is bound; mismatch/out-of-range are
+    /// HW-error-class accounting events and NEVER share gates.
+    chain_tag_ledger: dcentrald_common::chain_nonce_space::ChainTagLedger,
+    /// One-shot `warn!` latch for the first chain-tag mismatch (counters keep
+    /// accruing silently after; avoids per-nonce log spam if live silicon
+    /// does not honor the tagged starting nonce).
+    chain_tag_mismatch_logged: bool,
     work_builder: dcentrald_stratum::share_pipeline::WorkBuilder,
     current_job: Option<dcentrald_stratum::types::JobTemplate>,
     /// P1-1 pure SerialWorkBookkeeping façade (history + job-id + SeenShareSet).
@@ -4666,10 +5529,16 @@ struct Am2SerialChainState {
     bookkeeping: SerialWorkBookkeeping<WorkEntry>,
     /// RX byte carry buffer for frame resync across reads.
     carry: Vec<u8>,
+    /// E6/A1 twin-gated per-chip attribution accumulator. Unconfigured
+    /// (chip_count = 0) until `configure_attribution` binds the LIVE
+    /// enumerated count — every event then records as `unattributed`
+    /// (fail safe). Exposed for later tuner consumption; NOT wired into
+    /// any tuning decision (A2 boundary).
+    attribution: Am2SerialAttribution,
     total_work: u64,
     total_nonces: u64,
     /// AT-DASH: distinct (job_id,nonce,vbits) reports that survived dedup.
-    /// `total_nonces - unique_nonces` is this chain's duplicate spam Ã¢â‚¬â€ the
+    /// `total_nonces - unique_nonces` is this chain's duplicate spam Ã¢â€ the
     /// per-chain diagnostic for the ~400x hashrate gap.
     unique_nonces: u64,
     /// AT-DASH: full-length frames that failed BM1362 nonce parse (HW errors).
@@ -4693,10 +5562,14 @@ impl Am2SerialChainState {
     fn new(chain_id: u8) -> Self {
         Self {
             chain_id,
+            chain_slot: None,
+            chain_tag_ledger: dcentrald_common::chain_nonce_space::ChainTagLedger::default(),
+            chain_tag_mismatch_logged: false,
             work_builder: dcentrald_stratum::share_pipeline::WorkBuilder::new(),
             current_job: None,
             bookkeeping: SerialWorkBookkeeping::hybrid_defaults(),
             carry: Vec::with_capacity(256),
+            attribution: Am2SerialAttribution::default(),
             total_work: 0,
             total_nonces: 0,
             unique_nonces: 0,
@@ -4706,6 +5579,56 @@ impl Am2SerialChainState {
             hr_nonces: 0,
             first_work_at: None,
         }
+    }
+
+    /// Bind this chain to its PHYSICAL hashboard slot (0..=3) — the §9.6
+    /// producer-side activation:
+    ///
+    /// * work frames built by [`Self::next_work_frame`] then carry the slot's
+    ///   chain tag in the starting nonce (E15 §9.6;
+    ///   `dcentrald_common::chain_nonce_space`), and
+    /// * every parsed job-response nonce's nibble is cross-checked against
+    ///   the slot in [`Self::ingest_rx`] (mismatch = HW-error-class
+    ///   accounting event, never a share gate).
+    ///
+    /// Slots >= 4 (impossible chains, the stock `runtime_chain[4]` bound)
+    /// leave the chain UNBOUND — the historical all-zero starting nonce and
+    /// no cross-check — so a bogus slot degrades to the proven behavior
+    /// instead of mislabeling the nonce space.
+    fn bind_chain_slot(&mut self, slot: u8) {
+        if usize::from(slot)
+            < dcentrald_common::chain_nonce_space::RUNTIME_CHAIN_SLOTS
+        {
+            self.chain_slot = Some(slot);
+        } else {
+            //  observability: the refusal itself is a ledger
+            // decision (degraded to the untagged proven path) — booked.
+            self.chain_tag_ledger.note_refused(
+                dcentrald_common::chain_nonce_space::ChainTagProducerPath::Am2DualChain,
+            );
+            warn!(
+                chain = self.chain_id,
+                slot,
+                "refusing to bind impossible chain slot (>= 4): chain stays on the untagged proven path"
+            );
+        }
+    }
+
+    /// Read-only view of the §9.6 chain-tag accounting ledger.
+    fn chain_tag_ledger(&self) -> &dcentrald_common::chain_nonce_space::ChainTagLedger {
+        &self.chain_tag_ledger
+    }
+
+    /// E6/A1: bind the per-chip attribution view to the LIVE enumerated chip
+    /// count for this chain (0 = keep unconfigured / fail safe).
+    fn configure_attribution(&mut self, chip_count: u8) {
+        self.attribution.configure(chip_count);
+    }
+
+    /// Read-only view of the per-chip attribution accumulator (E6/A1;
+    /// exposed for later tuner consumption — the A2 boundary).
+    fn attribution(&self) -> &Am2SerialAttribution {
+        &self.attribution
     }
 
     /// Apply an incoming pool job. Mirrors the proven loop's `job_rx` arm:
@@ -4741,12 +5664,44 @@ impl Am2SerialChainState {
             }
         };
         let asic_job_id = self.bookkeeping.job_ids.current();
-        let frame = build_am2_serial_work_frame(&work, asic_job_id);
+        // §9.6 producer side: dispatch this chain's nonce space with its
+        // hashboard slot in the starting-nonce tag nibble so a returned
+        // nonce decodes back to this chain (E15 §9.6). Slot 0 (and the
+        // unbound legacy form) degenerate to the historical all-zero fill —
+        // byte-identical to the proven accepted-share path.
+        let chain_slot = self.chain_slot.unwrap_or(0);
+        let frame = match build_am2_serial_work_frame_for_chain(&work, asic_job_id, chain_slot) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // Fail-closed build (impossible slot) — same posture as the
+                // work-domain error above: pause this chain, keep the loop.
+                //  observability: the refusal is booked as a ledger
+                // decision (this arm is unreachable while `bind_chain_slot`
+                // refuses impossible slots; defense in depth).
+                self.chain_tag_ledger.note_refused(
+                    dcentrald_common::chain_nonce_space::ChainTagProducerPath::Am2DualChain,
+                );
+                warn!(%error, chain = self.chain_id, chain_slot, "AM2 serial work frame build refused (chain-tag law); pausing this chain");
+                self.current_job = None;
+                return None;
+            }
+        };
+        //  observability: the §9.6 producer decision on the AM2
+        // dual-chain path — this frame's starting nonce carries `chain_slot`'s
+        // tag (slot 0 — bound or unbound — is the degenerate all-zero fill,
+        // booked in BOTH counters by the ledger). A LEDGER DECISION, never a
+        // share verdict.
+        self.chain_tag_ledger.note_retag(
+            dcentrald_common::chain_nonce_space::ChainTagProducerPath::Am2DualChain,
+            dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1362,
+            chain_slot,
+        );
         let slot = am2_serial_echoed_job_id(asic_job_id);
         self.bookkeeping.history.push(
             slot,
             WorkEntry {
                 work_generation: work.work_generation,
+                pool_target_difficulty: work.pool_target_difficulty,
                 job_id: work.job_id.clone(),
                 extranonce2: work.extranonce2.clone(),
                 ntime: work.ntime,
@@ -4811,10 +5766,55 @@ impl Am2SerialChainState {
             let Some(nr) = parse_bm1362_serial_nonce(&frame) else {
                 self.crc_errors = self.crc_errors.saturating_add(1);
                 *errors_out = errors_out.saturating_add(1);
+                // E6/A1: no decodable chip field — never a chip sample.
+                self.attribution.record_undecodable();
                 continue;
             };
             if nr.flags & 0x80 == 0 {
                 continue; // not a job-response frame
+            }
+            // §9.6 chain-tag accounting (E15 §9.6): every job-response
+            // nonce's nibble names its SOURCE CHAIN — cross-check it against
+            // the slot this chain's work was dispatched to. Mismatch /
+            // impossible-chain are HW-error-class accounting events (the
+            // stock `"chain = %d"` error-bin and ring-filter paths); they
+            // feed the caller's error signal but NEVER gate the share —
+            // full-header validation below stays the sole gate.
+            if let Some(dispatching) = self.chain_slot {
+                use dcentrald_common::chain_nonce_space::ChainTagCheck;
+                match self.chain_tag_ledger.check(nr.attribution_word(), dispatching) {
+                    ChainTagCheck::Match { .. } => {}
+                    ChainTagCheck::Mismatch { decoded, dispatching: expected } => {
+                        *errors_out = errors_out.saturating_add(1);
+                        if self.chain_tag_mismatch_logged {
+                            debug!(
+                                chain = self.chain_id,
+                                decoded_chain = decoded,
+                                dispatching_chain = expected,
+                                nonce = format_args!("0x{:08X}", nr.nonce),
+                                "§9.6 chain-tag mismatch (counted; share validation unaffected)"
+                            );
+                        } else {
+                            self.chain_tag_mismatch_logged = true;
+                            warn!(
+                                chain = self.chain_id,
+                                decoded_chain = decoded,
+                                dispatching_chain = expected,
+                                nonce = format_args!("0x{:08X}", nr.nonce),
+                                "§9.6 chain-tag mismatch: nonce nibble names another chain (HW-error-class accounting; share validation unaffected; further mismatches at debug)"
+                            );
+                        }
+                    }
+                    ChainTagCheck::OutOfRange { decoded } => {
+                        *errors_out = errors_out.saturating_add(1);
+                        debug!(
+                            chain = self.chain_id,
+                            decoded_chain = decoded,
+                            nonce = format_args!("0x{:08X}", nr.nonce),
+                            "§9.6 chain-tag impossible chain (nibble >= 4; stock error bin)"
+                        );
+                    }
+                }
             }
             let (_, vbits_delta) = am2_hybrid_reconstruct_rolled_version(0, nr.version_bits_raw);
             self.total_nonces += 1;
@@ -4857,8 +5857,13 @@ impl Am2SerialChainState {
                 })
             {
                 self.shares_submitted += 1;
+                // E6/A1 per-chip attribution: validated dedup-survivor is a
+                // per-chip valid-nonce sample at the decoded (chip, core).
+                self.attribution
+                    .record_decoded(nr.chip_addr, nr.big_core, true);
                 let share = dcentrald_stratum::types::ValidShare {
                     work_generation: entry.work_generation,
+                    pool_target_difficulty: entry.pool_target_difficulty,
                     worker_name: worker_name.to_string(),
                     job_id: entry.job_id.clone(),
                     extranonce2: entry.extranonce2.clone(),
@@ -4875,6 +5880,12 @@ impl Am2SerialChainState {
                     share,
                     nonce: nr.nonce,
                 });
+            } else {
+                // E6/A1 per-chip attribution: validated against NO history
+                // entry — the per-chip HW-error signal at the decoded chip
+                // (guard `chip_index < chip_count` inside `record_decoded`).
+                self.attribution
+                    .record_decoded(nr.chip_addr, nr.big_core, false);
             }
         }
         out
@@ -4889,9 +5900,33 @@ impl Am2SerialChainState {
 /// (`am2_freq_only_clamp_applied_mhz`) so the PLL register word always
 /// comes from the live-proven `BM1362_PLL_TABLE`.
 ///
-/// This is a chain-wide broadcast (no per-chip addressing) Ã¢â‚¬â€ correct for
-/// the serial path where nonce frames carry no chip address. NEVER
-/// writes voltage. Returns the actually-applied frequency for the ack.
+/// This is a chain-wide broadcast (no per-chip addressing) — correct for the
+/// freq-only tuner this wave: per-chip attribution EXISTS via the E6 §4.4
+/// nonce-division channel (`Am2SerialAttribution`), but per-chip frequency
+/// decisions stay unwired until the twin validation is adjudicated (A2).
+/// NEVER writes voltage. Returns the actually-applied frequency for the ack.
+/// WP-38: reconcile multiple per-chip frequency suggestions on the broadcast-PLL
+/// AM2/BM1362 serial path into a single conservative chain-wide PLL target.
+///
+/// Because the AM2 serial wire broadcasts one PLL word to the entire chain, a
+/// later chip request must NEVER raise the broadcast frequency above an earlier
+/// conservative chip bound in the same batch. Clamps to the AM2 freq-only band.
+pub(crate) fn reconcile_am2_broadcast_pll_target(
+    chip_suggestions_mhz: &[u16],
+    active_ceiling_mhz: Option<u16>,
+) -> Option<u16> {
+    let min_suggestion = chip_suggestions_mhz
+        .iter()
+        .copied()
+        .filter(|&mhz| mhz > 0)
+        .min()?;
+    let bounded = match active_ceiling_mhz.filter(|&c| c > 0) {
+        Some(ceil) => min_suggestion.min(ceil),
+        None => min_suggestion,
+    };
+    Some(am2_freq_only_clamp_applied_mhz(bounded))
+}
+
 fn apply_am2_bm1362_chain_pll(serial: &SerialChainBackend, requested_mhz: u16) -> Result<u16> {
     let applied_mhz = am2_freq_only_clamp_applied_mhz(requested_mhz);
     let (pll_reg, table_mhz) = bm1362_pll_lookup(applied_mhz);
@@ -4937,7 +5972,7 @@ fn am2_verify_presence_after_each_phase_enabled() -> bool {
 /// Default-OFF Ã¢â‚¬â€ when unset, the proven path's existing order is preserved
 /// byte-for-byte (`a lab unit` / `a lab unit` / `a lab unit` regression-safe).
 ///
-/// Background: Agent A's 2026-05-22 RE swarm finding (LEAD hypothesis in
+/// Background: 2026-05-22 RE finding (LEAD hypothesis in
 /// ):
 /// bosminer's canonical chain4 order is `CHAIN_INACTIVE x3` -> `SET_CHIP_ADDRESS x126`
 /// -> read enumeration count -> THEN the register-setup broadcast block.
@@ -5209,25 +6244,69 @@ fn am2_current_effective_freq_mhz(config: &DcentraldConfig) -> u16 {
     }
 }
 
-/// THERM-1(a): read max fan RPM + max commanded PWM via a read-only fan-UIO open
-/// (NO board-control write Ã¢â‚¬â€ C52 fan mode is already set at cold boot). Returns
-/// `None` when the fan UIO can't be opened (inconclusive Ã¢â‚¬â€ NEVER treated as a
-/// fault). Telemetry only; never commands a PWM.
-fn am2_read_fan_rpm_and_pwm() -> Option<(u32, u8)> {
+struct Am2FanSample {
+    rpms: Vec<(u8, u32)>,
+    pwm: (u8, u8),
+}
+
+impl Am2FanSample {
+    fn aggregate(&self) -> (u32, u8) {
+        let fastest = self.rpms.iter().map(|(_, rpm)| *rpm).max().unwrap_or(0);
+        (fastest, self.pwm.0.max(self.pwm.1))
+    }
+}
+
+// A channel is required once it has shown motion under this command topology.
+// The aggregate stall detector above still protects all-stopped samples from
+// the first poll. Only arm per-slot monitoring with both banks on, since no
+// per-slot mapping to a single energized PWM bank has been qualified.
+#[derive(Default)]
+struct Am2RuntimeFanMotion {
+    commanded: (bool, bool),
+    observed: [bool; 4],
+    hot_misses: u8,
+}
+
+impl Am2RuntimeFanMotion {
+    fn observe(&mut self, sample: Option<&Am2FanSample>, hot: bool) -> bool {
+        let mut moving = [false; 4];
+        if let Some(sample) = sample {
+            let commanded = (sample.pwm.0 > 0, sample.pwm.1 > 0);
+            if commanded != self.commanded {
+                self.commanded = commanded;
+                self.observed = [false; 4];
+                self.hot_misses = 0;
+            }
+            if commanded.0 && commanded.1 {
+                for &(slot, rpm) in &sample.rpms {
+                    if let Some(motion) = moving.get_mut(usize::from(slot)) {
+                        *motion = rpm > 0;
+                        self.observed[usize::from(slot)] |= *motion;
+                    }
+                }
+            }
+        }
+        let missing = self.observed.iter().zip(moving).any(|(&required, moving)| required && !moving);
+        self.hot_misses = if hot && missing { self.hot_misses.saturating_add(1) } else { 0 };
+        self.hot_misses >= AM2_FAN_FAULT_STRIKES
+    }
+}
+
+fn am2_read_fan_motion() -> Option<Am2FanSample> {
     let disc = dcentrald_hal::fan::discover_fan_uio()?;
     let regs = dcentrald_hal::uio::UioDevice::open(disc.uio_number).ok()?;
     let fan = dcentrald_hal::fan::FanController::new_with_variant(
         regs,
         dcentrald_hal::fan::FanVariant::Am2Uio16,
     );
-    let max_rpm = fan
-        .get_per_fan_rpm()
-        .iter()
-        .map(|(_, rpm)| *rpm)
-        .max()
-        .unwrap_or(0);
-    let (p0, p1) = fan.get_speed_pwm_channels();
-    Some((max_rpm, p0.max(p1)))
+    Some(Am2FanSample {
+        rpms: fan.get_per_fan_rpm(),
+        pwm: fan.get_speed_pwm_channels(),
+    })
+}
+
+fn am2_read_fan_rpm_and_pwm() -> Option<(u32, u8)> {
+    am2_read_fan_motion().map(|sample| sample.aggregate())
 }
 
 fn am2_fast_uart_value() -> u32 {
@@ -5235,7 +6314,7 @@ fn am2_fast_uart_value() -> u32 {
 }
 
 /// Bosminer's MiscCtrl value on the `a lab unit` cold path (G34 pure SSOT alias).
-/// Captured by the RE swarm (`wf_b7891b82-31f`) from the healthy bosminer
+/// Captured during RE analysis from the healthy bosminer
 /// `a lab unit`/`a lab unit` cold-boot trace. Canonical: `AM2_MISC_CTRL_PRE_BAUD_BOSMINER_COLD`.
 const MISC_CONTROL_BOSMINER: u32 = dcentrald_common::AM2_MISC_CTRL_PRE_BAUD_BOSMINER_COLD;
 
@@ -5244,7 +6323,7 @@ const MISC_CONTROL_BOSMINER: u32 = dcentrald_common::AM2_MISC_CTRL_PRE_BAUD_BOSM
 /// `INIT_CONTROL_BCAST=0x0007_0000` plan default.
 const BM1362_COLD_BROADCAST_BOSMINER_A8: u32 = 0x0000_0000;
 
-/// `DCENT_AM2_BM1362_COLD_BROADCAST_BOSMINER=1` (RE swarm `wf_b7891b82-31f`
+/// `DCENT_AM2_BM1362_COLD_BROADCAST_BOSMINER=1` (RE analysis
 /// Candidate #2) Ã¢â‚¬â€ replace the cold 115200 broadcast A8 + MiscCtrl-pre values
 /// with bosminer's captured cold values (A8=`0x0000_0000`,
 /// MiscCtrl=`0xB000_C100`). Default-OFF: when unset, the `a lab unit`-proven
@@ -5278,7 +6357,7 @@ fn am2_misc_control_pre_baud() -> u32 {
 /// MiscCtrl value written immediately after the FastUART register write
 /// (triple-write, broadcast + per-chip). Default `MISC_CONTROL_POST_FAST_BAUD`
 /// (`0x00C1_00B0`); bosminer's `0xB000_C100` is opt-in behind
-/// `DCENT_AM2_MISC_CTRL_POST_FAST_BOSMINER` (RE swarm `wf_b7891b82-31f`
+/// `DCENT_AM2_MISC_CTRL_POST_FAST_BOSMINER` (RE analysis
 /// Candidate #1 Ã¢â‚¬â€ pairs with `DCENT_AM2_FAST_UART_VALUE=0x11300000`, the
 /// byte-order-corrected FastUART value the wave52 fast-baud enum=0 implicated).
 /// Default-OFF: when unset the `a lab unit`-proven post-fast value is byte-identical.
@@ -5302,7 +6381,7 @@ fn am2_fast_uart_baud() -> u32 {
 /// divider needs time to re-lock after the FastUART register write; 300 ms
 /// was live-proven too short on `a lab unit`, ~1000 ms is the canonical value.
 /// This is the R11-7 #1 live-tuning lever
-///.
+/// ().
 const AM2_FASTUART_SETTLE_MS_DEFAULT: u64 = 1000;
 /// Clamp floor for the settle delay (ms).
 const AM2_FASTUART_SETTLE_MS_MIN: u64 = 100;
@@ -5349,7 +6428,7 @@ const AM2_POST_RESET_SETTLE_MS_MAX: u64 = 5000;
 /// Resolve the post-chain-reset / pre-enumeration settle delay (ms).
 ///
 ///  (2026-05-31) Ã¢â‚¬â€ the `a lab unit` standalone cold-wake P1 lever. The
-/// 7-agent swarm (+ the  HB_RESET third-mechanism RE) converged on:
+/// hardware RE review (+ the  HB_RESET third-mechanism RE) converged on:
 /// the enum=0 blocker is chip-wake, NOT the PSU/Loki layer (the rail is up via
 /// PWR_CONTROL on the dumb APW3; DCENT does not gate its flow on the APW12
 /// spoof). bosminer's cold choreography holds HB_RESET LOW, releases it, then
@@ -7193,6 +8272,9 @@ fn am2_ablation_log_params(target_freq_mhz: u16, pll_ramp: bool, baud: u32) {
 #[derive(Clone)]
 struct WorkEntry {
     work_generation: dcentrald_stratum::WorkGeneration,
+    /// Raw pool target for this exact job, independent of achieved difficulty
+    /// and effective hash-target clamping.
+    pool_target_difficulty: f64,
     job_id: String,
     extranonce2: String,
     ntime: u32,
@@ -7449,12 +8531,21 @@ fn bm1362_re018_cold_sequence(serial: &SerialChainBackend, chip_count: u8) -> Re
     // default-OFF + `a lab unit`-fingerprint so the fleet +  handoff are
     // byte-identical; fail-closed (a write error aborts the cold sequence).
     if am2_re018_write_ticket_hashcount_enabled() {
-        hybrid_send_write_reg_broadcast(serial, 0x14, TICKET_MASK_256)?;
+        // FIX-M01: same adaptive-policy-resolvable difficulty as the cold
+        // init step (default OFF = TICKET_MASK_256 0xFF byte-identical).
+        let re018_ticket_mask = dcentrald_common::resolve_ticket_mask(
+            0x1362,
+            dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+                &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+                256,
+            ),
+        );
+        hybrid_send_write_reg_broadcast(serial, 0x14, re018_ticket_mask)?;
         std::thread::sleep(Duration::from_millis(10));
         hybrid_send_write_reg_broadcast(serial, 0x10, NONCE_RANGE_126)?;
         std::thread::sleep(Duration::from_millis(10));
         info!(
-            ticket_mask = format_args!("0x{:08X}", TICKET_MASK_256),
+            ticket_mask = format_args!("0x{:08X}", re018_ticket_mask),
             nonce_range = format_args!("0x{:08X}", NONCE_RANGE_126),
             env = "DCENT_AM2_RE018_WRITE_TICKET_HASHCOUNT=1",
             "RE-018 PERF FIX: TICKET_MASK(0x14)+HASH_COUNTING(0x10) written (were \
@@ -7666,7 +8757,7 @@ impl S19jHybridSafetyAdmission {
         let _protocol_admission = runtime_dispatch_admission
             .require_asic_protocol(
                 crate::RuntimeDispatchKind::S19jHybrid,
-                "am2-s19j",
+                route_admission.board_target(),
                 dcentrald_common::AsicProtocolIdentity::Bm1362,
             )
             .map_err(anyhow::Error::msg)?;
@@ -7806,8 +8897,12 @@ impl S19jHybridMiner {
         uptime_s: u64,
         // MINE-LIFE-2: whether the unit has produced a nonce within the generous
         // recent-activity window (single-chain: this chain; dual-chain: EITHER
-        // chain). `true` on a healthy unit Ã¢â€¡â€™ the status logic is unchanged.
+        // chain). `true` on a healthy unit ⇒ the status logic is unchanged.
         mining_recently_active: bool,
+        // Chain-observability lane (wave 12): the unit-level §9.6 chain-tag
+        // ledger snapshot (per-chain ledgers merged by the caller). `None`
+        // keeps the honest pre-publish absence.
+        chain_tag_ledger: Option<dcentrald_api::ChainTagLedgerSnapshot>,
     ) {
         let Some(tx) = self.state_tx.as_ref() else {
             return;
@@ -7834,11 +8929,14 @@ impl S19jHybridMiner {
             sv2_session: None,
             sv2_session_source: dcentrald_api::pool_quality_honest_default_source(),
             sv2_custom_job: None,
+            sv2_jd_block_found: None,
             donating: false,
             donating_source: dcentrald_api::pool_quality_honest_default_source(),
             donation_active_url: String::new(),
             donation_active_worker: String::new(),
             donation_pool_index: 0,
+            donation_metrics: None,
+            donation_metrics_source: None,
             share_efficiency: None,
             auto_fallback_active: false,
             auto_fallback_source: dcentrald_api::pool_quality_honest_default_source(),
@@ -7911,9 +9009,17 @@ impl S19jHybridMiner {
                 per_fan: vec![],
             },
             pool,
+            pool_work_warning: None,
             uptime_s,
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
             mode: dcentrald_api::OperatingMode::from_config_str(&self.config.mode.active),
+            // Chain-observability lane (wave 12): the unit-level §9.6 ledger
+            // snapshot rides the same publish (per-chain ledgers merged by
+            // the caller); `None` keeps the honest pre-publish absence.
+            chain_tag_ledger_source: chain_tag_ledger
+                .as_ref()
+                .map(|_| "s19j_hybrid.am2_dual_chain".to_string()),
+            chain_tag_ledger,
         };
         // `watch::Sender::send` only errs when every receiver was dropped (API
         // task gone). That is a clean no-op for mining Ã¢â‚¬â€ ignore it.
@@ -8349,7 +9455,7 @@ impl S19jHybridMiner {
         if chain_inactive_first {
             info!(
                 chain_inactive_first = true,
-                "Wave-25 chain-init order: CHAIN_INACTIVE + SET_CHIP_ADDRESS BEFORE A8/MiscCtrl/A4 broadcasts (Agent A LEAD hypothesis)"
+                "Wave-25 chain-init order: CHAIN_INACTIVE + SET_CHIP_ADDRESS BEFORE A8/MiscCtrl/A4 broadcasts (chain-init hypothesis)"
             );
 
             // Step 1 ( swap): CHAIN_INACTIVE x3 FIRST so chips drop any
@@ -8363,7 +9469,7 @@ impl S19jHybridMiner {
             // Step 2 ( swap): assign addresses BEFORE register
             // broadcasts so each chip has a unique address when subsequent
             // GetAddress queries arrive. This is the load-bearing fix per
-            // Agent A's RE finding: unaddressed chips can't answer
+            // RE finding: unaddressed chips can't answer
             // GetAddress -> 0/126 by construction.
             for (i, op) in address_ops.iter().cloned().enumerate() {
                 hybrid_execute_bm1397plus_op(&serial, op)?;
@@ -8451,13 +9557,22 @@ impl S19jHybridMiner {
         // by default. The diagnostic-only glitch monitor mirror at
         // 0x43D00030/0x43D00034 (Braiins-am2 only) reflects state; it is
         // NOT a control surface (W13.B1 reclass).
-        hybrid_send_write_reg_broadcast(&serial, 0x14, TICKET_MASK_256)?;
+        // FIX-M01: engine default difficulty 256, adaptive-policy-resolvable
+        // (default OFF = TICKET_MASK_256 0xFF byte-identical).
+        let hybrid_ticket_mask = dcentrald_common::resolve_ticket_mask(
+            0x1362,
+            dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+                &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+                256,
+            ),
+        );
+        hybrid_send_write_reg_broadcast(&serial, 0x14, hybrid_ticket_mask)?;
         std::thread::sleep(Duration::from_millis(10));
         hybrid_send_write_reg_broadcast(&serial, 0x10, NONCE_RANGE_126)?;
         std::thread::sleep(Duration::from_millis(10));
         maybe_write_bm1362_uart_relay(&serial, "bm1362_step4_115200")?;
         info!(
-            ticket_mask = format_args!("0x{:08X}", TICKET_MASK_256),
+            ticket_mask = format_args!("0x{:08X}", hybrid_ticket_mask),
             nonce_range = format_args!("0x{:08X}", NONCE_RANGE_126),
             relay_lab_enabled = bm1362_uart_relay_lab_enabled(),
             "BM1362: ticket_mask + nonce_range + optional UART relay stage @ 115200"
@@ -8940,7 +10055,7 @@ impl S19jHybridMiner {
     #[allow(clippy::too_many_arguments)]
     async fn run_am2_serial_dispatch_loop(
         &self,
-        serial: SerialChainBackend,
+        mut serial: SerialChainBackend,
         mut job_rx: mpsc::Receiver<dcentrald_stratum::types::JobTemplate>,
         share_tx: mpsc::Sender<dcentrald_stratum::types::ValidShare>,
         chip_count: u8,
@@ -9105,7 +10220,12 @@ impl S19jHybridMiner {
                 let (stats_tx, stats_rx) =
                     mpsc::channel::<dcentrald_autotuner::ChipStatsSnapshot>(64);
                 freq_cmd_rx = Some(fc_rx);
-                chain_stats = Some(Am2SerialChainStats::new(0));
+                let mut stats = Am2SerialChainStats::new(0);
+                // E6/A1: bind the per-chip attribution view to the LIVE
+                // enumerated count. Additive: `take_snapshot` keeps the
+                // chain-aggregate synthetic single-chip contract.
+                stats.configure_attribution(autotune_chip_count_at_start);
+                chain_stats = Some(stats);
                 autotune_stats_sender = Some(stats_tx);
 
                 let nominal_mhz = self.config.mining.frequency_mhz;
@@ -9114,7 +10234,8 @@ impl S19jHybridMiner {
                 ));
                 // Single synthetic chain carrying the LIVE enumerated
                 // chip count so the autotuner's expected-NPS prediction
-                // (894 nonce-attribution slots per BM1362 chip, W6.8)
+                // (514 nonce-attribution slots per BM1362 chip — W6.8,
+                // stock-proven since the 2026-10-12 SG-1 graduation)
                 // scales 28..126 with the actual chain Ã¢â‚¬â€ not a fixed
                 // 126 and not the 4-engine count.
                 let chain_infos = vec![dcentrald_autotuner::ChainTuneInfo {
@@ -9151,6 +10272,12 @@ impl S19jHybridMiner {
                 // Empty (unresolved / accept_degraded / mixed-SKU) => no
                 // registration => byte-identical to the proven `a lab unit`/`a lab unit` path.
                 let bindings_snapshot = self.accepted_sku_bindings.clone();
+                let firmware_identity = crate::build_identity::current_runtime_firmware_identity();
+                let psu_budget = crate::runtime::efficiency::resolve_psu_budget_for_model(
+                    Some("APW12"),
+                    self.config.autotuner.circuit_capacity_watts,
+                    self.config.autotuner.total_power_limit_w,
+                );
                 tokio::spawn(async move {
                     let mut tuner = dcentrald_autotuner::AutoTuner::new(
                         autotune_config,
@@ -9159,6 +10286,10 @@ impl S19jHybridMiner {
                         "dspic".to_string(),
                         power_calibration,
                     );
+                    if let Some(fw_id) = firmware_identity {
+                        tuner.set_firmware_identity(fw_id);
+                    }
+                    tuner.set_psu_budget_ceiling(psu_budget);
                     // CE-011: register the uniform BM1362 SKU (if any) so
                     // `AutoTuner::run` tightens the frequency CEILING to that
                     // SKU's PVT envelope max. `uniform_bm1362_sku_for_bindings`
@@ -9280,6 +10411,44 @@ impl S19jHybridMiner {
         // ~30 s cadence intends. (tokio intervals fire immediately on the first
         // tick otherwise.)
         rail_timer.reset();
+
+        // ---- T1/W4 follow-up 1: gated, default-OFF, READ-ONLY per-chip
+        // die-temp poll (BM1362 Synopsys reg 0xB4, evidence ledger in
+        // `dcentrald_hal::bm13xx_die_temp`). Exactly the AT-3 gating
+        // pattern: with the env unset the select! arm below is never
+        // constructed and this loop stays byte-identical to the proven
+        // `a lab unit`/`a lab unit` milestone path.
+        let chip_temp_readback_enabled = am2_bm1362_chip_temp_readback_enabled();
+        let chip_temp_interval_s = am2_bm1362_chip_temp_interval_s();
+        let chip_temp_chain_id = am2_chain_id_for_pic_addr(pic_addr);
+        let mut chip_temp_poller = chip_temp_readback_enabled.then(|| {
+            Am2Bm1362DieTempPoller::new(
+                chip_count as usize,
+                bm1397plus_addr_interval(chip_count),
+                chip_temp_interval_s,
+                am2_bm1362_chip_temp_window_chips(chip_count as usize),
+            )
+        });
+        if chip_temp_readback_enabled {
+            info!(
+                interval_s = chip_temp_interval_s,
+                chip_count,
+                chain_id = ?chip_temp_chain_id,
+                "AM2 BM1362 per-chip die-temp poll ENABLED (opted in) — READ-ONLY \
+                 correlated register-0xB4 reads inside one bounded owner conversation \
+                 per tick; nonces retained; no enable write (BM1362 enable register \
+                 not evidence-pinned); feeds chip telemetry + the HAL die-temp store \
+                 (implemented, desk-tested — live validation still required)"
+            );
+        }
+        let mut chip_temp_timer =
+            tokio::time::interval(Duration::from_secs(chip_temp_interval_s));
+        // Same first-tick skip as AT-3: let the chain settle before polling.
+        chip_temp_timer.reset();
+        // Teardown honesty: whatever exit path this loop takes, the chain's
+        // published die-temp snapshot is dropped with it (staleness would
+        // expire it too; this makes it immediate and explicit).
+        let _chip_temp_store_guard = chip_temp_chain_id.map(DieTempStoreClearOnDrop);
 
         let mut capacity_timer = tokio::time::interval(Duration::from_secs(1));
 
@@ -9473,7 +10642,32 @@ impl S19jHybridMiner {
                                  from a fresh epoch (no stale N-chip frequency trusted)"
                             );
                         }
-                        let snapshot = cs.take_snapshot(live_chip_count);
+                        let snapshot = cs.take_snapshot(chip_temp_poller.as_ref());
+                        // E6/A1 observability (debug-level, tuner windows
+                        // only): the per-chip attribution window, read from
+                        // the snapshot's view (the accumulator was drained
+                        // INTO the snapshot — A2 consumption). NOT a tuning
+                        // input: the freq-only aggregate stays the decision
+                        // signal; attribution feeds health/guard/telemetry.
+                        if let Some(view) = snapshot.attribution.as_ref() {
+                            debug!(
+                                chip_count = view.chip_count,
+                                addr_interval = view.addr_interval,
+                                non_zero_chips = view
+                                    .chip_nonces
+                                    .iter()
+                                    .filter(|&&n| n > 0)
+                                    .count(),
+                                per_chip_hw_err_chips = view
+                                    .chip_hw_errors
+                                    .iter()
+                                    .filter(|&&e| e > 0)
+                                    .count(),
+                                out_of_range = view.out_of_range,
+                                unattributed = view.unattributed,
+                                "am2 per-chip nonce attribution window (E6 decode; A2 snapshot consumption)"
+                            );
+                        }
                         if let Some(tx) = autotune_stats_sender.as_ref() {
                             if tx.try_send(snapshot).is_err() {
                                 // Tuner busy/backpressured Ã¢â‚¬â€ drop this
@@ -9546,6 +10740,7 @@ impl S19jHybridMiner {
                             slot,
                             WorkEntry {
                                 work_generation: work.work_generation,
+                                pool_target_difficulty: work.pool_target_difficulty,
                                 job_id: work.job_id.clone(),
                                 extranonce2: work.extranonce2.clone(),
                                 ntime: work.ntime,
@@ -9667,6 +10862,10 @@ impl S19jHybridMiner {
                             crc_errors = crc_errors.saturating_add(1);
                             if let Some(cs) = chain_stats.as_mut() {
                                 cs.record_error();
+                                // E6/A1: an unparsable full-length frame has
+                                // no decodable chip field — never a chip
+                                // sample (chain-level signal only).
+                                cs.record_unparsed_frame();
                             }
                             continue;
                         };
@@ -9684,9 +10883,11 @@ impl S19jHybridMiner {
                         // MINE-LIFE-1: mark liveness Ã¢â‚¬â€ the mid-run stall guard
                         // measures the gap since this instant on each hashrate tick.
                         last_nonce_at = Some(Instant::now());
-                        //  freq-only autotuner: aggregate this
-                        // chain's valid nonces (chain-level Ã¢â‚¬â€ the serial
-                        // nonce frame carries no chip address). No-op
+                        //  freq-only autotuner: aggregate this chain's
+                        // nonces (chain-level). The per-chip attribution
+                        // channel (E6 §4.4 nonce-space division) is recorded
+                        // at the validation outcome below; duplicates and
+                        // unknown-job frames stay chain-level only. No-op
                         // when the gate is closed (`chain_stats` None).
                         if let Some(cs) = chain_stats.as_mut() {
                             cs.record_nonce();
@@ -9738,8 +10939,18 @@ impl S19jHybridMiner {
                             })
                         {
                             shares_submitted += 1;
+                            // E6/A1 per-chip attribution: a dedup-survivor that
+                            // VALIDATED is a per-chip valid-nonce sample at the
+                            // decoded (chip, core). Additive — the chain
+                            // aggregate above keeps its proven pre-validation
+                            // semantics; duplicates / unknown-job frames carry
+                            // no per-chip sample (double-counting guard).
+                            if let Some(cs) = chain_stats.as_mut() {
+                                cs.record_attributed(nr.chip_addr, nr.big_core, true);
+                            }
                             let share = dcentrald_stratum::types::ValidShare {
                                 work_generation: entry.work_generation,
+                                pool_target_difficulty: entry.pool_target_difficulty,
                                 worker_name: self.config.pool.worker.clone(),
                                 job_id: entry.job_id.clone(),
                                 extranonce2: entry.extranonce2.clone(),
@@ -9758,6 +10969,18 @@ impl S19jHybridMiner {
                                     error!(error = %e, "Share channel closed");
                                     break 'mining;
                                 }
+                            }
+                        } else {
+                            // E6/A1 per-chip attribution: a dedup-survivor that
+                            // validated against NO history entry is the
+                            // daemon-side per-chip HW-error signal (a corrupted
+                            // nonce fails `validate_full_header` at its TRUE
+                            // chip — the exact observable the autotuner's TABS
+                            // binary search consumes; AUTOTUNER_DEEP_RESEARCH
+                            // §4.2). The `chip_index < chip_count` guard lives
+                            // inside `record_attributed`.
+                            if let Some(cs) = chain_stats.as_mut() {
+                                cs.record_attributed(nr.chip_addr, nr.big_core, false);
                             }
                         }
                     }
@@ -9782,28 +11005,17 @@ impl S19jHybridMiner {
                                 break;
                             }
                             Ok(temp_c) => {
-                                // THERM-1(a): fan-fault fail-closed (cut hash;
-                                // fans NEVER raised). Inert on a healthy unit —
-                                // only a sustained "PWM>0 but 0 RPM" trips it.
                                 if sup.poll_fan_fault(temp_c) {
-                                    error!(
-                                        temp_c,
-                                        hot_temp_c = sup.hot_temp_c,
-                                        strikes = AM2_FAN_FAULT_STRIKES,
-                                        "AM2 serial-dispatch FAN FAULT (commanded PWM>0 but 0 RPM across all fans while at/above the hot threshold for 3 consecutive polls) — cutting hash POWER first, then holding fans at the configured home cap (<=30 PWM, NOT a blast)"
-                                    );
+                                    error!(temp_c, "AM2 required fan motion absent while hot; cutting hash power");
                                     if dispatch_life.is_admitted() {
                                         let _ = hybrid_revoke_and_stop_watchdog_feed(
                                             dispatch_life,
-                                            DispatchRevocationCause::ThermalCutoff,
+                                            DispatchRevocationCause::FanFailure,
                                             profile_max_pwm,
                                             watchdog_feed_stop,
                                         );
                                     }
-                                    force_am2_thermal_hard_stop(
-                                        &self.config,
-                                        "serial-dispatch-fan-fault",
-                                    );
+                                    force_am2_thermal_hard_stop(&self.config, "serial-dispatch-fan-fault");
                                     self.shutdown.cancel();
                                     break;
                                 }
@@ -9910,6 +11122,59 @@ impl S19jHybridMiner {
                     }
                 }
 
+                // ---- T1/W4 follow-up 1: gated, default-OFF, READ-ONLY
+                // per-chip die-temp poll ----
+                //
+                // The `, if chip_temp_readback_enabled` precondition keeps
+                // this arm unconstructed when the gate is closed (proven
+                // path byte-identical). When opted in, one tick performs ONE
+                // bounded owner register conversation: correlated unicast
+                // reads of the Synopsys die-temp data register (0xB4 on
+                // BM1362 — luxminer-pinned, see the HAL module evidence
+                // ledger) for the rotating chip window. Nonces that arrive
+                // during the conversation are RETAINED by it and re-enter
+                // the normal RX path — the poll cannot eat a share. Read
+                // misses and cleared data-ready flags are skipped, never
+                // fabricated. The tuner reads straight from the poller at
+                // snapshot time. The HAL die-temp store carries the same
+                // acquisition times for the daemon thermal loop at
+                // `supervisor_board_sensors()`; no thermal CONTROL decision
+                // is made here.
+                _ = chip_temp_timer.tick(), if chip_temp_readback_enabled => {
+                    let read_this_tick = chip_temp_poller
+                        .as_mut()
+                        .map(|poller| poller.tick(&mut serial, &self.shutdown))
+                        .unwrap_or(0);
+                    if let (Some(poller), Some(chain_id), Some(spec)) = (
+                        chip_temp_poller.as_ref(),
+                        chip_temp_chain_id,
+                        dcentrald_hal::bm13xx_die_temp::die_temp_spec(
+                            dcentrald_common::AsicProtocolIdentity::Bm1362,
+                        ),
+                    ) {
+                        let usable = dcentrald_hal::bm13xx_die_temp::publish_chain_die_temp_readings(
+                            chain_id,
+                            spec,
+                            &poller.slots,
+                            poller.slot_ttl,
+                            AM2_BM1362_CHIP_TEMP_SOURCE,
+                        );
+                        if usable > 0 {
+                            debug!(
+                                read_this_tick,
+                                usable,
+                                chain_id,
+                                "AM2 BM1362 die-temp poll: measured per-chip readings published (read-only telemetry)"
+                            );
+                        } else {
+                            debug!(
+                                read_this_tick,
+                                "AM2 BM1362 die-temp poll: no usable readings this window (sensor not enabled / no valid flags)"
+                            );
+                        }
+                    }
+                }
+
                 _ = hashrate_timer.tick() => {
                     // AT-DASH: real hashrate estimate from accepted-share ACHIEVED
                     // difficulty over the elapsed window (NOT a flat diff-256 nonce
@@ -10008,6 +11273,10 @@ impl S19jHybridMiner {
                         vec![chain_state],
                         uptime_s,
                         recently_active,
+                        // Single-dsPIC FPGA-work path: no §9.6 chain-tag
+                        // ledger exists here (the serial dispatch loops own
+                        // one) — honest absence.
+                        None,
                     );
                     hr_nonces = 0;
                     if let (Some(timeout), Some(first_work)) = (no_nonce_timeout, first_work_at) {
@@ -10123,6 +11392,30 @@ impl S19jHybridMiner {
 
         let mut chain_a = Am2SerialChainState::new(0);
         let mut chain_b = Am2SerialChainState::new(1);
+        // §9.6 producer-side chain-tag law (E15 §9.6, producer-chain lane
+        // 2026-10-13): bind each chain to its PHYSICAL hashboard slot so (a)
+        // dispatched work carries the slot in the starting-nonce tag nibble
+        // and (b) returned nonces' nibbles are cross-checked against it.
+        // Slots come from the canonical dsPIC addr table (0x20..0x23 → 0..3);
+        // `a lab unit`'s canonical ttyS1+ttyS3 pair binds slots 0 and 2.
+        let slot_a = am2_chain_id_for_pic_addr(pic_addr_a);
+        let slot_b = am2_chain_id_for_pic_addr(pic_addr_b);
+        if let Some(slot) = slot_a {
+            chain_a.bind_chain_slot(slot);
+        }
+        if let Some(slot) = slot_b {
+            chain_b.bind_chain_slot(slot);
+        }
+        info!(
+            slot_a = ?slot_a,
+            slot_b = ?slot_b,
+            "§9.6 chain-tag dispatch law active: per-chain nonce spaces keyed by hashboard slot (slot 0 = the historical all-zero starting nonce)"
+        );
+        // E6/A1: bind both chains' per-chip attribution views to the LIVE
+        // enumerated count. Additive accounting only (no dual-chain tuner
+        // consumes it yet — A2 boundary).
+        chain_a.configure_attribution(chip_count);
+        chain_b.configure_attribution(chip_count);
         let worker = self.config.pool.worker.clone();
         // AT-DASH: loop-start anchor for the cumulative achieved-difficulty GH/s
         // estimate (pool-credited hashrate truth, summed across BOTH chains).
@@ -10315,19 +11608,12 @@ impl S19jHybridMiner {
                                 break;
                             }
                             Ok(temp_c) => {
-                                // THERM-1(a): fan-fault fail-closed (cut hash;
-                                // fans NEVER raised). Inert on a healthy unit.
                                 if sup.poll_fan_fault(temp_c) {
-                                    error!(
-                                        temp_c,
-                                        hot_temp_c = sup.hot_temp_c,
-                                        strikes = AM2_FAN_FAULT_STRIKES,
-                                        "AM2 dual-chain FAN FAULT (commanded PWM>0 but 0 RPM across all fans while at/above the hot threshold for 3 consecutive polls) Ã¢â‚¬â€ cutting hash POWER first, then holding fans at the configured home cap (<=30 PWM, NOT a blast)"
-                                    );
+                                    error!(temp_c, "AM2 required fan motion absent while hot; cutting hash power");
                                     if dispatch_life.is_admitted() {
                                         let _ = hybrid_revoke_and_stop_watchdog_feed(
                                             dispatch_life,
-                                            DispatchRevocationCause::ThermalCutoff,
+                                            DispatchRevocationCause::FanFailure,
                                             profile_max_pwm,
                                             watchdog_feed_stop,
                                         );
@@ -10488,6 +11774,15 @@ impl S19jHybridMiner {
                             dcentrald_stratum::pool_quality::PoolQualitySnapshot::default()
                         }
                     };
+                    // : the unit-level §9.6 ledger view (both chains
+                    // merged; per-path counters stay element-wise exact).
+                    let mut chain_tag_ledger =
+                        dcentrald_common::chain_nonce_space::ChainTagLedger::default();
+                    chain_tag_ledger.merge(chain_a.chain_tag_ledger());
+                    chain_tag_ledger.merge(chain_b.chain_tag_ledger());
+                    let chain_tag_ledger = (chain_tag_ledger.checks() > 0
+                        || chain_tag_ledger.retag_total() > 0)
+                        .then(|| dcentrald_api::ChainTagLedgerSnapshot::from(&chain_tag_ledger));
                     self.publish_miner_state(
                         &share_accounting,
                         &pool_quality_snapshot,
@@ -10496,6 +11791,7 @@ impl S19jHybridMiner {
                         vec![chain_state_a, chain_state_b],
                         loop_started.elapsed().as_secs(),
                         chain_a_active || chain_b_active,
+                        chain_tag_ledger,
                     );
                     chain_a.hr_nonces = 0;
                     chain_b.hr_nonces = 0;
@@ -10538,12 +11834,27 @@ impl S19jHybridMiner {
         // The run-scope owner disables both dsPICs only after heartbeat feeders
         // are proven quiescent, preventing a post-disable keepalive race.
 
+        let mut chain_tag_stop_summary =
+            dcentrald_common::chain_nonce_space::ChainTagLedger::default();
+        chain_tag_stop_summary.merge(chain_a.chain_tag_ledger());
+        chain_tag_stop_summary.merge(chain_b.chain_tag_ledger());
+        let am2_retag = chain_tag_stop_summary
+            .retag(dcentrald_common::chain_nonce_space::ChainTagProducerPath::Am2DualChain);
         info!(
             total_work = chain_a.total_work + chain_b.total_work,
             total_rx_frames = chain_a.total_rx_frames + chain_b.total_rx_frames,
             total_nonces = chain_a.total_nonces + chain_b.total_nonces,
             shares_submitted = chain_a.shares_submitted + chain_b.shares_submitted,
-            "AM2 dual-chain serial-work-dispatch loop stopped"
+            chain_tag_checks = chain_tag_stop_summary.checks(),
+            chain_tag_matched = chain_tag_stop_summary.matched(),
+            chain_tag_mismatched = chain_tag_stop_summary.mismatched(),
+            chain_tag_out_of_range = chain_tag_stop_summary.out_of_range(),
+            chain_tag_retag_tagged = am2_retag.tagged(),
+            chain_tag_retag_by_slot = ?am2_retag.tagged_by_slot(),
+            chain_tag_retag_slot0_degenerate = am2_retag.slot0_degenerate(),
+            chain_tag_not_taggable = am2_retag.not_taggable(),
+            chain_tag_refused = am2_retag.refused(),
+            "AM2 dual-chain serial-work-dispatch loop stopped (§9.6 chain-tag ledger + wave-12 retag decision counters included; mismatches are accounting events, never share gates)"
         );
         Ok(())
     }
@@ -10552,13 +11863,11 @@ impl S19jHybridMiner {
         let firstlight_trial = crate::firstlight_census::operation_requested();
         let census_only = crate::firstlight_census::requested();
         let mut firstlight_network_tasks = crate::firstlight_census::RetainedTrialTasks::default();
-        let software_closeout_run =
-            dcentrald_common::mutation_disposition::capture_software_closeout_run("am2-s19j");
         // Declare the fail-closed owner before every hardware resource created
         // below. Early returns drop later owners first and never magic-close
         // the watchdog without receipt-bearing teardown.
         let S19jHybridSafetyAdmission {
-            route_admission: _route_admission,
+            route_admission,
             mut watchdog,
             mut watchdog_route_scope,
             liveness: watchdog_liveness,
@@ -10567,6 +11876,12 @@ impl S19jHybridMiner {
             .safety_admission
             .take()
             .ok_or_else(|| anyhow::anyhow!("AM2 hybrid safety admission was already consumed"))?;
+        let admitted_variant = route_admission.variant();
+        let admitted_board_target = route_admission.board_target();
+        let software_closeout_run =
+            dcentrald_common::mutation_disposition::capture_software_closeout_run(
+                admitted_board_target,
+            );
         // Recheck after consuming the original owner, so any later selection
         // contradiction retires that owner through its existing Drop path.
         am2_boot_origin_runtime_preflight(&self.config)?;
@@ -10579,7 +11894,7 @@ impl S19jHybridMiner {
                 "firstlight requires the admitted primary-chain native BM1362 owner; alternate lab routes remain unavailable"
             );
         }
-        info!("=== S19J PRO HYBRID MINING (Serial init + FPGA work, APW121215a PSU) ===");
+        info!("=== {} ===", admitted_variant.banner_label());
 
         if self.shutdown.is_cancelled() {
             anyhow::bail!("AM2 hybrid run was cancelled before hardware admission");
@@ -10718,7 +12033,8 @@ impl S19jHybridMiner {
                 "mining.serial_devices parsed into an immutable AM2 chain plan, but phase-1 S19j hybrid runtime still executes the first planned context only"
             );
         }
-        let chip_count = self.config.mining.serial_chip_count.unwrap_or(126);
+        let chip_count =
+            resolve_s19j_hybrid_chip_count(admitted_variant, self.config.mining.serial_chip_count)?;
         // P2-9: capture live unique enum when ASIC init completes (preferred over config).
         let mut live_enumerated_chips: Option<u32> = None;
         let target_freq = self.config.mining.frequency_mhz;
@@ -10888,8 +12204,33 @@ impl S19jHybridMiner {
         // `PsuBypassGate` instead.
         let psu_override_cfg = self.config.power.psu_override.clone();
         let psu_override_active = psu_override_active(psu_override_cfg.as_ref());
+        // LOKI-L4 (2026-11-05, audit §5 Wave L4): the chip-rail bring-up
+        // ladder plan. `None` for every unit except a variant-DECLARED
+        // bare-apw3 chassis whose ladder A/B has been adjudicated (cont.19d
+        // decisive test) AND is running behind the default-off
+        // DCENT_AM2_CHIP_RAIL_LADDER_AB lab gate — on those units the plan
+        // drives Phase 3 (skip dsPIC SetVoltage for ladder A) and the
+        // effective-chain LM75 warmup. Loki-variant units never populate
+        // this (the ladder module is not even consulted) so their wire/log
+        // shape stays byte-identical (the sequencing-law hard requirement).
+        // Variant-unset units either REFUSE bring-up on the ADV-S17-01
+        // config-omission interlock inside Phase 0 (b) (unless a
+        // `a lab unit`/`a lab unit` fingerprint grandfathers them — byte-identical
+        // there too) and so never reach Phase 3 at all.
+        let mut chip_rail_ladder_plan: Option<
+            dcentrald_asic::dspic::chip_rail_ladder::ChipRailLadderPlan,
+        > = None;
         let psu_address = self.config.psu.i2c_address;
-        let psu_target_rail_v = self.config.psu.voltage_mv as f64 / 1000.0;
+        // LK-01 (round-5 Loki adversarial, 2026-11-05): when an override is
+        // ACTIVE its declared `voltage_v` IS the rail truth (a bare-APW3/
+        // Loki unit's pot-set fixed level) — ramping toward [psu].voltage_mv
+        // (default 15.2 V) instead was unreconciled: the declared value
+        // documents what the rail actually supplies, the generic field
+        // describes a smart PSU we do not have. Override wins when set.
+        let psu_target_rail_v = match psu_override_cfg.as_ref() {
+            Some(ovr) if psu_override_active && ovr.voltage_v > 0.0 => ovr.voltage_v,
+            _ => self.config.psu.voltage_mv as f64 / 1000.0,
+        };
         let psu_transport = self.config.psu.transport.as_str();
         let psu_heartbeat_hz = u64::from(self.config.psu.heartbeat_hz.max(1));
         let psu_heartbeat_interval = Duration::from_millis((1000 / psu_heartbeat_hz).max(1));
@@ -10974,9 +12315,141 @@ impl S19jHybridMiner {
                 warn!(
                     voltage_v = declared_rail_v,
                     "[power.psu_override].voltage_v looks unusual for an Antminer PSU rail \
-                     (expected ~12.0-14.5 V) Ã¢â‚¬â€ this is the PSU OUTPUT rail, not the ~1.3 V \
+                     (expected ~12.0-14.5 V) Ã¢â‚¬â€ this is the PSU OUTPUT rail, not the ~1.3 V \
                      chip voltage; proceeding anyway"
                 );
+            }
+
+            // ADV-S17-01 (2026-11-05 round-5 armada red-team, HIGH) — the
+            // LOKI-L1 interlock is one-directional: a DECLARED variant
+            // forces enabled=true, but nothing forces an override-ENABLED
+            // unit to declare one. A kit-less (bare-APW3) unit provisioned
+            // the pre-L1 way — [power.psu_override] enabled=true,
+            // psu_hardware_variant unset, the exact `a lab unit`-recipe shape a
+            // newly modded unit clones — would sail past the ladder guard
+            // below (it matches only `Some(BareApw3)`), assert PWR_CONTROL
+            // and run cold_boot_init WITH the dsPIC SetVoltage: ladder-B
+            // behavior by default, the unvalidated chip-rail ordering the
+            // L4 charter refuses to guess, with no refusal ever fired.
+            // Close the omission: an override-enabled unit that has NOT
+            // declared its rail topology refuses bring-up HERE — before
+            // the PWR_CONTROL assert, before any dsPIC/PSU byte — unless
+            // a live-proven `a lab unit`/`a lab unit` unit grandfathers it (the
+            // existing fleet keeps its byte-identical wire/log shape: the
+            // fingerprint checks are silent stamp-file/config reads — no
+            // logs, no wire bytes). Variant-DECLARED units take the empty
+            // arm with zero new reads or logs (sequencing law).
+            //
+            // ADV-S18-02 (2026-11-05 round-5 armada red-team, HIGH): the
+            // `a lab unit` half of the grandfather is NOT the fingerprint alone.
+            // `am2_xil_25_fingerprint_matches` is recipe/config identity
+            // (production: the signed image's board_target + Xil25Loki
+            // profile — no per-unit fact anywhere in the chain; lab: three
+            // stamp files), so a full image+config clone of `a lab unit` onto an
+            // identical-model unit used to satisfy it on the clone and
+            // walk this arm past the refusal AND the LOKI-L4 ladder. The
+            // `a lab unit` half now ALSO requires the durable per-unit identity
+            // stamp (`am2_xil_25_unit_identity_matches`: the OPERATOR-SIGNED
+            // MAC pin in /etc/dcentos/xil25_unit_identity — minted once on
+            // the live-proven unit by the toolbox ceremony
+            // `dcent xil-stamp mint` under the fleet operator key, never
+            // by a boot path — must match the LIVE primary-interface MAC
+            // AND carry a valid Ed25519 signature under the compiled-in
+            // operator public key), so a clone carries the original's pin
+            // and mismatches, and a fresh install has no pin.
+            //
+            // ADV-S19-07 (2026-11-05 round-5 armada red-team, HIGH): the
+            // original ADV-S18-02 stamp was a bare MAC line, self-mintable
+            // by ANY root shell with one printf — a sibling unit printing
+            // its OWN MAC satisfied this grandfather and silently skipped
+            // the LOKI-L4 ladder adjudication, cheaper and quieter than
+            // the disclosed clone residuals. The stamp is now operator-
+            // signed (public half compiled in like the OTA/manifest keys);
+            // the one-printf self-mint no longer verifies at all. The
+            // `a lab unit` half keeps its own per-unit proof (the launcher-
+            // supplied `DCENT_AM2_XIL109_FINGERPRINT_OVERRIDE` env after
+            // durable identity checks), so it cannot be satisfied by
+            // accident on new hardware.
+            match ovr.psu_hardware_variant {
+                // Declared topology (loki / bare-apw3 / stock-apw12): the
+                // typed paths below own it — unchanged.
+                Some(_) => {}
+                // Grandfathered `a lab unit`/`a lab unit` live-proven Loki units on
+                // the pre-L1 config shape — proceed exactly as before:
+                // `a lab unit` = fingerprint AND the operator-signed unit-identity
+                // stamp (ADV-S18-02 + ADV-S19-07); `a lab unit` = the launcher's
+                // durable-identity proof env.
+                None if (am2_xil_25_fingerprint_matches()
+                    && am2_xil_25_unit_identity_matches())
+                    || am2_xil_109_fingerprint_matches() => {}
+                None => {
+                    anyhow::bail!(
+                        "AM2 hybrid Phase 0 (b): PSU-override bring-up refused — \
+                         [power.psu_override] is enabled but psu_hardware_variant is UNSET \
+                         (the pre-LOKI-L1 config shape; ADV-S17-01). A unit on the override \
+                         path must declare its rail topology before any rail assert: \"loki\" \
+                         (APW3 + spoof board), \"bare-apw3\" (kit-less — the LOKI-L4 chip-rail \
+                         ladder interlock below then applies, and bring-up additionally \
+                         requires the cont.19d ladder adjudication behind the lab gate), or \
+                         \"stock-apw12\". Only the live-proven `a lab unit` unit — fingerprinted AND \
+                         pinned by the operator-signed unit-identity stamp \
+                         /etc/dcentos/xil25_unit_identity (ADV-S18-02 + ADV-S19-07: a \
+                         config/image clone of the `a lab unit` shape is NOT unit identity, and a \
+                         self-minted bare-MAC stamp no longer verifies — mint the stamp \
+                         OFFLINE with `dcent xil-stamp mint` under the fleet operator key \
+                         whose public half this image pins) — or a `a lab unit`-proofed unit is \
+                         grandfathered past this refusal. \
+                         The refusal is the interlock."
+                    );
+                }
+            }
+            // LOKI-L4 (2026-11-05, audit §5 Wave L4) — the chip-rail ladder
+            // interlock. Consulted ONLY on a variant-DECLARED bare-apw3
+            // chassis (a typed config fact no fleet unit carried before
+            // LOKI-L1), so loki units and `a lab unit`/`a lab unit`-fingerprinted
+            // (grandfathered) units flow past this with zero new reads,
+            // logs, or bytes (byte-identical law). A bare-apw3 unit
+            // whose ladder A/B has NOT been adjudicated by the cont.19d
+            // decisive test REFUSES bring-up HERE — before the PWR_CONTROL
+            // assert, before any dsPIC/PSU byte — because guessing a
+            // chip-rail ordering on an unvalidated fixed-rail chassis is the
+            // failure mode the interlock exists to prevent. The refusal is
+            // the interlock; it names the missing adjudication.
+            if ovr.psu_hardware_variant == Some(crate::config::PsuHardwareVariant::BareApw3) {
+                use dcentrald_asic::dspic::chip_rail_ladder::{
+                    chip_rail_ladder_adjudication_from_process_env,
+                    chip_rail_ladder_lab_gate_from_env, resolve_chip_rail_ladder,
+                    ChipRailLadderAdjudication, LadderPsuVariant,
+                };
+                let lab_gate = chip_rail_ladder_lab_gate_from_env();
+                let adjudication: ChipRailLadderAdjudication =
+                    chip_rail_ladder_adjudication_from_process_env();
+                match resolve_chip_rail_ladder(
+                    LadderPsuVariant::BareApw3,
+                    lab_gate,
+                    &adjudication,
+                ) {
+                    Ok(plan) => {
+                        info!(
+                            ordering = plan.ordering.as_adjudication_str(),
+                            steps = plan.steps.iter().map(|s| s.name).collect::<Vec<_>>().join(" -> "),
+                            skip_dspic_setvoltage = plan.skip_dspic_setvoltage,
+                            emits_psu_bytes = plan.emits_psu_bytes,
+                            lab_gate = "DCENT_AM2_CHIP_RAIL_LADDER_AB",
+                            "LOKI-L4: adjudicated chip-rail ladder plan active for this \
+                             bare-apw3 unit (bench posture; BM1362 GetAddress enum remains \
+                             the rail-truth gate)"
+                        );
+                        chip_rail_ladder_plan = Some(plan);
+                    }
+                    Err(refusal) => {
+                        anyhow::bail!(
+                            "AM2 hybrid Phase 0 (b): bare-apw3 bring-up refused by the \
+                             LOKI-L4 chip-rail ladder interlock before any rail assert: \
+                             {refusal}"
+                        );
+                    }
+                }
             }
             if self
                 .config
@@ -11046,14 +12519,24 @@ impl S19jHybridMiner {
             }
 
             //  (2026-05-22) Ã¢â‚¬â€ log operator-declared psu_hardware_variant
-            // ( EE-LOKI-001 telemetry). Metadata only, not consumed by
-            // any mining decision path; useful for fleet inventory + future
-            // telemetry surfaces.
+            // ( EE-LOKI-001 telemetry; LOKI-L1 2026-11-05: now a TYPED
+            // chassis fact in config.rs — the validate() interlock guarantees
+            // a declared loki/bare-apw3 unit reached this branch with
+            // enabled=true, and bare-apw3 additionally carries
+            // no_smbus_peer=true). Rendered value is byte-identical to the
+            //  string log.
             info!(
-                psu_hardware_variant = ovr.psu_hardware_variant.as_deref().unwrap_or("(unset)"),
+                psu_hardware_variant = ovr
+                    .psu_hardware_variant
+                    .as_ref()
+                    .map(|v| v.as_str())
+                    .unwrap_or("(unset)"),
                 "[T+{}] Phase 0 (b): operator-declared psu_hardware_variant = {}",
                 t(),
-                ovr.psu_hardware_variant.as_deref().unwrap_or("(unset)")
+                ovr.psu_hardware_variant
+                    .as_ref()
+                    .map(|v| v.as_str())
+                    .unwrap_or("(unset)")
             );
 
             // W1.5 RE (2026-06-13, jig-decoded; CORRECTED 2026-06-13 after a code
@@ -11126,6 +12609,23 @@ impl S19jHybridMiner {
                     t_ms = t(),
                     "[T+{}] Phase 0c: no_smbus_peer=true Ã¢â‚¬â€ hard-skipping smart-APW12 probe \
                      (operator-declared bare APW3; closes EE-LOKI-001 phantom-device hazard)",
+                    t()
+                );
+                psu_arc = None;
+            } else if ovr.psu_hardware_variant
+                == Some(crate::config::PsuHardwareVariant::BareApw3)
+            {
+                // LOKI-L2 (2026-11-05, audit §5 Wave L2) — defense-in-depth:
+                // the declared bare-apw3 variant hard-skips the lenient
+                // probe BY CONSTRUCTION, even if a caller constructed the
+                // config in code and bypassed config validate() (which
+                // already refuses bare-apw3 without no_smbus_peer=true).
+                // Unreachable for validated fleet configs; zero smart bytes
+                // on a chassis whose operator declared no 0x10 peer.
+                info!(
+                    t_ms = t(),
+                    "[T+{}] Phase 0c: psu_hardware_variant=bare-apw3 — hard-skipping \
+                     smart-APW12 probe (variant-typed software-only posture)",
                     t()
                 );
                 psu_arc = None;
@@ -11207,10 +12707,31 @@ impl S19jHybridMiner {
                                  de-energizes PWR_CONTROL)"
                             );
                         } else {
+                            // LOKI-L2 (2026-11-05, audit §5 Wave L2 — the
+                            // presence-assertion anomaly): a unit DECLARED
+                            // loki whose bus is silent is a topology anomaly
+                            // (the spoof board should answer GetFwVersion);
+                            // the 30 s spoof watchdog story is now uncertain
+                            // while PWR_CONTROL-only proceeds (the rail EN is
+                            // the host line on this chassis either way).
+                            // Variant-keyed: variant-unset legacy units keep
+                            // their byte-identical log shape.
+                            if ovr.psu_hardware_variant
+                                == Some(crate::config::PsuHardwareVariant::Loki)
+                            {
+                                warn!(
+                                    "[T+{}] LOKI-L2 anomaly: psu_hardware_variant=loki is \
+                                     DECLARED but the smart bus is silent — the Loki spoof board \
+                                     is not answering at 0x{:02X}. Proceeding PWR_CONTROL-only; \
+                                     verify the spoof daughter-board / i2c-0 wiring.",
+                                    t(),
+                                    psu_address
+                                );
+                            }
                             info!(
                                 t_ms = t(),
                                 "[T+{}] Phase 0 (b): smart-APW12 opportunistic bring-up returned no PSU \
-                                 (Loki-removed or genuinely-silent bus) Ã¢â‚¬â€ proceeding with \
+                                 (Loki-removed or genuinely-silent bus) — proceeding with \
                                  PWR_CONTROL-only (legacy psu_override behaviour)",
                                 t()
                             );
@@ -11864,7 +13385,7 @@ impl S19jHybridMiner {
         // Phase 1: PIC detect + enable  (Pic0x89, fw 0x89, RESET BANNED)
         // Phase 2: Fan bring-up (owned by fan controller Ã¢â‚¬â€ we just wait "Fans OK")
         // Phase 3: PIC SetOutputState per-chain 13.7 V
-        // Phase 4: Chain reset (UART reset baud Ã¢â‚¬â€ no board-control writes per Agent 14)
+        // Phase 4: Chain reset (UART reset baud Ã¢â‚¬â€ no board-control writes per hardware capture)
         // Phase 5: Chain enumeration @ 115200
         // Phase 6: TicketMask Ã¢â€ â€™ PLL Ã¢â€ â€™ ADCControl Ã¢â€ â€™ OpenDrain (inside init_asic_chain)
         // Phase 7: Baud upgrade to 3.125 Mbaud (inside init_asic_chain)
@@ -11998,7 +13519,7 @@ impl S19jHybridMiner {
             // Read FW version via service-serialized write/sleep/read probes.
             // On .139 the observed FW is 0x86 (S19j framed variant); bosminer's
             // own drivers don't support 0x86 (only 0x88/0x89/0xB9/0xFE) which
-            // is why bosminer crash-loops on this unit. Agent 21 confirmed
+            // is why bosminer crash-loops on this unit. Hardware logs confirmed
             // 0x86 and 0x89 share the same framed-protocol command bytes, so
             // our `Pic0x89::new_with_fw` accepts either and routes the right
             // firmware enum to `DspicController` internally.
@@ -12461,7 +13982,17 @@ impl S19jHybridMiner {
             // Default-OFF: when the env gate is unset this block is inert and
             // the chain-pic warmup is not added (fleet byte-identical).
             // ====================================================================
-            if bosminer_warmup::am2_dspic_sensor_only_enabled() {
+            // LOKI-L4 (2026-11-05): this block ALSO fires when the adjudicated
+            // chip-rail ladder plan selected ladder A (DsPicOnly) for a
+            // variant-declared bare-apw3 unit — ladder A's FIRST step is the
+            // LM75 ×17 warmup on the effective-chain dsPIC. Bare-apw3-only
+            // by construction (the plan is None for every other unit), so
+            // the fleet/log shape outside the lab posture is unchanged.
+            let ladder_a_active = chip_rail_ladder_plan
+                .as_ref()
+                .is_some_and(|plan| plan.ordering
+                    == dcentrald_asic::dspic::chip_rail_ladder::ChipRailLadderOrdering::DsPicOnly);
+            if bosminer_warmup::am2_dspic_sensor_only_enabled() || ladder_a_active {
                 if let Some(chain_addr) = effective_chain_dspic_addr {
                     if chain_addr != selected_pic_addr {
                         info!(
@@ -13747,9 +15278,17 @@ impl S19jHybridMiner {
                     // 0x10 SetVoltage still fires). The env is AND-gated with the
                     // `a lab unit` fingerprint HERE (the platform fingerprint is not
                     // visible from the platform-agnostic dcentrald-asic crate).
-                    let skip_setvoltage_keep_enable_active =
-                        bosminer_warmup::am2_dspic_skip_setvoltage_keep_enable_enabled()
-                            && am2_xil_25_fingerprint_matches();
+                    let skip_setvoltage_keep_enable_active = (bosminer_warmup::
+                        am2_dspic_skip_setvoltage_keep_enable_enabled()
+                            && am2_xil_25_fingerprint_matches())
+                        // LOKI-L4 (2026-11-05): an adjudicated ladder-A plan
+                        // (DsPicOnly) on a variant-declared bare-apw3 unit
+                        // skips the dsPIC SetVoltage BY PLAN — the A/B is
+                        // "rail-up with NO dsPIC SetVoltage vs with" and the
+                        // operator recorded the "without" verdict via the
+                        // cont.19d decisive test. Bare-apw3-only by
+                        // construction; fleet/loki paths unchanged.
+                        || ladder_a_active;
                     pic.set_skip_setvoltage_keep_enable(skip_setvoltage_keep_enable_active);
                     // Bosminer-minimal ENABLE (2026-06-07, `a lab unit` standalone
                     // cold-engage) Ã¢â‚¬â€ the CONSOLIDATED fix for the LIVE-confirmed
@@ -14890,18 +16429,18 @@ impl S19jHybridMiner {
             }
 
             // Phase 3b1-relay: send BM1362 UART relay enable BEFORE the chain
-            // UART RX gate ( kernel-module RE finding). The MMIO at
-            // 0x43D00030/34 is a read-only status mirror Ã¢â‚¬â€ the actual
-            // relay-enable mechanism is a serial broadcast write to BM1362
-            // chip register 0x2C (and 0x34 alt). Chips do NOT emit on chain
-            // UART until they receive this broadcast. The gate at Phase 3b2
-            // expects chip chatter that requires this broadcast Ã¢â‚¬â€ moving the
-            // broadcast BEFORE the gate breaks the chicken-and-egg problem.
+            // UART RX gate only for an explicit lab capture (PF-03b).
+            // The candidate pair targets ASIC registers 0x2C and 0x34 on
+            // the chip UART. The 0x43D00030/34 diagnostic mirrors occupy a
+            // separate FPGA address space.
             //
-            // init_asic_chain (Phase 4-7) ALSO sends this broadcast (at
-            // line ~1547); double-write is harmless (chip has same value
-            // already). We send here as well so the chain UART RX gate has a
-            // chance to see chip output before init_asic_chain runs.
+            // The held bosminer cold-boot trace contains no chip-serial
+            // writes to either register. The June  run enumerated
+            // 126 chips and returned shares with the ASIC broadcasts off.
+            //
+            // In the legacy sequence Step 4b repeats the capture at 115200.
+            // Step 6 can repeat it after switching to fast UART. The shipped
+            // SkipFastUart setting returns from init before that stage.
             match SerialChainBackend::open_with_preference(
                 fpga_chain_id,
                 &chain_uart_device,
@@ -16230,7 +17769,10 @@ impl S19jHybridMiner {
                     let chips = u16::try_from(chips).context("firstlight census count exceeds its bound")?;
                     let chain_id = am2_chain_id_for_pic_addr(selected_pic_addr)
                         .context("firstlight primary chain has no exact controller identity")?;
-                    crate::firstlight_census::publish("am2-s19j", &[(chain_id, 0x1362, chips)])
+                    crate::firstlight_census::publish(
+                        admitted_board_target,
+                        &[(chain_id, 0x1362, chips)],
+                    )
                 })();
                 break 'mining_route report;
             }
@@ -16482,21 +18024,37 @@ impl S19jHybridMiner {
                     _ = thermal_timer.tick() => {
                         watchdog_liveness.mark_progress();
                         if let Some(sup) = thermal_supervisor.as_mut() {
-                            if let Err(e) =
-                                sup.poll_and_check(Am2ThermalPollStage::Runtime("runtime"))
-                            {
-                                error!(error = %e, "AM2 runtime thermal supervisor tripped Ã¢â‚¬â€ forcing home hard-stop");
-                                if dispatch_life.is_admitted() {
-                                    let _ = hybrid_revoke_and_stop_watchdog_feed(
-                                        &mut dispatch_life,
-                                        DispatchRevocationCause::ThermalCutoff,
-                                        home_profile_pwm,
-                                        &watchdog_feed_stop,
-                                    );
+                            match sup.poll_and_check(Am2ThermalPollStage::Runtime("runtime")) {
+                                Err(e) => {
+                                    error!(error = %e, "AM2 runtime thermal supervisor tripped Ã¢â‚¬â€ forcing home hard-stop");
+                                    if dispatch_life.is_admitted() {
+                                        let _ = hybrid_revoke_and_stop_watchdog_feed(
+                                            &mut dispatch_life,
+                                            DispatchRevocationCause::ThermalCutoff,
+                                            home_profile_pwm,
+                                            &watchdog_feed_stop,
+                                        );
+                                    }
+                                    force_am2_thermal_hard_stop(&self.config, "runtime-thermal-fail-closed");
+                                    self.shutdown.cancel();
+                                    break;
                                 }
-                                force_am2_thermal_hard_stop(&self.config, "runtime-thermal-fail-closed");
-                                self.shutdown.cancel();
-                                break;
+                                Ok(temp_c) => {
+                                    if sup.poll_fan_fault(temp_c) {
+                                        error!(temp_c, "AM2 required fan motion absent while hot; cutting hash power");
+                                        if dispatch_life.is_admitted() {
+                                            let _ = hybrid_revoke_and_stop_watchdog_feed(
+                                                &mut dispatch_life,
+                                                DispatchRevocationCause::FanFailure,
+                                                home_profile_pwm,
+                                                &watchdog_feed_stop,
+                                            );
+                                        }
+                                        force_am2_thermal_hard_stop(&self.config, "fifo-fan-fault");
+                                        self.shutdown.cancel();
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -16656,6 +18214,7 @@ impl S19jHybridMiner {
                                 asic_job_id,
                                 WorkEntry {
                                     work_generation: work.work_generation,
+                                    pool_target_difficulty: work.pool_target_difficulty,
                                     job_id: work.job_id.clone(),
                                     extranonce2: work.extranonce2.clone(),
                                     ntime: work.ntime,
@@ -16813,6 +18372,7 @@ impl S19jHybridMiner {
                                 shares_submitted += 1;
                                 let share = dcentrald_stratum::types::ValidShare {
                                     work_generation: entry.work_generation,
+                                    pool_target_difficulty: entry.pool_target_difficulty,
                                     worker_name: self.config.pool.worker.clone(),
                                     job_id: entry.job_id.clone(),
                                     extranonce2: entry.extranonce2.clone(),
@@ -16973,7 +18533,7 @@ impl S19jHybridMiner {
                 anyhow::ensure!(temperature.is_finite() && temperature > 0.0 && temperature < 125.0,
                     "firstlight final XADC observation is invalid");
                 let (_, pwm) = am2_read_fan_rpm_and_pwm().context("firstlight final fan readback unavailable")?;
-                crate::firstlight_census::publish_work("am2-s19j",
+                crate::firstlight_census::publish_work(admitted_board_target,
                     share_accounting.accepted(), share_accounting.rejected(),
                     share_accounting.hashrate_ghs_since(cold_boot_start),
                     cold_boot_start.elapsed().as_secs(), &[temperature], pwm)
@@ -17471,10 +19031,28 @@ fn calculate_work_time_bm1362(freq_mhz: u16) -> u32 {
     work_time.max(1)
 }
 
+/// Process-wide serialization guard for tests that mutate the global
+/// `DCENT_TWIN_SERIAL_TTYPS` environment. `std::env::set_var` is
+/// process-global and cargo runs `#[test]`s on multiple threads; any test
+/// in this binary that sets that var MUST hold this lock for the duration
+/// (same pattern as `dcentrald-stratum/src/v2/auth.rs` `ENV_TEST_LOCK`).
+#[cfg(test)]
+pub(crate) static TWIN_TTYPS_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::{
         admit_open_core_rail_plan,
+        // T1/W4 follow-up 1 (2026-11-01): gated BM1362 die-temp readback —
+        // poller, teardown guard, gate/config knobs and the source-contract
+        // needles the tests pin.
+        am2_bm1362_chip_temp_interval_s,
+        am2_bm1362_chip_temp_readback_enabled,
+        am2_bm1362_chip_temp_window_chips,
+        Am2Bm1362DieTempPoller,
+        AM2_BM1362_CHIP_TEMP_INTERVAL_S_ENV,
+        AM2_BM1362_CHIP_TEMP_READBACK_ENV,
+        AM2_BM1362_CHIP_TEMP_WINDOW_ENV,
         // RE-018 cold-wake byte-exact decode constants + cold-sequence gate.
         // Pre-existing module-scope items that `re018_decoded_register_values_are_byte_exact`
         // asserts on but were never imported into this test module, so the binary
@@ -17505,11 +19083,18 @@ mod tests {
         am2_rolling_window_baseline,
         am2_safe_teardown_enabled,
         am2_serial_echoed_job_id,
+        // E6/A1 twin-capture e2e: the production serial-nonce parse the
+        // attribution fields come from.
+        parse_bm1362_serial_nonce,
         am2_teardown_params,
         am2_uart_fallback_candidates,
         arm_am2_teardown_params,
         board_control_uio_number,
         build_am2_freq_only_autotuner_config,
+        // §9.6 producer-side chain-tag law: both am2 serial work-frame
+        // builders (legacy + chain-tagged) for the frame-level tests.
+        build_am2_serial_work_frame,
+        build_am2_serial_work_frame_for_chain,
         compute_quiet_idle_pwm,
         detected_dspic_fw_allows_voltage_commands,
         filter_am2_hybrid_temps,
@@ -17574,6 +19159,34 @@ mod tests {
         S19_DSPIC_ADDRS,
         TICKET_MASK_256,
     };
+
+    #[test]
+    fn ttyps_twin_flag_gates_am2_slot_derivation_only_for_tty_ps1() {
+        // Fold C1-F2, twin scope only. Default: ttyPS1 has no slot (the
+        // single-chain runtime fail-closes on it). With the flag: ttyPS1 maps
+        // to slot 0 and nothing else changes — canonical ttyS slots are
+        // identical either way, and no other ttyPS/ttyUSB name is admitted.
+        let _guard = super::TWIN_TTYPS_ENV_TEST_LOCK.lock().unwrap();
+        assert_eq!(super::am2_slot_from_serial_device("/dev/ttyPS1"), None);
+        std::env::set_var("DCENT_TWIN_SERIAL_TTYPS", "1");
+        assert_eq!(super::am2_slot_from_serial_device("/dev/ttyPS1"), Some(0));
+        assert_eq!(
+            super::am2_pic_addr_from_serial_device("/dev/ttyPS1"),
+            Some(0x20)
+        );
+        for refused in ["/dev/ttyPS0", "/dev/ttyPS2", "/dev/ttyUSB0"] {
+            assert_eq!(super::am2_slot_from_serial_device(refused), None);
+        }
+        for (uart, slot) in [
+            ("/dev/ttyS1", 0),
+            ("/dev/ttyS2", 1),
+            ("/dev/ttyS3", 2),
+            ("/dev/ttyS4", 3),
+        ] {
+            assert_eq!(super::am2_slot_from_serial_device(uart), Some(slot));
+        }
+        std::env::remove_var("DCENT_TWIN_SERIAL_TTYPS");
+    }
 
     #[test]
     fn hybrid_terminal_safe_off_marker_consumes_watchdog_closeout_receipt() {
@@ -17859,6 +19472,23 @@ mod tests {
                     .find("force_pwr_control_low(")
                     .expect("queued Drop must cut PWR_CONTROL")
         );
+
+        // All four fan-lowering routes require the returned OFF readback.
+        let home = S19J_SOURCE.split_once("fn force_am2_home_hard_stop(").unwrap().1
+            .split_once("async fn force_am2_home_hard_stop_blocking(").unwrap().0;
+        assert!(home.contains("custody_receipt.verified.then_some(()).ok_or(())"));
+        assert!(home.find("custody_receipt.verified").unwrap() < home.find("force_am2_fans_to_quiet_idle(").unwrap());
+        for (start, params) in [
+            ("fn execute_blocking(", "self.pwr_control_gpio.as_deref(), reason"),
+            ("impl Drop for Am2HomeHardStopGuard", "pwr_control_gpio.as_deref(), \"run-scope-drop\""),
+            ("pub fn panic_hook_best_effort_teardown()", "params.pwr_control_gpio.as_deref(), \"panic-hook\""),
+        ] {
+            let body = S19J_SOURCE.split_once(start).unwrap().1;
+            let guard = format!("if force_pwr_control_low({params}) {{");
+            let guarded = body.split_once(&guard).expect("quiet command needs the exact endpoint receipt").1
+                .split_once('}').unwrap().0;
+            assert!(guarded.contains("force_am2_fans_to_quiet_idle("));
+        }
 
         let normal_shutdown = S19J_SOURCE
             .split("let power_control_closeout = if feeders_quiesced")
@@ -18496,6 +20126,7 @@ worker = "test"
 
         let entry = WorkEntry {
             work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             job_id: "job".to_string(),
             extranonce2: "00000000".to_string(),
             ntime: 0x6655_4433,
@@ -18614,6 +20245,7 @@ worker = "test"
             slot,
             WorkEntry {
                 work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+                pool_target_difficulty: 1.0,
                 job_id: job_label.to_string(),
                 extranonce2: "00000000".to_string(),
                 ntime: 0x6655_4433,
@@ -18626,6 +20258,212 @@ worker = "test"
                 version_bits_per_midstate: vec![None],
                 version_rolling_enabled: false,
             },
+        );
+    }
+
+    // ====================================================================
+    // E6 end-to-end proof, daemon-loop leg (lane A1, 2026-10-11)
+    // ====================================================================
+    //
+    // The committed emu-twin lane-true capture
+    // (dcentrald-asic/src/bm1362/twin_lane_capture.json — generated by
+    // DCENT_OS_Antminer/emu-twin/harness/generate_lane_capture.py from the
+    // twin's REAL sha256d lane search) is fed through the production
+    // `Am2SerialChainState::ingest_rx` decode + attribution path with the
+    // twin's own job header material and share target, and the per-chip
+    // bins + `HwErrTracker` EWMA are graded against the ground-truth
+    // ledger. The decode-leg proof (parse-level) lives in dcentrald-asic's
+    // uart_transport tests. No live daemon<->chain_server harness exists
+    // yet for BM1362 serial, so the proof is at the library boundary.
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+            .collect()
+    }
+
+    fn hex_array32(hex: &str) -> [u8; 32] {
+        let bytes = hex_bytes(hex);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        out
+    }
+
+    /// Ingest one twin capture chain stream and return
+    /// `(state, expected_clean, per-frame (decoded_chip, corruption))`.
+    fn ingest_twin_capture_chain(mode: &str) -> (Am2SerialChainState, usize, Vec<(u8, &str)>) {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dcentrald-asic/src/bm1362/twin_lane_capture.json"
+        )))
+        .expect("committed twin capture parses");
+        let chip_count = fixture["chip_count"].as_u64().expect("chip_count") as u8;
+        let material = &fixture["job_material"];
+        let chain_json = fixture["chains"]
+            .as_array()
+            .expect("chains")
+            .iter()
+            .find(|c| c["hw_error_mode"].as_str() == Some(mode))
+            .unwrap_or_else(|| panic!("no {mode} chain in capture"));
+
+        let mut state = Am2SerialChainState::new(0);
+        state.configure_attribution(chip_count);
+        // Seed one WorkEntry per job with the twin's EXACT header material
+        // (internal byte order — `build_block_header` and the twin's
+        // `header_prefix()` share the LE-word/raw-32B conventions) and the
+        // twin's real share target, so clean nonces validate and corrupted
+        // ones fail exactly like they would on the wire.
+        for job_id in [24u8, 40, 56] {
+            let m = &material[job_id.to_string()];
+            let slot = am2_serial_echoed_job_id(job_id);
+            state.bookkeeping.history.push(
+                slot,
+                WorkEntry {
+                    work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+                    pool_target_difficulty: 1.0,
+                    job_id: format!("twin-{job_id}"),
+                    extranonce2: "00000000".to_string(),
+                    ntime: m["ntime"].as_u64().expect("ntime") as u32,
+                    nbits: m["nbits"].as_u64().expect("nbits") as u32,
+                    version: m["version"].as_u64().expect("version") as u32,
+                    pool_version_mask: 0x1fff_e000,
+                    share_target: hex_array32(m["share_target_hex"].as_str().expect("target")),
+                    prev_block_hash: hex_array32(
+                        m["prev_block_hash_hex"].as_str().expect("prev"),
+                    ),
+                    merkle_root: hex_array32(m["merkle_root_hex"].as_str().expect("merkle")),
+                    version_bits_per_midstate: vec![None],
+                    version_rolling_enabled: false,
+                },
+            );
+        }
+
+        let mut stream = Vec::new();
+        let mut expected_clean = 0usize;
+        let mut decoded_per_frame = Vec::new();
+        for frame in chain_json["frames"].as_array().expect("frames") {
+            let frame_bytes = hex_bytes(frame["hex"].as_str().expect("hex"));
+            let nr = parse_bm1362_serial_nonce(&frame_bytes).expect("twin frame parses");
+            // Re-borrow as 'static so the ledger tags outlive the JSON value.
+            let corruption: &'static str = match frame["corrupted"].as_str().expect("corrupted")
+            {
+                "none" => "none",
+                "free" => "free",
+                "field" => "field",
+                other => panic!("unknown corruption tag {other}"),
+            };
+            if corruption == "none" {
+                expected_clean += 1;
+            }
+            decoded_per_frame.push((nr.chip_index, corruption));
+            stream.extend_from_slice(&frame_bytes);
+        }
+        let mut errors_sink = 0u64;
+        let shares = state.ingest_rx(&stream, "twin", &mut errors_sink);
+        assert_eq!(
+            shares.len(),
+            expected_clean,
+            "every CLEAN twin nonce must validate against the twin's own job material"
+        );
+        (state, expected_clean, decoded_per_frame)
+    }
+
+    /// Free-bits corruption (the default injection mode): the daemon-loop
+    /// attribution bins match the ledger EXACTLY — valid nonces at the true
+    /// chip, HW errors at the true chip (corrupted nonces fail validation
+    /// but keep their identity), EWMA rises ONLY on the injected chips
+    /// (12, 87), zero out-of-range.
+    #[test]
+    fn am2_serial_attribution_e2e_twin_free_mode() {
+        let (state, expected_clean, frames) = ingest_twin_capture_chain("free");
+        let att = state.attribution();
+        assert_eq!(att.chip_count(), 126);
+
+        // Expected bins straight from the ledger (via the same decode the
+        // loop used — the E6 §4.4 division law).
+        let mut exp_nonces = vec![0u64; 126];
+        let mut exp_hw = vec![0u64; 126];
+        for (chip, corruption) in &frames {
+            let bin = if *corruption == "none" {
+                &mut exp_nonces
+            } else {
+                &mut exp_hw
+            };
+            bin[*chip as usize] += 1;
+        }
+        assert_eq!(att.per_chip_nonces(), exp_nonces.as_slice());
+        assert_eq!(att.per_chip_hw_errors(), exp_hw.as_slice());
+        assert_eq!(
+            att.per_chip_nonces().iter().sum::<u64>(),
+            expected_clean as u64
+        );
+        // The injected chips (12, 87) carry ALL the per-chip HW errors.
+        for fault in [12usize, 87] {
+            assert!(exp_hw[fault] > 0);
+            assert!(
+                att.hw_err_ewma().rate_for(fault as u8).unwrap() > 0.5,
+                "EWMA on injected chip {fault} must be high"
+            );
+        }
+        // Neighbors stay clean — T4(d): the exact observable the autotuner's
+        // TABS binary search consumes.
+        for chip in 0u8..126 {
+            if (usize::from(chip) == 12 || usize::from(chip) == 87)
+                || exp_nonces[usize::from(chip)] == 0
+            {
+                continue;
+            }
+            let rate = att.hw_err_ewma().rate_for(chip);
+            assert!(
+                rate.is_none_or(|r| r < 0.02),
+                "clean chip {chip} EWMA must stay under the 2% gate, got {rate:?}"
+            );
+        }
+        assert_eq!(att.out_of_range_count(), 0, "free mask cannot move identity");
+        assert_eq!(att.unattributed_count(), 0);
+    }
+
+    /// Field corruption (explicit injection): each corrupted nonce lands in
+    /// the ledger-PREDICTED bin — a foreign in-range chip's HW-error bin
+    /// (validation fails) or the out-of-range counter — and the TRUE chip
+    /// (40) is invisible to the daemon (all its emissions moved away): the
+    /// documented T3(b) limit of the channel, pinned here so A2 wiring
+    /// knows which failure class the tuner can and cannot see.
+    #[test]
+    fn am2_serial_attribution_e2e_twin_field_mode() {
+        let (state, expected_clean, frames) = ingest_twin_capture_chain("field");
+        let att = state.attribution();
+
+        let mut exp_nonces = vec![0u64; 126];
+        let mut exp_hw = vec![0u64; 126];
+        let mut exp_out_of_range = 0u64;
+        for (chip, corruption) in &frames {
+            match *corruption {
+                "none" => exp_nonces[*chip as usize] += 1,
+                // Predicted: the DECODED (moved) chip index; out-of-range
+                // ones count at the chain level, never as a chip sample.
+                "field" => {
+                    if (*chip as usize) < 126 {
+                        exp_hw[*chip as usize] += 1;
+                    } else {
+                        exp_out_of_range += 1;
+                    }
+                }
+                other => panic!("unknown corruption {other}"),
+            }
+        }
+        assert_eq!(att.per_chip_nonces(), exp_nonces.as_slice());
+        assert_eq!(att.per_chip_hw_errors(), exp_hw.as_slice());
+        assert_eq!(att.out_of_range_count(), exp_out_of_range);
+        // Chip 40 (the field-fault chip) never appears as itself: its clean
+        // count is zero and the daemon is blind to its corruption.
+        assert_eq!(exp_nonces[40], 0);
+        assert_eq!(exp_hw[40], 0);
+        assert!(att.hw_err_ewma().rate_for(40).is_none());
+        assert_eq!(
+            att.per_chip_nonces().iter().sum::<u64>(),
+            expected_clean as u64
         );
     }
 
@@ -18767,13 +20605,264 @@ worker = "test"
         assert_eq!(chain_b.shares_submitted, 1);
 
         // Crucially: chain A never saw chain B's nonce (different chain UARTs)
-        // Ã¢â‚¬â€ feeding A's frame to B yields NO share because B's slot holds jobB
+        // Ã¢â€â€the feeding A's frame to B yields NO share because B's slot holds jobB
         // but A's nonce is genuinely B's only if B mined it; B did not ingest
         // A's bytes, so A's nonce is unknown to B. Prove the isolation directly:
         // a fresh chain that never ingested a frame has zero shares.
         let fresh = Am2SerialChainState::new(2);
         assert_eq!(fresh.total_nonces, 0);
         assert_eq!(fresh.shares_submitted, 0);
+    }
+
+    // ====================================================================
+    // §9.6 producer-side chain-tag law, daemon accounting leg (E15 §9.6;
+    // producer-chain lane 2026-10-13). The closed loop: dispatch under
+    // slot N's nonce space -> RESULT nonce drawn from that space -> decoded
+    // nibble == N -> ledger books a Match; foreign/impossible nibbles are
+    // HW-error-class accounting events that NEVER gate the share.
+    // ====================================================================
+
+    /// Build a nonce RESULT frame whose DIVISION-LAW (BE attribution) word is
+    /// `word` — i.e. the frame `parse_bm1362_serial_nonce` sees as
+    /// `attribution_word() == word` (the helper takes the LE share-path nonce,
+    /// which is the word byte-swapped).
+    fn make_chain_tagged_nonce_frame(sent_job_id: u8, attribution_word: u32, vbits_raw: u16) -> Vec<u8> {
+        make_dual_chain_nonce_frame(sent_job_id, attribution_word.swap_bytes(), vbits_raw)
+    }
+
+    /// A structurally valid nonce word from `slot`'s §9.6 space (chip 87 on
+    /// the stride-2 ladder, core 5, free bits 0x123).
+    fn chain_tag_sample_word(slot: u8) -> u32 {
+        dcentrald_common::chain_nonce_space::ChainNonceSpace::new(slot)
+            .expect("slot < 4")
+            .sample_nonce_word(87 * 2, 5, 0x123)
+    }
+
+    #[test]
+    fn am2_chain_tag_round_trip_books_a_match() {
+        // Chain bound to physical slot 2 (the `a lab unit` ttyS3 chain): a nonce
+        // drawn from slot 2's assigned space decodes back to 2.
+        let mut chain = Am2SerialChainState::new(1);
+        chain.bind_chain_slot(2);
+        assert_eq!(chain.chain_slot, Some(2));
+
+        let sent = AM2_SERIAL_JOB_ID_STEP;
+        seed_permissive_work_entry(&mut chain, sent, "jobTag");
+
+        let frame = make_chain_tagged_nonce_frame(sent, chain_tag_sample_word(2), 0x0000);
+        let mut errors = 0u64;
+        let shares = chain.ingest_rx(&frame, "w", &mut errors);
+        assert_eq!(shares.len(), 1, "tagged nonce must still validate as a share");
+        assert_eq!(errors, 0);
+        let ledger = chain.chain_tag_ledger();
+        assert_eq!(ledger.checks(), 1);
+        assert_eq!(ledger.matched(), 1);
+        assert_eq!(ledger.mismatched(), 0);
+        assert_eq!(ledger.out_of_range(), 0);
+    }
+
+    #[test]
+    fn am2_chain_tag_cross_chain_nonce_is_accounted_not_gating() {
+        // The negative leg: slot 2's chain ingests a nonce whose nibble names
+        // chain 0 (e.g. cross-wired UART traffic or silicon that ignores the
+        // tagged start nonce). The mismatch is a HW-error-class accounting
+        // event (counter + error signal) — the share itself still flows
+        // (permissive target) because full-header validation stays the sole
+        // gate.
+        let mut chain = Am2SerialChainState::new(1);
+        chain.bind_chain_slot(2);
+
+        let sent = AM2_SERIAL_JOB_ID_STEP;
+        seed_permissive_work_entry(&mut chain, sent, "jobX");
+
+        let frame = make_chain_tagged_nonce_frame(sent, chain_tag_sample_word(0), 0x0000);
+        let mut errors = 0u64;
+        let shares = chain.ingest_rx(&frame, "w", &mut errors);
+        assert_eq!(shares.len(), 1, "mismatch must NOT gate the share");
+        assert_eq!(errors, 1, "mismatch feeds the HW-error signal");
+        let ledger = chain.chain_tag_ledger();
+        assert_eq!(ledger.checks(), 1);
+        assert_eq!(ledger.mismatched(), 1);
+        assert_eq!(ledger.matched(), 0);
+        assert_eq!(ledger.out_of_range(), 0);
+        assert!(chain.chain_tag_mismatch_logged, "first mismatch latches the one-shot warn");
+    }
+
+    #[test]
+    fn am2_chain_tag_impossible_chain_is_error_binned() {
+        // Nibble >= 4 names an impossible chain (runtime_chain[4]) — the
+        // stock error bin. Still accounted, still never a share gate.
+        let mut chain = Am2SerialChainState::new(0);
+        chain.bind_chain_slot(0);
+
+        let sent = AM2_SERIAL_JOB_ID_STEP;
+        seed_permissive_work_entry(&mut chain, sent, "jobE");
+
+        let impossible_word = chain_tag_sample_word(7 & 0x3) | 0x7; // nibble 7
+        assert_eq!(impossible_word & 0xF, 7);
+        let frame = make_chain_tagged_nonce_frame(sent, impossible_word, 0x0000);
+        let mut errors = 0u64;
+        let shares = chain.ingest_rx(&frame, "w", &mut errors);
+        assert_eq!(shares.len(), 1, "impossible-chain nibble must NOT gate the share");
+        assert_eq!(errors, 1);
+        let ledger = chain.chain_tag_ledger();
+        assert_eq!(ledger.out_of_range(), 1);
+        assert_eq!(ledger.mismatched(), 0);
+        assert_eq!(ledger.matched(), 0);
+    }
+
+    #[test]
+    fn am2_chain_tag_unbound_chain_keeps_legacy_accounting() {
+        // A chain with no bound slot (the proven single-chain semantics) does
+        // no cross-check at all: any nibble arrives with zero tag events and
+        // zero error-signal contribution.
+        let mut chain = Am2SerialChainState::new(0);
+        assert_eq!(chain.chain_slot, None);
+
+        let sent = AM2_SERIAL_JOB_ID_STEP;
+        seed_permissive_work_entry(&mut chain, sent, "jobL");
+
+        // 0xDEAD_BEEF carries nibble 0xF (impossible) on the BE view; the
+        // legacy path must not care.
+        let frame = make_dual_chain_nonce_frame(sent, 0xDEAD_BEEF, 0x0000);
+        let mut errors = 0u64;
+        let shares = chain.ingest_rx(&frame, "w", &mut errors);
+        assert_eq!(shares.len(), 1);
+        assert_eq!(errors, 0);
+        let ledger = chain.chain_tag_ledger();
+        assert_eq!(ledger.checks(), 0);
+    }
+
+    #[test]
+    fn am2_chain_tag_bind_refuses_impossible_slots() {
+        use dcentrald_common::chain_nonce_space::ChainTagProducerPath;
+        let mut chain = Am2SerialChainState::new(1);
+        chain.bind_chain_slot(4);
+        chain.bind_chain_slot(15);
+        assert_eq!(chain.chain_slot, None, "slots >= 4 must leave the chain unbound");
+        // : each impossible-slot bind refusal is a booked ledger
+        // decision (degraded to the untagged proven path).
+        assert_eq!(
+            chain
+                .chain_tag_ledger()
+                .retag(ChainTagProducerPath::Am2DualChain)
+                .refused(),
+            2
+        );
+        chain.bind_chain_slot(3);
+        assert_eq!(chain.chain_slot, Some(3));
+    }
+
+    #[test]
+    fn am2_next_work_frame_books_retag_decisions_per_bound_slot() {
+        // : the AM2 dual-chain producer path books one ledger
+        // decision per dispatched work frame — the bound slot's per-slot
+        // bin, the per-family BM1362 bin, and (for slot 0 / unbound) the
+        // degenerate byte-identical form.
+        use dcentrald_common::chain_nonce_space::{
+            ChainTagLedger, ChainTagProducerPath, SerialChainGeneration,
+        };
+        let job = || dcentrald_stratum::types::JobTemplate {
+            work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            v1_work_domain: None,
+            job_id: "jt".to_string(),
+            prev_block_hash: [0x11; 32],
+            coinbase1: Vec::new(),
+            coinbase2: Vec::new(),
+            merkle_branches: Vec::new(),
+            version: 0x2000_0000,
+            nbits: 0x1d00_ffff,
+            ntime: 0x6655_4433,
+            clean_jobs: true,
+            share_target: [0xff; 32],
+            extranonce1: Vec::new(),
+            extranonce2_size: 0,
+            version_mask: 0,
+            merkle_root: [0x22; 32],
+            pool_difficulty: 1.0,
+        };
+
+        // Bound to physical slot 2: two frames -> slot-2 bin only.
+        let mut chain = Am2SerialChainState::new(1);
+        chain.bind_chain_slot(2);
+        chain.on_job(job());
+        assert!(chain.next_work_frame().is_some());
+        assert!(chain.next_work_frame().is_some());
+        let bound = chain
+            .chain_tag_ledger()
+            .retag(ChainTagProducerPath::Am2DualChain);
+        assert_eq!(bound.tagged(), 2);
+        assert_eq!(bound.tagged_by_slot(), [0, 0, 2, 0]);
+        assert_eq!(bound.slot0_degenerate(), 0);
+
+        // Unbound (legacy single-chain form): dispatches slot 0's all-zero
+        // fill — tagged AND degenerate (byte-identical to the proven wire).
+        let mut unbound = Am2SerialChainState::new(0);
+        unbound.on_job(job());
+        assert!(unbound.next_work_frame().is_some());
+        let legacy = unbound
+            .chain_tag_ledger()
+            .retag(ChainTagProducerPath::Am2DualChain);
+        assert_eq!(legacy.tagged(), 1);
+        assert_eq!(legacy.tagged_by_slot(), [1, 0, 0, 0]);
+        assert_eq!(legacy.slot0_degenerate(), 1);
+
+        // Per-family: the bound leg is BM1362 (the am2 population).
+        assert_eq!(chain.chain_tag_ledger().retag_by_generation(), [2, 0, 0, 0]);
+
+        // Unit-level merged view (what publish_miner_state serves).
+        let mut unit = ChainTagLedger::default();
+        unit.merge(chain.chain_tag_ledger());
+        unit.merge(unbound.chain_tag_ledger());
+        let merged = unit.retag(ChainTagProducerPath::Am2DualChain);
+        assert_eq!(merged.tagged(), 3);
+        assert_eq!(merged.tagged_by_slot(), [1, 0, 2, 0]);
+        assert_eq!(merged.slot0_degenerate(), 1);
+        assert_eq!(
+            unit.retag_by_generation()[SerialChainGeneration::Bm1362.index()],
+            3
+        );
+        // The native-multi path stays untouched by AM2 decisions.
+        assert_eq!(
+            unit.retag(ChainTagProducerPath::NativeMultiUart).tagged(),
+            0
+        );
+    }
+
+    #[test]
+    fn am2_chain_tagged_work_frame_carries_the_bound_slot() {
+        // Producer leg, frame level: the am2 frame builder puts the slot in
+        // the starting-nonce tag position; slot 0 is byte-identical to the
+        // proven legacy builder (the historical all-zero fill).
+        let work = dcentrald_stratum::share_pipeline::MiningWork {
+            work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
+            midstates: Vec::new(),
+            job_id: "jt".to_string(),
+            extranonce2: "00000000".to_string(),
+            version: 0x2000_0000,
+            version_mask: 0,
+            nbits: 0x1d00_ffff,
+            ntime: 0x6655_4433,
+            merkle4: [0x33, 0x22, 0x11, 0x00],
+            merkle_root: [0x22; 32],
+            prev_block_hash: [0x11; 32],
+            share_target: [0xff; 32],
+        };
+        let legacy = build_am2_serial_work_frame(&work, 0x18);
+        // Slot 0: byte-identical.
+        assert_eq!(
+            build_am2_serial_work_frame_for_chain(&work, 0x18, 0).unwrap(),
+            legacy
+        );
+        // Slot 2 (the `a lab unit` ttyS3 chain): tag in frame[9] (payload[5]), the
+        // low nibble of the last starting-nonce byte — everything else equal.
+        let tagged = build_am2_serial_work_frame_for_chain(&work, 0x18, 2).unwrap();
+        assert_eq!(&tagged[6..10], &[0, 0, 0, 2]);
+        assert_eq!(&tagged[..6], &legacy[..6]);
+        assert_eq!(&tagged[10..86], &legacy[10..86]);
+        // Impossible slots fail closed.
+        assert!(build_am2_serial_work_frame_for_chain(&work, 0x18, 4).is_err());
     }
 
     /// Per-chain BIP320 reconstruction stays correct: a non-zero
@@ -19067,6 +21156,38 @@ fan_max_pwm = 28
             psu_hardware_variant: None,
         };
         assert!(psu_override_active(Some(&enabled)));
+    }
+
+    #[test]
+    fn loki_l3_fixed_rail_chassis_pins_voltage_axis_off_in_freq_only_tuner() {
+        // LOKI-L3 (2026-11-05, audit §5 Wave L3): on a fixed-rail-declared
+        // chassis (loki / bare-apw3) the V of V/F is physically fixed — the
+        // freq-only tuner config builder must hard-disable the voltage axis
+        // even when an operator hand-enabled voltage_optimization /
+        // dvfs_enabled in TOML (mirror of the BHB42803 `voltage_fixed` SKU
+        // law at the chassis level; pinned alongside the spawn-site
+        // fail-closed assertion and pin_am2_bm1362_frequency_only).
+        let mut config = crate::config::DcentraldConfig::management_only_default();
+        config.autotuner.voltage_optimization = true;
+        config.autotuner.dvfs_enabled = true;
+        config.power.psu_override = Some(PsuOverride {
+            enabled: true,
+            model: "APW3".to_string(),
+            voltage_v: 12.8,
+            no_smbus_peer: Some(true),
+            psu_hardware_variant: Some(crate::config::PsuHardwareVariant::BareApw3),
+        });
+
+        let built = build_am2_freq_only_autotuner_config(&config);
+        assert!(
+            !built.voltage_optimization,
+            "fixed-rail chassis: voltage_optimization MUST be hard-pinned false"
+        );
+        assert!(
+            !built.dvfs_enabled,
+            "fixed-rail chassis: dvfs_enabled MUST be hard-pinned false"
+        );
+        assert!(built.enabled, "the am2 freq-only opt-in is the enable");
     }
 
     #[test]
@@ -19525,33 +21646,35 @@ fan_max_pwm = 28
     }
 
     #[test]
-    fn hacker_mode_opts_back_into_hashrate_but_voltage_stays_off() {
-        std::env::remove_var(dcentrald_autotuner::config::AM2_FREQUENCY_AUTOTUNE_ENV);
-        let mut cfg = min_config();
-        cfg.autotuner.am2_frequency_autotune = true;
-        cfg.mode.active = "hacker".to_string();
-        let built = build_am2_freq_only_autotuner_config(&cfg);
-        assert_eq!(
-            built.target_mode,
-            dcentrald_autotuner::config::TuneTarget::Hashrate,
-            "hacker mode opts back into Hashrate (raw-register users asked for the leaderboard)"
-        );
-        assert!(
-            !built.voltage_optimization && !built.dvfs_enabled,
-            "voltage/DVFS HARD-off regardless of objective Ã¢â‚¬â€ no live am2 voltage this wave"
-        );
+    fn hacker_mode_preserves_inherited_and_explicit_targets_with_voltage_off() {
+        let path = std::env::temp_dir().join(format!(
+            "dcentrald-target-mode-{}-{}.toml", std::process::id(), crate::runtime::efficiency::now_unix_ms(),
+        ));
+        for (declaration, expected) in [
+            ("", dcentrald_autotuner::config::TuneTarget::Hashrate),
+            ("target_mode = \"efficiency\"", dcentrald_autotuner::config::TuneTarget::Efficiency),
+        ] {
+            std::fs::write(&path, format!(
+                "[mode]\nactive = \"hacker\"\n[autotuner]\nam2_frequency_autotune = true\n{declaration}\n"
+            )).unwrap();
+            let config = DcentraldConfig::load(path.to_str().unwrap()).unwrap();
+            let built = build_am2_freq_only_autotuner_config(&config);
+            assert_eq!(built.target_mode, expected);
+            assert!(!built.voltage_optimization && !built.dvfs_enabled);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn chain_stats_snapshot_is_chip_count_aware_and_resets_window() {
-        // The autotuner's expected-NPS math is per-chip Ãƒâ€” chip_count
-        // (894 nonce-attribution slots per BM1362 chip, W6.8). The
-        // serial path's chain-level snapshot must carry the LIVE
-        // enumerated chip count (28..110 on XIL) so the prediction
-        // scales with the real chain Ã¢â‚¬â€ chip_temps_c length proves the
-        // count is propagated; aggregate nonce/error counts feed the
-        // single synthetic chain; the window resets after each
-        // snapshot.
+        // The autotuner's expected-NPS math is per-chip Ã— chip_count
+        // (514 nonce-attribution slots per BM1362 chip — W6.8, stock-proven
+        // since the 2026-10-12 SG-1 graduation). The live enumerated count
+        // (28..110 on XIL) reaches the tuner via `ChainTuneInfo.chip_count`
+        // and the attribution view, so the prediction scales with the real
+        // chain. T2 (competitor-diff 2026-11-01): the snapshot must NOT
+        // fabricate a per-chip temperature vector — the hybrid path has one
+        // BOARD sensor, published honestly via `board_temp_c` only.
         let mut cs = Am2SerialChainStats::new(0);
         for _ in 0..50 {
             cs.record_nonce();
@@ -19561,35 +21684,52 @@ fan_max_pwm = 28
         }
         cs.set_temp(Some(52.0));
 
-        let snap_28 = cs.take_snapshot(28);
-        assert_eq!(snap_28.chain_id, 0);
-        assert_eq!(snap_28.chip_nonces, vec![50]);
-        assert_eq!(snap_28.chip_errors, vec![3]);
-        assert_eq!(snap_28.measurement_epoch, 1);
-        assert_eq!(
-            snap_28.chip_temps_c.as_ref().map(|v| v.len()),
-            Some(28),
-            "chip-count-aware: temp vec length must equal the LIVE enumerated chip count"
+        // T2 honesty pin: the board value is published ONLY on the board
+        // channel; the per-chip channel stays empty (None) — no flat
+        // cloned vector masquerading as measured per-chip temps.
+        let snap_board_only = cs.take_snapshot(None);
+        assert_eq!(snap_board_only.board_temp_c, Some(52.0));
+        assert!(
+            snap_board_only.chip_temps_c.is_none(),
+            "T2: a single board-sensor reading must never be published as per-chip temps"
         );
+        assert_eq!(snap_board_only.chip_nonces, vec![50]);
+        assert_eq!(snap_board_only.chip_errors, vec![3]);
+        assert_eq!(snap_board_only.measurement_epoch, 1);
+
+        // Chip-count propagation proof (the pre-T2 proxy used the temp
+        // vector length): the configured attribution view carries the LIVE
+        // enumerated count into the snapshot.
+        cs.configure_attribution(28);
+        let snap_28 = cs.take_snapshot(None);
+        let view_28 = snap_28.attribution.as_ref().expect("attribution view");
+        assert_eq!(view_28.chip_count, 28);
+        assert_eq!(view_28.chip_nonces.len(), 28);
 
         // Window reset: a fresh snapshot at a DIFFERENT chip count
         // (mid-run change, e.g. AC-cycle yield) carries the new count
         // and zeroed aggregates.
-        let snap_110 = cs.take_snapshot(110);
+        cs.configure_attribution(110);
+        let snap_110 = cs.take_snapshot(None);
         assert_eq!(snap_110.chip_nonces, vec![0], "window reset after snapshot");
         assert_eq!(snap_110.chip_errors, vec![0]);
         assert_eq!(
-            snap_110.measurement_epoch, 2,
+            snap_110.measurement_epoch, 3,
             "epoch increments per snapshot"
         );
+        let view_110 = snap_110.attribution.as_ref().expect("attribution view");
         assert_eq!(
-            snap_110.chip_temps_c.as_ref().map(|v| v.len()),
-            Some(110),
+            view_110.chip_count, 110,
             "chip-count change is reflected in the next snapshot (recompute expected NPS)"
+        );
+        assert!(
+            snap_110.chip_temps_c.is_none(),
+            "T2: per-chip temps stay unmeasured/None after a count change too"
         );
 
         // Expected-NPS scales linearly with the enumerated chip count
-        // (894 slots/chip, the W6.8 BM1362 geometry) Ã¢â‚¬â€ proves the
+        // (514 slots/chip — the stock-proven BM1362 geometry since the
+        // 2026-10-12 SG-1 graduation) Ã¢â‚¬â€ proves the
         // chain estimate is chip-count-aware, not fixed-126.
         let per_chip = dcentrald_autotuner::chip_geometry::expected_nps_for_chip(0x1362, 500, 256)
             .expect("BM1362 geometry");
@@ -19600,6 +21740,305 @@ fan_max_pwm = 28
             (nps_110 / nps_28 - 110.0 / 28.0).abs() < 1e-9,
             "expected NPS must scale linearly with the live enumerated chip count"
         );
+    }
+
+    // ====================================================================
+    // T1/W4 follow-up 1 (2026-11-01): gated BM1362 die-temp readback.
+    // ====================================================================
+
+    #[test]
+    fn chain_stats_chip_temp_channel_carries_measured_values_only() {
+        use std::time::{Duration, Instant};
+
+        let mut cs = Am2SerialChainStats::new(0);
+        let mut poller = Am2Bm1362DieTempPoller::new(126, 2, 15, 32);
+        cs.set_temp(Some(52.0));
+        let now = Instant::now();
+        poller.slots[0] = Some((48.5, now));
+        poller.slots[1] = Some((99.0, now - Duration::from_secs(61)));
+        poller.slots[2] = Some((49.25, now));
+        let snap = cs.take_snapshot(Some(&poller));
+        assert_eq!(snap.board_temp_c, Some(52.0));
+        assert_eq!(snap.chip_temps_c.as_deref(), Some(&[48.5, 49.25][..]));
+
+        let expired = now - Duration::from_secs(61);
+        poller.slots[0] = Some((48.5, expired));
+        poller.slots[2] = Some((49.25, expired));
+        assert!(cs.take_snapshot(Some(&poller)).chip_temps_c.is_none());
+
+        // And the board channel alone never leaks into the chip channel.
+        cs.set_temp(Some(60.0));
+        assert!(cs.take_snapshot(None).chip_temps_c.is_none());
+    }
+
+    #[test]
+    fn chain_stats_pmbus_power_sample_producer_publishes_fresh_measured_watts_only() {
+        use super::{PowerSampleSource, PMBUS_POWER_SAMPLE_MAX_AGE};
+        use dcentrald_hal::pmbus::{Measured, PmbusTelemetry, StatusWordFlags, TelemetryUnknown};
+        use std::time::{Duration, Instant};
+
+        let mut cs = Am2SerialChainStats::new(0);
+        // Default state without PMBus telemetry stays None.
+        assert!(cs.take_snapshot(None).psu_power_w.is_none());
+
+        // Unknown PMBus snapshot never manufactures watts.
+        let now = Instant::now();
+        let unknown = PmbusTelemetry::all_unknown(0x10, TelemetryUnknown::NotEnabled);
+        assert!(!cs.record_pmbus_telemetry(&unknown, 1, now));
+        assert!(cs.take_snapshot(None).psu_power_w.is_none());
+
+        // Measured PMBus telemetry populates psu_power_w and PsuPowerStats.
+        let mut measured = PmbusTelemetry::all_unknown(0x10, TelemetryUnknown::NotProbed);
+        measured.vin_v = Measured::Known(241.2);
+        measured.vout_v = Measured::Known(13.4);
+        measured.iout_a = Measured::Known(137.0);
+        measured.temperature_c = Measured::Known(46.5);
+        measured.pout_w = Measured::Known(1835.8);
+        measured.status = Measured::Known(StatusWordFlags::decode(0x0000));
+        assert!(cs.record_pmbus_telemetry(&measured, 2, now));
+
+        let sample = cs.fresh_power_sample(now).expect("fresh PMBus PowerSample");
+        assert_eq!(sample.source, PowerSampleSource::Pmbus);
+        assert_eq!(sample.generation, 2);
+        assert!((sample.watts - 1835.8).abs() < 1e-6);
+        let stats = sample.psu_stats.expect("PSU stats attached");
+        assert_eq!(stats.vin_v, Some(241.2));
+        assert_eq!(stats.temp_c, Some(46.5));
+        assert_eq!(stats.fault_flags, Some(0));
+
+        let snap = cs.take_snapshot(None);
+        assert_eq!(snap.psu_power_w, Some(1835.8));
+
+        // Stale sample older than PMBUS_POWER_SAMPLE_MAX_AGE withdraws cleanly.
+        let stale_ts = now.checked_sub(PMBUS_POWER_SAMPLE_MAX_AGE + Duration::from_secs(1));
+        if let Some(stale_ts) = stale_ts {
+            assert!(cs.record_pmbus_telemetry(&measured, 3, stale_ts));
+            assert!(cs.fresh_measured_power_w(now).is_none());
+            assert!(cs.take_snapshot(None).psu_power_w.is_none());
+        }
+    }
+
+    #[test]
+    fn die_temp_poller_targets_rotation_and_freshness_are_pure_state() {
+        use std::time::{Duration as StdDuration, Instant as StdInstant};
+        // S19j Pro geometry: 126 chips, wire interval 2 → wire addresses
+        // 0,2,…,250 mapped to dense slots 0..126 (the factory-jig index
+        // arithmetic `asic_addr / address_interval` inverted).
+        let mut poller = Am2Bm1362DieTempPoller::new(126, 2, 15, 32);
+        assert_eq!(poller.targets.len(), 126);
+        assert_eq!(poller.targets.first(), Some(&(0, 0)));
+        assert_eq!(poller.targets.get(1), Some(&(2, 1)));
+        assert_eq!(poller.targets.last(), Some(&(250, 125)));
+        // Sweep of 126/32 = 4 ticks + 1 interval slack = 75 s freshness.
+        assert_eq!(poller.slot_ttl, StdDuration::from_secs(75));
+        // Rotation starts at zero and advances by the window per tick.
+        assert_eq!(poller.rotation, 0);
+
+        // A snapshot also enforces the consumer's limit when the sweep is longer.
+        let now = StdInstant::now();
+        poller.slots[0] = Some((50.0, now));
+        poller.slots[1] = Some((51.0, now - poller.slot_ttl - StdDuration::from_secs(1)));
+        poller.slots[2] = Some((52.0, now - poller.slot_ttl + StdDuration::from_secs(1)));
+        assert_eq!(poller.current_temperatures(now), Some(vec![50.0]));
+    }
+
+    #[test]
+    fn die_temp_poll_is_gated_default_off_and_uses_the_nonce_safe_conversation() {
+        // (a) The gate is OFF by default (proven path byte-identical).
+        std::env::remove_var(AM2_BM1362_CHIP_TEMP_READBACK_ENV);
+        assert!(
+            !am2_bm1362_chip_temp_readback_enabled(),
+            "the die-temp poll must ship default-OFF (AT-3 pattern)"
+        );
+        // (b) Cadence/window defaults are clamped lab knobs, not policy.
+        std::env::remove_var(AM2_BM1362_CHIP_TEMP_INTERVAL_S_ENV);
+        std::env::remove_var(AM2_BM1362_CHIP_TEMP_WINDOW_ENV);
+        assert_eq!(am2_bm1362_chip_temp_interval_s(), 15);
+        assert_eq!(am2_bm1362_chip_temp_window_chips(126), 32);
+
+        // (c) Source contract: the select! arm exists INSIDE the dispatch
+        // loop with the gate precondition, and the poll goes through the
+        // bounded owner conversation + the correlated nonce-RETAINING read
+        // (never a raw RX drain that could eat a share).
+        let src = include_str!("s19j_hybrid_mining.rs");
+        let loop_idx = src
+            .find("async fn run_am2_serial_dispatch_loop(")
+            .expect("dispatch loop");
+        let arm_idx = src
+            .find("_ = chip_temp_timer.tick(), if chip_temp_readback_enabled =>")
+            .expect("gated die-temp select arm");
+        assert!(arm_idx > loop_idx, "the arm lives inside the dispatch loop");
+        assert!(
+            src[arm_idx..arm_idx + 400].contains("poller.tick(&mut serial, &self.shutdown)"),
+            "the arm drives the poller's bounded conversation"
+        );
+        // The poller definition itself (bounded to the poller section, not
+        // the whole file span between struct and loop).
+        let poller_idx = src.find("struct Am2Bm1362DieTempPoller").expect("poller");
+        let section_end = src
+            .find("fn at3_read_measured_rail(")
+            .expect("section following the poller");
+        assert!(poller_idx < section_end);
+        let poller_src = &src[poller_idx..section_end];
+        assert!(
+            poller_src.contains("with_bounded_response_io("),
+            "the poll must run inside ONE bounded owner register conversation"
+        );
+        assert!(
+            poller_src.contains("read_register("),
+            "per-chip reads must use the correlated register transaction (nonce retention)"
+        );
+        assert!(
+            !poller_src.contains("read_all_responses("),
+            "the poll must never use a raw RX drain (it would consume nonce frames)"
+        );
+        // No enable write is issued for BM1362 (enable register not pinned).
+        assert!(
+            !poller_src.contains("send_write_reg"),
+            "BM1362 die-temp enable is NOT evidence-pinned — the poll must be read-only"
+        );
+        // The teardown guard drops the published store entry with the loop.
+        assert!(src.contains("struct DieTempStoreClearOnDrop"));
+    }
+
+    // ====================================================================
+    // A2 (2026-10-11): Am2SerialAttribution consumption in tuner snapshots
+    // + runtime interval threading for non-126 FPGA populations.
+    // Pinned with synthetic attribution streams (no hardware).
+    // ====================================================================
+
+    /// The tuner snapshot CARRIES the per-chip attribution view: valid
+    /// nonces, per-chip HW errors, out-of-range and unattributed counters
+    /// flow end-to-end into `ChipStatsSnapshot::attribution`, the aggregate
+    /// synthetic slot keeps its proven semantics, and the view drains with
+    /// the window (next snapshot starts zeroed).
+    #[test]
+    fn am2_serial_attribution_snapshot_carries_per_chip_view() {
+        let mut cs = Am2SerialChainStats::new(0);
+        // Unconfigured: no view, everything unattributed (fail safe).
+        let unconfigured = cs.take_snapshot(None);
+        assert!(unconfigured.attribution.is_none());
+
+        cs.configure_attribution(126);
+        assert!(cs.attribution_ref().configured());
+        assert_eq!(cs.attribution_ref().addr_interval(), 2);
+
+        // Synthetic attribution stream (raw chip-address fields, stride-2
+        // ladder): 3 valid nonces on chip 0, 2 on chip 1, 1 on chip 42,
+        // 1 HW error on chip 125, one garbage address (255 → index 127,
+        // out of range), one undecodable frame.
+        for _ in 0..3 {
+            cs.record_attributed(0, 0, true);
+        }
+        for _ in 0..2 {
+            cs.record_attributed(2, 1, true);
+        }
+        cs.record_attributed(84, 2, true); // chip 42
+        cs.record_attributed(250, 0, false); // chip 125, HW error
+        cs.record_attributed(255, 0, true); // 255/2 = 127 ≥ 126 → out of range
+        cs.record_unparsed_frame(); // unattributed
+
+        // Chain aggregate feed (proven semantics unchanged).
+        for _ in 0..10 {
+            cs.record_nonce();
+        }
+        cs.record_error();
+
+        let snap = cs.take_snapshot(None);
+        assert_eq!(snap.chip_nonces, vec![10], "aggregate slot unchanged");
+        assert_eq!(snap.chip_errors, vec![1]);
+        let view = snap.attribution.as_ref().expect("attribution view present");
+        assert_eq!(view.addr_interval, 2);
+        assert_eq!(view.chip_count, 126);
+        assert_eq!(view.chip_nonces.len(), 126);
+        assert_eq!(view.chip_nonces[0], 3);
+        assert_eq!(view.chip_nonces[1], 2);
+        assert_eq!(view.chip_nonces[42], 1);
+        assert_eq!(view.chip_hw_errors[125], 1);
+        assert_eq!(view.out_of_range, 1);
+        assert_eq!(view.unattributed, 1);
+        // Derived helpers the tuner-side consumers rely on.
+        assert_eq!(view.total_attributed(), 7);
+        assert_eq!(
+            view.zero_event_chip_indexes().len(),
+            122,
+            "122 of 126 chips produced no event in this synthetic window"
+        );
+
+        // Window drain: the next snapshot's view starts zeroed.
+        let next = cs.take_snapshot(None);
+        let next_view = next.attribution.as_ref().expect("view still bound");
+        assert!(next_view.chip_nonces.iter().all(|&n| n == 0));
+        assert!(next_view.chip_hw_errors.iter().all(|&e| e == 0));
+        assert_eq!(next_view.out_of_range, 0);
+        assert_eq!(next_view.unattributed, 0);
+    }
+
+    /// Runtime interval threading (A2 boundary note): a non-126 FPGA
+    /// population enumerates with `floor(256/N)` strides, so the attribution
+    /// decode MUST divide by the runtime interval — the fixed stride-2
+    /// constant would alias chips onto wrong bins (e.g. address 8 is chip 2
+    /// on a 63-chip chain at stride 4, but would wrongly bin as chip 4).
+    #[test]
+    fn am2_serial_attribution_threads_runtime_interval_for_non_126() {
+        // 63-chip XIL population: runtime interval floor(256/63) = 4.
+        let mut cs = Am2SerialChainStats::new(1);
+        cs.configure_attribution(63);
+        assert_eq!(cs.attribution_ref().addr_interval(), 4);
+        // Address 8 → dense index 2 under stride 4 (NOT 4 under stride 2).
+        cs.record_attributed(8, 0, true);
+        // Address 252 → 252/4 = 63 ≥ 63 → out of range (garbage field).
+        cs.record_attributed(252, 0, true);
+        let view = cs.take_snapshot(None).attribution.expect("view");
+        assert_eq!(view.addr_interval, 4);
+        assert_eq!(view.chip_count, 63);
+        assert_eq!(view.chip_nonces[2], 1, "address 8 is chip 2 at stride 4");
+        assert_eq!(view.chip_nonces.iter().sum::<u64>(), 1);
+        assert_eq!(view.out_of_range, 1, "address 252 decodes past 63 chips");
+
+        // 110-chip population: interval floor(256/110) = 2 (same as 126).
+        let mut cs110 = Am2SerialChainStats::new(2);
+        cs110.configure_attribution(110);
+        assert_eq!(cs110.attribution_ref().addr_interval(), 2);
+        cs110.record_attributed(218, 0, true); // 218/2 = 109 = last chip
+        cs110.record_attributed(220, 0, true); // 220/2 = 110 ≥ 110 → garbage
+        let view110 = cs110.take_snapshot(None).attribution.expect("view");
+        assert_eq!(view110.chip_nonces[109], 1);
+        assert_eq!(view110.out_of_range, 1);
+
+        // 28-chip population: interval floor(256/28) = 9.
+        let mut cs28 = Am2SerialChainStats::new(3);
+        cs28.configure_attribution(28);
+        assert_eq!(cs28.attribution_ref().addr_interval(), 9);
+        cs28.record_attributed(27, 0, true); // 27/9 = 3
+        let view28 = cs28.take_snapshot(None).attribution.expect("view");
+        assert_eq!(view28.chip_nonces[3], 1, "address 27 is chip 3 at stride 9");
+    }
+
+    /// The decoded dense index must stay CONSISTENT with the parse-side
+    /// runtime re-derivation hook (`Bm1362SerialNonce::chip_index_with_interval`)
+    /// for every live XIL population size — the decode law is one law.
+    #[test]
+    fn am2_serial_attribution_interval_matches_parse_side_hook() {
+        for chip_count in [28u8, 63, 88, 108, 110, 126] {
+            let expected_interval = dcentrald_common::bm1397plus_addr_interval(chip_count);
+            let mut cs = Am2SerialChainStats::new(0);
+            cs.configure_attribution(chip_count);
+            assert_eq!(
+                cs.attribution_ref().addr_interval(),
+                expected_interval,
+                "interval SSOT must match floor(256/N) for {chip_count} chips"
+            );
+            // Attribution bins at raw address `interval * k` land on chip k,
+            // and the parse-side hook agrees.
+            let addr = expected_interval.saturating_mul(5);
+            cs.record_attributed(addr, 0, true);
+            let view = cs.take_snapshot(None).attribution.expect("view");
+            assert_eq!(
+                view.chip_nonces[5], 1,
+                "address {addr} must bin at chip 5 for interval {expected_interval}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -20022,9 +22461,34 @@ fan_max_pwm = 28
         let (s, f) = am2_fan_fault_step(2, Some((0, 0)), warm, hot);
         assert_eq!((s, f), (0, false));
 
-        // Inconclusive read (fan UIO unreadable) is NOT a fault Ã¢â‚¬â€ resets, never cuts.
+        // UIO loss resets this aggregate counter. Previously observed channels
+        // have their own debounced hot-loss decision in Am2RuntimeFanMotion.
         let (s, f) = am2_fan_fault_step(2, None, warm, hot);
         assert_eq!((s, f), (0, false));
+
+        let mut owner = super::Am2RuntimeFanMotion::default();
+        let sample = |a, b, pwm| super::Am2FanSample {
+            rpms: vec![(0, a), (1, b), (2, 0), (3, 0)],
+            pwm: (pwm, pwm),
+        };
+        let moving = sample(1800, 1500, 10);
+        let partial = sample(1800, 0, 10);
+        for _ in 0..4 { assert!(!owner.observe(None, true)); }
+        assert!(!owner.observe(Some(&moving), false));
+        assert!(!owner.observe(Some(&partial), true));
+        assert!(!owner.observe(Some(&moving), true)); // recovers before deadline
+        assert!(!owner.observe(Some(&partial), true));
+        assert!(!owner.observe(None, true));
+        assert!(owner.observe(Some(&partial), true)); // a moving sibling cannot hide it
+        assert!(!owner.observe(None, false)); // cool or stale temperature resets loss
+        assert!(!owner.observe(None, true));
+        assert!(!owner.observe(None, true));
+        assert!(owner.observe(None, true)); // sustained UIO loss while hot
+        assert!(!owner.observe(Some(&sample(0, 0, 0)), true));
+        for _ in 0..4 { assert!(!owner.observe(None, true)); }
+        let split = super::Am2FanSample { pwm: (10, 0), ..moving };
+        assert!(!owner.observe(Some(&split), true));
+        for _ in 0..4 { assert!(!owner.observe(None, true)); }
 
         // Non-finite temperature is inconclusive corroboration Ã¢â‚¬â€ resets, never cuts.
         let (s, f) = am2_fan_fault_step(2, Some((0, 10)), f32::NAN, hot);
@@ -20193,11 +22657,11 @@ worker = "test"
         let quality = dcentrald_stratum::pool_quality::PoolQualitySnapshot::default();
 
         // Recently active Ã¢â€¡â€™ "mining" (healthy path unchanged).
-        miner.publish_miner_state(&acct, &quality, 1000.0, 1000.0, vec![], 10, true);
+        miner.publish_miner_state(&acct, &quality, 1000.0, 1000.0, vec![], 10, true, None);
         assert_eq!(rx.borrow().pool.status, "mining");
 
         // Gone quiet Ã¢â€¡â€™ downgraded to "stalled" (no more reassuring "mining").
-        miner.publish_miner_state(&acct, &quality, 1000.0, 0.0, vec![], 10, false);
+        miner.publish_miner_state(&acct, &quality, 1000.0, 0.0, vec![], 10, false, None);
         assert_eq!(rx.borrow().pool.status, "stalled");
     }
 }
@@ -20402,4 +22866,93 @@ mod work_dispatch_admission_tests {
             "plan_production_multi_chain_enable must appear after all_active_voltage_enable gate in source order"
         );
     }
+
+    #[test]
+    fn wp38_unknown_rail_caps_the_broadcast_pll() {
+        // Unequal chip suggestions on the broadcast-PLL AM2 path must collapse
+        // to one conservative chain-wide bound so a later higher suggestion
+        // cannot overwrite an earlier lower bound.
+        let target = reconcile_am2_broadcast_pll_target(&[520, 430, 545, 450], Some(495))
+            .expect("valid broadcast bound");
+        assert_eq!(target, 430);
+
+        // Binding ceiling tighter than all chip suggestions enforces the ceiling.
+        let capped = reconcile_am2_broadcast_pll_target(&[500, 520, 545], Some(415))
+            .expect("ceiling bound");
+        assert_eq!(capped, 415);
+
+        // Below-floor suggestion clamps to AM2_FREQ_ONLY_APPLIED_FLOOR_MHZ (400).
+        let floored = reconcile_am2_broadcast_pll_target(&[100, 400], None)
+            .expect("floor bound");
+        assert_eq!(floored, AM2_FREQ_ONLY_APPLIED_FLOOR_MHZ);
+
+        // Empty or zero-only suggestions produce None (no blind write).
+        assert_eq!(reconcile_am2_broadcast_pll_target(&[], None), None);
+        assert_eq!(reconcile_am2_broadcast_pll_target(&[0, 0], Some(400)), None);
+    }
+
+    #[test]
+    fn s19j_classic_bhb42701_enforces_exact_108chip_interval2_geometry() {
+        use crate::s19j_hybrid_admission::S19jHybridVariant;
+
+        // Default and exact-108 succeed for am2-s19j-classic (BHB42701).
+        assert_eq!(
+            resolve_s19j_hybrid_chip_count(S19jHybridVariant::S19jClassic, None).unwrap(),
+            108
+        );
+        assert_eq!(
+            resolve_s19j_hybrid_chip_count(S19jHybridVariant::S19jClassic, Some(108)).unwrap(),
+            108
+        );
+        // S19j Pro 126-chip or bogus chip counts MUST fail closed on S19j Classic.
+        for bad in [0u8, 76, 100, 107, 109, 126] {
+            assert!(
+                resolve_s19j_hybrid_chip_count(S19jHybridVariant::S19jClassic, Some(bad)).is_err(),
+                "am2-s19j-classic must refuse serial_chip_count={bad}"
+            );
+        }
+        // S19j Pro keeps 126 default and allows lab counts > 0.
+        assert_eq!(
+            resolve_s19j_hybrid_chip_count(S19jHybridVariant::S19jPro, None).unwrap(),
+            126
+        );
+        assert!(resolve_s19j_hybrid_chip_count(S19jHybridVariant::S19jPro, Some(0)).is_err());
+
+        // Exact BHB42701 address ladder: 108 chips @ interval 2 => 0, 2, ..., 214 (0xD6).
+        assert_eq!(runtime_addr_interval_for(108), 2);
+        let ladder = bm1362_expected_address_ladder(S19jHybridVariant::S19jClassic);
+        assert_eq!(ladder.len(), 108);
+        assert_eq!(ladder[0], 0);
+        assert_eq!(ladder[1], 2);
+        assert_eq!(ladder[107], 214);
+        assert_eq!(S19jHybridVariant::S19jClassic.voltage_domains(), 36);
+        assert_eq!(S19jHybridVariant::S19jClassic.chips_per_domain(), 3);
+        assert_eq!(
+            S19jHybridVariant::S19jClassic.expected_stock_board_name(),
+            Some("BHB42701")
+        );
+
+        // Per-chip attribution bounds for 108-chip BHB42701: wire addr 214 => chip 107 (valid);
+        // wire addr 216 => chip 108 (out of range for classic, even though valid on 126-chip Pro).
+        let mut cs = Am2SerialChainStats::new(0);
+        cs.configure_attribution(108);
+        assert_eq!(cs.attribution_ref().addr_interval(), 2);
+        cs.record_attributed(214, 0, true);
+        cs.record_attributed(216, 0, true);
+        let snap = cs.take_snapshot(None);
+        let view = snap.attribution.as_ref().expect("108-chip attribution view");
+        assert_eq!(view.chip_count, 108);
+        assert_eq!(view.chip_nonces.len(), 108);
+        assert_eq!(view.chip_nonces[107], 1);
+        assert_eq!(view.out_of_range, 1);
+        // Die-temp poller covers all 108 chips with stride 2: (wire_addr, dense_idx).
+        let poller = Am2Bm1362DieTempPoller::new(108, 2, 15, 32);
+        assert_eq!(poller.targets.len(), 108);
+        assert_eq!(poller.targets[0], (0, 0));
+        assert_eq!(poller.targets[107], (214, 107));
+    }
 }
+
+#[cfg(test)]
+#[path = "s19j_relay_register_log_tests.rs"]
+mod relay_register_log_tests;

@@ -30,6 +30,14 @@ python3 "$dcent_script_dir/prepare_c43_sd_image.py" root --root "$dcent_work/roo
 mkdir "$dcent_output"
 dcent_output=$(CDPATH= cd -- "$dcent_output" && pwd)
 python3 "$dcent_script_dir/prepare_c43_sd_image.py" boot --output "$dcent_output"
+# SD-ADV-M1 (round-5 adversarial): pin the mke2fs epoch under BOTH names so
+# the rootfs/data superblock wall-clock fields (s_wtime etc.) stop differing
+# run-to-run; e2fsprogs >=1.47 gives SOURCE_DATE_EPOCH precedence while
+# older trees need E2FSPROGS_FAKE_TIME (same contract as build_sd_image.sh
+# and the release composer). 1700000000 = the pinned native-lane epoch.
+E2FSPROGS_FAKE_TIME=1700000000
+SOURCE_DATE_EPOCH=1700000000
+export E2FSPROGS_FAKE_TIME SOURCE_DATE_EPOCH
 truncate -s 134217728 "$dcent_output/rootfs.ext2"
 mke2fs -q -F -t ext2 -b 4096 -U "$dcent_root_uuid" -L DCENT_C43_ROOT \
     -O 'none,ext_attr,resize_inode,dir_index,filetype,sparse_super,large_file' \
@@ -38,7 +46,12 @@ truncate -s 67108864 "$dcent_output/data.ext4"
 mke2fs -q -F -t ext4 -b 4096 -U "$dcent_data_uuid" -L DCENT_C43_DATA \
     -O 'none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,uninit_bg,dir_nlink,extra_isize' \
     "$dcent_output/data.ext4"
-mkfs.vfat -F 32 -n DCENT_C43 -C "$dcent_output/boot.vfat" 65536
+# SD-ADV-L2: pin the boot FAT VBR serial so new compositions are
+# deterministic (without -i mkfs.vfat derives it from the wall clock — held
+# checkpoint15 vs checkpoint18 cards differ for the same target). Law: the
+# serial is the first 8 hex digits of the target's pinned data UUID.
+dcent_boot_serial=$(printf '%s' "$dcent_data_uuid" | cut -c1-8)
+mkfs.vfat -F 32 -n DCENT_C43 -i "$dcent_boot_serial" -C "$dcent_output/boot.vfat" 65536
 for dcent_file in BOOT.BIN uImage devicetree.dtb c43-fabric.itb c43-system.bin uEnv.txt; do
     mcopy -i "$dcent_output/boot.vfat" "$dcent_output/$dcent_file" ::/
 done

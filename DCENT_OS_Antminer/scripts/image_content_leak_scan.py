@@ -3,7 +3,7 @@
 
 Release images must not ship operator lab identity (a specific unit's MAC,
 home/office LAN addresses, the ``xil`` home-unit seed), workspace paths, or
-internal citations (memory-rule slugs, ``, ``,
+internal citations (memory-rule slugs, ``, ``vendor-inputs/...``,
 ``). This scanner walks a staged root filesystem (Buildroot
 ``TARGET_DIR`` or an extracted image rootfs) and reports every text-file hit.
 
@@ -73,7 +73,7 @@ OWNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("lab-ip-10.0.1", re.compile(r"(?<![0-9.])10\.0\.1\.[0-9]")),
     ("memory-rule-slug", _SLUG),
     ("internal-doc-path", re.compile(r"docs/(?:dev|reviews)/")),
-    ("knowledge-base-path", re.compile("knowledge" "-base/")),
+    ("vendor-inputs-path", re.compile("knowledge" "-base/")),
     ("claude-md", re.compile("CLAUDE" r"\.md")),
 )
 
@@ -99,6 +99,12 @@ PINNED_LINE_EXCEPTIONS: frozenset[tuple[str, str, str]] = frozenset(
             "etc/init.d/S82dcentrald",
             "memory-rule-slug",
             "8a43bf112f225fecc707df1361cd157c49723896fd30dbe01706f8dd894c2b26",
+        ),
+        # Retained Drop-1 dcentrald.toml schema field for rollback config handoff verification.
+        (
+            "usr/libexec/dcentos/drop1_config_schema.json",
+            "xil-home-unit",
+            "17c868fbfb59ba7fcceabe34e7b41c9ea623c16ae7fb662988247cd05c8667a7",
         ),
     }
 )

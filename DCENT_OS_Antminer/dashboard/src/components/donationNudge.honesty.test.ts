@@ -105,4 +105,13 @@ describe('donation nudge copy honesty (C6 zero-default posture)', () => {
     // Opted-in takes flow through — the helper must keep applying them.
     expect(thermal).toContain('config.enabled === false');
   });
+
+  it('discloses the zero donation default in both earnings placements and the glossary', () => {
+    const earnings = stripComments(load('standard/EarningsPage.tsx'));
+    const glossary = stripComments(load('../utils/glossary.ts'));
+    const disclosure = 'Donation is off (0%) by default.';
+    expect(earnings.split(disclosure)).toHaveLength(3);
+    expect(glossary).toContain(disclosure);
+    expect(earnings + glossary).not.toMatch(/defaults? (?:to|is) 2%/i);
+  });
 });

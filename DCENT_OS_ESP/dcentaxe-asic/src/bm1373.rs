@@ -21,7 +21,7 @@
 #![allow(dead_code, unused_imports, unused_variables)]
 //
 // Chip ID: 0x1372 OR 0x1373 — PROVEN from the Hammer vendor corpus 2026-07-27
-//: real BM1373 silicon reports
+// (): real BM1373 silicon reports
 // 0x1372, not the part number. `Thor-BC04.img` v1.0.0 hardcodes 0x1373 only;
 // `bc04-3.0.1.img` (built 12 days later) carries 0x1372 only; `bc01-miner`
 // carries 0x1370 and 0x1372 adjacent in its chip table. The vendor started from

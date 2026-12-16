@@ -27,7 +27,7 @@ DEFAULT_EVIDENCE_DIR = (
 )
 REPORT_PATH = (
     REPO_ROOT
-    / ""
+    / "vendor-inputs/research/s19k/"
     "S19K_PRO_STOCK_BMU_AND_AML_BOOT_RE_20260823.md"
 )
 REPORT_SHA256 = "764efe95b6fd9a5c79ed060fd836240be16291f2aae8b28a0e552cf9723fb8a2"
@@ -75,23 +75,23 @@ EXPECTED_FILES: Mapping[str, tuple[int, str]] = {
 
 HELD_SOURCE_PATHS: Mapping[str, Path] = {
     "s19kp_uboot_bl33_raw.bin": REPO_ROOT
-    / ""
+    / "vendor-inputs/research/s19k/20260823-re-archive/carved/"
     "s19kp_uboot_bl33_raw.bin",
     "s19kp_uboot_bl33_decompressed.bin": REPO_ROOT
-    / ""
+    / "vendor-inputs/research/s19k/20260823-re-archive/carved/"
     "s19kp_uboot_bl33_decompressed.bin",
     "s19kp_bl31_raw.bin": REPO_ROOT
-    / "",
+    / "vendor-inputs/research/s19k/20260823-re-archive/carved/s19kp_bl31_raw.bin",
     "s19kp_bl2_raw.bin": REPO_ROOT
-    / "",
+    / "vendor-inputs/research/s19k/20260823-re-archive/carved/s19kp_bl2_raw.bin",
     "uboot_aml_sdc_burn": REPO_ROOT
-    / ""
+    / "vendor-inputs/extractions/vnish-firmware/s19kpro-aml-sd/"
     "upgrade_extracted/uboot_aml_sdc_burn",
     "vnish_PART_boot": REPO_ROOT
-    / ""
+    / "vendor-inputs/extractions/vnish-firmware/s19kpro-aml-sd/"
     "upgrade_extracted/PART_boot",
     "bitmain_unknown_09": REPO_ROOT
-    / ""
+    / "vendor-inputs/extractions/antminer-stock/s19kpro-bmu-20240409/"
     "merge-extracted/00_Antminer_S19k_Pro_AMLCtrl_BHB56XXX_contents/unknown_09",
 }
 

@@ -1,0 +1,65 @@
+{
+  "license": "GPL-3.0-only",
+  "provenance": {
+    "parent_case": "s21plus-cvitek-transfer-replay/cases/stock-genuine-zero.json",
+    "sha256": "60e4952a75c5c0ee4db888831cc3de5d978d093dfc6092e6ba1074881535d2a3",
+    "method": "First-party transfer replay with held stock read helper and substituted bus responses; operations from the recorded host case.",
+    "scope": "One chain 0 local register read at channel 1 in the February CV member. Synthetic response zero. No physical temperature or flow."
+  },
+  "schema_version": 1,
+  "board_target": "cv1835-s21plus-hydro",
+  "hashboard": "H6HB70701",
+  "stock_miner_sha256": "d8813bc5ced4253e1f17bcd203299b93f81883d82f5ebafc7c42d175a2fb0c1b",
+  "bus": 0,
+  "chain": 0,
+  "channel": 1,
+  "register": "local",
+  "observations": [
+    {
+      "request": {
+        "op": "select_slave",
+        "request": 1795,
+        "address": 112
+      },
+      "return_code": 0
+    },
+    {
+      "request": {
+        "op": "write_byte",
+        "byte": 2
+      },
+      "return_code": 1
+    },
+    {
+      "request": {
+        "op": "select_slave",
+        "request": 1795,
+        "address": 76
+      },
+      "return_code": 0
+    },
+    {
+      "request": {
+        "op": "write_byte",
+        "byte": 0
+      },
+      "return_code": 1
+    },
+    {
+      "request": {
+        "op": "select_slave",
+        "request": 1795,
+        "address": 76
+      },
+      "return_code": 0
+    },
+    {
+      "request": {
+        "op": "read",
+        "length": 1
+      },
+      "return_code": 1,
+      "read_byte": 0
+    }
+  ]
+}

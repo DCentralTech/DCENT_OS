@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 dcent-avalon-proto.workspace = true
+dcent-avalon-a3197s.workspace = true
 # AsicDriver trait + associated types. Same shared trait as DCENT_axe Avalon —
 # both home and industrial Avalon impls satisfy it so the dispatcher in
 # dcentaxe-mining can drive either. Crosses DCENT_OS / DCENT_axe family

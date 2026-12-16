@@ -40,9 +40,12 @@ pub fn parse_unassigned_address_body(body: &[u8]) -> Result<(), UnassignedAddres
         return Err(UnassignedAddressResponseError::CrcMismatch { expected, observed });
     }
     if body[..6] != RECORDED_PAYLOAD {
-        return Err(UnassignedAddressResponseError::NotRecordedBm1362Payload {
-            observed: body[..6].try_into().expect("length checked above"),
-        });
+        let Ok(observed) = <[u8; 6]>::try_from(&body[..6]) else {
+            return Err(UnassignedAddressResponseError::Length {
+                observed: body.len(),
+            });
+        };
+        return Err(UnassignedAddressResponseError::NotRecordedBm1362Payload { observed });
     }
     Ok(())
 }

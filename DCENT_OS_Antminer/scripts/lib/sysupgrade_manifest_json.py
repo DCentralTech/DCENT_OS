@@ -14,13 +14,23 @@ result is identical on hosts and BusyBox-class targets.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
 MAX_MANIFEST_BYTES = 256 * 1024
+MAX_ANCHOR_BYTES = 16 * 1024
+MAX_ANCHOR_KEYS = 2
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+ED25519_SPKI_DER_BYTES = len(ED25519_SPKI_PREFIX) + 32
+PEM_BEGIN = "-----BEGIN PUBLIC KEY-----"
+PEM_END = "-----END PUBLIC KEY-----"
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 4096
 MAX_VERSION_BYTES = 128
@@ -66,6 +76,7 @@ INSTALL_MODES = frozenset(
     {
         "target_sysupgrade",
         "host_driven_rootfs_window_lab",
+        "host_driven_7mtd_nvdata_ubifs",
         "first_install_only",
         "package_only_denied",
     }
@@ -455,6 +466,140 @@ def read_version_file(path: Path) -> str:
     return value
 
 
+def parse_ed25519_pem_keys(
+    raw: bytes,
+    *,
+    max_keys: int = MAX_ANCHOR_KEYS,
+    max_bytes: int = MAX_ANCHOR_BYTES,
+) -> list[bytes]:
+    """Parse 1..max_keys distinct Ed25519 SPKI PUBLIC KEY PEM blocks fail-closed.
+
+    Accepted input: ASCII PEM containing 1..max_keys complete
+    ``-----BEGIN PUBLIC KEY-----`` / ``-----END PUBLIC KEY-----`` blocks with
+    harmless ASCII whitespace outside blocks and valid RFC 8410 Ed25519 SPKI
+    DER (exact 12-byte prefix + 32-byte public key, 44 bytes total).
+
+    Rejected fail-closed across the ENTIRE input (never short-circuiting):
+    empty or >max_bytes input, NUL or non-ASCII bytes, non-whitespace outside
+    blocks, nested/unmatched/unclosed PEM markers, empty or invalid base64,
+    non-Ed25519 or trailing DER bytes, duplicate raw keys, or >max_keys keys.
+    """
+    if not isinstance(raw, (bytes, bytearray)) or not 0 < len(raw) <= max_bytes:
+        raise AdmissionError(f"release key PEM length must be 1..{max_bytes} bytes")
+    if b"\x00" in raw:
+        raise AdmissionError("release key PEM contains NUL bytes")
+    try:
+        text = bytes(raw).decode("ascii", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise AdmissionError("release key PEM must be strict ASCII") from exc
+
+    keys: list[bytes] = []
+    seen: set[bytes] = set()
+    in_block = False
+    body_lines: list[str] = []
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not in_block:
+            if not stripped:
+                continue
+            if stripped == PEM_BEGIN:
+                in_block = True
+                body_lines = []
+                continue
+            raise AdmissionError("unexpected content outside PUBLIC KEY PEM block")
+        if stripped == PEM_BEGIN:
+            raise AdmissionError("nested BEGIN PUBLIC KEY marker")
+        if stripped == PEM_END:
+            if not body_lines:
+                raise AdmissionError("empty PUBLIC KEY PEM block")
+            body = "".join(body_lines)
+            try:
+                der = base64.b64decode(body.encode("ascii"), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise AdmissionError("invalid base64 in PUBLIC KEY PEM block") from exc
+            if (
+                len(der) != ED25519_SPKI_DER_BYTES
+                or not der.startswith(ED25519_SPKI_PREFIX)
+            ):
+                raise AdmissionError("PUBLIC KEY PEM block is not a strict Ed25519 SPKI")
+            raw_key = der[len(ED25519_SPKI_PREFIX) :]
+            if raw_key in seen:
+                raise AdmissionError("duplicate Ed25519 key in release key PEM")
+            if len(keys) >= max_keys:
+                raise AdmissionError(
+                    f"release key PEM exceeds maximum of {max_keys} distinct keys"
+                )
+            seen.add(raw_key)
+            keys.append(raw_key)
+            in_block = False
+            body_lines = []
+            continue
+        if stripped.startswith("-----"):
+            raise AdmissionError("malformed PEM marker inside PUBLIC KEY block")
+        if not stripped:
+            raise AdmissionError("blank line inside PUBLIC KEY PEM block")
+        if any(ch in " \t" for ch in stripped):
+            raise AdmissionError("whitespace inside base64 line of PUBLIC KEY PEM block")
+        body_lines.append(stripped)
+
+    if in_block:
+        raise AdmissionError("unterminated BEGIN PUBLIC KEY PEM block")
+    if not keys:
+        raise AdmissionError("release key PEM contains no PUBLIC KEY blocks")
+    return keys
+
+
+def canonical_ed25519_pem(raw_key: bytes) -> bytes:
+    """Render a 32-byte raw Ed25519 public key as the canonical 113-byte PEM."""
+    if not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != 32:
+        raise AdmissionError("raw Ed25519 public key must be exactly 32 bytes")
+    b64 = base64.b64encode(ED25519_SPKI_PREFIX + bytes(raw_key)).decode("ascii")
+    return f"{PEM_BEGIN}\n{b64}\n{PEM_END}\n".encode("ascii")
+
+
+def select_anchor_member(anchor_raw: bytes, package_key_raw: bytes) -> tuple[bytes, bytes]:
+    """Validate the full installed anchor and single package leaf; return matched key.
+
+    Always parses and validates every block of ``anchor_raw`` before testing
+    membership so a malformed trailing block poisons the entire anchor list.
+    """
+    package_keys = parse_ed25519_pem_keys(package_key_raw, max_keys=1)
+    anchor_keys = parse_ed25519_pem_keys(anchor_raw, max_keys=MAX_ANCHOR_KEYS)
+    package_key = package_keys[0]
+    if package_key not in anchor_keys:
+        raise AdmissionError(
+            "Package release_ed25519.pub does not match embedded release key"
+        )
+    return package_key, canonical_ed25519_pem(package_key)
+
+
+def _read_bounded_key_file(path: Path, label: str) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_ANCHOR_BYTES + 1)
+    except OSError as exc:
+        raise AdmissionError(f"cannot read {label} {path}: {exc}") from exc
+    if not data or len(data) > MAX_ANCHOR_BYTES:
+        raise AdmissionError(
+            f"{label} length must be 1..{MAX_ANCHOR_BYTES} bytes"
+        )
+    return data
+
+
+def _write_exclusive_private_file(path: Path, content: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise AdmissionError(f"cannot create selected key snapshot {path}: {exc}") from exc
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+        handle.flush()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -476,6 +621,14 @@ def main(argv: list[str] | None = None) -> int:
     authority_parser.add_argument("expected_board")
     mode_parser = subparsers.add_parser("query-install-mode")
     mode_parser.add_argument("manifest", type=Path)
+    storage_parser = subparsers.add_parser("query-storage-profile")
+    storage_parser.add_argument("manifest", type=Path)
+    leaf_parser = subparsers.add_parser("validate-release-leaf")
+    leaf_parser.add_argument("leaf", type=Path)
+    select_parser = subparsers.add_parser("select-anchor-key")
+    select_parser.add_argument("anchor", type=Path)
+    select_parser.add_argument("leaf", type=Path)
+    select_parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "validate":
@@ -492,12 +645,31 @@ def main(argv: list[str] | None = None) -> int:
                 args.expected_size,
                 args.expected_sha256,
             )
+        elif args.command == "query-storage-profile":
+            owner = Path(__file__).with_name("sysupgrade_s9_stock95.py")
+            if not owner.is_file():
+                owner = Path(__file__).with_name("sysupgrade-s9-stock95.py")
+            specification = importlib.util.spec_from_file_location("dcent_stock95", owner)
+            module = importlib.util.module_from_spec(specification)
+            specification.loader.exec_module(module)
+            try:
+                print(module.storage_contract(admit_manifest(args.manifest), for_update=False))
+            except ValueError as error:
+                raise AdmissionError(str(error)) from error
         elif args.command == "query-install-mode":
             # Typed route-contract query for shell gates (host pre-flash and
             # packagers). Prints the admitted install_mode, or "absent" when
             # the toolbox block carries none (legacy manifests).
             mode = require_install_mode_contract(admit_manifest(args.manifest))
             print(mode if mode is not None else "absent")
+        elif args.command == "validate-release-leaf":
+            raw_leaf = _read_bounded_key_file(args.leaf, "package release key")
+            parse_ed25519_pem_keys(raw_leaf, max_keys=1)
+        elif args.command == "select-anchor-key":
+            raw_anchor = _read_bounded_key_file(args.anchor, "installed release anchor")
+            raw_leaf = _read_bounded_key_file(args.leaf, "package release key")
+            _, selected_pem = select_anchor_member(raw_anchor, raw_leaf)
+            _write_exclusive_private_file(args.output, selected_pem)
         else:
             require_package_authority(
                 admit_manifest(args.manifest),

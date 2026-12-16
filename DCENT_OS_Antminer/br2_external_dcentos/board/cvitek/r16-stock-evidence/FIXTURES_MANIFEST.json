@@ -66,7 +66,7 @@
  },
  "held_bundle_set": {
   "cv-s19jxp-stock-sd2nand-components": {
-   "archive_path": "",
+   "archive_path": "vendor-inputs/firmware-archive/vnish-farm-2026-05-01/stock/x19/s19j-xp/S19j-XP-sd2nand-cvctrl-202311171546.tar.gz",
    "archive_sha256": "f4191c9e01a60f24708bbd1d233b000a7a4facc53c9d095546ee633a7977bd71",
    "members": {
     "boot.emmc": "6f59ce159c024cced8e73627333d0644afe471ba29af17a96224cba907c60f13",
@@ -79,7 +79,7 @@
    }
   },
   "cv-s19kpro-stock-sd2nand-components": {
-   "archive_path": "",
+   "archive_path": "vendor-inputs/firmware-archive/vnish-farm-2026-05-01/stock/x19/s19kpro/s19k-pro-release-sd2nand-cvctrl-202311151447.tar.gz",
    "archive_sha256": "f9e73a4af90af9faacb4ce468cf85de6ea5a580005750a32eb0cc2ea0ac3b22d",
    "members": {
     "boot.emmc": "4ac26ee077ef33826e26e15b5a6de6767d0760da2d88a135e9bbea51391df927",
@@ -92,7 +92,7 @@
    }
   },
   "cv-s19pro-stock-sd2nand-components": {
-   "archive_path": "",
+   "archive_path": "vendor-inputs/firmware-archive/vnish-farm-2026-05-01/stock/x19/s19pro/Antminer-S19-Pro-sd2nand-cvctrl-202303111402.tar.gz",
    "archive_sha256": "8984cd9ea858a5ad19f1389740b7c5060fcea344d7bb8bd7178991133f9d46bb",
    "members": {
     "boot.emmc": "5f78a65ee0c9343ed10e1c18150a702aa9985d9e1286609a9d2436dbde350551",
@@ -105,7 +105,7 @@
    }
   },
   "cv-s19xp-stock-sd2nand-components": {
-   "archive_path": "",
+   "archive_path": "vendor-inputs/firmware-archive/vnish-farm-2026-05-01/stock/x19/s19xp/s19xp-sd2nand-cvctrl-202210311901.tar.gz",
    "archive_sha256": "2972504e134ac704266ee015a1d12a378e6a6917e9e4452823a17b8773b8aebc",
    "members": {
     "boot.emmc": "5d9a3f7f59abf38c43bb15af6666076f6e2fc7569879ec089d221ffe1c128456",
@@ -118,7 +118,7 @@
    }
   },
   "cv-t21-held-unlock-components": {
-   "archive_path": "",
+   "archive_path": "vendor-inputs/firmware-archive/vnish-farm-2026-05-01/unlock/unlock_t21_cvitek.zip",
    "archive_sha256": "41af2e15ba3f8269691a61bf1585050a2dc8e721f66a9b902366e79aa5c0701d",
    "members": {
     "boot.emmc": "bed8811cd965c04cc4b4af58c9af2ab9543eb393e30fdf4be58c30797d617542",

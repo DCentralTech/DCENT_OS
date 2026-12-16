@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn doc_keeps_live_pinned_provenance() {
-        // Regression-pin the LIVE-PINNED provenance so a future agent does not
+        // Regression-pin the LIVE-PINNED provenance so a future maintainer does not
         // delete the 0x41220000 / 0x43d00000-mirror reconciliation or the
         // H1-falsified boundary as "noise".
         let src = include_str!("fpga_uart_relay.rs");

@@ -20,6 +20,11 @@ CONFIG_FREERTOS_HZ=1000
 # Main task stack — WiFi init + provisioning + v3 Tamagotchi OLED needs lots of stack
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 
+# Bootloader A/B OTA rollback (WP-28): newly flashed OTA images boot as
+# ESP_OTA_IMG_PENDING_VERIFY and roll back automatically on reset/crash unless
+# firmware proves healthy boot and calls esp_ota_mark_app_valid_cancel_rollback().
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
 # Watchdog
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=15
 # Don't crash on WDT — let the safe-mode recovery flow handle it

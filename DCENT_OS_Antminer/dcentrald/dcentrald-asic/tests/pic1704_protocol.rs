@@ -280,7 +280,7 @@ fn s21_amlogic_has_no_pic1704_marker() {
     // in `platforms`. Confirm the symbol does not exist by listing the
     // ones that DO.  root corruption-prevention guarantee #2 and
     //  lock S21 Amlogic to NoPic.
-    // If a future agent adds an `AmlogicS21` marker to `platforms`, this
+    // If a future maintainer adds an `AmlogicS21` marker to `platforms`, this
     // test will still pass, but the *absence* should be enforced by code
     // review and the `// NOTE: NO S21* PIC1704 marker` comment in
     // `service.rs`. Document the semantic invariant here so it is not

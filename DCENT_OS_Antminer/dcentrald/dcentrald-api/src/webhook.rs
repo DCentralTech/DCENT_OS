@@ -116,10 +116,10 @@ pub enum WebhookEvent {
         pool: String,
     },
     /// A thermal-safety event fired (emergency shutdown / dangerous temp).
-    /// Mirrors the thermal loop's `AlertEvent::EmergencyShutdown`.
+    /// Mirrors the thermal loop's `AlertEvent::ThermalSafety`.
     ThermalSafety {
-        /// Board/chip temperature (Celsius) that triggered the event.
-        temp_c: f32,
+        /// Measured temperature in Celsius, or `None` without a measurement.
+        temp_c: Option<f32>,
         /// Affected chain (0 = all chains).
         chain_id: u8,
     },
@@ -132,6 +132,16 @@ pub enum WebhookEvent {
     LuckyShare {
         /// Achieved difficulty of the lucky share, when known.
         difficulty: Option<f64>,
+    },
+    /// A Job Declaration custom-job share provably met the network target —
+    /// a block candidate (jd-blockfound lane, 2026-10-13). Rides the
+    /// `mining_sync` `block_found` event; the JD session forwards the
+    /// SV2 `PushSolution` to the pool-side Job Declarator.
+    JdBlockFound {
+        /// Pool `SetCustomMiningJob` job id the winning share was against.
+        job_id: u32,
+        /// Block hash hex, Bitcoin display order.
+        block_hash_hex: String,
     },
     /// An OTA / firmware-update lifecycle event occurred.
     Ota {
@@ -188,6 +198,7 @@ impl WebhookEvent {
             WebhookEvent::ThermalSafety { .. } => "thermal_safety",
             WebhookEvent::ShareMilestone { .. } => "share_milestone",
             WebhookEvent::LuckyShare { .. } => "lucky_share",
+            WebhookEvent::JdBlockFound { .. } => "jd_block_found",
             WebhookEvent::Ota { .. } => "ota",
             WebhookEvent::FanFailure { .. } => "fan_failure",
             WebhookEvent::HashBoardOffline { .. } => "hashboard_offline",
@@ -230,6 +241,7 @@ impl WebhookEvent {
             WebhookEvent::ThermalSafety { .. }
             | WebhookEvent::ShareMilestone { .. }
             | WebhookEvent::LuckyShare { .. }
+            | WebhookEvent::JdBlockFound { .. }
             | WebhookEvent::FanFailure { .. }
             | WebhookEvent::HashBoardOffline { .. }
             | WebhookEvent::ThermalRestart
@@ -332,9 +344,14 @@ pub fn render_text(miner: &str, event: &WebhookEvent) -> String {
         WebhookEvent::PoolDisconnected { pool } => {
             format!("[{miner}] Pool disconnected — {pool}")
         }
-        WebhookEvent::ThermalSafety { temp_c, chain_id } => {
-            format!("[{miner}] Thermal safety event — chain {chain_id} at {temp_c:.1}C")
-        }
+        WebhookEvent::ThermalSafety { temp_c, chain_id } => match temp_c {
+            Some(temp_c) => {
+                format!("[{miner}] Thermal safety event — chain {chain_id} at {temp_c:.1}C")
+            }
+            None => {
+                format!("[{miner}] Thermal safety event — chain {chain_id}, temperature unavailable")
+            }
+        },
         WebhookEvent::ShareMilestone { accepted } => {
             format!("[{miner}] Share milestone — {accepted} accepted shares")
         }
@@ -342,6 +359,10 @@ pub fn render_text(miner: &str, event: &WebhookEvent) -> String {
             Some(d) => format!("[{miner}] Lucky share found — difficulty {d:.0}"),
             None => format!("[{miner}] Lucky share found"),
         },
+        WebhookEvent::JdBlockFound {
+            job_id,
+            block_hash_hex,
+        } => format!("[{miner}] BLOCK FOUND (job {job_id}) — {block_hash_hex}"),
         WebhookEvent::Ota { phase } => {
             format!("[{miner}] OTA update — {phase}")
         }
@@ -551,6 +572,26 @@ pub struct WebhookDispatcher {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Create an owned webhook event channel (`WebhookHandle` + receiver) for
+/// callers that poll [`run_webhook_dispatcher`] inside an existing task.
+pub fn webhook_channel() -> (WebhookHandle, mpsc::Receiver<WebhookEvent>) {
+    let (tx, rx) = mpsc::channel::<WebhookEvent>(WEBHOOK_QUEUE_DEPTH);
+    (WebhookHandle { tx }, rx)
+}
+
+/// Owned async runner for the webhook dispatcher loop (WP-37).
+///
+/// Identical behaviour to [`WebhookDispatcher::spawn`], without detaching a
+/// separate Tokio task so aborting the owning API listener stops dispatch.
+pub async fn run_webhook_dispatcher(
+    rx: mpsc::Receiver<WebhookEvent>,
+    config_rx: tokio::sync::watch::Receiver<WebhookDispatchConfig>,
+    tuning: WebhookDispatchTuning,
+    shutdown: CancellationToken,
+) {
+    run_dispatch_loop(rx, config_rx, tuning, shutdown).await;
+}
+
 impl WebhookDispatcher {
     /// Spawn the dispatcher task and return it.
     ///
@@ -566,8 +607,7 @@ impl WebhookDispatcher {
         tuning: WebhookDispatchTuning,
         shutdown: CancellationToken,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<WebhookEvent>(WEBHOOK_QUEUE_DEPTH);
-        let handle = WebhookHandle { tx };
+        let (handle, rx) = webhook_channel();
         let task = tokio::spawn(run_dispatch_loop(rx, config_rx, tuning, shutdown));
         Self { handle, task }
     }
@@ -761,50 +801,58 @@ async fn send_with_retry(
 /// `milestone_every` of 0 disables milestone emission (lucky shares still
 /// forward). A lagged broadcast receiver is tolerated (skipped, debug-logged)
 /// so a slow bridge never back-pressures the mining loop.
-pub fn spawn_mining_sync_bridge(
+/// Owned async runner for the mining-sync → webhook event bridge (WP-37).
+pub async fn run_mining_sync_bridge(
     handle: WebhookHandle,
     mut mining_sync_rx: broadcast::Receiver<String>,
     milestone_every: u64,
     shutdown: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut accepted: u64 = 0;
-        let mut last_milestone: u64 = 0;
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => {
-                    tracing::debug!("webhook mining-sync bridge stopping (shutdown)");
-                    break;
-                }
-                recv = mining_sync_rx.recv() => {
-                    match recv {
-                        Ok(raw) => {
-                            if let Some(event) = translate_mining_sync(
-                                &raw,
-                                &mut accepted,
-                                &mut last_milestone,
-                                milestone_every,
-                            ) {
-                                handle.dispatch(event);
-                            }
+) {
+    let mut accepted: u64 = 0;
+    let mut last_milestone: u64 = 0;
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                tracing::debug!("webhook mining-sync bridge stopping (shutdown)");
+                break;
+            }
+            recv = mining_sync_rx.recv() => {
+                match recv {
+                    Ok(raw) => {
+                        if let Some(event) = translate_mining_sync(
+                            &raw,
+                            &mut accepted,
+                            &mut last_milestone,
+                            milestone_every,
+                        ) {
+                            handle.dispatch(event);
                         }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            // The bridge fell behind the high-rate instrument
-                            // bus. Skipped messages are pure telemetry; dropping
-                            // them is fine. Resync the accepted counter is not
-                            // possible from here, so milestones may skip — that
-                            // is acceptable for best-effort notification.
-                            tracing::debug!(skipped, "webhook bridge lagged mining-sync bus");
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            tracing::debug!("mining-sync bus closed — webhook bridge exiting");
-                            break;
-                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "webhook bridge lagged mining-sync bus");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        tracing::debug!("mining-sync bus closed — webhook bridge exiting");
+                        break;
                     }
                 }
             }
         }
-    })
+    }
+}
+
+pub fn spawn_mining_sync_bridge(
+    handle: WebhookHandle,
+    mining_sync_rx: broadcast::Receiver<String>,
+    milestone_every: u64,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_mining_sync_bridge(
+        handle,
+        mining_sync_rx,
+        milestone_every,
+        shutdown,
+    ))
 }
 
 /// Parse one mining-sync JSON message and decide whether it produces a webhook
@@ -834,6 +882,18 @@ fn translate_mining_sync(
         crate::websocket::WsMiningSyncEventKind::LuckyShare => Some(WebhookEvent::LuckyShare {
             difficulty: msg.difficulty,
         }),
+        // jd-blockfound lane: a proven JD block candidate is always
+        // webhook-worthy (default-off dispatcher, like every event here).
+        crate::websocket::WsMiningSyncEventKind::BlockFound => {
+            Some(WebhookEvent::JdBlockFound {
+                job_id: msg
+                    .job_id
+                    .as_deref()
+                    .and_then(|id| id.parse::<u32>().ok())
+                    .unwrap_or(0),
+                block_hash_hex: String::new(),
+            })
+        }
         // High-frequency instrument telemetry — not webhook-worthy.
         crate::websocket::WsMiningSyncEventKind::AuthorizeState
         | crate::websocket::WsMiningSyncEventKind::JobReceived
@@ -913,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             WebhookEvent::ThermalSafety {
-                temp_c: 0.0,
+                temp_c: Some(0.0),
                 chain_id: 0
             }
             .event_name(),
@@ -1073,7 +1133,7 @@ mod tests {
     #[test]
     fn payload_envelope_shape() {
         let ev = WebhookEvent::ThermalSafety {
-            temp_c: 72.5,
+            temp_c: Some(72.5),
             chain_id: 0,
         };
         let payload = build_payload("rig-01", &ev);
@@ -1098,6 +1158,7 @@ mod tests {
             intensity: None,
             error_code: None,
             error_msg: None,
+            block_hash: None,
         };
         serde_json::to_string(&msg).unwrap()
     }
@@ -1310,7 +1371,7 @@ mod tests {
             "[rig-01] Share milestone — 500 accepted shares"
         );
         let thermal = WebhookEvent::ThermalSafety {
-            temp_c: 72.5,
+            temp_c: Some(72.5),
             chain_id: 2,
         };
         assert_eq!(
@@ -1325,11 +1386,33 @@ mod tests {
     }
 
     #[test]
+    fn blind_thermal_safety_payloads_report_unavailable_temperature() {
+        let event = WebhookEvent::ThermalSafety {
+            temp_c: None,
+            chain_id: 0,
+        };
+        let (_, generic) = payload_for(WebhookFormat::Generic, "rig-01", "", None, None, &event);
+        assert_eq!(
+            generic["alert"],
+            serde_json::json!({ "event": "thermal_safety", "data": { "temp_c": null, "chain_id": 0 } })
+        );
+        let message = "[rig-01] Thermal safety event — chain 0, temperature unavailable";
+        for (format, field) in [
+            (WebhookFormat::Discord, "content"),
+            (WebhookFormat::Slack, "text"),
+            (WebhookFormat::Telegram, "text"),
+        ] {
+            let (_, payload) = payload_for(format, "rig-01", "", None, None, &event);
+            assert_eq!(payload[field], message);
+        }
+    }
+
+    #[test]
     fn payload_for_generic_is_unchanged_envelope() {
         // Generic MUST be byte-for-byte the historical { miner, timestamp, alert }
         // body — identical to build_payload — so existing endpoints see no change.
         let ev = WebhookEvent::ThermalSafety {
-            temp_c: 65.0,
+            temp_c: Some(65.0),
             chain_id: 1,
         };
         let (url, body) = payload_for(

@@ -30,7 +30,7 @@ export function GeneralTab({ onModeSelect }: { onModeSelect: (mode: OperatingMod
     : status
       ? `Power unavailable; cost uses ${watts}W standby assumption.`
       : null;
-  // Unknown donation config → firmware default 2%, never a silent 0% take-rate.
+  // Use the firmware’s zero take-rate until the saved donation settings load.
   const [donationPercent, setDonationPercent] = useState(DEFAULT_DONATION_PERCENT);
   const [poolFeePercent] = useState(() => loadPoolFeePercent());
 

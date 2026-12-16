@@ -22,6 +22,29 @@
 //!   VNish, and PSU-firmware evidence. It remains explicitly unresolved and
 //!   cannot select a production backend.
 //!
+//! ## Vendor rail oracle bounds (2026-11-05, lane S21-PSU-DIALECT D-5)
+//!
+//! The VNish hwscan 1.2.6/1.2.7 per-model DB pins min/max/modded rail mV for
+//! the S21 family. These are **oracle-class bounds only** — cross-check
+//! values for future bench measurements and regression guards; they are
+//! never shipped defaults (C2-F2 discipline; the production envelopes live
+//! in `dcentrald-hal` `s21_psu.rs`, which keeps the independently traced
+//! Braiins laws):
+//!
+//! | model class | PSU accepted keys (DB) | rails mV | modded cap mV |
+//! |---|---|---|---|
+//! | S21 (BHB68603/606) | [194, 193, 106] | 12000–15300 | 15300 |
+//! | S21+ / S21 Pro / S21 XP (air) | [194, 193, 106] | 11700–15300 | 15300 |
+//! | S21 Imm / S21 XP Imm | [106] only | 12400–16000 | 16000 |
+//! | hydro (S21+/XP Hydro; S21e/U3S21EXPH) | [97,98,100,101,102,66,65,34]; [101] | 17000–21600 | 21600 |
+//! | S21++ / S21 Pro+ (1.3.5) | psu block dropped — UNKNOWN | UNKNOWN | UNKNOWN |
+//!
+//! DB provenance: held hwscan builds sha256 `a874dda1…` (1.2.7) and
+//! `dcd1e869…` (1.2.6), generator run offline under bwrap+qemu-arm; the
+//! immersion 12400–16000 mV envelope independently matches the cgminer 1.2.7
+//! DAC arm for key 106 (N = 1133 − 70.83·V spans codes 255→0 exactly across
+//! 12.398–15.996 V).
+//!
 //! and
 //!  for the routing
 //! rules tying each PSU back to the platform classification it lives on.
@@ -137,7 +160,13 @@ pub enum Psu {
     /// confidence = PARTIAL.
     Apw10,
     /// APW11 — transitional, ~3500 W. Catalog placeholder; RE2
-    /// confidence = PARTIAL.
+    /// confidence = PARTIAL. 2026-11-05 (lane S21-PSU-DIALECT): the VNish
+    /// 1.2.6/1.2.7 model DB binds the S21-family hydro population to this
+    /// class — accepted keys [97,98,100,101,102,66,65,34] (S21+/XP Hydro
+    /// container rows; XIL and CV builds identical) and [101] only
+    /// (S21e Hyd / U3S21EXPH integrated rows), rails 17.0–21.6 V, at
+    /// I²C 0x10 behind zynq gpio907 in stock topol records. The version-101
+    /// wire dialect is still unimplemented (bench B-5 capture pending).
     Apw11,
     /// APW111721b / APW111721c — Bitmain proto v1, ~1200 W (S9 / T9 /
     /// S11). Two SKUs with the same protocol; we treat them as one
@@ -150,11 +179,21 @@ pub enum Psu {
     Apw11Go,
     /// APW12 — S19j Pro / S19 / T19. SMBus opcode-based at I²C 0x10,
     /// GPIO 412 enable. Implemented by W11.2 `Apw12SmbusBackend`.
+    /// On the S21 family the hardware-version keys 117/118/119 (0x75..0x77)
+    /// select the APW121215 profile (R13/R14 Braiins traces; live S21
+    /// measured 118 = APW121215f); VNish DB rails 12.0–15.3 V (S21) and
+    /// 11.7–15.3 V (S21+/Pro/XP) are oracle bounds only.
     Apw12,
     /// APW12+ label from the earlier catalog. Exact S21 PSU model/protocol,
     /// GPIO polarity, and power envelope remain unresolved.
     Apw12Plus,
-    /// APW17 — S17 / T17 transitional, Bitmain proto v2, ~1700 W.
+    /// APW17 — S17 / T17 transitional, Bitmain proto v2, ~1700 W. On the
+    /// S21 Pro/XP population the hardware-version key 193 (0xc1) selects
+    /// this profile (R14); 194 (0xc2) joined it 2026-11-05 via the cgminer
+    /// 1.2.7 DAC-switch trace (both keys share the firmware-split arm —
+    /// see `dcentrald-hal` `s21_psu.rs`). APW17-class rails 12.0–15.0 V
+    /// (production law intercept 15.3); VNish DB air rows record
+    /// 11.7–15.3 V as the vendor-side envelope, oracle bound only.
     Apw17,
     /// NBS1902 — Zynq boards, Bitmain proto v1, ~1900 W.
     Nbs1902,

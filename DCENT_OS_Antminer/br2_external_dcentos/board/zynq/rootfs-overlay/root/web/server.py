@@ -27,6 +27,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -88,6 +89,9 @@ def release_image():
 
 
 TLS_DIR = Path("/data/dcent/tls")
+# Match the plausible clock floor in S41ntp on Zynq boards without an RTC.
+MIN_PLAUSIBLE_CLOCK = 1735689600
+CLOCKLESS_CERTIFICATE_VALIDITY = ("-not_before", "20250101000000Z", "-not_after", "20350101000000Z")
 SESSION_COOKIE = "__Host-dcent_session"
 
 
@@ -204,11 +208,14 @@ def load_device_tls(tls_dir=TLS_DIR, verify_storage=verify_persistent_tls_storag
                 "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
                 "[dn]\nCN=" + name + "\n[ext]\nsubjectAltName="
                 + ",".join("DNS:" + n for n in names) + ",IP:127.0.0.1,IP:::1\n"
-                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
                 "extendedKeyUsage=serverAuth\n", encoding="ascii")
+            validity = ("-days", "3650")
+            if time.time() < MIN_PLAUSIBLE_CLOCK:
+                validity = CLOCKLESS_CERTIFICATE_VALIDITY
             subprocess.run([
-                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-sha256", "-days", "3650", "-config", str(config),
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                "-sha256", *validity, "-config", str(config),
                 "-keyout", str(key), "-out", str(cert),
             ], check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             pem = key.read_bytes() + cert.read_bytes()
@@ -582,38 +589,70 @@ def read_sysfs(path):
 
 
 
-def get_dcentrald_pid():
-    """Return dcentrald PID if running, else None.
+def _dcentrald_start_ticks(pid):
+    """Observe a live process start time; this grants no hardware authority."""
+    with open(f"/proc/{pid}/stat", "r") as stream:
+        raw = stream.read(4097)
+    prefix, separator, tail = raw.rpartition(") ")
+    fields = tail.split()
+    if (len(raw) > 4096 or not separator or prefix.split(" ", 1)[0] != str(pid)
+            or len(fields) < 20 or fields[0] == "Z"
+            or not fields[19].isascii() or not fields[19].isdecimal()):
+        return None
+    return int(fields[19])
 
-    Tries the child pidfile first (the actual binary, not the wrapper shell),
-    then the wrapper pidfile, then falls back to `pidof`.
+
+def _dcentrald_process_matches(pid, start_ticks=None):
+    """Distinguish the binary from shells mentioning it in their arguments."""
+    try:
+        before = _dcentrald_start_ticks(pid)
+        if before is None or start_ticks is not None and before != start_ticks:
+            return False
+        executable = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        if executable.removesuffix(" (deleted)") != "dcentrald":
+            return False
+        return _dcentrald_start_ticks(pid) == before
+    except (OSError, ValueError):
+        return False
+
+
+def get_dcentrald_pid():
+    """Observe the actual binary using current or legacy supervisor records.
+
+    Current child records contain PID, start ticks, session token and boot ID.
+    Historical two-field/one-field records remain usable for monitoring. Every
+    candidate, including pidof results, must identify a live dcentrald executable.
+    This is read-only process observation, not mining or mutation admission.
     """
     for pidfile in (DCENTRALD_CHILD_PIDFILE, DCENTRALD_PIDFILE):
         try:
-            with open(pidfile, "r") as f:
-                pid = int(f.read().strip())
-            if pid > 0:
-                # /proc check — confirms the pid is actually alive
-                if os.path.isdir(f"/proc/{pid}"):
-                    # Sanity: only count it if cmdline contains "dcentrald".
-                    try:
-                        with open(f"/proc/{pid}/cmdline", "rb") as cf:
-                            cmdline = cf.read().decode("utf-8", "replace")
-                        if "dcentrald" in cmdline:
-                            return pid
-                    except Exception:
-                        return pid  # cmdline unreadable — trust the pidfile
-        except Exception:
+            with open(pidfile, "r") as stream:
+                raw = stream.read(1025)
+            lines = [line.split() for line in raw.splitlines() if line.strip()]
+            if len(raw) > 1024 or len(lines) != 1 or len(lines[0]) not in (1, 2, 4):
+                continue
+            fields = lines[0]
+            numbers = fields[:2] if len(fields) > 1 else fields
+            if any(not item.isascii() or not item.isdecimal() for item in numbers):
+                continue
+            pid = int(fields[0])
+            start_ticks = int(fields[1]) if len(fields) > 1 else None
+            if len(fields) == 4:
+                if not re.fullmatch(r"[A-Za-z0-9._:-]+", fields[2]):
+                    continue
+                with open("/proc/sys/kernel/random/boot_id", "r") as stream:
+                    if fields[3] != stream.read(128).strip():
+                        continue
+            if pid > 0 and _dcentrald_process_matches(pid, start_ticks):
+                return pid
+        except (OSError, ValueError):
             pass
 
-    # Fallback: pidof
-    raw = run_cmd("pidof dcentrald", timeout=2)
-    if raw:
-        try:
-            # pidof can return multiple — take first
-            return int(raw.split()[0])
-        except (ValueError, IndexError):
-            return None
+    for candidate in run_cmd("pidof dcentrald", timeout=2).split():
+        if candidate.isascii() and candidate.isdecimal():
+            pid = int(candidate)
+            if pid > 0 and _dcentrald_process_matches(pid):
+                return pid
     return None
 
 
@@ -722,6 +761,172 @@ def get_dcentrald_version():
     _VERSION_CACHE["text"] = raw or None
     _VERSION_CACHE["ts"] = now
     return _VERSION_CACHE["text"]
+
+
+BOOT_OBSERVATION_ROOT = "/"
+BOOT_OBSERVATION_TARGETS = {
+    "am1-s9se": "c43", "am1-s9k": "c43",
+    "am1-s15": "bm1391", "am1-t15": "bm1391",
+}
+BOOT_OBSERVATION_LIMITS = {
+    "etc/dcentos/board_target": 64,
+    "proc/sys/kernel/random/boot_id": 64,
+    **{f"etc/dcentos/{family}-{suffix}": size
+       for family in ("c43", "bm1391")
+       for suffix, size in (("data-uuid", 64), ("bitstream.sha256", 65))},
+    **{f"run/dcentos/{family}-{suffix}": size
+       for family in ("c43", "bm1391")
+       for suffix, size in (("sd-data-ready", 64), ("boot-cut-ready", 64),
+                            ("fabric.json", 1024), ("boot-cut.json", 1024))},
+}
+BOOT_OBSERVATION_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _boot_observation_read(relative):
+    """Read a fixed ordinary root-owned file through no-follow parents.
+
+    NONBLOCK prevents a FIFO open from waiting before its type is rejected.
+    No value read here is hardware or mining authorization.
+    """
+    limit = BOOT_OBSERVATION_LIMITS[relative]
+    directory = None
+    file_fd = None
+    try:
+        directory = os.open(BOOT_OBSERVATION_ROOT,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+        def qualified(info):
+            return info.st_uid == 0 and info.st_gid == 0 and not info.st_mode & 0o022
+
+        if not qualified(os.fstat(directory)):
+            return "unavailable", None
+        parts = relative.split("/")
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=directory)
+            os.close(directory)
+            directory = next_fd
+            if not qualified(os.fstat(directory)):
+                return "unavailable", None
+        entry = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(entry.st_mode) or not qualified(entry) or entry.st_size > limit:
+            return "unavailable", None
+        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                          dir_fd=directory)
+        before = os.fstat(file_fd)
+        if (not stat.S_ISREG(before.st_mode) or not qualified(before) or before.st_size > limit
+                or (entry.st_dev, entry.st_ino) != (before.st_dev, before.st_ino)):
+            return "unavailable", None
+        data = bytearray()
+        while len(data) <= limit:
+            chunk = os.read(file_fd, limit + 1 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        after = os.fstat(file_fd)
+        if (len(data) > limit or not qualified(after)
+                or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            return "unavailable", None
+        return "observed", bytes(data).decode("utf-8", errors="strict").strip()
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, UnicodeError):
+        return "unavailable", None
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if directory is not None:
+            os.close(directory)
+
+
+def _boot_observation_json(text):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate key")
+            value[key] = item
+        return value
+
+    def invalid_constant(_value):
+        raise ValueError("non-JSON constant")
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_constant)
+
+
+def get_boot_observations():
+    """Describe file observations, independently of daemon/hardware admission.
+
+    Deliberately no aggregate ready/safe-off verdict, IDs, receipt bodies,
+    device/sysfs reads, executable invocation, configuration or state writes.
+    """
+    result = {"schema": "dcentos.dashboard.boot-observations/v1",
+              "applicability": "unavailable", "declared_target": None,
+              "identity_source": "image_declaration", "hardware_admission": "not_evaluated",
+              "observations": {}}
+    target_state, target = _boot_observation_read("etc/dcentos/board_target")
+    if target_state != "observed":
+        result["observations"]["image_target"] = target_state
+        return result
+    if target not in BOOT_OBSERVATION_TARGETS:
+        result["applicability"] = "not_applicable"
+        return result
+    family = BOOT_OBSERVATION_TARGETS[target]
+    result.update(applicability="applicable", declared_target=target)
+    observations = result["observations"]
+
+    def text_observation(path, pattern):
+        state, value = _boot_observation_read(path)
+        if state == "observed" and not pattern.fullmatch(value):
+            return "malformed", None
+        return state, value
+
+    boot_state, boot = text_observation("proc/sys/kernel/random/boot_id", BOOT_OBSERVATION_UUID)
+    observations["current_boot"] = boot_state
+    for name, reference_path, record_path in (
+        ("data_identity", f"etc/dcentos/{family}-data-uuid", f"run/dcentos/{family}-sd-data-ready"),
+        ("cutoff_marker", "proc/sys/kernel/random/boot_id", f"run/dcentos/{family}-boot-cut-ready"),
+    ):
+        state, reference = (boot_state, boot) if name == "cutoff_marker" else text_observation(
+            reference_path, BOOT_OBSERVATION_UUID)
+        record_state, record = text_observation(record_path, BOOT_OBSERVATION_UUID)
+        observations[name] = (state if state != "observed" else record_state
+                              if record_state != "observed" else "matches"
+                              if reference == record else "mismatch")
+    pin_state, pin = text_observation(f"etc/dcentos/{family}-bitstream.sha256", re.compile(r"[0-9a-f]{64}"))
+    observations["image_bitstream_pin"] = pin_state
+    for name, suffix in (("fabric_record", "fabric.json"), ("cutoff_record", "boot-cut.json")):
+        state, text = _boot_observation_read(f"run/dcentos/{family}-{suffix}")
+        if state == "observed":
+            try:
+                record = _boot_observation_json(text)
+                if (not isinstance(record, dict) or type(record.get("schema")) is not int
+                        or record["schema"] != 1 or not isinstance(record.get("boot_id"), str)
+                        or not BOOT_OBSERVATION_UUID.fullmatch(record["boot_id"])):
+                    raise ValueError("unrecognized record binding")
+                if name == "fabric_record":
+                    if (record.get("load_completed") is not True or record.get("prog_done") is not True
+                            or not isinstance(record.get("bitstream_sha256"), str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", record["bitstream_sha256"])):
+                        raise ValueError("unrecognized fabric observation")
+                    if family == "bm1391" and record.get("board_target") != target:
+                        raise ValueError("foreign target")
+                    if pin_state != "observed":
+                        state = "unavailable"
+                    elif record["bitstream_sha256"] != pin:
+                        state = "pin_mismatch"
+                elif (record.get("board_target") != target or record.get("mining_admission") is not False
+                      or record.get("kind") != {"c43": "c43_present_reset_pic_off_and_quiet_observation",
+                                                "bm1391": "source_gpio_high_observation"}[family]):
+                    raise ValueError("unrecognized cutoff observation")
+                if state == "observed":
+                    state = ("unavailable" if boot_state != "observed" else "current_boot_record"
+                             if record["boot_id"] == boot else "stale_boot")
+            except (ValueError, TypeError, RecursionError):
+                state = "malformed"
+        observations[name] = state
+    return result
 
 
 def get_dashboard_health():
@@ -871,7 +1076,8 @@ class DCENTosHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         if isinstance(self.connection, ssl.SSLSocket):
             self.send_header("Strict-Transport-Security", "max-age=31536000")
-        if self.path.startswith("/api/auth/") or self.path == "/api/tls/info":
+        if (self.path.startswith("/api/auth/")
+                or self.path in ("/api/tls/info", "/api/dashboard/boot-observations")):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
@@ -1095,9 +1301,17 @@ class DCENTosHandler(http.server.SimpleHTTPRequestHandler):
             return
         if self.path.startswith("/api/"):
             # ALWAYS-LOCAL endpoints — must work even when dcentrald is dead.
+            if self.path == "/api/health":
+                # Dashboard liveness belongs to this process, independently of
+                # the daemon's available routes and readiness.
+                self.send_json({"status": "alive", "version": VERSION})
+                return
             # That's the whole point of the diagnostic dashboard.
             if self.path == "/api/dashboard/health":
                 self.send_json(get_dashboard_health())
+                return
+            if self.path == "/api/dashboard/boot-observations":
+                self.send_json(get_boot_observations())
                 return
             if self.path.startswith("/api/dashboard/log"):
                 # /api/dashboard/log?lines=N (default 100, max 1000)
@@ -1143,12 +1357,7 @@ class DCENTosHandler(http.server.SimpleHTTPRequestHandler):
             # renders the DEAD banner; receiving a 200 with the wrong shape
             # causes a TypeError ("chains.find is not a function") that crashes
             # the React tree before the banner can mount.
-            if self.path == "/api/health":
-                # Cheap liveness check the operator can hit from curl —
-                # server.py is up even when dcentrald isn't.
-                self.send_json({"status": "alive", "version": VERSION})
-            else:
-                self._send_disconnect_json("dcentrald not reachable on 127.0.0.1:8080")
+            self._send_disconnect_json("dcentrald not reachable on 127.0.0.1:8080")
         elif self.path == "/" or self.path == "/index.html":
             # W5.1: prefer the canonical /usr/share/dcentos-dashboard/index.html
             # produced by Buildroot post-build (copy of dashboard/dist/index.html).
@@ -1376,8 +1585,30 @@ class DCENTosHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+def serve_dashboards(servers):
+    """Serve every dashboard listener from the one supervised main thread.
+
+    The runtime hardware ownership boundary bans raw threading worker
+    construction in web adapters (the last raw thread here was an
+    unsupervised I2C temperature poller racing the mining runtime for
+    the bus). Both
+    listeners multiplex through one selectors loop -- the same accept
+    primitive socketserver.serve_forever itself uses -- so the HTTP
+    redirect listener shares the main thread's supervised lifecycle
+    instead of an untracked background worker; per-connection work still
+    runs in the sanctioned ThreadingMixIn request workers.
+    """
+    import selectors
+
+    with selectors.DefaultSelector() as selector:
+        for server in servers:
+            selector.register(server, selectors.EVENT_READ)
+        while True:
+            for key, _events in selector.select(0.5):
+                key.fileobj._handle_request_noblock()
+
+
 def main():
-    import threading
     parser = argparse.ArgumentParser(description="DCENTos HTTPS Dashboard")
     parser.add_argument("--port", type=int, default=80, help="HTTP redirect port (default: 80)")
     parser.add_argument("--tls-port", type=int, default=443, help="HTTPS port (default: 443)")
@@ -1388,24 +1619,18 @@ def main():
     context, info = load_device_tls()
     server = create_tls_server((args.bind, args.tls_port), context, info)
     redirect = None
-    worker = None
     try:
         redirect = ThreadedHTTPServer((args.bind, args.port), DCENTosHandler)
         redirect.tls_port = args.tls_port
-        worker = threading.Thread(target=redirect.serve_forever, daemon=True)
-        worker.start()
         print("DCENTos Dashboard v{} â€” HTTPS :{}, HTTP redirect :{}".format(
             VERSION, args.tls_port, args.port), flush=True)
         print("  Certificate SHA-256: " + info["certificate_sha256"], flush=True)
-        server.serve_forever()
+        serve_dashboards((server, redirect))
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
         if redirect is not None:
-            if worker is not None:
-                redirect.shutdown()
-                worker.join(timeout=5)
             redirect.server_close()
 
 

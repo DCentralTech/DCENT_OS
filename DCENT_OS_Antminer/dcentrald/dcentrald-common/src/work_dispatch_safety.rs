@@ -193,6 +193,7 @@ pub enum DispatchRevocationCause {
     WatchdogLost,
     HeartbeatFailure,
     ThermalCutoff,
+    FanFailure,
     HardwareIoFailure,
     OperatorSafeOff,
 }
@@ -206,7 +207,7 @@ pub fn revocation_stops_watchdog_feed(cause: DispatchRevocationCause) -> bool {
         // arm is still valid — policy still *allows* feed stop so engines can
         // choose terminal disarm. Default: stop feed to fail closed.
         DispatchRevocationCause::HeartbeatFailure => true,
-        DispatchRevocationCause::ThermalCutoff => true,
+        DispatchRevocationCause::ThermalCutoff | DispatchRevocationCause::FanFailure => true,
         DispatchRevocationCause::HardwareIoFailure => true,
         DispatchRevocationCause::OperatorSafeOff => true,
     }
@@ -290,6 +291,10 @@ pub fn revoke_work_dispatch(
             cut_hash_before_noise: true,
         },
         DispatchRevocationCause::ThermalCutoff => PowerCut::thermal_emergency(),
+        DispatchRevocationCause::FanFailure => PowerCut {
+            reason: PowerCutReason::FanFailure,
+            cut_hash_before_noise: true,
+        },
         DispatchRevocationCause::HardwareIoFailure => PowerCut {
             reason: PowerCutReason::Other,
             cut_hash_before_noise: true,
@@ -303,7 +308,9 @@ pub fn revoke_work_dispatch(
         DispatchRevocationCause::OperatorSafeOff => {
             SafetyAction::PowerCutThenFan(cut, FanCommand::home_quiet_park(profile_max_pwm))
         }
-        DispatchRevocationCause::ThermalCutoff => cut.with_emergency_fans(profile_max_pwm),
+        DispatchRevocationCause::ThermalCutoff | DispatchRevocationCause::FanFailure => {
+            cut.with_emergency_fans(profile_max_pwm)
+        }
         // Heartbeat / watchdog: cut power, park fans quiet (not fan blast).
         _ => SafetyAction::PowerCutThenFan(cut, FanCommand::home_quiet_park(profile_max_pwm)),
     };
@@ -783,6 +790,16 @@ mod tests {
 
     #[test]
     fn thermal_revoke_uses_emergency_fan_cap_not_blast() {
+        let (fan_action, stop) = revoke_work_dispatch(DispatchRevocationCause::FanFailure, 100);
+        assert!(stop);
+        match &fan_action.steps()[..] {
+            [crate::SafetyStep::CutPower(cut), crate::SafetyStep::CommandFans(fan)] => {
+                assert_eq!(cut.reason, PowerCutReason::FanFailure);
+                assert!(cut.cut_hash_before_noise);
+                assert_eq!(fan.effective_pwm(), HOME_FAN_PWM_SAFETY_MAX);
+            }
+            steps => panic!("unexpected fan fault action {steps:?}"),
+        }
         let (action, stop_feed) = revoke_work_dispatch(DispatchRevocationCause::ThermalCutoff, 100);
         assert!(stop_feed);
         let steps = action.steps();

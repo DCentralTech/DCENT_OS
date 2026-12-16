@@ -29,12 +29,50 @@ use std::collections::{BTreeMap, BTreeSet};
 /// BM136x response bytes after address assignment, including `AA 55`.
 pub const ASSIGNED_ADDRESS_RESPONSE_BYTES: usize = 11;
 
-/// BM1362 encodes its four big cores as `core_count - 1 == 0x03` in
-/// ChipAddress register readback.
+/// ChipAddress register readback byte 4, always observed `0x03` on
+/// retained BM1362 hardware responses.
 ///
-/// Source: the retained AM3-BB and Xilinx BM1362 responses cited in this
-/// module, cross-checked against ESP-Miner's `count_asic_chips()` decoder,
-/// which labels response byte 4 `CORE_NUM`.
+/// **Reinterpretation (E15 stock evidence, 2026-10-12, lane
+/// `prod-ready/bm1362-cores-20261012`)**: this byte is NOT
+/// `core_count - 1`. The first-party S19j/S19j Pro stock `topol.conf`
+/// (sha256 `61a6404b…`) declares `asic_core_num: 65` big cores per chip,
+/// and `65 - 1 = 0x40 ≠ 0x03` — so the earlier "four big cores
+/// (`core_count-1 == 0x03`)" reading was a mis-parse of this field.
+///
+/// **Stock naming (2026-10-12 ghidra-quad lane)**: Bitmain's own stock
+/// S17e cgminer decodes this register's value as
+/// `BIT[31:16] CHIP_ID | BIT[15:8] CORE_NUM | BIT[7:0] ADDR`
+/// (`register_parse_chip_address@0x698b4`, bitmain-antminer-binaries
+/// S17e `.dec` tree; ESP-Miner-LAN `count_asic_chips` logs the same
+/// byte as `CORE_NUM`). So byte 4 is the stock-named **CORE_NUM**
+/// sub-field — richer than a bare wire invariant in naming, but **no
+/// stock consumer found gates on it**: both stock jigs (S21
+/// `get_register_value_with_ext_data`, U3S21EXPH
+/// `get_register_value@0x63cd0`) compare only `HIWORD(value) ==
+/// asic_name` and use the low byte as the address; cgminer logs the
+/// field at `log_level > 3`. What `CORE_NUM == 3` encodes on BM1362 is
+/// unresolved: 65 big cores excludes a core census, and the
+/// `log2(small/core) == 3` reading is **RETIRED (2026-10-12
+/// readback-mining lane, E15 nonce doc §9.1)** — the required
+/// discriminator evidence now exists and fails it: a live captured
+/// BM1368 register-0x00 readback reads `0x00` in byte 4 (`docs/
+/// hex_supra_full_boot.txt:275-280`, SupraHex 6x BM1368, ESP-Miner
+/// v2.13.1; the 11-byte readback is `bm1368.c` broadcast
+/// `CMD_READ {0x00,0x00}` + `count_asic_chips`), and the mujina
+/// driver documents BM1370 as `0x00` in the same field (PROTOCOL.md
+/// §"0x00 - CHIP_ID") — both 16-small-core parts would have to read
+/// `0x04`. The byte matches no published geometry field (big cores,
+/// small/core, small-core census, `asic_domain_num`); treat it as a
+/// per-chip identity/revision constant of unknown production
+/// meaning.
+///
+/// What the byte still IS: a wire-discrimination invariant. Every
+/// retained AM3-BB and Xilinx BM1362 response (cited in this module,
+/// cross-checked against ESP-Miner's decoder) carries `0x03` there,
+/// and the parser below rejects any other value. Keep the check; do
+/// not read the constant as a core census (see
+/// `drivers::bm1362::BM1362_BIG_CORES` for the stock-proven 65/514/8
+/// geometry).
 pub const BM1362_CORE_COUNT_ENCODING: u8 = 0x03;
 
 /// A CRC-verified, internally consistent BM1362 ChipAddress response.

@@ -13,7 +13,7 @@ def held_root(repo_root: Path, override: str | None = None) -> Path:
     if value is not None:
         candidate = Path(value)
         if not candidate.is_absolute():
-            raise ValueError("DCENT_HELD_ASSETS must be an absolute knowledge-base directory")
+            raise ValueError("DCENT_HELD_ASSETS must be an absolute vendor-inputs directory")
     else:
         # Linked worktrees share the main checkout's held assets. Native Git
         # cannot read Windows worktree metadata from WSL; git.exe is read-only.
@@ -30,7 +30,7 @@ def held_root(repo_root: Path, override: str | None = None) -> Path:
                 if os.name != "nt" and len(common) > 2 and common[1:3] == ":/":
                     common = "/mnt/" + common[0].lower() + common[2:]
                 break
-        candidate = Path(common).parent / "knowledge-base" if common else repo_root / "knowledge-base"
+        candidate = Path(common).parent / "vendor-inputs" if common else repo_root / "vendor-inputs"
     if not candidate.is_dir() or candidate.is_symlink():
         raise ValueError(f"held asset directory is absent or linked: {candidate}; set DCENT_HELD_ASSETS")
     return candidate.absolute()
@@ -41,7 +41,7 @@ def input_location(repo_root: Path, relative: str, assets: Path | None) -> tuple
     if (not path.parts or path.is_absolute() or path.as_posix() != relative
             or any(part in ("", ".", "..") for part in relative.split("/")) or "\\" in relative or ":" in relative):
         raise ValueError("held asset input must use a canonical repository-relative path")
-    if assets is not None and path.parts[0] == "knowledge-base":
+    if assets is not None and path.parts[0] == "vendor-inputs":
         if len(path.parts) == 1:
             raise ValueError("held asset input must name a file")
         return assets, PurePosixPath(*path.parts[1:]).as_posix()

@@ -99,6 +99,63 @@ def test_actual_bind_retains_existing_key_file_identity(root):
     assert os.path.samestat(observed.stat(), original[0])
 
 
+@pytest.mark.parametrize("name", sorted(namespace.HOST_KEYS))
+@pytest.mark.parametrize("cut", ["before-write", "before-link", "after-link"])
+def test_first_boot_recovers_interrupted_dropbear_key_generation(root, name, cut):
+    persistent = root / "data/keys/dropbear"
+    persistent.mkdir(parents=True, mode=0o700)
+    final = persistent / name
+    staged = persistent / (name + ".tmp739")
+    key_bytes = b"inert host-key fixture"
+    staged.write_bytes(b"" if cut == "before-write" else key_bytes)
+    staged.chmod(0o600)
+    original = staged.stat()
+    if cut == "after-link":
+        os.link(staged, final)
+
+    result = namespace.prepare(root)
+    assert not result["ssh_started"]
+    assert not staged.exists()
+    if cut == "after-link":
+        runtime_key = root / "etc/dropbear" / name
+        assert runtime_key.read_bytes() == key_bytes
+        assert os.path.samestat(runtime_key.stat(), original)
+        assert runtime_key.stat().st_nlink == 1
+    else:
+        assert not final.exists()
+    assert namespace.prepare(root) == result
+
+
+@pytest.mark.parametrize(
+    ("suffix", "mode", "reason"),
+    [
+        (".tmp739", 0o600, "ambiguous"),
+        (".tmp739", 0o644, "protected Dropbear staging file"),
+        (".tmp0739", 0o600, "unexpected"),
+        (".tmp2147483648", 0o600, "unexpected"),
+        (".tmp739.bak", 0o600, "unexpected"),
+    ],
+)
+def test_first_boot_preserves_unrecognized_or_ambiguous_staging(root, suffix, mode, reason):
+    persistent = root / "data/keys/dropbear"
+    persistent.mkdir(parents=True, mode=0o700)
+    final = persistent / "dropbear_ed25519_host_key"
+    final.write_bytes(b"inert established key")
+    final.chmod(0o600)
+    pending = final.with_name(final.name + suffix)
+    pending.write_bytes(b"distinct inert file")
+    pending.chmod(mode)
+    approved = persistent / "dropbear_ecdsa_host_key.tmp740"
+    approved.touch(mode=0o600)
+
+    with pytest.raises(ValueError, match=reason):
+        namespace.prepare(root)
+    assert not mounted(root / "etc/dropbear")
+    assert final.read_bytes() == b"inert established key"
+    assert pending.read_bytes() == b"distinct inert file"
+    assert approved.is_file()
+
+
 @pytest.mark.parametrize(
     "name", ["data/dcent", "data/keys", "root/.ssh", "etc/dropbear"]
 )
@@ -109,10 +166,44 @@ def test_symlinked_namespace_never_touches_outside(root, name):
     sentinel = root / "outside/sentinel"
     sentinel.write_bytes(b"retained outside file")
     before = sentinel.stat(), sentinel.read_bytes()
-    with pytest.raises(ValueError, match="direct protected"):
+    # : etc/dropbear now refuses earlier with "foreign ... link is
+    # refused" (the volatile-link fix); the namespace law this pins —
+    # REFUSE, never touch through the link — is unchanged either way.
+    with pytest.raises(ValueError, match="refused|direct protected"):
         namespace.prepare(root)
     assert sentinel.read_bytes() == before[1]
     assert sentinel.stat().st_mode == before[0].st_mode
+    assert not mounted(root / "etc/dropbear")
+
+
+@pytest.mark.parametrize("target", sorted(namespace.VOLATILE_DROPBEAR_LINKS))
+def test_base_carrier_volatile_dropbear_link_is_materialized(root, target):
+    """Wave 18 first-boot fix pin: the fresh base carrier ships /etc/dropbear
+    as a symlink to the volatile runtime key dir. The preparer replaces
+    exactly those two standard targets with a fresh real directory (create
+    path) and the persistent-key bind proceeds; the boot-time /etc is the
+    volatile bind copy, so no persistent byte is ever reached."""
+    link = root / "etc/dropbear"
+    link.symlink_to(target)
+    result = namespace.prepare(root)
+    assert result["target"] == "am1-s9i"
+    assert link.is_dir() and not link.is_symlink()
+    assert stat.S_IMODE(link.stat().st_mode) == 0o700
+    assert os.path.samestat((root / "data/keys/dropbear").stat(), link.stat())
+
+
+@pytest.mark.parametrize(
+    "target", ["/data/keys/dropbear", "/etc/shadow", "relative/dropbear"]
+)
+def test_foreign_volatile_dropbear_link_still_refused(root, target):
+    """A non-standard etc/dropbear link target is refused untouched — the
+    security law that only the two volatile runtime namespaces are
+    replaceable."""
+    link = root / "etc/dropbear"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="foreign etc/dropbear link"):
+        namespace.prepare(root)
+    assert link.is_symlink() and os.readlink(link) == target
     assert not mounted(root / "etc/dropbear")
 
 

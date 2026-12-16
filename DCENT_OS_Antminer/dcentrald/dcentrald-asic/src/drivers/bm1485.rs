@@ -33,7 +33,7 @@
 //! compiled `driver-btm-L3.c` in three separate ARM ELF binaries, plus the
 //! stock L3+ firmware image and an L3++ NAND recovery image:
 //!
-//! | Artifact | Path (under `knowledge-base/`) | md5 |
+//! | Artifact | Path (under `vendor-inputs/`) | md5 |
 //! |---|---|---|
 //! | stock L3+ `cgminer` | `extractions/antminer-stock/l3plus/sd-tools-l3plus-d3a3/cpio_extracted/usr/bin/cgminer` | `364f38dbe9bb73f259ec37698237d47f` |
 //! | VNish 3.8.8 L3+ `cgminer` | `extractions/vnish-farm/l3plus/vnish-3.8.8-original/cpio_extracted/usr/bin/cgminer` | `f1d1700b5d46abd7f69fb63abafdb8b0` |

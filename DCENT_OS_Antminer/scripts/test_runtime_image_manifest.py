@@ -16,17 +16,38 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 IDENTITY = SCRIPT_DIR.parent / "dcentrald/dcentrald/src/build_identity.rs"
 
 
-def fixture(directory: Path, lab=False, sim=False, key_hex=None, machine="armv7-unknown-linux-musleabihf"):
-    """Compile the actual production module into a real ELF, with test-only keys."""
+def fixture(directory: Path, lab=False, sim=False, key_hex=None, machine="armv7-unknown-linux-musleabihf", previous_hex=None):
+    """Compile the actual production module into a real ELF, with test-only keys.
+
+    ``previous_hex`` composes the S22-1 rotation pin: the env becomes the
+    bounded ordered try-list "current,previous" and the returned keypair is
+    the CURRENT key — the honest first-rotation-build shape.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     key, pubkey = directory / "test-key.pem", directory / "test-pub.pem"
     if not key.exists():
         runtime.openssl("genpkey", "-algorithm", "ED25519", "-out", key)
         runtime.openssl("pkey", "-in", key, "-pubout", "-out", pubkey)
     public = runtime.public_key_bytes(pubkey).hex() if key_hex is None else key_hex
+    if previous_hex is not None:
+        if key_hex is not None:
+            raise ValueError("key_hex and previous_hex are exclusive fixture knobs")
+        public = public + "," + previous_hex
     source = directory / "identity_fixture.rs"
     source.write_text('extern crate self as dcentrald_common;\n'
+                      'extern crate self as sha2;\n'
+                      'extern crate self as dcentrald_autotuner;\n'
                       'pub mod lab_env { pub const fn compiled() -> bool { ' + str(lab).lower() + ' } }\n'
+                      'pub trait Digest { fn new() -> Self; fn update(&mut self, _: impl AsRef<[u8]>); fn finalize(self) -> [u8; 32]; }\n'
+                      'pub struct Sha256;\n'
+                      'impl Digest for Sha256 { fn new() -> Self { Self } fn update(&mut self, _: impl AsRef<[u8]>) {} fn finalize(self) -> [u8; 32] { [0; 32] } }\n'
+                      'pub fn is_valid_sha256_hex(_: &str) -> bool { false }\n'
+                      'pub struct AutotunerFirmwareIdentity;\n'
+                      'impl AutotunerFirmwareIdentity {\n'
+                      '    pub fn daemon_elf_with_image(_: String, _: String, _: Option<String>) -> Self { Self }\n'
+                      '    pub fn daemon_elf(_: String, _: Option<String>) -> Self { Self }\n'
+                      '    pub fn is_valid(&self) -> bool { false }\n'
+                      '}\n'
                       '#[path = ' + json.dumps(str(IDENTITY)) + '] mod build_identity;\n'
                       'fn main() { build_identity::retain(); }\n', encoding="utf-8")
     env = dict(os.environ, CARGO_PKG_VERSION="1.2.3")
@@ -52,9 +73,21 @@ class RuntimeManifestTests(unittest.TestCase):
         cls.base = Path(cls.temporary.name)
         cls.key, cls.pubkey, cls.daemon = fixture(cls.base / "fixture")
         cls.arm64_key, cls.arm64_pubkey, cls.arm64_daemon = fixture(cls.base / "arm64", machine="aarch64-unknown-linux-musl")
+        # S22-1 rotation try-list fixture: a second throwaway keypair is the
+        # registry "previous"; the pin env is "current,previous".
+        cls.previous_key = cls.base / "rotation/previous-key.pem"
+        cls.previous_pubkey = cls.base / "rotation/previous-pub.pem"
+        cls.previous_key.parent.mkdir(parents=True, exist_ok=True)
+        runtime.openssl("genpkey", "-algorithm", "ED25519", "-out", cls.previous_key)
+        runtime.openssl("pkey", "-in", cls.previous_key, "-pubout", "-out", cls.previous_pubkey)
+        cls.rotation_key, cls.rotation_pubkey, cls.rotation_daemon = fixture(
+            cls.base / "rotation", previous_hex=runtime.public_key_bytes(cls.previous_pubkey).hex())
         cls.rejected = [fixture(cls.base / name, **settings)[2] for name, settings in (
             ("lab", {"lab": True}), ("sim", {"sim": True}),
-            ("missing", {"key_hex": "missing"}), ("bad-key", {"key_hex": "bad"}))]
+            ("missing", {"key_hex": "missing"}), ("bad-key", {"key_hex": "bad"}),
+            ("bad-list-three", {"key_hex": ",".join(["11" * 32, "22" * 32, "33" * 32])}),
+            ("bad-list-trailing", {"key_hex": "11" * 32 + ","}),
+            ("bad-list-short-entry", {"key_hex": "11" * 32 + "," + "22" * 31}))]
 
     @classmethod
     def tearDownClass(cls):
@@ -138,6 +171,21 @@ class RuntimeManifestTests(unittest.TestCase):
                 shutil.copyfile(executable, self.root / runtime.DAEMON)
                 with self.assertRaisesRegex(runtime.ManifestError, "ineligible"):
                     self.prepare()
+
+    def test_rotation_list_pin_stores_current_key_and_admits_as_current(self):
+        # S22-1: a try-list-pinned daemon stores the CURRENT key and raises
+        # the rotation-list flag; admission with the trusted CURRENT key
+        # passes exactly like a single-key build, while the previous key
+        # alone must never admit it (it is not the signing authority).
+        identity = runtime.build_identity(self.rotation_daemon.read_bytes())
+        self.assertTrue(identity["ota_rotation_list"])
+        self.assertEqual(identity["public_key"], runtime.public_key_bytes(self.rotation_pubkey))
+        self.assertFalse(runtime.build_identity(self.daemon.read_bytes())["ota_rotation_list"])
+        shutil.copyfile(self.rotation_daemon, self.root / runtime.DAEMON)
+        document = self.prepare(key=self.rotation_key, pubkey=self.rotation_pubkey)
+        self.assertEqual(self.verify(pubkey=self.rotation_pubkey), document)
+        with self.assertRaisesRegex(runtime.ManifestError, "version/key"):
+            self.prepare(key=self.previous_key, pubkey=self.previous_pubkey)
 
     def test_missing_unbound_or_writable_identity_refused(self):
         original = self.daemon.read_bytes()

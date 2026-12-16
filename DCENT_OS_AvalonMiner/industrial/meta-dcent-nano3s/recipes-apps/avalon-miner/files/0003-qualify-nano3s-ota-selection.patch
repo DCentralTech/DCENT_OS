@@ -1,0 +1,380 @@
+Subject: [PATCH] nano3s: check actual running slots before OTA and reopen selection after store
+
+Upstream-Status: Inappropriate [DCENT Nano 3S release profile]
+
+--- a/hal/platform/linux/ubootenv.h
++++ b/hal/platform/linux/ubootenv.h
+@@ -14,6 +14,10 @@
+ #ifndef UBOOTENV_H
+ #define UBOOTENV_H
+ 
++#ifdef DCENT_NANO3S_RELEASE
++char *ubootenv_get_stored(const char *name);
++#endif
++
+ int   ubootenv_apply_list(const char *filename);
+ char *ubootenv_get(const char *name);
+ 
+--- a/hal/platform/linux/ubootenv.c
++++ b/hal/platform/linux/ubootenv.c
+@@ -20,7 +20,9 @@
+ 
+ #include <libuboot.h>
+ 
++#ifndef UBOOTENV_CONFIG
+ #define UBOOTENV_CONFIG "/etc/fw_env.config"
++#endif
+ /* read fallback on any open failure; write fallback only on -ENODATA */
+ #define UBOOTENV_DEFAULTS "/etc/u-boot-initial-env"
+ 
+@@ -90,6 +92,21 @@
+     return val;
+ }
+ 
++#ifdef DCENT_NANO3S_RELEASE
++char *ubootenv_get_stored(const char *name)
++{
++    struct uboot_ctx *ctx;
++    char *value = NULL;
++
++    if (name == NULL || env_ctx_new(&ctx) < 0)
++        return NULL;
++    if (libuboot_open(ctx) == 0)
++        value = libuboot_get_env(ctx, name);
++    env_ctx_free(ctx);
++    return value;
++}
++#endif
++
+ int ubootenv_apply_list(const char *filename)
+ {
+     struct uboot_ctx *ctx;
+@@ -100,7 +117,11 @@
+     rc = env_ctx_new(&ctx);
+     if (rc < 0)
+         return rc;
++#ifdef DCENT_NANO3S_RELEASE
++    rc = libuboot_open(ctx);
++#else
+     rc = env_acquire_writable(ctx);
++#endif
+     if (rc == 0) {
+         rc = libuboot_load_file(ctx, filename);
+         if (rc < 0)
+--- a/app/mm_ota.c
++++ b/app/mm_ota.c
+@@ -163,7 +163,11 @@
+ static int hdr_field_check(const char *key, const char *field, size_t n, int err)
+ {
+     char   shown_pkg[64], shown_env[64];
++#ifdef DCENT_NANO3S_RELEASE
++    char  *env = ubootenv_get_stored(key);
++#else
+     char  *env = ubootenv_get(key);
++#endif
+     size_t flen, elen;
+ 
+     if (env == NULL) {
+@@ -259,6 +263,146 @@
+     return num;
+ }
+ 
++#ifdef DCENT_NANO3S_RELEASE
++/* Boot stages supply the slot actually loaded, independent of persisted
++ * next-boot selection. Missing handoff or an unattached UBI refuses OTA. */
++#include <mntent.h>
++#ifndef DCENT_MTD_SYSFS
++#define DCENT_MTD_SYSFS "/sys/class/mtd"
++#endif
++#ifndef DCENT_MOUNTS
++#define DCENT_MOUNTS "/proc/self/mounts"
++#endif
++#ifndef DCENT_BOOT_CHOSEN
++#define DCENT_BOOT_CHOSEN "/sys/firmware/devicetree/base/chosen"
++#endif
++/* Linux exposes each partition's offset relative to the SPI-NAND master. */
++static int nano_mtd_offset(int num, int expected)
++{
++    char path[128], extra;
++    long long observed = -1;
++    snprintf(path, sizeof path, DCENT_MTD_SYSFS "/mtd%d/offset", num);
++    FILE *f = fopen(path, "re");
++    if (!f)
++        return 0;
++    int ok = fscanf(f, "%lld %c", &observed, &extra) == 1 && observed == expected;
++    fclose(f);
++    return ok;
++}
++
++static int nano_spl_trial_aware(void)
++{
++    unsigned char value[3];
++    FILE *f = fopen(DCENT_BOOT_CHOSEN "/dcent,spl-trial-aware", "re");
++    if (!f)
++        return 0;
++    size_t size = fread(value, 1, sizeof value, f);
++    int ok = !ferror(f) && size == 2 && value[0] == '1' && value[1] == 0;
++    fclose(f);
++    return ok;
++}
++
++static int nano_trial_pending(void)
++{
++    char *pending = ubootenv_get_stored("dcent_trial_pending");
++    int active = pending && pending[0] == '1' && pending[1] == 0;
++    free(pending);
++    return active;
++}
++
++static int nano_mounted(int index)
++{
++    const char *mountpoint = index == 0 ? "/" : "/mntapp/release";
++    const char *source = index == 0 ? "ubi0:ubi_rootfs_part" : "ubi1:ubi_app_part";
++    FILE *mounts = setmntent(DCENT_MOUNTS, "r");
++    if (!mounts)
++        return 0;
++    char line[4096];
++    struct mntent entry;
++    int count = 0, matches = 0;
++    while (getmntent_r(mounts, &entry, line, sizeof line)) {
++        if (strcmp(entry.mnt_dir, mountpoint))
++            continue;
++        ++count;
++        if (!strcmp(entry.mnt_type, "ubifs") && !strcmp(entry.mnt_fsname, source))
++            ++matches;
++    }
++    int ok = feof(mounts) && !ferror(mounts) && count == 1 && matches == 1;
++    endmntent(mounts);
++    return ok;
++}
++
++static int nano_running(const char *name, char slot)
++{
++    char path[128];
++    if (!strcmp(name, "linux") || !strcmp(name, "uboot")) {
++        unsigned char value[3];
++        snprintf(path, sizeof path, DCENT_BOOT_CHOSEN "/dcent,loaded-%s-slot", name);
++        FILE *f = fopen(path, "re");
++        if (!f)
++            return 0;
++        size_t size = fread(value, 1, sizeof value, f);
++        int ok = !ferror(f) && size == 2 && value[0] == slot && value[1] == 0;
++        fclose(f);
++        return ok;
++    }
++
++    int index = !strcmp(name, "rootfs") ? 0 : !strcmp(name, "app") ? 1 : -1;
++    if (index < 0 || !nano_mounted(index))
++        return 0;
++    char label[OTA_PART_NAME_MAX];
++    slot_part_name(label, name, slot);
++    int expected = mtd_dev_from_name(label), actual = -1;
++    snprintf(path, sizeof path, OTA_UBI_SYSFS "/ubi%d/mtd_num", index);
++    FILE *f = fopen(path, "re");
++    if (!f)
++        return 0;
++    int ok = expected >= 0 && fscanf(f, "%d", &actual) == 1 && actual == expected;
++    fclose(f);
++    return ok;
++}
++
++/* From SDK 07fe73fa's Nano 3S scripts/aup-ota.json, in OTA record order. */
++static int nano_layout(const struct aup_hdr *h)
++{
++    static const struct { const char *name; int a, b, size; } regions[] = {
++        {"uboot", 0x100000, 0x300000, 0x200000},
++        {"uboot_env", 0x500000, 0x580000, 0x80000},
++        {"linux", 0xe00000, 0x1600000, 0x800000},
++        {"rootfs", 0x1e00000, 0x4e00000, 0x3000000},
++        {"app", 0x7e00000, 0x8c00000, 0xe00000},
++    };
++    if (strncmp(h->product, "Nano3s", sizeof h->product) ||
++            strncmp(h->manufacturer, "canaan", sizeof h->manufacturer) ||
++            strncmp(h->mainctroler, "k230", sizeof h->mainctroler) ||
++            strncmp(h->hw, "N_MM1v1_X1", sizeof h->hw) || strncmp(h->sw, "MM319", sizeof h->sw) ||
++            aup_be32(h->totalbins) != sizeof regions / sizeof regions[0])
++        return 0;
++    for (size_t i = 0; i < sizeof regions / sizeof regions[0]; i++) {
++        const struct aup_bin *b = &h->f[i];
++        if (strncmp(b->name, regions[i].name, sizeof b->name) ||
++                aup_be32(b->partofst) != regions[i].a || aup_be32(b->partofst2) != regions[i].b ||
++                aup_be32(b->partsize) != regions[i].size || aup_be32(b->partsize2) != regions[i].size)
++            return 0;
++    }
++    return 1;
++}
++#endif
++
++static char *running_selector(const char *name, const char *key)
++{
++#ifdef DCENT_NANO3S_RELEASE
++    char *stored = ubootenv_get_stored(key);
++    if (stored && (!strcmp(stored, "A") || !strcmp(stored, "B")) && nano_running(name, *stored))
++        return stored;
++    free(stored);
++    return NULL;
++#else
++    (void)name;
++    return ubootenv_get(key);
++#endif
++}
++
+ static int mtd_sink_check_part(void *arg, const struct aup_hdr *h)
+ {
+     char name[OTA_BIN_NAME_MAX + 1];
+@@ -267,6 +411,14 @@
+     int  nubi;
+ 
+     (void)arg;
++#ifdef DCENT_NANO3S_RELEASE
++    if (!nano_layout(h))
++        return UPGRADE_PARTITION_ERR;
++    if (nano_trial_pending()) {
++        osif_log(OSIF_LOG_ERR, "OTA: prior trial boot is still unconfirmed; package refused");
++        return UPGRADE_PARTITION_ERR;
++    }
++#endif
+     if (nbins <= 0 || nbins > AUP_MAX_BINS)
+         return UPGRADE_HEAER_ERR;
+     for (int i = 0; i < nbins; i++)
+@@ -296,7 +448,13 @@
+             continue;
+         (void)bin_name_get(b, name);
+         snprintf(key, sizeof key, "%s" OTA_ENV_SUFFIX, name);
+-        running = ubootenv_get(key);
++#ifdef DCENT_NANO3S_RELEASE
++        if (!strcmp(name, "uboot") && !nano_spl_trial_aware()) {
++            osif_log(OSIF_LOG_ERR, "OTA: refusing uboot slot overwrite because SPL is not trial-aware");
++            return UPGRADE_PARTITION_ERR;
++        }
++#endif
++        running = running_selector(name, key);
+         if (running == NULL) {
+             osif_log(OSIF_LOG_ERR, "OTA: '%s' is unset; package refused", key);
+             return UPGRADE_PARTITION_ERR;
+@@ -313,6 +471,11 @@
+         if (num_b < 0)
+             return UPGRADE_PARTITION_ERR;
+ 
++#ifdef DCENT_NANO3S_RELEASE
++        if (!nano_mtd_offset(num_a, aup_be32(b->partofst)) ||
++                !nano_mtd_offset(num_b, aup_be32(b->partofst2)))
++            return UPGRADE_PARTITION_ERR;
++#endif
+         target = slot == 'A' ? num_a : num_b;
+         for (int u = 0; u < nubi; u++) {
+             if (ubi[u] != target)
+@@ -346,7 +509,7 @@
+         return 0;
+ 
+     snprintf(ctx->env_key, sizeof ctx->env_key, "%s" OTA_ENV_SUFFIX, name);
+-    running = ubootenv_get(ctx->env_key);
++    running = running_selector(name, ctx->env_key);
+     if (running == NULL) {
+         osif_log(OSIF_LOG_ERR, "OTA: '%s' is unset; bin '%s' refused", ctx->env_key, name);
+         return -1;
+@@ -438,6 +601,27 @@
+     long long     len, off;
+     int           rc;
+ 
++#ifdef DCENT_NANO3S_RELEASE
++    char name[OTA_PART_NAME_MAX];
++    size_t suffix = strcspn(ctx->env_key, "_");
++    if (!suffix || suffix >= sizeof name)
++        return -1;
++    memcpy(name, ctx->env_key, suffix);
++    name[suffix] = 0;
++    if (!strcmp(name, "uboot") && !nano_spl_trial_aware()) {
++        osif_log(OSIF_LOG_ERR, "OTA: refusing uboot slot write without trial-aware SPL");
++        return -1;
++    }
++    char *active = running_selector(name, ctx->env_key);
++    int inactive = active && slot_target(active) == ctx->env_slot;
++    free(active);
++    int attached[OTA_UBI_MAX], count = ubi_mtds(attached, OTA_UBI_MAX);
++    if (!inactive || count < 0 || mtd_dev_from_name(ctx->part) != ctx->mtdnum)
++        return -1;
++    for (int i = 0; i < count; ++i)
++        if (attached[i] == ctx->mtdnum)
++            return -1;
++#endif
+     if (fstat(ctx->stage_fd, &st) != 0 || st.st_size > ctx->partsize)
+         return -1;
+     len = st.st_size;
+@@ -527,16 +711,63 @@
+         klen += (size_t)snprintf(keys + klen, sizeof keys - klen, "%s%s=%c", i ? " " : "", sw->key,
+                 sw->slot);
+     }
+-    ctx->npending = 0;
+-
++#ifdef DCENT_NANO3S_RELEASE
++    /* Stage redundant-env trial-rollback metadata atomically in the same
++     * env transaction: record each previous slot plus pending=1 / attempts=0. */
++    int env_overflow = 0;
++    for (int i = 0; i < ctx->npending; i++) {
++        const ota_env_switch *sw = &ctx->pending[i];
++        char prev = sw->slot == 'A' ? 'B' : 'A';
++        int n = snprintf(body + blen, sizeof body - blen, "dcent_prev_%s=%c\n", sw->key, prev);
++        if (n < 0 || (size_t)n >= sizeof body - blen) {
++            env_overflow = 1;
++            break;
++        }
++        blen += (size_t)n;
++    }
++    if (!env_overflow) {
++        int n = snprintf(body + blen, sizeof body - blen,
++                "dcent_trial_pending=1\ndcent_trial_attempts=0\n");
++        if (n < 0 || (size_t)n >= sizeof body - blen)
++            env_overflow = 1;
++        else
++            blen += (size_t)n;
++    }
++    rc = env_overflow ? -ENOBUFS : list_write(OTA_ENV_LIST_FILE, body, blen);
++#else
+     rc = list_write(OTA_ENV_LIST_FILE, body, blen);
++#endif
+     if (rc == 0)
+         rc = ubootenv_apply_list(OTA_ENV_LIST_FILE);
++#ifdef DCENT_NANO3S_RELEASE
++    for (int i = 0; rc == 0 && i < ctx->npending; i++) {
++        const ota_env_switch *sw = &ctx->pending[i];
++        char prev = sw->slot == 'A' ? 'B' : 'A';
++        char *stored = ubootenv_get_stored(sw->key);
++        if (!stored || stored[0] != sw->slot || stored[1] != 0)
++            rc = -EIO;
++        free(stored);
++        char pkey[64];
++        snprintf(pkey, sizeof pkey, "dcent_prev_%s", sw->key);
++        char *stored_prev = ubootenv_get_stored(pkey);
++        if (!stored_prev || stored_prev[0] != prev || stored_prev[1] != 0)
++            rc = -EIO;
++        free(stored_prev);
++    }
++    if (rc == 0) {
++        char *pending = ubootenv_get_stored("dcent_trial_pending");
++        char *attempts = ubootenv_get_stored("dcent_trial_attempts");
++        if (!pending || strcmp(pending, "1") != 0 || !attempts || strcmp(attempts, "0") != 0)
++            rc = -EIO;
++        free(pending);
++        free(attempts);
++    }
++#endif
++    ctx->npending = 0;
+     unlink(OTA_ENV_LIST_FILE);
+     if (rc != 0) {
+         osif_log(OSIF_LOG_ERR,
+-                "OTA: env store failed (%d), slot switch NOT committed "
+-                "for %s; the running image still boots, re-run the upgrade",
++                "OTA: slot store or readback failed (%d) for %s; verify selection before retry",
+                 rc, keys);
+         return ENV_FLUSH_FAIL;
+     }
+@@ -697,7 +928,7 @@
+     } else if (rc == UPGRADE_PROCESS_OK) {
+         osif_log(OSIF_LOG_OP, "OTA: upload ended incomplete at %d%%, nothing switched", percent);
+     } else {
+-        osif_log(OSIF_LOG_ERR, "OTA: upgrade failed (%d), nothing switched", rc);
++        osif_log(OSIF_LOG_ERR, "OTA: upgrade failed (%d), reboot withheld", rc);
+     }
+     peer_reply(fd, rc, percent);
+     if (rc == UPGRADE_SUCCEED)

@@ -1,0 +1,468 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Dashboard | DCENT_OS</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070710;
+      --sidebar: #0c0c14;
+      --panel: #11111d;
+      --line: #292938;
+      --text: #f5f5f7;
+      --muted: #b7b7c6;
+      --accent: #faa500;
+      --accent-soft: #ffc94d;
+      --good: #68dc90;
+      --bad: #ff8787;
+      --mono: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      color: var(--text);
+      background: var(--bg);
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    a { color: var(--accent); }
+    button { font: inherit; }
+    dl, dd { margin: 0; }
+    .skip { position: absolute; left: 1rem; top: -6rem; z-index: 1; background: var(--panel); padding: .7rem 1rem; }
+    .skip:focus { top: 1rem; }
+    .app { display: grid; grid-template-columns: 14rem minmax(0, 1fr); min-height: 100vh; }
+    .sidebar {
+      background: var(--sidebar); border-right: 1px solid var(--line);
+      padding: 1.5rem 1rem; position: sticky; top: 0; height: 100vh;
+    }
+    .brand { display: flex; align-items: center; gap: .65rem; padding: .15rem .55rem 1.25rem; color: var(--text); text-decoration: none; }
+    .brand-mark { position: relative; width: 1.65rem; height: 1.65rem; flex: 0 0 auto; }
+    .brand-mark i { position: absolute; width: .75rem; height: .75rem; border-radius: 50%; background: var(--accent); }
+    .brand-mark i:nth-child(1) { top: 0; left: .46rem; background: var(--accent-soft); }
+    .brand-mark i:nth-child(2) { bottom: .14rem; left: 0; }
+    .brand-mark i:nth-child(3) { bottom: .14rem; right: 0; background: #fa6700; }
+    .brand-name { font-size: 1.05rem; font-weight: 750; letter-spacing: .035em; }
+    .brand-name span { color: var(--accent); }
+    .nav { display: grid; gap: .3rem; }
+    .nav a {
+      display: flex; align-items: center; min-height: 2.65rem; padding: .65rem .8rem;
+      border-left: 3px solid transparent; border-radius: 0 8px 8px 0; text-decoration: none; color: var(--muted);
+      font-size: .875rem; font-weight: 550; white-space: nowrap;
+    }
+    .nav a:hover { background: var(--panel); color: var(--text); }
+    .nav a[aria-current] { color: var(--accent); background: #faa50016; border-left-color: var(--accent); }
+    .content { min-width: 0; display: flex; flex-direction: column; }
+    .topbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .75rem; padding: .5rem clamp(1rem, 3vw, 2.5rem); min-height: 3.6rem; border-bottom: 1px solid var(--line); background: var(--sidebar); }
+    .breadcrumb { display: flex; flex-wrap: wrap; gap: .15rem .5rem; align-items: baseline; min-width: 0; margin-right: auto; color: var(--muted); font-size: .8rem; }
+    #breadcrumb-page { color: var(--text); }
+    .button {
+      border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text);
+      min-height: 2.45rem; padding: .5rem .85rem; text-decoration: none; font-size: .875rem;
+      font-weight: 600; display: inline-flex; justify-content: center; align-items: center; cursor: pointer;
+    }
+    .button:hover, .button:focus-visible { border-color: var(--accent); }
+    .button:disabled { opacity: .6; cursor: default; }
+    main { width: 100%; max-width: 89rem; padding: clamp(1rem, 3vw, 2.5rem); margin: 0 auto; }
+    .heading { margin-bottom: 1.5rem; }
+    h1, h2 { margin: 0; line-height: 1.2; }
+    h1 { font-size: clamp(1.9rem, 4vw, 2.65rem); letter-spacing: -.04em; }
+    h2 { font-size: 1.05rem; letter-spacing: -.012em; }
+    .model { color: var(--muted); margin: .35rem 0 0; }
+    .statuses { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.25rem; }
+    .pill {
+      display: inline-flex; align-items: center; gap: .4rem; min-height: 1.9rem; border-radius: 999px;
+      border: 1px solid var(--line); background: var(--panel); padding: .3rem .65rem;
+      color: var(--muted); font-size: .78rem; white-space: nowrap;
+    }
+    [data-tone="good"] { color: var(--good); }
+    [data-tone="warn"] { color: var(--accent); }
+    [data-tone="bad"] { color: var(--bad); }
+    .notice { margin: 0 0 1rem; padding: .7rem .9rem; border: 1px solid #faa50064; border-radius: 8px; color: var(--muted); background: var(--panel); }
+    .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .85rem; }
+    .metric, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+    .metric { padding: 1rem; }
+    .metric dt, .rows dt { color: var(--muted); font-size: .875rem; }
+    .metric .reading { margin: .55rem 0 .25rem; font-family: var(--mono); font-size: clamp(1.15rem, 2vw, 1.8rem); font-weight: 650; overflow-wrap: anywhere; }
+    .hint { margin: 0; color: var(--muted); font-size: .79rem; }
+    .detail { margin-top: .85rem; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem; }
+    .panel { min-width: 0; scroll-margin-top: 1rem; }
+    .panel-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .65rem; padding: 1rem; border-bottom: 1px solid var(--line); }
+    .panel-heading a { font-size: .83rem; font-weight: 600; }
+    .rows { padding: .25rem 1rem; }
+    .rows div { display: grid; grid-template-columns: minmax(6rem, 36%) minmax(0, 1fr); align-items: baseline; gap: .8rem; padding: .65rem 0; }
+    .rows div + div { border-top: 1px solid var(--line); }
+    .rows dd { min-width: 0; overflow-wrap: anywhere; font: .84rem/1.45 var(--mono); }
+    .actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; padding: .8rem 1rem; border-top: 1px solid var(--line); }
+    .danger { color: var(--bad); }
+    .wide { grid-column: 1 / -1; }
+    footer { margin-top: auto; border-top: 1px solid var(--line); padding: .8rem clamp(1rem, 3vw, 2.5rem); display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem; color: var(--muted); font-size: .78rem; }
+    @media (max-width: 59rem) {
+      .app { grid-template-columns: 11rem minmax(0, 1fr); }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .detail { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 42rem) {
+      .app { display: block; }
+      .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: .7rem .85rem; }
+      .brand { padding: .15rem .3rem .55rem; }
+      .nav { display: flex; flex-wrap: wrap; gap: .2rem; }
+      .nav a { padding: .5rem; }
+      .topbar { padding: .6rem 1rem; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to dashboard</a>
+  <div class="app">
+    <aside class="sidebar">
+      <a class="brand" href="/dashboard.html" aria-label="DCENT_OS dashboard"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span class="brand-name">DCENT<span>_</span>OS</span></a>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="/dashboard.html" aria-current="page">Dashboard</a>
+        <a href="/pools.html">Pools</a>
+        <a href="#thermal">Temp &amp; Fans</a>
+        <a href="#settings">Settings</a>
+        <a href="https://d-central.tech/fund/" rel="noopener noreferrer" target="_blank">Fund</a>
+      </nav>
+    </aside>
+    <div class="content">
+      <header class="topbar">
+        <div class="breadcrumb"><span>DCENT_OS</span><span aria-hidden="true">/</span><span id="breadcrumb-page">Dashboard</span></div>
+        <span class="hint" id="session-status" role="status"></span>
+        <button class="button" type="button" id="refresh" aria-label="Refresh miner status now">Refresh</button>
+        <a class="button" href="/login.html" id="sign-in">Sign in</a>
+        <button class="button" type="button" id="sign-out" hidden>Sign out</button>
+      </header>
+      <main id="main" tabindex="-1">
+        <header class="heading">
+          <h1>Dashboard</h1><p class="model" id="model">Canaan Avalon</p>
+          <p id="mining-observation" role="status">Mining status unavailable</p>
+          <div class="statuses" role="status" aria-label="Miner status">
+            <span class="pill"><span>Mining</span><strong id="mining">Telemetry pending</strong></span>
+            <span class="pill"><span>Pool</span><strong id="pool-summary">Unknown</strong></span>
+            <span class="pill"><span>Telemetry</span><strong id="connection">Connecting</strong></span>
+          </div>
+        </header>
+
+        <p class="hint">Nano 3S rehearsal build. Pool submission has been simulated. The safety controller requires confirmation that hashboard power can be cut before starting work. Stock recovery on this route is unverified.</p>
+        <p class="notice" id="notice" hidden></p>
+        <p class="hint">DCENT_OS 0.11.0 · Nano 3S SDK 1.1.2. Offline tests cover simulated mining and updates.
+          Physical boot, accepted shares and stock recovery remain unverified.</p>
+
+        <dl class="metrics" aria-label="Mining overview">
+          <div class="metric"><dt>Hashrate</dt><dd class="reading" id="hashrate">—</dd><dd class="hint">Real time</dd></div>
+          <div class="metric"><dt>Power</dt><dd class="reading" id="power">—</dd><dd class="hint">Reported input power</dd></div>
+          <div class="metric"><dt>Efficiency</dt><dd class="reading" id="efficiency">—</dd><dd class="hint">Reported input power ÷ real-time hashrate</dd></div>
+          <div class="metric"><dt>Temperature</dt><dd class="reading" id="temperature">—</dd><dd class="hint">Hottest ASIC</dd></div>
+        </dl>
+
+        <div class="detail">
+          <section class="panel" id="pools" aria-labelledby="pools-title">
+            <header class="panel-heading"><h2 id="pools-title">Pools &amp; Shares</h2><a href="/pools.html">Configure pools</a></header>
+            <dl class="rows">
+              <div><dt>Active pool</dt><dd id="active-pool">—</dd></div>
+              <div><dt>Pool address</dt><dd id="pool-address">—</dd></div>
+              <div><dt>Worker</dt><dd id="worker">—</dd></div>
+              <div><dt>Accepted shares</dt><dd id="accepted">—</dd></div>
+              <div><dt>Rejected shares</dt><dd id="rejected">—</dd></div>
+              <div><dt>Rejected share rate</dt><dd id="rejected-rate">—</dd></div>
+              <div><dt>Pool latency</dt><dd id="pool-latency">—</dd></div>
+            </dl>
+          </section>
+
+          <section class="panel" id="thermal" aria-labelledby="thermal-title" tabindex="-1">
+            <header class="panel-heading"><h2 id="thermal-title">Temp &amp; Fans</h2><p class="hint" id="thermal-hint"></p></header>
+            <dl class="rows">
+              <div><dt>Average ASIC temperature</dt><dd id="avg-temp">—</dd></div>
+              <div><dt>Fan speed</dt><dd id="fan">—</dd></div>
+              <div><dt>Fan duty</dt><dd id="fan-duty">—</dd></div>
+              <div><dt>ASIC status</dt><dd id="asic">—</dd></div>
+              <div><dt>Power supply status</dt><dd id="psu">—</dd></div>
+              <div><dt>Average hashrate</dt><dd id="avg-hashrate">—</dd></div>
+            </dl>
+          </section>
+
+          <section class="panel wide" id="settings" aria-labelledby="settings-title" tabindex="-1">
+            <header class="panel-heading"><h2 id="settings-title">Settings</h2><a href="/upgrade.html">Firmware upgrade</a></header>
+            <dl class="rows">
+              <div><dt>Work mode</dt><dd id="work-mode">—</dd></div>
+              <div><dt>Device state</dt><dd id="device-state">—</dd></div>
+              <div><dt>Uptime</dt><dd id="uptime">—</dd></div>
+              <div><dt>Firmware version</dt><dd id="firmware">—</dd></div>
+              <div><dt>MAC address</dt><dd id="mac">—</dd></div>
+            </dl>
+            <div class="actions" id="device-actions" hidden>
+              <button class="button danger" type="button" id="restart">Restart miner</button>
+              <span class="hint" id="action-status" role="status"></span>
+            </div>
+          </section>
+        </div>
+      </main>
+      <footer><span>Canaan SDK telemetry</span><span id="last-updated">Waiting for telemetry</span><a href="https://d-central.tech/fund/" rel="noopener noreferrer" target="_blank">Support open-source mining: D-Central Fund</a></footer>
+    </div>
+  </div>
+
+  <script src="/mining-status.js"></script>
+  <script>
+    'use strict';
+
+    const blank = '—';
+    const pollInterval = 15000;
+    const requestTimeout = 10000;
+    const byId = id => document.getElementById(id);
+    const formats = new Map();
+    let timer;
+    let refreshing = false;
+    let statsRequiresLogin = false;
+
+    function text(id, value) {
+      const node = byId(id);
+      if (node.textContent !== value) node.textContent = value;
+    }
+
+    function state(id, value, tone = '') {
+      byId(id).dataset.tone = tone;
+      text(id, value);
+    }
+
+    function displayText(value) {
+      return typeof value === 'string' && value.trim() ? value.trim() : blank;
+    }
+
+    function number(value) {
+      if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+      if (typeof value !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(value.trim())) return null;
+      const result = Number(value);
+      return Number.isFinite(result) ? result : null;
+    }
+
+    function nonnegative(value) {
+      const parsed = number(value);
+      return parsed !== null && parsed >= 0 ? parsed : null;
+    }
+
+    function integer(value) {
+      const parsed = nonnegative(value);
+      return Number.isSafeInteger(parsed) ? parsed : null;
+    }
+
+    function ratio(value) {
+      const parsed = nonnegative(value);
+      return parsed !== null && parsed <= 100 ? parsed : null;
+    }
+
+    function reading(value, unit = '', digits = 0) {
+      if (value === null || !Number.isFinite(value)) return blank;
+      if (!formats.has(digits)) formats.set(digits, new Intl.NumberFormat(undefined, {maximumFractionDigits: digits}));
+      return formats.get(digits).format(value) + (unit ? ' ' + unit : '');
+    }
+
+    function temperature(value) {
+      const parsed = number(value);
+      // The SDK can report 0 or -273 while no ASIC sample is available.
+      return parsed !== null && parsed > 0 && parsed < 200 ? reading(parsed, '°C') : blank;
+    }
+
+    function uptime(value) {
+      const seconds = integer(value);
+      if (seconds === null) return blank;
+      const days = Math.floor(seconds / 86400);
+      const hours = Math.floor(seconds / 3600) % 24;
+      const minutes = Math.floor(seconds / 60) % 60;
+      if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+      if (hours > 0) return `${hours}h ${minutes}m`;
+      return minutes > 0 ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+    }
+
+    function displayModel(value) {
+      const model = displayText(value);
+      if (/^Avalon\s+Nano\s*3s$/i.test(model)) return 'Avalon Nano 3S';
+      if (/^Avalon\s+Mini\s*3$/i.test(model)) return 'Avalon Mini 3';
+      return model === blank ? 'Canaan Avalon' : model;
+    }
+
+    function health(id, value) {
+      const code = integer(value);
+      if (code === null) state(id, blank);
+      else if (code === 0) state(id, 'Normal', 'good');
+      else state(id, 'Fault', 'bad');
+    }
+
+    function render(data, stats) {
+      DcentMiningStatus.render(byId('mining-observation'), 'avalon', data, {
+        fresh: hasTelemetry(data), stats,
+      });
+      const hashrate = nonnegative(data.realtime_hash);
+      const power = nonnegative(data.power);
+      const system = integer(data.sys_status);
+      const workMode = integer(data.workingmode);
+      const pool = integer(data.pool_status);
+      const slot = integer(data.current_pool);
+      const fan = integer(data.fan_status);
+      const duty = ratio(data.fanr);
+      const workState = /^Work: In (Work|Idle|Fault|Init),/.exec(stats?.SYSTEMSTATU)?.[1];
+
+      if (workState === 'Fault') state('mining', 'Fault', 'bad');
+      else if (workState === 'Idle' || system === 2) state('mining', 'Idle');
+      else if (workState === 'Init') state('mining', 'Starting', 'warn');
+      else if (system === 1 && hashrate > 0) state('mining', 'Mining', 'good');
+      else if (system === 1 || system === 0) state('mining', 'Waiting to mine', 'warn');
+      else state('mining', 'Mining status unavailable');
+
+      state('pool-summary', pool === 1 ? 'Active' : pool === 0 ? 'No active pool' : 'Unknown', pool === 1 ? 'good' : '');
+
+      text('hashrate', reading(hashrate, 'TH/s', 2));
+      text('avg-hashrate', reading(nonnegative(data.average_hash), 'TH/s', 2));
+      text('power', reading(power, 'W'));
+      text('efficiency', reading(power > 0 && hashrate > 0 ? power / hashrate : null, 'J/TH', 1));
+      if (stats !== undefined) {
+        text('temperature', temperature(stats?.TMax));
+        text('avg-temp', temperature(stats?.TAvg));
+      }
+      text('active-pool', pool === 1 ? (slot > 0 ? `Pool ${slot}` : 'Active') : (pool === 0 ? 'No active pool' : blank));
+      text('pool-address', pool === 1 ? displayText(data.address) : blank);
+      text('worker', pool === 1 ? displayText(data.worker) : blank);
+      text('accepted', reading(integer(data.accepted)));
+      text('rejected', reading(integer(data.reject)));
+      text('rejected-rate', reading(ratio(data.rejected_percentage), '%', 2));
+      text('pool-latency', pool === 1 ? reading(integer(data.ping), 'ms') : blank);
+      state('fan', fan === 0 && duty > 0 ? 'Fault · 0 RPM' : reading(fan, 'RPM'), fan === 0 && duty > 0 ? 'bad' : '');
+      text('fan-duty', reading(duty, '%'));
+      health('asic', data.asic_status);
+      health('psu', data.power_status);
+      text('work-mode', ['Low', 'Mid', 'High'][workMode] ?? blank);
+      // The flat SDK status reports zero for all non-working states.
+      const workStateLabel = {Work: 'In work', Idle: 'Idle', Fault: 'Fault', Init: 'Initializing'};
+      text('device-state', workStateLabel[workState] ?? ['Waiting', 'In work', 'Idle'][system] ?? blank);
+      text('uptime', uptime(data.elapsed));
+      text('firmware', displayText(data.version));
+      text('mac', data.mac === '00:00:00:00:00:00' ? blank : displayText(data.mac));
+    }
+
+    async function get(path, credentials) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), requestTimeout);
+      try {
+        const response = await fetch(path, {credentials, cache: 'no-store', signal: controller.signal});
+        return {status: response.status, data: response.ok ? await response.json() : null};
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    async function readStats() {
+      if (statsRequiresLogin) return null;
+      try {
+        const {status, data} = await get('/api/v1/stats', 'same-origin');
+        if (status === 401) statsRequiresLogin = true;
+        // The SDK authenticates this route before calling core_miner. These
+        // statuses include the core's error, truncated reply and timeout cases.
+        const authenticated = [200, 400, 500, 504].includes(status);
+        if (authenticated || status === 401) {
+          byId('sign-in').hidden = authenticated;
+          byId('sign-out').hidden = !authenticated;
+          byId('device-actions').hidden = !authenticated;
+        }
+        return data?.STATS?.[0]?.MMID0Summary ?? null;
+      } catch {
+        return null;
+      }
+    }
+
+    // miner-web may return a partial snapshot when only some core reads succeed.
+    function hasTelemetry(data) {
+      return data && typeof data === 'object' && (
+        displayText(data.hwtype) !== blank || nonnegative(data.realtime_hash) !== null || integer(data.elapsed) !== null
+      );
+    }
+
+    async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
+      clearTimeout(timer);
+      byId('refresh').disabled = true;
+      try {
+        // The authenticated dashboard response can include configured pool passwords.
+        const {status, data} = await get('/api/v1/dashboard', 'omit');
+        if (status !== 200) throw new Error('Dashboard request failed');
+
+        const live = hasTelemetry(data);
+        state('connection', live ? 'Live' : 'Waiting for miner', live ? 'good' : 'warn');
+        byId('notice').hidden = live;
+        text('notice', live ? '' : 'Connected to the web service. Waiting for mining telemetry.');
+        if (live) {
+          text('model', displayModel(data.hwtype));
+          text('last-updated', `Updated ${new Date().toLocaleTimeString()}`);
+        } else {
+          text('last-updated', 'Waiting for telemetry');
+        }
+
+        // Publish the main snapshot even while the optional temperature request is pending.
+        render(live ? data : {}, live ? undefined : null);
+        const stats = await readStats();
+        render(live ? data : {}, live ? stats : null);
+        text('thermal-hint', statsRequiresLogin ? 'Sign in to view ASIC temperatures' : '');
+      } catch {
+        state('connection', 'Offline', 'bad');
+        render({}, null);
+        text('notice', 'The dashboard could not reach the miner web service.');
+        byId('notice').hidden = false;
+        text('last-updated', 'Waiting to reconnect');
+      } finally {
+        refreshing = false;
+        byId('refresh').disabled = false;
+        timer = setTimeout(refresh, pollInterval);
+      }
+    }
+
+    function updateNavigation() {
+      const activeSection = ['#thermal', '#settings'].includes(window.location.hash) ? window.location.hash : '';
+      text('breadcrumb-page', activeSection === '#thermal' ? 'Temp & Fans' : activeSection === '#settings' ? 'Settings' : 'Dashboard');
+      for (const link of document.querySelectorAll('.nav a')) {
+        const target = link.getAttribute('href');
+        if (target === activeSection) link.setAttribute('aria-current', 'location');
+        else if (!activeSection && target === '/dashboard.html') link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+      }
+    }
+
+    byId('refresh').addEventListener('click', () => {
+      statsRequiresLogin = false;
+      refresh();
+    });
+
+    byId('sign-out').addEventListener('click', async () => {
+      if (!window.confirm('Sign out of this miner?')) return;
+      byId('sign-out').disabled = true;
+      try {
+        const response = await fetch('/api/v1/session', {method: 'DELETE', credentials: 'same-origin'});
+        if (!response.ok) throw new Error('Sign-out request failed');
+        window.location.assign('/login.html');
+      } catch {
+        text('session-status', 'Sign-out failed. Try again.');
+        byId('sign-out').disabled = false;
+      }
+    });
+
+    byId('restart').addEventListener('click', async () => {
+      if (!window.confirm('Restart this miner? Mining will pause while it restarts.')) return;
+      byId('restart').disabled = true;
+      try {
+        const response = await fetch('/api/v1/system/reboot', {method: 'POST', credentials: 'same-origin'});
+        if (!response.ok) throw new Error('Restart request failed');
+        text('action-status', 'Restart requested. This page will reload in 30 seconds.');
+        setTimeout(() => window.location.reload(), 30000);
+      } catch {
+        text('action-status', 'The miner did not accept the restart request.');
+        byId('restart').disabled = false;
+      }
+    });
+
+    window.addEventListener('hashchange', updateNavigation);
+    updateNavigation();
+    refresh();
+  </script>
+</body>
+</html>

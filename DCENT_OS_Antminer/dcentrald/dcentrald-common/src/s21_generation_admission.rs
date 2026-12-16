@@ -2,6 +2,8 @@
 //! Passive route evidence never grants electrical authority, and GPIO437
 //! polarity is never inherited across board targets.
 
+pub mod metered_session;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceState<T> {
     Verified(T),
@@ -231,8 +233,8 @@ pub struct RailSample<'a> {
     pub elapsed_ms: u32,
 }
 
-/// Physical polarity result.  This can only be produced from a paired,
-/// same-unit measurement; held software observations cannot construct it.
+/// Rail arithmetic result. MeteredSession separately checks physical unit and
+/// owner identity before its single-use witness can complete an unwind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedPowerPolarity<'a> {
     pub target: ElectricalTarget<'a>,
@@ -309,6 +311,7 @@ pub enum ColdInitStage {
 pub enum UnwindError {
     WorkNotQuiesced,
     MissingPhysicalSafeOff,
+    ForeignOrStaleWitness(metered_session::WitnessError),
 }
 
 /// Pure admission model for the required unwind order.  It intentionally has
@@ -317,7 +320,8 @@ pub enum UnwindError {
 pub fn admit_cold_init_unwind(
     stage: ColdInitStage,
     work_quiesced: bool,
-    physical_safeoff: Option<&VerifiedPowerPolarity<'_>>,
+    owner: &metered_session::MeteredSession<'_>,
+    physical_safeoff: Option<metered_session::PairedSafeOff<'_>>,
 ) -> Result<ColdInitStage, UnwindError> {
     if matches!(
         stage,
@@ -328,9 +332,9 @@ pub fn admit_cold_init_unwind(
     if !work_quiesced {
         return Err(UnwindError::WorkNotQuiesced);
     }
-    if physical_safeoff.is_none() {
-        return Err(UnwindError::MissingPhysicalSafeOff);
-    }
+    owner
+        .consume(physical_safeoff.ok_or(UnwindError::MissingPhysicalSafeOff)?)
+        .map_err(UnwindError::ForeignOrStaleWitness)?;
     Ok(ColdInitStage::SafeOffVerified)
 }
 
@@ -456,17 +460,49 @@ mod tests {
     }
 
     #[test]
+    fn b6_unwind_requires_the_current_metered_attempt() {
+        use metered_session::{MeteredSession, WitnessError};
+        let target = target("amlogic-s21plus");
+        let unit = std::num::NonZeroU128::new(1).unwrap();
+        let owner = MeteredSession::new(target, unit);
+        let restarted = MeteredSession::new(target, unit);
+        let other = MeteredSession::new(target, std::num::NonZeroU128::new(2).unwrap());
+        let on = RailSample {
+            target, commanded_gpio_level: true, gpio_readback_level: true,
+            rail_mv: 12000, elapsed_ms: 0,
+        };
+        let off = RailSample {
+            target, commanded_gpio_level: false, gpio_readback_level: false,
+            rail_mv: 200, elapsed_ms: 700,
+        };
+        let pair = || owner.pair(owner.record(unit, on), owner.record(unit, off)).unwrap();
+        for stage in [
+            ColdInitStage::RailEnergized, ColdInitStage::ResetReleased,
+            ColdInitStage::ChainsInitialized, ColdInitStage::WorkEnabled,
+        ] {
+            assert_eq!(admit_cold_init_unwind(stage, true, &owner, Some(pair())), Ok(ColdInitStage::SafeOffVerified));
+            assert_eq!(admit_cold_init_unwind(stage, true, &other, Some(pair())), Err(UnwindError::ForeignOrStaleWitness(WitnessError::ForeignUnit)));
+            assert_eq!(admit_cold_init_unwind(stage, true, &restarted, Some(pair())), Err(UnwindError::ForeignOrStaleWitness(WitnessError::StaleSession)));
+            assert_eq!(admit_cold_init_unwind(stage, false, &owner, Some(pair())), Err(UnwindError::WorkNotQuiesced));
+        }
+    }
+
+    #[test]
     fn cold_init_unwind_is_fail_closed_after_energization() {
+        let session = metered_session::MeteredSession::new(
+            target("am3-t21"),
+            std::num::NonZeroU128::new(1).unwrap(),
+        );
         assert_eq!(
-            admit_cold_init_unwind(ColdInitStage::RailEnergized, true, None),
+            admit_cold_init_unwind(ColdInitStage::RailEnergized, true, &session, None),
             Err(UnwindError::MissingPhysicalSafeOff)
         );
         assert_eq!(
-            admit_cold_init_unwind(ColdInitStage::WorkEnabled, false, None),
+            admit_cold_init_unwind(ColdInitStage::WorkEnabled, false, &session, None),
             Err(UnwindError::WorkNotQuiesced)
         );
         assert_eq!(
-            admit_cold_init_unwind(ColdInitStage::CoolingAdmitted, false, None),
+            admit_cold_init_unwind(ColdInitStage::CoolingAdmitted, false, &session, None),
             Ok(ColdInitStage::NeverEnergized)
         );
     }

@@ -4,6 +4,7 @@ import ast
 from dataclasses import fields, replace
 from functools import lru_cache
 import hashlib
+import os
 from pathlib import Path
 import struct
 import zipfile
@@ -15,11 +16,13 @@ import x17_amtc_evidence as evidence
 
 _WORKSPACE = Path(__file__).resolve().parents[3]
 _AMTC = Path(
-    r" Testing Files-20230123T153653Z-001\AMTC Testing Files"
+    os.environ.get("DCENT_X17_AMTC_DIR", "/nonexistent/amtc-testing-files")
 )
 _REJECTED_CROSS_GENERATION = Path(
-    r""
-    r"\bitmain_antminer_binaries-main\S17e\cgminer"
+    os.environ.get(
+        "DCENT_X17_REJECTED_CGMINER",
+        "/nonexistent/bitmain-antminer-binaries/S17e/cgminer",
+    )
 )
 _T17E_RECOVERY = _AMTC / "T17e Testing Files" / "SD_T17e.zip"
 

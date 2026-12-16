@@ -37,7 +37,7 @@ const h = vi.hoisted(() => {
   };
   const wsManager = {
     subscribe: vi.fn(() => () => {}),
-    onConnectionChange: vi.fn(() => () => {}),
+    onConnectionChange: vi.fn((_listener: (state: { connected: boolean }) => void) => () => {}),
     connect: vi.fn(),
     connected: false,
   };
@@ -102,6 +102,9 @@ beforeEach(() => {
   h.state.stats = null;
   h.state.heaterStatus = null;
   h.state.transport = 'stale';
+  h.state.lastRestPollAt = 0;
+  h.state.lastUpdate = 0;
+  h.state.statusEpoch = 0;
   h.api.getStatus.mockReset().mockResolvedValue(STATUS);
   h.api.getStats.mockReset().mockResolvedValue({ chains: [], power: {} });
   h.api.getAutotunerStatus.mockReset().mockResolvedValue({});
@@ -146,6 +149,8 @@ describe('useMinerData', () => {
   });
 
   it('skips the REST status poll while a WebSocket frame is fresh', async () => {
+    h.state.lastRestPollAt = Date.now();
+    h.state.lastUpdate = Date.now();
     h.wsManager.connected = true;
     h.state.transport = 'ws-live';
     renderHook(() => useMinerData());
@@ -187,7 +192,7 @@ describe('useMinerData', () => {
       fans: { pwm: 20, rpm: 1200 },
       pool: { status: 'mining' },
     })).resolves.toBeUndefined();
-    expect(h.actions.setStatus).toHaveBeenCalledWith(expect.objectContaining({ chains: previousChains }));
+    expect(h.actions.setStatus).toHaveBeenCalledWith(expect.objectContaining({ chains: previousChains }), 'ws');
     expect(h.actions.setStats).toHaveBeenCalledWith(expect.objectContaining({
       chains: [expect.objectContaining({ id: 7, hashrate_ghs: 4000 })],
     }));
@@ -216,6 +221,69 @@ describe('useMinerData', () => {
     expect(call.pool).toEqual({ status: 'mining' });
   });
 
+  it('retries the first failed REST status despite fresh WebSocket stats', async () => {
+    const capable = { ...STATUS, mining_capable: true };
+    h.api.getStatus.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(capable);
+    renderHook(() => useMinerData());
+    await flush();
+    await emitWs({ ...STATUS, type: 'stats' });
+    h.state.transport = 'ws-live';
+    h.state.lastUpdate = Date.now();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.api.getStatus).toHaveBeenCalledTimes(2);
+    expect(h.actions.setStatus).toHaveBeenCalledWith(capable);
+  });
+
+  it('rechecks consent and interlocks while WebSocket telemetry stays live', async () => {
+    h.wsManager.connected = true;
+    h.state.transport = 'ws-live';
+    h.state.lastUpdate = Date.now();
+    h.state.lastRestPollAt = Date.now() - 20_000;
+    const tripped = { ...STATUS, mining_capable: true, mining_operation: { consent: 'crash_cut_gap_acknowledged', interlock: 'tripped' } };
+    h.api.getStatus.mockResolvedValueOnce(tripped);
+    renderHook(() => useMinerData());
+    await flush();
+    expect(h.api.getStatus).toHaveBeenCalledTimes(1);
+    expect(h.actions.setStatus).toHaveBeenCalledWith(tripped);
+  });
+
+  it('reconnect_drops_previous_image_capability', async () => {
+    const capable = { ...STATUS, mining_capable: true };
+    let finishOld!: (value: typeof capable) => void;
+    h.api.getStatus.mockResolvedValueOnce(capable)
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+      .mockResolvedValueOnce(STATUS);
+    h.actions.setStatus.mockImplementation((status) => {
+      h.state.status = status;
+      if (!status) {
+        h.state.statusEpoch = Number(h.state.statusEpoch) + 1;
+        h.state.lastRestPollAt = 0;
+      }
+    });
+    try {
+      renderHook(() => useMinerData());
+      await flush();
+      expect(h.state.status).toEqual(capable);
+      const connection = h.wsManager.onConnectionChange.mock.calls[0][0];
+      connection({ connected: true });
+      await emitWs({ ...STATUS, type: 'stats' });
+      expect(h.state.status).toMatchObject({ mining_capable: true });
+      await vi.advanceTimersByTimeAsync(10000);
+      connection({ connected: false });
+      expect(h.state.status).toBeNull();
+      connection({ connected: true });
+      connection({ connected: true });
+      await flush();
+      expect(h.api.getStatus).toHaveBeenCalledTimes(3);
+      expect(h.state.status).toEqual(STATUS);
+      finishOld(capable);
+      await flush();
+      expect(h.state.status).toEqual(STATUS);
+    } finally {
+      h.actions.setStatus.mockReset();
+    }
+  });
+
   it('RESUMES the REST status poll when the WebSocket is "live" but telemetry is stale', async () => {
     h.wsManager.connected = true;
     h.state.transport = 'ws-live';
@@ -228,6 +296,7 @@ describe('useMinerData', () => {
   });
 
   it('still skips the REST poll while the WebSocket is live AND telemetry is fresh', async () => {
+    h.state.lastRestPollAt = Date.now();
     h.wsManager.connected = true;
     h.state.transport = 'ws-live';
     h.state.lastUpdate = Date.now();
@@ -268,6 +337,29 @@ describe('useMinerData', () => {
     expect(h.actions.setHeaterStatus).toHaveBeenCalledWith(
       expect.objectContaining({ hashrate_ghs: 4000 }),
     );
+  });
+
+  it('keeps the REST room observation together and clears it on a failed refresh', async () => {
+    h.state.mode = 'heater';
+    const reading = { room_temp_c: 0, room_temp_source: 'bridge', room_temp_age_s: 2, room_temp_age_ms: 2500 };
+    h.api.getHeaterStatus.mockResolvedValueOnce(reading).mockRejectedValueOnce(new Error('offline'));
+    h.state.heaterStatus = reading;
+    renderHook(() => useMinerData());
+    await flush();
+    expect(h.actions.setHeaterStatus).toHaveBeenCalledWith(reading);
+
+    await emitWs({
+      type: 'heater_status', power_watts: 700, btu_h: 2400, noise_db: null,
+      airflow_cfm: 0, preset: 'quiet', room_temp_c: 19.8,
+      cost_today_usd: 0, sats_today: 0, night_mode_active: false, night_mode_starts_in_s: null,
+    });
+    expect(h.actions.setHeaterStatus).toHaveBeenLastCalledWith(expect.objectContaining(reading));
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.api.getHeaterStatus).toHaveBeenCalledTimes(2);
+    expect(h.actions.setHeaterStatus).toHaveBeenLastCalledWith(expect.objectContaining({
+      room_temp_c: null, room_temp_source: null, room_temp_age_s: null, room_temp_age_ms: null,
+    }));
   });
 
   it('shows the status-poll-failure toast only ONCE across repeated failures', async () => {

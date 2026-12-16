@@ -41,6 +41,7 @@ COMMON_HELPERS = (
     "dcentrald-session-latch.sh",
     "dcentrald-process-identity.sh",
     "dcentrald-fan-custody.sh",
+    "dcentrald-am2-power-cut.sh",
     "dcentrald-deploy-recovery.sh",
     "dcentrald-firstlight-config.sh",
 )
@@ -156,9 +157,10 @@ def _render_config(root: Path, target: str, selected: dict, source: str) -> Asse
         target, selected["model"]
     )
     if (
-        mining["enabled"] is not False
+        mining["enabled"] is not True
         or mining["model"] != expected_model
-        or decoded["pool"]["url"]
+        or decoded["pool"].get("url") != ""
+        or decoded["pool"].get("worker") != ""
     ):
         raise ValueError("exact idle-first native model and empty pool required")
     if selected["board_family"] == "am2" and (
@@ -211,6 +213,28 @@ def source_assets(root: Path, target: str) -> dict[str, Asset]:
     return _source_assets(root, target, selected, render_config(root, target))
 
 
+def storage_asset(selected: dict) -> Asset:
+    storage = {
+        "schema": "dcentos.native_zynq_sd_storage.v1",
+        **{
+            name: selected[name]
+            for name in (
+                "board_target",
+                "board_family",
+                "platform",
+                "root_source",
+                "root_fstype",
+                "data_device",
+                "data_uuid",
+                "data_bytes",
+                "data_label",
+            )
+        },
+        "data_start_sector": selected["partitions"][-1][0],
+    }
+    return Asset((json.dumps(storage, sort_keys=True, indent=2) + "\n").encode(), 0o644)
+
+
 def _source_assets(root: Path, target: str, selected: dict, config: Asset) -> dict[str, Asset]:
     """Common file rendering after an entry point has admitted its target."""
     assets = {"etc/dcentrald.toml": config}
@@ -227,6 +251,7 @@ def _source_assets(root: Path, target: str, selected: dict, config: Asset) -> di
     for name in (
         "etc/dcentos-early-init.sh",
         "usr/libexec/dcentos/native-zynq-sd-storage.py",
+        "usr/libexec/dcentos/native-zynq-sd-entropy.py",
         "usr/libexec/dcentos/native-zynq-sd-ssh.py",
     ):
         assets[name] = normalized_asset(root, OWN + name, 0o755)
@@ -247,27 +272,7 @@ def _source_assets(root: Path, target: str, selected: dict, config: Asset) -> di
             "usr/libexec/dcentos/am2-fabric-identity.sh",
         ):
             assets[name] = normalized_asset(root, ZYNQ + name, 0o755)
-    storage = {
-        "schema": "dcentos.native_zynq_sd_storage.v1",
-        **{
-            name: selected[name]
-            for name in (
-                "board_target",
-                "board_family",
-                "platform",
-                "root_source",
-                "root_fstype",
-                "data_device",
-                "data_uuid",
-                "data_bytes",
-                "data_label",
-            )
-        },
-        "data_start_sector": selected["partitions"][-1][0],
-    }
-    assets["etc/dcentos/native-zynq-sd.json"] = Asset(
-        (json.dumps(storage, sort_keys=True, indent=2) + "\n").encode(), 0o644
-    )
+    assets["etc/dcentos/native-zynq-sd.json"] = storage_asset(selected)
     for name, value in {
         "board_target": target,
         "platform": selected["platform"],

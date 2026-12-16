@@ -24,9 +24,218 @@ const STARTUP_TEMP_GRACE_S: u64 = 60;
 const FAN_PWM_MAX: u8 = 100;
 /// Max PWM change per control tick on the PID path. Matches AM3-BB
 /// `AM3_BB_FAN_PID_MAX_STEP_PWM` so PID cannot jump 0→cap in one 5s tick.
-/// Safety paths (stale/sensor/fan-fail/emergency/HotThrottle) still command
-/// the profile cap immediately; they cut hash first and never blast 100%.
+/// Protection runs on every sensing tick. Hard stops cut hash power before
+/// commanding the emergency fan cap; hot throttling has its own profile limit.
 const PWM_SLEW_PER_TICK: u8 = 3;
+
+/// IxTech proactive rising-temp fan pre-ramp threshold (°C/tick).
+pub const PROACTIVE_PRE_RAMP_DT_C: f32 = 0.25;
+/// Proximity window below `cap_temp_c` where rising-temp pre-ramp activates (°C).
+pub const PROACTIVE_PRE_RAMP_MARGIN_C: f32 = 6.0;
+/// Softened cool-down damping ceiling (max PWM drop per tick).
+pub const COOLDOWN_DAMPING_MAX_DROP_PWM: u8 = 3;
+/// Proportional boost span above `cap_temp_c` (`cap..cap+3°C`).
+pub const PROPORTIONAL_BOOST_BAND_C: f32 = 3.0;
+/// Hysteresis below `cap_temp_c` required before releasing manual-fan breach override.
+pub const MANUAL_BREACH_RELEASE_HYSTERESIS_C: f32 = 5.0;
+/// Cold-start low-frequency warmup temperature threshold (°C).
+pub const COLD_START_WARMUP_THRESHOLD_C: f32 = 5.0;
+/// Maximum ASIC startup frequency during `<5°C` cold-start warmup (MHz).
+pub const COLD_START_WARMUP_MAX_FREQ_MHZ: u16 = 125;
+
+/// Cold-start `<5°C` low-frequency warmup decision.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColdStartWarmupDecision {
+    /// All finite sensors are `>= 5°C`; normal requested frequency ramp is allowed.
+    Ready { effective_freq_mhz: u16 },
+    /// Cold-start `<5°C` (or missing finite samples); cap frequency to `<= 125 MHz`.
+    WarmupClamped {
+        effective_freq_mhz: u16,
+        coldest_temp_c: f32,
+    },
+}
+
+/// Evaluate `<5°C` cold-start low-frequency warmup (`<=125 MHz`) from current
+/// board/chip temperatures. Smoothly releases to `requested_freq_mhz` once all
+/// finite sensors reach `>= 5°C`.
+pub fn evaluate_cold_start_warmup(
+    temps: &[f32],
+    requested_freq_mhz: u16,
+) -> ColdStartWarmupDecision {
+    let mut coldest: Option<f32> = None;
+    for &t in temps {
+        if t.is_finite() {
+            coldest = Some(coldest.map_or(t, |cur| cur.min(t)));
+        }
+    }
+    match coldest {
+        Some(min_c) if min_c >= COLD_START_WARMUP_THRESHOLD_C => ColdStartWarmupDecision::Ready {
+            effective_freq_mhz: requested_freq_mhz,
+        },
+        Some(min_c) => ColdStartWarmupDecision::WarmupClamped {
+            effective_freq_mhz: requested_freq_mhz.min(COLD_START_WARMUP_MAX_FREQ_MHZ),
+            coldest_temp_c: min_c,
+        },
+        None => ColdStartWarmupDecision::WarmupClamped {
+            effective_freq_mhz: requested_freq_mhz.min(COLD_START_WARMUP_MAX_FREQ_MHZ),
+            coldest_temp_c: f32::NAN,
+        },
+    }
+}
+
+/// Proactive fan shaping and manual-fan breach override (IxTech thermal superiority).
+///
+/// Every commanded duty passes through [`safety_capped_pwm`], so residential
+/// PWM-30 home caps and configured `fan_max_pwm` ceilings are never exceeded.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProactiveFanPolicy {
+    prev_temp_c: Option<f32>,
+    manual_duty: Option<u8>,
+    hold_full: bool,
+    pre_full_duty: Option<u8>,
+}
+
+impl ProactiveFanPolicy {
+    pub const fn new() -> Self {
+        Self {
+            prev_temp_c: None,
+            manual_duty: None,
+            hold_full: false,
+            pre_full_duty: None,
+        }
+    }
+
+    /// Pin an operator-requested manual fan duty. If temperature breaches the
+    /// thermal cap, [`Self::compute_pwm`] enters `hold_full`, saves this exact
+    /// duty in `pre_full_duty`, and restores it once cooled to `cap - 5°C`.
+    pub fn set_manual_duty(&mut self, duty: u8) {
+        self.manual_duty = Some(duty);
+        if !self.hold_full {
+            self.pre_full_duty = None;
+        }
+    }
+
+    /// Clear manual fan mode and release any manual breach override.
+    pub fn clear_manual_duty(&mut self) {
+        self.manual_duty = None;
+        self.hold_full = false;
+        self.pre_full_duty = None;
+    }
+
+    pub const fn is_hold_full(&self) -> bool {
+        self.hold_full
+    }
+
+    pub const fn pre_full_duty(&self) -> Option<u8> {
+        self.pre_full_duty
+    }
+
+    pub const fn manual_duty(&self) -> Option<u8> {
+        self.manual_duty
+    }
+
+    /// Compute the next bounded fan PWM incorporating:
+    /// 1. Manual-fan breach override (`hold_full` on `>= cap`, release at
+    ///    `<= cap - 5°C` restoring exact `pre_full_duty`);
+    /// 2. Rising-temp pre-ramp (`dt > 0.25°C/tick` within `6°C` of `cap`);
+    /// 3. `cap..cap+3°C` proportional boost toward the safety cap;
+    /// 4. Softened cool-down damping (`-3%/tick`, floored at `fan_min_pwm`).
+    pub fn compute_pwm(
+        &mut self,
+        current_pwm: u8,
+        pid_target_pwm: u8,
+        current_temp_c: f32,
+        cap_temp_c: f32,
+        fan_min_pwm: u8,
+        fan_max_pwm: u8,
+    ) -> u8 {
+        let cap_pwm = safety_capped_pwm(fan_max_pwm, None, fan_max_pwm);
+        let floor_pwm = fan_min_pwm.min(cap_pwm);
+
+        if let Some(manual) = self.manual_duty {
+            let clamped_manual = safe_pwm_clamp(manual, floor_pwm, cap_pwm);
+            if !current_temp_c.is_finite() || current_temp_c >= cap_temp_c {
+                if !self.hold_full {
+                    self.pre_full_duty = Some(clamped_manual);
+                    self.hold_full = true;
+                }
+                let trigger = if !current_temp_c.is_finite() {
+                    FanSafetyTrigger::SensorError
+                } else {
+                    FanSafetyTrigger::EmergencyShutdown
+                };
+                let breach_pwm = safety_capped_pwm(fan_max_pwm, Some(trigger), fan_max_pwm);
+                if current_temp_c.is_finite() {
+                    self.prev_temp_c = Some(current_temp_c);
+                }
+                return breach_pwm;
+            }
+            if self.hold_full {
+                if current_temp_c <= cap_temp_c - MANUAL_BREACH_RELEASE_HYSTERESIS_C {
+                    let restored = safe_pwm_clamp(
+                        self.pre_full_duty.take().unwrap_or(clamped_manual),
+                        floor_pwm,
+                        cap_pwm,
+                    );
+                    self.hold_full = false;
+                    self.prev_temp_c = Some(current_temp_c);
+                    return restored;
+                }
+                let breach_pwm = safety_capped_pwm(
+                    fan_max_pwm,
+                    Some(FanSafetyTrigger::EmergencyShutdown),
+                    fan_max_pwm,
+                );
+                self.prev_temp_c = Some(current_temp_c);
+                return breach_pwm;
+            }
+            self.prev_temp_c = Some(current_temp_c);
+            return clamped_manual;
+        }
+
+        if !current_temp_c.is_finite() {
+            return safety_capped_pwm(fan_max_pwm, Some(FanSafetyTrigger::SensorError), fan_max_pwm);
+        }
+
+        let mut target = safe_pwm_clamp(pid_target_pwm, floor_pwm, cap_pwm);
+
+        // (1) Rising-temp fan pre-ramp: dt > 0.25°C/tick within 6°C of cap.
+        if let Some(prev) = self.prev_temp_c {
+            let dt = current_temp_c - prev;
+            if dt > PROACTIVE_PRE_RAMP_DT_C
+                && current_temp_c >= cap_temp_c - PROACTIVE_PRE_RAMP_MARGIN_C
+            {
+                let headroom = cap_pwm.saturating_sub(current_pwm);
+                let step = ((dt * 4.0).ceil() as u8)
+                    .max(PWM_SLEW_PER_TICK)
+                    .min(headroom);
+                target = target.max(current_pwm.saturating_add(step)).min(cap_pwm);
+            }
+        }
+
+        // (2) cap..cap+3°C proportional boost toward safety cap.
+        if current_temp_c >= cap_temp_c {
+            let frac = ((current_temp_c - cap_temp_c) / PROPORTIONAL_BOOST_BAND_C).clamp(0.0, 1.0);
+            let base = target.max(current_pwm);
+            let span = f32::from(cap_pwm.saturating_sub(base));
+            let boosted = base.saturating_add((span * frac).round() as u8).min(cap_pwm);
+            target = target.max(boosted);
+        }
+
+        self.prev_temp_c = Some(current_temp_c);
+
+        // (3) Softened cool-down damping (-3%/tick); upward proactive steps are
+        //     bounded by `cap_pwm` (already safety-capped).
+        if target < current_pwm {
+            current_pwm
+                .saturating_sub(COOLDOWN_DAMPING_MAX_DROP_PWM)
+                .max(target)
+                .max(floor_pwm)
+        } else {
+            safe_pwm_clamp(target, floor_pwm, cap_pwm)
+        }
+    }
+}
 
 /// Absolute residential hard ceiling for the dangerous / critical hash-cut
 /// threshold, in °C. Two load-bearing uses:
@@ -241,6 +450,13 @@ pub struct PidState {
     pub kd: f32,
 }
 
+/// Evidence domain for the controller's most recent emergency action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerEmergencyCause {
+    SensorVisibility,
+    MeasuredOvertemperature,
+}
+
 /// The main thermal controller that manages the thermal state machine.
 pub struct ThermalController {
     /// PID controller for fan speed.
@@ -256,14 +472,17 @@ pub struct ThermalController {
     /// Reusable fan-tach safety state shared with mining orchestrators that do
     /// not otherwise run this PID controller.
     fan_tach_safety: FanTachSafety,
+    /// A wired tach has supplied a real sample during this controller lifetime.
+    tach_observed: bool,
+    hot_missing_tach_ticks: u32,
     /// Thermal control loop interval in seconds.
     #[allow(dead_code)]
     interval_s: u32,
     /// Timestamp of last valid temperature reading.
     last_temp_update: std::time::Instant,
+    emergency_cause: Option<ControllerEmergencyCause>,
     /// Whether hardware fan tachometer is available.
-    /// When false, fan RPM is not safety evidence and fan-failure detection is disabled.
-    /// Temperature-based protection still operates (stalled fan → temp rise → throttle → shutdown).
+    /// Unavailable RPM is never interpreted as measured zero.
     tach_available: bool,
     /// Immersion / hydro cooling mode. **Default-OFF** (`ImmersionConfig::default()`
     /// → `immersion_active() == false`), so the controller is byte-identical to
@@ -285,6 +504,9 @@ pub struct ThermalController {
     /// air. On the default air-cooled path this is 0 and every threshold is
     /// byte-identical to the pre-immersion controller.
     immersion_temp_offset_c: u8,
+    /// Proactive fan pre-ramp, cool-down damping, proportional boost, and
+    /// manual-fan breach override state.
+    proactive_fan: ProactiveFanPolicy,
 }
 
 /// Default number of consecutive below-threshold RPM observations required
@@ -517,11 +739,15 @@ impl ThermalController {
             chain_temps: Vec::new(),
             current_pwm: 0,
             fan_tach_safety: FanTachSafety::default(),
+            tach_observed: false,
+            hot_missing_tach_ticks: 0,
             interval_s: 5,
             last_temp_update: std::time::Instant::now(),
+            emergency_cause: None,
             tach_available: true, // default: assume tach works, caller overrides for Amlogic
             immersion_active: false, // default-OFF: byte-identical fan behavior on air-cooled units
             immersion_temp_offset_c: 0, // default-OFF: no threshold shift on air-cooled units
+            proactive_fan: ProactiveFanPolicy::new(),
         }
     }
 
@@ -540,12 +766,125 @@ impl ThermalController {
     /// hash-cut. With immersion OFF (default) the output is byte-identical to
     /// the pre-immersion path.
     pub fn tick(&mut self, temps: &[f32], fan_rpm: u32) -> ThermalAction {
-        let action = self.tick_inner(temps, fan_rpm);
+        self.tick_with_pid_update(temps, fan_rpm, true)
+    }
+
+    /// Evaluate protection on every observation and advance normal fan PID only when due.
+    pub fn tick_with_pid_update(&mut self, temps: &[f32], fan_rpm: u32, pid_due: bool) -> ThermalAction {
+        self.tick_with_temperature_evidence(temps, fan_rpm, pid_due, true)
+    }
+
+    /// Access the proactive fan shaping and manual-breach override policy.
+    pub fn proactive_fan_policy(&self) -> &ProactiveFanPolicy {
+        &self.proactive_fan
+    }
+
+    /// Mutably access the proactive fan shaping and manual-breach override policy.
+    pub fn proactive_fan_policy_mut(&mut self) -> &mut ProactiveFanPolicy {
+        &mut self.proactive_fan
+    }
+
+    /// Configure manual fan duty with automatic breach override and exact restore.
+    pub fn set_manual_fan_duty(&mut self, duty: u8) {
+        self.proactive_fan.set_manual_duty(duty);
+    }
+
+    /// Return from manual fan duty to automatic PID + proactive fan shaping.
+    pub fn clear_manual_fan_duty(&mut self) {
+        self.proactive_fan.clear_manual_duty();
+    }
+
+    /// Run a thermal control tick with proactive rising-temp pre-ramp,
+    /// softened cool-down damping (`-3%/tick`), `cap..cap+3°C` proportional
+    /// boost, and manual-fan breach override. Hard safety cuts and residential
+    /// PWM-30 home caps remain identical to [`Self::tick`].
+    pub fn tick_proactive(&mut self, temps: &[f32], fan_rpm: u32) -> ThermalAction {
+        let prev_pwm = self.current_pwm;
+        let action = self.tick(temps, fan_rpm);
+        if self.immersion_active {
+            return action;
+        }
+        let max_temp = temps
+            .iter()
+            .copied()
+            .filter(|t| t.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !max_temp.is_finite() {
+            return action;
+        }
+        let (_, hot, _) = self.effective_thresholds();
+        match action {
+            ThermalAction::SetFanPwm(pid_pwm) => {
+                let shaped = self.proactive_fan.compute_pwm(
+                    prev_pwm,
+                    pid_pwm,
+                    max_temp,
+                    hot,
+                    self.profile.fan_min_pwm,
+                    self.profile.fan_max_pwm,
+                );
+                self.current_pwm = shaped;
+                ThermalAction::SetFanPwm(shaped)
+            }
+            ThermalAction::ThrottleAndFan {
+                pwm,
+                freq_reduction_pct,
+            } => {
+                let shaped = self.proactive_fan.compute_pwm(
+                    prev_pwm,
+                    pwm,
+                    max_temp,
+                    hot,
+                    self.profile.fan_min_pwm,
+                    self.profile.fan_max_pwm,
+                );
+                self.current_pwm = shaped;
+                ThermalAction::ThrottleAndFan {
+                    pwm: shaped,
+                    freq_reduction_pct,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Evaluate `<5°C` cold-start low-frequency warmup (`<=125 MHz`).
+    pub fn evaluate_cold_start_warmup(
+        temps: &[f32],
+        requested_freq_mhz: u16,
+    ) -> ColdStartWarmupDecision {
+        evaluate_cold_start_warmup(temps, requested_freq_mhz)
+    }
+
+    /// The daemon may supply its configured fallback while awaiting a genuine
+    /// board or die sample. It cannot qualify the heat side of a tach-loss cut.
+    pub fn tick_with_unmeasured_fallback(
+        &mut self, temps: &[f32], fan_rpm: u32, pid_due: bool,
+    ) -> ThermalAction {
+        self.tick_with_temperature_evidence(temps, fan_rpm, pid_due, false)
+    }
+
+    fn tick_with_temperature_evidence(
+        &mut self, temps: &[f32], fan_rpm: u32, pid_due: bool, measured: bool,
+    ) -> ThermalAction {
+        self.emergency_cause = None;
+        let action = self.tick_inner(temps, fan_rpm, pid_due, measured);
         if self.immersion_active {
             self.apply_immersion_fan_suppression(action)
         } else {
             action
         }
+    }
+
+    /// Cause established in this tick. Fan faults use their own action.
+    pub fn emergency_cause(&self) -> Option<ControllerEmergencyCause> {
+        self.emergency_cause
+    }
+
+    fn emergency_shutdown(&mut self, cause: ControllerEmergencyCause) -> ThermalAction {
+        self.state = ThermalState::DangerousShutdown;
+        self.emergency_cause = Some(cause);
+        ThermalAction::EmergencyShutdown
     }
 
     /// Rewrite a controller action for immersion mode: bypass the fan RAMP
@@ -611,7 +950,7 @@ impl ThermalController {
     /// (clamped) `dangerous`, and `target` strictly below `hot`, so the
     /// monotonic `target < hot < dangerous` ladder the state machine relies on
     /// is preserved even when the offset saturates against the ceiling.
-    fn effective_thresholds(&self) -> (f32, f32, f32) {
+    pub fn effective_thresholds(&self) -> (f32, f32, f32) {
         let base_target = self.profile.target_temp_c as f32;
         let base_hot = self.profile.hot_temp_c as f32;
         let base_dangerous = self.profile.dangerous_temp_c as f32;
@@ -634,11 +973,14 @@ impl ThermalController {
         (target, hot, dangerous)
     }
 
-    /// Inner thermal control loop — the pre-immersion behavior. The public
-    /// `tick` calls this and (only when immersion is active) post-processes the
-    /// result. Keeping this private + unchanged guarantees the immersion-OFF
-    /// path is byte-identical.
-    fn tick_inner(&mut self, temps: &[f32], fan_rpm: u32) -> ThermalAction {
+    /// Evaluate each sensor sample. Only normal PID arithmetic waits for
+    /// `pid_due`; immersion fan suppression applies to the returned action.
+    fn tick_inner(
+        &mut self, temps: &[f32], fan_rpm: u32, pid_due: bool, measured: bool,
+    ) -> ThermalAction {
+        // Only consecutive, hot, real observations may accumulate loss. A
+        // startup, stale-recovery or blind-temperature return interrupts it.
+        let previous_hot_missing = std::mem::take(&mut self.hot_missing_tach_ticks);
         // SAFETY: Stale temperature detection.
         // If no temperature update has arrived in >30 seconds, force fans to maximum.
         // This catches: dead sensor, stuck I2C bus, crashed temp-reading thread.
@@ -672,8 +1014,7 @@ impl ThermalController {
                 // cool-down → RestartInit recovery can actually follow. Without it
                 // this stale-transition shutdown leaves the daemon permanently
                 // hash-cut while the controller still reports NormalMining.
-                self.state = ThermalState::DangerousShutdown;
-                return ThermalAction::EmergencyShutdown;
+                return self.emergency_shutdown(ControllerEmergencyCause::SensorVisibility);
             }
         }
 
@@ -705,8 +1046,7 @@ impl ThermalController {
             tracing::warn!(
                 "SAFETY: no temperature readings available — triggering emergency shutdown"
             );
-            self.state = ThermalState::DangerousShutdown;
-            return ThermalAction::EmergencyShutdown;
+            return self.emergency_shutdown(ControllerEmergencyCause::SensorVisibility);
         }
 
         // SAFETY (fail-closed on a garbage sensor decode): drop any non-finite
@@ -731,8 +1071,7 @@ impl ThermalController {
                 "SAFETY: all {} temperature reading(s) were non-finite (NaN/±Inf) — triggering emergency shutdown",
                 dropped_non_finite
             );
-            self.state = ThermalState::DangerousShutdown;
-            return ThermalAction::EmergencyShutdown;
+            return self.emergency_shutdown(ControllerEmergencyCause::SensorVisibility);
         }
         if dropped_non_finite > 0 {
             tracing::warn!(
@@ -761,6 +1100,15 @@ impl ThermalController {
                 Some(FanSafetyTrigger::StaleTemp),
                 self.profile.fan_max_pwm,
             );
+            // A current dangerous reading still requires a power cut when fans
+            // were already at the cap before this stale-recovery tick. Cooling
+            // command readiness cannot replace the critical-temperature action.
+            // Use the same effective threshold as the FSM, including confirmed
+            // immersion offsets; safe recovery samples keep their fan-only tick.
+            let (_, _, dangerous) = self.effective_thresholds();
+            if finite_temps.iter().any(|temp| *temp >= dangerous) {
+                return self.emergency_shutdown(ControllerEmergencyCause::MeasuredOvertemperature);
+            }
             return ThermalAction::SetFanPwm(self.current_pwm);
         }
 
@@ -772,14 +1120,21 @@ impl ThermalController {
             .copied()
             .fold(f32::NEG_INFINITY, f32::max);
 
-        // Fan failure detection: 3 consecutive zero-RPM reads (~15s debounce at 5s interval).
-        // Previous threshold of 1 read was too aggressive — fans can briefly report 0 RPM
-        // during PWM transitions.
-        // Skip when the platform cannot provide trustworthy tach evidence.
-        // Temperature-based protection still operates: stalled fan → temp rise → throttle → shutdown.
-        // IMMERSION: skip when immersion is active — an immersion/hydro rig has no chassis fans
-        // (no tach), so "0 RPM" is the expected state, not a failure. The temperature-based
-        // hash-cut paths above/below remain the safety net (over-temp / stale-temp → shutdown).
+        // Missing tach and measured stall are distinct. Arm loss detection
+        // only after a wired source supplied evidence. Warming samplers and
+        // fanless rigs cannot establish that a required reading disappeared.
+        let (target, hot, dangerous) = self.effective_thresholds();
+        if measured
+            && !self.immersion_active
+            && self.state != ThermalState::Sleep
+            && self.tach_observed
+            && !self.tach_available
+            && self.current_pwm > 0
+            && (hot..dangerous).contains(&max_temp)
+        {
+            self.hot_missing_tach_ticks = previous_hot_missing.saturating_add(1);
+        }
+        self.tach_observed |= self.tach_available && !self.immersion_active;
         let fan_tach_state = if self.immersion_active {
             self.fan_tach_safety.reset();
             FanTachSafetyState::Healthy
@@ -787,32 +1142,17 @@ impl ThermalController {
             self.fan_tach_safety
                 .observe_minimum(self.tach_available, self.current_pwm, fan_rpm)
         };
-        if let FanTachSafetyState::Failed {
-            consecutive_below_minimum,
-            minimum_credible_rpm,
-            ..
-        } = fan_tach_state
-        {
+        let stalled = matches!(fan_tach_state, FanTachSafetyState::Failed { .. });
+        if stalled || self.hot_missing_tach_ticks >= DEFAULT_FAN_BELOW_MINIMUM_FAILURE_TICKS {
             tracing::warn!(
-                pwm = self.current_pwm,
-                consecutive_below_minimum,
-                minimum_credible_rpm,
-                "SAFETY: fan failure detected — RPM below {} for {} consecutive reads at PWM {}. \
-                     Setting fans to MAX and triggering emergency shutdown.",
-                minimum_credible_rpm,
-                consecutive_below_minimum,
-                self.current_pwm,
+                ?fan_tach_state, hot_missing_tach_ticks = self.hot_missing_tach_ticks,
+                pwm = self.current_pwm, max_temp,
+                "Fan safety cutoff requested"
             );
-            // SAFETY: Fan failure must set fans to MAX, not zero.
-            // Zero fans with boards powered = thermal runaway in <30 seconds.
-            // Max PWM keeps fans spinning in case it was a tach sensor glitch.
-            // If the fan motor is truly stalled, MAX PWM won't make it worse —
-            // the emergency shutdown will cut hash board power immediately.
-            self.current_pwm = safety_capped_pwm(
-                self.profile.fan_max_pwm,
-                Some(FanSafetyTrigger::FanFailure),
-                self.profile.fan_max_pwm,
-            );
+            // Report the same post-cut command that FanFailure.as_safety_action
+            // issues, including the residential maximum on higher-cap profiles.
+            self.current_pwm = dcentrald_common::FanCommand::emergency_cap(self.profile.fan_max_pwm)
+                .effective_pwm();
             self.state = ThermalState::DangerousShutdown;
             return ThermalAction::FanFailure;
         }
@@ -843,14 +1183,12 @@ impl ThermalController {
         // dangerous threshold to the absolute residential ceiling so the
         // hash-cut still fires at 90 °C. On the default air-cooled path the
         // offset is 0 and these are byte-identical to the raw profile values.
-        let (target, hot, dangerous) = self.effective_thresholds();
         let hysteresis = self.profile.hysteresis_c as f32;
 
         match self.state {
             ThermalState::ColdStart => {
                 if max_temp >= dangerous {
-                    self.state = ThermalState::DangerousShutdown;
-                    return ThermalAction::EmergencyShutdown;
+                    return self.emergency_shutdown(ControllerEmergencyCause::MeasuredOvertemperature);
                 } else if max_temp >= hot {
                     self.state = ThermalState::HotThrottle;
                     let capped =
@@ -871,8 +1209,7 @@ impl ThermalController {
 
             ThermalState::NormalMining => {
                 if max_temp >= dangerous {
-                    self.state = ThermalState::DangerousShutdown;
-                    return ThermalAction::EmergencyShutdown;
+                    return self.emergency_shutdown(ControllerEmergencyCause::MeasuredOvertemperature);
                 } else if max_temp >= hot {
                     self.state = ThermalState::HotThrottle;
                     let capped =
@@ -884,6 +1221,9 @@ impl ThermalController {
                     };
                 }
 
+                if !pid_due {
+                    return ThermalAction::SetFanPwm(self.current_pwm);
+                }
                 let pid_output = self.pid.update(max_temp);
                 let target = safe_pwm_clamp(
                     pid_output as u8,
@@ -901,8 +1241,7 @@ impl ThermalController {
 
             ThermalState::HotThrottle => {
                 if max_temp >= dangerous {
-                    self.state = ThermalState::DangerousShutdown;
-                    return ThermalAction::EmergencyShutdown;
+                    return self.emergency_shutdown(ControllerEmergencyCause::MeasuredOvertemperature);
                 } else if max_temp < hot - hysteresis {
                     self.state = ThermalState::NormalMining;
                 }
@@ -922,13 +1261,15 @@ impl ThermalController {
                     self.pid.reset();
                     return ThermalAction::RestartInit;
                 }
+                if max_temp >= dangerous {
+                    return self.emergency_shutdown(ControllerEmergencyCause::MeasuredOvertemperature);
+                }
                 ThermalAction::EmergencyShutdown
             }
 
             ThermalState::Sleep => {
                 if max_temp >= dangerous {
-                    self.state = ThermalState::DangerousShutdown;
-                    return ThermalAction::EmergencyShutdown;
+                    return self.emergency_shutdown(ControllerEmergencyCause::MeasuredOvertemperature);
                 }
 
                 // THERMAL-3: route the sleep-state PWM through `safety_capped_pwm`
@@ -946,7 +1287,7 @@ impl ThermalController {
     }
 
     /// Enable (or refuse) immersion / hydro cooling mode from an
-    /// [`ImmersionConfig`] (W8 parity gap: DCENT ❌/⚠️ vs LuxOS/VNish ✅).
+    /// [`ImmersionConfig`].
     ///
     /// Immersion mode bypasses the air-fan RAMP behavior — immersion / hydro
     /// rigs have no chassis fans, cooling is external. It does NOT remove the
@@ -1038,11 +1379,9 @@ impl ThermalController {
         self.tach_available = available;
         if !available {
             self.fan_tach_safety.reset();
-            tracing::info!(
-                "Thermal: fan tach unavailable — fan-failure detection disabled, \
-                            relying on temperature thresholds for safety"
-            );
+            tracing::info!("Thermal: fan tach evidence unavailable");
         } else {
+            self.hot_missing_tach_ticks = 0;
             tracing::info!("Thermal: fan tach evidence available");
         }
     }
@@ -1055,6 +1394,7 @@ impl ThermalController {
     /// Enter sleep mode.
     pub fn enter_sleep(&mut self) {
         self.state = ThermalState::Sleep;
+        self.hot_missing_tach_ticks = 0;
         self.pid.reset();
     }
 
@@ -1319,6 +1659,156 @@ mod tests {
     }
 
     #[test]
+    fn safety_sample_between_pid_updates_still_cuts_on_danger() {
+        let mut controller = ThermalController::new(test_profile());
+        controller.tick(&[62.0], 2000);
+        let before = controller.pid_state();
+        assert!(matches!(controller.tick_with_pid_update(&[66.0], 2000, false), ThermalAction::SetFanPwm(_)));
+        assert_eq!(controller.pid_state().integral, before.integral);
+        assert!(matches!(controller.tick_with_pid_update(&[85.0], 2000, false), ThermalAction::EmergencyShutdown));
+
+        let mut stalled = ThermalController::new(test_profile());
+        stalled.tick(&[62.0], 1800);
+        let before = stalled.pid_state();
+        for _ in 0..2 {
+            assert!(matches!(
+                stalled.tick_with_pid_update(&[66.0], 0, false),
+                ThermalAction::SetFanPwm(_)
+            ));
+            assert_eq!(stalled.pid_state().integral, before.integral);
+            assert_eq!(stalled.pid_state().prev_error, before.prev_error);
+        }
+        assert!(matches!(
+            stalled.tick_with_pid_update(&[66.0], 0, false),
+            ThermalAction::FanFailure
+        ));
+    }
+
+    /// T4 (competitor-diff 2026-11-01): the constructor's fan-floor
+    /// normalization IS the `min(profile_floor, platform_cap)` contract.
+    /// The new default floor (51, RE-005) can never command past the
+    /// mandatory am2 home-unit quiet cap (30): `ThermalController::new`
+    /// lowers the floor to the cap, so the live loop floors at 30.
+    #[test]
+    fn t4_controller_normalizes_the_default_floor_to_the_cap() {
+        let controller = ThermalController::new(ThermalProfile::default());
+        assert_eq!(controller.profile.fan_min_pwm, 30);
+        assert_eq!(controller.profile.fan_max_pwm, 30);
+        assert!(
+            controller.profile.fan_min_pwm <= controller.profile.fan_max_pwm,
+            "the constructor must always leave floor <= cap"
+        );
+        // An industrial cap above the floor leaves the floor untouched.
+        let industrial = ThermalController::new(ThermalProfile {
+            fan_max_pwm: 80,
+            ..ThermalProfile::default()
+        });
+        assert_eq!(industrial.profile.fan_min_pwm, 51);
+        assert_eq!(industrial.profile.fan_max_pwm, 80);
+    }
+
+    // Deterministic age injection exercises recovery ordering without sleeping.
+    #[test]
+    fn stale_recovery_at_cap_cannot_mask_fresh_dangerous_temperature() {
+        let mut controller = ThermalController::new(test_profile());
+        assert!(matches!(
+            controller.tick(&[72.0], 1200),
+            ThermalAction::ThrottleAndFan { pwm: 30, .. }
+        ));
+        assert_eq!(controller.state(), ThermalState::HotThrottle);
+        controller.last_temp_update = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(TEMP_STALE_TIMEOUT_S + 1))
+            .expect("fixture clock must support a 31-second sample age");
+
+        let action = controller.tick(&[95.0], 1200);
+        assert!(
+            matches!(action, ThermalAction::EmergencyShutdown),
+            "fresh dangerous reading must retain power-cut priority on stale recovery: {action:?}"
+        );
+        assert!(action.requires_power_cut());
+        assert_eq!(controller.state(), ThermalState::DangerousShutdown);
+        assert_eq!(controller.current_pwm(), 30);
+    }
+
+    #[test]
+    fn stale_recovery_danger_boundary_keeps_exact_configured_fan_cap() {
+        // 80 is an explicitly selected higher-cap profile fixture, not a change
+        // to the residential default. The quiet25 ceiling must not round to30.
+        for cap in [25, 30, 80] {
+            let mut profile = test_profile();
+            profile.fan_max_pwm = cap;
+            let mut controller = ThermalController::new(profile);
+            assert!(matches!(
+                controller.tick(&[72.0], 1200),
+                ThermalAction::ThrottleAndFan { pwm, .. } if pwm == cap
+            ));
+            controller.last_temp_update = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(TEMP_STALE_TIMEOUT_S + 1))
+                .expect("fixture clock must support a 31-second sample age");
+
+            let action = controller.tick(&[80.0], 1200);
+            assert!(matches!(action, ThermalAction::EmergencyShutdown));
+            assert!(action.requires_power_cut());
+            assert_eq!(controller.state(), ThermalState::DangerousShutdown);
+            assert_eq!(controller.current_pwm(), cap);
+        }
+    }
+
+    #[test]
+    fn stale_recovery_cool_sample_preserves_fan_only_recovery() {
+        let mut controller = ThermalController::new(test_profile());
+        let _ = controller.tick(&[72.0], 1200);
+        controller.last_temp_update = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(TEMP_STALE_TIMEOUT_S + 1))
+            .expect("fixture clock must support a 31-second sample age");
+
+        let action = controller.tick(&[66.0], 1200);
+        assert!(matches!(action, ThermalAction::SetFanPwm(30)));
+        assert!(!action.requires_power_cut());
+        assert_eq!(controller.state(), ThermalState::HotThrottle);
+        assert_eq!(controller.current_pwm(), 30);
+        // The following ordinary tick retains the pre-existing hysteresis path.
+        assert!(matches!(
+            controller.tick(&[66.0], 1200),
+            ThermalAction::ThrottleAndFan { pwm: 30, .. }
+        ));
+        assert_eq!(controller.state(), ThermalState::NormalMining);
+    }
+
+    #[test]
+    fn stale_recovery_uses_effective_immersion_danger_threshold() {
+        // Explicitly confirmed fanless cooling is a pure policy fixture. The
+        // current effective danger threshold is88, not the raw profile's80.
+        let mut profile = test_profile();
+        profile.fan_min_pwm = 0;
+        profile.fan_max_pwm = 0;
+        let mut controller = ThermalController::new(profile);
+        assert_eq!(
+            controller.enable_immersion(&immersion_on_with_offset(8), NOT_AIR_COOLED),
+            ImmersionDecision::Activated
+        );
+        assert_eq!(controller.effective_thresholds(), (68.0, 78.0, 88.0));
+        assert!(matches!(
+            controller.tick(&[85.0], 0),
+            ThermalAction::ThrottleAndFan { pwm: 0, .. }
+        ));
+        controller.last_temp_update = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(TEMP_STALE_TIMEOUT_S + 1))
+            .expect("fixture clock must support a 31-second sample age");
+        assert!(matches!(controller.tick(&[85.0], 0), ThermalAction::SetFanPwm(0)));
+        assert_eq!(controller.state(), ThermalState::HotThrottle);
+
+        controller.last_temp_update = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(TEMP_STALE_TIMEOUT_S + 1))
+            .expect("fixture clock must support a 31-second sample age");
+        let action = controller.tick(&[88.0], 0);
+        assert!(matches!(action, ThermalAction::EmergencyShutdown));
+        assert!(action.requires_power_cut());
+        assert_eq!(controller.state(), ThermalState::DangerousShutdown);
+        assert_eq!(controller.current_pwm(), 0);
+    }
+
+    #[test]
     fn startup_missing_temps_force_max_fan_instead_of_shutdown() {
         let mut controller = ThermalController::new(test_profile());
 
@@ -1345,6 +1835,13 @@ mod tests {
         controller.set_tach_available(true);
         assert!(controller.tach_available);
         assert_eq!(controller.fan_tach_safety.consecutive_below_minimum, 0);
+
+        controller.tick(&[65.0], 1600);
+        controller.set_tach_available(false);
+        for _ in 0..4 {
+            assert!(!controller.tick_with_unmeasured_fallback(&[74.0], 0, false).requires_power_cut());
+        }
+        assert_eq!(controller.hot_missing_tach_ticks, 0);
     }
 
     #[test]
@@ -2750,5 +3247,106 @@ mod tests {
             }
         }
         assert!(controller.current_pwm() <= 30);
+    }
+
+    #[test]
+    fn proactive_fan_pre_ramps_on_rising_temp_and_damps_cooldown_within_home_cap() {
+        let mut policy = ProactiveFanPolicy::new();
+        // Establish baseline within 6°C of hot cap (65°C).
+        let p0 = policy.compute_pwm(15, 15, 60.0, 65.0, 10, 30);
+        assert_eq!(p0, 15);
+        // dt = +0.5°C (> 0.25°C/tick) within 6°C of cap triggers pre-ramp.
+        let p1 = policy.compute_pwm(p0, 15, 60.5, 65.0, 10, 30);
+        assert!(p1 > 15 && p1 <= 30, "expected pre-ramp above 15 within home cap, got {p1}");
+        // Proportional boost across cap..cap+3°C reaches home cap (30), never 100.
+        let p_boost = policy.compute_pwm(p1, 18, 66.5, 65.0, 10, 30);
+        assert!(p_boost > p1 && p_boost <= 30, "expected proportional boost, got {p_boost}");
+        let p_cap = policy.compute_pwm(p_boost, 18, 68.0, 65.0, 10, 30);
+        assert_eq!(p_cap, 30);
+        // Cool-down damping drops by at most 3%/tick toward floor.
+        let p_cool = policy.compute_pwm(30, 10, 50.0, 65.0, 10, 30);
+        assert_eq!(p_cool, 27);
+    }
+
+    #[test]
+    fn manual_fan_breach_override_holds_cap_and_restores_exact_pre_full_duty() {
+        let mut policy = ProactiveFanPolicy::new();
+        policy.set_manual_duty(18);
+        assert_eq!(policy.compute_pwm(10, 10, 55.0, 65.0, 10, 30), 18);
+        assert!(!policy.is_hold_full());
+
+        // Breach at cap (65°C) engages hold_full, saves exact pre_full_duty (18),
+        // and commands home-capped safety PWM (30).
+        let breach = policy.compute_pwm(18, 12, 65.2, 65.0, 10, 30);
+        assert_eq!(breach, 30);
+        assert!(policy.is_hold_full());
+        assert_eq!(policy.pre_full_duty(), Some(18));
+
+        // Still above cap - 5°C (60°C): keep hold_full.
+        assert_eq!(policy.compute_pwm(30, 12, 61.0, 65.0, 10, 30), 30);
+        assert!(policy.is_hold_full());
+
+        // Cooled to <= cap - 5°C (60.0°C): release and restore exact 18.
+        let restored = policy.compute_pwm(30, 12, 60.0, 65.0, 10, 30);
+        assert_eq!(restored, 18);
+        assert!(!policy.is_hold_full());
+        assert_eq!(policy.pre_full_duty(), None);
+    }
+
+    #[test]
+    fn cold_start_warmup_clamps_below_5c_to_125mhz_and_releases_above() {
+        assert_eq!(
+            evaluate_cold_start_warmup(&[2.5, 4.9], 450),
+            ColdStartWarmupDecision::WarmupClamped {
+                effective_freq_mhz: 125,
+                coldest_temp_c: 2.5,
+            }
+        );
+        assert_eq!(
+            evaluate_cold_start_warmup(&[3.0], 100),
+            ColdStartWarmupDecision::WarmupClamped {
+                effective_freq_mhz: 100,
+                coldest_temp_c: 3.0,
+            }
+        );
+        assert_eq!(
+            evaluate_cold_start_warmup(&[5.0, 12.0], 450),
+            ColdStartWarmupDecision::Ready {
+                effective_freq_mhz: 450,
+            }
+        );
+    }
+
+    #[test]
+    fn thermal_controller_proactive_manual_and_cold_start_wrappers_preserve_home_cap() {
+        let mut controller = ThermalController::new(ThermalProfile::home_quiet());
+        assert!(!controller.proactive_fan_policy().is_hold_full());
+        controller.proactive_fan_policy_mut().set_manual_duty(18);
+        assert_eq!(controller.proactive_fan_policy().manual_duty(), Some(18));
+
+        controller.set_manual_fan_duty(18);
+        match controller.tick_proactive(&[55.0], 1200) {
+            ThermalAction::SetFanPwm(pwm) => assert_eq!(pwm, 18),
+            other => panic!("expected SetFanPwm(18), got {other:?}"),
+        }
+        // Breach above Home hot threshold (65°C) engages hold_full while obeying Home PWM-30 cap.
+        match controller.tick_proactive(&[66.0], 1200) {
+            ThermalAction::SetFanPwm(pwm) | ThermalAction::ThrottleAndFan { pwm, .. } => {
+                assert_eq!(pwm, 30, "Home PWM-30 ceiling must never be exceeded");
+            }
+            other => panic!("expected capped fan action under hot breach, got {other:?}"),
+        }
+        assert!(controller.proactive_fan_policy().is_hold_full());
+
+        controller.clear_manual_fan_duty();
+        assert_eq!(controller.proactive_fan_policy().manual_duty(), None);
+
+        assert_eq!(
+            ThermalController::evaluate_cold_start_warmup(&[2.5, 4.9], 450),
+            ColdStartWarmupDecision::WarmupClamped {
+                effective_freq_mhz: 125,
+                coldest_temp_c: 2.5,
+            }
+        );
     }
 }

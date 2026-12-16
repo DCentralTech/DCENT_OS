@@ -1,0 +1,20 @@
+[general]
+hostname = "dcentos-bcb100-diagnostic"
+log_level = "info"
+
+[mining]
+enabled = false
+
+[pool]
+url = ""
+
+[api]
+http_bind = "127.0.0.1"
+http_port = 8080
+cgminer_bind_lan = false
+
+[watchdog]
+enabled = false
+
+[donation]
+enabled = false

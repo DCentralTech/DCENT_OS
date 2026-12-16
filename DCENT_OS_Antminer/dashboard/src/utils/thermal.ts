@@ -3,8 +3,12 @@
 // 1 Watt = 3.412142 BTU/h — the ONE canonical BTU/h-per-watt constant per the
 // Terminology Lexicon (TERM-3 §3.3). Pinned to full precision so the constant
 // is identical across both firmwares and across every OS file that converts
-// watts→BTU (modelProfiles.ts BTU_PER_WATT mirrors this value).
+// watts to BTU/h.
 const WATTS_TO_BTU = 3.412142;
+
+export function wattsToKw(watts: number): number {
+  return watts / 1000;
+}
 
 export function wattsToBtu(watts: number): number {
   return Math.round(watts * WATTS_TO_BTU);

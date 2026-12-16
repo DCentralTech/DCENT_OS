@@ -181,20 +181,19 @@ export function NotificationSettings() {
   const [testResult, setTestResult] = useState<'ok' | 'fail' | null>(null);
 
   const syncWebhookToLocalStorage = useCallback((config: WebhookConfig) => {
-    setLocalConfig(prev => {
-      const next = {
-        ...prev,
-        channels: {
-          ...prev.channels,
-          webhook: {
-            enabled: config.enabled,
-            webhookUrl: config.url,
-          },
+    const current = loadNotificationStorage();
+    const next: NotificationStorage = {
+      ...current,
+      channels: {
+        ...current.channels,
+        webhook: {
+          enabled: config.enabled,
+          webhookUrl: config.url,
         },
-      };
-      saveNotificationStorage(next);
-      return next;
-    });
+      },
+    };
+    saveNotificationStorage(next);
+    setLocalConfig(next);
   }, []);
 
   useEffect(() => {

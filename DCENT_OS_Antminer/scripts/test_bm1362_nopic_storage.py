@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exact A126/Plus120 storage and startup regressions, using inert devices."""
+import errno
 import importlib.util
 import json
 import os
@@ -72,6 +73,83 @@ class ExistingStorage(baseline.ExistingStorage):
                     baseline, "Fixture", lambda root: Fixture(root, target)):
                 baseline.StartupScripts.test_early_invokes_actual_s37_policy_cut_fan_and_reset_control_flow(self)
 
+    def test_recovers_each_remount_of_a_bind_created_by_this_startup(self):
+        for target in TARGETS:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                f = Fixture(Path(temporary), target)
+                remaining = {"/data", "/etc/dropbear"}
+
+                def interrupted(argv):
+                    f.run(argv)
+                    if argv[2:3] == ["remount,bind,rw,nosuid,nodev,noexec"] and argv[-1] in remaining:
+                        remaining.remove(argv[-1])
+                        raise subprocess.CalledProcessError(1, argv)
+
+                f.owner.runner = interrupted
+                f.owner.start_storage()
+                f.owner.check()
+                self.assertEqual(remaining, set())
+                self.assertEqual([call[-1] for call in f.calls if call[:2] == ["/bin/mount", "--bind"]],
+                                 ["/data", "/etc/dropbear"])
+                self.assertEqual([call[-1] for call in f.calls if call[:2] == ["/bin/mount", "-o"]],
+                                 ["/data", "/data", "/etc/dropbear", "/etc/dropbear"])
+
+    def test_bind_recovery_requires_unchanged_mount_identity_before_and_after_retry(self):
+        for substitution in ("before", "during"):
+            with self.subTest(substitution=substitution), tempfile.TemporaryDirectory() as temporary:
+                f = Fixture(Path(temporary), "am3-s19jproa")
+                attempts = []
+
+                def interrupted(argv):
+                    f.run(argv)
+                    if argv[:2] != ["/bin/mount", "-o"] or argv[-1] != "/etc/dropbear":
+                        return
+                    attempts.append(argv)
+                    if len(attempts) == (1 if substitution == "before" else 2):
+                        _, _, row = f.mounts[-1].partition(" ")
+                        f.mounts[-1] = "82 " + row
+                        f.flush_mounts()
+                    if len(attempts) == 1:
+                        raise subprocess.CalledProcessError(1, argv)
+
+                f.owner.runner = interrupted
+                with self.assertRaisesRegex(storage.Refused, "bind mount ownership changed " + substitution):
+                    f.owner.start_storage()
+                self.assertEqual(len(attempts), 1 if substitution == "before" else 2)
+                self.assertEqual(f.owner.at("/etc/dropbear")[0]["id"], "82")
+                self.assertFalse(f.path(storage.READY).exists())
+
+    def test_readiness_is_published_only_after_complete_current_proof(self):
+        real_dump = json.dump
+        for case in ("short_write", "boot_changed", "foreign_marker"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                f = Fixture(Path(temporary), "am3-s19jproa")
+
+                def write(proof, output, **options):
+                    if case == "short_write":
+                        output.write("{\n")
+                        output.flush()
+                        raise OSError(errno.ENOSPC, "injected readiness ENOSPC")
+                    real_dump(proof, output, **options)
+                    if case == "boot_changed":
+                        f.write("/proc/sys/kernel/random/boot_id", "new-boot")
+                    elif case == "foreign_marker":
+                        f.write(storage.READY, "existing owner\n")
+
+                with patch.object(storage.json, "dump", side_effect=write):
+                    with self.assertRaises((OSError, storage.Refused)) as failure:
+                        f.owner.start_storage()
+                if case == "foreign_marker":
+                    self.assertIsInstance(failure.exception, FileExistsError)
+                    self.assertEqual(f.path(storage.READY).read_text(), "existing owner\n")
+                else:
+                    self.assertFalse(f.path(storage.READY).exists())
+                    if case == "short_write":
+                        self.assertEqual(failure.exception.errno, errno.ENOSPC)
+                    else:
+                        self.assertIn("mount namespace changed", str(failure.exception))
+                self.assertEqual(list(f.path("/run/dcentos").glob(".nopic-bm1362-storage-*")), [])
+
 
 class StartupScripts(unittest.TestCase):
     def test_both_profiles_refuse_legacy_post_install_before_loading_helpers(self):
@@ -135,9 +213,16 @@ class StartupScripts(unittest.TestCase):
                 identity.mkdir(parents=True)
                 (identity / "board_target").write_text(target)
                 (root / "refuse.py").write_text("raise SystemExit(21)\n")
+                # 6b783d5a8 added the mutation-policy authority gate ahead of the
+                # storage gate; satisfy it so this test keeps proving the ORIGINAL
+                # contract: storage readiness refuses start before any /run work.
+                (root / "mutation-policy.sh").write_text(
+                    "dcent_mutation_policy_has() { return 0; }\n"
+                )
                 script = source.replace("/etc/", str(root / "etc") + "/")
                 script = script.replace("/run/", str(root / "run") + "/")
                 script = script.replace("/usr/libexec/dcentos/bm1362-nopic-storage.py", str(root / "refuse.py"))
+                script = script.replace("/usr/libexec/dcentos/mutation-policy.sh", str(root / "mutation-policy.sh"))
                 result = subprocess.run(["/bin/sh", "-c", script, "S82dcentrald", "start"],
                                         text=True, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 1)

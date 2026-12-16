@@ -54,16 +54,82 @@ for f in "$IMG/uboot/swap_fn_u-boot-spl.bin" "$IMG/uboot/fn_ug_u-boot.bin" \
 done
 
 case "$MODEL" in
-    nano3s) DTB_CANDS="k230-nano3s.dtb k230-evb.dtb" ;;
-    nano3)  DTB_CANDS="k230-nano3.dtb k230-nano3s.dtb k230-evb.dtb" ;;
+    nano3s) DTB_CANDS="k230-nano3s.dtb" ;;
+    nano3)  DTB_CANDS="k230-nano3.dtb" ;;
     *) echo "assemble: unknown model '$MODEL' (nano3s|nano3)" >&2; exit 1 ;;
 esac
 DTB=""
 for cand in $DTB_CANDS; do
     [ -f "$IMG/$cand" ] && DTB="$IMG/$cand" && break
 done
-[ -n "$DTB" ] || { echo "assemble: no known .dtb in $IMG" >&2; exit 1; }
+[ -n "$DTB" ] || { echo "assemble: missing required board DTB ($DTB_CANDS) in $IMG (refusing k230-evb.dtb fallback)" >&2; exit 1; }
 echo "assemble: model=$MODEL dtb=$(basename "$DTB")"
+
+# Fail closed on Nano 3S DTB & U-Boot env invariants before packaging a kdimg:
+#   - exact board DTB (never k230-evb.dtb)
+#   - 112 MiB K230D memory@0 window (0x200000 + 0x6e00000)
+#   - serial3 alias + enabled UART3 chain bus (serial@91403000)
+#   - enabled USB0 peripheral controller
+#   - SPI-NAND uboot-env@500000 size >= 0x20000 (128 KiB PEB) + rootfs + data@c800000
+#   - buildroot/dcent-nano3s.env carries bootargs= with ubi.mtd=rootfs
+if [ "$MODEL" = nano3s ]; then
+    FDTGET="$(command -v fdtget || true)"
+    if [ -z "$FDTGET" ]; then
+        FDTGET="$SDK_DIR/output/$CONF/host/bin/fdtget"
+    fi
+    [ -x "$FDTGET" ] || {
+        echo "assemble: missing fdtget (install device-tree-compiler)" >&2
+        exit 1
+    }
+    [ "$(basename "$DTB")" = "k230-nano3s.dtb" ] || {
+        echo "assemble: Nano 3S refuses non-board DTB: $(basename "$DTB")" >&2
+        exit 1
+    }
+    MEMORY_REG="$($FDTGET -t x "$DTB" /memory@0 reg)"
+    [ "$MEMORY_REG" = "0 200000 0 6e00000" ] || {
+        echo "assemble: bad Nano 3S /memory@0 reg (want 112 MiB window '0 200000 0 6e00000'): $MEMORY_REG" >&2
+        exit 1
+    }
+    SERIAL3_NODE="$($FDTGET -t s "$DTB" /aliases serial3)"
+    [ -n "$SERIAL3_NODE" ] || {
+        echo "assemble: Nano 3S DTB lacks /aliases/serial3" >&2
+        exit 1
+    }
+    UART3_STATUS="$($FDTGET -t s "$DTB" "$SERIAL3_NODE" status)"
+    [ "$UART3_STATUS" = "okay" ] || {
+        echo "assemble: Nano 3S chain UART ($SERIAL3_NODE) is not status=okay: $UART3_STATUS" >&2
+        exit 1
+    }
+    USB0_STATUS="$($FDTGET -t s "$DTB" /soc/usb@91500000 status)"
+    [ "$USB0_STATUS" = "okay" ] || {
+        echo "assemble: Nano 3S USB0 is not status=okay: $USB0_STATUS" >&2
+        exit 1
+    }
+    UBOOT_ENV_REG="$($FDTGET -t x "$DTB" \
+        /soc/spi@91584000/spi-nand@0/partitions/uboot-env@500000 reg)"
+    UBOOT_ENV_SIZE_HEX="$(printf '%s\n' "$UBOOT_ENV_REG" | awk '{print $2}')"
+    UBOOT_ENV_SIZE_DEC=$(( 16#${UBOOT_ENV_SIZE_HEX:-0} ))
+    [ "$UBOOT_ENV_SIZE_DEC" -ge $(( 16#20000 )) ] || {
+        echo "assemble: Nano 3S uboot-env@500000 size 0x${UBOOT_ENV_SIZE_HEX:-0} < 0x20000 (128 KiB PEB)" >&2
+        exit 1
+    }
+    ROOTFS_LABEL="$($FDTGET -t s "$DTB" \
+        /soc/spi@91584000/spi-nand@0/partitions/rootfs@1200000 label)"
+    [ "$ROOTFS_LABEL" = "rootfs" ] || {
+        echo "assemble: bad Nano 3S rootfs label: $ROOTFS_LABEL" >&2
+        exit 1
+    }
+    DATA_LABEL="$($FDTGET -t s "$DTB" \
+        /soc/spi@91584000/spi-nand@0/partitions/data@c800000 label)"
+    [ "$DATA_LABEL" = "data" ] || {
+        echo "assemble: bad Nano 3S data@c800000 label: $DATA_LABEL" >&2
+        exit 1
+    }
+    grep -q '^bootargs=.*ubi\.mtd=rootfs' "$DCENT_DIR/buildroot/dcent-nano3s.env" || {
+        echo "assemble: buildroot/dcent-nano3s.env lacks bootargs= with ubi.mtd=rootfs" >&2
+        exit 1
+    }
+fi
 
 # Fail closed on the two Nano 3 DT properties whose absence made the V2-V5
 # images unbootable under the factory chain: the exact 128 MiB memory window

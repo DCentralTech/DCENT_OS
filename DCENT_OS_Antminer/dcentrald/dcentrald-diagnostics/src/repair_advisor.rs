@@ -1,11 +1,6 @@
 //! Repair recommendation engine — physical fault localization from a ChipMap.
 //!
-//! This turns the [`ChipMap`](crate::chip_health::ChipMap) from *a picture* into
-//! *a diagnosis*. Every competitor firmware (BraiinsOS / LuxOS / VNish) reports
-//! per-chip health as a colored grid and stops there; a D-Central repair tech
-//! then spends the first ~30 minutes of every intake translating that grid into
-//! "which component is the fault" by hand. This module encodes that bench
-//! knowledge as deterministic, pure rules so the firmware does the first pass.
+//! Convert the per-chip health map into an inferred fault location using deterministic intake rules.
 //!
 //! # Honesty / evidence grade
 //!

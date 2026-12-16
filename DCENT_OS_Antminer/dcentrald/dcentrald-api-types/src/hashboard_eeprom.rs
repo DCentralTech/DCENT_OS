@@ -325,12 +325,8 @@ const DEPLOYED_SKU_IDENTITY_POLICY: &[(DeployedSkuMatch, AsicProtocolIdentity)] 
         DeployedSkuMatch::Exact("BHB68603"),
         AsicProtocolIdentity::Bm1368,
     ),
-    // NOTE: `BHB68603-` cannot currently arrive via
-    // `observed_protocol_from_deployed_page` — `deployed_eeprom::is_plausible_board_name`
-    // rejects the `-` via its ASCII-alphanumeric filter. The row serves direct
-    // `board_name` callers and pre-stages that decoder fix (a narrow trailing-hyphen
-    // exemption, deliberately deferred to its own verified change so the wrong-key
-    // entropy guard can be re-proven).
+    // The catalog recognizes BHB68603- for named diagnostics. Page-derived
+    // protocol admission still requires a captured page for that exact SKU.
     (
         DeployedSkuMatch::Exact("BHB68603-"),
         AsicProtocolIdentity::Bm1368,
@@ -473,7 +469,8 @@ pub fn corroborate_marking(
 /// [`observed_protocol_for_deployed_board_name`], then — because only THIS entry point
 /// has the page and not merely the name — [`corroborate_marking`] as a third,
 /// page-intrinsic requirement. Returns `None` on any decode failure, on a
-/// unvalidated SKU, and on any marking disagreement. Pure, no HAL/IO;
+/// unvalidated SKU, and on any marking disagreement. Dashed catalog names
+/// are decoded for diagnostics pending exact deployed-page evidence. Pure, no HAL/IO;
 /// authorizes nothing on its own — a caller still pairs this `observed` with the
 /// declared BoardDesc and applies the experimental opt-in via
 /// [`admit_native_experimental`].
@@ -483,6 +480,9 @@ pub fn corroborate_marking(
 /// therefore cannot check it. Callers that hold bytes must use this function.
 pub fn observed_protocol_from_deployed_page(raw: &[u8]) -> Option<AsicProtocolIdentity> {
     let identity = crate::deployed_eeprom::decode_deployed_eeprom(raw).ok()?;
+    if identity.board_name.ends_with('-') {
+        return None;
+    }
     let observed = observed_protocol_for_deployed_board_name(&identity.board_name)?;
     match corroborate_marking(observed, identity.chip_marking_family_letter()) {
         MarkingCorroboration::Agrees => Some(observed),
@@ -529,13 +529,14 @@ pub fn decode_nbp1901_factory_page(raw: &[u8]) -> Result<ZhijuInformationBlock, 
 /// §3.7 rows; sources pinned in `dcentrald_common::s19_bm1398_runtime`).
 /// `NBP1901-38` is the pre-existing 38-domain alias of the September 2
 /// runtime.
-pub const BM1398_NATIVE_STOCK_BOARD_NAMES: [&str; 6] = [
+pub const BM1398_NATIVE_STOCK_BOARD_NAMES: [&str; 7] = [
     "NBP1901",
     "NBP1901-38",
     "NBS1902",
     "NBT1903",
     "BHB28611",
     "BHB28701",
+    "BHB28501",
 ];
 
 /// Facts read from the EEPROM, independent of the image-selected profile.

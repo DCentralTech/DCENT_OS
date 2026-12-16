@@ -8,7 +8,7 @@
 # `zynq-am2-bm1397` can point at /usr/sbin/revert_to_stock_s17.sh on
 # the running miner.
 #
-# 2026-08-27 Antminer 17-Series Complete Unlock Armada (agent B2): family
+# 2026-08-27 Antminer 17-Series Complete Unlock Armada: family
 # extension. DCENT_S17_REVERT_MODEL selects the chassis being reverted:
 #   s17 (default) | s17plus | t17 | t17plus
 # The exact-target check is per-model (a T17+ board_target with model=s17 is

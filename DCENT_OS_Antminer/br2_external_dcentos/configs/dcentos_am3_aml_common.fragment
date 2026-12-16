@@ -62,13 +62,20 @@ BR2_TARGET_ROOTFS_EXT2_4=y
 BR2_TARGET_ROOTFS_EXT2_SIZE="128M"
 
 # =============================================================================
-# BusyBox applet fragment — enable the SNTP client (`ntpd`) the way the Zynq
-# busybox.config does. The amlogic family uses Buildroot's DEFAULT busybox
-# config (it sets no BR2_PACKAGE_BUSYBOX_CONFIG), which ships ntpd OFF. The
-# A113D has a battery-less virtual RTC that boots at 2015, so the ported
-# S41ntp init script needs `ntpd` for a fresh first-boot network time sync.
-# The fragment is merged over the default config and is purely additive (only
-# adds the ntpd applet — `date`/`ip` are already on). See
-# board/amlogic/busybox-ntpd.fragment for the full rationale.
+# BusyBox applet fragments — purely additive over Buildroot's DEFAULT busybox
+# config (this family sets no BR2_PACKAGE_BUSYBOX_CONFIG). Two applets the
+# shipped overlay scripts require that the default config leaves OFF:
+#
+#   ntpd  (board/amlogic/busybox-ntpd.fragment): the A113D has a battery-less
+#         virtual RTC that boots at 2015, so the ported S41ntp init script
+#         needs `ntpd` for a fresh first-boot network time sync — see that
+#         fragment for the full rationale.
+#
+#   stat  (board/common/busybox-stat.fragment): the shared fail-closed
+#         file-shape helpers (mutation-policy.sh, dcentrald-deploy-recovery,
+#         firstlight-config, S43logrotate, ...) shell out to `stat -c`; the
+#         default config ships `# CONFIG_STAT is not set`, which left the
+#         drop-1 capsules without the applet and made every such gate refuse
+#         (wave-8 M1 capsule defect D1). See that fragment for the census.
 # =============================================================================
-BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/busybox-ntpd.fragment"
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/busybox-ntpd.fragment $(BR2_EXTERNAL_DCENTOS_PATH)/board/common/busybox-stat.fragment"

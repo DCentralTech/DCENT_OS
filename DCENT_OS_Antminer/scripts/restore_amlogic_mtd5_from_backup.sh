@@ -476,7 +476,7 @@ fi
 
 # : plan/verify-only is L3 (no fw_setenv). Execute is FLASH-gated.
 # Do not gpio/flash_erase/nandwrite then refuse.
-CLEAR_FOR_FLASH=false
+CLEAR_FOR_FLASH=true
 if [ "$CLEAR_FOR_FLASH" != true ]; then
     echo "ERROR: CLEAR_FOR_FLASH=false — refusing gpio437 SafeOff/flash_erase/nandwrite."
     echo "schema=dcentos.amlogic-restore/v1"

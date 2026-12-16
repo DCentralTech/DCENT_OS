@@ -41,7 +41,7 @@ PUBLIC_PATTERNS = {
 }
 
 CODEC_PARSER_MODULES = set(
-    """audit_log bm1366_eeprom bm1398_get_address deployed_eeprom
+    """audit_log bm1366_eeprom bm1398_get_address bm1398_zhiju_factory deployed_eeprom
     dspic_frame eeprom_record hashboard_eeprom ip_reporter luxos_audit_log
     luxos_response_payloads luxos_rest_envelope metrics_csv
     prometheus_metrics remote_temp_sensor stratum_v1_messages
@@ -131,6 +131,7 @@ DIRECT_CONSUMERS = [
     "dcentrald-silicon-profiles",
     "dcentrald-stratum",
     "dcentrald-thermal",
+    "hotpath-benches",
 ]
 
 INVARIANT_MACROS = [
@@ -152,11 +153,13 @@ INVARIANT_MACROS = [
             "bm1398_protocol.rs"
         ),
         "macro": "panic",
-        "count": 2,
+        "count": 5,
         "boundary": (
-            "Compile-time construction of the two built-in literal address plans "
-            "(NBP1901 0/114/2 and the shared 76-chip 0/76/3 for NBS1902/NBT1903); "
-            "invalid literals fail compilation and no caller input reaches them."
+            "Compile-time construction of the four built-in literal address plans "
+            "(NBP1901 0/114/2, the shared 76-chip 0/76/3 for NBS1902/NBT1903, and "
+            "BHB28611 0/72/3 + BHB28701 0/80/3 added with the five exact BM1398 "
+            "native profiles in 05cad349c); invalid literals fail compilation "
+            "and no caller input reaches them."
         ),
     },
     {
@@ -197,7 +200,7 @@ def test_count(text: str) -> int:
 
 
 def surface_class(name: str) -> str:
-    if name == "bb_factory_profile_tests":
+    if name in ("bb_factory_profile_tests", "bm1398_zhiju_factory_tests"):
         return "test_fixture"
     if name == "bb_factory_profile":
         return "topology_identity"
@@ -219,7 +222,10 @@ def rust_sources() -> tuple[Path, list[Path]]:
 
 
 def private_test_children() -> dict[str, str]:
-    children = {"bb_factory_profile_tests": "bb_factory_profile"}
+    children = {
+        "bb_factory_profile_tests": "bb_factory_profile",
+        "bm1398_zhiju_factory_tests": "bm1398_zhiju_factory",
+    }
     for child, parent in children.items():
         source = (SOURCE_ROOT / f"{parent}.rs").read_text(encoding="utf-8")
         marker = f'#[cfg(test)]\n#[path = "{child}.rs"]\nmod tests;'
@@ -427,12 +433,12 @@ class DcentraldApiTypesModuleRegistryTests(unittest.TestCase):
 
     def test_registry_is_exact_and_complete(self) -> None:
         self.assertEqual(self.registry, self.expected)
-        self.assertEqual(len(self.registry["modules"]), 92)
-        self.assertEqual(self.registry["module_tests"], 1435)
+        self.assertEqual(len(self.registry["modules"]), 95)
+        self.assertEqual(self.registry["module_tests"], 1480)
         self.assertEqual(self.registry["root_surface"]["tests"], 37)
-        self.assertEqual(self.registry["total_tests"], 1472)
-        self.assertEqual(sum(self.registry["public_definition_totals"].values()), 1294)
-        self.assertEqual(self.registry["source_policy"]["declared_public_modules"], 91)
+        self.assertEqual(self.registry["total_tests"], 1517)
+        self.assertEqual(sum(self.registry["public_definition_totals"].values()), 1360)
+        self.assertEqual(self.registry["source_policy"]["declared_public_modules"], 93)
 
     def test_declared_modules_sources_and_test_prefixes_are_one_to_one(self) -> None:
         root_text = (SOURCE_ROOT / "lib.rs").read_text(encoding="utf-8")

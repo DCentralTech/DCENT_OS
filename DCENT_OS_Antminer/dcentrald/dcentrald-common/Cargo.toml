@@ -13,19 +13,26 @@ default = []
 recovery-tool = ["lab"]
 
 # This crate is intentionally HAL-free, network-free, subprocess-free, and
-# async-runtime-free, in the same spirit as `dcentrald-api-types`. Four audited
-# modules own its narrow filesystem boundary: atomic publication, mutation and
-# thermal-lockout journals, and the S19k Bench-GO marker. It must compile
-# cleanly on Windows host for fast unit-test cycles.
+# async-runtime-free, in the same spirit as `dcentrald-api-types`. Filesystem
+# access is limited to atomic publication, mutation and thermal-lockout
+# journals, and local S19k and BM1396 marker checks. It must compile cleanly on
+# Windows host for fast unit-test cycles.
 
 [dependencies]
 # Cross-firmware, host-safe hardware enablement contract. This is a local
 # schema dependency (no HAL, OS, async runtime, or hardware I/O).
 dcent-schema = { path = "../../../shared/dcent-schema" }
 sha2 = { workspace = true }
+# Design-stage S17 SD-trial module error enum only (k230_install pattern).
+thiserror = { workspace = true }
 
 # No regex dependency. Wallet-mask scanners stay hand-rolled to avoid pulling
 # in ~500KB of compiled regex machinery for ~7 character-class checks.
+
+# Linux ABI constants only: O_NOFOLLOW differs on ARM32 and x86_64.
+# No HAL/device access, syscall wrapper or runtime service is added here.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 proptest = { workspace = true }

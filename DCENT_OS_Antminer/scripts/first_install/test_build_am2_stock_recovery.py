@@ -12,7 +12,7 @@ SCRIPT = Path(__file__).with_name("build_am2_stock_recovery.py")
 SPEC = importlib.util.spec_from_file_location("i01_stock_recovery_builder", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-ARCHIVE = SCRIPT.parents[4] / ""
+ARCHIVE = SCRIPT.parents[4] / "vendor-inputs/firmware-archive/braiins-26.08.1/braiins-os_zynq-bm3-am2_ssh_2026-08-20-0-33fea20e-26.08.1-plus.tar.gz"
 
 
 @pytest.mark.skipif(not ARCHIVE.is_file(), reason="held stock8 donor archive is unavailable")

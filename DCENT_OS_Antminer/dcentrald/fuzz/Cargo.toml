@@ -8,10 +8,32 @@ edition = "2021"
 cargo-fuzz = true
 
 [dependencies]
+dcent-avalon-proto = { path = "../../../dcent-avalon-proto", features = ["k230-capsule"] }
 dcentrald-api = { path = "../dcentrald-api", features = ["fuzzing"] }
 dcentrald-common = { path = "../dcentrald-common" }
 dcentrald-stratum = { path = "../dcentrald-stratum" }
 libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "board_target_classifier"
+path = "fuzz_targets/board_target_classifier.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "k230_aup_package"
+path = "fuzz_targets/k230_aup_package.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s19k_bmu_container"
+path = "fuzz_targets/s19k_bmu_container.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "dspic_reply_decoder"

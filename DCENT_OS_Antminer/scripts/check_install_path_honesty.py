@@ -173,10 +173,15 @@ def main() -> int:
             failures.append(f"CE410 checklist missing required phrase: {phrase!r}")
 
     install_readme = read(INSTALL_DOCS / "README.md")
-    if "Preferred methods" not in install_readme and "Preferred methods (priority order)" not in install_readme:
-        failures.append("INSTALL/README.md must list preferred methods (SD then Toolbox)")
-    if "keep card" not in install_readme.lower() and "Keep the card" not in install_readme:
-        failures.append("INSTALL/README.md must state S9 SD keep-card / boot-only posture")
+    # Rewritten by 4499126d9 (beta install-help bundling): the priority table is
+    # gone; the surviving README invariants are the Toolbox-first preview flow,
+    # the exact-model package rule, and the SD card-trial posture.
+    if "Pick your family" not in install_readme:
+        failures.append("INSTALL/README.md must route installs through the per-family exact-model docs")
+    if "Discovery of a device is not an install method" not in install_readme:
+        failures.append("INSTALL/README.md must state discovery is not an install method")
+    if "SD trials run from the card" not in install_readme:
+        failures.append("INSTALL/README.md must state the SD card-trial / boot-only posture")
     # Must not claim AM2 SD production Supported/NAND, and must not stale-claim
     # "Blocked by Missing Signed Artifact" after host complete+signed package exists.
     if re.search(r"AM2 SD.*Blocked by Missing Signed Artifact", install_readme, re.I):
@@ -192,22 +197,28 @@ def main() -> int:
         failures.append("INSTALL/README.md appears to claim S19j Pro SD install works")
 
     s19j = read(INSTALL_DOCS / "S19J_PRO_XILINX.md")
+    # Rewritten by 4499126d9: the guarded-self-update vs vendor-source
+    # first-install distinction is now carried by the section split plus the
+    # refusal posture language below.
     for phrase in (
-        "Toolbox self-update",
-        "DCENT_OS-to-DCENT_OS",
-        "Vendor-source first install",
-        "Evidence gap",
-        "no persistent write",
+        "DCENT_OS self-update",
+        "does not provide the boot files",
+        "leave the existing firmware installed",
     ):
         if phrase not in s19j:
             failures.append(
                 "INSTALL/S19J_PRO_XILINX.md must distinguish guarded self-update "
                 f"from vendor-source first-install refusal: missing {phrase!r}"
             )
-    if "Experimental" not in s19j and "cold-boot" not in s19j.lower():
-        failures.append("INSTALL/S19J_PRO_XILINX.md must classify AM2 SD as Experimental or cold-boot residual")
-    if "upload_accepted" not in s19j:
-        failures.append("INSTALL/S19J_PRO_XILINX.md must document TARGET_SYSUPGRADE upload_accepted honesty")
+    if "accepted upload" not in s19j:
+        failures.append("INSTALL/S19J_PRO_XILINX.md must document accepted-upload-is-not-boot honesty")
+    # AM2 SD moved to AM2_NATIVE.md in the same rewrite; the cold-boot honesty
+    # residual must survive there.
+    am2_native = read(INSTALL_DOCS / "AM2_NATIVE.md")
+    if "does not install DCENT_OS into NAND" not in am2_native:
+        failures.append("INSTALL/AM2_NATIVE.md must keep SD trials card-resident (not a NAND install)")
+    if "cold boot" not in am2_native:
+        failures.append("INSTALL/AM2_NATIVE.md must state a signed card write does not establish a cold boot")
 
     # Verdict must not stale-claim missing signed AM2 SD package (line-scoped).
     verdict = WAVE / "INSTALL_READINESS_VERDICT.md"
@@ -242,7 +253,7 @@ def main() -> int:
 
     s9 = read(INSTALL_DOCS / "S9_XILINX.md")
     if "not NAND" not in s9 and "not “SD install to NAND”" not in s9 and "not \"SD install to NAND\"" not in s9:
-        if "does not write NAND" not in s9 and "SD-boot only" not in s9:
+        if "does not write NAND" not in s9 and "SD-boot only" not in s9 and "do not install into NAND" not in s9:
             failures.append("INSTALL/S9_XILINX.md must keep SD-boot ≠ NAND install language")
 
     arch = read(DCENTOS_DOCS / "PUBLIC_INSTALL_ARCHITECTURE.md")

@@ -41,6 +41,29 @@
 //! `ghs_per_mhz` is MH/s-per-MHz (Scrypt), so the SHA-256 identity is not
 //! dimensionally applicable. They are allowlisted explicitly (not silently
 //! skipped) so that a change to either still trips the gate.
+//!
+//! **BM1362 GRADUATED 2026-10-12** (lane `prod-ready/bm1362-cores-20261012`):
+//! its allowlist entry was REMOVED (the list shrinks) — the rank-24
+//! corrected 514 is now the DECLARED `nonce_attribution_cores`, promoted by
+//! first-party stock `topol.conf` `asic_small_core_num: 514` (S19j/S19j Pro
+//! zynq images, sha256 `61a6404b…`; E15 stock-topol crosscheck §3). The row
+//! now passes the 10% bar (0.550×1000 = 550 vs 514 → 7.0%).
+//!
+//! **BM1370 GRADUATED 2026-10-12** (lane `prod-ready/bm1370-ladder-20261012`):
+//! the rank-24 corrected 2040 became the DECLARED
+//! `nonce_attribution_cores`, promoted by first-party stock `topol.conf`
+//! `asic_small_core_num: 2040` (S21-XP-Hydro Zynq image, sha256
+//! `d765e8ef…`; E15 nonce doc P8 — machines H6HB70601/02, H6HB70501,
+//! H1HB70601; U3S21EXPH `.bmu` decode frontier §9.2 corroborates; our own
+//! live ESP tree + ePIC already agreed). `cores_per_chip` re-derived
+//! 1280 → 128 (`asic_core_num`). Its allowlist entry was then REMOVED
+//! (the list shrinks again) by the 2026-10-12 catalog-sweep lane
+//! (`prod-ready/catalog-sweep-20261012`): `ghs_per_mhz` was re-derived
+//! 2.286 → **2.04** from the same stock census (2040/1000) with three
+//! held-stock cross-checks each within 2.5% (S21-XP-Hydro internal power
+//! budget 2.009; S21 XP Hyd nameplate@495 MHz 1.991; U3S21EXPH 450 MHz
+//! ↔ 439 TH/s 2.032 — arithmetic in the drivers/mod.rs profile row), so
+//! the identity holds at 0% error and the row needs no entry.
 
 use dcentrald_asic::drivers::MINER_PROFILES;
 
@@ -85,47 +108,15 @@ const ALLOWED_DIVERGENCES: &[AllowedDivergence] = &[
                shares); ghs_per_mhz (110 TH/s spec) implies ~476. SG-1 \
                family; rank-24 evidence pass owns resolution.",
     },
-    AllowedDivergence {
-        chip_id: 0x1362,
-        name: "Antminer S19j Pro",
-        pinned_ghs_per_mhz: 0.550,
-        pinned_cores: 894,
-        expected_error: 0.385, // 550 vs 894 → −38.5% (prediction +63% high)
-        note: "THE live SG-1 defect: 894 appears borrowed from BM1366; our \
-               own ghs_per_mhz (104 TH/s / 378 chips / 500 MHz) implies ~550. \
-               Prediction runs +63% high, so a healthy chain yields hashrate \
-               ratio ~0.615 and can never clear min_hashrate_ratio 0.70 → \
-               persistent step_down_freq throttling of healthy S19j Pro \
-               silicon. RANK 24 SHIPPED (2026-08-02, W8): corrected value 514 \
-               behind the default-OFF DCENT_SG1_CORRECTED_NONCE_CORES flag \
-               (sg1_corrected_nonce_attribution_cores). The DECLARED field \
-               stays 894 so flag-off runtime is byte-identical — this entry \
-               therefore remains pinned and shrinks only when the default \
-               flips. The W6.8 pins in dcentrald-autotuner/src/lib.rs were \
-               edited with intent (they now pin the declared default AND the \
-               corrected pure path); do not delete them.",
-    },
-    AllowedDivergence {
-        chip_id: 0x1370,
-        name: "Antminer S21 Pro",
-        pinned_ghs_per_mhz: 2.286,
-        pinned_cores: 1280,
-        expected_error: 0.786, // 2286 vs 1280 → prediction −44% low
-        note: "1280 is copied from BM1368 ('same 1280-slot geometry as \
-               BM1368' — asserted, never measured); our own ghs_per_mhz \
-               (234 TH/s / 195 chips / 525 MHz spec) implies ~2286. \
-               Prediction runs 44% LOW — masks degradation instead of \
-               throttling. RANK 24 SHIPPED (2026-08-02, W8): corrected value \
-               2040 behind the default-OFF DCENT_SG1_CORRECTED_NONCE_CORES \
-               flag, evidenced by OUR OWN live-mining ESP tree (Bitaxe Gamma \
-               BM1370 = 2040 small cores, dcentos-esp/dcentaxe/src/api.rs:992 \
-               et al.), ePIC-corroborated. The 2286-vs-2040 gap (12.06%) is \
-               attributed to the PLACEHOLDER 525 MHz spec frequency inside \
-               the ghs_per_mhz derivation and is pinned by \
-               sg1_rank24_corrected_values below. The DECLARED field stays \
-               1280 so flag-off runtime is byte-identical — this entry \
-               shrinks only when the default flips.",
-    },
+    // BM1370 (0x1370) entry REMOVED 2026-10-12 (catalog-sweep lane
+    // `prod-ready/catalog-sweep-20261012`): ghs_per_mhz re-derived
+    // 2.286 → 2.04 from the first-party stock census
+    // (`asic_small_core_num: 2040`/1000, S21-XP-Hydro topol sha256
+    // `d765e8ef…`, E15 nonce doc P8) with three held-stock cross-checks
+    // each within 2.5% (see the drivers/mod.rs profile row), so the
+    // identity |ghs*1000 − cores|/cores is now 0% — the row passes the
+    // bar and MUST stay off this list (allowlist_documented_errors_
+    // match_measured_errors fails on any within-bar entry).
     AllowedDivergence {
         chip_id: 0x1373,
         name: "Antminer S23",
@@ -296,60 +287,123 @@ fn allowlist_documented_errors_match_measured_errors() {
     }
 }
 
-/// Rank 24 (SG-1 value change, 2026-08-02): the corrected slot counts are
-/// pinned byte-exact and each is adjudicated against OUR OWN `ghs_per_mhz`
-/// — ePIC only supplied candidates and never outranks our own measurement.
+/// Rank 24 (SG-1 value change, 2026-08-02) and the 2026-10-12 graduations
+/// (BM1362, then BM1370): the corrected slot counts are pinned byte-exact
+/// and each is adjudicated against OUR OWN `ghs_per_mhz` — ePIC only
+/// supplied candidates and never outranks our own measurement.
 ///
-/// - BM1362 894→514: our ghs_per_mhz 0.550 implies ~550; 514 is 7.0% off —
-///   INSIDE the 10% bar. The correction is admitted by our own data.
-/// - BM1370 1280→2040: our ghs_per_mhz 2.286 implies ~2286; 2040 is 12.06%
-///   off — OUTSIDE the bar, because 2.286 stands on the PLACEHOLDER 525 MHz
-///   spec frequency (drivers/mod.rs marks the whole S21 Pro row "estimated
-///   from spec sheets"). The 2040 value is held in OUR OWN live-mining ESP
-///   tree (Bitaxe Gamma BM1370: dcentos-esp/dcentaxe/src/api.rs:992,
-///   capabilities.rs:237, cgminer_tcp.rs:641, main.rs:853). The residual is
-///   pinned here so it cannot silently drift: if ghs_per_mhz is ever
-///   re-derived and the error moves, this test forces a deliberate update.
+/// - BM1362 894→514: GRADUATED 2026-10-12 — the corrected value is now
+///   the DECLARED default (first-party stock `topol.conf`
+///   `asic_small_core_num: 514`, sha256 `61a6404b…`; E15 stock-topol
+///   crosscheck §3 + E15 nonce doc §2), so
+///   `sg1_corrected_nonce_attribution_cores(0x1362)` returns `None` (the
+///   flag is a no-op for this chip) and the profile row must carry
+///   exactly 514. Our ghs_per_mhz 0.550 implies ~550; 514 is 7.0% off —
+///   INSIDE the 10% bar. The correction was admitted by our own data and
+///   is now stock-proven.
+/// - BM1370 1280→2040: GRADUATED 2026-10-12 (lane
+///   `prod-ready/bm1370-ladder-20261012`) — the corrected value is now
+///   the DECLARED default (first-party stock `topol.conf`
+///   `asic_small_core_num: 2040`, S21-XP-Hydro Zynq image sha256
+///   `d765e8ef…`, E15 nonce doc P8; U3S21EXPH `.bmu` decode frontier §9.2
+///   corroborates; our own live ESP tree (Bitaxe Gamma BM1370:
+///   dcentos-esp/dcentaxe/src/api.rs:992, capabilities.rs:237,
+///   cgminer_tcp.rs:641, main.rs:853) and the ePIC DB already carried
+///   2040). `sg1_corrected_nonce_attribution_cores(0x1370)` returns
+///   `None`. ghs_per_mhz was then RE-DERIVED 2.286 → 2.04 (2026-10-12
+///   catalog-sweep lane `prod-ready/catalog-sweep-20261012`) from the
+///   same stock census — 2040/1000 — with three held-stock cross-checks
+///   each within 2.5% (S21-XP-Hydro internal power budget 2.009; S21 XP
+///   Hyd nameplate 473 TH/s @ the 495 MHz top stock level ⇒ 1.991;
+///   U3S21EXPH decoded 450 MHz ↔ the 439 TH/s flat-top row ⇒ 2.032; the
+///   full arithmetic is in the drivers/mod.rs profile row). The former
+///   2.286 (234 TH/s / 195 chips / 525 MHz) stood on a PLACEHOLDER
+///   frequency no held artifact states (S21 Pro air images are sealed
+///   AML). The identity now holds at 0% error and the allowlist entry
+///   was REMOVED in the same commit.
 #[test]
 fn sg1_rank24_corrected_values() {
-    use dcentrald_asic::drivers::sg1_corrected_nonce_attribution_cores;
+    use dcentrald_asic::drivers::{sg1_corrected_nonce_attribution_cores, MinerProfile};
 
-    // BM1362: corrected value pinned, and consistent with our own ghs_per_mhz.
-    assert_eq!(sg1_corrected_nonce_attribution_cores(0x1362), Some(514));
+    // BM1362: GRADUATED — no correction entry remains, the declared field
+    // IS the stock-proven 514, and it stays consistent with our own
+    // ghs_per_mhz.
+    assert_eq!(
+        sg1_corrected_nonce_attribution_cores(0x1362),
+        None,
+        "BM1362 graduated 2026-10-12: the flag must be a no-op (no correction entry)"
+    );
+    let bm1362 = MinerProfile::for_chip(0x1362).expect("BM1362 profile");
+    assert_eq!(
+        bm1362.nonce_attribution_cores, 514,
+        "BM1362 declared slot count must be the stock-proven 514"
+    );
     let bm1362_err = relative_error(0.550, 514);
     assert!(
         (bm1362_err - 0.0700).abs() < 0.005,
-        "BM1362 corrected-value error vs our own ghs_per_mhz drifted: {bm1362_err:.4} (pinned 0.0700)"
+        "BM1362 declared-value error vs our own ghs_per_mhz drifted: {bm1362_err:.4} (pinned 0.0700)"
     );
     assert!(
         bm1362_err <= MAX_ERROR,
-        "BM1362 corrected value 514 must be consistent with our own ghs_per_mhz \
+        "BM1362 declared value 514 must be consistent with our own ghs_per_mhz \
          0.550 within the {MAX_ERROR:.2} bar — it measured {bm1362_err:.4}. If this \
-         fails, the rank-24 premise is broken; do not paper over it."
+         fails, the graduation premise is broken; do not paper over it."
+    );
+    assert_eq!(
+        bm1362.nonce_attribution_cores_effective(),
+        bm1362.nonce_attribution_cores,
+        "BM1362 effective slot count must equal the declared field in every \
+         flag mode (graduated: flag is a no-op)"
     );
 
-    // BM1370: corrected value pinned; the 12.06% residual vs the
-    // placeholder-frequency-derived 2286 is documented, not hidden.
-    assert_eq!(sg1_corrected_nonce_attribution_cores(0x1370), Some(2040));
-    let bm1370_err = relative_error(2.286, 2040);
+    // BM1370: GRADUATED — no correction entry remains, the declared field
+    // IS the stock-proven 2040, and ghs_per_mhz 2.04 was re-derived from
+    // the same stock census in the same 2026-10-12 catalog-sweep commit,
+    // so the identity holds at 0% error (the entry is off the allowlist).
+    assert_eq!(
+        sg1_corrected_nonce_attribution_cores(0x1370),
+        None,
+        "BM1370 graduated 2026-10-12: the flag must be a no-op (no correction entry)"
+    );
+    let bm1370 = MinerProfile::for_chip(0x1370).expect("BM1370 profile");
+    assert_eq!(
+        bm1370.nonce_attribution_cores, 2040,
+        "BM1370 declared slot count must be the stock-proven 2040"
+    );
+    assert_eq!(
+        bm1370.cores_per_chip, 128,
+        "BM1370 engine count must be the stock-proven 128 big cores (asic_core_num)"
+    );
+    assert_eq!(
+        bm1370.nonce_attribution_cores_effective(),
+        bm1370.nonce_attribution_cores,
+        "BM1370 effective slot count must equal the declared field in every \
+         flag mode (graduated: flag is a no-op)"
+    );
+    let bm1370_err = relative_error(bm1370.ghs_per_mhz, bm1370.nonce_attribution_cores);
     assert!(
-        (bm1370_err - 0.1206).abs() < 0.005,
-        "BM1370 corrected-value residual vs our own ghs_per_mhz drifted: \
-         {bm1370_err:.4} (pinned 0.1206). If ghs_per_mhz was re-derived, update \
-         this pin AND the AllowedDivergence note deliberately."
+        bm1370_err <= f64::EPSILON,
+        "BM1370 ghs_per_mhz must equal the stock census identity 2040/1000 \
+         exactly (0% error); got {bm1370_err:.6} from ghs_per_mhz {}. Any \
+         change to either side must re-adjudicate this pin AND the (removed) \
+         allowlist entry deliberately.",
+        bm1370.ghs_per_mhz
     );
+    // The row must stay OFF the allowlist: with the identity exact, an
+    // ALLOWED_DIVERGENCES entry for 0x1370 would fail
+    // allowlist_documented_errors_match_measured_errors (within-bar entry)
+    // and the main sweep flags it as a stale entry.
 
-    // No other chip carries a silent correction.
+    // No chip at all carries a silent correction (both corrected chips
+    // graduated 2026-10-12 — the table is empty).
     for profile in MINER_PROFILES {
-        if profile.chip_id != 0x1362 && profile.chip_id != 0x1370 {
-            assert_eq!(
-                sg1_corrected_nonce_attribution_cores(profile.chip_id),
-                None,
-                "{}: unexpected SG-1 correction entry — every corrected chip must \
-                 be adjudicated in this test with file:line evidence",
-                profile.name
-            );
-        }
+        assert_eq!(
+            sg1_corrected_nonce_attribution_cores(profile.chip_id),
+            None,
+            "{}: unexpected SG-1 correction entry — every corrected chip must \
+             be adjudicated in this test with file:line evidence",
+            profile.name
+        );
     }
 }
 
@@ -375,12 +429,14 @@ fn assert_sg1_effective(corrected_active: bool) {
         assert_eq!(
             bm1362.nonce_attribution_cores_effective(),
             514,
-            "flag on: BM1362 effective slot count must be the corrected 514"
+            "flag on: BM1362 effective slot count must be 514 (the DECLARED \
+             stock-proven value since the 2026-10-12 graduation — flag is a no-op)"
         );
         assert_eq!(
             bm1370.nonce_attribution_cores_effective(),
             2040,
-            "flag on: BM1370 effective slot count must be the corrected 2040"
+            "flag on: BM1370 effective slot count must be 2040 (the DECLARED \
+             stock-proven value since the 2026-10-12 graduation — flag is a no-op)"
         );
     } else {
         for profile in MINER_PROFILES {
@@ -406,13 +462,26 @@ fn assert_sg1_effective(corrected_active: bool) {
         "expected_nps must follow the env-resolved correction choice \
          (corrected_active={corrected_active}, nps={nps}, expected={expected})"
     );
-    // And the two pure forms differ by exactly 514/894 for BM1362, so the
-    // corrected path is provably distinct from the declared one.
-    let ratio = bm1362.expected_nps_with_correction(500, 256, true)
+    // BM1362 GRADUATED (2026-10-12): the two pure forms are IDENTICAL for
+    // this chip (declared == corrected == 514) — the flag provably cannot
+    // move its prediction.
+    let bm1362_ratio = bm1362.expected_nps_with_correction(500, 256, true)
         / bm1362.expected_nps_with_correction(500, 256, false);
     assert!(
-        (ratio - 514.0 / 894.0).abs() < 1e-12,
-        "corrected/declared BM1362 prediction ratio must be 514/894, got {ratio}"
+        (bm1362_ratio - 1.0).abs() < 1e-12,
+        "BM1362 corrected/declared prediction ratio must be 1.0 (graduated; \
+         flag is a no-op), got {bm1362_ratio}"
+    );
+    // BM1370 GRADUATED (2026-10-12): same proof — declared == corrected ==
+    // 2040, so the flag provably cannot move this prediction either. The
+    // correction table is now EMPTY; the historical 2040/1280 ratio the
+    // pre-graduation test asserted here is retired with the correction.
+    let bm1370_ratio = bm1370.expected_nps_with_correction(500, 256, true)
+        / bm1370.expected_nps_with_correction(500, 256, false);
+    assert!(
+        (bm1370_ratio - 1.0).abs() < 1e-12,
+        "BM1370 corrected/declared prediction ratio must be 1.0 (graduated; \
+         flag is a no-op), got {bm1370_ratio}"
     );
 }
 

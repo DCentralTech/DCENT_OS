@@ -104,11 +104,15 @@ export interface PoolTemplate {
 }
 
 export const POOL_TEMPLATES: PoolTemplate[] = [
+  // ─── Sovereign local / self-hosted block templates ───
+  { name: 'DATUM Gateway (Local/LAN)', url: 'stratum+tcp://127.0.0.1:23335', category: 'solo', highlighted: true, description: 'Sovereign block-template construction via your local DATUM Gateway + Bitcoin Core node — zero pool censorship, full transaction selection' },
+  { name: 'Local Bitcoin Core + JDC', url: 'stratum+tcp://127.0.0.1:3333', category: 'solo', highlighted: true, description: 'Self-hosted Bitcoin Core node with local Stratum proxy or Job Declaration Client (SV2 opt-in via Advanced / Own Templates)', sv2_url: 'stratum2+tcp://127.0.0.1:34255', sv2_supported: true },
+
   // ─── Recommended for home miners ───
   { name: 'DCENT_Pool', url: 'stratum+tcp://pool.d-central.tech:3333', category: 'pooled', description: 'D-Central\'s Solo/Guild pool — a trustless, MMORPG-style take on solo mining: hunt blocks solo, or join a guild to share the block reward with fellow miners, fully non-custodial. First-class DCENT_OS support.' },
   { name: 'Ocean', url: 'stratum+tcp://mine.ocean.xyz:3334', category: 'pooled', highlighted: true, description: 'Non-custodial payouts direct to your wallet — no account needed, transparent block templates' },
-  { name: 'Braiins Pool', url: 'stratum+tcp://stratum.braiins.com:3333', category: 'pooled', highlighted: true, description: 'The original Bitcoin mining pool (est. 2010, formerly Slush Pool) — Stratum V2, 0% fee on shared rewards', sv2_url: 'stratum2+tcp://v2.stratum.braiins.com:3336', sv2_supported: true },
-  { name: 'DEMAND', url: 'stratum+tcp://mining.dmnd.work:1000', category: 'pooled', description: 'Stratum V2 pool — encrypted connections, miner-built block templates', sv2_url: 'stratum2+tcp://mining.dmnd.work:2000', sv2_supported: true },
+  { name: 'Braiins Pool', url: 'stratum+tcp://stratum.braiins.com:3333', category: 'pooled', highlighted: true, description: 'The original Bitcoin mining pool (est. 2010, formerly Slush Pool)', sv2_url: 'stratum2+tcp://v2.stratum.braiins.com:3336', sv2_supported: true },
+  { name: 'DEMAND', url: 'stratum+tcp://mining.dmnd.work:1000', category: 'pooled', description: 'Bitcoin mining pool', sv2_url: 'stratum2+tcp://mining.dmnd.work:2000', sv2_supported: true },
   { name: 'Kryptex', url: 'stratum+tcp://btc.kryptex.network:7014', category: 'pooled', description: 'No registration required — wallet-based mining, EU/US/Asia servers' },
   { name: 'Hiveon', url: 'stratum+tcp://btc.hiveon.com:3333', category: 'pooled', description: 'Zero-fee pool — no KYC, auto-selects nearest server' },
 
@@ -160,21 +164,24 @@ export const ASIC_COMMANDS = [
 // Mode descriptions for wizard
 export const MODE_DESCRIPTIONS = {
   heater: {
-    title: 'Space Heater',
-    subtitle: 'I want to heat my home and earn Bitcoin',
+    title: 'Heating',
+    shortTitle: 'HTG',
+    subtitle: 'Heat first, sats second',
     description: 'Thermostat-first interface. Control your miner like a space heater — set power level, see BTU output, track sats earned. Perfect for home use.',
     icon: '🔥',
   },
   standard: {
-    title: 'Mining',
-    subtitle: 'I want to maximize hashrate and efficiency',
+    title: 'Standard',
+    shortTitle: 'STD',
+    subtitle: 'Maximize hashrate and efficiency',
     description: 'Full mining dashboard with hashrate charts, pool management, fan control, tuning profiles, and profitability tracking.',
     icon: '⛏️',
   },
   hacker: {
-    title: 'Hacker',
-    subtitle: "I build, break, and fix miners",
-    description: 'Everything from Mining mode plus raw FPGA access, ASIC commands, PID tuning, chip maps, voltage control, and diagnostics. Handle with care.',
+    title: 'Advanced',
+    shortTitle: 'ADV',
+    subtitle: 'Build, break and fix miners',
+    description: 'Everything from Standard mode plus raw FPGA access, ASIC commands, PID tuning, chip maps, voltage control, and diagnostics. Handle with care.',
     icon: '🔧',
   },
 } as const;

@@ -40,11 +40,14 @@ use crate::i2c::I2cBus;
 use crate::pl_surface::{parse_uio_sysfs_hex, PlSurfaceReport};
 use crate::{HalError, Result};
 
-/// am2-s17 family PSU gate GPIO.
+/// am2-s17/s19 family PSU gate GPIO.
 ///
-/// Verified from VNish/BraiinsOS research on S17/S19 class Zynq boards:
-/// `gpio907` is the shared PSU/power-control output and is active HIGH.
+/// Proven active-LOW across AM2 Zynq-7007S carriers (S17/T17/S19/S19j):
+/// raw `0` = PSU rail ON, raw `1` = PSU rail OFF.
 const AM2_S17_PSU_ENABLE_GPIO: u32 = 907;
+
+/// Antminer S9 (`am1-s9/i/j`) PIC16F1704 I2C addresses (J6, J7, J8).
+const S9_PIC_I2C_ADDRS: [u8; 3] = [0x55, 0x56, 0x57];
 
 /// Chain IDs used on S9 boards (match physical connector labels).
 const S9_CHAIN_IDS: [u8; 3] = [6, 7, 8];
@@ -336,32 +339,132 @@ fn set_sysfs_gpio_value(gpio: u32, high: bool) -> Result<()> {
     Ok(())
 }
 
-/// Enable the shared APW output gate on am2-s17 family Zynq boards.
+/// Enable the shared APW output gate on am2-s17/s19 family Zynq boards
+/// (active-LOW: raw `0` = ON).
 pub fn enable_psu_output() -> Result<()> {
-    set_sysfs_gpio_value(AM2_S17_PSU_ENABLE_GPIO, true)?;
-    tracing::info!(
-        gpio = AM2_S17_PSU_ENABLE_GPIO,
-        "am2-s17 PSU output gate enabled"
-    );
-    Ok(())
-}
-
-/// Disable the shared APW output gate on am2-s17 family Zynq boards.
-pub fn disable_psu_output() -> Result<()> {
     set_sysfs_gpio_value(AM2_S17_PSU_ENABLE_GPIO, false)?;
     tracing::info!(
         gpio = AM2_S17_PSU_ENABLE_GPIO,
-        "am2-s17 PSU output gate disabled"
+        raw_level = 0,
+        "am2 PSU output gate enabled (active-LOW)"
     );
     Ok(())
 }
 
-/// Read the current state of the shared APW output gate on am2-s17 boards.
+/// Disable the shared APW output gate on am2-s17/s19 family Zynq boards
+/// (active-LOW: raw `1` = OFF).
+pub fn disable_psu_output() -> Result<()> {
+    set_sysfs_gpio_value(AM2_S17_PSU_ENABLE_GPIO, true)?;
+    tracing::info!(
+        gpio = AM2_S17_PSU_ENABLE_GPIO,
+        raw_level = 1,
+        "am2 PSU output gate disabled (active-LOW)"
+    );
+    Ok(())
+}
+
+/// Read the current state of the shared APW output gate on am2 boards
+/// (active-LOW: raw `0` = enabled).
 pub fn is_psu_output_enabled() -> bool {
     let value_path = format!("/sys/class/gpio/gpio{}/value", AM2_S17_PSU_ENABLE_GPIO);
     fs::read_to_string(&value_path)
-        .map(|v| v.trim() == "1")
+        .map(|v| v.trim() == "0")
         .unwrap_or(false)
+}
+
+fn safe_off_s9_hashboards_with<FReset, FI2c>(
+    plugged: [bool; 3],
+    mut assert_resets: FReset,
+    mut disable_pic: FI2c,
+) -> Result<()>
+where
+    FReset: FnMut() -> Result<()>,
+    FI2c: FnMut(u8) -> Result<()>,
+{
+    let mut succeeded = 0usize;
+    let mut populated_errors = Vec::new();
+    let mut all_errors = Vec::new();
+    for (idx, addr) in S9_PIC_I2C_ADDRS.into_iter().enumerate() {
+        match disable_pic(addr) {
+            Ok(()) => {
+                succeeded += 1;
+            }
+            Err(err) => {
+                let detail = format!("slot {} (0x{:02x}): {}", idx, addr, err);
+                if plugged[idx] {
+                    populated_errors.push(detail.clone());
+                }
+                all_errors.push(detail);
+            }
+        }
+    }
+    // Always assert AXI-GPIO chain resets LOW (0x41210000 bits 9..11) even if
+    // one or more I2C PIC cuts failed so ASICs are held in reset regardless.
+    let reset_result = assert_resets();
+    if let Err(reset_err) = reset_result {
+        return Err(HalError::Platform(format!(
+            "S9 SafeOff AXI-GPIO reset cut failed (pic_cut_ok={}/3): {}",
+            succeeded, reset_err
+        )));
+    }
+    if !populated_errors.is_empty() {
+        return Err(HalError::Platform(format!(
+            "S9 SafeOff PIC16F1704 DC-DC cut failed on populated hashboard(s): {}",
+            populated_errors.join("; ")
+        )));
+    }
+    if succeeded == 0 {
+        return Err(HalError::Platform(format!(
+            "S9 SafeOff PIC16F1704 DC-DC cut failed on all 0x55..=0x57 slots: {}",
+            all_errors.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+/// Exact Antminer S9 (`am1-s9/i/j`) emergency SafeOff:
+///   1. Sends PIC16F1704 DC-DC voltage disable (`[0x55, 0xAA, 0x15, 0x00]`) on
+///      I2C bus 0 addresses `0x55..=0x57` (denylisting `0x50..=0x54`).
+///   2. Asserts AXI-GPIO `0x41210000` chain resets (bits 9..11) LOW and
+///      verifies register readback.
+///
+/// Fails closed (returns `Err`) if AXI-GPIO reset readback fails, if any
+/// plugged-in hashboard's PIC cut fails, or if zero PIC cuts succeed.
+pub fn safe_off_s9_hashboards() -> Result<()> {
+    let gpio = GpioController::new_with_layout(GpioLayout::Am1S9)?;
+    let plugged = gpio.read_plug_detect();
+    let assert_resets = || {
+        gpio.enter_reset_all();
+        let readback = gpio.read_output();
+        if readback & crate::gpio::BOARD_RESET_ALL != 0 {
+            return Err(HalError::Platform(format!(
+                "AXI-GPIO 0x41210000 reset bits 9..11 remained HIGH after enter_reset_all (0x{:08x})",
+                readback
+            )));
+        }
+        Ok(())
+    };
+    let i2c = match crate::i2c::spawn_i2c_service_no_register_touch_with_denylist(
+        0,
+        vec![0x50, 0x51, 0x52, 0x53, 0x54],
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = assert_resets();
+            return Err(HalError::Platform(format!(
+                "S9 SafeOff could not open I2C bus 0 for PIC16F1704 cut (resets asserted best-effort): {}",
+                err
+            )));
+        }
+    };
+    safe_off_s9_hashboards_with(plugged, assert_resets, |addr| {
+        i2c.disable_voltage(addr, crate::i2c::I2cPicFirmware::Stock)
+    })?;
+    tracing::info!(
+        plugged = ?plugged,
+        "S9 SafeOff complete: PIC16F1704 DC-DC voltage disabled (0x55..=0x57) and AXI-GPIO chain resets verified LOW"
+    );
+    Ok(())
 }
 
 impl Platform for ZynqPlatform {
@@ -1510,5 +1613,63 @@ mod tests {
             admit_chain_uio_topology(&broken, ZynqVariant::S19, &AM2_CHAIN_IDS).is_err(),
             "zero complete groups must fail closed"
         );
+    }
+
+    #[test]
+    fn s9_safe_off_cuts_populated_pics_and_asserts_resets_or_fails_closed() {
+        let mut reset_called = false;
+        let mut cut_addrs = Vec::new();
+        // Populated J6+J8 succeed while empty J7 NACKs -> Ok.
+        safe_off_s9_hashboards_with(
+            [true, false, true],
+            || {
+                reset_called = true;
+                Ok(())
+            },
+            |addr| {
+                cut_addrs.push(addr);
+                if addr == 0x56 {
+                    Err(HalError::Platform("unplugged NACK".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("populated slots cut + reset verified must succeed");
+        assert!(reset_called);
+        assert_eq!(cut_addrs, vec![0x55, 0x56, 0x57]);
+
+        // Failure on a populated slot must fail closed while still asserting resets.
+        let mut reset_on_pic_fail = false;
+        assert!(safe_off_s9_hashboards_with(
+            [true, true, false],
+            || {
+                reset_on_pic_fail = true;
+                Ok(())
+            },
+            |addr| if addr == 0x56 {
+                Err(HalError::Platform("I2C timeout".into()))
+            } else {
+                Ok(())
+            },
+        )
+        .is_err());
+        assert!(reset_on_pic_fail);
+
+        // Zero PIC cuts succeeding must fail closed even when plug-detect is all false.
+        assert!(safe_off_s9_hashboards_with(
+            [false, false, false],
+            || Ok(()),
+            |_| Err(HalError::Platform("bus wedged".into())),
+        )
+        .is_err());
+
+        // AXI-GPIO reset readback failure must fail closed even when all PICs cut.
+        assert!(safe_off_s9_hashboards_with(
+            [true, true, true],
+            || Err(HalError::Platform("reset stuck high".into())),
+            |_| Ok(()),
+        )
+        .is_err());
     }
 }

@@ -20,6 +20,9 @@ spec.loader.exec_module(reset)
 
 class ResetTests(unittest.TestCase):
     def setUp(self):
+        # Intermediate fixture directories must satisfy the production ownership
+        # and permissions check, including when the caller has umask 002.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

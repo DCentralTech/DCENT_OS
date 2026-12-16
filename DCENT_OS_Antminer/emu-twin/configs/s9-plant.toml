@@ -1,0 +1,55 @@
+# emu-twin S9/PIC16 plant preset (ADJ-2, wave6d F3, 2026-10-07).
+#
+# The S9-shaped twin plant required before T2 sign-off of the W4-D4
+# power-target V-actuation V-floor tier (e2-selfcal-design §Plan inputs:
+# "the V-actuation capability is S9/PIC16-only, but the twin physics
+# plant is BM1362-shaped").  Pure parameters — no protocol change.
+# Coefficients + provenance live in plant_profiles.py ([SILICON-BM1387],
+# [TUNE-GUARD-C3A2], [PIC16-DAC-LAW], [W4-D4], [A2-TWIN-SPEC],
+# [DCENT-MODEL]).  All networking stays LOCALHOST ONLY by policy.
+
+[model]
+profile = "am1-s9-bm1387-pic16"   # capability: bm1387-home-pic16 (W4-D4)
+chip_family = "BM1387"            # 16 nm, 114 cores/chip [SILICON-BM1387]
+chip_id = 0x1387
+chains = 3
+chips_per_chain = 63              # bm1387.rs BM1387_CHIPS_PER_CHAIN_S9
+
+[voltage_domain]
+kind = "pic16-dac"                # PIC16F1704 chain-rail DAC (not PMBus)
+dac_law = "pic = round(1608.42 - 170.42 * V)"   # [PIC16-DAC-LAW]
+rail_min_mv = 8400                # [TUNE-GUARD-C3A2] envelope floor
+rail_max_mv = 9400                # ceiling = PIC DAC 6 (PIC16_MIN_SAFE_DAC)
+vact_step_min_mv = 10             # [W4-D4] step clamp
+vact_step_max_mv = 50
+vact_step_default_mv = 20
+readback_tolerance_mv = 50        # WATT_V_READBACK_TOLERANCE_MV
+readback_lag_budget_ticks = 3     # WATT_V_MAX_READBACK_LAG_TICKS
+settle_ticks = 3                  # WATT_V_SETTLE_TICKS
+initial_rail_mv = 9100            # Step 0 nameplate rail
+
+[frequency_domain]
+min_mhz = 200                     # [TUNE-GUARD-C3A2]
+max_mhz = 750
+nameplate_mhz = 600               # [SILICON-BM1387] Step 0
+pll_table_mhz = [250, 350, 450, 600, 650, 700, 750]   # S9_PLL_TABLE
+
+[physics]
+params_module = "plant_profiles.py"
+params_source = "dcentrald-silicon-profiles/src/{bm1387,operating_points}.rs"
+calibration_row = "step_0_nameplate"   # 600 MHz / 9100 mV / 1320 W wall
+apw3_loss_fraction = 0.10         # [DCENT-MODEL] no measured APW3 anchor
+thermal = "default_s9_thermal_params"  # [DCENT-MODEL] scaled board RC
+
+[harness.faults]                  # DEFAULTS OFF — baseline runs clean
+# W4-D4 readback fault classes (V domain, PIC16 GET_VOLTAGE path):
+v_readback_lag_sets = 0           # reply = setpoint from N sets ago
+v_readback_lie_mv = 0             # additive lie on the readback, mV
+v_readback_stuck = false          # reply pinned to first-ever setpoint
+# E2/C6-F3 PMBus watts-feed lie scales (self-cal sign-off matrix):
+# in-band 0.7 / 1.4 -> commissioned-with-clamp; out-of-band 0.45 / 2.2
+# -> refusal.  Default 1.0 = truthful.
+pmbus_watts_scale = 1.0
+pmbus_watts_stuck = false
+pmbus_watts_lag_samples = 0
+divergence = false                # feed diverges from the CMOS prior

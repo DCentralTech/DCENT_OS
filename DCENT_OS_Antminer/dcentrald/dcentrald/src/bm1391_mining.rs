@@ -217,9 +217,21 @@ async fn run_in_environment(
                 control_board_label: profile.model.board_target().into(), chip_type_label: "BM1391".into(),
                 external_state_rx: Some(state.subscribe()),
             }, route.api_gate());
-        // Retain the two actual listener tasks; notification/helper tasks are
-        // not created outside this route's fixed actor roster.
-        let api = dcentrald_api::start_api_servers(api_state).await?;
+        // Retain the two actual listener tasks inside this route's fixed actor
+        // roster; owned notifications and opt-in gRPC reads share the HTTP task.
+        let api = crate::runtime::api::start_runtime_api_stack(
+            crate::runtime::api::RuntimeApiStartup {
+                config: config.clone(),
+                app_state: api_state,
+                shutdown: actor_stop.clone(),
+                reload_path: None,
+                has_live_state: true,
+                has_external_stats_producer: false,
+                command_sink: None,
+                board_target_hint: Some(profile.model.board_target().to_string()),
+            },
+        )
+        .await?;
         adopt_api(&mut actors, api).await?;
         let startup = startup(&owner, &line, &pic, &blocking, &health, &dispatcher, &schedule,
             &mut services, &mut actors, &actor_stop, &fault_tx, liveness, profile);

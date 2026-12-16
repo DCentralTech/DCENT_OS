@@ -104,6 +104,7 @@ pub struct OpenStandardMiningChannel {
     pub request_id: u32,
     pub user_identity: String,
     pub nominal_hash_rate: f32,
+    /// Internal numeric target in big-endian order; U256 is little-endian on wire.
     pub max_target: [u8; 32],
 }
 
@@ -113,11 +114,24 @@ pub struct OpenExtendedMiningChannel {
     pub request_id: u32,
     pub user_identity: String,
     pub nominal_hash_rate: f32,
+    /// Internal numeric target in big-endian order; U256 is little-endian on wire.
     pub max_target: [u8; 32],
     pub min_extranonce_size: u16,
 }
 
-/// SV2 Mining Protocol — NewMiningJob
+/// Explicit job-start semantics from the selected mining-wire dialect.
+/// Legacy active jobs inherit the latest prevhash time; SRI active jobs
+/// carry their own minimum time. Neither representation is auto-detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiningJobStart {
+    Future,
+    LegacyActive,
+    MinNtime(u32),
+}
+
+/// SV2 Mining Protocol — legacy NewMiningJob representation.
+/// Use `from_bytes_with_dialect` at an endpoint boundary to retain the
+/// modern OPTION[U32] start time alongside these compatibility fields.
 #[derive(Debug, Clone)]
 pub struct NewMiningJob {
     pub channel_id: u32,
@@ -135,7 +149,8 @@ pub struct NewMiningJob {
 /// `coinbase_tx_prefix + extranonce_prefix + extranonce + coinbase_tx_suffix`,
 /// then walks `merkle_path` to derive the merkle root for hashing.
 ///
-/// Wire format (matches SRI / `NewMiningJob` layout convention):
+/// Historical Braiins wire format (modern SRI uses OPTION[U32] instead of
+/// the boolean; select it explicitly with `from_bytes_with_dialect`):
 ///   channel_id              u32          4 B
 ///   job_id                  u32          4 B
 ///   future_job              u8 (bool)    1 B
@@ -252,7 +267,9 @@ impl OpenStandardMiningChannel {
         buf.push(user_bytes.len().min(255) as u8);
         buf.extend_from_slice(&user_bytes[..user_bytes.len().min(255)]);
         buf.extend_from_slice(&self.nominal_hash_rate.to_le_bytes());
-        buf.extend_from_slice(&self.max_target);
+        let mut target_le = self.max_target;
+        target_le.reverse();
+        buf.extend_from_slice(&target_le);
         buf
     }
 }
@@ -272,6 +289,41 @@ impl OpenExtendedMiningChannel {
 }
 
 impl NewMiningJob {
+    pub fn from_bytes_with_dialect(
+        data: &[u8],
+        dialect: crate::types::Sv2MiningDialect,
+    ) -> Result<(Self, MiningJobStart), String> {
+        if dialect == crate::types::Sv2MiningDialect::LegacyBraiins {
+            let job = Self::from_bytes(data).map_err(str::to_string)?;
+            let start = if job.future_job {
+                MiningJobStart::Future
+            } else {
+                MiningJobStart::LegacyActive
+            };
+            return Ok((job, start));
+        }
+        let mut cursor = MiningJobCursor::new(data);
+        let channel_id = cursor.u32()?;
+        let job_id = cursor.u32()?;
+        let start = cursor.start()?;
+        let version = cursor.u32()?;
+        let merkle_root = cursor
+            .take(32)?
+            .try_into()
+            .map_err(|_| "merkle root length")?;
+        cursor.finish()?;
+        Ok((
+            Self {
+                channel_id,
+                job_id,
+                future_job: start == MiningJobStart::Future,
+                version,
+                merkle_root,
+            },
+            start,
+        ))
+    }
+
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() < 45 {
             return Err("NewMiningJob too short");
@@ -293,6 +345,54 @@ impl NewMiningJob {
 }
 
 impl NewExtendedMiningJob {
+    pub fn from_bytes_with_dialect(
+        data: &[u8],
+        dialect: crate::types::Sv2MiningDialect,
+    ) -> Result<(Self, MiningJobStart), String> {
+        if dialect == crate::types::Sv2MiningDialect::LegacyBraiins {
+            let job = Self::from_bytes(data)?;
+            let start = if job.future_job {
+                MiningJobStart::Future
+            } else {
+                MiningJobStart::LegacyActive
+            };
+            return Ok((job, start));
+        }
+        let mut cursor = MiningJobCursor::new(data);
+        let channel_id = cursor.u32()?;
+        let job_id = cursor.u32()?;
+        let start = cursor.start()?;
+        let version = cursor.u32()?;
+        // SV2 BOOL uses its low bit; the remaining bits are padding.
+        let version_rolling_allowed = cursor.u8()? & 1 != 0;
+        let count = usize::from(cursor.u8()?);
+        let mut merkle_path = Vec::with_capacity(count);
+        for _ in 0..count {
+            merkle_path.push(
+                cursor
+                    .take(32)?
+                    .try_into()
+                    .map_err(|_| "merkle branch length")?,
+            );
+        }
+        let coinbase_tx_prefix = cursor.b064k()?.to_vec();
+        let coinbase_tx_suffix = cursor.b064k()?.to_vec();
+        cursor.finish()?;
+        Ok((
+            Self {
+                channel_id,
+                job_id,
+                future_job: start == MiningJobStart::Future,
+                version,
+                version_rolling_allowed,
+                merkle_path,
+                coinbase_tx_prefix,
+                coinbase_tx_suffix,
+            },
+            start,
+        ))
+    }
+
     /// Parse a `NewExtendedMiningJob` payload. Returns an error string instead
     /// of `&'static str` so the caller can surface the offset that failed.
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
@@ -384,21 +484,72 @@ impl NewExtendedMiningJob {
     }
 }
 
+/// Checked cursor for modern job payloads. Length prefixes are bounded by
+/// their U8/U16 wire types; no truncated or unnegotiated suffix is accepted.
+struct MiningJobCursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> MiningJobCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or("mining job length overflow")?;
+        let value = self.bytes.get(self.offset..end).ok_or_else(|| {
+            format!(
+                "mining job truncated at offset {} (need {length} bytes)",
+                self.offset
+            )
+        })?;
+        self.offset = end;
+        Ok(value)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().map_err(|_| "U32 length")?,
+        ))
+    }
+    fn start(&mut self) -> Result<MiningJobStart, String> {
+        match self.u8()? {
+            0 => Ok(MiningJobStart::Future),
+            1 => Ok(MiningJobStart::MinNtime(self.u32()?)),
+            _ => Err("mining job OPTION[U32] count must be zero or one".to_string()),
+        }
+    }
+    fn b064k(&mut self) -> Result<&'a [u8], String> {
+        let length = u16::from_le_bytes(self.take(2)?.try_into().map_err(|_| "B0_64K length")?);
+        self.take(usize::from(length))
+    }
+    fn finish(&self) -> Result<(), String> {
+        if self.offset == self.bytes.len() {
+            Ok(())
+        } else {
+            Err("mining job has unnegotiated trailing bytes".to_string())
+        }
+    }
+}
+
 impl SetNewPrevHash {
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        if data.len() < 44 {
-            return Err("SetNewPrevHash too short");
+        if data.len() != 48 {
+            return Err("SetNewPrevHash requires exactly 48 bytes");
         }
         let channel_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         let job_id = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
         let mut prev_hash = [0u8; 32];
         prev_hash.copy_from_slice(&data[8..40]);
         let min_ntime = u32::from_le_bytes([data[40], data[41], data[42], data[43]]);
-        let nbits = if data.len() >= 48 {
-            u32::from_le_bytes([data[44], data[45], data[46], data[47]])
-        } else {
-            0
-        };
+        let nbits = u32::from_le_bytes([data[44], data[45], data[46], data[47]]);
         Ok(Self {
             channel_id,
             job_id,
@@ -656,23 +807,24 @@ mod tests {
     }
 
     #[test]
-    fn set_new_prev_hash_from_bytes_at_min_payload_length_44_sets_nbits_to_zero() {
-        // The parser is tolerant of 44-byte payloads (no nbits field) —
-        // some pool implementations ship truncated SetNewPrevHash. Pin
-        // that the parser accepts 44 bytes and sets nbits=0.
+    fn set_new_prev_hash_rejects_44_byte_frame() {
         let mut buf = Vec::new();
         buf.extend_from_slice(&7u32.to_le_bytes()); // channel_id
         buf.extend_from_slice(&55u32.to_le_bytes()); // job_id
         buf.extend_from_slice(&[0x77; 32]); // prev_hash
         buf.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // min_ntime
         assert_eq!(buf.len(), 44);
+        assert!(SetNewPrevHash::from_bytes(&buf).is_err());
+        for len in [0, 43, 45, 46, 47, 49, 64] {
+            assert!(SetNewPrevHash::from_bytes(&vec![0; len]).is_err(), "len={len}");
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
 
         let ph = SetNewPrevHash::from_bytes(&buf).unwrap();
         assert_eq!(ph.channel_id, 7);
         assert_eq!(ph.job_id, 55);
         assert_eq!(ph.prev_hash, [0x77; 32]);
         assert_eq!(ph.min_ntime, 1_700_000_000);
-        // nbits=0 sentinel for the legacy 44-byte form.
         assert_eq!(ph.nbits, 0);
     }
 
@@ -691,7 +843,7 @@ mod tests {
 
     #[test]
     fn set_new_prev_hash_from_bytes_rejects_short_payload() {
-        // 43 bytes = one short of the 44-byte minimum.
+        // Both payloads truncate mandatory fields.
         let result = SetNewPrevHash::from_bytes(&[0u8; 43]);
         assert!(result.is_err());
 

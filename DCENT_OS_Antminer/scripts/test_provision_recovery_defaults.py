@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from provision_recovery_defaults import provision
 
@@ -27,6 +28,29 @@ class DefaultsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 provision(self.root)
             self.assertFalse((self.root / "usr/share/dcentos/default-dcentrald.toml").exists())
+
+    def test_a7_reset_uses_the_effective_xil_template(self):
+        configs = Path(__file__).resolve().parents[1] / "dcentrald/configs"
+        (self.root / "etc/dcentos-version").write_text("0.11.0\n")
+        generic = (configs / "dcentrald_s19jpro_am2_baked_default.toml").read_bytes()
+        xil = (configs / "dcentrald_s19jpro_xil_baked_default.toml").read_bytes()
+        self.config.write_bytes(generic)
+        # The plain current-image case also reaches the historical entry point.
+        provision(self.root)
+        saved = self.root / "usr/share/dcentos/default-dcentrald.toml"
+        self.assertEqual(saved.read_bytes(), generic)
+        self.assertIs(tomllib.loads(generic.decode())["mining"]["enabled"], True)
+
+        override = self.root / "etc/dcentrald/xil_override.toml"
+        override.parent.mkdir()
+        override.write_bytes(xil)
+        provision(self.root, persistent_xil=True)
+        self.assertEqual(saved.read_bytes(), xil)
+        self.assertNotEqual(saved.read_bytes(), generic)
+        override.write_bytes(generic)
+        with self.assertRaisesRegex(ValueError, "APW3"):
+            provision(self.root, persistent_xil=True)
+        self.assertEqual(saved.read_bytes(), xil)
 
     def test_bad_source_revision_is_refused(self):
         with self.assertRaises(ValueError):

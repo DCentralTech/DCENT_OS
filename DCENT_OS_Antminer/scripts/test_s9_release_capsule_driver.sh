@@ -4,6 +4,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "$SCRIPT_DIR/test_release_capsule_registry_admission.py"
 TMP_BASE="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
 TMPDIR_TEST="$(mktemp -d "$TMP_BASE/dcentos-s9-capsule.XXXXXX")"
 TMPDIR_TEST="$(cd "$TMPDIR_TEST" && pwd -P)"
@@ -87,16 +88,24 @@ for helper in \
     build_s9_release_capsule.sh build_release_capsule.sh source_snapshot.py release_source_git.py release_invocation.py \
     release_result_stage.py release_set_publication.py release_publication.py \
     release_docker_resources.py release_signing_authority.py \
-    release_capsule_target_policy.py release_producer.py release_train.py runtime_image_manifest.py release_runtime_exports.py sign_release_artifact.py \
+    release_capsule_target_policy.py release_producer.py release_compliance.py release_train.py runtime_image_manifest.py release_runtime_exports.py sign_release_artifact.py \
     sign_release_receipt.py \
     firmware_release_name.sh verify_release_keypair.sh release_host_tools.py; do
     cp "$SCRIPT_DIR/$helper" "$LIVE_REPO/DCENT_OS_Antminer/scripts/$helper"
 done
+if [ -f "$SCRIPT_DIR/release_runtime_subject.py" ]; then
+    cp "$SCRIPT_DIR/release_runtime_subject.py" "$LIVE_REPO/DCENT_OS_Antminer/scripts/release_runtime_subject.py"
+fi
+cp "$SCRIPT_DIR/release_key_registry.json" "$LIVE_REPO/DCENT_OS_Antminer/scripts/release_key_registry.json"
+mkdir -p "$LIVE_REPO/DCENT_OS_Antminer/scripts/lib"
+cp "$SCRIPT_DIR/lib/release_key_registry.py" "$LIVE_REPO/DCENT_OS_Antminer/scripts/lib/release_key_registry.py"
 # The release helper imports its packaged canonical verifier in this isolated
 # source snapshot too; copying only scripts must not hide that dependency.
 TOOLBOX_FIXTURE="$LIVE_REPO/projects/dcent-toolbox/src/dcent_toolbox"
 mkdir -p "$TOOLBOX_FIXTURE/core"
-for helper in __init__.py core/__init__.py core/signed_runtime_image.py core/squashfs_files.py; do
+for helper in __init__.py core/__init__.py core/signed_runtime_image.py core/squashfs_files.py \
+    core/install_package.py core/artifact_contract.py core/image_posture.py \
+    core/native_sd_image.py core/published_sysupgrade.py core/release_trust.py; do
     cp "$SCRIPT_DIR/../../dcent-toolbox/src/dcent_toolbox/$helper" "$TOOLBOX_FIXTURE/$helper"
 done
 grep -Fq 'from atomic_publish_file import' \
@@ -301,15 +310,6 @@ container) exit 1;;
 SH
 chmod +x "$FAKE_BIN/docker"
 
-git -C "$LIVE_REPO" init -q
-git -C "$LIVE_REPO" config user.email test@example.invalid
-git -C "$LIVE_REPO" config user.name 'Capsule Harness'
-git -C "$LIVE_REPO" add .
-mkdir -p "$LIVE_REPO/public-releases/unrelated"
-git -C "$LIVE_REPO" update-index --add --cacheinfo 160000 \
-    abababababababababababababababababababab public-releases/unrelated
-git -C "$LIVE_REPO" commit -qm 'snapshot A'
-printf 'mutated-live-B\n' > "$LIVE_REPO/DCENT_OS_Antminer/source-marker.txt"
 
 SIGNING_KEY="$TMPDIR_TEST/signing.pem"; PUBLIC_KEY="$TMPDIR_TEST/public.pem"
 OTHER_KEY="$TMPDIR_TEST/other.pem"; OTHER_PUBLIC_KEY="$TMPDIR_TEST/other-public.pem"
@@ -319,8 +319,11 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from test_release_runtime_exports import package_fixture
+from test_release_capsule_registry_admission import seal_fixture_contract
 base = package_fixture(Path(sys.argv[2]))
-package_fixture(Path(sys.argv[2]) / "am2", board="am2-s19j", key=base["key"], pubkey=base["pubkey"], daemon=base["daemon"])
+am2 = package_fixture(Path(sys.argv[2]) / "am2", board="am2-s19j", key=base["key"], pubkey=base["pubkey"], daemon=base["daemon"])
+for value, board in ((base, "am1-s9"), (am2, "am2-s19j")):
+    seal_fixture_contract(value["artifact"], value["key"], value["pubkey"], board)
 PYFIXTURE
 cp "$TMPDIR_TEST/package-fixture/elf/test-key.pem" "$SIGNING_KEY"
 cp "$TMPDIR_TEST/package-fixture/elf/test-pub.pem" "$PUBLIC_KEY"
@@ -337,6 +340,25 @@ cp "$SIGNING_KEY" "$SIGNING_KEY_BASELINE"
 cp "$PUBLIC_KEY" "$PUBLIC_KEY_BASELINE"
 MANIFEST_PUBLIC_KEY_HEX="$(openssl pkey -pubin -in "$PUBLIC_KEY" -outform DER \
     | python3 -c 'import sys; print(sys.stdin.buffer.read()[-32:].hex())')"
+
+# The authenticated fixture source owns its disposable TEST registry too.
+# Never rewrite or use the production signing registry for a harness key.
+python3 - "$LIVE_REPO/DCENT_OS_Antminer/scripts/release_key_registry.json" "$MANIFEST_PUBLIC_KEY_HEX" <<'PYREGISTRY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(json.dumps({"schema": 1, "keys": [
+    {"hex": sys.argv[2], "status": "current", "note": "disposable capsule harness TEST authority"}
+]}) + "\n")
+PYREGISTRY
+git -C "$LIVE_REPO" init -q
+git -C "$LIVE_REPO" config user.email test@example.invalid
+git -C "$LIVE_REPO" config user.name 'Capsule Harness'
+git -C "$LIVE_REPO" add .
+mkdir -p "$LIVE_REPO/public-releases/unrelated"
+git -C "$LIVE_REPO" update-index --add --cacheinfo 160000 \
+    abababababababababababababababababababab public-releases/unrelated
+git -C "$LIVE_REPO" commit -qm 'snapshot A'
+printf 'mutated-live-B\n' > "$LIVE_REPO/DCENT_OS_Antminer/source-marker.txt"
+
 run_capsule_raw() {
     env PATH="$FAKE_BIN:$PATH" FAKE_DOCKER_STATE="$FAKE_STATE" FAKE_DOCKER_LOG="$DOCKER_LOG" \
         HARNESS_LIVE_ROOT="$LIVE_REPO" HARNESS_OUTPUT_ROOT="$OUTPUT_ROOT" HARNESS_AUDIT_LOG="$AUDIT_LOG" \
@@ -424,7 +446,7 @@ from release_producer import load_result, verify_cohort
 value = load_result(Path(sys.argv[2]))
 verify_cohort(value, Path(sys.argv[3]), ["s9"], value["source_commit"], "1.2.3", "beta", Path(sys.argv[4]))
 PYVERIFY
-test ! -e "$PUBLISHED/knowledge-base/extractions/s9/kernel.bin"
+test ! -e "$PUBLISHED/vendor-inputs/extractions/s9/kernel.bin"
 grep -q '^signing-private=.*/.dcent-release-capsules/signing-authorities/.*/private-key.pem$' "$AUDIT_LOG"
 grep -q '^signing-public=.*/.dcent-release-capsules/signing-authorities/.*/public-key.pem$' "$AUDIT_LOG"
 grep -q '^original-keys-rotated=yes$' "$AUDIT_LOG"
@@ -455,8 +477,23 @@ test "$(find "$OUTPUT_ROOT/releases" -mindepth 1 -maxdepth 1 -type d | wc -l)" -
 # stages. Verification requires both exact selected producer identities.
 OUTPUT_ROOT="$TMPDIR_TEST/cohort-output"
 COHORT_EXTRA_ARGS=(--producer am2-s19jpro)
+# The real .25 Loki lab opt-in fleet guard must still reject a missing operator pin.
+if (unset DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX; run_capsule DCENT_AM2_S19JPRO_LOKI_LAB=1) \
+    > "$TMPDIR_TEST/cohort-missing-operator.out" 2>&1; then
+    echo 'keyless .25 fleet cohort unexpectedly admitted' >&2; exit 1
+fi
+grep -q 'DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX is not exported' "$TMPDIR_TEST/cohort-missing-operator.out"
+# A distinct disposable PUBLIC operator pin satisfies only the producer input
+# contract. No unit stamp is minted and no .25 hardware/runtime proof is made.
+openssl genpkey -algorithm ED25519 -out "$TMPDIR_TEST/TEST-operator-private.pem" >/dev/null 2>&1
+TEST_OPERATOR_PUBLIC_HEX="$(openssl pkey -in "$TMPDIR_TEST/TEST-operator-private.pem" -pubout -outform DER \
+    | python3 -c 'import sys
+value=sys.stdin.buffer.read()
+if len(value)!=44 or value[:12].hex()!="302a300506032b6570032100":
+    raise SystemExit("disposable TEST operator key is not exact Ed25519")
+print(value[-32:].hex())')"
 : > "$AUDIT_LOG"
-run_capsule > "$TMPDIR_TEST/cohort.out"
+run_capsule DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX="$TEST_OPERATOR_PUBLIC_HEX" > "$TMPDIR_TEST/cohort.out"
 test "$(grep -c '^compile=zynq$' "$AUDIT_LOG")" -eq 1
 test "$(grep -c '^producer=' "$AUDIT_LOG")" -eq 2
 test "$(grep '^private=' "$AUDIT_LOG" | sort -u | wc -l)" -eq 2

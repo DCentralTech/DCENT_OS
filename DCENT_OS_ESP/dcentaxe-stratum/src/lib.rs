@@ -8,6 +8,7 @@
 // Uses std::net::TcpStream (supported on ESP-IDF) — no async runtime needed.
 
 pub mod address;
+pub mod bdiff;
 pub mod client;
 pub mod gateway_solo;
 pub mod mask;
@@ -15,6 +16,7 @@ pub mod mesh_solo;
 pub mod pool_agreement;
 pub mod scrypt;
 pub mod solo;
+pub mod submit_version;
 pub mod types;
 pub mod work;
 

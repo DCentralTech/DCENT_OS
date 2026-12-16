@@ -23,19 +23,19 @@ INPUT_SCHEMA = "dcentos.s19k-shared-bhb5690x-interface-input/v2"
 MAX_BYTES = 8 * 1024 * 1024
 
 TOPOLOGY_902 = (
-    ""
+    "vendor-inputs/extractions/antminer-stock/s19kpro-bmu-20240409/"
     "merge-extracted/zynq_rootfs/tree/etc/topol_BHB56902.conf"
 )
 TOPOLOGY_903 = (
-    ""
+    "vendor-inputs/extractions/antminer-stock/s19kpro-bmu-20240409/"
     "merge-extracted/zynq_rootfs/tree/etc/topol_BHB56903.conf"
 )
 LEVELS = (
-    ""
+    "vendor-inputs/extractions/antminer-stock/s19kpro-bmu-20240409/"
     "merge-extracted/zynq_rootfs/tree/etc/levels.json"
 )
 VNISH_ROOT = (
-    ""
+    "vendor-inputs/extractions/re-armada/"
     "vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install"
 )
 VNISH_FW_INFO = f"{VNISH_ROOT}/rootfs/etc/fw-info"

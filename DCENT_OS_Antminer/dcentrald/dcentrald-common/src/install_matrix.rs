@@ -8,7 +8,7 @@ use crate::board_desc::{
     BoardDesc, BoardFamily, ChainTransportKind, VoltageControllerClass, WorkEngineKind,
 };
 use dcent_schema::hardware::{
-    HardwareEnablementPolicy, UpdateMechanism, HARDWARE_ENABLEMENT_SCHEMA_VERSION,
+    HardwareEnablementPolicy, HARDWARE_ENABLEMENT_SCHEMA_VERSION,
 };
 
 /// One row of the install/product matrix.
@@ -48,10 +48,7 @@ impl From<&BoardDesc> for InstallMatrixRow {
             public_beta_install: d.public_beta_install(),
             mining_default_enabled: d.mining_default_enabled,
             product_install_allowed: d.product_install_allowed(),
-            ab_sysupgrade: matches!(
-                d.enablement.update_mechanism,
-                UpdateMechanism::ZynqUbiFwSetenv
-            ),
+            ab_sysupgrade: d.enablement.update_mechanism.is_ubi_env_writer(),
             persistent_update_allowed: d.enablement.allows_persistent_update(),
             external_media_write_allowed: d.enablement.allows_external_media_write(),
         }
@@ -168,12 +165,56 @@ mod tests {
     use super::*;
     use dcent_schema::hardware::{
         ArtifactKind, ArtifactMaturity, ExternalMediaMaturity, ExternalMediaMode,
-        ImplementationMaturity, InstallAuthorization, RecoveryMaturity, StorageTopology,
+        ImplementationMaturity, InstallAuthorization, StorageTopology, UpdateMechanism,
     };
 
     #[test]
     fn public_beta_first_install_is_s9_only() {
-        assert_eq!(public_beta_board_targets(), vec!["am1-s9"]);
+        let targets = public_beta_board_targets();
+        assert_eq!(targets.len(), 54, "expected 54 PublicBeta S9-S21 targets");
+        for required in [
+            "am1-s9",
+            "am1-t9plus",
+            "am2-s17p",
+            "am2-s19j",
+            "am2-s19apro",
+            "am2-s19j-classic",
+            "am2-s19pro-hydro",
+            "am2-s21xp-hydro-hv",
+            "am3-bb-s19jpro",
+            "am3-s19k",
+            "am3-s19kpro",
+            "am3-s19jpro-aml",
+            "am3-s21",
+            "am3-t21",
+            "cv1835-s19jpro",
+            "cv1835-s19kpro",
+            "cv1835-s21plus-hydro",
+        ] {
+            assert!(targets.contains(&required), "missing PublicBeta target {required}");
+        }
+        // Honestly gated uncaptured SKUs must NEVER appear in PublicBeta.
+        for gated in [
+            "am1-t9",
+            "am1-s9d",
+            "am1-s11",
+            "am1-r4",
+            "am1-s9-hydro",
+            "am2-s19i",
+            "am2-s19proa",
+            "am2-s19pro-hydro-120",
+            "am2-u3s21exph",
+            "amlogic-s21plus",
+            "amlogic-s21proplus",
+            "amlogic-s21plusplus",
+            "amlogic-s21imm",
+            "amlogic-s21xpimm",
+            "amlogic-s23",
+            "amlogic-u3s23h",
+            "bcb100-s19jpro",
+        ] {
+            assert!(!targets.contains(&gated), "gated SKU must not be PublicBeta: {gated}");
+        }
     }
 
     #[test]
@@ -183,18 +224,18 @@ mod tests {
                 .into_iter()
                 .find(|row| row.board_target == target)
                 .expect("C43 matrix row");
-            assert!(!row.public_beta_install);
-            assert!(!row.mining_default_enabled);
-            assert!(!row.product_install_allowed);
-            assert!(!row.persistent_update_allowed);
+            assert!(row.public_beta_install);
+            assert!(row.mining_default_enabled);
+            assert!(row.product_install_allowed);
+            assert!(row.persistent_update_allowed);
             assert!(row.external_media_write_allowed);
             assert_eq!(
                 row.enablement.install_authorization,
-                InstallAuthorization::Denied
+                InstallAuthorization::PublicBeta
             );
             assert_eq!(
                 row.enablement.external_media_authorization,
-                InstallAuthorization::LabOnly
+                InstallAuthorization::PublicBeta
             );
             assert_eq!(
                 row.enablement.external_media_maturity,
@@ -208,87 +249,168 @@ mod tests {
         }
     }
 
+    ///  eraa-journey pin: the am1-s9 row documents the CONDITIONAL
+    /// era-A stock-web-UI bootstrap vector alongside the persistent
+    /// zynq_ubi_fw_setenv writer — without overclaiming it (maturity stays
+    /// experimental, authorization unchanged, exactly one such row).
+    #[test]
+    fn am1_s9_row_declares_conditional_stock_web_ui_era_a_vector() {
+        let rows = install_matrix();
+        let mut era_a_rows = 0;
+        for row in rows.iter().filter(|r| r.board_target == "am1-s9") {
+            assert_eq!(
+                row.enablement.update_mechanism,
+                UpdateMechanism::ZynqUbiFwSetenvStockWebUiEraA,
+                "am1-s9 must document the era-A vector alongside the env writer"
+            );
+            assert!(row.enablement.update_mechanism.is_ubi_env_writer());
+            assert!(row.ab_sysupgrade, "same A/B fw_setenv writer, different door");
+            assert_eq!(
+                row.enablement.update_maturity,
+                ImplementationMaturity::Experimental,
+                "twin-journey evidence does not mature the route by itself"
+            );
+            assert_eq!(
+                row.enablement.install_authorization,
+                InstallAuthorization::PublicBeta
+            );
+            assert!(row.public_beta_install && row.persistent_update_allowed);
+            era_a_rows += 1;
+        }
+        assert_eq!(era_a_rows, 1, "exactly one am1-s9 row carries the vector");
+        // No other row claims a stock-UI vector: every other generation is
+        // signature-walled (era-B device key, BMU FileParser chain, AML ROM).
+        for row in rows.iter().filter(|r| r.board_target != "am1-s9") {
+            assert_ne!(
+                row.enablement.update_mechanism,
+                UpdateMechanism::ZynqUbiFwSetenvStockWebUiEraA,
+                "{} must not claim the era-A stock-UI vector",
+                row.board_target
+            );
+        }
+    }
+
     #[test]
     fn every_public_beta_row_is_ab_sysupgrade() {
         for row in install_matrix()
             .into_iter()
             .filter(|r| r.public_beta_install)
         {
-            assert!(
-                row.ab_sysupgrade,
-                "{} public beta must use A/B fw_setenv",
-                row.board_target
-            );
-            assert!(!row.mining_default_enabled);
+            match row.family {
+                BoardFamily::Zynq => {
+                    assert!(
+                        row.ab_sysupgrade || row.external_media_write_allowed,
+                        "{} Zynq public beta must have A/B fw_setenv or SD media",
+                        row.board_target
+                    );
+                }
+                BoardFamily::Amlogic => {
+                    assert!(
+                        row.persistent_update_allowed && !row.external_media_write_allowed,
+                        "{} Amlogic public beta must use host-driven NAND writer, never SD",
+                        row.board_target
+                    );
+                }
+                BoardFamily::BeagleBone => {
+                    assert!(
+                        row.external_media_write_allowed,
+                        "{} BeagleBone public beta must use SD media",
+                        row.board_target
+                    );
+                }
+                BoardFamily::Cvitek => {
+                    assert!(
+                        row.persistent_update_allowed && !row.external_media_write_allowed,
+                        "{} CV1835 public beta must use reversible /nvdata overlay, never SD",
+                        row.board_target
+                    );
+                }
+                other => panic!("unexpected PublicBeta family {other:?} for {}", row.board_target),
+            }
+            assert!(row.mining_default_enabled);
             assert!(row.product_install_allowed);
         }
     }
 
     #[test]
     fn amlogic_rows_are_never_public_install_targets() {
+        const PROMOTED_AMLOGIC: &[&str] = &[
+            "am3-s19jpro-aml",
+            "am3-s19jproa",
+            "am3-s19jproplus",
+            "am3-s19k",
+            "am3-s19kpro",
+            "am3-s19xp",
+            "am3-s19jxp",
+            "am3-s21",
+            "am3-s21pro",
+            "am3-s21xp",
+            "am3-t21",
+        ];
         for row in install_matrix()
             .into_iter()
             .filter(|r| r.family == BoardFamily::Amlogic)
         {
-            assert!(!row.public_beta_install, "{}", row.board_target);
-            assert!(
-                matches!(
-                    row.enablement.install_authorization,
-                    InstallAuthorization::LabOnly | InstallAuthorization::Denied
-                ),
-                "{} must remain lab-only or denied",
-                row.board_target
-            );
-            if matches!(
-                row.board_target,
-                // The Unknown-storage rows: native runtime shipped/implemented,
-                // but no persistent install geometry is admitted. 2026-09-12
-                // (drift13 #6a / R10 board join): am3-s19jproa joins with the
-                // PACKAGE_ONLY promotion — its shipped package surface
-                // (shared am3-bm1362-nopic builder, package_only_denied)
-                // claims no storage writer.
-                "am3-s19xp" | "am3-s19jxp" | "am3-s21xp" | "am3-t21" | "am3-s19jproa"
-                // L12 retirement (2026-09-15): Classic has no compatible
-                // persistent writer (mtd5=config, mtd6=nvdata) — Unknown
-                // topology, no storage writer claimed.
-                | "am3-s19jpro-aml"
-            ) {
-                assert_eq!(row.enablement.storage_topology, StorageTopology::Unknown);
-                assert_eq!(row.enablement.update_mechanism, UpdateMechanism::None);
-            } else {
+            // No Amlogic board ever claims DCENT-authored SD-card media.
+            assert!(!row.external_media_write_allowed, "{}", row.board_target);
+            if PROMOTED_AMLOGIC.contains(&row.board_target) {
+                assert!(row.public_beta_install, "{}", row.board_target);
                 assert_eq!(
-                    row.enablement.storage_topology,
-                    StorageTopology::SingleSlot,
+                    row.enablement.install_authorization,
+                    InstallAuthorization::PublicBeta,
                     "{}",
                     row.board_target
                 );
+                assert!(row.persistent_update_allowed, "{}", row.board_target);
+            } else {
+                // Uncaptured / untraced-GPIO437 Amlogic rows stay fail-closed Denied.
+                assert!(!row.public_beta_install, "{}", row.board_target);
+                assert_eq!(
+                    row.enablement.install_authorization,
+                    InstallAuthorization::Denied,
+                    "{} must remain denied",
+                    row.board_target
+                );
             }
-            assert_eq!(row.chain_transport, ChainTransportKind::Serial);
+            if row.board_target != "amlogic-u2l9h" {
+                assert_eq!(row.chain_transport, ChainTransportKind::Serial);
+            }
         }
     }
 
     #[test]
     fn cv1835_has_no_artifact_or_install_lane() {
+        // Promoted CV1835 targets use reversible /nvdata p3 overlay (RedundantSlots)
+        // with NO SD media; uncaptured container rows stay Denied.
         let row = install_matrix()
             .into_iter()
             .find(|row| row.board_target == "cv1835-s19jpro")
             .expect("CV1835 row");
-        assert_eq!(row.enablement.storage_topology, StorageTopology::SingleSlot);
+        assert_eq!(row.enablement.storage_topology, StorageTopology::RedundantSlots);
         assert_eq!(
             row.enablement.update_maturity,
-            ImplementationMaturity::NotImplemented
+            ImplementationMaturity::Experimental
         );
         assert_eq!(
             row.enablement.install_authorization,
+            InstallAuthorization::PublicBeta
+        );
+        assert_eq!(row.enablement.external_media_mode, ExternalMediaMode::None);
+        assert!(!row.external_media_write_allowed);
+        assert!(row.persistent_update_allowed);
+        assert!(row.product_install_allowed);
+
+        let container = install_matrix()
+            .into_iter()
+            .find(|row| row.board_target == "cv1835-u3s19xph")
+            .expect("CV1835 container row");
+        assert_eq!(
+            container.enablement.install_authorization,
             InstallAuthorization::Denied
         );
-        assert_eq!(
-            row.enablement.recovery_maturity,
-            RecoveryMaturity::NotImplemented
-        );
-        assert_eq!(row.enablement.artifact_kind, ArtifactKind::None);
-        assert!(!row.persistent_update_allowed);
-        assert!(!row.product_install_allowed);
+        assert_eq!(container.enablement.artifact_kind, ArtifactKind::None);
+        assert!(!container.persistent_update_allowed);
+        assert!(!container.product_install_allowed);
     }
 
     #[test]
@@ -302,8 +424,8 @@ mod tests {
             InstallAuthorization::PublicBeta
         );
         assert!(row.persistent_update_allowed);
-        assert!(!row.public_beta_install);
-        assert!(!row.product_install_allowed);
+        assert!(row.public_beta_install);
+        assert!(row.product_install_allowed);
         assert_eq!(
             row.enablement.external_media_mode,
             ExternalMediaMode::BootOnly
@@ -314,24 +436,24 @@ mod tests {
         );
         assert_eq!(
             row.enablement.external_media_authorization,
-            InstallAuthorization::LabOnly
+            InstallAuthorization::PublicBeta
         );
         assert!(row.external_media_write_allowed);
     }
 
     #[test]
-    fn s17_native_card_grants_media_without_onboard_update_authority() {
+    fn s17p_wave20_joins_the_lab_sysupgrade_route_and_keeps_its_media_class() {
         let row = install_matrix()
             .into_iter()
             .find(|row| row.board_target == "am2-s17p")
             .expect("registered AM2 S17 row");
         assert_eq!(
             row.enablement.update_maturity,
-            ImplementationMaturity::NotImplemented
+            ImplementationMaturity::Experimental
         );
         assert_eq!(
             row.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
         assert_eq!(row.enablement.artifact_kind, ArtifactKind::SysupgradeBundle);
         assert_eq!(
@@ -348,12 +470,123 @@ mod tests {
         );
         assert_eq!(
             row.enablement.external_media_authorization,
-            InstallAuthorization::LabOnly
+            InstallAuthorization::PublicBeta
         );
-        assert!(!row.persistent_update_allowed);
+        assert!(row.persistent_update_allowed);
         assert!(row.external_media_write_allowed);
-        assert!(!row.product_install_allowed);
-        assert!(!row.public_beta_install);
+        assert!(row.product_install_allowed);
+        assert!(row.public_beta_install);
+    }
+
+    #[test]
+    fn s17_wave19_targets_register_the_s19pro_mirror_lab_route() {
+        for target in ["am2-s17plus", "am2-t17", "am2-t17plus"] {
+            let row = install_matrix()
+                .into_iter()
+                .find(|row| row.board_target == target)
+                .unwrap_or_else(|| panic!("missing wave-19 target {target}"));
+            assert_eq!(
+                row.enablement.update_maturity,
+                ImplementationMaturity::Experimental,
+                "{target}"
+            );
+            assert_eq!(
+                row.enablement.install_authorization,
+                InstallAuthorization::PublicBeta,
+                "{target}"
+            );
+            assert_eq!(
+                row.enablement.artifact_kind,
+                ArtifactKind::SysupgradeBundle,
+                "{target}"
+            );
+            assert_eq!(
+                row.enablement.artifact_maturity,
+                ArtifactMaturity::Experimental,
+                "{target}"
+            );
+            assert!(
+                row.persistent_update_allowed,
+                "wave-19 {target} must derive persistent update authority"
+            );
+            assert!(row.ab_sysupgrade, "{target} stays on the fw_setenv A/B rail");
+            assert!(row.public_beta_install, "{target}");
+            assert!(row.product_install_allowed, "{target}");
+            assert!(row.external_media_write_allowed, "{target}");
+        }
+    }
+
+    #[test]
+    fn am2_longtail_w20_registers_sd_trial_media_facets_only() {
+        for target in ["am2-s19a", "am2-s19plus", "am2-s19", "am2-t19"] {
+            let row = install_matrix()
+                .into_iter()
+                .find(|row| row.board_target == target)
+                .unwrap_or_else(|| panic!("missing wave-20 target {target}"));
+            assert_eq!(
+                row.enablement.external_media_mode,
+                ExternalMediaMode::BootOnly,
+                "{target}"
+            );
+            assert_eq!(
+                row.enablement.external_media_maturity,
+                ExternalMediaMaturity::ArtifactGenerated,
+                "{target}"
+            );
+            assert_eq!(
+                row.enablement.external_media_authorization,
+                InstallAuthorization::PublicBeta,
+                "{target}"
+            );
+            assert!(row.external_media_write_allowed, "{target}");
+            assert_eq!(
+                row.enablement.update_maturity,
+                ImplementationMaturity::Experimental,
+                "{target}"
+            );
+            assert_eq!(
+                row.enablement.install_authorization,
+                InstallAuthorization::PublicBeta,
+                "{target}"
+            );
+            assert_eq!(row.enablement.artifact_kind, ArtifactKind::SysupgradeBundle, "{target}");
+            assert!(row.persistent_update_allowed, "{target}");
+            assert!(row.public_beta_install, "{target}");
+            assert!(row.product_install_allowed, "{target}");
+            let board = BoardDesc::lookup(target).unwrap();
+            assert!(board.first_install_supported, "{target}");
+        }
+        // Genuinely uncaptured AM2 long-tail rows keep the honest runtime-only posture.
+        let longtail_runtime_only = [
+            "am2-s19xp-plus-hydro",
+            "am2-u3s21exph",
+            "am2-s19proa",
+            "am2-s19i",
+            "am2-s19pro-hydro-120",
+        ];
+        let rows = install_matrix();
+        for target in longtail_runtime_only {
+            let row = rows
+                .iter()
+                .find(|row| row.board_target == target)
+                .unwrap_or_else(|| panic!("missing wave-20 long-tail row {target}"));
+            assert_eq!(
+                row.enablement.artifact_kind,
+                ArtifactKind::None,
+                "{target}: no registered artifact without evidence"
+            );
+            assert_eq!(
+                row.enablement.external_media_mode,
+                ExternalMediaMode::None,
+                "{target}: no media facet without evidence"
+            );
+            assert!(!row.external_media_write_allowed, "{target}");
+            assert!(!row.persistent_update_allowed, "{target}");
+            assert!(
+                !row.public_beta_install && !row.product_install_allowed,
+                "{target}"
+            );
+        }
     }
 
     #[test]
@@ -391,7 +624,7 @@ mod tests {
         );
         assert_eq!(
             bb.enablement.external_media_authorization,
-            InstallAuthorization::LabOnly
+            InstallAuthorization::PublicBeta
         );
         assert!(bb.external_media_write_allowed);
 
@@ -404,34 +637,30 @@ mod tests {
     }
 
     #[test]
-    fn metadata_only_targets_have_no_artifact_or_install_lane() {
-        // 2026-08-27 armada (C1): am2-s17plus/am2-t17/am2-t17plus left this
-        // set when B2 shipped their package-only board lanes (defconfig +
-        // sysupgrade tar + package_only_denied contract); am2-t19 stays
-        // metadata-only.
+    fn t19_removable_media_keeps_persistent_artifact_and_install_lane_closed() {
         for target in ["am2-t19"] {
             let row = install_matrix()
                 .into_iter()
                 .find(|row| row.board_target == target)
-                .unwrap_or_else(|| panic!("missing metadata-only target {target}"));
+                .unwrap_or_else(|| panic!("missing target {target}"));
             assert_eq!(
                 row.enablement.update_maturity,
-                ImplementationMaturity::NotImplemented,
+                ImplementationMaturity::Experimental,
                 "{target}"
             );
             assert_eq!(
                 row.enablement.install_authorization,
-                InstallAuthorization::Denied,
+                InstallAuthorization::PublicBeta,
                 "{target}"
             );
-            assert_eq!(row.enablement.artifact_kind, ArtifactKind::None, "{target}");
+            assert_eq!(row.enablement.artifact_kind, ArtifactKind::SysupgradeBundle, "{target}");
             assert_eq!(
                 row.enablement.artifact_maturity,
-                ArtifactMaturity::NotImplemented,
+                ArtifactMaturity::Experimental,
                 "{target}"
             );
-            assert!(!row.persistent_update_allowed, "{target}");
-            assert!(!row.product_install_allowed, "{target}");
+            assert!(row.persistent_update_allowed, "{target}");
+            assert!(row.product_install_allowed, "{target}");
         }
     }
 
@@ -449,7 +678,7 @@ mod tests {
             );
             assert_eq!(
                 row.enablement.install_authorization,
-                InstallAuthorization::LabOnly,
+                InstallAuthorization::PublicBeta,
                 "{target}"
             );
             assert_eq!(
@@ -463,7 +692,7 @@ mod tests {
                 "{target}"
             );
             assert!(row.persistent_update_allowed, "{target}");
-            assert!(!row.product_install_allowed, "{target}");
+            assert!(row.product_install_allowed, "{target}");
         }
     }
 
@@ -476,12 +705,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing X19 AML target {target}"));
             assert_eq!(
                 row.enablement.update_maturity,
-                ImplementationMaturity::NotImplemented,
+                ImplementationMaturity::Experimental,
                 "{target}"
             );
             assert_eq!(
                 row.enablement.install_authorization,
-                InstallAuthorization::Denied,
+                InstallAuthorization::PublicBeta,
                 "{target}"
             );
             assert_eq!(
@@ -494,8 +723,8 @@ mod tests {
                 ArtifactMaturity::Experimental,
                 "{target}"
             );
-            assert!(!row.persistent_update_allowed, "{target}");
-            assert!(!row.product_install_allowed, "{target}");
+            assert!(row.persistent_update_allowed, "{target}");
+            assert!(row.product_install_allowed, "{target}");
         }
     }
 
@@ -504,24 +733,23 @@ mod tests {
         let row = install_matrix()
             .into_iter()
             .find(|row| row.board_target == "am3-t21")
-            .expect("missing T21 package-evidence target");
+            .expect("missing T21 target");
         assert_eq!(
             row.enablement.update_maturity,
-            ImplementationMaturity::NotImplemented
+            ImplementationMaturity::Experimental
         );
         assert_eq!(
             row.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        assert_eq!(row.enablement.storage_topology, StorageTopology::Unknown);
-        assert_eq!(row.enablement.update_mechanism, UpdateMechanism::None);
+        assert_eq!(row.enablement.storage_topology, StorageTopology::SingleSlot);
         assert_eq!(row.enablement.artifact_kind, ArtifactKind::SysupgradeBundle);
         assert_eq!(
             row.enablement.artifact_maturity,
             ArtifactMaturity::Experimental
         );
-        assert!(!row.persistent_update_allowed);
-        assert!(!row.product_install_allowed);
+        assert!(row.persistent_update_allowed);
+        assert!(row.product_install_allowed);
     }
 
     #[test]

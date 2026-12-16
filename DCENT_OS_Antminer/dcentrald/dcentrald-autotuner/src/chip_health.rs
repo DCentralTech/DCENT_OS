@@ -174,69 +174,129 @@ impl ChipHealthTracker {
     ///
     /// Call this from the background monitor each time a ChipStatsSnapshot
     /// is received. Updates the EMA error rate and trend for each chip.
+    ///
+    /// A2 (2026-10-11): when the snapshot carries a per-chip attribution
+    /// view (nonce-division decode), THAT is the authoritative per-chip
+    /// signal — per-chip entries are created on demand and updated from the
+    /// dense view instead of the synthetic chain-aggregate slot (which would
+    /// double-count the whole chain into chip 0).
     pub fn update(&mut self, snapshot: &ChipStatsSnapshot) {
         self.snapshot_interval_s = snapshot.window_duration_s;
 
+        if let Some(view) = snapshot.attribution.as_ref() {
+            if view.chip_count > 0 && !view.chip_nonces.is_empty() {
+                self.update_from_attribution(snapshot, view);
+                return;
+            }
+        }
+
         let chip_count = snapshot.chip_nonces.len().min(snapshot.chip_errors.len());
+        let chip_id = self
+            .chain_chip_ids
+            .get(&snapshot.chain_id)
+            .copied()
+            .unwrap_or(0);
 
         for chip_idx in 0..chip_count {
             let key = (snapshot.chain_id, chip_idx as u8);
             if let Some(data) = self.chips.get_mut(&key) {
                 let nonces = snapshot.chip_nonces[chip_idx];
                 let errors = snapshot.chip_errors[chip_idx];
-                let total = nonces + errors;
-
-                let error_rate = if total > 0 {
-                    errors as f64 / total as f64
-                } else {
-                    // No activity at all — could be dead chip or just idle
-                    // Keep previous EMA to avoid false positives
-                    data.ema_error_rate
-                };
-
-                // Save previous EMA for trend calculation
-                data.prev_ema_error_rate = data.ema_error_rate;
-
-                // Update EMA
-                if data.snapshot_count == 0 {
-                    // First snapshot: initialize directly
-                    data.ema_error_rate = error_rate;
-                } else {
-                    data.ema_error_rate =
-                        EMA_ALPHA * error_rate + (1.0 - EMA_ALPHA) * data.ema_error_rate;
-                }
-
-                // Update hashrate ratio EMA: actual nonces vs expected
-                // BM1387: expected_nps = (freq_mhz × 1e6 × 114_cores) / (diff × 2^32)
-                // Uses actual difficulty from snapshot instead of hardcoded 256.
-                if nonces > 0 && data.current_freq_mhz > 0 && snapshot.window_duration_s > 0.0 {
-                    // Unknown chain → chip_id 0 → empty-safe expected_nps (not silent BM1387).
-                    let chip_id = self
-                        .chain_chip_ids
-                        .get(&snapshot.chain_id)
-                        .copied()
-                        .unwrap_or(0);
-                    if let Some(expected_nps) = crate::chip_geometry::expected_nps_for_chip(
-                        chip_id,
-                        data.current_freq_mhz,
-                        snapshot.current_difficulty,
-                    ) {
-                        let expected_nonces = expected_nps * snapshot.window_duration_s;
-                        if expected_nonces > 0.0 {
-                            let ratio = (nonces as f64 / expected_nonces).min(2.0);
-                            if data.snapshot_count == 0 {
-                                data.hashrate_ratio_ema = ratio;
-                            } else {
-                                data.hashrate_ratio_ema =
-                                    EMA_ALPHA * ratio + (1.0 - EMA_ALPHA) * data.hashrate_ratio_ema;
-                            }
-                        }
-                    }
-                }
-
-                data.snapshot_count += 1;
+                Self::apply_window_with_chip_id(data, nonces, errors, snapshot, chip_id);
             }
         }
+    }
+
+    /// Per-chip update from the attribution view (dense indexes). Entries are
+    /// created on demand; the frequency baseline for new entries inherits the
+    /// chain broadcast frequency from the `(chain, 0)` entry when present
+    /// (broadcast-PLL chains share one frequency domain).
+    fn update_from_attribution(
+        &mut self,
+        snapshot: &ChipStatsSnapshot,
+        view: &crate::chip_stats::ChainAttributionView,
+    ) {
+        let chain_id = snapshot.chain_id;
+        // Resolve loop-invariant context before borrowing `self.chips`.
+        let chain_freq_mhz = self
+            .chips
+            .get(&(chain_id, 0))
+            .map(|data| data.current_freq_mhz)
+            .unwrap_or(0);
+        let chip_id = self.chain_chip_ids.get(&chain_id).copied().unwrap_or(0);
+
+        let dense = view.chip_nonces.len().min(view.chip_hw_errors.len());
+        for chip_idx in 0..dense {
+            let nonces = view.chip_nonces[chip_idx];
+            let errors = view.chip_hw_errors[chip_idx];
+            let data = self
+                .chips
+                .entry((chain_id, chip_idx as u8))
+                .or_insert_with(|| ChipHealthData {
+                    ema_error_rate: 0.0,
+                    prev_ema_error_rate: 0.0,
+                    backoff_count: 0,
+                    snapshot_count: 0,
+                    current_freq_mhz: chain_freq_mhz,
+                    profile_freq_mhz: chain_freq_mhz,
+                    hashrate_ratio_ema: 1.0,
+                });
+            Self::apply_window_with_chip_id(data, nonces, errors, snapshot, chip_id);
+        }
+    }
+
+    /// Shared per-window EMA/hashrate-ratio update for one chip entry.
+    /// Static: callable while holding a `&mut` entry from `self.chips`.
+    fn apply_window_with_chip_id(
+        data: &mut ChipHealthData,
+        nonces: u64,
+        errors: u64,
+        snapshot: &ChipStatsSnapshot,
+        chip_id: u16,
+    ) {
+        let total = nonces + errors;
+
+        let error_rate = if total > 0 {
+            errors as f64 / total as f64
+        } else {
+            // No activity at all — could be dead chip or just idle
+            // Keep previous EMA to avoid false positives
+            data.ema_error_rate
+        };
+
+        // Save previous EMA for trend calculation
+        data.prev_ema_error_rate = data.ema_error_rate;
+
+        // Update EMA
+        if data.snapshot_count == 0 {
+            // First snapshot: initialize directly
+            data.ema_error_rate = error_rate;
+        } else {
+            data.ema_error_rate = EMA_ALPHA * error_rate + (1.0 - EMA_ALPHA) * data.ema_error_rate;
+        }
+
+        // Update hashrate ratio EMA: actual nonces vs expected
+        // Uses actual difficulty from snapshot instead of hardcoded 256.
+        if nonces > 0 && data.current_freq_mhz > 0 && snapshot.window_duration_s > 0.0 {
+            if let Some(expected_nps) = crate::chip_geometry::expected_nps_for_chip(
+                chip_id,
+                data.current_freq_mhz,
+                snapshot.current_difficulty,
+            ) {
+                let expected_nonces = expected_nps * snapshot.window_duration_s;
+                if expected_nonces > 0.0 {
+                    let ratio = (nonces as f64 / expected_nonces).min(2.0);
+                    if data.snapshot_count == 0 {
+                        data.hashrate_ratio_ema = ratio;
+                    } else {
+                        data.hashrate_ratio_ema =
+                            EMA_ALPHA * ratio + (1.0 - EMA_ALPHA) * data.hashrate_ratio_ema;
+                    }
+                }
+            }
+        }
+
+        data.snapshot_count += 1;
     }
 
     /// Record that a chip was backed off by the background monitor.
@@ -517,7 +577,103 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         }
+    }
+
+    /// A2 (2026-10-11): an attribution-bearing snapshot like the am2 serial
+    /// path emits — chain-aggregate synthetic slot + dense per-chip view.
+    fn make_attributed_snapshot(
+        chain_id: u8,
+        view: crate::chip_stats::ChainAttributionView,
+    ) -> ChipStatsSnapshot {
+        ChipStatsSnapshot {
+            chain_id,
+            measurement_epoch: 0,
+            chip_nonces: vec![view.chip_nonces.iter().sum()],
+            chip_errors: vec![0],
+            window_duration_s: 60.0,
+            timestamp: Instant::now(),
+            board_temp_c: None,
+            chip_hw_errors: None,
+            chip_timeouts: None,
+            chip_duplicates: None,
+            current_difficulty: 256,
+            chip_temps_c: None,
+            psu_power_w: None,
+            attribution: Some(view),
+        }
+    }
+
+    /// Per-chip attribution creates per-chip health entries on demand and
+    /// does NOT dump the chain aggregate into chip 0 (double-count guard).
+    #[test]
+    fn attribution_view_creates_per_chip_health_entries() {
+        let mut tracker = ChipHealthTracker::new_with_chain_chip_ids(
+            &HashMap::new(),
+            HashMap::from([(0u8, 0x1362u16)]),
+        );
+        let view = crate::chip_stats::ChainAttributionView {
+            addr_interval: 2,
+            chip_count: 3,
+            chip_nonces: vec![10_000, 10_000, 0],
+            chip_hw_errors: vec![0, 500, 0],
+            out_of_range: 0,
+            unattributed: 0,
+        };
+        tracker.update(&make_attributed_snapshot(0, view));
+
+        let statuses = tracker.all_statuses();
+        assert_eq!(statuses.len(), 3, "one health entry per attributed chip");
+        let by_chip: HashMap<u8, _> =
+            statuses.iter().map(|s| (s.chip_index, s.clone())).collect();
+        // Chip 1's 500/10500 error rate must land on chip 1 ONLY — chip 0's
+        // rate stays clean (the aggregate would have smeared it everywhere).
+        assert!(by_chip[&0].error_rate_pct < 0.01, "{:?}", by_chip[&0]);
+        assert!(
+            (by_chip[&1].error_rate_pct - (500.0 / 10_500.0) * 100.0).abs() < 1e-9,
+            "{:?}",
+            by_chip[&1]
+        );
+        // Chip 2 (zero events) keeps its initialized clean state this window
+        // (dead-chip detection is the chain field guard's job).
+        assert_eq!(by_chip[&2].error_rate_pct, 0.0);
+    }
+
+    /// Snapshots WITHOUT attribution keep the legacy dense-slot behavior
+    /// (FPGA per-chip path) — byte-identical semantics.
+    #[test]
+    fn non_attributed_snapshots_keep_dense_slot_semantics() {
+        let mut profiles = HashMap::new();
+        profiles.insert(6u8, {
+            let chips = vec![make_chip(0, 650), make_chip(1, 650)];
+            let stats = TuningProfile::compute_stats(&chips, 15.0);
+            TuningProfile {
+                version: 1,
+                chip_type: "BM1387".to_string(),
+                chain_id: 6,
+                chip_count: 2,
+                voltage_mv: 9100,
+                tuned_at: "1710000000".to_string(),
+                ambient_temp_c: None,
+                optimal_voltage_mv: None,
+                estimated_power_w: 0.0,
+                estimated_efficiency_jth: 0.0,
+                equilibrium_temp_c: None,
+                thermal_refinement_duration_s: None,
+                calibrated_c_eff: None,
+                chips,
+                stats,
+                hashboard_sku: None,
+                hashboard_sku_flags: None,
+            }
+        });
+        let mut tracker = ChipHealthTracker::new(&profiles);
+        tracker.update(&make_snapshot(6, vec![100, 0], vec![0, 50]));
+        let statuses = tracker.all_statuses();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses[0].error_rate_pct < 0.01);
+        assert!((statuses[1].error_rate_pct - 100.0).abs() < 1e-9);
     }
 
     #[test]

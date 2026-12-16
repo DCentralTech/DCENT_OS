@@ -527,7 +527,7 @@ def audit_waiting_desk_module(phase: Mapping[str, Any]) -> dict[str, Any] | None
     """Expose source-level desk blockers before their live dependencies finish.
 
     A readiness audit cannot verify the phase and cannot change DAG state.  It
-    only lets the agent wave work on known source blockers concurrently with
+    only lets the lane queue work on known source blockers concurrently with
     operator evidence collection.
     """
     if phase.get("kind") != "desk" or phase["verifier"].get("kind") != "module":
@@ -722,7 +722,7 @@ def evaluate(
     }
 
 
-def emit_agent_tasks(
+def emit_lane_tasks(
     manifest: Mapping[str, Any], report: Mapping[str, Any]
 ) -> dict[str, Any]:
     phase_by_id = {phase["id"]: phase for phase in manifest["phases"]}
@@ -861,10 +861,10 @@ def emit_agent_tasks(
             }
         )
     return {
-        "schema": "dcentos.s19k-agent-wave/v1",
+        "schema": "dcentos.s19k-lane-wave/v1",
         "campaign_id": report["campaign_id"],
         "manifest_sha256": report["manifest_sha256"],
-        "max_parallel_agents": 3,
+        "max_parallel_lanes": 3,
         "tasks": tasks,
         "operator_gates": operator_gates,
     }
@@ -917,7 +917,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="operator-controlled root containing sha256/<digest>/dcentrald",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for command in ("status", "verify", "next", "emit-agent-tasks"):
+    for command in ("status", "verify", "next", "emit-lane-tasks"):
         child = subparsers.add_parser(command)
         child.add_argument("--json", action="store_true")
         if command == "verify":
@@ -943,8 +943,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"S19K_GAUNTLET_WORKFLOW_REFUSED: {error}", file=sys.stderr)
         return 1
 
-    if args.command == "emit-agent-tasks":
-        output: Mapping[str, Any] = emit_agent_tasks(manifest, report)
+    if args.command == "emit-lane-tasks":
+        output: Mapping[str, Any] = emit_lane_tasks(manifest, report)
     elif args.command == "next":
         phase_by_id = {phase["id"]: phase for phase in report["phases"]}
         output = {
@@ -956,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         output = report
 
-    if args.json or args.command in {"next", "emit-agent-tasks"}:
+    if args.json or args.command in {"next", "emit-lane-tasks"}:
         sys.stdout.buffer.write(canonical_json(output))
     else:
         print(render_status(report))

@@ -1,6 +1,6 @@
 // AutoTunerPage — hash route #/autotuner.
 //
-//  (Agent W3): hero layout above the existing AutoTunerPanel.
+//: hero layout above the existing AutoTunerPanel.
 //  Finish: premium 2-column glass-card hero with full design-system
 // primitives (.ds-glass-card, .ds-dot-live, .ds-chip, .ds-pill-numeric).
 //
@@ -161,8 +161,35 @@ export function AutoTunerPage() {
   // actively iterating (never a false convergence claim — W3 contract).
   const expectation = glossary('autotuner_expectation');
 
+  // 4-Stage Convergence Stepper state derived strictly from real daemon phase
+  const stageIdx = !status || !status.enabled || phase === 'idle' || phase === 'disabled'
+    ? 0
+    : phase === 'characterizing'
+      ? 1
+      : phase === 'background_adjust' || phase === 'thermal_refinement'
+        ? 2
+        : phase === 'verifying' || phase === 'tuned' || phase === 'partially_tuned'
+          ? 3
+          : 0;
+  const stages = [
+    { num: '01', title: 'SAFE STOCK', sub: 'Fixed PVT envelope baseline (D19 default)' },
+    { num: '02', title: 'CHARACTERIZE', sub: 'Per-chip nonce & CRC sweep' },
+    { num: '03', title: 'V/F FIT', sub: 'Thermal & frequency frontier step' },
+    { num: '04', title: 'VERIFY & LOCK', sub: 'Stable operating point verified' },
+  ];
+
   return (
     <div className="page-content" style={{ padding: '0 20px' }}>
+      {status?.enabled === false && (
+        <InfoBanner
+          tone="info"
+          title="Autotuner ships OFF by default (D19)"
+          className="autotuner-d19-banner"
+        >
+          Fresh DCENT_OS images run fixed, bounded silicon profiles until you explicitly enable the
+          autotuner below. Voltage actuation remains separately opt-in and PVT-clamped.
+        </InfoBanner>
+      )}
       {isConverging && (
         <InfoBanner
           tone="info"
@@ -177,6 +204,21 @@ export function AutoTunerPage() {
           )}
         </InfoBanner>
       )}
+
+      {/* 4-Stage Convergence Stepper */}
+      <div className="at-stepper" data-testid="autotuner-4stage-stepper" aria-label="Autotuner 4-stage convergence">
+        {stages.map((st, idx) => {
+          const done = isTuned ? true : idx < stageIdx;
+          const current = !isTuned && idx === stageIdx;
+          return (
+            <div key={st.num} className={`at-step ${done ? 'is-done' : current ? 'is-current' : ''}`}>
+              <span className="at-step-num">STAGE {st.num} {done ? '· OK' : current ? '· ACTIVE' : ''}</span>
+              <span className="at-step-title">{st.title}</span>
+              <span style={{ fontSize: '.68rem', color: 'var(--fg-secondary)' }}>{st.sub}</span>
+            </div>
+          );
+        })}
+      </div>
       <section
         className="autotuner-hero"
         aria-label="Autotuner current profile and convergence summary"

@@ -1250,6 +1250,17 @@ def verify_descriptor_against_git(
 def _remove_exact(stage: pathlib.Path, descriptor: Dict[str, Any]) -> None:
     expected_files, expected_dirs = _expected_tree(descriptor)
     _inspect_exact_tree(stage, descriptor)
+    # Destruction is reached only after full verification and token admission.
+    # Unlink permission belongs to the parent directory, not to the file.
+    # Prepare only the exact admitted directories before removing any files.
+    _require_real_directory(stage, "snapshot cleanup stage")
+    _chmod_nofollow(stage, 0o700)
+    for relative in sorted(
+        expected_dirs, key=lambda item: (item.count("/"), item)
+    ):
+        path = stage.joinpath(*relative.split("/"))
+        _require_real_directory(path, f"snapshot cleanup directory {relative}")
+        _chmod_nofollow(path, 0o700)
     for relative in sorted(
         expected_files, key=lambda item: item.count("/"), reverse=True
     ):

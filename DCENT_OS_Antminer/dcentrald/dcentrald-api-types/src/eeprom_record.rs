@@ -41,7 +41,7 @@
 //!
 //! HAL-free; pure logic. Tests cover synthetic plaintext + the JSON shape
 //! verified against `a lab unit` `hb0/hb1/hb2.parsed.json` evidence in the
-//! knowledge-base.
+//! vendor-inputs.
 
 use serde::{Deserialize, Serialize};
 
@@ -847,6 +847,33 @@ pub const BHB_SKU_CATALOG: &[BhbSkuCatalogEntry] = &[
         note: "Exact roster/PVT row; no held deployed page for this SKU and no prefix admission.",
     },
     BhbSkuCatalogEntry {
+        pattern: "BHB56804-",
+        chip_family: "BM1366",
+        model_family: "Antminer S19j XP",
+        eeprom_variant: "unknown_no_held_page",
+        confidence: "medium",
+        source: "Braiins OS 26.10 profile group; VNish 1.2.7 exact model matrix",
+        note: "Exact dashed selector with a 110-chip VNish descriptor. Deployed EEPROM format is unverified.",
+    },
+    BhbSkuCatalogEntry {
+        pattern: "BHB56902-",
+        chip_family: "BM1366",
+        model_family: "Antminer S19k Pro",
+        eeprom_variant: "unknown_no_held_page",
+        confidence: "medium",
+        source: "Braiins OS 26.10 profile group; VNish 1.2.7 exact model matrix",
+        note: "Exact dashed selector with a 77-chip VNish descriptor. Deployed EEPROM format is unverified.",
+    },
+    BhbSkuCatalogEntry {
+        pattern: "BHB56903-",
+        chip_family: "BM1366",
+        model_family: "Antminer S19k Pro",
+        eeprom_variant: "unknown_no_held_page",
+        confidence: "medium",
+        source: "VNish 1.2.7 exact model matrix",
+        note: "Exact dashed selector with a 77-chip VNish descriptor. Deployed EEPROM format is unverified.",
+    },
+    BhbSkuCatalogEntry {
         pattern: "BHB568xx / BHB569xx",
         chip_family: "BM1366",
         model_family: "S19k Pro / S19k Pro AML / S19 XP variants",
@@ -871,7 +898,7 @@ pub const BHB_SKU_CATALOG: &[BhbSkuCatalogEntry] = &[
         eeprom_variant: "unknown_no_held_page",
         confidence: "medium",
         source: "held bosminer model-list.json SHA256 c79f56e2d2a3f1e593b21d8a79a5364b2997e76f09b2ee9167fac64d1bf7dfe0",
-        note: "The exact held product map assigns BHB68603- only to S21/BM1368. No held BHB68603- EEPROM page proves a cipher or record variant, so decoding remains unadmitted.",
+        note: "The exact held product map assigns BHB68603- only to S21/BM1368. No held BHB68603- EEPROM page establishes its deployed format.",
     },
     BhbSkuCatalogEntry {
         pattern: "BHB68606",
@@ -910,8 +937,8 @@ pub const BHB_SKU_CATALOG: &[BhbSkuCatalogEntry] = &[
     //
     // W8 rank-9 (2026-08-03): the `BHB68xxx -> BM1370` catch-all that used to
     // sit after these rows is REMOVED (see the catalog doc comment above). An
-    // unknown `BHB68…` SKU resolves to `None`; only the 8 exact roster rows
-    // (BHB68601/68603[-]/68606/68701/68703/68705/68707/68709) answer.
+    // unknown `BHB68…` SKU resolves to `None`; only the exact roster rows
+    // (BHB68601/68603[-]/68606/68701[-]/68703/68705/68707/68709) answer.
     // ------------------------------------------------------------------
     BhbSkuCatalogEntry {
         pattern: "BHB68601",
@@ -934,6 +961,15 @@ pub const BHB_SKU_CATALOG: &[BhbSkuCatalogEntry] = &[
                  VNish 1.2.7 model matrix (Antminer T21, 108 chips); \
                  epic-eeprom-matched-samples-20.json (held page, format 5)",
         note: "Exact row: was swept into the broad BHB68xxx -> BM1370 catch-all.",
+    },
+    BhbSkuCatalogEntry {
+        pattern: "BHB68701-",
+        chip_family: "BM1368",
+        model_family: "T21",
+        eeprom_variant: "unknown_no_held_page",
+        confidence: "medium",
+        source: "Braiins OS 26.10 profile group; VNish 1.2.7 exact model matrix",
+        note: "Exact dashed selector with a 108-chip VNish descriptor. Deployed EEPROM format is unverified.",
     },
     BhbSkuCatalogEntry {
         pattern: "BHB68703",

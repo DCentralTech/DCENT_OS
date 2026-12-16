@@ -1,6 +1,24 @@
 #!/bin/sh
 # Shared exact 17-family post-image. Current Beta producer composes native SD;
-# the legacy package-only UBI branch retains its donor and geometry checks.
+# the legacy UBI sysupgrade branch retains its donor and geometry checks.
+#
+#  s17-update (2026-10-17): the update-mechanism route contract is now
+# PER BOARD. am2-s17plus / am2-t17 / am2-t17plus ship the am2-s19pro-mirror
+# target_sysupgrade route: installable manifest, typed Toolbox install/update
+# command with the AM2 lab gates (--artifact-dir --accept-am2-persistent-lab
+# --i-have-recovery), and host-side pre_flight_validate admission. The device
+# writers were already fw_setenv-model clones of the s17pro writer; this
+# change makes the artifact contract stop contradicting them (the on-device
+# sysupgrade hard-requires installable=true, so the old package-only tar was
+# refused by the very mechanism it shipped).
+#  bcb100-verdict (2026-10-17): am2-s17p (S17 / S17 Pro) joins the
+# same installable arm — the wave-19 lane's documented one-step integrator
+# note (engineering note 1: route case + fact + BoardDesc enablement + matrix
+# regen + re-pin). The am2-s17p device writer is byte-equivalent (it is the
+# CLONE SOURCE the siblings were named from, sha-pinned in the toolbox
+# am2_persistent_transaction inventory since before wave 19). The package-only
+# arm below stays as the fail-closed default for any future fifth board added
+# to the entry case without an explicit route decision.
 set -e
 
 [ "${1:-}" = --board-target ] && [ "$#" -ge 2 ] || {
@@ -23,10 +41,24 @@ BOARD_DIR="${BR2_EXTERNAL_DCENTOS_PATH}/board/zynq/${BUILD_TARGET}"
 BINARIES_DIR="${BINARIES_DIR:-${BASE_DIR}/images}"
 
 BOARD_FAMILY="am2"
-OUTPUT_TAR="${BINARIES_DIR}/dcentos-sysupgrade-${BUILD_TARGET}.tar"
+#  bcb100-verdict: the published Toolbox command names the ACTUAL
+# artifact basename (BUILD_TARGET; am2-s17p builds as am2-s17pro — the
+# sysupgrade-am2-s17p/ staging prefix and the BOARD_NAME stay as-is, but the
+# tar/typing must never name a file the lane does not emit).
+OUTPUT_BASENAME="dcentos-sysupgrade-${BUILD_TARGET}.tar"
+OUTPUT_TAR="${BINARIES_DIR}/${OUTPUT_BASENAME}"
 
 echo "=== DCENTos Post-Image Builder (${BUILD_TARGET}) ==="
-echo "    Exact S17 donor; model-bound UBI FIT; package-only/install-denied."
+#  per-board route contract banner (see the header comment); wave-20
+# adds am2-s17p to the installable arm.
+case "$BOARD_NAME" in
+    am2-s17p|am2-s17plus|am2-t17|am2-t17plus)
+        echo "    Exact S17 donor; model-bound UBI FIT; target_sysupgrade installable (lab-gated)."
+        ;;
+    *)
+        echo "    Exact S17 donor; model-bound UBI FIT; package-only/install-denied."
+        ;;
+esac
 echo ""
 
 # -----------------------------------------------------------------------------
@@ -287,15 +319,33 @@ cat > "$SUP_DIR/MANIFEST.json" << EOF
 }
 EOF
 
-# Final manifest/signature rewrite through the shared helper. This is a
-# package-validation artifact only: no Toolbox install/update route is emitted.
-DCENT_TOOLBOX_INSTALL_COMMAND=""
-DCENT_TOOLBOX_UPDATE_COMMAND=""
-DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=true
-DCENT_TOOLBOX_INSTALL_MODE=package_only_denied
-DCENT_TARGET_SIDE_SYSUPGRADE=true
-DCENT_PACKAGE_INSTALLABLE=false
-DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-unvalidated_target_sysupgrade}"
+# Final manifest/signature rewrite through the shared helper.
+# s17-update: am2-s17plus/am2-t17/am2-t17plus emit the am2-s19pro-mirror
+# target_sysupgrade installable route contract (registration only — no live
+# unit, lab authorization via the AM2 gate flags enforced by
+# dcent_require_toolbox_install_contract).  bcb100-verdict: am2-s17p
+# joins the same arm (the wave-19 integrator note). The package-only arm is
+# the fail-closed default for any future board without an explicit route
+# decision.
+case "$BOARD_NAME" in
+    am2-s17p|am2-s17plus|am2-t17|am2-t17plus)
+        DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir> --accept-am2-persistent-lab --i-have-recovery"
+        DCENT_TOOLBOX_UPDATE_COMMAND="$DCENT_TOOLBOX_INSTALL_COMMAND"
+        DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=true
+        DCENT_TOOLBOX_INSTALL_MODE=target_sysupgrade
+        DCENT_TARGET_SIDE_SYSUPGRADE=true
+        DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-unvalidated_target_sysupgrade}"
+        ;;
+    *)
+        DCENT_TOOLBOX_INSTALL_COMMAND=""
+        DCENT_TOOLBOX_UPDATE_COMMAND=""
+        DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=true
+        DCENT_TOOLBOX_INSTALL_MODE=package_only_denied
+        DCENT_TARGET_SIDE_SYSUPGRADE=true
+        DCENT_PACKAGE_INSTALLABLE=false
+        DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-unvalidated_target_sysupgrade}"
+        ;;
+esac
 . "$PROJECT_ROOT/scripts/lib/am2_native_ota_payload.sh"
 dcent_stage_am2_native_ota_payload || exit 1
 
@@ -323,15 +373,26 @@ tar tf "$OUTPUT_TAR" | sed 's/^/  /'
 # -----------------------------------------------------------------------------
 # Build info file
 # -----------------------------------------------------------------------------
+DCENT_BUILD_INFO_ROUTE="Package-only artifact: stock first-install and all Toolbox install/
+            update routing remain denied."
+case "$BOARD_NAME" in
+    am2-s17p|am2-s17plus|am2-t17|am2-t17plus)
+        DCENT_BUILD_INFO_ROUTE="Installable target_sysupgrade artifact (wave-19 s17-update):
+            DCENT_OS-to-DCENT_OS A/B refresh route registered at LAB
+            authorization only (--accept-am2-persistent-lab --i-have-recovery
+            gates; restore-verified backup + root SSH + signed package).
+            Stock first-install remains denied — this is not a stock
+            first-install capsule."
+        ;;
+esac
 cat > "${BINARIES_DIR}/BUILD_INFO.txt" << EOF
 === DCENTos ${BUILD_TARGET} Build Info (EXPERIMENTAL package) ===
 Build date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
 Board:      ${BOARD_NAME} (exact Zynq AM2 17-series variant)
 Board family: ${BOARD_FAMILY}
 Status:     Exact 17-family UBI boot donor admitted via ${KERNEL_SRC}.
-            Package-only artifact: stock first-install and all Toolbox install/
-            update routing remain denied.
-            No live S17 / S17 Pro cold-boot, rollback, thermal, or accepted-
+            ${DCENT_BUILD_INFO_ROUTE}
+            No live ${BOARD_NAME} cold-boot, rollback, thermal, or accepted-
             share proof exists. Persistent use remains explicit lab-only.
 
 Sysupgrade tarball:

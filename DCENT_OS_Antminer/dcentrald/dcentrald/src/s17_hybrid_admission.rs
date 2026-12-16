@@ -1,7 +1,7 @@
 //! One-shot admission for the AM2/Zynq BM1397 (S17-family) hybrid route.
 //!
 //! Mirrors [`crate::s19j_hybrid_admission`] for the 2026-08-27
-//! `antminer17-unlock-armada` promotion (agent B1). `AsicProtocolAdmission`
+//! `antminer17-unlock-armada` promotion. `AsicProtocolAdmission`
 //! proves only that a descriptor and one runtime ASIC identity agree; this
 //! module additionally binds the exact carrier observation, the per-target
 //! controller class from the stock-RE adjudication, and the configured ASIC

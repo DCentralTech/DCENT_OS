@@ -9,7 +9,7 @@
 //    (A10 Universal API manual)
 //
 // Privileged commands extracted from the Avalon Family mobile app
-// — not in the public docs but visible
+// () — not in the public docs but visible
 // in the Flutter+Rust client. Documented in
 //    §1.
 //

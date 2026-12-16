@@ -1,0 +1,35 @@
+# DCENT_OS Buildroot defconfig — Antminer S19 XP (Sophgo CV1835, CVCtrl_BHB56XXX).
+#
+# Chip:    BM1366 (3x110 M1 selector: BHB56801; APW12/APW17@0x10).
+# Kernel:  Rides verified stock 4.9.38 aarch64 kernel + FDT 5b62a37d (NO kernel/FIP/p1 build).
+# Layers:  Layer A /nvdata signed cv-service-tar + Layer B reversible backup-first p3 overlay.
+
+BR2_aarch64=y
+BR2_cortex_a53=y
+
+BR2_TOOLCHAIN_EXTERNAL=y
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM=y
+BR2_TOOLCHAIN_EXTERNAL_DOWNLOAD=y
+BR2_TOOLCHAIN_EXTERNAL_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/aarch64-linux-gnu/gcc-linaro-7.2.1-2017.11-x86_64_aarch64-linux-gnu.tar.xz"
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM_PREFIX="aarch64-linux-gnu"
+BR2_TOOLCHAIN_EXTERNAL_GCC_7=y
+BR2_TOOLCHAIN_EXTERNAL_HEADERS_4_10=y
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM_GLIBC=y
+BR2_TOOLCHAIN_EXTERNAL_CXX=y
+BR2_TOOLCHAIN_EXTERNAL_FORTRAN=y
+BR2_TOOLCHAIN_EXTERNAL_OPENMP=y
+
+# BR2_LINUX_KERNEL is not set
+# BR2_TARGET_UBOOT is not set
+
+BR2_TARGET_GENERIC_HOSTNAME="dcentos-cv1835-s19xp"
+BR2_TARGET_GENERIC_ISSUE="DCENT_OS for Antminer S19 XP (CV1835 Layer A/B) - D-Central Technologies"
+
+BR2_TARGET_ROOTFS_CPIO=y
+BR2_TARGET_ROOTFS_CPIO_GZIP=y
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_DCENTOS_PATH)/board/common/busybox-stat.fragment"
+
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_DCENTOS_PATH)/board/common/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/cvitek/cv1835-common/rootfs-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/cvitek/cv1835-common/post-build.sh $(BR2_EXTERNAL_DCENTOS_PATH)/board/common/prune-runtime-research-tools.sh"
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/cvitek/cv1835-common/post-image.sh"
+BR2_ROOTFS_POST_SCRIPT_ARGS="cv1835-s19xp"

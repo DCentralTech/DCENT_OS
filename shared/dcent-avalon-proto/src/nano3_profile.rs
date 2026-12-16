@@ -5,8 +5,8 @@
 // held K210 industrial firmware images. A stock Nano 3 telemetry string that
 // resembles an industrial silicon token is not sufficient evidence to project
 // this K230 home miner into that registry. Nano 3S is also a separate target:
-// its public architecture and held image do not establish the non-S UART
-// contract captured here.
+// it has its own development-stage profile (`nano3s_profile`, 2026-11-03) and
+// must never inherit the non-S UART contract captured here.
 //
 // The row carries identity and receive-side enumeration facts only. Resolving
 // it grants neither native UART transmit authority nor mining authority.
@@ -121,7 +121,9 @@ impl Nano3TargetProfile {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Nano3ProfileError {
     #[error(
-        "Nano 3S target `{0}` is separate and unknown; non-S Nano 3 identity, UART, ASIC-count, or custody evidence must not be inherited"
+        "Nano 3S target `{0}` is a separate target; non-S Nano 3 identity, UART, ASIC-count, or \
+         custody evidence must not be inherited — resolve 3S tokens through `nano3s_profile` \
+         (development-stage, identity-only)"
     )]
     Nano3sIsSeparateUnknownTarget(String),
 
@@ -207,7 +209,9 @@ mod tests {
                 err,
                 Nano3ProfileError::Nano3sIsSeparateUnknownTarget(_)
             ));
-            assert!(err.to_string().contains("separate and unknown"));
+            let message = err.to_string();
+            assert!(message.contains("separate target"), "{message}");
+            assert!(message.contains("nano3s_profile"), "{message}");
         }
         assert_eq!(resolve("a14x").unwrap(), None);
     }

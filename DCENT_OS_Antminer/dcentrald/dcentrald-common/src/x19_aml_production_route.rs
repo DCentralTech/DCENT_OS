@@ -428,16 +428,16 @@ mod tests {
             ));
             assert_eq!(
                 board.enablement.install_authorization,
-                InstallAuthorization::Denied
+                InstallAuthorization::PublicBeta
             );
-            assert!(!board.public_beta_install());
-            assert!(!board.mining_default_enabled);
+            assert!(board.public_beta_install());
+            assert!(board.mining_default_enabled);
 
             let producer = primary_artifact_producer(target).expect("registered artifact producer");
             assert!(producer.package_validated);
             assert_eq!(
                 producer.install_contract,
-                ArtifactInstallContract::PackageOnlyDenied
+                ArtifactInstallContract::GuardedAmlogicRootfsWindow
             );
         }
     }

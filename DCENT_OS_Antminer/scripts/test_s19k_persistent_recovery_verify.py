@@ -526,7 +526,7 @@ class PersistentRecoveryVerifierTests(unittest.TestCase):
     def test_held_signed_stock_chain_if_present(self) -> None:
         held = (
             SCRIPT.parents[3]
-            / ""
+            / "vendor-inputs/extractions/antminer-stock/s19kpro-bmu-20240409"
             / recovery.STOCK_BMU.filename
         )
         if not held.is_file():

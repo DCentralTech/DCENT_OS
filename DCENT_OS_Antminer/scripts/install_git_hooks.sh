@@ -18,3 +18,8 @@ for hook in pre-commit pre-push; do
 done
 printf 'Pre-commit runs ci_offline_gates.sh --blocking; pre-push runs make verify.\n'
 printf 'DCENT_SKIP_VERIFY=1 is a hook-only emergency bypass; release still runs make verify.\n'
+printf 'On the desk host the pre-commit hook delegates the blocking tier to\n'
+printf '~/bin/dcent-gates-as-root (sudo -n) when the committer is unprivileged.\n'
+printf 'Template + install instructions: scripts/git-hooks/dcent-gates-as-root.sh.\n'
+printf 'The heavy lock is scoped per checkout (/tmp/dcent-heavy.<sha256-root[:16]>.lock);\n'
+printf 'override with DCENT_HEAVY_LOCK for diagnostics.\n'

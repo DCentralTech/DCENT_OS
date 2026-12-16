@@ -45,6 +45,7 @@ pub enum PowerError {
     },
     /// No voltage regulator detected
     NoRegulatorFound,
+    Ds4432uAcknowledgementRequired,
     /// The regulator has no software-off command; callers must cut the
     /// board-level buck-enable GPIO to remove ASIC power.
     RequiresBuckCut(String),
@@ -64,6 +65,8 @@ pub enum PowerError {
     RegulatorFault { status_word: u16, msg: String },
     /// Power IC initialization failed
     InitFailed(String),
+    /// Independent VCORE ADC readback failed, drifted beyond ±50 mV, or latched a cut
+    VcoreReadbackFault { detail: String },
 }
 
 impl core::fmt::Display for PowerError {
@@ -80,9 +83,15 @@ impl core::fmt::Display for PowerError {
                 requested_mv, min_mv, max_mv
             ),
             Self::NoRegulatorFound => write!(f, "No voltage regulator found on I2C bus"),
+            Self::Ds4432uAcknowledgementRequired => {
+                write!(f, "DS4432U electrical risk requires owner acknowledgement")
+            }
             Self::RequiresBuckCut(msg) => write!(f, "Buck GPIO cut required: {}", msg),
             Self::RegulatorFault { msg, .. } => write!(f, "Regulator fault: {}", msg),
             Self::InitFailed(msg) => write!(f, "Power init failed: {}", msg),
+            Self::VcoreReadbackFault { detail } => {
+                write!(f, "VCORE readback fault: {}", detail)
+            }
         }
     }
 }
@@ -112,6 +121,18 @@ pub struct PowerTelemetry {
     pub input_voltage_mv: f32,
     /// Voltage regulator temperature in degrees C
     pub vreg_temp_c: f32,
+}
+
+impl PowerTelemetry {
+    /// Returns true when at least one electrical telemetry field was read
+    /// cleanly (non-NaN). Used by the I2C dead-bus watchdog so an all-NaN
+    /// snapshot is not mistaken for a live bus.
+    pub fn power_valid(&self) -> bool {
+        !self.voltage_mv.is_nan()
+            || !self.current_ma.is_nan()
+            || !self.power_w.is_nan()
+            || !self.input_voltage_mv.is_nan()
+    }
 }
 
 // ===========================================================================
@@ -406,6 +427,51 @@ impl Tps546Config {
         }
     }
 
+    /// Config for Gamma Duo (2x BM1370 on 5V supply, single voltage domain,
+    /// 35 W nominal / 40 W ceiling). Raises the TPS546 output overcurrent limits
+    /// above `single_asic()` (25/30 A) so dual-chip load (~30–35 A at 1.15 V)
+    /// does not nuisance-trip IOUT_OC while keeping 5V VIN protection intact.
+    pub fn gamma_duo() -> Self {
+        Self {
+            iout_oc_warn: 35.0,
+            iout_oc_fault: 40.0,
+            ..Self::single_asic()
+        }
+    }
+
+    /// Config for NerdQAxe++ Rev 7 (4x BM1370 in 2 series voltage domains,
+    /// ~2.4 V rail, 12 V input, dual stacked TPS546 at 0x24 — matches upstream
+    /// `Rev7TPS546::TPS546_create_dual_config()`).
+    pub fn nerdqaxe_pp_rev7() -> Self {
+        Self {
+            vin_on: 11.0,
+            vin_off: 10.5,
+            vin_uv_warn: 11.0,
+            vin_ov_fault: 14.0,
+            vout_min: 1.0,
+            vout_max: 3.0,
+            vout_default: 2.4,
+            iout_oc_warn: 90.0,
+            iout_oc_fault: 100.0,
+            scale_loop: 0.125,
+            stack_config: 0x0001,
+            sync_config: 0xD0,
+            compensation: Some([0x12, 0x34, 0x42, 0x25, 0x04]),
+            tolerate_isolated_cml: true,
+            vout_ov_fault_ratio: 1.25,
+            vout_ov_warn_ratio: 1.16,
+            vout_uv_warn_ratio: 0.90,
+            vout_uv_fault_ratio: 0.75,
+            vout_margin_high_ratio: 1.10,
+            vout_margin_low_ratio: 0.90,
+            switch_freq_khz: 650,
+            ton_rise_ms: 3,
+            ot_warn_c: 105,
+            ot_fault_c: 145,
+            phase_register: 0xFF,
+        }
+    }
+
     /// Config for Gamma Turbo / GT (2x BM1370, 12V input, 2x TPS546 in parallel).
     ///
     /// Two hardware revisions exist:
@@ -561,6 +627,18 @@ impl Tps546 {
             } else {
                 exponent_raw as i8
             };
+            // Only absolute ULINEAR16 (bits[7:5] == 0) with a sane TPS546
+            // exponent (-12..=-4) may be used. Refuse unsupported/relative modes
+            // BEFORE writing any PMBus register.
+            if vout_mode & 0xE0 != 0 || !(-12..=-4).contains(&vout_exponent) {
+                error!(
+                    "TPS546 at 0x{:02x}: unsupported VOUT_MODE=0x{:02x} (exponent={}) — refusing before any register write",
+                    addr, vout_mode, vout_exponent
+                );
+                return Err(PowerError::InitFailed(format!(
+                    "TPS546 0x{addr:02x}: unsupported VOUT_MODE 0x{vout_mode:02x}"
+                )));
+            }
 
             info!(
                 "TPS546 at 0x{:02x}: VOUT_MODE=0x{:02x}, exponent={}",
@@ -1457,49 +1535,75 @@ impl Tps546 {
             ),
         }
 
-        // Read actual VOUT to verify
-        match i2c.read_reg_u16_le(ch.addr, pmbus::READ_VOUT) {
-            Ok(raw) => {
-                let vout = pmbus_ulinear16_to_f32(raw, ch.vout_exponent);
-                if self.voltage_domains > 1 {
-                    info!(
-                        "TPS546 0x{:02x}: Actual VOUT = {:.3}V ({:.0}mV per domain, {} domains)",
-                        ch.addr,
-                        vout,
-                        vout / self.voltage_domains as f32 * 1000.0,
-                        self.voltage_domains
-                    );
-                } else {
-                    info!("TPS546 0x{:02x}: Actual VOUT = {:.3}V", ch.addr, vout);
-                }
-
-                // HALPWR-7: compare READ_VOUT against the commanded setpoint. A
-                // rail that enables but sits well below command (failed phase,
-                // marginal supply, ASIC soft-short) used to return Ok silently;
-                // surface it as a SOFT warning so first-boot diagnosis sees a
-                // sagging rail instead of mining on it. Under-volt is benign for
-                // the silicon, so we do NOT fail enable() — the per-domain-scaled
-                // tolerance decision is the pure `safety::vout_reached_setpoint`.
-                if let Ok(cmd_raw) = i2c.read_reg_u16_le(ch.addr, pmbus::VOUT_COMMAND) {
-                    let cmd_v = pmbus_ulinear16_to_f32(cmd_raw, ch.vout_exponent);
-                    if !crate::safety::vout_reached_setpoint(
-                        vout,
-                        cmd_v,
-                        self.voltage_domains,
-                        crate::safety::VOUT_SETTLE_TOL_PER_DOMAIN_MV,
-                    ) {
-                        warn!(
-                            "TPS546 0x{:02x}: rail did not reach setpoint after enable — READ_VOUT={:.3}V vs VOUT_CMD={:.3}V (Δ={:.0}mV, {} domains). Check supply/phase before relying on hashrate.",
-                            ch.addr,
-                            vout,
-                            cmd_v,
-                            (vout - cmd_v).abs() * 1000.0,
-                            self.voltage_domains
-                        );
-                    }
-                }
+        // Read actual VOUT to verify the enabled rail reached its setpoint.
+        // Fail closed on read failure or out-of-tolerance output: command
+        // OPERATION_OFF immediately and return an error so the rail never stays
+        // energized in an unverified or sagging/overshoot state.
+        let read_vout_raw = match i2c.read_reg_u16_le(ch.addr, pmbus::READ_VOUT) {
+            Ok(raw) => raw,
+            Err(e) => {
+                error!(
+                    "TPS546 0x{:02x}: READ_VOUT failed after enable ({}) — commanding OPERATION_OFF",
+                    ch.addr, e
+                );
+                let _ = i2c.write_reg_u8(ch.addr, pmbus::OPERATION, pmbus::OPERATION_OFF);
+                return Err(PowerError::RegulatorFault {
+                    status_word: 0,
+                    msg: format!("TPS546 0x{:02x}: READ_VOUT failed after enable: {}", ch.addr, e),
+                });
             }
-            Err(_) => {}
+        };
+        let vout = pmbus_ulinear16_to_f32(read_vout_raw, ch.vout_exponent);
+        if self.voltage_domains > 1 {
+            info!(
+                "TPS546 0x{:02x}: Actual VOUT = {:.3}V ({:.0}mV per domain, {} domains)",
+                ch.addr,
+                vout,
+                vout / self.voltage_domains as f32 * 1000.0,
+                self.voltage_domains
+            );
+        } else {
+            info!("TPS546 0x{:02x}: Actual VOUT = {:.3}V", ch.addr, vout);
+        }
+
+        let cmd_raw = match i2c.read_reg_u16_le(ch.addr, pmbus::VOUT_COMMAND) {
+            Ok(raw) => raw,
+            Err(e) => {
+                error!(
+                    "TPS546 0x{:02x}: VOUT_COMMAND readback failed after enable ({}) — commanding OPERATION_OFF",
+                    ch.addr, e
+                );
+                let _ = i2c.write_reg_u8(ch.addr, pmbus::OPERATION, pmbus::OPERATION_OFF);
+                return Err(PowerError::RegulatorFault {
+                    status_word: 0,
+                    msg: format!(
+                        "TPS546 0x{:02x}: VOUT_COMMAND readback failed after enable: {}",
+                        ch.addr, e
+                    ),
+                });
+            }
+        };
+        let cmd_v = pmbus_ulinear16_to_f32(cmd_raw, ch.vout_exponent);
+        if !crate::safety::vout_reached_setpoint(
+            vout,
+            cmd_v,
+            self.voltage_domains,
+            crate::safety::VOUT_SETTLE_TOL_PER_DOMAIN_MV,
+        ) {
+            let msg = format!(
+                "TPS546 0x{:02x}: rail did not reach setpoint after enable — READ_VOUT={:.3}V vs VOUT_CMD={:.3}V (Δ={:.0}mV, {} domains)",
+                ch.addr,
+                vout,
+                cmd_v,
+                (vout - cmd_v).abs() * 1000.0,
+                self.voltage_domains
+            );
+            error!("{} — commanding OPERATION_OFF", msg);
+            let _ = i2c.write_reg_u8(ch.addr, pmbus::OPERATION, pmbus::OPERATION_OFF);
+            return Err(PowerError::RegulatorFault {
+                status_word: 0,
+                msg,
+            });
         }
 
         Ok(())
@@ -1925,6 +2029,8 @@ impl Tps546 {
 pub struct Ds4432u {
     /// I2C address (typically 0x48)
     addr: u8,
+    risk_acknowledged: bool,
+    network: Option<crate::ds4432u_rail::Network>,
 }
 
 /// DS4432U default I2C address
@@ -1937,11 +2043,6 @@ const DS4432U_REG_OUT0: u8 = 0xF8;
 #[allow(dead_code)]
 const DS4432U_REG_OUT1: u8 = 0xF9;
 
-// DS4432U transfer-function constants (VREF / R_FB_TOP / R_FB_BOT / R_FS / IFS)
-// and the `change → reg` math now live in the host-pure `power_convert` module
-// (`ds4432u_dac_code`), so `set_voltage_mv` below calls it for a byte-identical,
-// host-tested regulator write.
-
 impl Ds4432u {
     /// Initialize the DS4432U DAC.
     pub fn new(i2c: &mut I2cBus, addr: u8) -> Result<Self, PowerError> {
@@ -1949,7 +2050,12 @@ impl Ds4432u {
             return Err(PowerError::NoRegulatorFound);
         }
         info!("DS4432U detected at 0x{:02x}", addr);
-        Ok(Self { addr })
+        // The owner-consent source is selected separately. Discovery never grants it.
+        Ok(Self {
+            addr,
+            risk_acknowledged: false,
+            network: None,
+        })
     }
 
     /// Initialize with default address (0x48).
@@ -1957,24 +2063,16 @@ impl Ds4432u {
         Self::new(i2c, DS4432U_ADDR)
     }
 
-    /// Set the output voltage in millivolts.
-    ///
-    /// Calculates the required DAC code based on the feedback network
-    /// and writes it to the DS4432U output register.
+    /// Set the output voltage in millivolts using the revision-bound schematic
+    /// network. Refuses any unacknowledged or revision-unbound write.
     pub fn set_voltage_mv(&self, i2c: &mut I2cBus, voltage_mv: u16) -> Result<(), PowerError> {
-        // HALPWR-3 defense-in-depth + the ESP-Miner DS4432U+ transfer function are
-        // now in the host-pure `power_convert::ds4432u_dac_code`, which returns
-        // `None` for exactly the conditions this guard previously rejected
-        // (`vout < 0.0` defensive, or `voltage_mv > DRIVER_VOLTAGE_CEILING_MV`).
-        // The upstream `PowerManager::set_voltage` board clamp normally runs first
-        // and is tighter on every real board; this driver ceiling only ever makes
-        // the driver MORE conservative (these boards cannot disable the rail over
-        // I2C, so over-volt recovery is hard). Byte-identical to the prior inline
-        // math: `reg = ceil(change) as u8`, source bit set when `Vout > VREF`.
-        let reg = match crate::power_convert::ds4432u_dac_code(
-            voltage_mv,
-            crate::safety::DRIVER_VOLTAGE_CEILING_MV,
-        ) {
+        if !self.risk_acknowledged {
+            return Err(PowerError::Ds4432uAcknowledgementRequired);
+        }
+        let reg = match self
+            .network
+            .and_then(|net| net.out0(voltage_mv, crate::safety::DRIVER_VOLTAGE_CEILING_MV))
+        {
             Some(code) => code,
             None => {
                 return Err(PowerError::VoltageOutOfRange {
@@ -1986,11 +2084,12 @@ impl Ds4432u {
         };
 
         info!(
-            "DS4432U: Setting voltage to {} mV (code=0x{:02x})",
-            voltage_mv, reg
+            "DS4432U: Setting voltage to {} mV (code=0x{:02x}, network={:?})",
+            voltage_mv, reg, self.network
         );
 
-        i2c.write(self.addr, &[DS4432U_REG_OUT0, reg])?;
+        crate::ds4432u_guard::DS_RAIL.while_permitted(|| i2c.write(self.addr, &[DS4432U_REG_OUT0, reg]))
+            .ok_or(PowerError::Ds4432uAcknowledgementRequired)??;
         Ok(())
     }
 }
@@ -2035,26 +2134,19 @@ impl Ina260 {
             return Err(PowerError::NoRegulatorFound);
         }
 
-        // Verify manufacturer ID
-        let mfr_id = i2c.read_reg_u16_be(addr, ina260_regs::MANUFACTURER_ID)?;
-        if mfr_id != 0x5449 {
-            warn!(
-                "INA260 unexpected manufacturer ID: 0x{:04x} (expected 0x5449)",
-                mfr_id
-            );
-        }
-
-        let die_id = i2c.read_reg_u16_be(addr, ina260_regs::DIE_ID)?;
-        info!(
-            "INA260 detected at 0x{:02x}: MFR=0x{:04x}, DIE=0x{:04x}",
-            addr, mfr_id, die_id
-        );
-
-        // Configure: continuous current + voltage, 1.1ms conversion, 4x averaging
-        // Config = 0b_0110_0010_0010_0111 = 0x6227
-        let config: u16 = 0x6227;
-        i2c.write_reg_u16_be(addr, ina260_regs::CONFIG, config)?;
-
+        crate::ds4432u_guard::initialize_ina260(
+            |reg, value| match value {
+                None => Ok(i2c.read_reg_u16_be(addr, reg)?),
+                Some(config) => {
+                    i2c.write_reg_u16_be(addr, reg, config)?;
+                    Ok(0)
+                }
+            },
+            |id| PowerError::RegulatorFault {
+                status_word: 0,
+                msg: format!("Unexpected INA260 identity word {id:#06x}"),
+            },
+        )?;
         Ok(Self { addr })
     }
 
@@ -2151,6 +2243,14 @@ pub struct PowerManager {
     tps5364x: Option<crate::tps5364x::Tps5364x>,
     /// DS4432U driver (if present)
     ds4432u: Option<Ds4432u>,
+    /// Revision-bound DS4432U schematic network (Max 2.2 / Ultra 205 only).
+    ds4432u_network: Option<crate::ds4432u_rail::Network>,
+    /// Latched DS4432U OUT0 + fresh ADC feedback state.
+    ds4432u_rail: crate::ds4432u_rail::RailState,
+    /// Independent calibrated ADC1_CH1 VCORE sampler (returns microvolts).
+    ds4432u_adc: core::cell::RefCell<Option<Box<dyn FnMut() -> Option<u32>>>>,
+    /// Active DS4432U rail guard (device singleton in production, per-test in host traces).
+    ds4432u_guard: &'static crate::ds4432u_guard::RailGuard,
     /// INA260 power monitor (if present)
     ina260: Option<Ina260>,
     /// Board voltage safety limits
@@ -2160,11 +2260,195 @@ pub struct PowerManager {
     voltage_domains: u16,
     /// Power offset for board-level losses not measured by the regulator
     power_offset_w: f32,
-    /// Best-known target voltage for regulators without direct readback.
-    last_set_voltage_mv: u16,
 }
 
 impl PowerManager {
+    /// Read-only preflight, before reset release or any rail owner. Address 0x48
+    /// is shared with thermal sensors, so an ACK alone cannot identify a DAC.
+    pub fn requires_ds4432u_ack(i2c: &mut I2cBus, board: &BoardConfig) -> bool {
+        if board.ds4432u_declared() {
+            return true;
+        }
+        let possible_dac = i2c.probe(DS4432U_ADDR);
+        let mixed_family = BoardConfig::family_has_ds4432u(board.model);
+        // SMBus count byte and TI part identifiers from ESP-Miner main/power/TPS546.c.
+        let id = i2c.write_read(TPS546_ADDR, &[pmbus::IC_DEVICE_ID], 7);
+        let confirmed_tps546 = id.as_deref().is_ok_and(|id| board.recognizes_tps546(id));
+        #[cfg(feature = "power-tps5364x")]
+        let confirmed_tps5364x =
+            board.power_controller == crate::board::PowerControllerKind::Tps5364x
+                && crate::tps5364x::probe(i2c).is_some();
+        #[cfg(not(feature = "power-tps5364x"))]
+        let confirmed_tps5364x = false;
+        let known_regulator = confirmed_tps546 || confirmed_tps5364x;
+        // Only a registered thermometer can explain a second responder at 0x48.
+        // Mixed DS/TPS families have no such exemption.
+        // TI TMP1075 returns big-endian DIEID 0x7500 on reg 0x0F; pin-compatible
+        // TMP1075N omits reg 0x0F (NACKs it), which is accepted ONLY on non-mixed
+        // TMP1075 boards whose own regulator (TPS5364x@0x71 or Rev7 TPS546@0x24)
+        // is positively identified and whose temp register 0x00 reads cleanly.
+        let known_thermometer = !mixed_family && possible_dac && {
+            use crate::board::{BoardVersionProfile, TempSensorKind};
+            use crate::tmp1075_convert::{REG_DEVICE_ID, REG_TEMP, TMP1075_DEVICE_ID};
+            BoardVersionProfile::find(&board.board_version).is_some_and(|row| {
+                row.model == board.model
+                    && row.temp_sensor == TempSensorKind::Tmp1075
+                    && match i2c.read_reg_u16_be(DS4432U_ADDR, REG_DEVICE_ID) {
+                        Ok(id) => id == TMP1075_DEVICE_ID,
+                        Err(_) => {
+                            known_regulator
+                                && i2c.read_reg_u16_be(DS4432U_ADDR, REG_TEMP).is_ok()
+                        }
+                    }
+            })
+        };
+        let ambiguous = possible_dac && !(known_thermometer && known_regulator);
+        // A late DAC may be silent during the first probe. Require positive
+        // regulator evidence on any path that can bind an enable or release reset.
+        board.rail_probe_inconclusive(known_regulator)
+            || board.ds4432u_ack_required(confirmed_tps546, ambiguous)
+    }
+
+    /// Read-only verification before arming a PMBus-only cut on boards without
+    /// a discrete buck-enable GPIO: requires no DS4432U conflict, a registered
+    /// TPS546 `IC_DEVICE_ID`, a valid absolute ULINEAR16 `VOUT_MODE` exponent,
+    /// and a readable `OPERATION` register. Never writes any register.
+    pub fn can_arm_single_pmbus_cut(i2c: &mut I2cBus, board: &BoardConfig) -> bool {
+        if Self::requires_ds4432u_ack(i2c, board) {
+            return false;
+        }
+        let id = match i2c.write_read(TPS546_ADDR, &[pmbus::IC_DEVICE_ID], 7) {
+            Ok(id) => id,
+            Err(_) => return false,
+        };
+        if !board.recognizes_tps546(&id) {
+            return false;
+        }
+        let vout_mode = match i2c.read_reg_u8(TPS546_ADDR, pmbus::VOUT_MODE) {
+            Ok(mode) => mode,
+            Err(_) => return false,
+        };
+        let exponent_raw = vout_mode & 0x1F;
+        let vout_exponent = if exponent_raw > 15 {
+            exponent_raw as i8 - 32
+        } else {
+            exponent_raw as i8
+        };
+        if vout_mode & 0xE0 != 0 || !(-12..=-4).contains(&vout_exponent) {
+            return false;
+        }
+        i2c.read_reg_u8(TPS546_ADDR, pmbus::OPERATION).is_ok()
+    }
+
+    /// Read-only probe for a NerdQAxe++ Rev 7 dual-TPS546 buck at 0x24
+    /// (upstream `NerdQaxePlus2::probeRev7Buck`, recognizing 0x6b and 0x6d IDs).
+    pub fn probe_nerdqaxe_pp_rev7_buck(i2c: &mut I2cBus, board: &BoardConfig) -> bool {
+        if board.model != BitAxeModel::NerdQaxePP {
+            return false;
+        }
+        i2c.write_read(TPS546_ADDR, &[pmbus::IC_DEVICE_ID], 7)
+            .as_deref()
+            .is_ok_and(|id| board.recognizes_tps546(id))
+    }
+
+    /// Keep input telemetry available without configuring a regulator.
+    pub fn ds4432u_monitor_only(i2c: &mut I2cBus, board: &BoardConfig) -> Self {
+        let mut mgr = Self::null();
+        mgr.regulator = PowerIcType::Ds4432u;
+        if board.has_ina260 && i2c.probe(INA260_ADDR) {
+            mgr.ina260 = Ina260::new(i2c, INA260_ADDR).ok();
+        }
+        mgr
+    }
+
+    /// Construct only after the boot owner matched persistent consent, identified
+    /// this DAC, bound a traced schematic network, and attached a fresh calibrated
+    /// VCORE ADC sampler.
+    pub fn acknowledged_ds4432u(
+        i2c: &mut I2cBus,
+        board: &BoardConfig,
+        network: crate::ds4432u_rail::Network,
+        vcore_adc: Box<dyn FnMut() -> Option<u32>>,
+        rail: &'static crate::ds4432u_guard::RailGuard,
+    ) -> Result<Self, PowerError> {
+        if !board.ds4432u_declared() || i2c.probe(TPS546_ADDR) {
+            return Err(PowerError::Ds4432uAcknowledgementRequired);
+        }
+        // DS revisions use the INA260 as their independent OC backstop. A custom
+        // hardware record cannot remove the registered monitor from this contract.
+        let monitor = Ina260::new_default(i2c)?;
+        let mut dac = Ds4432u::new_default(i2c)?;
+        dac.risk_acknowledged = true;
+        dac.network = Some(network);
+        let mut manager = Self::null();
+        manager.regulator = PowerIcType::Ds4432u;
+        manager.ina260 = Some(monitor);
+        manager.min_voltage_mv = board.min_voltage_mv;
+        manager.max_voltage_mv = board.max_voltage_mv;
+        manager.voltage_domains = board.voltage_domains;
+        manager.power_offset_w = board.power_offset_w;
+        manager.ds4432u = Some(dac);
+        manager.ds4432u_network = Some(network);
+        manager.ds4432u_rail = crate::ds4432u_rail::RailState::default();
+        manager.ds4432u_adc = core::cell::RefCell::new(Some(vcore_adc));
+        manager.ds4432u_guard = rail;
+        Ok(manager)
+    }
+
+    /// Preload DS4432U OUT0 before enabling the buck stage so the rail does not
+    /// start up at the feedback divider's unpulled nominal (~1.50 V). Does not
+    /// require an energized ADC reading yet; `set_voltage` and `check_fault`
+    /// verify the energized rail within ±50 mV immediately after buck enable.
+    pub fn preload_ds4432u(&mut self, i2c: &mut I2cBus, voltage_mv: u16) -> Result<(), PowerError> {
+        if self.regulator != PowerIcType::Ds4432u {
+            return Err(PowerError::Ds4432uAcknowledgementRequired);
+        }
+        if voltage_mv < self.min_voltage_mv || voltage_mv > self.max_voltage_mv {
+            return Err(PowerError::VoltageOutOfRange {
+                requested_mv: voltage_mv,
+                min_mv: self.min_voltage_mv,
+                max_mv: self.max_voltage_mv,
+            });
+        }
+        let ds = self
+            .ds4432u
+            .as_ref()
+            .ok_or(PowerError::Ds4432uAcknowledgementRequired)?;
+        let guard = self.ds4432u_guard;
+        self.ds4432u_rail
+            .program(
+                self.ds4432u_network,
+                ds.risk_acknowledged,
+                ds.addr,
+                voltage_mv,
+                self.max_voltage_mv,
+                |addr, bytes| {
+                    guard
+                        .while_permitted(|| i2c.write(addr, bytes).is_ok())
+                        .unwrap_or(false)
+                },
+            )
+            .map_err(|msg| PowerError::VcoreReadbackFault {
+                detail: msg.to_string(),
+            })
+    }
+
+    /// Read a fresh calibrated VCORE sample on the DS4432U rail and enforce the
+    /// ±50 mV window, latching the rail on any read failure or mismatch.
+    fn sample_ds4432u_vcore_mv(&self) -> Result<f32, PowerError> {
+        let mut slot = self.ds4432u_adc.borrow_mut();
+        let reader = slot.as_mut().ok_or_else(|| PowerError::VcoreReadbackFault {
+            detail: "DS4432U VCORE ADC reader unavailable".to_string(),
+        })?;
+        let uv = self
+            .ds4432u_rail
+            .sample(|| reader())
+            .map_err(|msg| PowerError::VcoreReadbackFault {
+                detail: msg.to_string(),
+            })?;
+        Ok(uv as f32 / 1000.0)
+    }
+
     /// Initialize the power management system.
     ///
     /// Scans the I2C bus to detect which power ICs are present, initializes
@@ -2174,10 +2458,13 @@ impl PowerManager {
         info!("Initializing power management for {}", config.model.name());
 
         let mut tps546 = None;
-        let mut ds4432u = None;
         let mut ina260 = None;
         let mut regulator = PowerIcType::Tps546;
 
+        if Self::requires_ds4432u_ack(i2c, config) {
+            return Err(PowerError::Ds4432uAcknowledgementRequired);
+        }
+        let mut voltage_domains = config.voltage_domains;
         // Detect TPS546
         if i2c.probe(TPS546_ADDR) {
             info!("TPS546 detected at 0x{:02x}", TPS546_ADDR);
@@ -2191,8 +2478,16 @@ impl PowerManager {
                 Tps546Config::lucky_single()
             } else if config.model.is_hex() {
                 Tps546Config::hex()
-            } else if config.model == BitAxeModel::GammaTurbo {
-                Tps546Config::gamma_turbo() // Gamma Turbo runs on 12V, not 5V
+            } else if matches!(config.model, BitAxeModel::GammaTurbo | BitAxeModel::GtTouch) {
+                // Gamma Turbo and GT Touch both run 2x BM1370 on 12V dual-phase TPS546.
+                Tps546Config::gamma_turbo()
+            } else if config.model == BitAxeModel::GammaDuo {
+                // Gamma Duo runs 2x BM1370 on 5V with 35W/40W OC headroom.
+                Tps546Config::gamma_duo()
+            } else if config.model == BitAxeModel::NerdQaxePP {
+                // NerdQAxe++ Rev 7 replaces TPS53647 with a dual-TPS546 2-domain stage.
+                voltage_domains = 2;
+                Tps546Config::nerdqaxe_pp_rev7()
             } else {
                 Tps546Config::single_asic()
             };
@@ -2209,7 +2504,7 @@ impl PowerManager {
                 i2c,
                 addrs,
                 &tps_config,
-                config.voltage_domains,
+                voltage_domains,
                 model_expects_12v_input(config.model),
             )?);
             regulator = PowerIcType::Tps546;
@@ -2268,9 +2563,7 @@ impl PowerManager {
         #[cfg(not(feature = "power-tps5364x"))]
         let vrm_claimed = false;
         if tps546.is_none() && !vrm_claimed && i2c.probe(DS4432U_ADDR) {
-            info!("DS4432U detected at 0x{:02x}", DS4432U_ADDR);
-            ds4432u = Some(Ds4432u::new(i2c, DS4432U_ADDR)?);
-            regulator = PowerIcType::Ds4432u;
+            return Err(PowerError::Ds4432uAcknowledgementRequired);
         }
 
         // Detect INA260 (independent power monitor, may coexist with either regulator)
@@ -2280,7 +2573,7 @@ impl PowerManager {
         }
 
         // Ensure we found at least one voltage regulator
-        if tps546.is_none() && !vrm_claimed && ds4432u.is_none() {
+        if tps546.is_none() && !vrm_claimed {
             return Err(PowerError::NoRegulatorFound);
         }
 
@@ -2297,13 +2590,16 @@ impl PowerManager {
             tps546,
             #[cfg(feature = "power-tps5364x")]
             tps5364x,
-            ds4432u,
+            ds4432u: None,
+            ds4432u_network: None,
+            ds4432u_rail: crate::ds4432u_rail::RailState::default(),
+            ds4432u_adc: core::cell::RefCell::new(None),
+            ds4432u_guard: &crate::ds4432u_guard::DS_RAIL,
             ina260,
             min_voltage_mv: config.min_voltage_mv,
             max_voltage_mv: config.max_voltage_mv,
-            voltage_domains: config.voltage_domains,
+            voltage_domains,
             power_offset_w: config.power_offset_w,
-            last_set_voltage_mv: config.default_voltage_mv,
         })
     }
 
@@ -2316,12 +2612,15 @@ impl PowerManager {
             #[cfg(feature = "power-tps5364x")]
             tps5364x: None,
             ds4432u: None,
+            ds4432u_network: None,
+            ds4432u_rail: crate::ds4432u_rail::RailState::default(),
+            ds4432u_adc: core::cell::RefCell::new(None),
+            ds4432u_guard: &crate::ds4432u_guard::DS_RAIL,
             ina260: None,
             min_voltage_mv: 0,
             max_voltage_mv: 0,
             voltage_domains: 1,
             power_offset_w: 0.0,
-            last_set_voltage_mv: 0,
         }
     }
 
@@ -2389,13 +2688,32 @@ impl PowerManager {
                         "DS4432U cannot disable ASIC rails over I2C".to_string(),
                     ));
                 }
-                if let Some(ref ds) = self.ds4432u {
-                    ds.set_voltage_mv(i2c, voltage_mv)?;
-                }
+                let ds = self
+                    .ds4432u
+                    .as_ref()
+                    .ok_or(PowerError::Ds4432uAcknowledgementRequired)?;
+                let guard = self.ds4432u_guard;
+                self.ds4432u_rail
+                    .program(
+                        self.ds4432u_network,
+                        ds.risk_acknowledged,
+                        ds.addr,
+                        voltage_mv,
+                        self.max_voltage_mv,
+                        |addr, bytes| {
+                            guard
+                                .while_permitted(|| i2c.write(addr, bytes).is_ok())
+                                .unwrap_or(false)
+                        },
+                    )
+                    .map_err(|msg| PowerError::VcoreReadbackFault {
+                        detail: msg.to_string(),
+                    })?;
+                // Verify fresh post-write VCORE readback within ±50 mV; latches
+                // the rail on mismatch or missing ADC sample.
+                let _measured_mv = self.sample_ds4432u_vcore_mv()?;
             }
         }
-
-        self.last_set_voltage_mv = voltage_mv;
 
         Ok(())
     }
@@ -2420,18 +2738,25 @@ impl PowerManager {
                 }
             }
             PowerIcType::Ds4432u => {
-                // DS4432U does not expose a true core-voltage readback. Return the
-                // last successful setpoint instead of the INA260 input-rail voltage.
-                return Ok(self.last_set_voltage_mv as f32);
+                // Fresh calibrated ADC1_CH1 VCORE readback only; never echoes the
+                // commanded setpoint and never reads INA260 input bus voltage.
+                return self.sample_ds4432u_vcore_mv();
             }
         }
-        Ok(0.0)
+        Err(PowerError::NoRegulatorFound)
     }
 
     /// Read the output current in milliamps.
     pub fn get_current_ma(&self, i2c: &mut I2cBus) -> Result<f32, PowerError> {
         if let Some(ref tps) = self.tps546 {
             return tps.get_current_ma(i2c);
+        }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            return vrm
+                .get_iout(i2c)
+                .map(|a| a * 1000.0)
+                .map_err(|e| PowerError::InitFailed(e.to_string()));
         }
         if let Some(ref ina) = self.ina260 {
             return Ok(ina.get_current_ma(i2c)?);
@@ -2443,6 +2768,7 @@ impl PowerManager {
     ///
     /// For TPS546, this calculates Vout * Iout and adds the board-level
     /// power offset (ESP32, fans, etc. not measured by the regulator).
+    /// For TPS5364x, reads PMBus READ_PIN (falling back to READ_POUT) + offset.
     /// For INA260, uses the built-in power measurement.
     pub fn get_power_w(&self, i2c: &mut I2cBus) -> Result<f32, PowerError> {
         if let Some(ref tps) = self.tps546 {
@@ -2453,6 +2779,18 @@ impl PowerManager {
             // by the board row's `power_offset_w`.
             let (regulator_power, _current_a) = tps.get_output_power_and_current(i2c)?;
             return Ok(regulator_power + self.power_offset_w);
+        }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            let pin = vrm
+                .get_pin(i2c)
+                .map_err(|e| PowerError::InitFailed(e.to_string()))?;
+            let base = if pin > 0.0 {
+                pin
+            } else {
+                vrm.get_pout(i2c).unwrap_or(0.0)
+            };
+            return Ok(base + self.power_offset_w);
         }
         if let Some(ref ina) = self.ina260 {
             return Ok(ina.get_power_mw(i2c)? / 1000.0);
@@ -2471,6 +2809,21 @@ impl PowerManager {
             let power_w = regulator_power + self.power_offset_w;
             return Ok((power_w, current_a));
         }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            let pin = vrm
+                .get_pin(i2c)
+                .map_err(|e| PowerError::InitFailed(e.to_string()))?;
+            let base = if pin > 0.0 {
+                pin
+            } else {
+                vrm.get_pout(i2c).unwrap_or(0.0)
+            };
+            let current_a = vrm
+                .get_iout(i2c)
+                .map_err(|e| PowerError::InitFailed(e.to_string()))?;
+            return Ok((base + self.power_offset_w, current_a));
+        }
         if let Some(ref ina) = self.ina260 {
             let power_w = ina.get_power_mw(i2c)? / 1000.0;
             let current_a = ina.get_current_ma(i2c)? / 1000.0;
@@ -2484,6 +2837,13 @@ impl PowerManager {
         if let Some(ref tps) = self.tps546 {
             return tps.get_input_voltage_mv(i2c);
         }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            return vrm
+                .get_vin(i2c)
+                .map(|v| v * 1000.0)
+                .map_err(|e| PowerError::InitFailed(e.to_string()));
+        }
         if let Some(ref ina) = self.ina260 {
             return Ok(ina.get_voltage_mv(i2c)?);
         }
@@ -2495,16 +2855,22 @@ impl PowerManager {
         if let Some(ref tps) = self.tps546 {
             return tps.get_temperature(i2c);
         }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            return vrm
+                .get_temperature(i2c)
+                .map_err(|e| PowerError::InitFailed(e.to_string()));
+        }
         Ok(0.0)
     }
 
     /// Whether this board exposes a real voltage-regulator temperature sensor.
     ///
-    /// `get_vreg_temp()` returns `0.0` when no TPS546 is present to preserve the
-    /// legacy telemetry shape, but safety logic must not treat that as a valid
-    /// temperature reading.
+    /// `get_vreg_temp()` returns `0.0` when no TPS546/TPS5364x is present to
+    /// preserve the legacy telemetry shape, but safety logic must not treat
+    /// that as a valid temperature reading.
     pub fn has_vreg_temp_sensor(&self) -> bool {
-        self.tps546.is_some()
+        self.tps546.is_some() || self.has_tps5364x()
     }
 
     /// Read all power telemetry in a single call.
@@ -2540,11 +2906,35 @@ impl PowerManager {
         if let Some(ref mut tps) = self.tps546 {
             return tps.check_fault(i2c);
         }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            match vrm.status_is_clear(i2c) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(PowerError::RegulatorFault {
+                        status_word: 0,
+                        msg: format!("{} PMBus fault status asserted", vrm.variant().name()),
+                    });
+                }
+                Err(e) => {
+                    return Err(PowerError::RegulatorFault {
+                        status_word: 0,
+                        msg: format!("{} status read failed: {}", vrm.variant().name(), e),
+                    });
+                }
+            }
+        }
+        if self.regulator == PowerIcType::Ds4432u && self.ds4432u.is_some() {
+            let _measured_mv = self.sample_ds4432u_vcore_mv()?;
+        }
         Ok(())
     }
 
     /// Enable the voltage regulator output.
     pub fn enable(&self, i2c: &mut I2cBus) -> Result<(), PowerError> {
+        if self.regulator == PowerIcType::Ds4432u && self.ds4432u.is_none() {
+            return Err(PowerError::Ds4432uAcknowledgementRequired);
+        }
         if let Some(ref tps) = self.tps546 {
             return tps.enable(i2c);
         }
@@ -2556,7 +2946,7 @@ impl PowerManager {
         if let Some(ref tps) = self.tps546 {
             return tps.disable(i2c);
         }
-        if self.ds4432u.is_some() {
+        if self.regulator == PowerIcType::Ds4432u {
             return Err(PowerError::RequiresBuckCut(
                 "DS4432U boards require buck-enable GPIO off for power removal".to_string(),
             ));
@@ -2596,6 +2986,12 @@ impl PowerManager {
         if let Some(ref tps) = self.tps546 {
             return tps.clear_faults(i2c);
         }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            vrm.clear_faults(i2c)
+                .map_err(|e| PowerError::InitFailed(e.to_string()))?;
+            return Ok(0);
+        }
         Ok(0)
     }
 
@@ -2606,6 +3002,12 @@ impl PowerManager {
     pub fn get_vr_temperature(&self, i2c: &mut I2cBus) -> Result<f32, PowerError> {
         if let Some(ref tps) = self.tps546 {
             return tps.get_temperature(i2c);
+        }
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            return vrm
+                .get_temperature(i2c)
+                .map_err(|e| PowerError::InitFailed(e.to_string()));
         }
         Err(PowerError::NoRegulatorFound)
     }
@@ -2618,6 +3020,18 @@ impl PowerManager {
     /// Check if an INA260 power monitor is available.
     pub fn has_ina260(&self) -> bool {
         self.ina260.is_some()
+    }
+
+    /// Check if a multi-phase TPS53647/TPS53667 PMBus VRM is active.
+    pub fn has_tps5364x(&self) -> bool {
+        #[cfg(feature = "power-tps5364x")]
+        {
+            self.tps5364x.is_some()
+        }
+        #[cfg(not(feature = "power-tps5364x"))]
+        {
+            false
+        }
     }
 
     /// Get the configured voltage limits.
@@ -2633,7 +3047,25 @@ impl PowerManager {
         if let Some(ref tps) = self.tps546 {
             return tps.diagnose_input(i2c);
         }
-        // No TPS546 — try INA260 for basic voltage reading
+        #[cfg(feature = "power-tps5364x")]
+        if let Some(ref vrm) = self.tps5364x {
+            let vin = vrm
+                .get_vin(i2c)
+                .map_err(|e| PowerError::InitFailed(e.to_string()))?;
+            if vin < 10.0 {
+                return Err(PowerError::InitFailed(format!(
+                    "TPS5364x VIN={:.1}V too low for 12V multi-phase board (need 12V)",
+                    vin
+                )));
+            } else if vin > 14.0 {
+                return Err(PowerError::RegulatorFault {
+                    status_word: 0,
+                    msg: format!("TPS5364x VIN={:.1}V exceeds 14V OV limit", vin),
+                });
+            }
+            return Ok(vin);
+        }
+        // No TPS546/TPS5364x — try INA260 for basic voltage reading
         if let Some(ref ina) = self.ina260 {
             let mv = ina.get_voltage_mv(i2c)?;
             return Ok(mv / 1000.0);
@@ -2659,16 +3091,15 @@ impl PowerManager {
 /// Whether this board model runs from a 12 V input supply (drives both the
 /// `Tps546` VIN sanity checks and, indirectly, which config preset is safe).
 ///
-/// The whole Lucky family (LV06/LV07/LV08) is 12 V input (SPEC §1) — without
-/// this they would inherit `single_asic()` (VIN_OV_FAULT 6.5 V) and fault
-/// instantly on a 12 V supply.
-///
-/// KNOWN LATENT BUG (out of scope here, do not fix silently): `GtTouch` is
-/// electrically a GammaTurbo (2× BM1370, 12 V) but is NOT matched below, so it
-/// inherits the 5 V `single_asic()` limits — pre-existing behavior deliberately
-/// left unchanged pending a separate decision (SPEC wave note, 2026-07-27).
+/// The whole Lucky family (LV06/LV07/LV08), Hex, GammaTurbo, GtTouch, and
+/// NerdQAxe++ (Rev 7 dual-TPS546) run from 12 V input.
 pub fn model_expects_12v_input(model: BitAxeModel) -> bool {
-    model.is_hex() || model == BitAxeModel::GammaTurbo || model.is_lucky()
+    model.is_hex()
+        || matches!(
+            model,
+            BitAxeModel::GammaTurbo | BitAxeModel::GtTouch | BitAxeModel::NerdQaxePP
+        )
+        || model.is_lucky()
 }
 
 /// Result of the read-only Lucky LV08 secondary-regulator probe.
@@ -2693,7 +3124,7 @@ pub struct LuckySecondaryProbeResult {
 /// - **Lucky-gated**: 0x7F is an I2C spec-reserved address. Callers MUST only
 ///   invoke this from the inbound-identification AMBIGUOUS branch (a unit
 ///   already suspected to be Lucky hardware) — never as a generic bus scan on
-///   known non-Lucky boards. The identification agent owns that gate; this
+///   known non-Lucky boards. The identification module owns that gate; this
 ///   function is the probe primitive it wires up.
 /// - The verdict is a *board-identity* signal only. It never energizes,
 ///   configures, or writes anything.

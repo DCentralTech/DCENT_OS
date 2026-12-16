@@ -3,6 +3,9 @@
 // License: GPL-3.0
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -18,7 +21,7 @@ pub enum StratumProtocol {
 }
 
 /// Pool connection configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StratumConfig {
     /// Pool hostname or IP (e.g., "solo.ckpool.org")
     pub url: String,
@@ -104,28 +107,120 @@ impl StratumConfig {
     }
 }
 
-pub fn endpoint_host_from_url(url: &str) -> String {
+/// Parsed and transport-validated pool endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPoolEndpoint {
+    pub protocol: StratumProtocol,
+    pub host: String,
+    pub embedded_port: Option<u16>,
+}
+
+/// Transport/endpoint parsing error. Messages are redacted and never echo raw
+/// URLs, usernames, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointParseError {
+    EmptyUrl,
+    ZeroPort,
+    UnsupportedTlsTransport,
+    UnsupportedScheme,
+    MissingHost,
+}
+
+impl fmt::Display for EndpointParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyUrl => f.write_str("Pool URL is required"),
+            Self::ZeroPort => f.write_str("Pool port must be non-zero"),
+            Self::UnsupportedTlsTransport => f.write_str(
+                "Unsupported TLS/SSL Stratum transport: DCENT_axe supports plain TCP pool endpoints only (stratum+tcp:// or bare hostname)",
+            ),
+            Self::UnsupportedScheme => f.write_str(
+                "Unsupported Stratum URL scheme: use plain TCP (stratum+tcp://, stratum://, tcp://, stratum2+tcp://, sv2://) or bare hostname",
+            ),
+            Self::MissingHost => f.write_str("Pool URL has no host (scheme without a hostname)"),
+        }
+    }
+}
+
+impl std::error::Error for EndpointParseError {}
+
+/// Parse and transport-validate a pool URL without requiring a separate port.
+///
+/// Rejects unsupported TLS/SSL schemes (`stratum+ssl://`, `stratum+tls://`,
+/// `ssl://`, `tls://`, and V2 TLS variants, case-insensitively) and other
+/// unknown schemes with a redacted transport error before normalization,
+/// persistence, DNS lookup, or TCP connect.
+pub fn parse_pool_endpoint_url(url: &str) -> Result<ParsedPoolEndpoint, EndpointParseError> {
     let trimmed = url.trim();
-    let without_scheme = trimmed
-        .strip_prefix("stratum2+tcp://")
-        .or_else(|| trimmed.strip_prefix("stratum2://"))
-        .or_else(|| trimmed.strip_prefix("sv2://"))
-        .or_else(|| trimmed.strip_prefix("stratum+tcp://"))
-        .or_else(|| trimmed.strip_prefix("stratum://"))
-        .or_else(|| trimmed.strip_prefix("tcp://"))
-        .unwrap_or(trimmed);
-    without_scheme
-        .split('/')
-        .next()
-        .unwrap_or(without_scheme)
-        .split('@')
-        .last()
-        .unwrap_or(without_scheme)
-        .split(':')
-        .next()
-        .unwrap_or(without_scheme)
-        .trim()
-        .to_string()
+    if trimmed.is_empty() {
+        return Err(EndpointParseError::EmptyUrl);
+    }
+
+    let (protocol, without_scheme) = if let Some((raw_scheme, rest)) = trimmed.split_once("://") {
+        let scheme = raw_scheme.trim().to_ascii_lowercase();
+        match scheme.as_str() {
+            "stratum+ssl"
+            | "stratum+tls"
+            | "ssl"
+            | "tls"
+            | "stratum2+ssl"
+            | "stratum2+tls"
+            | "sv2+ssl"
+            | "sv2+tls" => return Err(EndpointParseError::UnsupportedTlsTransport),
+            "stratum2+tcp" | "stratum2" | "sv2" => (StratumProtocol::V2, rest),
+            "stratum+tcp" | "stratum" | "tcp" => (StratumProtocol::V1, rest),
+            _ => return Err(EndpointParseError::UnsupportedScheme),
+        }
+    } else {
+        (StratumProtocol::V1, trimmed)
+    };
+
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let host_port = authority.split('@').last().unwrap_or(authority).trim();
+
+    let (host, embedded_port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Err(EndpointParseError::MissingHost);
+        };
+        let inside_trimmed = inside.trim();
+        if inside_trimmed.is_empty() {
+            return Err(EndpointParseError::MissingHost);
+        }
+        let embedded = after
+            .strip_prefix(':')
+            .and_then(|p| p.trim().parse::<u16>().ok());
+        (format!("[{}]", inside_trimmed), embedded)
+    } else {
+        let mut parts = host_port.splitn(2, ':');
+        let h = parts.next().unwrap_or("").trim();
+        let embedded = parts.next().and_then(|p| p.trim().parse::<u16>().ok());
+        (h.to_string(), embedded)
+    };
+
+    if host.is_empty() {
+        return Err(EndpointParseError::MissingHost);
+    }
+
+    Ok(ParsedPoolEndpoint {
+        protocol,
+        host,
+        embedded_port,
+    })
+}
+
+/// Parse and transport-validate a pool URL + port pair.
+pub fn parse_pool_endpoint(url: &str, port: u16) -> Result<ParsedPoolEndpoint, EndpointParseError> {
+    let parsed = parse_pool_endpoint_url(url)?;
+    if port == 0 {
+        return Err(EndpointParseError::ZeroPort);
+    }
+    Ok(parsed)
+}
+
+pub fn endpoint_host_from_url(url: &str) -> String {
+    parse_pool_endpoint_url(url)
+        .map(|parsed| parsed.host)
+        .unwrap_or_default()
 }
 
 /// Live stratum runtime status shared with API/reporting layers.
@@ -349,6 +444,9 @@ pub enum StratumEventKind {
 /// Contains all data needed to construct block headers and dispatch work.
 #[derive(Debug, Clone)]
 pub struct StratumJob {
+    /// Local generation stamped by the client after authorizing pool work.
+    pub v1_work_epoch: Option<V1WorkEpoch>,
+
     /// Pool-assigned job identifier (hex string, e.g., "bf", "1a3f")
     pub job_id: String,
 
@@ -384,9 +482,37 @@ pub struct StratumJob {
 // Share Submission
 // ---------------------------------------------------------------------------
 
+/// Local V1 work identity. Values are unique across client instances in this
+/// process because a replacement transport can inherit an existing queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V1WorkEpoch(NonZeroU32);
+
+impl V1WorkEpoch {
+    pub(crate) fn allocate() -> Option<Self> {
+        static NEXT_EPOCH: AtomicU32 = AtomicU32::new(1);
+
+        let mut current = NEXT_EPOCH.load(Ordering::Relaxed);
+        loop {
+            let next = current.checked_add(1)?;
+            match NEXT_EPOCH.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(id) => return NonZeroU32::new(id).map(Self),
+                Err(id) => current = id,
+            }
+        }
+    }
+}
+
 /// A share to submit to the pool via mining.submit.
 #[derive(Debug, Clone)]
 pub struct ShareSubmission {
+    /// Local generation of the V1 work that produced this share.
+    pub v1_work_epoch: Option<V1WorkEpoch>,
+
     /// Job ID from the original mining.notify
     pub job_id: String,
 
@@ -730,5 +856,50 @@ mod tests {
         );
         assert_eq!(status.last_primary_failback_unix_ms, 3000);
         assert_eq!(status.shares_accepted, 0);
+    }
+
+    #[test]
+    fn parse_pool_endpoint_rejects_tls_schemes_with_redacted_error() {
+        for tls_url in [
+            "stratum+ssl://secret-user:secret-pass@pool.example.com:3333",
+            "stratum+tls://pool.example.com",
+            "ssl://pool.example.com:443",
+            "tls://pool.example.com",
+            "STRATUM+SSL://POOL.EXAMPLE.COM",
+            "Stratum+Tls://pool.example.com",
+            "SSL://pool.example.com",
+            "TLS://pool.example.com",
+        ] {
+            let err = parse_pool_endpoint(tls_url, 3333)
+                .expect_err("TLS endpoint must be rejected before connect/normalization");
+            assert_eq!(err, EndpointParseError::UnsupportedTlsTransport);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("TLS") && msg.contains("plain TCP"),
+                "unexpected error text: {msg}"
+            );
+            assert!(
+                !msg.contains("pool.example.com") && !msg.contains("secret-user"),
+                "error text must be redacted: {msg}"
+            );
+            assert!(
+                endpoint_host_from_url(tls_url).is_empty(),
+                "unsupported TLS scheme must not split into a scheme-name host"
+            );
+        }
+
+        let bare = parse_pool_endpoint("public-pool.io", 21496).unwrap();
+        assert_eq!(bare.protocol, StratumProtocol::V1);
+        assert_eq!(bare.host, "public-pool.io");
+
+        let v1 = parse_pool_endpoint("STRATUM+TCP://solo.ckpool.org:3333", 3333).unwrap();
+        assert_eq!(v1.protocol, StratumProtocol::V1);
+        assert_eq!(v1.host, "solo.ckpool.org");
+        assert_eq!(v1.embedded_port, Some(3333));
+
+        let v2 = parse_pool_endpoint("stratum2+tcp://sv2.example.org:34254", 34254).unwrap();
+        assert_eq!(v2.protocol, StratumProtocol::V2);
+        assert_eq!(v2.host, "sv2.example.org");
+        assert_eq!(v2.embedded_port, Some(34254));
     }
 }

@@ -73,6 +73,7 @@ SEMANTIC_SOURCE_PATHS = (
     "DCENT_OS_Antminer/dcentrald/dcentrald-hal/src/platform/amlogic/mod.rs",
     "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining.rs",
     "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining/s19k_native_identity.rs",
+    "DCENT_OS_Antminer/dcentrald/dcentrald-silicon-profiles/src/s19k_nopic_admission.rs",
     "DCENT_OS_Antminer/dcentrald/dcentrald-hal/src/i2c.rs",
     "DCENT_OS_Antminer/dcentrald/rust-toolchain.toml",
     "DCENT_OS_Antminer/dcentrald/.cargo/config.toml",

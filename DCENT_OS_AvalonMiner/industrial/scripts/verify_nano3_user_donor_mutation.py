@@ -7,8 +7,8 @@
 This verifier is offline and non-authorizing.  It proves that a KDIMG writes
 exactly rootfs B/A geometry, that both padded streams differ from the exact
 pinned donor slots, and that persistent data is absent.  It does not inspect
-the rebuilt filesystems; run ``verify_nano3_coexistence_image.sh`` inside the
-K230 build container for that independent content/metadata check.  The KDIMG
+the rebuilt filesystems; run ``verify_nano3_coexistence_image.sh`` under
+fakeroot on Linux for that independent content/metadata check. The KDIMG
 contains factory-derived rootfs bytes and is not a redistributable artifact.
 """
 

@@ -6,7 +6,7 @@ PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 WORKSPACE_ROOT=$(CDPATH= cd -- "$PROJECT_ROOT/../.." && pwd)
 POST_IMAGE="$PROJECT_ROOT/br2_external_dcentos/board/zynq/am2-s17pro/post-image.sh"
 ADMISSION="$PROJECT_ROOT/scripts/extract_am2_s17_kernel.py"
-DONOR="$WORKSPACE_ROOT/knowledge-base/firmware-archive/braiins-os_am2-s17_sd.img"
+DONOR="$WORKSPACE_ROOT/vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img"
 
 if [ ! -f "$DONOR" ]; then
     echo "SKIP: exact held Braiins AM2 S17 SD donor is absent"

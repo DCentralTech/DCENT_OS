@@ -1,0 +1,1365 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 D-Central Technologies <dev@d-central.tech>
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# sysupgrade — DCENT_OS Amlogic A113D self-update
+#   - 6-MTD (Braiins / system): mtd5+0x05100000 rootfs window + 0x01 rollback arm
+#   - 7-MTD (Stock / nvdata):   inactive A/B UBIFS slot under
+#                               /mnt/dcentos-nvdata/dcentos/native-boot/slot-{a,b}/
+#                               + /dev/nand_env dcent_slot/dcent_boot_pending=1
+#                               (ZERO raw writes to mtd0..mtd5; mtd5 is 5 MiB config!)
+#
+# Safety contract:
+#   1. Fail-closed Ed25519 MANIFEST.json + MANIFEST.sig verification against
+#      the installed release key anchor (/etc/dcentos/release_ed25519.pub).
+#   2. Strict board_target equality against live /etc/dcentos/board_target +
+#      /etc/dcentos-platform AND dynamic /proc/mtd layout classification
+#      (exact 6-MTD vs exact 7-MTD; mutual-exclusion hard guard prevents 6-MTD
+#      mtd5 writes on 7-MTD NAND and vice versa).
+#   3. Semver rollback-floor enforcement against live /etc/dcentos-version.
+#   4. Mandatory dcentrald stop + GPIO437 SafeOff readback BEFORE any mutation.
+#   5. 6-MTD path: persistent /data preflight, bad-block-safe erase + nandwrite -p
+#      to mtd5+0x05100000 with nanddump --bb=skipbad SHA-256 readback, and atomic
+#      full-eraseblock arming of recovery flag 0x01 at mtd5+0x04D00000.
+#   6. 7-MTD path: 16 MiB vendor-data headroom guard on ubi0:nvdada_log, atomic
+#      staging into inactive UBIFS slot-{a,b} with fsync + SHA-256 readback,
+#      durable /data/.firstboot-pending WAL, and /dev/nand_env flip
+#      (dcent_stock_bootcmd backup, dcent_slot, dcent_boot_pending=1). ZERO
+#      raw writes to mtd0..mtd5!
+
+set -eu
+
+MUTATION_POLICY_FILE=${DCENTOS_MUTATION_POLICY_FILE:-/etc/dcentos/mutation_policy}
+MUTATION_POLICY_HELPER=${DCENTOS_MUTATION_POLICY_HELPER:-/usr/libexec/dcentos/mutation-policy.sh}
+PERSIST_HELPER=${DCENTOS_PERSIST_HELPER:-/usr/libexec/dcentos/sysupgrade-persistent-state.sh}
+RELEASE_PUBKEY_FILE=${DCENTOS_RELEASE_PUBKEY_FILE:-/etc/dcentos/release_ed25519.pub}
+RELEASE_IMAGE_MARKER=${DCENTOS_RELEASE_IMAGE_MARKER:-/etc/dcentos/release-image}
+BOARD_TARGET_FILE=${DCENTOS_BOARD_TARGET_FILE:-/etc/dcentos/board_target}
+PLATFORM_FILE=${DCENTOS_PLATFORM_FILE:-/etc/dcentos-platform}
+VERSION_FILE=${DCENTOS_VERSION_FILE:-/etc/dcentos-version}
+PROC_MTD=${DCENTOS_PROC_MTD:-/proc/mtd}
+SYS_MTD_ROOT=${DCENTOS_SYS_MTD_ROOT:-/sys/class/mtd}
+SYS_CLASS_UBI=${DCENTOS_SYS_CLASS_UBI:-/sys/class/ubi}
+MOUNTINFO_FILE=${DCENTOS_MOUNTINFO:-/proc/self/mountinfo}
+SYSTEM_MTD=${DCENTOS_SYSTEM_MTD:-/dev/mtd5}
+DATA_DIR=${DCENTOS_DATA_DIR:-/data}
+NVDATA_MOUNT=${DCENTOS_NVDATA_MOUNT:-/mnt/dcentos-nvdata}
+NVDATA_NATIVE_BOOT_ROOT=${DCENTOS_NVDATA_NATIVE_BOOT_ROOT:-${NVDATA_MOUNT}/dcentos/native-boot}
+NVDATA_VENDOR_RESERVE_BYTES=${DCENTOS_NVDATA_VENDOR_RESERVE_BYTES:-16777216}
+FIRSTBOOT_PENDING_FILE=${DCENTOS_FIRSTBOOT_PENDING_FILE:-${DATA_DIR}/.firstboot-pending}
+LOCK_DIR=${DCENTOS_SYSUPGRADE_LOCK_DIR:-/run/dcentos-sysupgrade.lock}
+GPIO437_HELPER=${DCENTOS_GPIO437_HELPER:-/usr/share/dcentos/amlogic-gpio437.sh}
+GPIO_ROOT=${DCENTOS_GPIO_ROOT:-/sys/class/gpio}
+DAEMON_INIT=${DCENTOS_DAEMON_INIT:-/etc/init.d/S82dcentrald}
+
+ROOTFS_OFFSET_HEX=${DCENTOS_LOCAL_ROOTFS_OFFSET:-0x05100000}
+ROOTFS_WINDOW_DEC=${DCENTOS_ROOTFS_WINDOW_DEC:-41943040}
+RECOVERY_FLAG_OFFSET_HEX=${DCENTOS_LOCAL_RECOVERY_FLAGS_OFFSET:-0x04D00000}
+ERASESIZE_EXPECTED=${DCENTOS_RECOVERY_ERASESIZE_EXPECTED:-131072}
+
+TEST_ONLY=0
+FORCE=0
+NO_REBOOT=0
+STOP_MINER=0
+REQUEST_NONCE=""
+PACKAGE_PATH=""
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: sysupgrade [-T|--test] [-f|--force] [--no-reboot] [--stop-miner] [--request-nonce NONCE] <dcentos-sysupgrade-am3-*.tar>
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -T|--test) TEST_ONLY=1; shift ;;
+        -f|--force) FORCE=1; shift ;;
+        --no-reboot) NO_REBOOT=1; shift ;;
+        --stop-miner) STOP_MINER=1; shift ;;
+        --request-nonce)
+            [ "$#" -ge 2 ] || { echo "ERROR: --request-nonce requires a value" >&2; exit 2; }
+            REQUEST_NONCE=$2
+            shift 2
+            ;;
+        -h|--help) usage; exit 0 ;;
+        -*)
+            echo "ERROR: unknown option: $1" >&2
+            usage
+            exit 2
+            ;;
+        *)
+            if [ -n "$PACKAGE_PATH" ]; then
+                echo "ERROR: multiple package paths supplied" >&2
+                exit 2
+            fi
+            PACKAGE_PATH=$1
+            shift
+            ;;
+    esac
+done
+
+if [ -z "$PACKAGE_PATH" ]; then
+    echo "ERROR: sysupgrade package path is required" >&2
+    usage
+    exit 2
+fi
+if [ ! -f "$PACKAGE_PATH" ] || [ -L "$PACKAGE_PATH" ]; then
+    echo "ERROR: package must be a non-symlink regular file: $PACKAGE_PATH" >&2
+    exit 1
+fi
+
+require_live_amlogic_identity() {
+    [ -r "$BOARD_TARGET_FILE" ] || { echo "ERROR: missing $BOARD_TARGET_FILE" >&2; return 1; }
+    [ -r "$PLATFORM_FILE" ] || { echo "ERROR: missing $PLATFORM_FILE" >&2; return 1; }
+    LIVE_BOARD=$(tr -d ' \t\r\n' < "$BOARD_TARGET_FILE")
+    LIVE_PLATFORM=$(tr -d ' \t\r\n' < "$PLATFORM_FILE")
+    LIVE_BOARD_7MTD_ONLY=0
+    case "$LIVE_PLATFORM:$LIVE_BOARD" in
+        am3-aml-s19k:am3-s19k|\
+        am3-aml-s19kpro:am3-s19kpro|\
+        am3-aml-s19xp:am3-s19xp|\
+        am3-aml-s19jxp:am3-s19jxp|\
+        am3-aml-s21:am3-s21|\
+        am3-aml-s21pro:am3-s21pro|\
+        am3-aml-s21xp:am3-s21xp)
+            return 0
+            ;;
+        am3-aml-s19jpro:am3-s19jpro-aml|\
+        am3-aml-s19jproa:am3-s19jproa|\
+        am3-aml-s19jproplus:am3-s19jproplus)
+            LIVE_BOARD_7MTD_ONLY=1
+            return 0
+            ;;
+        *)
+            echo "ERROR: unadmitted Amlogic identity '$LIVE_PLATFORM:$LIVE_BOARD'" >&2
+            return 1
+            ;;
+    esac
+}
+
+# Dynamic /proc/mtd layout classifier (strict 6-MTD vs 7-MTD mutual exclusion).
+# Emits "6mtd", "7mtd", or "unknown" on stdout. Never guesses or defaults.
+detect_live_mtd_layout() {
+    [ -r "$PROC_MTD" ] || { echo "unknown"; return 0; }
+    _mtd_rows=$(awk 'NR == 1 && $0 ~ /^dev:/ { next } NF { $1=$1; print }' "$PROC_MTD" 2>/dev/null) || {
+        echo "unknown"
+        return 0
+    }
+    _six_expected='mtd0: 00200000 00020000 "bootloader"
+mtd1: 00800000 00020000 "tpl"
+mtd2: 03200000 00020000 "stock_system"
+mtd3: 00500000 00020000 "stock_config"
+mtd4: 02000000 00020000 "overlay"
+mtd5: 09900000 00020000 "system"'
+    _seven_expected='mtd0: 00200000 00020000 "bootloader"
+mtd1: 00800000 00020000 "tpl"
+mtd2: 00200000 00020000 "misc"
+mtd3: 01000000 00020000 "recovery"
+mtd4: 02000000 00020000 "boot"
+mtd5: 00500000 00020000 "config"
+mtd6: 0b900000 00020000 "nvdata"'
+    if [ "$_mtd_rows" = "$_seven_expected" ]; then
+        if [ -r "$SYS_MTD_ROOT/mtd5/name" ] && [ "$(tr -d ' \t\r\n' < "$SYS_MTD_ROOT/mtd5/name")" != "config" ]; then
+            echo "unknown"
+            return 0
+        fi
+        if [ -r "$SYS_MTD_ROOT/mtd6/name" ] && [ "$(tr -d ' \t\r\n' < "$SYS_MTD_ROOT/mtd6/name")" != "nvdata" ]; then
+            echo "unknown"
+            return 0
+        fi
+        echo "7mtd"
+        return 0
+    fi
+    if [ "$_mtd_rows" = "$_six_expected" ]; then
+        if [ -r "$SYS_MTD_ROOT/mtd5/name" ] && [ "$(tr -d ' \t\r\n' < "$SYS_MTD_ROOT/mtd5/name")" != "system" ]; then
+            echo "unknown"
+            return 0
+        fi
+        echo "6mtd"
+        return 0
+    fi
+    echo "unknown"
+}
+
+require_ota_policy() {
+    [ -r "$MUTATION_POLICY_HELPER" ] || { echo "ERROR: mutation-policy helper missing" >&2; return 1; }
+    # shellcheck disable=SC1090
+    . "$MUTATION_POLICY_HELPER"
+    if ! dcent_mutation_policy_has "$MUTATION_POLICY_FILE" ota-storage; then
+        echo "ERROR: ota-storage capability missing or insecure in $MUTATION_POLICY_FILE" >&2
+        return 1
+    fi
+}
+
+require_live_amlogic_identity || exit 1
+if [ "$TEST_ONLY" -eq 0 ]; then
+    require_ota_policy || exit 1
+fi
+
+LIVE_VERSION="0.0.0"
+if [ -r "$VERSION_FILE" ]; then
+    LIVE_VERSION=$(sed -n 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/!{p;q;}' "$VERSION_FILE")
+fi
+
+WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/dcent-aml-sysupgrade.XXXXXX")
+LOCK_HELD=0
+cleanup() {
+    rm -rf "$WORKDIR" 2>/dev/null || true
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# Pre-classify live /proc/mtd so Step 1 enforces the full 7-file Ed25519 native-boot
+# authentication contract whenever running on 7-MTD hardware or a 7-MTD-only target.
+PRE_MTD_LAYOUT="unknown"
+if [ -r "$PROC_MTD" ]; then
+    PRE_MTD_LAYOUT=$(detect_live_mtd_layout)
+fi
+REQUIRE_7MTD_NATIVE_BOOT=0
+if [ "$PRE_MTD_LAYOUT" = "7mtd" ] || [ "$LIVE_BOARD_7MTD_ONLY" -eq 1 ]; then
+    REQUIRE_7MTD_NATIVE_BOOT=1
+fi
+
+# Step 1: Verify archive structure, Ed25519 signature, target identity, rollback floor,
+# uImage magic, and rootfs window size in Python + OpenSSL before any extraction/mutation.
+# On 7-MTD targets, also fail-closed verify all 7 required native-boot files and
+# Ed25519 NATIVE_BOOT.sig bound to MANIFEST.json against the pinned release pubkey.
+VERIFY_OUT=$(python3 - "$PACKAGE_PATH" "$LIVE_BOARD" "$LIVE_VERSION" "$RELEASE_PUBKEY_FILE" \
+    "$RELEASE_IMAGE_MARKER" "$ROOTFS_WINDOW_DEC" "$WORKDIR" "$REQUIRE_7MTD_NATIVE_BOOT" <<'PYVERIFY'
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zlib
+from pathlib import Path
+
+pkg_path = Path(sys.argv[1])
+live_board = sys.argv[2]
+live_version = sys.argv[3]
+anchor_path = Path(sys.argv[4])
+release_marker = Path(sys.argv[5])
+max_rootfs_bytes = int(sys.argv[6])
+workdir = Path(sys.argv[7])
+require_7mtd_native = sys.argv[8] == "1"
+
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+PEM_BEGIN = "-----BEGIN PUBLIC KEY-----"
+PEM_END = "-----END PUBLIC KEY-----"
+UIMAGE_MAGIC = bytes.fromhex("27051956")
+FDT_MAGIC = bytes.fromhex("d00dfeed")
+SLOT_AGNOSTIC_COPY_DIR = "/dcentos/native-boot/slot-${dcent_slot}"
+ALLOWED_7MTD_COPY_DIRS = (
+    SLOT_AGNOSTIC_COPY_DIR,
+    "/dcentos/native-boot/slot-a",
+    "/dcentos/native-boot/slot-b",
+)
+MAX_7MTD_BUNDLE_BYTES = 64 * 1024 * 1024
+
+
+def fail(msg: str) -> None:
+    print(f"ERROR: sysupgrade verify: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def parse_semver(raw: str) -> tuple[int, int, int, int, str]:
+    m = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([A-Za-z0-9.+-]+))?", raw.strip())
+    if not m:
+        fail(f"malformed semantic version: {raw!r}")
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    prerelease = m.group(4) or ""
+    # Final release > prerelease for identical major.minor.patch
+    return (major, minor, patch, 1 if not prerelease else 0, prerelease)
+
+
+def parse_ed25519_pem_keys(raw: bytes, max_keys: int = 2) -> list[bytes]:
+    if not raw or len(raw) > 16384 or b"\x00" in raw:
+        fail("release key PEM size/content invalid")
+    text = raw.decode("ascii", errors="strict")
+    keys, seen, in_block, body = [], set(), False, []
+    for line in text.splitlines():
+        s = line.strip()
+        if not in_block:
+            if not s:
+                continue
+            if s != PEM_BEGIN:
+                fail("unexpected content outside release key PEM block")
+            in_block, body = True, []
+            continue
+        if s == PEM_END:
+            if not body:
+                fail("empty release key PEM block")
+            try:
+                der = base64.b64decode("".join(body).encode("ascii"), validate=True)
+            except (binascii.Error, ValueError):
+                fail("invalid base64 in release key PEM")
+            if len(der) != len(ED25519_SPKI_PREFIX) + 32 or not der.startswith(ED25519_SPKI_PREFIX):
+                fail("release key PEM is not Ed25519 SPKI")
+            rk = der[len(ED25519_SPKI_PREFIX):]
+            if rk in seen or len(keys) >= max_keys:
+                fail("duplicate or excessive release key count")
+            seen.add(rk)
+            keys.append(rk)
+            in_block, body = False, []
+            continue
+        body.append(s)
+    if in_block or not keys:
+        fail("unterminated or empty release key PEM")
+    return keys
+
+
+def unique_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            fail(f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+
+def verify_ed25519_sig(data: bytes, sig: bytes, raw_keys: list[bytes], label: str) -> None:
+    if len(sig) != 64:
+        fail(f"{label} Ed25519 signature must be 64 bytes (got {len(sig)})")
+    with tempfile.TemporaryDirectory(dir=workdir) as vdir:
+        dfile = Path(vdir) / "data.bin"
+        sfile = Path(vdir) / "data.sig"
+        dfile.write_bytes(data)
+        sfile.write_bytes(sig)
+        for idx, rk in enumerate(raw_keys):
+            kfile = Path(vdir) / f"key-{idx}.pub"
+            b64 = base64.b64encode(ED25519_SPKI_PREFIX + rk).decode("ascii")
+            kfile.write_text(f"{PEM_BEGIN}\n{b64}\n{PEM_END}\n", encoding="ascii")
+            res = subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
+                    "-inkey", str(kfile), "-sigfile", str(sfile), "-in", str(dfile),
+                ],
+                capture_output=True,
+            )
+            if res.returncode == 0:
+                return
+    fail(f"Ed25519 {label} verification failed against installed release key")
+
+
+def verify_legacy_uimage(raw: bytes, expected_type: int, expected_comp: int, label: str) -> bytes:
+    if len(raw) <= 64:
+        fail(f"{label} legacy uImage is truncated")
+    fields = struct.unpack(">7I4B32s", raw[:64])
+    body = raw[64:]
+    hdr_crc = zlib.crc32(raw[:4] + bytes(4) + raw[8:64]) & 0xFFFFFFFF
+    data_crc = zlib.crc32(body) & 0xFFFFFFFF
+    if (
+        fields[0] != 0x27051956
+        or fields[1] != hdr_crc
+        or fields[3] != len(body)
+        or fields[6] != data_crc
+        or fields[7:11] != (5, 22, expected_type, expected_comp)
+    ):
+        fail(f"{label} legacy uImage header/CRC/type invalid")
+    return body
+
+
+def verify_uboot_script_directory(raw_script: bytes, copy_dir: str, label: str) -> None:
+    body = verify_legacy_uimage(raw_script, 6, 0, label)
+    if len(body) <= 8:
+        fail(f"{label} U-Boot script payload truncated")
+    script_len, zero_term = struct.unpack(">II", body[:8])
+    if zero_term != 0 or script_len == 0 or 8 + script_len > len(body):
+        fail(f"{label} U-Boot script length table invalid")
+    try:
+        text = body[8 : 8 + script_len].decode("ascii")
+    except UnicodeDecodeError:
+        fail(f"{label} U-Boot script body is not valid ASCII")
+    for req_name in ("Image", "ramdisk.uimage", "final.dtb", "boot-guard.bin"):
+        needle = f"{copy_dir}/{req_name}"
+        if needle not in text:
+            fail(f"{label} script body does not load {needle!r}")
+
+
+top = f"sysupgrade-{live_board}"
+allowed_leaf = {
+    "MANIFEST.json",
+    "MANIFEST.sig",
+    "release_ed25519.pub",
+    "METADATA",
+    "SHA256SUMS",
+    "kernel",
+    "root",
+    "final.dtb",
+    "boot-guard.bin",
+    "boot-ubifs.scr",
+    "boot-sd.scr",
+    "NATIVE_BOOT.json",
+    "NATIVE_BOOT.sig",
+}
+
+members = {}
+with tarfile.open(pkg_path, mode="r:*") as tf:
+    seen_names = set()
+    for m in tf.getmembers():
+        clean = m.name.rstrip("/")
+        if ".." in Path(clean).parts or clean.startswith("/"):
+            fail(f"path traversal member refused: {m.name}")
+        if clean in seen_names:
+            fail(f"duplicate archive member: {m.name}")
+        seen_names.add(clean)
+        if m.isdir():
+            if clean != top:
+                fail(f"unexpected directory {m.name} (expected {top})")
+            continue
+        if not m.isfile() or m.issym() or m.islnk():
+            fail(f"non-regular/link archive member refused: {m.name}")
+        parts = clean.split("/")
+        if len(parts) != 2 or parts[0] != top or parts[1] not in allowed_leaf:
+            fail(f"foreign archive member refused: {m.name}")
+        members[parts[1]] = m
+
+    for req in ("MANIFEST.json", "root", "METADATA"):
+        if req not in members:
+            fail(f"missing required package member: {top}/{req}")
+
+    manifest_bytes = tf.extractfile(members["MANIFEST.json"]).read()
+    manifest = json.loads(manifest_bytes.decode("utf-8"), object_pairs_hook=unique_pairs)
+
+    if manifest.get("board_target") != live_board or manifest.get("board") != live_board:
+        fail(
+            f"target mismatch: package={manifest.get('board_target')}/{manifest.get('board')} "
+            f"live={live_board}"
+        )
+
+    cand_ver = str(manifest.get("version", "")).strip()
+    if not cand_ver:
+        fail("manifest version is empty")
+    if parse_semver(cand_ver) < parse_semver(live_version):
+        fail(f"rollback floor refused downgrade: candidate={cand_ver} < running={live_version}")
+
+    allow_unsigned = (
+        not require_7mtd_native
+        and os.environ.get("DCENT_ALLOW_UNSIGNED_SYSUPGRADE") == "1"
+        and not release_marker.exists()
+    )
+    selected_keys: list[bytes] = []
+    if "MANIFEST.sig" in members:
+        if not anchor_path.is_file() or anchor_path.is_symlink():
+            fail(f"installed release pubkey anchor missing: {anchor_path}")
+        anchor_keys = parse_ed25519_pem_keys(anchor_path.read_bytes(), max_keys=2)
+        if "release_ed25519.pub" in members:
+            pkg_keys = parse_ed25519_pem_keys(
+                tf.extractfile(members["release_ed25519.pub"]).read(), max_keys=1
+            )
+            if pkg_keys[0] not in anchor_keys:
+                fail("installed release anchor rejects package signing key")
+            selected_keys = [pkg_keys[0]]
+        else:
+            selected_keys = anchor_keys
+        sig_bytes = tf.extractfile(members["MANIFEST.sig"]).read()
+        verify_ed25519_sig(manifest_bytes, sig_bytes, selected_keys, "MANIFEST.sig")
+    elif not allow_unsigned:
+        fail("unsigned package refused (MANIFEST.sig required)")
+
+    payloads = manifest.get("payloads")
+    if not isinstance(payloads, dict) or "rootfs" not in payloads:
+        fail("manifest payloads must be an object containing at least 'rootfs'")
+
+    role_default_member = {
+        "rootfs": "root",
+        "kernel": "kernel",
+        "metadata": "METADATA",
+        "verification_key": "release_ed25519.pub",
+    }
+    verified_digests: dict[str, str] = {}
+    stage_dir = workdir / "stage"
+    stage_dir.mkdir(mode=0o700, exist_ok=True)
+    root_out = workdir / "root.uimage"
+    total = 0
+    actual_sha = ""
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    (stage_dir / "MANIFEST.json").write_bytes(manifest_bytes)
+    if "MANIFEST.sig" in members:
+        (stage_dir / "MANIFEST.sig").write_bytes(tf.extractfile(members["MANIFEST.sig"]).read())
+
+    for role, entry in payloads.items():
+        if not isinstance(entry, dict):
+            fail(f"manifest payload entry {role!r} is not an object")
+        exp_size = entry.get("size")
+        exp_sha = entry.get("sha256")
+        if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size <= 0:
+            fail(f"manifest payload {role!r} size invalid: {exp_size!r}")
+        if not isinstance(exp_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+            fail(f"manifest payload {role!r} sha256 malformed")
+
+        rel_path = entry.get("path")
+        if isinstance(rel_path, str) and rel_path:
+            prefix = f"{top}/"
+            member_name = rel_path[len(prefix):] if rel_path.startswith(prefix) else rel_path
+        else:
+            member_name = role_default_member.get(role)
+        if not member_name or member_name not in members:
+            fail(f"manifest payload {role!r} references missing member: {member_name!r}")
+
+        if role == "rootfs":
+            if exp_size <= 64 or exp_size > max_rootfs_bytes:
+                fail(f"manifest rootfs size out of bounds: {exp_size} (max {max_rootfs_bytes})")
+            hasher = hashlib.sha256()
+            magic = b""
+            with tf.extractfile(members[member_name]) as src, root_out.open("wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    if len(magic) < 4:
+                        magic += chunk[: 4 - len(magic)]
+                    total += len(chunk)
+                    if total > max_rootfs_bytes:
+                        fail(f"extracted rootfs exceeds window ({total} > {max_rootfs_bytes})")
+                    hasher.update(chunk)
+                    dst.write(chunk)
+            actual_sha = hasher.hexdigest()
+            if total != exp_size or actual_sha != exp_sha:
+                fail(
+                    f"rootfs digest/size mismatch: got {total}/{actual_sha}, "
+                    f"expected {exp_size}/{exp_sha}"
+                )
+            if magic != UIMAGE_MAGIC:
+                fail(f"rootfs payload is not a valid uImage (magic={magic.hex()})")
+            verified_digests[member_name] = actual_sha
+        else:
+            hasher = hashlib.sha256()
+            p_size = 0
+            stage_target = stage_dir / ("Image" if member_name == "kernel" else member_name)
+            with tf.extractfile(members[member_name]) as src, stage_target.open("wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    p_size += len(chunk)
+                    hasher.update(chunk)
+                    dst.write(chunk)
+            p_sha = hasher.hexdigest()
+            if p_size != exp_size or p_sha != exp_sha:
+                fail(
+                    f"payload {role!r} ({member_name}) digest/size mismatch: "
+                    f"got {p_size}/{p_sha}, expected {exp_size}/{exp_sha}"
+                )
+            verified_digests[member_name] = p_sha
+
+    # For 7-MTD targets, fail-closed require and cryptographically authenticate ALL 7
+    # native-boot files via Ed25519 NATIVE_BOOT.sig against the pinned release pubkey
+    # (binding Image, ramdisk.uimage, final.dtb, boot-guard.bin, boot-ubifs.scr, board_target,
+    # copy_directory, and authenticated_manifest_sha256). NEVER trust unsigned SHA256SUMS!
+    if require_7mtd_native:
+        if not selected_keys:
+            fail("7-MTD target requires pinned Ed25519 release pubkey verification")
+        for req_7 in ("kernel", "root", "final.dtb", "boot-guard.bin", "boot-ubifs.scr", "NATIVE_BOOT.json", "NATIVE_BOOT.sig"):
+            if req_7 not in members:
+                fail(f"7-MTD package missing required native-boot member: {top}/{req_7}")
+        if "kernel" not in verified_digests or "root" not in verified_digests:
+            fail("7-MTD MANIFEST.json must cover both kernel and rootfs payloads")
+
+        nb_limits = {
+            "final.dtb": 65536,
+            "boot-guard.bin": 65536,
+            "boot-ubifs.scr": 65536,
+            "boot-sd.scr": 65536,
+            "NATIVE_BOOT.json": 32768,
+            "NATIVE_BOOT.sig": 64,
+        }
+        nb_blobs: dict[str, bytes] = {}
+        for nb_name in ("final.dtb", "boot-guard.bin", "boot-ubifs.scr", "NATIVE_BOOT.json", "NATIVE_BOOT.sig"):
+            m_obj = members[nb_name]
+            if m_obj.size <= 0 or m_obj.size > nb_limits[nb_name]:
+                fail(f"7-MTD member {nb_name} size out of bounds: {m_obj.size}")
+            nb_blobs[nb_name] = tf.extractfile(m_obj).read(nb_limits[nb_name] + 1)
+            if len(nb_blobs[nb_name]) != m_obj.size:
+                fail(f"7-MTD member {nb_name} truncated read")
+        if "boot-sd.scr" in members:
+            m_sd = members["boot-sd.scr"]
+            if m_sd.size <= 0 or m_sd.size > nb_limits["boot-sd.scr"]:
+                fail(f"7-MTD member boot-sd.scr size out of bounds: {m_sd.size}")
+            nb_blobs["boot-sd.scr"] = tf.extractfile(m_sd).read(nb_limits["boot-sd.scr"] + 1)
+
+        nb_raw = nb_blobs["NATIVE_BOOT.json"]
+        nb_sig = nb_blobs["NATIVE_BOOT.sig"]
+        verify_ed25519_sig(nb_raw, nb_sig, selected_keys, "NATIVE_BOOT.sig")
+
+        try:
+            nb = json.loads(nb_raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+        except Exception as exc:
+            fail(f"invalid NATIVE_BOOT.json: {exc}")
+        canonical_nb = (json.dumps(nb, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        if canonical_nb != nb_raw:
+            fail("NATIVE_BOOT.json is not canonical JSON")
+        if nb.get("schema") != "dcentos.classic-native-boot/v1":
+            fail(f"unexpected NATIVE_BOOT.json schema: {nb.get('schema')!r}")
+        if nb.get("board_target") != live_board:
+            fail(f"NATIVE_BOOT.json board_target {nb.get('board_target')!r} != live {live_board!r}")
+        if nb.get("authenticated_manifest_sha256") != manifest_sha:
+            fail("NATIVE_BOOT.json authenticated_manifest_sha256 does not match signed MANIFEST.json")
+        if (
+            nb.get("source_package_signature_verified") is not True
+            or nb.get("boot_selector_changed") is not False
+            or nb.get("vendor_data_reformatted") is not False
+        ):
+            fail("NATIVE_BOOT.json security posture flags rejected")
+
+        copy_dir = nb.get("copy_directory")
+        if copy_dir not in ALLOWED_7MTD_COPY_DIRS:
+            fail(
+                f"NATIVE_BOOT.json copy_directory {copy_dir!r} is not an admissible A/B slot path "
+                f"(expected {SLOT_AGNOSTIC_COPY_DIR!r}, '/dcentos/native-boot/slot-a', or '/dcentos/native-boot/slot-b')"
+            )
+
+        nb_members = nb.get("members")
+        nb_scripts = nb.get("scripts")
+        if not isinstance(nb_members, dict) or set(nb_members) != {"Image", "ramdisk.uimage", "final.dtb", "boot-guard.bin"}:
+            fail("NATIVE_BOOT.json members roster invalid")
+        if not isinstance(nb_scripts, dict) or "ubifs" not in nb_scripts:
+            fail("NATIVE_BOOT.json scripts roster missing 'ubifs'")
+
+        def check_pin(entry: object, actual_bytes: int, actual_sha256: str, label: str) -> None:
+            if (
+                not isinstance(entry, dict)
+                or set(entry) != {"bytes", "sha256"}
+                or type(entry["bytes"]) is not int
+                or entry["bytes"] != actual_bytes
+                or entry["sha256"] != actual_sha256
+            ):
+                fail(f"NATIVE_BOOT.json pin mismatch for {label}")
+
+        kernel_path = stage_dir / "Image"
+        check_pin(nb_members["Image"], kernel_path.stat().st_size, verified_digests["kernel"], "Image")
+        check_pin(nb_members["ramdisk.uimage"], total, actual_sha, "ramdisk.uimage")
+        for nb_name in ("final.dtb", "boot-guard.bin"):
+            blob = nb_blobs[nb_name]
+            sha = hashlib.sha256(blob).hexdigest()
+            check_pin(nb_members[nb_name], len(blob), sha, nb_name)
+            verified_digests[nb_name] = sha
+
+        ubifs_scr = nb_blobs["boot-ubifs.scr"]
+        ubifs_sha = hashlib.sha256(ubifs_scr).hexdigest()
+        check_pin(nb_scripts["ubifs"], len(ubifs_scr), ubifs_sha, "boot-ubifs.scr")
+        verified_digests["boot-ubifs.scr"] = ubifs_sha
+
+        if "boot-sd.scr" in nb_blobs:
+            if "sd" not in nb_scripts:
+                fail("boot-sd.scr present in archive but omitted from signed NATIVE_BOOT.json scripts")
+            sd_scr = nb_blobs["boot-sd.scr"]
+            sd_sha = hashlib.sha256(sd_scr).hexdigest()
+            check_pin(nb_scripts["sd"], len(sd_scr), sd_sha, "boot-sd.scr")
+            verify_legacy_uimage(sd_scr, 6, 0, "boot-sd.scr")
+            verified_digests["boot-sd.scr"] = sd_sha
+
+        # Structural / CRC32 integrity verification of boot payloads (matching classic-native-boot.py).
+        verify_legacy_uimage(root_out.read_bytes(), 3, 1, "ramdisk.uimage")
+        verify_uboot_script_directory(ubifs_scr, copy_dir, "boot-ubifs.scr")
+        dtb_blob = nb_blobs["final.dtb"]
+        if len(dtb_blob) < 8 or dtb_blob[:4] != FDT_MAGIC or struct.unpack_from(">I", dtb_blob, 4)[0] != len(dtb_blob):
+            fail("final.dtb FDT magic or totalsize invalid")
+        guard_blob = nb_blobs["boot-guard.bin"]
+        if not (0 < len(guard_blob) < 0x10000):
+            fail("boot-guard.bin size exceeds guarded RAM span")
+        if "guard_crc32" in nb:
+            if nb["guard_crc32"] != f"{zlib.crc32(guard_blob) & 0xFFFFFFFF:08x}":
+                fail("boot-guard.bin CRC32 does not match signed NATIVE_BOOT.json")
+
+        bundle_total = kernel_path.stat().st_size + total + sum(len(b) for b in nb_blobs.values())
+        if bundle_total > MAX_7MTD_BUNDLE_BYTES:
+            fail(f"7-MTD native-boot bundle {bundle_total}B exceeds {MAX_7MTD_BUNDLE_BYTES}B bound")
+
+        verified_digests["NATIVE_BOOT.json"] = hashlib.sha256(nb_raw).hexdigest()
+        verified_digests["NATIVE_BOOT.sig"] = hashlib.sha256(nb_sig).hexdigest()
+        for nb_name, blob in nb_blobs.items():
+            (stage_dir / nb_name).write_bytes(blob)
+
+    # Verify SHA256SUMS when present against actual archive member digests.
+    if "SHA256SUMS" in members:
+        sums_text = tf.extractfile(members["SHA256SUMS"]).read().decode("utf-8", errors="strict")
+        seen_sum_files = set()
+        for raw_line in sums_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m_sum = re.fullmatch(r"([0-9a-f]{64})\s+\*?([A-Za-z0-9._-]+)", line)
+            if not m_sum:
+                fail(f"malformed SHA256SUMS entry: {raw_line!r}")
+            s_sha, s_name = m_sum.group(1), m_sum.group(2)
+            if s_name in seen_sum_files or s_name not in members:
+                fail(f"SHA256SUMS references duplicate or missing member: {s_name!r}")
+            seen_sum_files.add(s_name)
+            if s_name not in verified_digests:
+                h = hashlib.sha256()
+                with tf.extractfile(members[s_name]) as src:
+                    for chunk in iter(lambda: src.read(65536), b""):
+                        h.update(chunk)
+                verified_digests[s_name] = h.hexdigest()
+            if verified_digests[s_name] != s_sha:
+                fail(
+                    f"SHA256SUMS mismatch for {s_name}: "
+                    f"got={verified_digests[s_name]} expected={s_sha}"
+                )
+
+print(f"{cand_ver} {total} {actual_sha} {manifest_sha}")
+PYVERIFY
+) || exit 1
+
+set -- $VERIFY_OUT
+CAND_VERSION=$1
+ROOTFS_SIZE=$2
+ROOTFS_SHA256=$3
+MANIFEST_SHA256=$4
+ROOTFS_FILE="$WORKDIR/root.uimage"
+STAGE_DIR="$WORKDIR/stage"
+
+echo "sysupgrade: verified target=${LIVE_BOARD} version=${CAND_VERSION} (running=${LIVE_VERSION}) rootfs=${ROOTFS_SIZE}B sha256=${ROOTFS_SHA256}"
+
+if [ "$TEST_ONLY" -eq 1 ]; then
+    echo "sysupgrade: --test OK (no NAND mutation performed)"
+    exit 0
+fi
+
+# Acquire exclusive transaction lock.
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "ERROR: another sysupgrade transaction is already in progress ($LOCK_DIR)" >&2
+    exit 1
+fi
+LOCK_HELD=1
+
+# Step 2: Check persistent /data state contract before any NAND mutation.
+if [ -r "$PERSIST_HELPER" ] && [ -d "$DATA_DIR" ] && [ -d "$DATA_DIR/keys" ]; then
+    # shellcheck disable=SC1090
+    . "$PERSIST_HELPER"
+    if ! dcent_persist_preflight "$DATA_DIR"; then
+        echo "ERROR: persistent /data preflight failed; refusing upgrade" >&2
+        exit 1
+    fi
+    echo "sysupgrade: persistent /data preflight OK"
+fi
+
+# Step 3: Detect live /proc/mtd layout strictly (6mtd vs 7mtd mutual exclusion).
+[ -r "$PROC_MTD" ] || { echo "ERROR: unreadable $PROC_MTD" >&2; exit 1; }
+MTD_LAYOUT=$(detect_live_mtd_layout)
+if [ "$MTD_LAYOUT" = "unknown" ]; then
+    echo "ERROR: unrecognized Amlogic /proc/mtd layout; refusing upgrade (fail-closed)" >&2
+    exit 1
+fi
+if [ "$LIVE_BOARD_7MTD_ONLY" -eq 1 ] && [ "$MTD_LAYOUT" != "7mtd" ]; then
+    echo "ERROR: 7-MTD target '$LIVE_BOARD' observed '$MTD_LAYOUT' /proc/mtd; refusing 6-MTD mtd5 rail" >&2
+    exit 1
+fi
+echo "sysupgrade: live /proc/mtd layout=${MTD_LAYOUT} target=${LIVE_BOARD}"
+
+# Step 3b: Mandatory miner quiesce + GPIO437 SafeOff with readback BEFORE ANY mutation.
+# Safety invariant: never mutate NAND or UBIFS boot slots while dcentrald is running
+# or the hashboard power rail is not proven in its SKU-scoped GPIO437 SafeOff state.
+enforce_miner_stopped_and_gpio437_safeoff() {
+    if [ -x "$DAEMON_INIT" ]; then
+        "$DAEMON_INIT" stop || {
+            echo "ERROR: failed to stop dcentrald via $DAEMON_INIT before NAND mutation" >&2
+            return 1
+        }
+    fi
+    if [ "${DCENTOS_SYSUPGRADE_SKIP_DAEMON_CHECK:-0}" != "1" ]; then
+        if command -v pidof >/dev/null 2>&1 && pidof dcentrald >/dev/null 2>&1; then
+            echo "ERROR: dcentrald is still running; refusing NAND mutation" >&2
+            return 1
+        fi
+    fi
+
+    if [ ! -r "$GPIO437_HELPER" ]; then
+        echo "ERROR: GPIO437 SafeOff policy helper missing: $GPIO437_HELPER" >&2
+        return 1
+    fi
+    # shellcheck disable=SC1090
+    . "$GPIO437_HELPER"
+    LEVELS=$(dcent_gpio437_drive_levels "$LIVE_BOARD") || {
+        echo "ERROR: unqualified GPIO437 SafeOff policy for $LIVE_BOARD; refusing NAND mutation" >&2
+        return 1
+    }
+    set -- $LEVELS
+    OFF_VAL=$2
+    OFF_DIR=$3
+    if [ -z "$OFF_VAL" ] || [ -z "$OFF_DIR" ]; then
+        echo "ERROR: malformed GPIO437 drive levels for $LIVE_BOARD" >&2
+        return 1
+    fi
+
+    GPIO_DIR="$GPIO_ROOT/gpio437"
+    if [ ! -d "$GPIO_DIR" ]; then
+        [ -w "$GPIO_ROOT/export" ] || {
+            echo "ERROR: cannot export GPIO437 under $GPIO_ROOT; refusing NAND mutation" >&2
+            return 1
+        }
+        printf '437' > "$GPIO_ROOT/export" 2>/dev/null || {
+            echo "ERROR: GPIO437 export failed; refusing NAND mutation" >&2
+            return 1
+        }
+    fi
+    [ -w "$GPIO_DIR/active_low" ] && [ -w "$GPIO_DIR/direction" ] && [ -r "$GPIO_DIR/value" ] || {
+        echo "ERROR: GPIO437 sysfs controls unavailable under $GPIO_DIR; refusing NAND mutation" >&2
+        return 1
+    }
+    printf '0' > "$GPIO_DIR/active_low" || {
+        echo "ERROR: failed to set GPIO437 active_low=0" >&2
+        return 1
+    }
+    printf '%s' "$OFF_DIR" > "$GPIO_DIR/direction" || {
+        echo "ERROR: failed to drive GPIO437 direction=$OFF_DIR" >&2
+        return 1
+    }
+    RB_AL=$(tr -d ' \t\r\n' < "$GPIO_DIR/active_low")
+    RB_DIR=$(tr -d ' \t\r\n' < "$GPIO_DIR/direction")
+    RB_VAL=$(tr -d ' \t\r\n' < "$GPIO_DIR/value")
+    if [ "$RB_AL" != "0" ] || [ "$RB_DIR" != "out" ] || [ "$RB_VAL" != "$OFF_VAL" ]; then
+        echo "ERROR: GPIO437 SafeOff readback mismatch for $LIVE_BOARD (active_low=$RB_AL direction=$RB_DIR value=$RB_VAL expected=0/out/$OFF_VAL); refusing NAND mutation" >&2
+        return 1
+    fi
+    echo "sysupgrade: GPIO437 SafeOff verified for ${LIVE_BOARD} (active_low=0 direction=out value=${RB_VAL})"
+}
+
+# Durable write-ahead log under /data/.firstboot-pending before boot-selector flip.
+write_firstboot_pending_wal() {
+    _wal_dir=${FIRSTBOOT_PENDING_FILE%/*}
+    [ "$_wal_dir" != "$FIRSTBOOT_PENDING_FILE" ] || _wal_dir=.
+    if [ ! -d "$_wal_dir" ] || [ -L "$_wal_dir" ]; then
+        echo "ERROR: WAL directory unavailable or symlink: $_wal_dir" >&2
+        return 1
+    fi
+    _wal_tmp="${FIRSTBOOT_PENDING_FILE}.tmp.$$"
+    rm -f "$_wal_tmp" 2>/dev/null || true
+    (umask 077; printf 'slot=%s\nversion=%s\nboard=%s\n' "$1" "$CAND_VERSION" "$LIVE_BOARD" > "$_wal_tmp") || {
+        rm -f "$_wal_tmp" 2>/dev/null || true
+        return 1
+    }
+    sync || { rm -f "$_wal_tmp" 2>/dev/null || true; return 1; }
+    mv -f "$_wal_tmp" "$FIRSTBOOT_PENDING_FILE" || { rm -f "$_wal_tmp" 2>/dev/null || true; return 1; }
+    sync || return 1
+    echo "sysupgrade: durable WAL written at $FIRSTBOOT_PENDING_FILE"
+}
+
+# 7-MTD A/B UBIFS staging transaction (ZERO raw writes to mtd0..mtd5!).
+upgrade_7mtd_nvdata_ubifs() {
+    # Re-verify live /proc/mtd is strictly 7-MTD right before staging.
+    if [ "$(detect_live_mtd_layout)" != "7mtd" ]; then
+        echo "ERROR: 7-MTD UBIFS upgrade refused: live /proc/mtd is not 7-MTD" >&2
+        return 1
+    fi
+    for TOOL in fw_printenv fw_setenv python3 sync; do
+        command -v "$TOOL" >/dev/null 2>&1 || {
+            echo "ERROR: required 7-MTD tool missing: $TOOL" >&2
+            return 1
+        }
+    done
+    if [ ! -d "$NVDATA_MOUNT" ] || [ -L "$NVDATA_MOUNT" ]; then
+        echo "ERROR: 7-MTD nvdata UBIFS mount unavailable or symlink: $NVDATA_MOUNT" >&2
+        return 1
+    fi
+
+    # Determine current active slot from /dev/nand_env so we ALWAYS stage into the INACTIVE slot.
+    CUR_SLOT=$(fw_printenv -n dcent_slot 2>/dev/null || fw_printenv dcent_slot 2>/dev/null | sed 's/^dcent_slot=//' || true)
+    CUR_PENDING=$(fw_printenv -n dcent_boot_pending 2>/dev/null || fw_printenv dcent_boot_pending 2>/dev/null | sed 's/^dcent_boot_pending=//' || true)
+    CUR_STOCK_BOOTCMD=$(fw_printenv -n dcent_stock_bootcmd 2>/dev/null || fw_printenv dcent_stock_bootcmd 2>/dev/null | sed 's/^dcent_stock_bootcmd=//' || true)
+    CUR_BOOTCMD=$(fw_printenv -n bootcmd 2>/dev/null || fw_printenv bootcmd 2>/dev/null | sed 's/^bootcmd=//' || true)
+
+    case "$CUR_SLOT" in
+        a|slot-a) TARGET_SLOT="b" ;;
+        b|slot-b) TARGET_SLOT="a" ;;
+        *)        TARGET_SLOT="a" ;;
+    esac
+
+    # Preserve original stock bootcmd verbatim (never clobber with a DCENT-managed bootcmd).
+    if [ -z "$CUR_STOCK_BOOTCMD" ]; then
+        if [ -z "$CUR_BOOTCMD" ]; then
+            echo "ERROR: /dev/nand_env has neither dcent_stock_bootcmd nor bootcmd; refusing 7-MTD flip" >&2
+            return 1
+        fi
+        case "$CUR_BOOTCMD" in
+            *dcent_stock_bootcmd*|*dcent_boot_slot*|*dcent_boot_pending*)
+                echo "ERROR: refusing to record DCENT-managed bootcmd as dcent_stock_bootcmd" >&2
+                return 1
+                ;;
+        esac
+        STOCK_BOOTCMD="$CUR_BOOTCMD"
+    else
+        case "$CUR_STOCK_BOOTCMD" in
+            *dcent_stock_bootcmd*|*dcent_boot_slot*|*dcent_boot_pending*)
+                echo "ERROR: existing dcent_stock_bootcmd is recursive/corrupt; refusing 7-MTD flip" >&2
+                return 1
+                ;;
+        esac
+        STOCK_BOOTCMD="$CUR_STOCK_BOOTCMD"
+    fi
+
+    # Enforce miner stopped + GPIO437 SafeOff readback BEFORE any UBIFS/env write.
+    enforce_miner_stopped_and_gpio437_safeoff || return 1
+
+    # Stage verified bundle atomically into inactive UBIFS slot-{a,b} with:
+    #   - live /proc/self/mountinfo + /sys/class/ubi/ubi0 verification (rw ubifs ubi0:nvdada_log, unshadowed)
+    #   - all 7 Ed25519-authenticated boot files required
+    #   - strict copy_directory slot compatibility (slot-${dcent_slot} or exact slot-{TARGET_SLOT})
+    #   - 16 MiB vendor-data free-space guard, fsync, and full SHA-256 readback.
+    python3 - "$STAGE_DIR" "$ROOTFS_FILE" "$NVDATA_MOUNT" "$NVDATA_NATIVE_BOOT_ROOT" "$TARGET_SLOT" \
+        "$LIVE_BOARD" "$CAND_VERSION" "$MANIFEST_SHA256" "$NVDATA_VENDOR_RESERVE_BYTES" \
+        "$MOUNTINFO_FILE" "$SYS_CLASS_UBI" <<'PYSTAGE7' || return 1
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+
+stage_src = Path(sys.argv[1])
+rootfs_uimage = Path(sys.argv[2])
+nvdata_mount = Path(sys.argv[3])
+native_root = Path(sys.argv[4])
+target_slot = sys.argv[5]
+live_board = sys.argv[6]
+cand_version = sys.argv[7]
+manifest_sha = sys.argv[8]
+vendor_reserve = int(sys.argv[9])
+mountinfo_path = Path(sys.argv[10])
+sys_class_ubi = Path(sys.argv[11])
+
+SLOT_AGNOSTIC_COPY_DIR = "/dcentos/native-boot/slot-${dcent_slot}"
+REQUIRED_7MTD_FILES = (
+    "Image",
+    "ramdisk.uimage",
+    "final.dtb",
+    "boot-guard.bin",
+    "boot-ubifs.scr",
+    "NATIVE_BOOT.json",
+    "NATIVE_BOOT.sig",
+)
+VALID_UBI_SOURCES = {"ubi0:nvdada_log", "ubi0_0", "/dev/ubi0_0"}
+
+if target_slot not in ("a", "b"):
+    print(f"ERROR: invalid target slot: {target_slot}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def unescape_mountinfo(raw: str) -> str:
+    escapes = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+    if "\\" in re.sub(r"\\(040|011|012|134)", "", raw):
+        raise RuntimeError(f"invalid escaped mountinfo path: {raw!r}")
+    return re.sub(r"\\(040|011|012|134)", lambda m: escapes[m.group(1)], raw)
+
+
+def verify_live_ubifs_mount(mount_path: Path, native_boot_path: Path) -> None:
+    # 1. Verify /sys/class/ubi/ubi0 backs mtd6 and ubi0_0 is healthy rw nvdada_log.
+    checks = (
+        (sys_class_ubi / "ubi0/mtd_num", "6"),
+        (sys_class_ubi / "ubi0/ro_mode", "0"),
+        (sys_class_ubi / "ubi0_0/name", "nvdada_log"),
+        (sys_class_ubi / "ubi0_0/corrupted", "0"),
+    )
+    for sysfs_file, expected in checks:
+        try:
+            actual = sysfs_file.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(f"unreadable UBI sysfs node {sysfs_file}: {exc}") from exc
+        if actual != expected:
+            raise RuntimeError(f"UBI sysfs mismatch {sysfs_file}: got={actual!r} expected={expected!r}")
+
+    # 2. Parse /proc/self/mountinfo and prove mount_path is a live rw ubifs mount of
+    #    ubi0:nvdada_log (root='/') with NO overmount and NO shadowing submount.
+    try:
+        lines = mountinfo_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise RuntimeError(f"unreadable mountinfo {mountinfo_path}: {exc}") from exc
+
+    norm_mount = os.path.normpath(str(mount_path))
+    norm_base = os.path.normpath(str(native_boot_path))
+    if not (norm_base == norm_mount or norm_base.startswith(norm_mount + "/")):
+        raise RuntimeError(f"native boot root {norm_base!r} is outside nvdata mount {norm_mount!r}")
+
+    top_by_point: dict[str, tuple[str, str, str, set[str], set[str]]] = {}
+    all_points: list[str] = []
+    for raw_line in lines:
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split(" ")
+        if "-" not in parts:
+            continue
+        sep = parts.index("-")
+        if sep < 6 or sep + 3 >= len(parts):
+            continue
+        root = unescape_mountinfo(parts[3])
+        point = os.path.normpath(unescape_mountinfo(parts[4]))
+        mopts = set(parts[5].split(","))
+        fstype = parts[sep + 1]
+        source = unescape_mountinfo(parts[sep + 2])
+        sopts = set(parts[sep + 3].split(","))
+        top_by_point[point] = (root, fstype, source, mopts, sopts)
+        all_points.append(point)
+
+    entry = top_by_point.get(norm_mount)
+    if entry is None:
+        raise RuntimeError(f"nvdata mount {norm_mount!r} is not present in {mountinfo_path}")
+    root, fstype, source, mopts, sopts = entry
+    if fstype != "ubifs" or source not in VALID_UBI_SOURCES or root != "/":
+        raise RuntimeError(
+            f"nvdata mount {norm_mount!r} is not live ubi0:nvdada_log ubifs "
+            f"(fstype={fstype!r} source={source!r} root={root!r})"
+        )
+    if "rw" not in mopts or "ro" in mopts or "rw" not in sopts or "ro" in sopts:
+        raise RuntimeError(f"nvdata ubifs mount {norm_mount!r} is not read-write (mopts={mopts} sopts={sopts})")
+
+    for point in all_points:
+        if point == norm_mount:
+            continue
+        if point.startswith(norm_mount + "/"):
+            if point == norm_base or norm_base.startswith(point + "/") or point.startswith(norm_base + "/"):
+                raise RuntimeError(f"foreign shadowing mount inside native-boot namespace: {point!r}")
+
+
+try:
+    verify_live_ubifs_mount(nvdata_mount, native_root)
+except Exception as exc:
+    print(f"ERROR: 7-MTD UBIFS mount verification failed: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+slot_dir = native_root / f"slot-{target_slot}"
+
+def fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def sha256_file(path: Path) -> tuple[int, str]:
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            total += len(chunk)
+            h.update(chunk)
+    return total, h.hexdigest()
+
+# Require ALL 7 cryptographically authenticated 7-MTD boot files before staging.
+payloads: dict[str, Path] = {"ramdisk.uimage": rootfs_uimage}
+for name in (
+    "Image",
+    "final.dtb",
+    "boot-guard.bin",
+    "boot-ubifs.scr",
+    "NATIVE_BOOT.json",
+    "NATIVE_BOOT.sig",
+):
+    candidate = stage_src / name
+    if not candidate.is_file() or candidate.is_symlink():
+        print(f"ERROR: 7-MTD package missing authenticated required boot file: {name}", file=sys.stderr)
+        raise SystemExit(1)
+    payloads[name] = candidate
+
+# Enforce exact copy_directory compatibility with the resolved inactive target slot!
+try:
+    nb_meta = json.loads((stage_src / "NATIVE_BOOT.json").read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"ERROR: unreadable NATIVE_BOOT.json: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+expected_slot_dir = f"/dcentos/native-boot/slot-{target_slot}"
+copy_dir = nb_meta.get("copy_directory")
+if copy_dir not in (SLOT_AGNOSTIC_COPY_DIR, expected_slot_dir):
+    print(
+        f"ERROR: signed NATIVE_BOOT.json copy_directory {copy_dir!r} is incompatible with "
+        f"inactive target slot-{target_slot} (expected {SLOT_AGNOSTIC_COPY_DIR!r} or {expected_slot_dir!r})",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+ubifs_scr_bytes = (stage_src / "boot-ubifs.scr").read_bytes()
+scr_body = ubifs_scr_bytes[64:]
+scr_len, scr_zero = struct.unpack(">II", scr_body[:8])
+scr_text = scr_body[8 : 8 + scr_len].decode("ascii")
+for req_ref in ("Image", "ramdisk.uimage", "final.dtb", "boot-guard.bin"):
+    if f"{copy_dir}/{req_ref}" not in scr_text:
+        print(
+            f"ERROR: boot-ubifs.scr does not reference {copy_dir}/{req_ref} for slot-{target_slot}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+# Optional authenticated companion files (only if already verified into stage_src).
+for opt_name in ("boot-sd.scr", "MANIFEST.json", "MANIFEST.sig", "METADATA"):
+    candidate = stage_src / opt_name
+    if candidate.is_file() and not candidate.is_symlink():
+        payloads[opt_name] = candidate
+
+native_root.mkdir(parents=True, exist_ok=True)
+if native_root.is_symlink() or not native_root.is_dir():
+    print(f"ERROR: unsafe native boot root: {native_root}", file=sys.stderr)
+    raise SystemExit(1)
+
+# 16 MiB vendor-data headroom invariant checked BEFORE writing any byte to UBIFS.
+st = os.statvfs(native_root)
+unit = st.f_frsize or st.f_bsize
+if unit <= 0 or unit > 1024 * 1024:
+    print(f"ERROR: invalid UBIFS block size: {unit}", file=sys.stderr)
+    raise SystemExit(1)
+
+avail_bytes = st.f_bavail * unit
+file_sizes = [p.stat().st_size for p in payloads.values()]
+# Include conservative room for SLOT_MANIFEST.json (16 KiB) + 3 units/file + 2 units/dir.
+payload_alloc = sum(((sz + unit - 1) // unit) * unit for sz in file_sizes) + ((16384 + unit - 1) // unit) * unit
+meta_alloc = (3 * (len(file_sizes) + 1) + 4) * unit
+required_bytes = payload_alloc + meta_alloc + vendor_reserve
+if avail_bytes < required_bytes:
+    print(
+        f"ERROR: insufficient ubi0:nvdada_log headroom: avail={avail_bytes}B < "
+        f"required={required_bytes}B (includes {vendor_reserve}B vendor reserve)",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+tmp_slot = Path(tempfile.mkdtemp(prefix=f".staging-slot-{target_slot}.", dir=native_root))
+os.chmod(tmp_slot, 0o700)
+try:
+    manifest_files = []
+    expected_digests: dict[str, tuple[int, str]] = {}
+    for name in sorted(payloads):
+        src_path = payloads[name]
+        dst_path = tmp_slot / name
+        h = hashlib.sha256()
+        written = 0
+        fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as dst, src_path.open("rb") as src:
+            for chunk in iter(lambda: src.read(65536), b""):
+                dst.write(chunk)
+                h.update(chunk)
+                written += len(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        expected_sha = h.hexdigest()
+        # Independent readback SHA-256 verification on UBIFS before publish.
+        rb_size, rb_sha = sha256_file(dst_path)
+        if rb_size != written or rb_sha != expected_sha:
+            raise RuntimeError(f"UBIFS staging readback mismatch for {name}")
+        expected_digests[name] = (written, expected_sha)
+        manifest_files.append({"name": name, "bytes": written, "sha256": expected_sha})
+
+    slot_manifest = {
+        "schema": "dcentos.aml-7mtd-slot/v1",
+        "board_target": live_board,
+        "slot": f"slot-{target_slot}",
+        "version": cand_version,
+        "manifest_sha256": manifest_sha,
+        "files": manifest_files,
+    }
+    sm_bytes = (json.dumps(slot_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    sm_path = tmp_slot / "SLOT_MANIFEST.json"
+    fd = os.open(sm_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "wb") as dst:
+        dst.write(sm_bytes)
+        dst.flush()
+        os.fsync(dst.fileno())
+    if sm_path.read_bytes() != sm_bytes:
+        raise RuntimeError("SLOT_MANIFEST.json readback mismatch")
+    fsync_dir(tmp_slot)
+
+    # Re-check 16 MiB vendor reserve after staging completes.
+    st_after = os.statvfs(native_root)
+    if st_after.f_bavail * unit < vendor_reserve:
+        raise RuntimeError(
+            f"post-stage UBIFS free space {st_after.f_bavail * unit}B fell below {vendor_reserve}B reserve"
+        )
+
+    # Publish inactive slot atomically (preserve the opposite active slot untouched!).
+    old_slot = None
+    if slot_dir.exists() or slot_dir.is_symlink():
+        if slot_dir.is_symlink():
+            raise RuntimeError(f"refusing symlink slot directory: {slot_dir}")
+        old_slot = Path(tempfile.mkdtemp(prefix=f".retire-slot-{target_slot}.", dir=native_root))
+        os.rmdir(old_slot)
+        os.replace(slot_dir, old_slot)
+    os.replace(tmp_slot, slot_dir)
+    fsync_dir(native_root)
+    if old_slot is not None and old_slot.exists():
+        shutil.rmtree(old_slot)
+        fsync_dir(native_root)
+
+    # Final post-publish SHA-256 readback verification of every file in slot-{a,b}/.
+    for name, (exp_sz, exp_sha) in expected_digests.items():
+        rb_sz, rb_sha = sha256_file(slot_dir / name)
+        if rb_sz != exp_sz or rb_sha != exp_sha:
+            raise RuntimeError(f"post-publish readback mismatch for {slot_dir / name}")
+    if (slot_dir / "SLOT_MANIFEST.json").read_bytes() != sm_bytes:
+        raise RuntimeError("post-publish SLOT_MANIFEST.json readback mismatch")
+    fsync_dir(slot_dir)
+except Exception as exc:
+    shutil.rmtree(tmp_slot, ignore_errors=True)
+    print(f"ERROR: 7-MTD UBIFS staging failed: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+print(f"sysupgrade: staged and SHA-256 verified 7-MTD UBIFS slot-{target_slot} ({len(expected_digests)} files)")
+PYSTAGE7
+
+    # Write durable /data/.firstboot-pending WAL BEFORE flipping /dev/nand_env.
+    write_firstboot_pending_wal "$TARGET_SLOT" || return 1
+
+    # Flip /dev/nand_env rollback selector (ZERO writes to mtd0..mtd5!).
+    BOOT_SLOT_CMD='ubifsumount; setenv verify yes && ubi part nvdata && ubifsmount ubi0:nvdada_log && ubifsload 0x07c00000 /dcentos/native-boot/slot-${dcent_slot}/boot-ubifs.scr 0x10000 && autoscr 0x07c00000'
+    ROLLBACK_BOOTCMD='if test "${dcent_boot_pending}" = "0"; then run dcent_boot_slot; elif test "${dcent_boot_pending}" = "1"; then setenv dcent_boot_pending 2; env save; run dcent_boot_slot; else echo DCENT_OS 7-MTD rollback triggered; if test -n "${dcent_prev_slot}"; then setenv dcent_slot ${dcent_prev_slot}; setenv dcent_prev_slot; setenv dcent_boot_pending 0; env save; run dcent_boot_slot; fi; fi; echo DCENT_OS 7-MTD fallback to stock; run dcent_stock_bootcmd'
+
+    if [ -z "$CUR_STOCK_BOOTCMD" ]; then
+        fw_setenv dcent_stock_bootcmd "$STOCK_BOOTCMD" || {
+            echo "ERROR: failed to persist dcent_stock_bootcmd in /dev/nand_env" >&2
+            return 1
+        }
+    fi
+    if [ "$CUR_PENDING" = "0" ] && [ -n "$CUR_SLOT" ] && [ "$CUR_SLOT" != "$TARGET_SLOT" ]; then
+        fw_setenv dcent_prev_slot "$CUR_SLOT" || {
+            echo "ERROR: failed to set dcent_prev_slot in /dev/nand_env" >&2
+            return 1
+        }
+    else
+        fw_setenv dcent_prev_slot || true
+    fi
+    fw_setenv dcent_boot_slot "$BOOT_SLOT_CMD" || {
+        echo "ERROR: failed to set dcent_boot_slot in /dev/nand_env" >&2
+        return 1
+    }
+    fw_setenv dcent_slot "$TARGET_SLOT" || {
+        echo "ERROR: failed to set dcent_slot=$TARGET_SLOT in /dev/nand_env" >&2
+        return 1
+    }
+    fw_setenv dcent_boot_pending 1 || {
+        echo "ERROR: failed to set dcent_boot_pending=1 in /dev/nand_env" >&2
+        return 1
+    }
+    fw_setenv bootcmd "$ROLLBACK_BOOTCMD" || {
+        echo "ERROR: failed to set rollback bootcmd in /dev/nand_env" >&2
+        return 1
+    }
+
+    # Readback verify critical selector variables in /dev/nand_env.
+    RB_SLOT=$(fw_printenv -n dcent_slot 2>/dev/null || fw_printenv dcent_slot 2>/dev/null | sed 's/^dcent_slot=//' || true)
+    RB_PEND=$(fw_printenv -n dcent_boot_pending 2>/dev/null || fw_printenv dcent_boot_pending 2>/dev/null | sed 's/^dcent_boot_pending=//' || true)
+    RB_STOCK=$(fw_printenv -n dcent_stock_bootcmd 2>/dev/null || fw_printenv dcent_stock_bootcmd 2>/dev/null | sed 's/^dcent_stock_bootcmd=//' || true)
+    if [ "$RB_SLOT" != "$TARGET_SLOT" ] || [ "$RB_PEND" != "1" ] || [ -z "$RB_STOCK" ]; then
+        echo "ERROR: /dev/nand_env readback mismatch (slot=$RB_SLOT pending=$RB_PEND stock_set=$([ -n "$RB_STOCK" ] && echo yes || echo no))" >&2
+        return 1
+    fi
+
+    sync || true
+    echo "sysupgrade: 7-MTD UBIFS upgrade staged and armed for ${LIVE_BOARD} (${CAND_VERSION}, slot-${TARGET_SLOT}, dcent_boot_pending=1; ZERO writes to mtd0..mtd5)"
+    if [ "$NO_REBOOT" -eq 0 ]; then
+        echo "sysupgrade: rebooting into 7-MTD slot-${TARGET_SLOT} (U-Boot promotes pending 1->2; S99upgrade commits 0 after 25s health check or auto-rolls back)..."
+        reboot
+    fi
+    return 0
+}
+
+if [ "$MTD_LAYOUT" = "7mtd" ]; then
+    upgrade_7mtd_nvdata_ubifs || exit 1
+    exit 0
+fi
+
+# 6-MTD mtd5+0x05100000 rail (STRICTLY 6-MTD ONLY — preserved 100% intact).
+for TOOL in nanddump nandwrite flash_erase sha256sum dd od cmp; do
+    command -v "$TOOL" >/dev/null 2>&1 || {
+        echo "ERROR: required MTD/verification tool missing: $TOOL" >&2
+        exit 1
+    }
+done
+[ -e "$SYSTEM_MTD" ] || { echo "ERROR: system MTD missing: $SYSTEM_MTD" >&2; exit 1; }
+
+MTD_NAME=${SYSTEM_MTD##*/}
+if [ -r "$SYS_MTD_ROOT/$MTD_NAME/erasesize" ]; then
+    LIVE_ES=$(tr -d ' \t\r\n' < "$SYS_MTD_ROOT/$MTD_NAME/erasesize")
+    if [ "$LIVE_ES" != "$ERASESIZE_EXPECTED" ]; then
+        echo "ERROR: live $MTD_NAME erasesize $LIVE_ES != expected $ERASESIZE_EXPECTED" >&2
+        exit 1
+    fi
+fi
+
+enforce_miner_stopped_and_gpio437_safeoff || exit 1
+
+# Step 4: Bad-block-safe erase + nandwrite -p of the rootfs window (mtd5+0x05100000).
+ERASE_BLOCKS=$((ROOTFS_WINDOW_DEC / ERASESIZE_EXPECTED))
+echo "sysupgrade: erasing $SYSTEM_MTD at $ROOTFS_OFFSET_HEX ($ERASE_BLOCKS blocks, bad-block-safe)..."
+flash_erase "$SYSTEM_MTD" "$ROOTFS_OFFSET_HEX" "$ERASE_BLOCKS" || {
+    echo "ERROR: flash_erase $SYSTEM_MTD $ROOTFS_OFFSET_HEX $ERASE_BLOCKS failed" >&2
+    exit 1
+}
+
+echo "sysupgrade: writing rootfs uImage ($ROOTFS_SIZE bytes) with nandwrite -p..."
+nandwrite -p -s "$ROOTFS_OFFSET_HEX" "$SYSTEM_MTD" "$ROOTFS_FILE" || {
+    echo "ERROR: nandwrite -p to $SYSTEM_MTD+$ROOTFS_OFFSET_HEX failed" >&2
+    exit 1
+}
+
+# Full readback SHA-256 verification (skipbad matches nandwrite -p bad-block skipping).
+echo "sysupgrade: verifying rootfs readback SHA-256..."
+READBACK_SHA=$(nanddump --bb=skipbad --omitoob -s "$ROOTFS_OFFSET_HEX" -l "$ROOTFS_SIZE" "$SYSTEM_MTD" \
+    | sha256sum | awk '{print $1}')
+if [ "$READBACK_SHA" != "$ROOTFS_SHA256" ]; then
+    echo "ERROR: rootfs readback SHA-256 mismatch: got=$READBACK_SHA expected=$ROOTFS_SHA256" >&2
+    echo "ERROR: recovery flag NOT armed to 0x01; previous recovery state preserved" >&2
+    exit 1
+fi
+echo "sysupgrade: rootfs readback verified ($READBACK_SHA)"
+
+# Step 5: Atomic full-eraseblock read-modify-write arming recovery flag 0x01 at mtd5+0x04D00000.
+arm_recovery_flag_0x01() {
+    FLAG_DEC=$((RECOVERY_FLAG_OFFSET_HEX))
+    EB_START_DEC=$((FLAG_DEC / ERASESIZE_EXPECTED * ERASESIZE_EXPECTED))
+    FLAG_IN_BLOCK=$((FLAG_DEC - EB_START_DEC))
+    EB_START=$(printf '0x%08X' "$EB_START_DEC")
+
+    FLAG_BEFORE="$WORKDIR/flag.before.bin"
+    FLAG_BEFORE_2="$WORKDIR/flag.before2.bin"
+    FLAG_EXPECTED="$WORKDIR/flag.expected.bin"
+    FLAG_READBACK="$WORKDIR/flag.readback.bin"
+
+    nanddump --bb=padbad --omitoob -s "$EB_START" -l "$ERASESIZE_EXPECTED" "$SYSTEM_MTD" > "$FLAG_BEFORE" || return 1
+    nanddump --bb=padbad --omitoob -s "$EB_START" -l "$ERASESIZE_EXPECTED" "$SYSTEM_MTD" > "$FLAG_BEFORE_2" || return 1
+    cmp -s "$FLAG_BEFORE" "$FLAG_BEFORE_2" || {
+        echo "ERROR: unstable recovery-flag eraseblock snapshot" >&2
+        return 1
+    }
+    cp "$FLAG_BEFORE" "$FLAG_EXPECTED" || return 1
+    printf '\001' | dd of="$FLAG_EXPECTED" bs=1 seek="$FLAG_IN_BLOCK" conv=notrunc 2>/dev/null || return 1
+    sync || return 1
+    flash_erase "$SYSTEM_MTD" "$EB_START" 1 || return 1
+    nandwrite -p -s "$EB_START" "$SYSTEM_MTD" "$FLAG_EXPECTED" || return 1
+    nanddump --bb=padbad --omitoob -s "$EB_START" -l "$ERASESIZE_EXPECTED" "$SYSTEM_MTD" > "$FLAG_READBACK" || return 1
+    cmp -s "$FLAG_EXPECTED" "$FLAG_READBACK" || {
+        echo "ERROR: recovery-flag 0x01 full eraseblock readback mismatch" >&2
+        return 1
+    }
+    ARMED=$(nanddump --bb=padbad --omitoob -s "$RECOVERY_FLAG_OFFSET_HEX" -l 1 "$SYSTEM_MTD" | od -An -tx1 | tr -d ' \n')
+    [ "$ARMED" = "01" ] || {
+        echo "ERROR: recovery flag readback is 0x$ARMED (expected 0x01)" >&2
+        return 1
+    }
+    echo "sysupgrade: recovery flag armed to 0x01 at $SYSTEM_MTD+$RECOVERY_FLAG_OFFSET_HEX (auto-revert on failed first boot)"
+}
+
+arm_recovery_flag_0x01 || exit 1
+
+# Best-effort companion U-Boot env firstboot=1 (recovery flag 0x01->0x02 is authoritative).
+if command -v fw_setenv >/dev/null 2>&1; then
+    fw_setenv firstboot 1 2>/dev/null || true
+fi
+
+sync || true
+echo "sysupgrade: upgrade staged and verified for ${LIVE_BOARD} (${CAND_VERSION})"
+
+if [ "$NO_REBOOT" -eq 0 ]; then
+    echo "sysupgrade: rebooting into new firmware (U-Boot will promote 0x01->0x02; S99upgrade commits 0x02->0x03 on healthy boot)..."
+    reboot
+fi
+exit 0

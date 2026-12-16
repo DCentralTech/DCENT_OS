@@ -5,32 +5,26 @@ import { I18nProvider } from './i18n/i18n';
 import './styles/fonts.css';
 import './styles/tokens.css';
 import './styles/global.css';
-import './styles/basic.css';
-import './styles/standard.css';
-import './styles/advanced.css';
+// Cross-mode rule families (circuit-warning, adv-msg, dp-table) that live
+// in mode-exclusive files by history but render outside their mode tree.
+// Always shipped; see mode-shared.css for the relocation evidence.
+import './styles/mode-shared.css';
+// J5 (wave 8): the three mode-EXCLUSIVE base layers now enter the graph via
+// a build-time virtual module (vite.config.ts dcentModeStylesPlugin) so
+// DCENT_DASHBOARD_MODE_SET can prune non-shipped modes' CSS to zero bytes.
+// Default (unset = 'all') imports exactly basic.css + standard.css +
+// advanced.css in this position — identical cascade to the pre-wave-8
+// static imports. Pruned files never enter the module graph.
+import 'virtual:dcent-mode-styles/base';
 import './styles/features.css';
-import './styles/design-system.css';
-import './styles/canonical.css';
+import './styles/primitives.css';
 import './styles/current-block.css';
 import './styles/common.css';
 import './styles/charts.css';
-import './styles/responsive.css';
 import './styles/motion.css';
-// Design-system handoff visual recreation — loaded LAST so it re-skins
-// every mode (foundation VR1; per-mode structural recreation VR2–VR5).
-import './styles/handoff-skin.css';
-// Per-mode handoff recreation skins (VR2/VR3/VR4) — each scoped to its
-// .mode-* root; load order among them is immaterial (no cross-mode
-// selectors) but they MUST follow the VR1 foundation above.
-import './styles/handoff-skin-standard.css';
-import './styles/handoff-skin-tuning.css';
-import './styles/handoff-skin-heater.css';
-import './styles/handoff-skin-hacker.css';
-// Shared primitive + signature-live-component fidelity layers, loaded
-// after the per-mode skins (low-specificity baseline; per-mode wins).
-import './styles/handoff-skin-components.css';
-import './styles/handoff-skin-live.css';
-// Light appearance overrides (UINAV-7) — loaded AFTER the handoff skins so the
+import 'virtual:dcent-mode-styles/skins';
+import './styles/responsive.css';
+// Light appearance overrides (UINAV-7) — loaded AFTER the consolidated skins so the
 // `[data-appearance=light]` light palette is source-order-late as well as
 // specificity-winning (belt-and-suspenders). Only matches when <html> carries
 // data-appearance="light"; absent/dark = byte-identical to the prior build.

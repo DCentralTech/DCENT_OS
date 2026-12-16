@@ -238,7 +238,7 @@
     if (_booted) return;
     _booted = true;
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', mount);
+      document.addEventListener('DOMContentLoaded', () => mount(), { once: true });
     } else {
       /* Defer to after the current synchronous task — by then any sibling
          component IIFEs in the same <script> block will have called

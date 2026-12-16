@@ -1,4 +1,4 @@
-{"schema":"dcent-init-trace-v1","model":"s19jpro","strictness":"structural","provenance":["",""," Sniffing Techniques LIVE Capture from 20231213 - Antminer S19j Pro - Capture 3 - 545mhz.sal"]}
+{"schema":"dcent-init-trace-v1","model":"s19jpro","strictness":"structural","provenance":["","vendor-inputs/extractions/bitmain-stock-s19jpro-20221226/unpacked/inner/BB_extracted/usr/bin/bmminer","vendor-inputs/Hashboard-Captures/Hashboard Sniffing Techniques LIVE Capture from 20231213 - Antminer S19j Pro - Capture 3 - 545mhz.sal"]}
 {"event":"baud_changed","chain_id":0,"baud":114678}
 {"event":"command","chain_id":0,"bytes":[81,9,0,164]}
 {"event":"command","chain_id":0,"bytes":[144,0,255,255]}

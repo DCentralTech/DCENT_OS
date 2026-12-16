@@ -8,7 +8,7 @@
 //!
 //! This is a **no-HAL leaf crate**: it does NOT depend on `dcentrald-hal`,
 //! `-asic`, `-thermal`, or `dcentrald-api`. The daemon wires the external
-//! temperature into the existing `AppState.room_temp_c10` atomic by
+//! temperature as an expiring ambient observation by
 //! implementing the small [`task::RoomTempSink`] / [`task::MinerStatusProvider`]
 //! ports, so this crate cross-compiles cleanly and carries no mining deps.
 //!
@@ -49,5 +49,5 @@ pub use protocol::{
 };
 pub use task::{
     bridge_client_task, is_bridge_gateway, parse_default_gateway, read_default_gateway,
-    BridgeRuntime, MinerStatusProvider, RoomTempSink, BRIDGE_GATEWAY_IP,
+    BridgeRoomTemperature, BridgeRuntime, MinerStatusProvider, RoomTempSink, BRIDGE_GATEWAY_IP,
 };

@@ -35,11 +35,14 @@ use tracing::{debug, error, info, warn};
 use super::connection::{
     parse_pool_endpoint, Backoff, ConnectionError, PoolEndpoint, StratumConnection,
 };
+use super::difficulty::{difficulty_to_target_for_basis, DifficultyTargetBasis};
 use super::messages::*;
 use crate::pool_failover::{FailoverAction, PoolFailoverFsm};
+use crate::quota_scheduler::{
+    QuotaAccounting, QuotaDecision, QuotaDecisionKind, QuotaScheduler,
+};
 use crate::types::*;
 use crate::version_mask::{format_version_mask, parse_and_clamp_version_mask, parse_version_mask};
-use crate::work::difficulty_to_target;
 use crate::work_domain::{V1WorkControl, V1WorkDomain, WorkGeneration};
 use dcentrald_api_types::luxos_pool_failover::{LuxosFailoverTrigger, LuxosPoolFailoverConfig};
 
@@ -130,12 +133,14 @@ const FAILOVER_WATCHDOG_REJECT_RATE_INTERVAL: Duration = Duration::from_secs(1);
 /// caps at [`FAILOVER_WATCHDOG_REJECT_RATE_INTERVAL`]. `0` for a window means
 /// "disabled — don't tighten the cadence for it".
 ///
-/// The shipped defaults (`no_notify_failover_secs = 300`, proactive-return
-/// disabled → `0`, `reject_rate_failover_pct = 0`) yield exactly
-/// `FAILOVER_WATCHDOG_MAX_INTERVAL`, so default cadence is unchanged. Only
-/// opt-in aggressive configs (a small no-notify window, an armed proactive
-/// return, or an enabled reject-rate) poll faster — strictly the intended
-/// direction of those opt-in features.
+/// The shipped defaults (`no_notify_failover_secs = 90` — FIX-H / H-03
+/// 2026-11-03, changed from 300 for dead-pool failover in the cgminer
+/// 45-90 s class, with pool-socket TCP keepalive now armed alongside;
+/// proactive-return disabled → `0`, `reject_rate_failover_pct = 0`) yield
+/// exactly `FAILOVER_WATCHDOG_MAX_INTERVAL`, so default cadence is
+/// unchanged. Only opt-in aggressive configs (a small no-notify window, an
+/// armed proactive return, or an enabled reject-rate) poll faster —
+/// strictly the intended direction of those opt-in features.
 fn failover_watchdog_interval(
     no_notify_secs: u64,
     proactive_primary_return_secs: u64,
@@ -457,6 +462,7 @@ mod nonce_dedup_tests {
     fn full_share(generation: WorkGeneration, extranonce2: &str, ntime: &str) -> ValidShare {
         ValidShare {
             work_generation: generation,
+            pool_target_difficulty: 1.0,
             worker_name: "worker".to_string(),
             job_id: "wire-job".to_string(),
             extranonce2: extranonce2.to_string(),
@@ -872,10 +878,12 @@ mod failover_watchdog_interval_tests {
 
     #[test]
     fn shipped_default_config_keeps_the_historical_15s_cadence() {
-        // no-notify default 300s, proactive-return disabled (0), reject-rate off.
+        // FIX-H / H-03 (2026-11-03): no-notify default is now 90 s (was 300 s).
+        // 90/4 = 22.5 s > the 15 s ceiling → cadence still the max interval;
+        // proactive-return disabled (0), reject-rate off.
         // This is the load-bearing "default behavior unchanged" pin.
         assert_eq!(
-            failover_watchdog_interval(300, 0, false),
+            failover_watchdog_interval(90, 0, false),
             FAILOVER_WATCHDOG_MAX_INTERVAL
         );
         assert_eq!(FAILOVER_WATCHDOG_MAX_INTERVAL, Duration::from_secs(15));
@@ -1058,14 +1066,30 @@ mod stable_primary_return_tests {
 // ---------------------------------------------------------------------------
 
 /// Which pool the client is currently mining on.
+///
+/// `pub(crate)`: the V2 client reuses this exact enum for its donation
+/// time-slicing state machine (v2 donation parity — one phase vocabulary
+/// across both clients, so stats/status semantics can never drift).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DonationPhase {
+pub(crate) enum DonationPhase {
     /// Mining on user's configured pool (normal operation).
     User,
     /// Mining on D-Central donation pool.
     Donation,
     /// Donation disabled — never switch.
     Disabled,
+}
+
+/// Outcome of an in-progress disconnected network phase. Pipeline closure
+/// cancels the pending operation rather than becoming another pool failure.
+enum PipelinePhase<T> {
+    Ready(T),
+    PipelineStopped,
+}
+
+enum ConnectAttempt {
+    Connected(StratumConnection),
+    PipelineStopped,
 }
 
 /// Why a pool session ended — drives the outer loop's next action.
@@ -1077,6 +1101,15 @@ enum SessionEndReason {
     DonationSwitch,
     /// User weighted split timer fired — switch to the next user pool route.
     UserSplitSwitch,
+    /// Quota-weighted pool-group scheduler (H-04, `routing_mode = "quota"`):
+    /// a proactive fairness rotation off a healthy-but-over-served pool, or
+    /// a fair availability probe of a dead pool.
+    /// Planned switch — handled exactly like `UserSplitSwitch` (dispatcher
+    /// flush + immediate reconnect, no failure backoff).
+    QuotaRotation {
+        target: usize,
+        kind: QuotaDecisionKind,
+    },
     /// Auto mode wants to leave V1 fallback and retry SV2.
     AutoRetrySv2,
     /// Proactive stable-primary-return (LuxOS/bosminer `smart_switch` parity):
@@ -1107,6 +1140,7 @@ enum SessionEndReason {
 /// clean-stop. Long enough for a LAN pool to ACK; short enough that a wedged
 /// pool cannot stall sysupgrade. Not a rail-cut proof.
 const CLEAN_STOP_SUBMIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+const DISPATCH_DELIVERY_BUDGET: Duration = Duration::from_secs(5);
 
 /// Plan for pairing daemon clean-stop with the pool session.
 /// Host-testable: reconnect is always false; write-side shutdown is always
@@ -1128,9 +1162,59 @@ fn plan_clean_stop_flush(pending_share: bool, pending_submit_count: usize) -> Cl
     }
 }
 
+/// A failed socket write may have sent a prefix or the complete request.
+/// It must not be confused with a dispatcher candidate never offered to I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingShareTransmission {
+    KnownUnsent,
+    /// The failed attempt is already charged to retired_unresolved.
+    WriteOutcomeUnknown,
+}
+
 #[derive(Debug)]
 struct PendingSubmit {
     share: ValidShare,
+    transmission: PendingShareTransmission,
+}
+
+/// Known-unsent candidates retired at an explicit quota route boundary. Drop
+/// preserves the summary on errors/cancellation too; these are never relabeled
+/// as new-route submissions or counted as pool rejects/unanswered wire writes.
+struct QuotaDrainRetirements {
+    count: u64,
+    pool_index: usize,
+    session_generation: u64,
+}
+
+impl QuotaDrainRetirements {
+    fn record(&mut self, share: &ValidShare) {
+        self.count = self.count.saturating_add(1);
+        StratumV1Client::log_disconnected_share_drop("quota_rotation_drain", self.count, share);
+    }
+
+    fn drain_ready(&mut self, receiver: &mut mpsc::Receiver<ValidShare>) {
+        let budget = receiver.len();
+        for _ in 0..budget {
+            let Ok(share) = receiver.try_recv() else {
+                break;
+            };
+            self.record(&share);
+        }
+    }
+}
+
+impl Drop for QuotaDrainRetirements {
+    fn drop(&mut self) {
+        StratumV1Client::log_disconnected_share_summary("quota_rotation_drain", self.count);
+        if self.count != 0 {
+            info!(
+                retired_known_unsent = self.count,
+                original_pool_index = self.pool_index,
+                original_session_generation = self.session_generation,
+                "Quota transition retired old-route candidates; none were reassigned or counted as pool rejects"
+            );
+        }
+    }
 }
 
 /// SW-04: how many recent work generations the submit-dedup tracker retains.
@@ -1282,6 +1366,7 @@ impl NonceDedup {
                 session: 1,
                 job: stable_job,
             },
+            pool_target_difficulty: 1.0,
             worker_name: "test.worker".to_string(),
             job_id: job_id.to_string(),
             extranonce2: "00000000".to_string(),
@@ -1324,6 +1409,13 @@ struct PendingSubmitResponse {
     request_id: u64,
     submitted_at: Instant,
     share: ValidShare,
+    /// Donation-observability lane (wave 11): whether this submit went to a
+    /// donation route. Set from the submit site's `is_donation` at push
+    /// time — pure data carried alongside the correlation record so the
+    /// accept/reject branches can attribute the verdict to the donation
+    /// metrics without re-deriving it from config or phase. No consumer
+    /// changes share flow.
+    donation_route: bool,
 }
 
 impl PendingSubmitResponse {
@@ -1332,12 +1424,14 @@ impl PendingSubmitResponse {
         submitted_at: Instant,
         mut share: ValidShare,
         submit_worker: String,
+        donation_route: bool,
     ) -> Self {
         share.worker_name = submit_worker;
         Self {
             request_id,
             submitted_at,
             share,
+            donation_route,
         }
     }
 }
@@ -1386,10 +1480,14 @@ const MAX_PENDING_SUBMITS: usize = 256;
 #[cfg(test)]
 const SESSION_HEALTHY_UPTIME: Duration = Duration::from_millis(150);
 #[cfg(not(test))]
-const SESSION_HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+const SESSION_HEALTHY_UPTIME: Duration = PRODUCTION_SESSION_HEALTHY_UPTIME;
+const PRODUCTION_SESSION_HEALTHY_UPTIME: Duration = Duration::from_secs(30);
 
 impl JobTemplate {
-    fn flush_only(pool_difficulty: f64) -> Self {
+    /// `pub(crate)`: the V2 client flushes the work dispatcher at donation
+    /// window boundaries exactly like V1's `flush_dispatcher_for_pool_switch`
+    /// (pool switches flush; same-pool reconnects never do).
+    pub(crate) fn flush_only(pool_difficulty: f64) -> Self {
         Self {
             work_generation: WorkGeneration::UNTRACKED,
             v1_work_domain: None,
@@ -1423,6 +1521,31 @@ const ID_SUGGEST_DIFF: u64 = 4;
 /// Either way the V1 client keeps mining (the `subscribe-extranonce`
 /// capability advertised in `mining.configure` is the parallel path).
 const ID_EXTRANONCE_SUBSCRIBE: u64 = 5;
+
+const DEFAULT_SESSION_DIFFICULTY: f64 = 1.0;
+
+/// Which subsystem asked for this bounded V1 run — keeps the deadline logs
+/// honest (an Auto-mode SV2 retry and an SV2 donation window are different
+/// reasons for returning control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V1DeadlineMode {
+    /// Auto mode: return control so the client can retry the preferred SV2
+    /// endpoint.
+    AutoSv2Retry,
+    /// Donation window (v2 parity): the slice elapsed; the SV2 client
+    /// resumes the user's pool.
+    DonationSlice,
+    /// DATUM fallback stint (Z4 lane D3, datum/ladder.rs): the window
+    /// elapsed; the DATUM fallback client retries the DATUM primary.
+    /// Same bounded-run machinery, honestly labeled in the deadline log.
+    DatumRetry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum V1RunEnd {
+    DeadlineElapsed,
+    PipelineClosed,
+}
 
 /// The main Stratum V1 client.
 ///
@@ -1459,8 +1582,12 @@ pub struct StratumV1Client {
     extranonce1: Vec<u8>,
     extranonce2_size: usize,
     version_mask: u32,
+    // The operator switch and a zero mask are not proof of BIP310 activation.
+    version_rolling_negotiated: bool,
     current_pool_index: usize,
+    target_basis: DifficultyTargetBasis,
     last_job: Option<JobTemplate>,
+    delivered_jobs: VecDeque<DeliveredJobRecord>,
     mining_state_announced: bool,
     /// Monotonic subscription identity. Incremented only after a valid
     /// `mining.subscribe` result is accepted.
@@ -1493,11 +1620,26 @@ pub struct StratumV1Client {
     /// soak + operator-gated per `pool_failover.rs` module docs.
     failover_fsm: Option<PoolFailoverFsm>,
 
+    /// H-04 quota-weighted pool-group scheduler (2026-11-04). `Some` ONLY
+    /// when `routing_mode == "quota"` AND ≥ 2 pools are configured — every
+    /// other config (including single-pool quota) leaves this `None` so
+    /// pool selection is byte-identical to the legacy failover path. When
+    /// present it (a) receives accepted-share accounting per pool, (b) is
+    /// consulted for every failover advance target, and (c) may end a
+    /// healthy session for a fairness rotation / dead-pool probe. See
+    /// `quota_scheduler` for the law.
+    quota_scheduler: Option<QuotaScheduler>,
+    /// A quota drain failure may reach the ordinary failover flush. Preserve
+    /// its original deadline there, so cleanup cannot start an unbounded second
+    /// dispatcher wait. A fresh connected session clears this local bound.
+    quota_rotation_flush_deadline: Option<Instant>,
+
     /// Tracks submit request IDs -> correlated share metadata until the pool replies.
     pending_submits: Vec<PendingSubmitResponse>,
     /// Correlation eviction must never erase the unanswered-request deadline.
     evicted_unanswered_at: Option<Instant>,
-    /// Submitted shares retired without a definitive verdict remain unresolved.
+    /// Submitted or write-attempted shares retired without a definitive verdict
+    /// remain unresolved; a failed write is never fabricated as submitted.
     retired_unresolved: u64,
     invalid_jobs: u32,
     capacity_rx: Option<watch::Receiver<ActiveCapacity>>,
@@ -1512,8 +1654,9 @@ pub struct StratumV1Client {
     /// reconnect. We carry the originating session's TLS flag here instead.
     pending_reconnect: Option<(String, u16, bool)>,
 
-    /// Share already received from the dispatcher but not yet written to the pool.
-    /// Preserved across reconnects so a socket error during submit does not drop it.
+    /// Share already received from the dispatcher, either not yet offered to
+    /// I/O or retained after a write whose wire outcome is unknown.
+    /// Preserved across live-producer reconnects under the existing policy.
     pending_share: Option<PendingSubmit>,
 
     /// SW-04: bounded per-job submitted-nonce dedup. Drops an identical
@@ -1562,6 +1705,7 @@ pub struct StratumV1Client {
     pending_submit_dropped: u64,
     /// Whether the last pool switch emitted a flush-only clean job.
     last_stale_jobs_flushed_on_switch: bool,
+    pool_switch_flush_pending: bool,
 
     /// W6.3: rolling 30-minute share acceptance tracker.
     ///
@@ -1571,6 +1715,26 @@ pub struct StratumV1Client {
     /// `shares_accepted / shares_rejected` numbers. Surfaced through
     /// `StratumStats::rolling_acceptance_pct`.
     acceptance_tracker: crate::acceptance_tracker::AcceptanceTracker,
+    #[cfg(test)]
+    test_pool_connections: Option<VecDeque<(String, Result<tokio::io::DuplexStream, ConnectionError>)>>,
+}
+
+const MAX_DELIVERED_V1_JOBS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct DeliveredJobRecord {
+    work_generation: WorkGeneration,
+    job_id: String,
+    base_version: u32,
+    version_mask: u32,
+    version_rolling_negotiated: bool,
+}
+
+fn parse_exact_version_bits_hex(raw: &str) -> Option<u32> {
+    if raw.is_empty() || raw.len() > 8 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(raw, 16).ok()
 }
 
 struct SessionContext {
@@ -1585,6 +1749,24 @@ impl StratumV1Client {
     pub fn with_capacity_rx(mut self, rx: watch::Receiver<ActiveCapacity>) -> Self {
         self.capacity_rx = Some(rx);
         self
+    }
+
+    /// Select the difficulty-1 share-target basis (`Pdiff1` or `Bdiff1`).
+    pub fn with_target_basis(mut self, basis: DifficultyTargetBasis) -> Self {
+        self.target_basis = basis;
+        self
+    }
+
+    /// Construct a shipped-firmware Stratum V1 client using the exact `bdiff1`
+    /// (`0xFFFF * 2^208`, D13 / WP-22) share-admission basis.
+    pub fn new_firmware(
+        config: StratumConfig,
+        job_tx: mpsc::Sender<JobTemplate>,
+        share_rx: mpsc::Receiver<ValidShare>,
+        status_tx: mpsc::Sender<StratumStatus>,
+    ) -> Self {
+        Self::new(config, job_tx, share_rx, status_tx)
+            .with_target_basis(DifficultyTargetBasis::Bdiff1)
     }
 
     /// Keep writes selected by pool traffic or capacity updates inside the
@@ -1723,14 +1905,42 @@ impl StratumV1Client {
         };
 
         let (work_control_tx, work_control_rx) = mpsc::unbounded_channel();
+        // Donation-observability lane: seed the metrics descriptor (config
+        // echo + the ACTUAL initial phase computed above) so the readout
+        // exists from the first poll/event. Observability only — nothing
+        // here feeds back into mining decisions.
+        let donation_metrics = DonationMetrics {
+            enabled: config.donation.enabled,
+            percent: config.donation.percent,
+            cycle_duration_s: config.donation.cycle_duration_s,
+            phase: match phase {
+                DonationPhase::User => crate::types::DONATION_PHASE_USER,
+                DonationPhase::Donation => crate::types::DONATION_PHASE_DONATION,
+                DonationPhase::Disabled => crate::types::DONATION_PHASE_DISABLED,
+            }
+            .to_string(),
+            telemetry_source: "stratum_v1_client".to_string(),
+            ..DonationMetrics::default()
+        };
+        // H-04: construct the quota pool-group scheduler ONLY for a real
+        // group (routing_mode=quota AND ≥2 configured pools). A zero-quota
+        // weight cannot reach here — daemon + router validation refuse it
+        // before the client exists — but refuse defensively anyway (a
+        // scheduler built from invalid weights would divide by its own
+        // weights later).
+        let quota_scheduler = Self::build_quota_scheduler(&config);
         Self {
             config,
-            stats: Arc::new(Mutex::new(StratumStats::default())),
+            stats: Arc::new(Mutex::new({
+                let mut stats = StratumStats::default();
+                stats.donation_metrics = donation_metrics;
+                stats
+            })),
             job_tx,
             share_rx,
             status_tx,
             request_id_counter: 10, // Start after handshake IDs
-            current_difficulty: 1.0,
+            current_difficulty: DEFAULT_SESSION_DIFFICULTY,
             extranonce1: Vec::new(),
             // W5.4: 0 is a sentinel meaning "not yet parsed from
             // mining.subscribe response". Real pool values are 1..=8 (see
@@ -1740,8 +1950,11 @@ impl StratumV1Client {
             // build_work / format_extranonce2 sites below.
             extranonce2_size: 0,
             version_mask: 0,
+            version_rolling_negotiated: false,
             current_pool_index: 0,
+            target_basis: DifficultyTargetBasis::Pdiff1,
             last_job: None,
+            delivered_jobs: VecDeque::with_capacity(MAX_DELIVERED_V1_JOBS),
             mining_state_announced: false,
             session_generation: 0,
             job_generation: 0,
@@ -1751,6 +1964,8 @@ impl StratumV1Client {
             subscription_work_domain: None,
             work_domains_by_namespace: HashMap::new(),
             failover_fsm: None,
+            quota_scheduler,
+            quota_rotation_flush_deadline: None,
             pending_submits: Vec::with_capacity(64),
             evicted_unanswered_at: None,
             retired_unresolved: 0,
@@ -1782,13 +1997,252 @@ impl StratumV1Client {
             last_pending_submit_correlations_cleared: 0,
             pending_submit_dropped: 0,
             last_stale_jobs_flushed_on_switch: false,
+            pool_switch_flush_pending: false,
             acceptance_tracker: crate::acceptance_tracker::AcceptanceTracker::new(),
+            #[cfg(test)]
+            test_pool_connections: None,
         }
     }
 
     /// Get a clone of the stats handle for external access.
     pub fn stats(&self) -> Arc<Mutex<StratumStats>> {
         Arc::clone(&self.stats)
+    }
+
+    /// H-04: build the quota pool-group scheduler from config, or `None`.
+    ///
+    /// `None` (no scheduler, legacy pool selection) unless BOTH:
+    /// `routing_mode == "quota"` and at least two pools are configured.
+    /// This is the N=1 degeneracy gate: a single-pool config gets the
+    /// exact pre-quota behavior regardless of `routing_mode` (pinned by
+    /// `quota_mode_single_pool_builds_no_scheduler` and the
+    /// `n1_quota_mode_is_byte_identical_to_failover` mock-pool test).
+    fn build_quota_scheduler(config: &StratumConfig) -> Option<QuotaScheduler> {
+        if !config.routing_mode.eq_ignore_ascii_case("quota") {
+            return None;
+        }
+        // The accounting mode is a CONSTRUCTION input (no hot-switch — the
+        // accepted-count and submitted-work units are incomparable, so the
+        // knob selects which fresh scheduler gets built here; daemon
+        // validation refuses runtime changes). An invalid value refuses
+        // quota routing entirely rather than silently mining under the
+        // default law the operator did not choose.
+        let accounting = match QuotaAccounting::parse(&config.quota_accounting) {
+            Some(accounting) => accounting,
+            None => {
+                error!(
+                    value = %config.quota_accounting,
+                    "Invalid quota_accounting — must be 'accepted' or 'submitted_work'; \
+                     routing_mode=quota refused; falling back to failover pool selection"
+                );
+                return None;
+            }
+        };
+        // QR-03 (round-4 red team): a `pool2=None, pool3=Some` group would
+        // build a two-weight scheduler whose index 1 carries pool3's quota
+        // while `get_pool_config(1)` falls back to pool1 — mining pool1
+        // under pool3's quota with fictional telemetry. The daemon refuses
+        // this shape at config validation; the library refuses it too
+        // (failover fallback with an error log) rather than mine a group
+        // whose weights do not describe its connections.
+        if config.pool2.is_none() && config.pool3.is_some() {
+            error!(
+                "Invalid quota pool group — pool3 is configured without pool2; \
+                 quota slot indices must be contiguous. routing_mode=quota refused; \
+                 falling back to failover pool selection"
+            );
+            return None;
+        }
+        let weights = crate::quota_scheduler::quota_weights_from_config(config);
+        if weights.len() < 2 {
+            return None;
+        }
+        match QuotaScheduler::new(
+            &weights,
+            Duration::from_secs(config.quota_rotation_min_interval_secs),
+            Duration::from_secs(config.quota_dead_retry_secs),
+        ) {
+            Ok(scheduler) => Some(scheduler.with_accounting(accounting)),
+            Err(error) => {
+                // Unreachable through validated daemon configs; refuse
+                // quota routing rather than mine with a broken group.
+                error!(
+                    %error,
+                    weights = ?weights,
+                    "Invalid quota pool group — routing_mode=quota refused; falling back to failover pool selection"
+                );
+                None
+            }
+        }
+    }
+
+    /// QUOTA-LIVENESS (round-4, 2026-11-05): mirror the scheduler snapshot
+    /// into the dashboard-facing paired accounting telemetry. Called at
+    /// every counter change (submit write charge, accept, reject) inside
+    /// an already-held stats lock — the three columns (accepted, rejected,
+    /// submitted work) are inseparable under `submitted_work` mode: a
+    /// read-and-discard pool earns full service credit at 0 % conversion,
+    /// and the operator must see that ratio without synthesizing anything.
+    fn quota_telemetry_from_scheduler(&self) -> Option<QuotaGroupStatus> {
+        self.quota_scheduler
+            .as_ref()
+            .map(|scheduler| quota_status_from_snapshot(scheduler.snapshot()))
+    }
+
+    /// H-04: evaluate a proactive quota rotation right now. `None` unless
+    /// the scheduler is active, the session is a user-route session,
+    /// and `rotation_due` fires. An indebted route starts an explicit drain
+    /// even while verdicts overlap; waiting for a naturally empty ledger can
+    /// starve every other pool under continuous submission pressure. Splitting the
+    /// borrow this way keeps the check callable from both the
+    /// submit-response path and the failover-watchdog tick.
+    fn quota_rotation_decision_now(&self, is_donation: bool) -> Option<QuotaDecision> {
+        if is_donation {
+            return None;
+        }
+        let scheduler = self.quota_scheduler.as_ref()?;
+        scheduler.rotation_due(self.current_pool_index, Instant::now())
+    }
+
+    /// Withdraw old-route work and stop admitting new submits, then collect
+    /// every retained in-flight verdict on this same connection before switching.
+    /// Previously evicted correlations retain their existing unresolved status.
+    /// Socket/dispatcher waits use one absolute deadline; unrelated messages
+    /// cannot renew it. Once observed, a verdict completes the existing bounded
+    /// accounting path without being cancelled halfway through credit updates.
+    async fn drain_for_quota_rotation(
+        &mut self,
+        conn: &mut StratumConnection,
+        decision: QuotaDecision,
+    ) -> Result<SessionEndReason, SessionError> {
+        let mut retired = QuotaDrainRetirements {
+            count: 0,
+            pool_index: self.current_pool_index,
+            session_generation: self.session_generation,
+        };
+        let deadline = self.submit_response_deadline().unwrap_or_else(|| {
+            Instant::now()
+                + Duration::from_secs(
+                    self.config
+                        .v1_policy
+                        .submit_response_timeout_secs
+                        .clamp(1, 600),
+                )
+        });
+        self.quota_rotation_flush_deadline = Some(deadline);
+        self.prepare_dispatcher_for_pool_switch();
+        let dispatcher = self.job_tx.clone();
+        let pause = dispatcher.send(JobTemplate::flush_only(self.current_difficulty));
+        tokio::pin!(pause);
+        loop {
+            if self.share_rx.is_closed() {
+                retired.drain_ready(&mut self.share_rx);
+                self.flush_pending_submits_on_clean_stop(conn).await;
+                return Ok(SessionEndReason::CleanStop);
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(SessionError::DispatcherUnavailable);
+                }
+                result = &mut pause => {
+                    result.map_err(|_| SessionError::DispatcherUnavailable)?;
+                    self.last_stale_jobs_flushed_on_switch = true;
+                    break;
+                }
+                share = self.share_rx.recv() => {
+                    if let Some(share) = share {
+                        retired.record(&share);
+                    }
+                }
+            }
+        }
+
+        // Evicted on-wire correlations cannot be reconstructed. Their oldest
+        // unanswered deadline still belongs to this session: wait/fault under
+        // that same bound rather than claim a successful fully-drained switch.
+        while !self.pending_submits.is_empty() || self.evicted_unanswered_at.is_some() {
+            if self.share_rx.is_closed() {
+                retired.drain_ready(&mut self.share_rx);
+                self.flush_pending_submits_on_clean_stop(conn).await;
+                return Ok(SessionEndReason::CleanStop);
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(SessionError::SubmitResponseTimeout);
+                }
+                line = conn.read_line() => {
+                    let line = line.map_err(SessionError::Connection)?
+                        .ok_or(SessionError::Disconnected)?;
+                    match parse_pool_message(&line) {
+                        Ok(PoolMessage::Response { id, result, error }) => {
+                            if self.handle_submit_response(id, result, error).await {
+                                return Ok(SessionEndReason::Clean);
+                            }
+                        }
+                        Ok(PoolMessage::Ping(id)) => {
+                            tokio::time::timeout_at(deadline.into(), conn.write_line(&pong_response(id)))
+                                .await.map_err(|_| SessionError::SubmitResponseTimeout)?
+                                .map_err(SessionError::Connection)?;
+                        }
+                        Ok(PoolMessage::GetVersion(id)) => {
+                            tokio::time::timeout_at(deadline.into(), conn.write_line(&version_response(id, USER_AGENT)))
+                                .await.map_err(|_| SessionError::SubmitResponseTimeout)?
+                                .map_err(SessionError::Connection)?;
+                        }
+                        // Notify/extranonce/version updates must not publish new
+                        // work after the dispatcher was withdrawn for this drain.
+                        // Pending metadata retains the exact old submitted header.
+                        Ok(_) => {}
+                        Err(error) => debug!(%error, "Ignoring malformed pool line during quota drain"),
+                    }
+                }
+                share = self.share_rx.recv() => {
+                    if let Some(share) = share {
+                        retired.record(&share);
+                    }
+                }
+            }
+        }
+
+        // Finite snapshot: sustained ASIC output cannot hold the transition
+        // open. A racing old-generation candidate is still rejected by the
+        // existing reconnect/handshake drain or next-session generation fence.
+        retired.drain_ready(&mut self.share_rx);
+        if self.share_rx.is_closed() {
+            self.flush_pending_submits_on_clean_stop(conn).await;
+            return Ok(SessionEndReason::CleanStop);
+        }
+        Ok(SessionEndReason::QuotaRotation {
+            target: decision.pool_index,
+            kind: decision.kind,
+        })
+    }
+
+    /// A failed connection episode is itself an availability observation.
+    /// Record it only when the outer loop is actually advancing away, not on
+    /// every repeated mark-dead call or before a final ordinary retry/backoff.
+    fn note_quota_failure_episode_closed(&mut self, now: Instant, is_donation: bool) {
+        if is_donation {
+            return;
+        }
+        if let Some(scheduler) = self.quota_scheduler.as_mut() {
+            if !scheduler.is_live(self.current_pool_index) {
+                scheduler.note_dead_probe(self.current_pool_index, now);
+            }
+        }
+    }
+
+    fn quota_watchdog_poll_interval(&self, base: Duration, is_donation: bool) -> Duration {
+        let Some(scheduler) = self.quota_scheduler.as_ref().filter(|_| !is_donation) else {
+            return base;
+        };
+        base.min(failover_watchdog_interval(
+            scheduler.dead_retry_interval().as_secs().max(1),
+            scheduler.rotation_min_interval().as_secs(),
+            false,
+        ))
     }
 
     /// Whether the operator opted into the SmartSwitch pool-failover FSM
@@ -1903,14 +2357,18 @@ impl StratumV1Client {
     }
 
     /// Return the owned channels/config so Auto mode can rebuild another client.
-    pub fn into_parts(
-        self,
+    pub async fn into_parts(
+        mut self,
     ) -> (
         StratumConfig,
         mpsc::Sender<JobTemplate>,
         mpsc::Receiver<ValidShare>,
         mpsc::Sender<StratumStatus>,
     ) {
+        if self.pool_switch_flush_pending {
+            self.quota_rotation_flush_deadline = None;
+            let _ = self.flush_dispatcher_for_pool_switch(false, None).await;
+        }
         (self.config, self.job_tx, self.share_rx, self.status_tx)
     }
 
@@ -1976,7 +2434,7 @@ impl StratumV1Client {
     /// session, or swaps from primary to fallback within a donation window.
     /// The dashboard reads `stats.donating + stats.donation_active_url +
     /// stats.donation_active_worker + stats.donation_pool_index` together
-    /// to render "Donating to D-Central primary" vs "Donating via Braiins
+    /// to render "Donating to D-Central primary" or "Donating via Braiins
     /// Pool fallback".
     async fn refresh_donation_stats(&self) {
         let donating = self.donation_phase == DonationPhase::Donation;
@@ -2000,6 +2458,49 @@ impl StratumV1Client {
         // passes through names shorter than 12 chars unchanged.
         stats.donation_active_worker = dcentrald_common::wallet_mask::mask_wallet(&worker);
         stats.donation_pool_index = idx;
+    }
+
+    /// Donation-observability lane: clone the current donation metrics
+    /// snapshot off the shared stats and publish it on the status bus
+    /// (`StratumStatus::DonationMetricsUpdated`). Pure observability —
+    /// bounded by the same 100 ms delivery deadline as every other status
+    /// event, and no consumer of it may change pool selection or timing.
+    async fn send_donation_metrics_event(&self) {
+        let snapshot = self.stats.lock().await.donation_metrics.clone();
+        self.send_status(StratumStatus::DonationMetricsUpdated(snapshot))
+            .await;
+    }
+
+    /// Donation-observability lane: record one actual donation phase switch
+    /// (the `SessionEndReason::DonationSwitch` flip). `exited_window` is the
+    /// pre-flip `is_donation` flag. Credits the donated time with the SAME
+    /// semantics as the existing client accumulator (V1 credits the full
+    /// nominal window on a planned exit) and — new — mirrors it onto
+    /// `stats.donation_time_s`, which the V1 path never synced before (it
+    /// stayed 0 forever; the V2 boundary already kept it fresh).
+    async fn note_donation_phase_switch(&mut self, exited_window: bool) {
+        let (to, reason, donated_delta) = if exited_window {
+            (
+                crate::types::DONATION_PHASE_USER,
+                crate::types::DONATION_TRANSITION_CYCLE_COMPLETE,
+                self.donation_donation_duration.as_secs(),
+            )
+        } else {
+            (
+                crate::types::DONATION_PHASE_DONATION,
+                crate::types::DONATION_TRANSITION_CYCLE_BOUNDARY,
+                0,
+            )
+        };
+        let snapshot = {
+            let mut stats = self.stats.lock().await;
+            stats.donation_time_s = stats.donation_time_s.saturating_add(donated_delta);
+            stats.donation_metrics.add_donated_seconds(donated_delta);
+            stats.donation_metrics.note_phase_transition(to, reason);
+            stats.donation_metrics.clone()
+        };
+        self.send_status(StratumStatus::DonationMetricsUpdated(snapshot))
+            .await;
     }
 
     async fn send_failover_status(
@@ -2110,41 +2611,47 @@ impl StratumV1Client {
             .await;
     }
 
-    async fn connect_endpoint_with_share_drain(
+    fn pipeline_closed_and_drained(&self) -> bool {
+        self.share_rx.is_closed() && self.share_rx.is_empty()
+    }
+
+    /// Drain stale disconnected shares while preserving normal connection
+    /// progress. Only a closed AND empty channel is terminal; a live producer
+    /// with a queued share must not turn this into a cancellation signal.
+    async fn wait_disconnected_phase<F, T>(
         &mut self,
-        endpoint: PoolEndpoint,
-        timeout: Duration,
-    ) -> Result<StratumConnection, ConnectionError> {
-        // V1 inbound-line cap (strat-09): captured before the select so
-        // applying it to the new connection needs no extra `self` borrow.
-        let v1_line_cap = self.config.v1_max_inbound_line_bytes;
-        let connect = StratumConnection::connect_endpoint(endpoint, timeout);
-        tokio::pin!(connect);
-
+        operation: F,
+        phase: &'static str,
+    ) -> PipelinePhase<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::pin!(operation);
         let mut dropped = 0u64;
-        let mut share_rx_open = true;
-
         loop {
+            if self.pipeline_closed_and_drained() {
+                Self::log_disconnected_share_summary(phase, dropped);
+                return PipelinePhase::PipelineStopped;
+            }
             tokio::select! {
-                result = &mut connect => {
-                    Self::log_disconnected_share_summary("connect", dropped);
-                    let mut result = result;
-                    if let Ok(ref mut conn) = result {
-                        // Fail-safe: the connection already defaults to
-                        // DEFAULT_V1_MAX_LINE_BYTES; this applies the
-                        // operator-configured value (0 → finite backstop).
-                        conn.set_max_line_bytes(v1_line_cap);
-                    }
-                    return result;
+                result = &mut operation => {
+                    Self::log_disconnected_share_summary(phase, dropped);
+                    return if self.pipeline_closed_and_drained() {
+                        // Drop a just-completed socket on the closure race.
+                        PipelinePhase::PipelineStopped
+                    } else {
+                        PipelinePhase::Ready(result)
+                    };
                 }
-                share = self.share_rx.recv(), if share_rx_open => {
+                share = self.share_rx.recv() => {
                     match share {
                         Some(share) => {
                             dropped += 1;
-                            Self::log_disconnected_share_drop("connect", dropped, &share);
+                            Self::log_disconnected_share_drop(phase, dropped, &share);
                         }
                         None => {
-                            share_rx_open = false;
+                            Self::log_disconnected_share_summary(phase, dropped);
+                            return PipelinePhase::PipelineStopped;
                         }
                     }
                 }
@@ -2152,35 +2659,143 @@ impl StratumV1Client {
         }
     }
 
-    async fn wait_with_share_drain(&mut self, duration: Duration, phase: &'static str) {
-        if duration.is_zero() {
-            return;
-        }
+    fn retain_failed_submit(&mut self, share: ValidShare) {
+        // The failed write may have sent zero bytes, a prefix, or the whole
+        // request. No correlation was installed, so that attempt can never be
+        // assigned a later reply. A future retry is a separate write attempt.
+        self.retired_unresolved = self.retired_unresolved.saturating_add(1);
+        self.pending_share = Some(PendingSubmit {
+            share,
+            transmission: PendingShareTransmission::WriteOutcomeUnknown,
+        });
+    }
 
-        let timer = tokio::time::sleep(duration);
-        tokio::pin!(timer);
-
-        let mut dropped = 0u64;
-        let mut share_rx_open = true;
-
-        loop {
-            tokio::select! {
-                _ = &mut timer => {
-                    Self::log_disconnected_share_summary(phase, dropped);
-                    return;
-                }
-                share = self.share_rx.recv(), if share_rx_open => {
-                    match share {
-                        Some(share) => {
-                            dropped += 1;
-                            Self::log_disconnected_share_drop(phase, dropped, &share);
-                        }
-                        None => {
-                            share_rx_open = false;
-                        }
-                    }
-                }
+    fn retire_held_share(&mut self, context: &'static str) -> Option<PendingShareTransmission> {
+        let pending = self.pending_share.take()?;
+        match pending.transmission {
+            PendingShareTransmission::KnownUnsent => {
+                warn!(
+                    context,
+                    job_id = %pending.share.job_id,
+                    nonce = %pending.share.nonce,
+                    "Retiring known-unsent share without a pool verdict"
+                );
             }
+            PendingShareTransmission::WriteOutcomeUnknown => {
+                // Charged when the write failed; disposal must not charge it again.
+                warn!(
+                    context,
+                    job_id = %pending.share.job_id,
+                    nonce = %pending.share.nonce,
+                    "Retiring held failed-write candidate; already-recorded wire outcome stays unresolved"
+                );
+            }
+        }
+        Some(pending.transmission)
+    }
+
+    /// A closed producer can still have buffered unsent candidates. Drain
+    /// those before failover may discard the held write-outcome-unknown share.
+    /// A live producer takes the existing reconnect path without waiting here.
+    async fn stop_closed_disconnected_pipeline(&mut self) -> bool {
+        if !self.share_rx.is_closed() {
+            return false;
+        }
+        let stopped = self
+            .wait_disconnected_phase(
+                std::future::pending::<()>(),
+                "closed pipeline after session",
+            )
+            .await;
+        debug_assert!(matches!(stopped, PipelinePhase::PipelineStopped));
+        self.note_disconnected_pipeline_stop().await;
+        true
+    }
+
+    async fn note_disconnected_pipeline_stop(&mut self) {
+        self.publish_terminal_pipeline_status("pipeline_stopped").await;
+        info!("Share pipeline closed outside an authorized session; not reconnecting");
+    }
+
+    async fn publish_terminal_pipeline_status(&mut self, event: &'static str) {
+        self.retire_held_share(event);
+        let terminal = self.failover_status(event, 0, 0);
+        let unresolved = self.unresolved_share_count();
+        {
+            let mut stats = self.stats.lock().await;
+            stats.connected = false;
+            stats.shares_unresolved = unresolved;
+            stats.failover = terminal.clone();
+        }
+        // Prioritize the final accounting/held-share snapshot. Delivery remains
+        // best effort when the consumer is full/closed, like the existing
+        // terminal state notification; the shared stats are always updated.
+        if let Err(error) = self
+            .status_tx
+            .try_send(StratumStatus::PoolFailoverUpdated(terminal))
+        {
+            debug!(%error, "Pool terminal accounting status not queued");
+        }
+        // Do not introduce an additional blocking status send here. This does
+        // not bound the actor's other existing status sends or stats locks.
+        if let Err(error) = self
+            .status_tx
+            .try_send(StratumStatus::StateChanged(StratumState::Disconnected))
+        {
+            debug!(%error, "Pool pipeline stopped; terminal status not queued");
+        }
+    }
+
+    async fn connect_endpoint_with_share_drain(
+        &mut self,
+        endpoint: PoolEndpoint,
+        timeout: Duration,
+    ) -> Result<ConnectAttempt, ConnectionError> {
+        #[cfg(test)]
+        if let Some(connections) = self.test_pool_connections.as_mut() {
+            let (host, stream) = connections.pop_front().expect("fixture connect attempt");
+            assert_eq!(endpoint.host, host);
+            let connection = stream.and_then(StratumConnection::from_test_stream);
+            return match self
+                .wait_disconnected_phase(std::future::ready(connection), "connect")
+                .await
+            {
+                PipelinePhase::PipelineStopped => Ok(ConnectAttempt::PipelineStopped),
+                PipelinePhase::Ready(result) => result.map(ConnectAttempt::Connected),
+            };
+        }
+        let v1_line_cap = self.config.v1_max_inbound_line_bytes;
+        let connect = StratumConnection::connect_endpoint(endpoint, timeout);
+        match self.wait_disconnected_phase(connect, "connect").await {
+            PipelinePhase::PipelineStopped => Ok(ConnectAttempt::PipelineStopped),
+            PipelinePhase::Ready(result) => result.map(|mut conn| {
+                conn.set_max_line_bytes(v1_line_cap);
+                ConnectAttempt::Connected(conn)
+            }),
+        }
+    }
+
+    async fn wait_with_share_drain(&mut self, duration: Duration, phase: &'static str) -> bool {
+        matches!(
+            self.wait_disconnected_phase(tokio::time::sleep(duration), phase)
+                .await,
+            PipelinePhase::Ready(())
+        )
+    }
+
+    /// Includes handshake writes, not just the response-reading loop. Dropping
+    /// the operation on producer closure releases its mutable connection borrow.
+    async fn write_handshake_or_pipeline_stop(
+        &mut self,
+        conn: &mut StratumConnection,
+        line: &str,
+    ) -> Result<bool, SessionError> {
+        match self
+            .wait_disconnected_phase(conn.write_line(line), "handshake write")
+            .await
+        {
+            PipelinePhase::Ready(result) => result.map(|()| true).map_err(SessionError::Connection),
+            PipelinePhase::PipelineStopped => Ok(false),
         }
     }
 
@@ -2269,7 +2884,9 @@ impl StratumV1Client {
                 password: self.config.donation.fallback_password.clone(),
                 sv2_url: None,
                 protocol: None,
+                sv2_mining_dialect: Default::default(),
                 split_bps: None,
+                quota: None,
             };
         }
 
@@ -2279,11 +2896,13 @@ impl StratumV1Client {
             password: self.config.donation.password.clone(),
             sv2_url: None,
             protocol: None,
+            sv2_mining_dialect: Default::default(),
             split_bps: None,
+            quota: None,
         }
     }
 
-    fn try_switch_to_donation_fallback(&mut self, reason: &str) -> bool {
+    async fn try_switch_to_donation_fallback(&mut self, reason: &str) -> bool {
         if self.donation_pool_index == 0 && self.donation_pool_count() > 1 {
             self.donation_pool_index = 1;
             // W1.4: donation fallback worker is a wallet address — mask it.
@@ -2295,16 +2914,38 @@ impl StratumV1Client {
                 fallback_worker = %dcentrald_common::wallet_mask::mask_wallet(&self.config.donation.fallback_worker),
                 "Primary donation pool unavailable; trying visible BraiinsPool donation fallback"
             );
+            // Donation-observability lane: record the fallback transition
+            // with the exact reason string the call site already passes
+            // (pure counter/reason mirror — never changes the switch).
+            let snapshot = {
+                let mut stats = self.stats.lock().await;
+                stats.donation_metrics.note_fallback(reason);
+                stats.donation_metrics.clone()
+            };
+            self.send_status(StratumStatus::DonationMetricsUpdated(snapshot))
+                .await;
             true
         } else {
             false
         }
     }
 
-    fn resume_user_pool_after_donation_failure(&mut self) {
+    async fn resume_user_pool_after_donation_failure(&mut self) {
         self.donation_phase = DonationPhase::User;
         self.donation_pool_index = 0;
         self.donation_cycle_start = Instant::now();
+        // Donation-observability lane: the resume is a real observable
+        // transition (donation endpoint failed with no usable fallback).
+        let snapshot = {
+            let mut stats = self.stats.lock().await;
+            stats.donation_metrics.note_phase_transition(
+                crate::types::DONATION_PHASE_USER,
+                crate::types::DONATION_TRANSITION_RESUME_AFTER_FAILURE,
+            );
+            stats.donation_metrics.clone()
+        };
+        self.send_status(StratumStatus::DonationMetricsUpdated(snapshot))
+            .await;
     }
 
     /// Run the client forever. This is the main entry point — spawn as a Tokio task.
@@ -2316,19 +2957,89 @@ impl StratumV1Client {
     /// 4. Reconnect with backoff on disconnect
     /// 5. Switch between user pool and donation pool based on time
     pub async fn run(mut self) {
-        self.run_loop(None).await;
+        self.run_loop(None, V1DeadlineMode::AutoSv2Retry).await;
     }
 
     /// Run V1 fallback until Auto mode should retry SV2.
     pub async fn run_until_sv2_retry(mut self, retry_after: Duration) -> Self {
-        self.run_loop(Some(retry_after)).await;
+        self.run_loop(Some(retry_after), V1DeadlineMode::AutoSv2Retry)
+            .await;
         self
     }
 
-    async fn run_loop(&mut self, sv2_retry_after: Option<Duration>) {
+    /// Run the V1 backup ladder until the DATUM fallback client should
+    /// retry the DATUM primary (Z4 lane D3). The DATUM→V1 bridge
+    /// (`datum/ladder.rs`) hands the whole channel trio here; the stint
+    /// runs the ordinary pool ladder (rotation, backoff, donation
+    /// slicing unchanged) for `stint`, then returns the client for
+    /// parts reclamation — the exact `run_until_sv2_retry` shape.
+    pub async fn run_until_datum_retry(mut self, stint: Duration) -> Self {
+        self.run_loop(Some(stint), V1DeadlineMode::DatumRetry).await;
+        self
+    }
+
+    /// Run exactly one bounded donation-window slice, then return the
+    /// client (v2 donation parity: the SV2 client hands the mining pipeline
+    /// to this dedicated V1 client for the donation window; donation
+    /// endpoints are Stratum V1 by design). The caller keeps the cycle
+    /// math — donation is expected to be DISABLED in this client's config.
+    pub async fn run_donation_slice(self, window: Duration) -> Self {
+        self.run_donation_slice_with_outcome(window).await.0
+    }
+
+    pub(crate) async fn run_donation_slice_with_outcome(
+        mut self,
+        window: Duration,
+    ) -> (Self, V1RunEnd) {
+        info!(
+            window_s = window.as_secs(),
+            "Donation window: mining the donation route over Stratum V1 for {}s",
+            window.as_secs()
+        );
+        let end = self
+            .run_loop(Some(window), V1DeadlineMode::DonationSlice)
+            .await;
+        info!("Donation window slice ended — returning control to the SV2 client");
+        (self, end)
+    }
+
+    async fn run_loop(
+        &mut self,
+        sv2_retry_after: Option<Duration>,
+        deadline_mode: V1DeadlineMode,
+    ) -> V1RunEnd {
+        let deadline = sv2_retry_after.map(|delay| Instant::now() + delay);
+        loop {
+            let end = self.run_ladder(deadline, deadline_mode).await;
+            if end == V1RunEnd::DeadlineElapsed
+                && self.pool_switch_flush_pending
+                && self.quota_rotation_flush_deadline.take().is_some()
+                && deadline.is_none_or(|end| Instant::now() < end)
+            {
+                // The old quota stint is over. Retry its outstanding flush before
+                // creating another session, retaining the caller's absolute deadline.
+                continue;
+            }
+            return end;
+        }
+    }
+
+    async fn run_ladder(
+        &mut self,
+        sv2_retry_deadline: Option<Instant>,
+        deadline_mode: V1DeadlineMode,
+    ) -> V1RunEnd {
+        if self.pipeline_closed_and_drained() {
+            self.note_disconnected_pipeline_stop().await;
+            return V1RunEnd::PipelineClosed;
+        }
         let mut backoff = Backoff::new();
         let pool_count = self.pool_count();
-        let sv2_retry_deadline = sv2_retry_after.map(|delay| Instant::now() + delay);
+        if self.pool_switch_flush_pending {
+            if let Err(end) = self.flush_dispatcher_for_pool_switch(false, sv2_retry_deadline).await {
+                return end;
+            }
+        }
 
         // W1.4: worker is the operator's wallet address on Stratum V1 — mask it.
         info!(
@@ -2370,8 +3081,7 @@ impl StratumV1Client {
                     donation_fallback_pool = %crate::pool_api::sanitize_pool_url(&self.config.donation.fallback_pool_url),
                     "Donation enabled: {:.1}% — mining on user pool for {}s, \
                      then donation pool for {}s per {}-second cycle. \
-                     Our autotuner saves more than 2% in energy — the donation can pay for itself. \
-                     Fully configurable, fully disableable in Settings.",
+                     This is voluntary — fully configurable, fully disableable in Settings.",
                     self.config.donation.percent,
                     self.donation_user_duration.as_secs(),
                     self.donation_donation_duration.as_secs(),
@@ -2379,6 +3089,14 @@ impl StratumV1Client {
                 );
             }
         }
+
+        // Donation-observability lane: publish the baseline metrics snapshot
+        // (config descriptor + current phase) so the readout exists before
+        // the first transition. The V2 donation interlude's inner client also
+        // passes through here with donation DISABLED; its status pump
+        // suppresses this event so the outer client's snapshot is never
+        // clobbered.
+        self.send_donation_metrics_event().await;
 
         if self.user_split_enabled {
             info!(
@@ -2409,13 +3127,25 @@ impl StratumV1Client {
         }
 
         loop {
+            if self.pipeline_closed_and_drained() {
+                self.note_disconnected_pipeline_stop().await;
+                return V1RunEnd::PipelineClosed;
+            }
+
             if let Some(deadline) = sv2_retry_deadline {
                 if Instant::now() >= deadline {
-                    info!(
-                        retry_interval_s = sv2_retry_after.map(|delay| delay.as_secs()),
-                        "Auto mode: V1 fallback window expired, returning control to SV2"
-                    );
-                    return;
+                    match deadline_mode {
+                        V1DeadlineMode::AutoSv2Retry => info!(
+                            "Auto mode: V1 fallback window expired, returning control to SV2"
+                        ),
+                        V1DeadlineMode::DonationSlice => info!(
+                            "Donation window elapsed, returning control to the SV2 client"
+                        ),
+                        V1DeadlineMode::DatumRetry => info!(
+                            "DATUM fallback stint elapsed, returning control to the DATUM transport"
+                        ),
+                    }
+                    return V1RunEnd::DeadlineElapsed;
                 }
             }
 
@@ -2441,7 +3171,7 @@ impl StratumV1Client {
             };
             // W5.5: keep stats donation-route fields fresh on every loop
             // tick so the dashboard can render the active donation route
-            // (primary D-Central vs visible Braiins fallback) without
+            // (primary D-Central or the visible Braiins fallback) without
             // waiting for a phase-flip event. Cheap: one mutex acquire.
             self.refresh_donation_stats().await;
 
@@ -2475,20 +3205,28 @@ impl StratumV1Client {
                             "Invalid pool URL — format should be 'stratum+tcp://hostname:port' (e.g., stratum+tcp://solo.ckpool.org:3333)"
                         );
                         if is_donation {
-                            if self.try_switch_to_donation_fallback("invalid_donation_pool_url") {
+                            if self
+                                .try_switch_to_donation_fallback("invalid_donation_pool_url")
+                                .await
+                            {
                                 continue;
                             }
                             // Donation pool URL invalid — return to user pool, no penalty
                             warn!("Donation pool URL invalid — resuming user pool mining");
-                            self.resume_user_pool_after_donation_failure();
+                            self.resume_user_pool_after_donation_failure().await;
                             continue;
                         }
                         if !self.user_split_enabled {
                             // Try next user pool
                             self.current_pool_index = (self.current_pool_index + 1) % pool_count;
                         }
-                        self.wait_with_share_drain(Duration::from_secs(1), "invalid pool url")
-                            .await;
+                        if !self
+                            .wait_with_share_drain(Duration::from_secs(1), "invalid pool url")
+                            .await
+                        {
+                            self.note_disconnected_pipeline_stop().await;
+                            return V1RunEnd::PipelineClosed;
+                        }
                         continue;
                     }
                 }
@@ -2545,7 +3283,11 @@ impl StratumV1Client {
                 .connect_endpoint_with_share_drain(endpoint, CONNECT_TIMEOUT)
                 .await
             {
-                Ok(conn) => {
+                Ok(ConnectAttempt::PipelineStopped) => {
+                    self.note_disconnected_pipeline_stop().await;
+                    return V1RunEnd::PipelineClosed;
+                }
+                Ok(ConnectAttempt::Connected(conn)) => {
                     // POOL-1: snapshot both the job AND accepted-share counters
                     // before the session so we can later tell a genuinely healthy
                     // session (accepted a share, or stayed up) apart from a sick
@@ -2577,6 +3319,14 @@ impl StratumV1Client {
                         } else {
                             "user_session_end"
                         });
+                    // A closed producer cannot use another pool session to
+                    // resolve a write-failed candidate. Retire it explicitly
+                    // before ordinary failover may discard stale pending work.
+                    if !matches!(&session_result, Ok(SessionEndReason::CleanStop))
+                        && self.stop_closed_disconnected_pipeline().await
+                    {
+                        return V1RunEnd::PipelineClosed;
+                    }
                     let session_uptime = session_started_at.elapsed();
                     let (session_delivered_work, session_accepted_share) = {
                         let mut stats = self.stats.lock().await;
@@ -2620,16 +3370,41 @@ impl StratumV1Client {
                             | Err(SessionError::SubmitResponseTimeout)
                             | Err(SessionError::InvalidJobLimit)
                     );
+                    let healthy_uptime = SESSION_HEALTHY_UPTIME;
+                    #[cfg(test)]
+                    let healthy_uptime = if self.test_pool_connections.is_some() {
+                        PRODUCTION_SESSION_HEALTHY_UPTIME
+                    } else {
+                        healthy_uptime
+                    };
                     let session_was_healthy = session_delivered_work
                         && !session_ended_in_failover_signal
-                        && (session_accepted_share || session_uptime >= SESSION_HEALTHY_UPTIME);
+                        && (session_accepted_share || session_uptime >= healthy_uptime);
                     if !is_donation && session_was_healthy {
                         backoff.reset();
                     }
 
+                    // H-04 quota pool group: any session that delivered
+                    // work proves its pool alive — this is the recovery
+                    // event (a previously-dead pool rejoins the live set;
+                    // its accrued service deficit then makes it the next
+                    // rotation target, so a recovered pool resumes per its
+                    // quota). Delivered-work-only: a session that faulted
+                    // before the first notify leaves dead state intact.
+                    if !is_donation && session_delivered_work {
+                        if let Some(scheduler) = self.quota_scheduler.as_mut() {
+                            scheduler.mark_alive(active_pool_index);
+                        }
+                    }
+
                     match session_result {
                         Ok(SessionEndReason::DonationSwitch) => {
-                            self.flush_dispatcher_for_pool_switch(is_donation).await;
+                            if let Err(end) = self
+                                .flush_dispatcher_for_pool_switch(is_donation, sv2_retry_deadline)
+                                .await
+                            {
+                                return end;
+                            }
                             // Timer fired — flip phase and reconnect immediately
                             if is_donation {
                                 // Track time spent on donation pool
@@ -2641,6 +3416,12 @@ impl StratumV1Client {
                             // lockstep with phase flips so the dashboard
                             // surface never lags the actual session.
                             self.refresh_donation_stats().await;
+                            // Donation-observability lane: record the actual
+                            // transition (+ donated-time credit, same nominal
+                            // semantics as the accumulator above; this also
+                            // closes the never-synced stats.donation_time_s
+                            // gap on the V1 path).
+                            self.note_donation_phase_switch(is_donation).await;
                             let donation_now_active =
                                 self.donation_phase == DonationPhase::Donation;
                             // W5.5: pull the active route from the donation
@@ -2668,11 +3449,69 @@ impl StratumV1Client {
                             continue; // No backoff on donation switch
                         }
                         Ok(SessionEndReason::UserSplitSwitch) => {
-                            self.flush_dispatcher_for_pool_switch(false).await;
+                            if let Err(end) = self
+                                .flush_dispatcher_for_pool_switch(false, sv2_retry_deadline)
+                                .await
+                            {
+                                return end;
+                            }
                             self.user_split_switch_count =
                                 self.user_split_switch_count.saturating_add(1);
                             self.send_hashrate_split_status(false).await;
                             continue; // No backoff on planned user split switch
+                        }
+                        Ok(SessionEndReason::QuotaRotation { target, kind }) => {
+                            // H-04 quota pool group (2026-11-04): a PLANNED
+                            // switch decided by the share-quota scheduler —
+                            // either a fairness rotation off a healthy but
+                            // over-served pool, or a retry probe of the most
+                            // under-served (possibly recovered) dead pool.
+                            // Same clean-jobs discipline as every other pool
+                            // switch: flush the dispatcher so the engine's
+                            // next job comes from the new pool's notify, then
+                            // reconnect immediately with a clean backoff. A
+                            // failed probe simply re-enters the ordinary
+                            // failure path (which re-selects the most
+                            // under-served live pool), so this can never
+                            // tight-loop.
+                            // The quota drain already withdrew dispatcher work
+                            // and completed old-route verdict accounting. Do not
+                            // add an unbounded second flush after that deadline.
+                            if self.stop_closed_disconnected_pipeline().await {
+                                return V1RunEnd::PipelineClosed;
+                            }
+                            self.failover_switch_count =
+                                self.failover_switch_count.saturating_add(1);
+                            self.last_failover_switch_reason = Some(match kind {
+                                QuotaDecisionKind::DeadPoolProbe => {
+                                    "quota_dead_pool_probe".to_string()
+                                }
+                                _ => "quota_rotation".to_string(),
+                            });
+                            if let Some(scheduler) = self.quota_scheduler.as_mut() {
+                                let now = Instant::now();
+                                scheduler.note_rotation(now);
+                                if kind == QuotaDecisionKind::DeadPoolProbe {
+                                    scheduler.note_dead_probe(target, now);
+                                }
+                            }
+                            let target_display = crate::pool_api::sanitize_pool_url(
+                                &self.get_pool_config(target).url,
+                            );
+                            info!(
+                                old_pool = self.current_pool_index + 1,
+                                new_pool = target + 1,
+                                new_url = %target_display,
+                                decision = ?kind,
+                                "Quota pool group: planned switch to pool #{} ({}) —                                  scheduler serving the most under-served pool by share quota",
+                                target + 1, target_display,
+                            );
+                            self.current_pool_index = target;
+                            backoff.reset();
+                            self.send_failover_status("pool_switch", backoff.attempt(), 0)
+                                .await;
+                            self.send_hashrate_split_status(false).await;
+                            continue; // No failure backoff on a planned quota switch
                         }
                         Ok(SessionEndReason::PrimaryReturnDue) => {
                             // Proactive stable-primary-return (drive-armed smart
@@ -2684,7 +3523,12 @@ impl StratumV1Client {
                             // is in fact still down, the normal connect-failure
                             // failover re-arms the cool-down and rotates back to a
                             // backup, so this can never tight-loop.
-                            self.flush_dispatcher_for_pool_switch(is_donation).await;
+                            if let Err(end) = self
+                                .flush_dispatcher_for_pool_switch(is_donation, sv2_retry_deadline)
+                                .await
+                            {
+                                return end;
+                            }
                             self.current_pool_index = 0;
                             self.failover_switch_count =
                                 self.failover_switch_count.saturating_add(1);
@@ -2705,7 +3549,12 @@ impl StratumV1Client {
                             generation,
                             extranonce2_size,
                         }) => {
-                            self.flush_dispatcher_for_pool_switch(is_donation).await;
+                            if let Err(end) = self
+                                .flush_dispatcher_for_pool_switch(is_donation, sv2_retry_deadline)
+                                .await
+                            {
+                                return end;
+                            }
                             self.send_status(StratumStatus::StateChanged(
                                 StratumState::Disconnected,
                             ))
@@ -2720,15 +3569,25 @@ impl StratumV1Client {
                                 extranonce2_size,
                                 "Finite V1 work domain consumed; stale ledgers flushed and socket closed before resubscribe"
                             );
-                            self.wait_with_share_drain(
-                                Duration::from_millis(100),
-                                "extranonce2 exhaustion resubscribe",
-                            )
-                            .await;
+                            if !self
+                                .wait_with_share_drain(
+                                    Duration::from_millis(100),
+                                    "extranonce2 exhaustion resubscribe",
+                                )
+                                .await
+                            {
+                                self.note_disconnected_pipeline_stop().await;
+                                return V1RunEnd::PipelineClosed;
+                            }
                             continue;
                         }
                         Ok(SessionEndReason::WorkIdentityReset { reason }) => {
-                            self.flush_dispatcher_for_pool_switch(is_donation).await;
+                            if let Err(end) = self
+                                .flush_dispatcher_for_pool_switch(is_donation, sv2_retry_deadline)
+                                .await
+                            {
+                                return end;
+                            }
                             self.send_status(StratumStatus::StateChanged(
                                 StratumState::Disconnected,
                             ))
@@ -2742,11 +3601,16 @@ impl StratumV1Client {
                                 "V1 work-identity guard requested reset; stale ledgers flushed \
                                  and socket closed before immediate resubscribe"
                             );
-                            self.wait_with_share_drain(
-                                Duration::from_millis(100),
-                                "work identity reset resubscribe",
-                            )
-                            .await;
+                            if !self
+                                .wait_with_share_drain(
+                                    Duration::from_millis(100),
+                                    "work identity reset resubscribe",
+                                )
+                                .await
+                            {
+                                self.note_disconnected_pipeline_stop().await;
+                                return V1RunEnd::PipelineClosed;
+                            }
                             continue;
                         }
                         Ok(SessionEndReason::Clean) => {
@@ -2757,27 +3621,32 @@ impl StratumV1Client {
                             );
                         }
                         Ok(SessionEndReason::CleanStop) => {
-                            self.send_status(StratumStatus::StateChanged(
-                                StratumState::Disconnected,
-                            ))
-                            .await;
-                            {
-                                let mut stats = self.stats.lock().await;
-                                stats.connected = false;
-                                stats.shares_unresolved = self.unresolved_share_count();
-                            }
+                            // A handshake stop can still hold the candidate from
+                            // an earlier failed write; it has no new correlation.
+                            self.note_disconnected_pipeline_stop().await;
                             info!(
                                 pool = %crate::pool_api::sanitize_pool_url(&pool.url),
                                 "Pool session ended on daemon clean-stop after submit flush — not reconnecting"
                             );
-                            return;
+                            return V1RunEnd::PipelineClosed;
                         }
                         Ok(SessionEndReason::AutoRetrySv2) => {
                             user_failure_reason = "auto_retry_sv2".to_string();
-                            info!(
-                                pool = %crate::pool_api::sanitize_pool_url(&pool.url),
-                                "Auto mode: leaving V1 fallback to retry preferred SV2 endpoint"
-                            );
+                            match deadline_mode {
+                                V1DeadlineMode::AutoSv2Retry => info!(
+                                    pool = %crate::pool_api::sanitize_pool_url(&pool.url),
+                                    "Auto mode: leaving V1 fallback to retry preferred SV2 endpoint"
+                                ),
+                                V1DeadlineMode::DonationSlice => {
+                                    self.stats.lock().await.connected = false;
+                                    info!("Donation session ended as the window elapsed mid-session");
+                                    return V1RunEnd::DeadlineElapsed;
+                                }
+                                V1DeadlineMode::DatumRetry => info!(
+                                    pool = %crate::pool_api::sanitize_pool_url(&pool.url),
+                                    "DATUM fallback stint ended mid-session; retrying the DATUM primary"
+                                ),
+                            }
                         }
                         Ok(SessionEndReason::Reconnect {
                             host,
@@ -2806,8 +3675,13 @@ impl StratumV1Client {
                             // reconnect still proceeds within ~one backoff step.
                             let floor = backoff.next_delay();
                             let wait = reconnect_wait_floor(wait_seconds, floor);
-                            self.wait_with_share_drain(wait, "pool-directed reconnect")
-                                .await;
+                            if !self
+                                .wait_with_share_drain(wait, "pool-directed reconnect")
+                                .await
+                            {
+                                self.note_disconnected_pipeline_stop().await;
+                                return V1RunEnd::PipelineClosed;
+                            }
                             // SW-09: carry the originating session's TLS flag so a
                             // TLS pool isn't downgraded to plaintext on reconnect.
                             self.pending_reconnect = Some((host, port, session_tls));
@@ -2816,9 +3690,12 @@ impl StratumV1Client {
                         Err(SessionError::AuthorizationFailed(ref reason)) => {
                             user_failure_reason = "authorization_failed".to_string();
                             if is_donation {
-                                if self.try_switch_to_donation_fallback(
-                                    "donation_authorization_failed",
-                                ) {
+                                if self
+                                    .try_switch_to_donation_fallback(
+                                        "donation_authorization_failed",
+                                    )
+                                    .await
+                                {
                                     continue;
                                 }
                                 error!(
@@ -2827,6 +3704,18 @@ impl StratumV1Client {
                                      User mining continues normally."
                                 );
                                 self.donation_phase = DonationPhase::Disabled;
+                                // Donation-observability lane: the revocation
+                                // is a real observable transition
+                                // (Donation->Disabled for the rest of the
+                                // session).
+                                {
+                                    let mut stats = self.stats.lock().await;
+                                    stats.donation_metrics.note_phase_transition(
+                                        crate::types::DONATION_PHASE_DISABLED,
+                                        crate::types::DONATION_TRANSITION_AUTH_REVOKED,
+                                    );
+                                }
+                                self.send_donation_metrics_event().await;
                                 continue;
                             }
                             // W1.4: mask wallet-shaped worker even on auth-fail
@@ -2844,13 +3733,14 @@ impl StratumV1Client {
                             if is_donation {
                                 if self
                                     .try_switch_to_donation_fallback("donation_handshake_timeout")
+                                    .await
                                 {
                                     continue;
                                 }
                                 warn!(
                                     "Donation pool handshake timed out — resuming user pool mining"
                                 );
-                                self.resume_user_pool_after_donation_failure();
+                                self.resume_user_pool_after_donation_failure().await;
                                 continue;
                             }
                             warn!(
@@ -2861,7 +3751,10 @@ impl StratumV1Client {
                         Err(e) => {
                             user_failure_reason = format!("session_error:{}", e);
                             if is_donation {
-                                if self.try_switch_to_donation_fallback("donation_session_error") {
+                                if self
+                                    .try_switch_to_donation_fallback("donation_session_error")
+                                    .await
+                                {
                                     continue;
                                 }
                                 warn!(
@@ -2869,7 +3762,7 @@ impl StratumV1Client {
                                     "Donation pool session error — resuming user pool mining. \
                                      No penalty, no lost mining time."
                                 );
-                                self.resume_user_pool_after_donation_failure();
+                                self.resume_user_pool_after_donation_failure().await;
                                 continue;
                             }
                             warn!(
@@ -2883,7 +3776,10 @@ impl StratumV1Client {
                 Err(e) => {
                     user_failure_reason = format!("connect_error:{}", e);
                     if is_donation {
-                        if self.try_switch_to_donation_fallback("donation_connect_error") {
+                        if self
+                            .try_switch_to_donation_fallback("donation_connect_error")
+                            .await
+                        {
                             continue;
                         }
                         warn!(
@@ -2893,7 +3789,7 @@ impl StratumV1Client {
                             "Donation pool unreachable — resuming user pool mining. \
                              No penalty, no lost mining time. Will retry next cycle."
                         );
-                        self.resume_user_pool_after_donation_failure();
+                        self.resume_user_pool_after_donation_failure().await;
                         continue;
                     }
                     error!(
@@ -2915,6 +3811,13 @@ impl StratumV1Client {
             } else {
                 StratumState::Disconnected
             };
+            let quota_failure_counts = user_failure_reason != "auto_retry_sv2" && !is_donation;
+            let failed_quota_dead_probe = quota_failure_counts
+                && self.last_failover_switch_reason.as_deref() == Some("quota_dead_pool_probe")
+                && self
+                    .quota_scheduler
+                    .as_ref()
+                    .is_some_and(|scheduler| !scheduler.is_live(active_pool_index));
             self.last_failover_failure_reason = Some(user_failure_reason);
             self.last_failover_failure_pool_index = Some(active_pool_index);
             self.send_status(StratumStatus::StateChanged(disconnect_state))
@@ -2922,6 +3825,20 @@ impl StratumV1Client {
             {
                 let mut stats = self.stats.lock().await;
                 stats.connected = false;
+            }
+
+            // H-04 quota pool group: per-pool failure accounting (user
+            // route only). An explicit failover signal marks the pool dead
+            // immediately (the same fast-advance signals); ordinary
+            // failures accumulate per pool and mark it dead at the
+            // scheduler's threshold, mirroring the legacy 3-consecutive
+            // gate. A daemon-driven SV2 retry (`auto_retry_sv2`) is not a
+            // pool fault and does not count.
+            if quota_failure_counts {
+                if let Some(scheduler) = self.quota_scheduler.as_mut() {
+                    scheduler
+                        .note_session_failure(active_pool_index, session_ended_in_failover_signal);
+                }
             }
 
             // Hash-on-disconnect trichotomy (DESK_NOW rank 12):
@@ -2946,8 +3863,8 @@ impl StratumV1Client {
             }
 
             if matches!(sv2_retry_deadline, Some(deadline) if Instant::now() >= deadline) {
-                info!("Auto mode: retrying SV2 after temporary V1 fallback");
-                return;
+                info!("Bounded V1 session deadline elapsed");
+                return V1RunEnd::DeadlineElapsed;
             }
 
             // Try next pool on repeated failures.
@@ -2976,88 +3893,176 @@ impl StratumV1Client {
             // configured window.
             let ordinary_failover_ready = backoff.attempt() >= 3;
             let fast_failover_ready = session_ended_in_failover_signal && pool_count > 1;
-            if !self.user_split_enabled && (ordinary_failover_ready || fast_failover_ready) {
-                // True only when the explicit-bad-pool signal is what makes us
-                // eligible THIS cycle (the ordinary 3-failure gate has not yet
-                // tripped). Used purely for honest switch telemetry below.
-                let explicit_bad_pool_advance = fast_failover_ready && !ordinary_failover_ready;
-                // Arm the stable-primary-return cool-down the moment we
-                // fail off the primary itself.
-                if self.current_pool_index == 0 {
-                    self.last_primary_failure_at = Some(Instant::now());
+            if !self.user_split_enabled
+                && (ordinary_failover_ready || fast_failover_ready || failed_quota_dead_probe)
+            {
+                // H-04 quota pool group (2026-11-04): when the scheduler is
+                // active it owns the advance TARGET — the most under-served
+                // LIVE pool by share quota (dead pools excluded; their
+                // counters keep their deficit so a recovered pool resumes
+                // per its quota). The gate itself (3 consecutive failures /
+                // one explicit signal) is the SAME gate as legacy — quota
+                // only changes WHERE the advance goes. `Stay` (failed pool
+                // under its dead threshold) keeps the legacy retry-same-
+                // pool-with-backoff behavior. The stable-primary-return
+                // anti-flap does not apply in quota mode: the rotation
+                // interval bound is the anti-flap, and preference IS the
+                // quota law.
+                if quota_failure_counts {
+                    self.note_quota_failure_episode_closed(Instant::now(), is_donation);
                 }
-                let prefer_primary = should_prefer_primary_return(
-                    self.current_pool_index,
-                    self.last_primary_failure_at,
-                    Duration::from_secs(self.config.primary_return_stability_secs),
-                    Instant::now(),
-                );
-                let next = if prefer_primary {
-                    0
+                if let Some(scheduler) = self.quota_scheduler.as_mut() {
+                    let decision = scheduler.select_next(self.current_pool_index);
+                    match decision.kind {
+                        QuotaDecisionKind::Stay => {
+                            // No switch: dispatcher keeps the last job
+                            // (same-pool reconnect semantics).
+                        }
+                        QuotaDecisionKind::Failover => {
+                            if let Err(end) = self
+                                .flush_dispatcher_for_pool_switch(is_donation, sv2_retry_deadline)
+                                .await
+                            {
+                                return end;
+                            }
+                            self.failover_switch_count =
+                                self.failover_switch_count.saturating_add(1);
+                            self.last_failover_switch_reason = Some("quota_failover".to_string());
+                            let target_pool = self.get_pool_config(decision.pool_index);
+                            let target_display =
+                                crate::pool_api::sanitize_pool_url(&target_pool.url);
+                            warn!(
+                                old_pool = self.current_pool_index + 1,
+                                new_pool = decision.pool_index + 1,
+                                new_url = %target_display,
+                                "Quota pool group: failing over to the most under-served live pool #{} ({})",
+                                decision.pool_index + 1, target_display,
+                            );
+                            self.current_pool_index = decision.pool_index;
+                            backoff.reset();
+                        }
+                        QuotaDecisionKind::AllDeadReset => {
+                            // Every pool is dead: reset the live set and
+                            // retry the most under-served pool overall —
+                            // the quota-shaped form of the legacy
+                            // all-pools-exhausted cycle. Keep the backoff
+                            // accumulating (nothing healthy to switch to).
+                            if let Err(end) = self
+                                .flush_dispatcher_for_pool_switch(is_donation, sv2_retry_deadline)
+                                .await
+                            {
+                                return end;
+                            }
+                            self.failover_switch_count =
+                                self.failover_switch_count.saturating_add(1);
+                            self.last_failover_switch_reason =
+                                Some("quota_all_dead_retry".to_string());
+                            let target_pool = self.get_pool_config(decision.pool_index);
+                            let target_display =
+                                crate::pool_api::sanitize_pool_url(&target_pool.url);
+                            warn!(
+                                dead_pool_count = pool_count,
+                                retry_pool = decision.pool_index + 1,
+                                new_url = %target_display,
+                                "Quota pool group: all pools dead — resetting the group and retrying the most under-served pool #{} ({})",
+                                decision.pool_index + 1, target_display,
+                            );
+                            self.current_pool_index = decision.pool_index;
+                        }
+                        // select_next never returns Rotation/DeadPoolProbe.
+                        QuotaDecisionKind::Rotation | QuotaDecisionKind::DeadPoolProbe => {}
+                    }
+                    if !matches!(decision.kind, QuotaDecisionKind::Stay) {
+                        self.send_failover_status("pool_switch", backoff.attempt(), 0)
+                            .await;
+                    }
                 } else {
-                    (self.current_pool_index + 1) % pool_count
-                };
-                if prefer_primary {
-                    // Anti-flap stable-primary-return: the active backup
-                    // faulted and the primary cool-down fully elapsed →
-                    // prefer the (recovered) primary over round-robining
-                    // onward. Cannot oscillate (window >> backoff).
-                    self.flush_dispatcher_for_pool_switch(is_donation).await;
-                    self.failover_switch_count = self.failover_switch_count.saturating_add(1);
-                    self.last_failover_switch_reason = Some("primary_stable_return".to_string());
-                    let primary_pool = self.get_pool_config(0);
-                    // TEL-1: pool URL can carry `user:pass@` — sanitize for BOTH the
-                    // structured field and the interpolated message body.
-                    let primary_pool_display =
-                        crate::pool_api::sanitize_pool_url(&primary_pool.url);
-                    info!(
-                        old_pool = self.current_pool_index + 1,
-                        new_url = %primary_pool_display,
-                        cooldown_s = self.config.primary_return_stability_secs,
-                        "Stable-primary-return: returning to primary pool #1 ({}) after {}s anti-flap cool-down",
-                        primary_pool_display, self.config.primary_return_stability_secs,
+                    // True only when the explicit-bad-pool signal is what makes us
+                    // eligible THIS cycle (the ordinary 3-failure gate has not yet
+                    // tripped). Used purely for honest switch telemetry below.
+                    let explicit_bad_pool_advance = fast_failover_ready && !ordinary_failover_ready;
+                    // Arm the stable-primary-return cool-down the moment we
+                    // fail off the primary itself.
+                    if self.current_pool_index == 0 {
+                        self.last_primary_failure_at = Some(Instant::now());
+                    }
+                    let prefer_primary = should_prefer_primary_return(
+                        self.current_pool_index,
+                        self.last_primary_failure_at,
+                        Duration::from_secs(self.config.primary_return_stability_secs),
+                        Instant::now(),
                     );
-                    backoff.reset();
-                } else if next == 0 {
-                    // Full cycle of all pools — keep backoff growing
-                    self.flush_dispatcher_for_pool_switch(is_donation).await;
-                    self.failover_switch_count = self.failover_switch_count.saturating_add(1);
-                    self.last_failover_switch_reason =
-                        Some("all_configured_pools_exhausted".to_string());
-                    warn!(
-                        "All {} pools exhausted in this cycle — backoff continues",
-                        pool_count
-                    );
-                } else {
-                    self.flush_dispatcher_for_pool_switch(is_donation).await;
-                    self.failover_switch_count = self.failover_switch_count.saturating_add(1);
-                    // Honest telemetry: distinguish a single-cycle "explicit bad
-                    // pool" cutover from the ordinary 3-consecutive-failure gate.
-                    let (switch_reason, switch_detail) = if explicit_bad_pool_advance {
-                        (
-                            "explicit_bad_pool_signal",
-                            "an explicit no-notify/reject-rate failover signal",
-                        )
+                    let next = if prefer_primary {
+                        0
                     } else {
-                        ("consecutive_failure_threshold", "3 consecutive failures")
+                        (self.current_pool_index + 1) % pool_count
                     };
-                    self.last_failover_switch_reason = Some(switch_reason.to_string());
-                    let next_pool = self.get_pool_config(next);
-                    // TEL-1: pool URL can carry `user:pass@` — sanitize for BOTH the
-                    // structured field and the interpolated message body.
-                    let next_pool_display = crate::pool_api::sanitize_pool_url(&next_pool.url);
-                    info!(
-                        old_pool = self.current_pool_index + 1,
-                        new_pool = next + 1,
-                        new_url = %next_pool_display,
-                        "Failover: switching to pool #{} ({}) after {} on pool #{}",
-                        next + 1, next_pool_display, switch_detail, self.current_pool_index + 1,
-                    );
-                    backoff.reset();
-                }
-                self.current_pool_index = next;
-                self.send_failover_status("pool_switch", backoff.attempt(), 0)
-                    .await;
+                    if let Err(end) = self
+                        .flush_dispatcher_for_pool_switch(is_donation, sv2_retry_deadline)
+                        .await
+                    {
+                        return end;
+                    }
+                    if prefer_primary {
+                        // Anti-flap stable-primary-return: the active backup
+                        // faulted and the primary cool-down fully elapsed →
+                        // prefer the (recovered) primary over round-robining
+                        // onward. Cannot oscillate (window >> backoff).
+                        self.failover_switch_count = self.failover_switch_count.saturating_add(1);
+                        self.last_failover_switch_reason =
+                            Some("primary_stable_return".to_string());
+                        let primary_pool = self.get_pool_config(0);
+                        // TEL-1: pool URL can carry `user:pass@` — sanitize for BOTH the
+                        // structured field and the interpolated message body.
+                        let primary_pool_display =
+                            crate::pool_api::sanitize_pool_url(&primary_pool.url);
+                        info!(
+                            old_pool = self.current_pool_index + 1,
+                            new_url = %primary_pool_display,
+                            cooldown_s = self.config.primary_return_stability_secs,
+                            "Stable-primary-return: returning to primary pool #1 ({}) after {}s anti-flap cool-down",
+                            primary_pool_display, self.config.primary_return_stability_secs,
+                        );
+                        backoff.reset();
+                    } else if next == 0 {
+                        // Full cycle of all pools — keep backoff growing
+                        self.failover_switch_count = self.failover_switch_count.saturating_add(1);
+                        self.last_failover_switch_reason =
+                            Some("all_configured_pools_exhausted".to_string());
+                        warn!(
+                            "All {} pools exhausted in this cycle — backoff continues",
+                            pool_count
+                        );
+                    } else {
+                        self.failover_switch_count = self.failover_switch_count.saturating_add(1);
+                        // Honest telemetry: distinguish a single-cycle "explicit bad
+                        // pool" cutover from the ordinary 3-consecutive-failure gate.
+                        let (switch_reason, switch_detail) = if explicit_bad_pool_advance {
+                            (
+                                "explicit_bad_pool_signal",
+                                "an explicit no-notify/reject-rate failover signal",
+                            )
+                        } else {
+                            ("consecutive_failure_threshold", "3 consecutive failures")
+                        };
+                        self.last_failover_switch_reason = Some(switch_reason.to_string());
+                        let next_pool = self.get_pool_config(next);
+                        // TEL-1: pool URL can carry `user:pass@` — sanitize for BOTH the
+                        // structured field and the interpolated message body.
+                        let next_pool_display = crate::pool_api::sanitize_pool_url(&next_pool.url);
+                        info!(
+                            old_pool = self.current_pool_index + 1,
+                            new_pool = next + 1,
+                            new_url = %next_pool_display,
+                            "Failover: switching to pool #{} ({}) after {} on pool #{}",
+                            next + 1, next_pool_display, switch_detail, self.current_pool_index + 1,
+                        );
+                        backoff.reset();
+                    }
+                    self.current_pool_index = next;
+                    self.send_failover_status("pool_switch", backoff.attempt(), 0)
+                        .await;
+                } // legacy (non-quota) advance path
             }
 
             // Wait with backoff before reconnecting
@@ -3075,8 +4080,104 @@ impl StratumV1Client {
                 delay.as_secs_f32(),
                 backoff.attempt(),
             );
-            self.wait_with_share_drain(delay, "reconnect backoff").await;
+            if !self.wait_with_share_drain(delay, "reconnect backoff").await {
+                self.note_disconnected_pipeline_stop().await;
+                return V1RunEnd::PipelineClosed;
+            }
         }
+    }
+
+    /// Apply an authorized version-mask update in either handshake or mining.
+    /// Return true only for a valid changed mask; work refresh is session-scoped.
+    fn apply_version_mask_notification(&mut self, mask_str: &str) -> bool {
+        if !self.config.version_rolling || !self.version_rolling_negotiated {
+            warn!(
+                mask = %mask_str,
+                "Ignoring mining.set_version_mask before successful version-rolling negotiation or when disabled"
+            );
+            return false;
+        }
+        let old_mask = self.version_mask;
+        let new_mask =
+            match parse_and_clamp_version_mask(mask_str, self.config.version_rolling_mask) {
+                Ok(mask) => mask,
+                Err(error) => {
+                    warn!(
+                        mask = %mask_str,
+                        %error,
+                        current_mask = %format_version_mask(self.version_mask),
+                        "Ignoring invalid mining.set_version_mask from pool"
+                    );
+                    return false;
+                }
+            };
+        if new_mask == old_mask {
+            debug!(
+                mask = %format_version_mask(new_mask),
+                "Ignoring idempotent mining.set_version_mask replay"
+            );
+            return false;
+        }
+        self.version_mask = new_mask;
+        info!(
+            old_mask = %format_version_mask(old_mask),
+            new_mask = %format_version_mask(self.version_mask),
+            "Version rolling mask updated from 0x{:08X} to 0x{} — ASICBoost bit range changed mid-session",
+            old_mask, format_version_mask(self.version_mask),
+        );
+        true
+    }
+
+    /// Apply only the one outstanding configure request on this connection.
+    /// A successful zero mask is active; mask!=0 is not a negotiation flag.
+    fn apply_version_rolling_response(
+        &mut self,
+        pending: &mut bool,
+        result: Option<&Value>,
+        error: Option<&Value>,
+    ) -> bool {
+        if !self.config.version_rolling || !*pending {
+            return false;
+        }
+        *pending = false;
+        self.version_mask = 0;
+        self.version_rolling_negotiated = false;
+        if error.is_some_and(|value| !value.is_null()) {
+            warn!("Pool rejected mining.configure; continuing without version rolling");
+            return false;
+        }
+        let Some(result) = result else { return false };
+        if result.get("version-rolling").and_then(Value::as_bool) != Some(true) {
+            info!("Pool did not accept version rolling; continuing without ASICBoost");
+            return false;
+        }
+        let Some(mask) = result.get("version-rolling.mask").and_then(Value::as_str) else {
+            warn!("Pool accepted version rolling without a mask; leaving it inactive");
+            return false;
+        };
+        let pool_mask = match parse_version_mask(mask) {
+            Ok(mask) => mask,
+            Err(error) => {
+                warn!(mask, %error, "Ignoring invalid version-rolling.mask from mining.configure");
+                return false;
+            }
+        };
+        self.version_mask = pool_mask & self.config.version_rolling_mask;
+        self.version_rolling_negotiated = true;
+        if pool_mask != self.version_mask {
+            warn!(
+                pool_mask = %format_version_mask(pool_mask),
+                requested_mask = %format_version_mask(self.config.version_rolling_mask),
+                effective_mask = %format_version_mask(self.version_mask),
+                "Pool version-rolling mask exceeded configured operator mask; clamping to requested bits"
+            );
+        }
+        info!(
+            mask = %format_version_mask(self.version_mask),
+            rollable_bits = self.version_mask.count_ones(),
+            "BIP310 version rolling activated for this connection"
+        );
+        true
     }
 
     /// Run a single pool session (connect -> handshake -> mining loop).
@@ -3089,6 +4190,7 @@ impl StratumV1Client {
         pool: &PoolConfig,
         context: SessionContext,
     ) -> Result<SessionEndReason, SessionError> {
+        self.quota_rotation_flush_deadline = None;
         let SessionContext {
             donation_phase_remaining,
             user_split_remaining,
@@ -3098,6 +4200,9 @@ impl StratumV1Client {
         } = context;
         self.mining_state_announced = false;
         self.invalid_jobs = 0;
+        self.version_mask = 0;
+        self.version_rolling_negotiated = false;
+        let mut version_rolling_configure_pending = false;
 
         let mut capacity_rx = if self.config.v1_policy.dynamic_difficulty {
             self.capacity_rx.clone()
@@ -3139,9 +4244,14 @@ impl StratumV1Client {
                     self.config.suggest_difficulty
                 },
             );
-            conn.write_line(&serialize_request(&req))
-                .await
-                .map_err(SessionError::Connection)?;
+            if !self
+                .write_handshake_or_pipeline_stop(&mut conn, &serialize_request(&req))
+                .await?
+            {
+                self.flush_pending_submits_on_clean_stop(&mut conn).await;
+                return Ok(SessionEndReason::CleanStop);
+            }
+            version_rolling_configure_pending = true;
         } else {
             info!("Handshake step 1/3: mining.configure — SKIPPED (version rolling disabled in config)");
         }
@@ -3156,9 +4266,13 @@ impl StratumV1Client {
             USER_AGENT,
         );
         let req = subscribe_request(ID_SUBSCRIBE, USER_AGENT);
-        conn.write_line(&serialize_request(&req))
-            .await
-            .map_err(SessionError::Connection)?;
+        if !self
+            .write_handshake_or_pipeline_stop(&mut conn, &serialize_request(&req))
+            .await?
+        {
+            self.flush_pending_submits_on_clean_stop(&mut conn).await;
+            return Ok(SessionEndReason::CleanStop);
+        }
 
         // Step 3: mining.authorize — prove we're allowed to mine on this pool
         // Worker name format is typically "username.worker" or a bitcoin address for solo pools.
@@ -3172,9 +4286,13 @@ impl StratumV1Client {
             masked_worker,
         );
         let req = authorize_request(ID_AUTHORIZE, &pool.worker, &pool.password);
-        conn.write_line(&serialize_request(&req))
-            .await
-            .map_err(SessionError::Connection)?;
+        if !self
+            .write_handshake_or_pipeline_stop(&mut conn, &serialize_request(&req))
+            .await?
+        {
+            self.flush_pending_submits_on_clean_stop(&mut conn).await;
+            return Ok(SessionEndReason::CleanStop);
+        }
 
         // Step 4: mining.suggest_difficulty (optional)
         // Static startup hint only: the pool may ignore it or later override it
@@ -3186,9 +4304,13 @@ impl StratumV1Client {
                 "Suggesting initial difficulty {} to pool (pool may ignore this)", diff,
             );
             let req = suggest_difficulty_request(ID_SUGGEST_DIFF, diff);
-            conn.write_line(&serialize_request(&req))
-                .await
-                .map_err(SessionError::Connection)?;
+            if !self
+                .write_handshake_or_pipeline_stop(&mut conn, &serialize_request(&req))
+                .await?
+            {
+                self.flush_pending_submits_on_clean_stop(&mut conn).await;
+                return Ok(SessionEndReason::CleanStop);
+            }
         }
 
         // Wait for handshake responses (pool responds asynchronously to all three requests)
@@ -3207,13 +4329,20 @@ impl StratumV1Client {
         // a clear "no ASICBoost because the pool didn't answer configure" line at handshake
         // completion instead of leaving the operator to guess why version-rolling is off.
         let mut configure_responded = false;
-        let mut pending_notify: Option<PoolMessage> = None;
+        let mut handshake_difficulty = None;
+        let mut pre_subscribe_notifies = Vec::new();
+        let mut pending_job = None;
         let handshake_timeout = Instant::now() + HANDSHAKE_TIMEOUT;
 
         let mut handshake_share_rx_open = true;
         let mut handshake_dropped_shares = 0u64;
 
         while !subscribed || !authorized {
+            if !handshake_share_rx_open || self.pipeline_closed_and_drained() {
+                Self::log_disconnected_share_summary("handshake", handshake_dropped_shares);
+                self.flush_pending_submits_on_clean_stop(&mut conn).await;
+                return Ok(SessionEndReason::CleanStop);
+            }
             if Instant::now() > handshake_timeout {
                 Self::log_disconnected_share_summary("handshake", handshake_dropped_shares);
                 return Err(SessionError::HandshakeTimeout);
@@ -3272,48 +4401,12 @@ impl StratumV1Client {
                             // G28: the pool answered mining.configure (mask presence is
                             // checked below; this just records that a response arrived).
                             configure_responded = true;
-                            // Parse version rolling response — the pool tells us which
-                            // bits in the block version field we're allowed to roll.
-                            // These rolled bits let ASICs explore more nonce space
-                            // (ASICBoost / BIP320). Do not claim a +20% hashrate product.
+                            self.apply_version_rolling_response(
+                                &mut version_rolling_configure_pending,
+                                result.as_ref(),
+                                error.as_ref(),
+                            );
                             if let Some(result) = result {
-                                if let Some(mask) =
-                                    result.get("version-rolling.mask").and_then(|v| v.as_str())
-                                {
-                                    let pool_mask = match parse_version_mask(mask) {
-                                        Ok(mask) => mask,
-                                        Err(error) => {
-                                            warn!(
-                                                mask,
-                                                %error,
-                                                "Ignoring invalid version-rolling.mask from mining.configure"
-                                            );
-                                            continue;
-                                        }
-                                    };
-                                    self.version_mask = parse_and_clamp_version_mask(
-                                        mask,
-                                        self.config.version_rolling_mask,
-                                    )
-                                    .unwrap_or(0);
-                                    if pool_mask != self.version_mask {
-                                        warn!(
-                                            pool_mask = %format_version_mask(pool_mask),
-                                            requested_mask = %format_version_mask(self.config.version_rolling_mask),
-                                            effective_mask = %format_version_mask(self.version_mask),
-                                            "Pool version-rolling mask exceeded configured operator mask; clamping to requested bits"
-                                        );
-                                    }
-                                    let rollable_bits = self.version_mask.count_ones();
-                                    info!(
-                                        mask = %format_version_mask(self.version_mask),
-                                        rollable_bits,
-                                        "ASICBoost negotiated — pool allows rolling {} bits in block version (mask 0x{:08X}). This gives ASICs {} extra version combinations per nonce range.",
-                                        rollable_bits, self.version_mask, 2u64.pow(rollable_bits),
-                                    );
-                                } else {
-                                    info!("Pool responded to mining.configure but didn't include a version-rolling mask — ASICBoost may not be supported by this pool");
-                                }
                                 let minimum_difficulty_enabled = result
                                     .get("minimum-difficulty")
                                     .and_then(|v| v.as_bool())
@@ -3331,7 +4424,7 @@ impl StratumV1Client {
                                 }
                             }
                         }
-                        ID_SUBSCRIBE => {
+                        ID_SUBSCRIBE if !subscribed => {
                             // Parse subscribe response: [[subscriptions], extranonce1, extranonce2_size]
                             // extranonce1 is our unique session ID from the pool.
                             // extranonce2 is the part WE control — we increment it for
@@ -3339,6 +4432,9 @@ impl StratumV1Client {
                             if let Some(result) = result {
                                 self.parse_subscribe_result(&result)?;
                                 subscribed = true;
+                                for (notify, difficulty) in pre_subscribe_notifies.drain(..) {
+                                    self.stage_handshake_notify(notify, difficulty, &mut pending_job)?;
+                                }
                                 let en2_desc = if self.extranonce2_size >= 8 {
                                     "virtually unlimited (2^64+)".to_string()
                                 } else {
@@ -3382,6 +4478,7 @@ impl StratumV1Client {
                 PoolMessage::SetDifficulty(diff) => {
                     let old_diff = self.current_difficulty;
                     self.current_difficulty = diff;
+                    handshake_difficulty = Some(diff);
                     self.send_status(StratumStatus::DifficultyChanged(diff))
                         .await;
                     info!(
@@ -3392,15 +4489,22 @@ impl StratumV1Client {
                     );
                 }
                 PoolMessage::Notify { .. } => {
-                    // Sometimes the pool sends the first job before handshake completes.
-                    // If we're subscribed (have extranonce), process it immediately.
-                    // Otherwise, buffer it — we'll process it after handshake completes.
                     if subscribed {
-                        self.handle_notify(msg).await?;
+                        self.stage_handshake_notify(msg, handshake_difficulty, &mut pending_job)?;
                     } else {
-                        info!("Buffering mining.notify received before subscribe — will process after handshake");
-                        pending_notify = Some(msg);
+                        // The subscribed extranonce parameters are required for
+                        // coinbase validation. Keep a bounded pre-subscribe set
+                        // so a later invalid notify cannot displace valid work.
+                        if pre_subscribe_notifies.len() == 16 {
+                            return Err(SessionError::ParseError(
+                                "too many mining.notify messages before subscription".into(),
+                            ));
+                        }
+                        pre_subscribe_notifies.push((msg, handshake_difficulty));
                     }
+                }
+                PoolMessage::SetVersionMask(mask_str) => {
+                    self.apply_version_mask_notification(&mask_str);
                 }
                 _ => {
                     debug!(?msg, "Ignoring message during handshake");
@@ -3410,11 +4514,17 @@ impl StratumV1Client {
 
         Self::log_disconnected_share_summary("handshake", handshake_dropped_shares);
 
-        // Process any mining.notify that arrived before subscribe completed.
-        // This prevents dropping the first job when pools send notify eagerly.
-        if let Some(notify_msg) = pending_notify.take() {
-            info!("Processing buffered mining.notify from handshake phase");
-            self.handle_notify(notify_msg).await?;
+        // Pool difficulty belongs to this subscription. A notify without a
+        // difficulty update starts at the same default as a fresh client.
+        if handshake_difficulty.is_none() && self.current_difficulty != DEFAULT_SESSION_DIFFICULTY {
+            self.current_difficulty = DEFAULT_SESSION_DIFFICULTY;
+            self.send_status(StratumStatus::DifficultyChanged(self.current_difficulty))
+                .await;
+        }
+
+        // Work becomes visible only after both handshakes have succeeded.
+        if let Some((job, difficulty)) = pending_job {
+            self.publish_notify(job, difficulty.unwrap_or(self.current_difficulty)).await?;
         }
 
         // === HANDSHAKE AUTHORIZED ===
@@ -3530,11 +4640,14 @@ impl StratumV1Client {
         } else {
             0
         };
-        let mut no_notify_check = tokio::time::interval(failover_watchdog_interval(
+        let base_watchdog_interval = failover_watchdog_interval(
             no_notify_failover_secs,
             watchdog_proactive_return_secs,
             self.config.reject_rate_failover_pct > 0,
-        ));
+        );
+        let mut no_notify_check = tokio::time::interval(
+            self.quota_watchdog_poll_interval(base_watchdog_interval, is_donation),
+        );
         no_notify_check.tick().await; // consume the immediate first tick
 
         // Pool-failover increment 3: reject-rate failover (opt-in,
@@ -3563,7 +4676,7 @@ impl StratumV1Client {
                 return Err(SessionError::NoNotifyTimeout);
             }
             if let Some(pending) = self.pending_share.take() {
-                let share = pending.share;
+                let mut share = pending.share;
 
                 if share.work_generation.session != self.session_generation
                     || share.work_generation.job < self.minimum_valid_job_generation
@@ -3611,6 +4724,14 @@ impl StratumV1Client {
                             );
                         }
                     }
+                }
+
+                // WP-22: Validate the share's hashed version and wire version_bits
+                // against the exact delivered (work_generation, job_id) template
+                // BEFORE dedup so an invalid attempt never reaches the wire and
+                // never consumes the dedup slot of a subsequent valid share.
+                if !self.validate_and_normalize_submit_version(&mut share) {
+                    continue;
                 }
 
                 // SW-04: per-job nonce dedup. A duplicate (job_id, nonce,
@@ -3687,16 +4808,38 @@ impl StratumV1Client {
                 // structured debug! above already captures the full safe diagnostic
                 // (id/job_id/nonce/ntime/extranonce2/version_bits) without the worker.
                 if let Err(e) = self.write_session_line(&mut conn, &json).await {
-                    self.pending_share = Some(PendingSubmit { share });
+                    // Partial/unknown write: the submit never reached the
+                    // socket-accepted point. QUOTA-LIVENESS law: charge
+                    // ZERO work credit and let the session error feed the
+                    // existing failure ladder (returning Err does exactly
+                    // that — the write boundary is the ONLY charge point).
+                    self.retain_failed_submit(share);
                     return Err(e);
                 }
 
+                // QUOTA-LIVENESS (round-4, 2026-11-05): the submitted-work
+                // charge — exactly once per submit whose WRITE fully
+                // succeeded (`write_session_line` Ok = socket-accepted)
+                // and whose correlation was just recorded. Captured before
+                // the move into the pending record. Donation lanes are
+                // excluded exactly as accepted accounting excludes them.
+                // Recorded in both modes; drives rotation only under
+                // `quota_accounting = "submitted_work"`.
+                let submit_pool_target_difficulty = share.pool_target_difficulty;
+                let submit_pool_index = self.current_pool_index;
                 self.pending_submits.push(PendingSubmitResponse::new(
                     submit_id,
                     submit_time,
                     share,
                     submit_worker,
+                    is_donation,
                 ));
+                if !is_donation {
+                    if let Some(scheduler) = self.quota_scheduler.as_mut() {
+                        scheduler
+                            .record_submitted_work(submit_pool_index, submit_pool_target_difficulty);
+                    }
+                }
                 let pending_submit_dropped = self.trim_pending_submits();
 
                 let mut stats = self.stats.lock().await;
@@ -3708,11 +4851,21 @@ impl StratumV1Client {
                 if is_donation {
                     stats.donation_shares += 1;
                     self.donation_total_shares += 1;
+                    // Donation-observability lane (merged into the existing
+                    // lock acquisition — no extra await on the hot path).
+                    stats.donation_metrics.note_share_submitted();
                 } else if self.user_split_enabled && active_pool_index == 1 {
                     stats.hashrate_split.secondary_shares =
                         stats.hashrate_split.secondary_shares.saturating_add(1);
                     self.user_split_secondary_shares =
                         self.user_split_secondary_shares.saturating_add(1);
+                }
+                // QUOTA-LIVENESS: the paired accounting telemetry (accepted
+                // / rejected / submitted work side by side) refreshes with
+                // the same lock acquisition the submit already needed —
+                // no extra await on the hot path.
+                if let Some(status) = self.quota_telemetry_from_scheduler() {
+                    stats.quota = status;
                 }
             }
 
@@ -3899,47 +5052,16 @@ impl StratumV1Client {
                                 "Extranonce rotated mid-session — pool changed our session ID from 0x{} to 0x{}. This is normal, prevents work duplication between miners.",
                                 old_en1, extranonce1,
                             );
-                            self.refresh_current_job("set_extranonce", false).await;
+                            self.refresh_current_job("set_extranonce", false).await?;
                         }
                         PoolMessage::SetVersionMask(mask_str) => {
-                            if !self.config.version_rolling {
-                                warn!(
-                                    mask = %mask_str,
-                                    "Ignoring mining.set_version_mask because version rolling is disabled in config"
-                                );
-                                continue;
+                            if self.apply_version_mask_notification(&mask_str)
+                                && self.last_job.as_ref().is_some_and(|job| {
+                                    job.work_generation.session == self.session_generation
+                                })
+                            {
+                                self.refresh_current_job("set_version_mask", true).await?;
                             }
-                            let old_mask = self.version_mask;
-                            let new_mask = match parse_and_clamp_version_mask(
-                                &mask_str,
-                                self.config.version_rolling_mask,
-                            ) {
-                                Ok(mask) => mask,
-                                Err(error) => {
-                                    warn!(
-                                        mask = %mask_str,
-                                        %error,
-                                        current_mask = %format_version_mask(self.version_mask),
-                                        "Ignoring invalid mining.set_version_mask from pool"
-                                    );
-                                    continue;
-                                }
-                            };
-                            if new_mask == old_mask {
-                                debug!(
-                                    mask = %format_version_mask(new_mask),
-                                    "Ignoring idempotent mining.set_version_mask replay"
-                                );
-                                continue;
-                            }
-                            self.version_mask = new_mask;
-                            info!(
-                                old_mask = %format_version_mask(old_mask),
-                                new_mask = %format_version_mask(self.version_mask),
-                                "Version rolling mask updated from 0x{:08X} to 0x{} — ASICBoost bit range changed mid-session",
-                                old_mask, format_version_mask(self.version_mask),
-                            );
-                            self.refresh_current_job("set_version_mask", true).await;
                         }
                         PoolMessage::Ping(id) => {
                             // Pool keepalive — respond with pong to prove we're still alive
@@ -4024,7 +5146,21 @@ impl StratumV1Client {
                             // honors the extension) or error=Method not found
                             // (pool only honors the BIP310 capability path).
                             // Both are safe to ignore; mining continues.
-                            if id == ID_EXTRANONCE_SUBSCRIBE {
+                            if id == ID_CONFIGURE {
+                                let activated = self.apply_version_rolling_response(
+                                    &mut version_rolling_configure_pending,
+                                    result.as_ref(),
+                                    error.as_ref(),
+                                );
+                                // A late response can activate after subscribe+authorize.
+                                // Revoke only work from this connection, never the retained
+                                // previous-pool hash-on-disconnect template.
+                                if activated && self.last_job.as_ref().is_some_and(|job| {
+                                    job.work_generation.session == self.session_generation
+                                }) {
+                                    self.refresh_current_job("configure_version_rolling", true).await?;
+                                }
+                            } else if id == ID_EXTRANONCE_SUBSCRIBE {
                                 if let Some(err) = &error {
                                     if !err.is_null() {
                                         debug!(
@@ -4056,6 +5192,25 @@ impl StratumV1Client {
                                     // session. "Clean" uses the normal backoff path.
                                     return Ok(SessionEndReason::Clean);
                                 }
+                                // H-04 quota pool group: the freshest possible
+                                // rotation evaluation — right after a submit
+                                // verdict landed (the in-flight gate inside
+                                // `quota_rotation_decision_now` keeps us here
+                                // while other submits await verdicts). Fairness
+                                // rotates on share evidence, not timers.
+                                if let Some(decision) =
+                                    self.quota_rotation_decision_now(is_donation)
+                                {
+                                    let uptime = session_start.elapsed();
+                                    info!(
+                                        session_secs = uptime.as_secs(),
+                                        current_pool = active_pool_index + 1,
+                                        target_pool = decision.pool_index + 1,
+                                        decision = ?decision.kind,
+                                        "Quota pool group: share quota rotation due —                                          ending healthy session to serve the most                                          under-served pool. ASICs keep hashing; the                                          dispatcher is flushed before the next pool's jobs.",
+                                    );
+                                    return self.drain_for_quota_rotation(&mut conn, decision).await;
+                                }
                             }
                         }
                         PoolMessage::Unknown(raw) => {
@@ -4078,6 +5233,7 @@ impl StratumV1Client {
                             // weighted split routes out of the dispatcher.
                             self.pending_share = Some(PendingSubmit {
                                 share,
+                                transmission: PendingShareTransmission::KnownUnsent,
                             });
                         }
                         None => {
@@ -4164,6 +5320,23 @@ impl StratumV1Client {
                             self.current_pool_index + 1,
                         );
                         return Ok(SessionEndReason::PrimaryReturnDue);
+                    }
+                    // H-04 quota pool group: periodic rotation/probe
+                    // evaluation — catches the interval-elapsed case while
+                    // a healthy session simply has no new share verdicts
+                    // (high difficulty / quiet pool). An indebted route enters
+                    // the explicit drain even while submit verdicts overlap.
+                    if let Some(decision) = self.quota_rotation_decision_now(is_donation) {
+                        let uptime = session_start.elapsed();
+                        info!(
+                            session_secs = uptime.as_secs(),
+                            current_pool = active_pool_index + 1,
+                            target_pool = decision.pool_index + 1,
+                            decision = ?decision.kind,
+                            "Quota pool group: scheduled rotation/probe due — ending \
+                             healthy session to serve the most under-served pool",
+                        );
+                        return self.drain_for_quota_rotation(&mut conn, decision).await;
                     }
                     if no_notify_failover_due(
                         last_notify_at,
@@ -4252,6 +5425,7 @@ impl StratumV1Client {
         self.minimum_valid_job_generation = 0;
         self.subscription_work_domain = None;
         self.work_domains_by_namespace.clear();
+        self.delivered_jobs.clear();
         self.nonce_dedup.reset();
 
         Ok(())
@@ -4279,8 +5453,33 @@ impl StratumV1Client {
         .map_err(|error| SessionError::ParseError(error.to_string()))
     }
 
-    /// Handle a mining.notify message — convert to JobTemplate and send downstream.
+    /// Stage valid work without allocating a generation or publishing Mining.
+    fn stage_handshake_notify(
+        &mut self,
+        msg: PoolMessage,
+        difficulty: Option<f64>,
+        pending: &mut Option<(JobTemplate, Option<f64>)>,
+    ) -> Result<(), SessionError> {
+        if let Some(mut job) = self.prepare_notify(msg)? {
+            if let Some((previous, _)) = pending.as_ref() {
+                job.clean_jobs |= previous.clean_jobs || previous.prev_block_hash != job.prev_block_hash;
+            }
+            self.invalid_jobs = 0;
+            *pending = Some((job, difficulty));
+        }
+        Ok(())
+    }
+
+    /// Handle work received by an authorized session.
     async fn handle_notify(&mut self, msg: PoolMessage) -> Result<bool, SessionError> {
+        let Some(job) = self.prepare_notify(msg)? else {
+            return Ok(false);
+        };
+        self.publish_notify(job, self.current_difficulty).await?;
+        Ok(true)
+    }
+
+    fn prepare_notify(&mut self, msg: PoolMessage) -> Result<Option<JobTemplate>, SessionError> {
         if let PoolMessage::Notify {
             job_id,
             prev_hash,
@@ -4290,7 +5489,7 @@ impl StratumV1Client {
             version,
             nbits,
             ntime,
-            clean_jobs,
+            clean_jobs: pool_clean_jobs,
         } = msg
         {
             // Parse the hex job fields. bug-hunt MED (2026-05-28): a single
@@ -4301,8 +5500,7 @@ impl StratumV1Client {
             // deliberate fail-soft posture of parse_set_difficulty + the extranonce2
             // guard below: log a warn, SKIP this one job, and keep the session (and
             // any live hashing on the previous job) alive. A closure collects the
-            // parse so a single early-return covers every field uniformly; the
-            // happy path is byte-for-byte unchanged when the job is valid.
+            // parse so a single early-return covers every field uniformly.
             let parsed: Result<_, String> = (|| {
                 let prev_block_hash =
                     parse_32_bytes(&prev_hash).map_err(|e| format!("prev_hash: {e}"))?;
@@ -4349,33 +5547,9 @@ impl StratumV1Client {
                         "skipping malformed mining.notify job (keeping session + previous job \
                          alive) — a single bad job must not trigger reconnect+backoff"
                     );
-                    return self.reject_job("invalid mining.notify");
+                    return self.reject_job("invalid mining.notify").map(|_| None);
                 }
             };
-
-            let share_target = difficulty_to_target(self.current_difficulty);
-
-            // Log first 2 jobs with FULL raw Stratum data for offline share verification
-            static NOTIFY_LOG_COUNT: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
-            let notify_count = NOTIFY_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if notify_count < 2 {
-                let branches_hex: Vec<&str> = merkle_branches.iter().map(|s| s.as_str()).collect();
-                info!(
-                    job_id = %job_id,
-                    version = %version,
-                    prev_hash = %prev_hash,
-                    ntime = %ntime,
-                    nbits = %nbits,
-                    coinbase1 = %coinbase1,
-                    coinbase2 = %coinbase2,
-                    extranonce1 = %hex::encode(&self.extranonce1),
-                    extranonce2_size = self.extranonce2_size,
-                    merkle_branches = ?branches_hex,
-                    "RAW_NOTIFY[{}]: Full Stratum job data for offline verification",
-                    notify_count,
-                );
-            }
 
             // W5.4: dispatching work before mining.subscribe parsed
             // extranonce2_size is a protocol bug — every share submission
@@ -4405,7 +5579,7 @@ impl StratumV1Client {
                      work at offset 0. This should never happen post-handshake; \
                      investigate the subscribe/notify ordering if it recurs."
                 );
-                return self.reject_job("invalid mining.notify");
+                return self.reject_job("invalid mining.notify").map(|_| None);
             }
 
             if let Err(reason) = validate_coinbase(
@@ -4414,39 +5588,13 @@ impl StratumV1Client {
                 self.extranonce2_size,
                 &coinbase2_bytes,
             ) {
-                return self.reject_job(reason);
+                return self.reject_job(reason).map(|_| None);
             }
 
-            // Extranonce2 belongs to the subscription-parameter namespace, not
-            // to an individual notify. Reusing it only for the immediately
-            // previous hash template is insufficient: A -> B -> A would give
-            // the replayed A a fresh zero cursor and recreate an exact header.
-            // Keep one linear domain until subscribe or set_extranonce changes
-            // the namespace, rotating only its internal validity generation.
-            let work_generation = self.mint_work_generation()?;
-            let v1_work_domain = if let Some(domain) = self.subscription_work_domain.clone() {
-                domain
-                    .rotate_generation_preserving_cursor(work_generation)
-                    .map_err(|error| SessionError::ParseError(error.to_string()))?;
-                Some(domain)
-            } else {
-                let domain = self.new_work_domain(work_generation)?;
-                self.subscription_work_domain = Some(Arc::clone(&domain));
-                self.work_domains_by_namespace.insert(
-                    (self.extranonce1.clone(), self.extranonce2_size),
-                    Arc::clone(&domain),
-                );
-                Some(domain)
-            };
-            if clean_jobs || self.minimum_valid_job_generation == 0 {
-                self.minimum_valid_job_generation = work_generation.job;
-                self.nonce_dedup
-                    .retain_valid_from(self.session_generation, self.minimum_valid_job_generation);
-            }
-            let job = JobTemplate {
-                work_generation,
-                v1_work_domain,
-                job_id: job_id.clone(),
+            return Ok(Some(JobTemplate {
+                work_generation: WorkGeneration::UNTRACKED,
+                v1_work_domain: None,
+                job_id,
                 prev_block_hash,
                 coinbase1: coinbase1_bytes,
                 coinbase2: coinbase2_bytes,
@@ -4454,70 +5602,143 @@ impl StratumV1Client {
                 version: version_u32,
                 nbits: nbits_u32,
                 ntime: ntime_u32,
-                clean_jobs,
-                share_target,
+                clean_jobs: pool_clean_jobs,
+                share_target: [0; 32],
                 extranonce1: self.extranonce1.clone(),
                 extranonce2_size: self.extranonce2_size,
-                version_mask: self.version_mask,
-                merkle_root: [0u8; 32], // V1: computed by WorkBuilder from coinbase + branches
-                pool_difficulty: self.current_difficulty,
-            };
+                version_mask: 0,
+                merkle_root: [0; 32],
+                pool_difficulty: 0.0,
+            }));
+        }
+        Ok(None)
+    }
 
-            // Store for hash-on-disconnect — if the pool disconnects, ASICs keep
-            // hashing this last job to prevent thermal shock from sudden power changes
-            self.last_job = Some(job.clone());
+    async fn publish_notify(
+        &mut self,
+        mut job: JobTemplate,
+        difficulty: f64,
+    ) -> Result<(), SessionError> {
+        let pool_clean_jobs = job.clean_jobs;
+        // A previous block change retires old work even if the pool omitted
+        // the clean flag. `last_job` can outlive its subscription.
+        let previous_block_changed = self.last_job.as_ref().is_some_and(|previous| {
+            previous.work_generation.session == self.session_generation
+                && previous.prev_block_hash != job.prev_block_hash
+        });
+        job.clean_jobs |= previous_block_changed;
+        job.share_target = difficulty_to_target_for_basis(
+            difficulty,
+            self.config.honor_fractional_difficulty,
+            self.target_basis,
+        );
+        job.pool_difficulty = difficulty;
+        job.version_mask = self.version_mask;
 
-            // Send to job dispatcher (which builds midstates and sends to ASICs)
-            let deadline = self
-                .submit_response_deadline()
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(5))
-                .min(Instant::now() + Duration::from_secs(5));
-            let job_dispatched = tokio::time::timeout_at(deadline.into(), self.job_tx.send(job))
-                .await
-                .is_ok_and(|result| result.is_ok());
-            if !job_dispatched {
-                warn!("Job channel full or closed — work dispatcher may have crashed or is backed up. New jobs can't reach the ASICs!");
-            } else if !self.mining_state_announced {
-                self.mining_state_announced = true;
-                self.send_status(StratumStatus::StateChanged(StratumState::Mining))
-                    .await;
-            }
-
-            if !job_dispatched {
-                return Err(SessionError::DispatcherUnavailable);
-            }
-            self.invalid_jobs = 0;
-            let mut stats = self.stats.lock().await;
-            stats.jobs_received += 1;
-            let total_jobs = stats.jobs_received;
-
-            if clean_jobs {
-                // clean_jobs=true means a new Bitcoin block was found on the network.
-                // All pending work is now stale — we must switch to this new job immediately.
-                info!(
-                    job_id = %job_id,
-                    prev_hash = %prev_hash[..16],
-                    merkle_branches = merkle_branches.len(),
-                    pool_target_difficulty = self.current_difficulty,
-                    total_jobs,
-                    "NEW BLOCK DETECTED — pool sent clean job '{}' (new Bitcoin block found on the network!). All previous work is now stale. Switching ASICs to mine on the new block template.",
-                    job_id,
-                );
-            } else {
-                // Non-clean job — the pool is just providing an updated template.
-                // We can keep working on the previous job until ASICs pick up this one.
-                debug!(
-                    job_id = %job_id,
-                    difficulty = self.current_difficulty,
-                    total_jobs,
-                    "New job '{}' received (same block, updated template). Jobs received this session: {}",
-                    job_id, total_jobs,
-                );
-            }
-            return Ok(true);
+        static NOTIFY_LOG_COUNT: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let notify_count = NOTIFY_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if notify_count < 2 {
+            let branches_hex: Vec<String> = job.merkle_branches.iter().map(hex::encode).collect();
+            info!(
+                job_id = %job.job_id,
+                version = %format_args!("{:08x}", job.version),
+                prev_hash = %hex::encode(job.prev_block_hash),
+                ntime = %format_args!("{:08x}", job.ntime),
+                nbits = %format_args!("{:08x}", job.nbits),
+                coinbase1 = %hex::encode(&job.coinbase1),
+                coinbase2 = %hex::encode(&job.coinbase2),
+                extranonce1 = %hex::encode(&job.extranonce1),
+                extranonce2_size = job.extranonce2_size,
+                merkle_branches = ?branches_hex,
+                "RAW_NOTIFY[{}]: Full Stratum job data for offline verification",
+                notify_count,
+            );
         }
 
-        Ok(false)
+        // All jobs under the subscription extranonce parameters share a
+        // linear allocator, even when the pool replays an older job ID.
+        let generation = self.mint_work_generation()?;
+        let domain = if let Some(domain) = &self.subscription_work_domain {
+            domain
+                .rotate_generation_preserving_cursor(generation)
+                .map_err(|error| SessionError::ParseError(error.to_string()))?;
+            Arc::clone(domain)
+        } else {
+            let domain = self.new_work_domain(generation)?;
+            self.subscription_work_domain = Some(Arc::clone(&domain));
+            self.work_domains_by_namespace.insert(
+                (self.extranonce1.clone(), self.extranonce2_size),
+                Arc::clone(&domain),
+            );
+            domain
+        };
+        job.work_generation = generation;
+        job.v1_work_domain = Some(domain);
+        self.retain_delivered_jobs();
+        if self.delivered_jobs.len() >= MAX_DELIVERED_V1_JOBS {
+            // Bounded delivered-job table reached capacity: explicitly retire
+            // prior generations with clean_jobs instead of silently evicting
+            // a live nonclean template.
+            job.clean_jobs = true;
+        }
+        if job.clean_jobs || self.minimum_valid_job_generation == 0 {
+            self.minimum_valid_job_generation = generation.job;
+            self.retain_delivered_jobs();
+            self.nonce_dedup
+                .retain_valid_from(self.session_generation, self.minimum_valid_job_generation);
+        }
+        self.deliver_pool_job(job.clone()).await?;
+        self.record_delivered_job(&job);
+        if !self.mining_state_announced {
+            self.mining_state_announced = true;
+            self.send_status(StratumStatus::StateChanged(StratumState::Mining))
+                .await;
+        }
+        self.invalid_jobs = 0;
+        let mut stats = self.stats.lock().await;
+        stats.jobs_received += 1;
+        let total_jobs = stats.jobs_received;
+
+        if job.clean_jobs {
+            info!(
+                job_id = %job.job_id,
+                prev_hash = %hex::encode(&job.prev_block_hash[..8]),
+                merkle_branches = job.merkle_branches.len(),
+                pool_target_difficulty = difficulty,
+                total_jobs,
+                pool_clean_jobs,
+                previous_block_changed,
+                "Clean job admitted. Retiring previous work and switching to the new template."
+            );
+        } else {
+            debug!(
+                job_id = %job.job_id,
+                difficulty,
+                total_jobs,
+                "New job '{}' received (same block, updated template). Jobs received this session: {}",
+                job.job_id, total_jobs,
+            );
+        }
+        self.last_job = Some(job);
+        Ok(())
+    }
+
+    async fn deliver_pool_job(&self, job: JobTemplate) -> Result<(), SessionError> {
+        let dispatch_deadline = Instant::now() + DISPATCH_DELIVERY_BUDGET;
+        let deadline = self
+            .submit_response_deadline()
+            .map_or(dispatch_deadline, |response_deadline| {
+                response_deadline.min(dispatch_deadline)
+            });
+        if tokio::time::timeout_at(deadline.into(), self.job_tx.send(job))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            return Ok(());
+        }
+        warn!("Job channel full or closed — work dispatcher may have crashed or is backed up. New jobs can't reach the ASICs!");
+        Err(SessionError::DispatcherUnavailable)
     }
 
     /// Re-dispatch the current job after a mid-session parameter change.
@@ -4530,9 +5751,13 @@ impl StratumV1Client {
     /// - `true`: atomically revoke old clones but retain the next EN2 value.
     /// - `false`: select the retained `(extranonce1, width)` domain, creating it
     ///   only on first sight. A later A -> B -> A resumes A's cursor.
-    async fn refresh_current_job(&mut self, reason: &str, preserve_cursor: bool) {
+    async fn refresh_current_job(
+        &mut self,
+        reason: &str,
+        preserve_cursor: bool,
+    ) -> Result<(), SessionError> {
         let Some(mut job) = self.last_job.clone() else {
-            return;
+            return Ok(());
         };
 
         // W5.4: refresh path runs after set_extranonce / set_version_mask /
@@ -4556,7 +5781,7 @@ impl StratumV1Client {
                  (expected 1..=max) — skipping the refresh instead of rebuilding \
                  a sentinel-sized job. The previous job remains active."
             );
-            return;
+            return Ok(());
         }
 
         job.extranonce1 = self.extranonce1.clone();
@@ -4568,7 +5793,7 @@ impl StratumV1Client {
             &job.coinbase2,
         ) {
             let _ = self.reject_job(reason);
-            return;
+            return Ok(());
         }
         job.version_mask = self.version_mask;
         // Difficulty applies only to subsequent mining.notify jobs. A parameter
@@ -4578,7 +5803,7 @@ impl StratumV1Client {
             Ok(generation) => generation,
             Err(error) => {
                 error!(%error, reason, "Cannot mint a fresh V1 work generation");
-                return;
+                return Ok(());
             }
         };
         let work_domain = if preserve_cursor {
@@ -4587,11 +5812,11 @@ impl StratumV1Client {
                     reason,
                     "Cannot preserve cursor for a V1 job with no work domain"
                 );
-                return;
+                return Ok(());
             };
             if let Err(error) = domain.rotate_generation_preserving_cursor(work_generation) {
                 error!(%error, reason, "Cannot rotate the V1 work generation");
-                return;
+                return Ok(());
             }
             domain
         } else {
@@ -4600,7 +5825,7 @@ impl StratumV1Client {
             if let Some(active) = self.subscription_work_domain.clone() {
                 if let Err(error) = active.rotate_generation_preserving_cursor(work_generation) {
                     error!(%error, reason, "Cannot revoke the prior V1 work namespace");
-                    return;
+                    return Ok(());
                 }
             }
 
@@ -4608,7 +5833,7 @@ impl StratumV1Client {
             if let Some(domain) = self.work_domains_by_namespace.get(&namespace).cloned() {
                 if let Err(error) = domain.rotate_generation_preserving_cursor(work_generation) {
                     error!(%error, reason, "Cannot resume the retained V1 work namespace");
-                    return;
+                    return Ok(());
                 }
                 domain
             } else {
@@ -4616,7 +5841,7 @@ impl StratumV1Client {
                     Ok(domain) => domain,
                     Err(error) => {
                         error!(%error, reason, "Cannot create a fresh V1 work namespace");
-                        return;
+                        return Ok(());
                     }
                 };
                 self.work_domains_by_namespace
@@ -4628,27 +5853,133 @@ impl StratumV1Client {
         self.subscription_work_domain = Some(Arc::clone(&work_domain));
         job.v1_work_domain = Some(work_domain);
         self.minimum_valid_job_generation = work_generation.job;
+        self.retain_delivered_jobs();
         self.nonce_dedup
             .retain_valid_from(self.session_generation, self.minimum_valid_job_generation);
-        self.last_job = Some(job.clone());
+        self.deliver_pool_job(job.clone()).await?;
+        self.record_delivered_job(&job);
+        self.last_job = Some(job);
+        info!(reason, "Rebuilt current job with updated session parameters");
+        Ok(())
+    }
 
-        if self.job_tx.send(job).await.is_err() {
+    fn retain_delivered_jobs(&mut self) {
+        let session = self.session_generation;
+        let min_job = self.minimum_valid_job_generation;
+        self.delivered_jobs.retain(|rec| {
+            rec.work_generation.session == session && rec.work_generation.job >= min_job
+        });
+    }
+
+    fn record_delivered_job(&mut self, job: &JobTemplate) {
+        self.retain_delivered_jobs();
+        self.delivered_jobs.push_back(DeliveredJobRecord {
+            work_generation: job.work_generation,
+            job_id: job.job_id.clone(),
+            base_version: job.version,
+            version_mask: job.version_mask,
+            version_rolling_negotiated: self.version_rolling_negotiated,
+        });
+    }
+
+    fn validate_and_normalize_submit_version(&self, share: &mut ValidShare) -> bool {
+        let Some(delivered) = self.delivered_jobs.iter().rev().find(|rec| {
+            rec.work_generation == share.work_generation && rec.job_id == share.job_id
+        }) else {
             warn!(
-                reason,
-                "Failed to refresh current job after session parameter change"
+                job_id = %share.job_id,
+                work_generation = ?share.work_generation,
+                "Dropping share for unknown or retired V1 job identity before pool submission"
             );
-        } else {
-            info!(
-                reason,
-                "Rebuilt current job with updated session parameters"
+            return false;
+        };
+
+        if ((share.version ^ delivered.base_version) & !delivered.version_mask) != 0 {
+            warn!(
+                job_id = %share.job_id,
+                work_generation = ?share.work_generation,
+                share_version = %format_args!("{:08x}", share.version),
+                base_version = %format_args!("{:08x}", delivered.base_version),
+                version_mask = %format_args!("{:08x}", delivered.version_mask),
+                "Dropping share whose hashed version modifies bits outside the delivered job mask"
             );
+            return false;
+        }
+
+        if !delivered.version_rolling_negotiated || delivered.version_mask == 0 {
+            let is_latest_job = self.last_job.as_ref().is_some_and(|job| {
+                job.work_generation == delivered.work_generation && job.job_id == delivered.job_id
+            });
+            let exceptional_bits = share.version_bits.as_deref().is_some_and(|bits| {
+                !delivered.version_rolling_negotiated || bits != "00000000"
+            });
+            if exceptional_bits && !is_latest_job {
+                warn!(
+                    job_id = %share.job_id,
+                    "Dropping ambiguous older share version fields without rewriting its header"
+                );
+                return false;
+            }
+            share.version_bits = if delivered.version_rolling_negotiated {
+                Some("00000000".to_string())
+            } else {
+                None
+            };
+            return true;
+        }
+
+        match share.version_bits.as_deref() {
+            Some(raw_bits) => {
+                let Some(wire_bits) = parse_exact_version_bits_hex(raw_bits) else {
+                    warn!(
+                        job_id = %share.job_id,
+                        version_bits = %raw_bits,
+                        "Dropping share with malformed BIP310 version_bits field"
+                    );
+                    return false;
+                };
+                if (wire_bits & !delivered.version_mask) != 0 {
+                    warn!(
+                        job_id = %share.job_id,
+                        version_bits = %raw_bits,
+                        version_mask = %format_args!("{:08x}", delivered.version_mask),
+                        "Dropping share whose version_bits sets bits outside the delivered job mask"
+                    );
+                    return false;
+                }
+                let reconstructed = (delivered.base_version & !delivered.version_mask)
+                    | (wire_bits & delivered.version_mask);
+                if reconstructed != share.version {
+                    warn!(
+                        job_id = %share.job_id,
+                        version_bits = %raw_bits,
+                        share_version = %format_args!("{:08x}", share.version),
+                        reconstructed = %format_args!("{:08x}", reconstructed),
+                        "Dropping share whose pool-reconstructed BIP310 version disagrees with hashed header"
+                    );
+                    return false;
+                }
+                true
+            }
+            None => {
+                if share.version != delivered.base_version {
+                    warn!(
+                        job_id = %share.job_id,
+                        share_version = %format_args!("{:08x}", share.version),
+                        base_version = %format_args!("{:08x}", delivered.base_version),
+                        "Dropping rolled share missing BIP310 version_bits field"
+                    );
+                    return false;
+                }
+                true
+            }
         }
     }
 
-    async fn flush_dispatcher_for_pool_switch(&mut self, is_donation: bool) {
-        let old_phase = if is_donation { "donation" } else { "user" };
-        self.pending_share = None;
+    fn prepare_dispatcher_for_pool_switch(&mut self) {
+        self.retire_held_share("pool_switch");
         self.last_job = None;
+        self.delivered_jobs.clear();
         self.last_stale_jobs_flushed_on_switch = false;
         // D-01: drop per-job nonce-dedup history at the pool boundary. Job IDs
         // are pool-scoped and short job IDs are recycled across pools, so a
@@ -4657,20 +5988,70 @@ impl StratumV1Client {
         // drop it pre-submit. The dedup window only needs to span a single live
         // pool session.
         self.nonce_dedup.reset();
+    }
 
-        if self
-            .job_tx
-            .send(JobTemplate::flush_only(self.current_difficulty))
-            .await
-            .is_err()
-        {
-            warn!(old_phase, "Failed to flush dispatcher before pool switch");
-        } else {
-            self.last_stale_jobs_flushed_on_switch = true;
-            info!(
-                old_phase,
-                "Flushed stale clean jobs and work before pool switch"
-            );
+    async fn flush_dispatcher_for_pool_switch(
+        &mut self,
+        is_donation: bool,
+        run_deadline: Option<Instant>,
+    ) -> Result<(), V1RunEnd> {
+        self.prepare_dispatcher_for_pool_switch();
+        self.pool_switch_flush_pending = true;
+        // End the quota drain on its original absolute deadline. A stalled
+        // live queue enters recovery with no permission to hand over work.
+        let caller_deadline = run_deadline.into_iter().chain(self.quota_rotation_flush_deadline).min();
+        loop {
+            let now = Instant::now();
+            if !self.job_tx.is_closed()
+                && !self.share_rx.is_closed()
+                && caller_deadline.is_some_and(|end| now >= end)
+            {
+                return Err(V1RunEnd::DeadlineElapsed);
+            }
+            let observation = now + DISPATCH_DELIVERY_BUDGET;
+            let deadline = caller_deadline.map_or(observation, |end| end.min(observation));
+            let dispatcher = self.job_tx.clone();
+            let reserve = tokio::time::timeout_at(deadline.into(), dispatcher.reserve_owned());
+            match self.wait_disconnected_phase(reserve, "pool switch").await {
+                PipelinePhase::Ready(Ok(Ok(permit)))
+                    if !self.share_rx.is_closed() && !self.job_tx.is_closed() =>
+                {
+                    if caller_deadline.is_some_and(|end| Instant::now() >= end) {
+                        return Err(V1RunEnd::DeadlineElapsed);
+                    }
+                    permit.send(JobTemplate::flush_only(self.current_difficulty));
+                    self.pool_switch_flush_pending = false;
+                    self.last_stale_jobs_flushed_on_switch = true;
+                    return Ok(());
+                }
+                PipelinePhase::Ready(Err(_)) if !self.job_tx.is_closed() && !self.share_rx.is_closed() => {
+                    if caller_deadline.is_some_and(|end| Instant::now() >= end) {
+                        return Err(V1RunEnd::DeadlineElapsed);
+                    }
+
+                    let status = self.failover_status("dispatcher_stalled", 0, 0);
+                    self.stats.lock().await.failover = status.clone();
+                    let _ = self.status_tx.try_send(StratumStatus::PoolFailoverUpdated(status));
+                    warn!(is_donation, "Waiting for dispatcher capacity before switching pools");
+                }
+                PipelinePhase::Ready(_) if self.job_tx.is_closed() => {
+                    // An issued permit can outlive the producer. Only drain queued
+                    // shares here so terminal cleanup never waits for that permit.
+                    self.share_rx.close();
+                    let mut dropped = 0;
+                    while let Ok(share) = self.share_rx.try_recv() {
+                        dropped += 1;
+                        Self::log_disconnected_share_drop("pool switch", dropped, &share);
+                    }
+                    Self::log_disconnected_share_summary("pool switch", dropped);
+                    self.publish_terminal_pipeline_status("dispatcher_unavailable").await;
+                    return Err(V1RunEnd::PipelineClosed);
+                }
+                PipelinePhase::Ready(_) | PipelinePhase::PipelineStopped => {
+                    self.stop_closed_disconnected_pipeline().await;
+                    return Err(V1RunEnd::PipelineClosed);
+                }
+            }
         }
     }
 
@@ -4770,6 +6151,12 @@ impl StratumV1Client {
         let correlated_meta = matched_submit.as_ref().map(|pending| ShareEventMeta {
             share: pending.share.clone(),
         });
+        // Donation-observability lane: attribute the correlated verdict to
+        // the donation metrics when the submit went to a donation route (the
+        // flag was set at submit time — never re-derived from config here).
+        let matched_donation_route = matched_submit
+            .as_ref()
+            .is_some_and(|pending| pending.donation_route);
 
         // SEC + telemetry integrity: a submit response we cannot correlate to a
         // pending share (its `id` is not in `pending_submits` — a duplicate/late
@@ -4782,7 +6169,7 @@ impl StratumV1Client {
         // rolling-acceptance autotuner step-up gate. We already `warn!`'d above.
         // A genuine session-fatal auth revoke is still honored for reconnect, but
         // no share counter / acceptance tracker / status is touched.
-        if matched_submit.is_none() {
+        let Some(matched_submit) = matched_submit.as_ref() else {
             if let Some(err) = &error {
                 if !err.is_null() {
                     let (code, msg) = parse_error(err);
@@ -4803,7 +6190,8 @@ impl StratumV1Client {
                 }
             }
             return false;
-        }
+        };
+        let pool_target_difficulty = matched_submit.share.pool_target_difficulty;
 
         if let Some(err) = &error {
             if !err.is_null() {
@@ -4860,6 +6248,12 @@ impl StratumV1Client {
                 })
                 .await;
 
+                // Donation-observability lane: publish the refreshed metrics
+                // for a donation-route rejection (bounded delivery).
+                if matched_donation_route {
+                    self.send_donation_metrics_event().await;
+                }
+
                 // W6.3: record the rejection in the rolling 30-min
                 // acceptance tracker BEFORE locking stats so the
                 // dashboard surface (rolling_acceptance_pct on
@@ -4873,6 +6267,23 @@ impl StratumV1Client {
                 stats.shares_unresolved = self.unresolved_share_count();
                 stats.rolling_acceptance_pct = rolling_pct;
                 stats.rolling_acceptance_count = rolling_count;
+                // QUOTA-LIVENESS: rejects are the conversion-ratio
+                // denominator the paired telemetry owes the operator —
+                // recorded for BOTH modes, never a service credit in
+                // either (user-route only, mirroring the accepted credit).
+                if !matched_donation_route {
+                    if let Some(scheduler) = self.quota_scheduler.as_mut() {
+                        scheduler.record_rejected(self.current_pool_index);
+                    }
+                    if let Some(status) = self.quota_telemetry_from_scheduler() {
+                        stats.quota = status;
+                    }
+                }
+                if matched_donation_route {
+                    // Donation-observability lane (merged into the existing
+                    // lock acquisition).
+                    stats.donation_metrics.note_share_rejected();
+                }
                 let total_accepted = stats.shares_accepted;
                 let total_rejected = stats.shares_rejected;
                 drop(stats);
@@ -4914,8 +6325,33 @@ impl StratumV1Client {
             stats.shares_unresolved = self.unresolved_share_count();
             stats.rolling_acceptance_pct = rolling_pct;
             stats.rolling_acceptance_count = rolling_count;
+            if matched_donation_route {
+                // Donation-observability lane (merged into the existing
+                // lock acquisition).
+                stats.donation_metrics.note_share_accepted();
+            }
             let total = stats.shares_accepted;
             drop(stats);
+
+            // H-04 quota pool group (2026-11-04): the quota accounting law
+            // consumes ACCEPTED user-route shares — the current pool index
+            // IS the session's pool (donation sessions never change it and
+            // are excluded by `matched_donation_route`, mirroring the
+            // per-pool latency attribution above). A pool that rejects or
+            // never sees shares accrues service debt instead — that debt
+            // is what drives rotation, failover targets, and recovery.
+            // QUOTA-LIVENESS (round-4): under submitted_work mode this
+            // stays the parallel recorded accounting (never discarded),
+            // and the paired telemetry refreshes beside it.
+            if !matched_donation_route {
+                if let Some(scheduler) = self.quota_scheduler.as_mut() {
+                    scheduler.record_accepted(self.current_pool_index);
+                }
+                if let Some(status) = self.quota_telemetry_from_scheduler() {
+                    let mut stats = self.stats.lock().await;
+                    stats.quota = status;
+                }
+            }
 
             // Log accepted shares at info level every 10th share, debug otherwise
             // This keeps logs readable during steady-state mining while still
@@ -4934,10 +6370,10 @@ impl StratumV1Client {
                     version_bits = correlated_meta.as_ref().and_then(|meta| meta.share.version_bits.as_deref()),
                     version = correlated_meta.as_ref().map(|meta| meta.share.version),
                     total_accepted = total,
-                    difficulty = self.current_difficulty,
+                    difficulty = pool_target_difficulty,
                     latency_ms = latency_ms.unwrap_or(0),
                     "Share ACCEPTED by pool (#{} at pool target difficulty {}{}). Each accepted share earns proportional credit toward block rewards.",
-                    total, self.current_difficulty, latency_str,
+                    total, pool_target_difficulty, latency_str,
                 );
             } else {
                 debug!(
@@ -4951,7 +6387,7 @@ impl StratumV1Client {
                     latency_ms = latency_ms.unwrap_or(0),
                     "Share accepted (#{} at pool target diff {}{})",
                     total,
-                    self.current_difficulty,
+                    pool_target_difficulty,
                     latency_str,
                 );
             }
@@ -4961,11 +6397,16 @@ impl StratumV1Client {
                 .and_then(|meta| meta.share.achieved_difficulty);
             self.send_status(StratumStatus::ShareAccepted {
                 job_id: correlated_job_id,
-                pool_target_difficulty: self.current_difficulty,
+                pool_target_difficulty,
                 achieved_difficulty,
                 meta: correlated_meta,
             })
             .await;
+            // Donation-observability lane: publish the refreshed metrics for
+            // a donation-route acceptance (bounded delivery).
+            if matched_donation_route {
+                self.send_donation_metrics_event().await;
+            }
             self.send_status(StratumStatus::RollingAcceptanceUpdated {
                 pct: rolling_pct,
                 accepted: rolling_count.0,
@@ -4991,6 +6432,13 @@ impl StratumV1Client {
             })
             .await;
 
+            // Donation-observability lane: a bare result=false is still a
+            // rejection — attribute it to the donation metrics when the
+            // submit went to a donation route (bounded delivery).
+            if matched_donation_route {
+                self.send_donation_metrics_event().await;
+            }
+
             // W6.3: bare result=false (no error payload) is still a
             // rejection — record it on the rolling tracker so the
             // step-up gate sees it.
@@ -5003,6 +6451,11 @@ impl StratumV1Client {
             stats.shares_unresolved = self.unresolved_share_count();
             stats.rolling_acceptance_pct = rolling_pct;
             stats.rolling_acceptance_count = rolling_count;
+            if matched_donation_route {
+                // Donation-observability lane (merged into the existing
+                // lock acquisition).
+                stats.donation_metrics.note_share_rejected();
+            }
             drop(stats);
             self.send_status(StratumStatus::RollingAcceptanceUpdated {
                 pct: rolling_pct,
@@ -5133,13 +6586,17 @@ impl StratumV1Client {
             }
         }
         if plan.shutdown_write {
-            if let Err(error) = conn.shutdown_write().await {
-                warn!(
-                    %error,
-                    "Clean-stop write-half shutdown failed; pool may still see a reset"
-                );
-            } else {
-                info!("Clean-stop flushed submits and shut down the Stratum write half");
+            match tokio::time::timeout(CLEAN_STOP_SUBMIT_FLUSH_TIMEOUT, conn.shutdown_write()).await
+            {
+                Ok(Ok(())) => {
+                    info!("Clean-stop flushed submits and shut down the Stratum write half")
+                }
+                Ok(Err(error)) => {
+                    warn!(%error, "Clean-stop write-half shutdown failed; pool may still see a reset")
+                }
+                Err(_) => {
+                    warn!("Clean-stop write-half shutdown timed out; connection will be dropped")
+                }
             }
             // Drain unread pool bytes before Drop. Unread data on the read
             // half turns a TCP FIN into RST, which is the "upgrade OK, pool
@@ -5305,6 +6762,31 @@ pub enum SessionError {
     HighRejectRate,
 }
 
+/// QUOTA-LIVENESS (round-4, 2026-11-05): snapshot → dashboard telemetry.
+/// The three accounting columns travel together by construction — this is
+/// the mandatory paired-telemetry shape under `submitted_work` mode
+/// (accepted / rejected / submitted work side by side, raw counters, no
+/// synthesis).
+fn quota_status_from_snapshot(
+    snapshot: crate::quota_scheduler::QuotaSnapshot,
+) -> QuotaGroupStatus {
+    QuotaGroupStatus {
+        accounting: snapshot.accounting.as_str().to_string(),
+        pools: snapshot
+            .weights
+            .iter()
+            .enumerate()
+            .map(|(index, weight)| QuotaPoolStatus {
+                weight: *weight,
+                accepted_shares: snapshot.accepted_shares[index],
+                rejected_shares: snapshot.rejected_shares[index],
+                submitted_target_work_nanounits: snapshot.submitted_target_work[index],
+                live: snapshot.live[index],
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5321,6 +6803,473 @@ mod tests {
             is_donation,
             active_pool_index: 0,
             sv2_retry_remaining: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn parameter_redispatch_keeps_the_submit_response_deadline() {
+        assert_parameter_redispatch_session(true).await;
+    }
+
+    #[tokio::test]
+    async fn parameter_redispatch_correlates_a_peer_validated_genesis_share() {
+        assert_parameter_redispatch_session(false).await;
+    }
+
+    const GENESIS_SUFFIX: &str = concat!(
+        "1d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72",
+        "206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+        "ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e",
+        "03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4",
+        "c702b6bf11d5fac00000000",
+    );
+
+    fn genesis_fixture_notify() -> Value {
+        let prefix = format!("0100000001{}ffffffff4d04", "00".repeat(32));
+        json!({
+            "id": null,
+            "method": "mining.notify",
+            "params": [
+                "genesis", "00".repeat(32), prefix, GENESIS_SUFFIX, [],
+                "00000001", "1d00ffff", "495fab29", true
+            ],
+        })
+    }
+
+    fn genesis_fixture_share(job: &JobTemplate, worker: &str) -> ValidShare {
+        let work = crate::work::WorkBuilder::new().next_work(job).unwrap();
+        let nonce = 0x7c2b_ac1d;
+        let header = super::super::job::build_block_header(
+            work.version,
+            &work.prev_block_hash,
+            &work.merkle_root,
+            work.ntime,
+            work.nbits,
+            nonce,
+        );
+        assert!(crate::share_pipeline::validate_full_header(
+            &header,
+            &work.share_target,
+        ));
+        ValidShare {
+            work_generation: work.work_generation,
+            pool_target_difficulty: work.pool_target_difficulty,
+            worker_name: worker.into(),
+            job_id: work.job_id,
+            extranonce2: work.extranonce2,
+            ntime: format!("{:08x}", work.ntime),
+            nonce: format!("{nonce:08x}"),
+            version_bits: None,
+            version: work.version,
+            achieved_difficulty: None,
+        }
+    }
+
+    fn assert_genesis_fixture_submission(request: &Value, worker: &str, notify: &Value) {
+        use sha2::{Digest, Sha256};
+
+        assert_eq!(request["method"], "mining.submit");
+        let params = request["params"].as_array().unwrap();
+        assert_eq!(params.len(), 5);
+        assert_eq!(params[0], worker);
+        assert_eq!(params[1], "genesis");
+
+        // The peer verifies the serialized submission against a canonical
+        // block hash using its own coinbase and header reconstruction.
+        let mut coinbase = hex::decode(notify["params"][2].as_str().unwrap()).unwrap();
+        coinbase.extend_from_slice(&[0xff, 0xff]);
+        coinbase.extend(hex::decode(params[2].as_str().unwrap()).unwrap());
+        coinbase.extend(hex::decode(GENESIS_SUFFIX).unwrap());
+        let root = Sha256::digest(Sha256::digest(&coinbase));
+        let mut submitted_header = vec![1, 0, 0, 0];
+        submitted_header.extend_from_slice(&[0; 32]);
+        submitted_header.extend_from_slice(&root);
+        let wire_hex = |field: usize| {
+            u32::from_str_radix(params[field].as_str().unwrap(), 16).unwrap()
+        };
+        submitted_header.extend_from_slice(&wire_hex(3).to_le_bytes());
+        submitted_header.extend_from_slice(&0x1d00_ffff_u32.to_le_bytes());
+        submitted_header.extend_from_slice(&wire_hex(4).to_le_bytes());
+        let mut block_hash = Sha256::digest(Sha256::digest(&submitted_header));
+        block_hash.reverse();
+        assert_eq!(
+            hex::encode(block_hash),
+            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_switch_barrier_stops_when_dispatch_cannot_flush() {
+        replay_pool_switch_after_dispatch_error(false).await;
+    }
+
+    #[tokio::test]
+    async fn pool_switch_barrier_flushes_before_backup_accepts() {
+        replay_pool_switch_after_dispatch_error(true).await;
+    }
+
+    #[tokio::test]
+    async fn pool_switch_barrier_expires_with_a_held_share_reservation() {
+        let (job_tx, mut jobs) = mpsc::channel(1);
+        job_tx.try_send(JobTemplate::flush_only(1.0)).unwrap();
+        let (share_tx, shares) = mpsc::channel(1);
+        let held = share_tx.clone().reserve_owned().await.unwrap();
+        let (status_tx, _statuses) = mpsc::channel(8);
+        let mut client = StratumV1Client::new(test_config(), job_tx, shares, status_tx);
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let flushed = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.flush_dispatcher_for_pool_switch(false, Some(deadline)),
+        )
+        .await
+        .expect("an issued share permit must not hold terminal cleanup");
+        assert_eq!(flushed, Err(V1RunEnd::DeadlineElapsed));
+        assert!(!share_tx.is_closed());
+        assert!(client.pool_switch_flush_pending);
+        assert_ne!(client.stats.lock().await.failover.event, "dispatcher_unavailable");
+        jobs.close();
+        let flushed = tokio::time::timeout(
+            Duration::from_secs(1), client.flush_dispatcher_for_pool_switch(false, None)
+        ).await.expect("a closed dispatcher must not wait for the held share permit");
+        assert_eq!(flushed, Err(V1RunEnd::PipelineClosed));
+        assert!(share_tx.is_closed());
+        assert_eq!(
+            client.stats.lock().await.failover.event,
+            "dispatcher_unavailable"
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn stint_expiry_preserves_live_share_pipeline() {
+        let (jobs, mut dispatcher) = mpsc::channel(1);
+        jobs.try_send(JobTemplate::flush_only(7.0)).unwrap();
+        let (producer, shares) = mpsc::channel(1);
+        let held = producer.clone().reserve_owned().await.unwrap();
+        let (status, _events) = mpsc::channel(16);
+        let mut client = StratumV1Client::new(test_config(), jobs, shares, status);
+        let expiry = Instant::now() + Duration::from_millis(30);
+        let end = tokio::time::timeout(Duration::from_millis(500),
+            client.flush_dispatcher_for_pool_switch(false, Some(expiry))).await;
+        assert_eq!(end.ok(), Some(Err(V1RunEnd::DeadlineElapsed)));
+        assert!(!producer.is_closed());
+
+        let handoff = client.into_parts();
+        tokio::pin!(handoff);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut handoff).await.is_err());
+        assert_eq!(dispatcher.recv().await.unwrap().pool_difficulty, 7.0);
+        let (_config, next_owner, intake, _status) = handoff.await;
+        assert!(dispatcher.recv().await.unwrap().is_flush_only());
+        assert!(!next_owner.is_closed() && !intake.is_closed());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn plain_v1_recovers_after_dispatcher_stall() {
+        let (jobs, mut dispatcher) = mpsc::channel(1);
+        jobs.try_send(JobTemplate::flush_only(7.0)).unwrap();
+        let (producer, shares) = mpsc::channel(1);
+        let (status, mut events) = mpsc::channel(64);
+        let mut config = failover_config();
+        config.donation.enabled = false;
+        let mut client = StratumV1Client::new(config, jobs, shares, status);
+        let (backup, _peer) = tokio::io::duplex(4096);
+        client.test_pool_connections = Some(VecDeque::from([
+            ("pool.example.com".into(), Err(ConnectionError::Timeout)),
+            ("pool.example.com".into(), Err(ConnectionError::Timeout)),
+            ("pool.example.com".into(), Err(ConnectionError::Timeout)),
+            ("pool.example.com".into(), Err(ConnectionError::Timeout)),
+            ("backup.example.com".into(), Ok(backup)),
+        ]));
+        // Wait for the ordinary failover barrier, then release capacity and
+        // observe the queued flush before allowing the new owner to stop.
+        let client = tokio::spawn(client.run());
+        let stalled = tokio::time::timeout(Duration::from_secs(12), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event, StratumStatus::PoolFailoverUpdated(ref state) if state.event == "dispatcher_stalled") {
+                    return true;
+                }
+            }
+            false
+        }).await;
+        assert_eq!(stalled.ok(), Some(true));
+        assert!(!producer.is_closed());
+        assert_eq!(dispatcher.recv().await.unwrap().pool_difficulty, 7.0);
+        let flush = tokio::time::timeout(Duration::from_secs(1), dispatcher.recv()).await.unwrap();
+        assert!(flush.unwrap().is_flush_only());
+        drop(producer);
+        tokio::time::timeout(Duration::from_secs(2), client).await.unwrap().unwrap();
+    }
+
+    async fn fixture_rpc_request(peer: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn fixture_genesis_pool_submit(
+        peer: &mut BufReader<tokio::io::DuplexStream>,
+        jobs: &mut mpsc::Receiver<JobTemplate>,
+        shares: &mpsc::Sender<ValidShare>,
+        worker: &str,
+    ) -> (JobTemplate, u64) {
+        for method in ["mining.subscribe", "mining.authorize"] {
+            let request = fixture_rpc_request(peer).await;
+            assert_eq!(request["method"], method);
+        }
+        let notify = genesis_fixture_notify();
+        let mut initial = response_line(ID_SUBSCRIBE, json!([[], "ffff", 1]));
+        initial.push_str(&response_line(ID_AUTHORIZE, json!(true)));
+        initial.push_str(&format!("{notify}\n"));
+        peer.write_all(initial.as_bytes()).await.unwrap();
+        assert_eq!(
+            fixture_rpc_request(peer).await["method"],
+            "mining.extranonce.subscribe"
+        );
+        let job = jobs.recv().await.unwrap();
+        shares
+            .send(genesis_fixture_share(&job, worker))
+            .await
+            .unwrap();
+        let submit = fixture_rpc_request(peer).await;
+        assert_genesis_fixture_submission(&submit, worker, &notify);
+        (job, submit["id"].as_u64().unwrap())
+    }
+
+    async fn fixture_confirm_share(
+        peer: &mut BufReader<tokio::io::DuplexStream>,
+        statuses: &mut mpsc::Receiver<StratumStatus>,
+        request_id: u64,
+        job: &JobTemplate,
+    ) {
+        let confirmation = response_line(request_id, json!(true));
+        peer.write_all(confirmation.as_bytes()).await.unwrap();
+        while let Some(status) = statuses.recv().await {
+            if let StratumStatus::ShareAccepted { meta, .. } = status {
+                let share = meta.expect("wire-correlated acceptance").share;
+                assert_eq!(share.work_generation, job.work_generation);
+                assert_eq!(share.nonce, "7c2bac1d");
+                return;
+            }
+        }
+        panic!("pool session closed before correlating the accepted share");
+    }
+
+    async fn replay_pool_switch_after_dispatch_error(release_dispatcher: bool) {
+        let mut config = test_config();
+        config.pool1.url = "stratum+tcp://fixture-primary.invalid:3333".into();
+        config.pool1.worker = "primary.worker".into();
+        config.pool2 = Some(PoolConfig {
+            url: "stratum+tcp://fixture-backup.invalid:3333".into(),
+            worker: "backup.worker".into(),
+            ..config.pool1.clone()
+        });
+        config.version_rolling = false;
+        config.suggest_difficulty = None;
+        config.donation.enabled = false;
+        config.v1_policy.submit_response_timeout_secs = 1;
+        let (job_tx, mut jobs) = mpsc::channel(1);
+        let dispatcher = job_tx.clone();
+        let (share_tx, shares) = mpsc::channel(1);
+        let (status_tx, mut statuses) = mpsc::channel(128);
+        let mut client = StratumV1Client::new(config, job_tx, shares, status_tx);
+        let (primary, primary_peer) = tokio::io::duplex(4096);
+        let (blocked, blocked_peer) = tokio::io::duplex(4096);
+        let (backup, backup_peer) = tokio::io::duplex(4096);
+        client.test_pool_connections = Some(VecDeque::from([
+            (
+                "fixture-primary.invalid".into(),
+                Ok(primary),
+            ),
+            ("fixture-primary.invalid".into(), Err(ConnectionError::Timeout)),
+            ("fixture-primary.invalid".into(), Err(ConnectionError::Timeout)),
+            (
+                "fixture-primary.invalid".into(),
+                Ok(blocked),
+            ),
+            (
+                "fixture-backup.invalid".into(),
+                Ok(backup),
+            ),
+        ]));
+
+        let drive_pools = async {
+            let mut primary = BufReader::new(primary_peer);
+            let (first_job, submit_id) =
+                fixture_genesis_pool_submit(&mut primary, &mut jobs, &share_tx, "primary.worker")
+                    .await;
+            fixture_confirm_share(&mut primary, &mut statuses, submit_id, &first_job).await;
+            primary.shutdown().await.unwrap();
+
+            let mut blocked = BufReader::new(blocked_peer);
+            let (old_job, _) =
+                fixture_genesis_pool_submit(&mut blocked, &mut jobs, &share_tx, "primary.worker")
+                    .await;
+            let old_generation = old_job.work_generation;
+            assert_ne!(old_generation, first_job.work_generation);
+            dispatcher.try_send(old_job).unwrap();
+            blocked
+                .write_all(b"{\"id\":null,\"method\":\"mining.set_extranonce\",\"params\":[\"feff\",1]}\n")
+                .await
+                .unwrap();
+            let mut eof = String::new();
+            assert_eq!(blocked.read_line(&mut eof).await.unwrap(), 0);
+
+            let stalled = tokio::time::timeout(DISPATCH_DELIVERY_BUDGET + Duration::from_secs(1), async {
+                while let Some(status) = statuses.recv().await {
+                    if matches!(status, StratumStatus::PoolFailoverUpdated(ref state) if state.event == "dispatcher_stalled") {
+                        return true;
+                    }
+                }
+                false
+            }).await;
+            assert_eq!(stalled.ok(), Some(true), "a full live dispatcher must report its stall");
+            assert!(!share_tx.is_closed());
+            if release_dispatcher {
+                assert_eq!(jobs.recv().await.unwrap().work_generation, old_generation);
+                assert!(jobs.recv().await.unwrap().is_flush_only());
+                let mut backup = BufReader::new(backup_peer);
+                let (new_job, submit_id) =
+                    fixture_genesis_pool_submit(&mut backup, &mut jobs, &share_tx, "backup.worker")
+                        .await;
+                assert_ne!(new_job.work_generation, old_generation);
+                fixture_confirm_share(&mut backup, &mut statuses, submit_id, &new_job).await;
+                drop(share_tx);
+            } else {
+                jobs.close();
+                while let Some(status) = statuses.recv().await {
+                    if let StratumStatus::PoolFailoverUpdated(state) = status {
+                        if state.event == "dispatcher_unavailable" {
+                            assert!(share_tx.is_closed());
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(jobs.try_recv().unwrap().work_generation, old_generation);
+            }
+        };
+
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(16), async {
+            tokio::join!(
+                client.run_loop(None, V1DeadlineMode::AutoSv2Retry),
+                drive_pools,
+            )
+        })
+        .await
+        .expect("outer failover exceeded its deadline while the local dispatcher was full");
+        assert_eq!(outcome, V1RunEnd::PipelineClosed);
+        let stats = client.stats.lock().await;
+        assert_eq!(stats.shares_accepted, if release_dispatcher { 2 } else { 1 });
+        assert_eq!(stats.shares_submitted, if release_dispatcher { 3 } else { 2 });
+        assert_eq!(stats.shares_rejected, 0);
+        assert_eq!(stats.shares_unresolved, 1);
+        assert_eq!(client.current_pool_index, usize::from(release_dispatcher));
+        assert_eq!(client.failover_switch_count, u64::from(release_dispatcher));
+        assert_eq!(client.last_stale_jobs_flushed_on_switch, release_dispatcher);
+        assert_eq!(
+            client.test_pool_connections.as_ref().unwrap().len(),
+            usize::from(!release_dispatcher)
+        );
+    }
+
+    async fn assert_parameter_redispatch_session(hold_dispatcher: bool) {
+        let notify = genesis_fixture_notify();
+        let mut config = test_config();
+        config.version_rolling = false;
+        config.suggest_difficulty = None;
+        config.donation.enabled = false;
+        config.v1_policy.submit_response_timeout_secs = 1;
+        let pool = config.pool1.clone();
+        let (job_tx, mut jobs) = mpsc::channel(1);
+        let dispatcher = job_tx.clone();
+        let (share_tx, shares) = mpsc::channel(1);
+        let (status_tx, mut statuses) = mpsc::channel(32);
+        let mut client = StratumV1Client::new(config, job_tx, shares, status_tx);
+        let (stream, peer) = tokio::io::duplex(4096);
+        let conn = StratumConnection::from_test_stream(stream).unwrap();
+        let drive_peer = async {
+            let (read, mut write) = tokio::io::split(peer);
+            let mut lines = BufReader::new(read).lines();
+            for method in ["mining.subscribe", "mining.authorize"] {
+                let request: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], method);
+            }
+            let mut initial = response_line(ID_SUBSCRIBE, json!([[], "ffff", 1]));
+            initial.push_str(&response_line(ID_AUTHORIZE, json!(true)));
+            initial.push_str(&format!("{notify}\n"));
+            write.write_all(initial.as_bytes()).await.unwrap();
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "mining.extranonce.subscribe");
+
+            let job = jobs.recv().await.unwrap();
+            share_tx.send(genesis_fixture_share(&job, &pool.worker)).await.unwrap();
+
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_genesis_fixture_submission(&request, &pool.worker, &notify);
+
+            dispatcher.try_send(job.clone()).unwrap();
+            let update = json!({
+                "id": null, "method": "mining.set_extranonce", "params": ["feff", 1]
+            });
+            write
+                .write_all(format!("{update}\n").as_bytes())
+                .await
+                .unwrap();
+            if hold_dispatcher {
+                // Keep the pool and full dispatcher open until the client
+                // closes on the dispatcher error bounded by the submit deadline.
+                assert!(lines.next_line().await.unwrap().is_none());
+            } else {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let queued = jobs.recv().await.unwrap();
+                assert_eq!(queued.work_generation, job.work_generation);
+                let rebuilt = jobs.recv().await.unwrap();
+                assert_eq!(rebuilt.extranonce1, [0xfe, 0xff]);
+                assert_ne!(rebuilt.work_generation, job.work_generation);
+                let accepted = response_line(request["id"].as_u64().unwrap(), json!(true));
+                write
+                    .write_all(accepted.as_bytes())
+                    .await
+                    .unwrap();
+                write.shutdown().await.unwrap();
+            }
+            job.work_generation
+        };
+        let (result, submitted_generation) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                client.run_session(conn, &pool, bounded_session_context(false)),
+                drive_peer,
+            )
+        })
+        .await
+        .expect("parameter redispatch defeated the submit-response deadline");
+        let stats = client.stats.lock().await;
+        assert_eq!(stats.shares_submitted, 1);
+        assert_eq!(stats.shares_rejected, 0);
+        if hold_dispatcher {
+            assert!(matches!(result, Err(SessionError::DispatcherUnavailable)));
+            assert_eq!(stats.shares_accepted, 0);
+            assert_eq!(client.unresolved_share_count(), 1);
+            assert_eq!(
+                client.last_job.as_ref().unwrap().work_generation,
+                submitted_generation
+            );
+        } else {
+            assert!(matches!(result, Err(SessionError::Disconnected)));
+            assert_eq!(stats.shares_accepted, 1);
+            assert_eq!(client.unresolved_share_count(), 0);
+            let mut accepted = Vec::new();
+            while let Ok(status) = statuses.try_recv() {
+                if let StratumStatus::ShareAccepted { meta, .. } = status {
+                    accepted.push(meta.unwrap().share);
+                }
+            }
+            assert_eq!(accepted.len(), 1);
+            assert_eq!(accepted[0].work_generation, submitted_generation);
+            assert_eq!(accepted[0].nonce, "7c2bac1d");
         }
     }
 
@@ -5449,6 +7398,7 @@ mod tests {
                 submitted_at,
                 test_share("backpressured", "12345678", None),
                 "worker".into(),
+                false,
             ));
         }
         client.stats.lock().await.shares_submitted = 2;
@@ -5507,6 +7457,7 @@ mod tests {
                 if index == 0 { oldest } else { Instant::now() },
                 test_share("job", "12345678", None),
                 "worker".into(),
+                false,
             ));
         }
         assert_eq!(client.trim_pending_submits(), 2);
@@ -5672,18 +7623,24 @@ mod tests {
                 password: "x".to_string(),
                 sv2_url: None,
                 protocol: None,
+                sv2_mining_dialect: Default::default(),
                 split_bps: None,
+                quota: None,
             },
             pool2: None,
             pool3: None,
             routing_mode: "failover".to_string(),
             split_cycle_duration_s: 1800,
+            quota_rotation_min_interval_secs: 60,
+            quota_dead_retry_secs: 120,
+            quota_accounting: "accepted".to_string(),
             primary_return_stability_secs: 900,
             no_notify_failover_secs: 300,
             reject_rate_failover_pct: 0,
             reject_rate_failover_min_samples: 100,
             smart_failover_enabled: false,
             smart_failover_drive: false,
+            honor_fractional_difficulty: false,
             sv2_max_inbound_frame_bytes: 1_048_576,
             v1_max_inbound_line_bytes: 65_536,
             donation: DonationConfig::default(),
@@ -5691,6 +7648,7 @@ mod tests {
             version_rolling_mask: crate::types::default_version_rolling_mask(),
             suggest_difficulty: None,
             hash_on_disconnect: true,
+            experimental_sv2_ack: false,
             nominal_hashrate_ghs: 13_500.0,
             sv2_extended_channel: false,
             protocol: None,
@@ -5700,6 +7658,7 @@ mod tests {
     fn test_share(job_id: &str, nonce: &str, version_bits: Option<&str>) -> ValidShare {
         ValidShare {
             work_generation: WorkGeneration { session: 1, job: 1 },
+            pool_target_difficulty: 8192.0,
             worker_name: "worker.original".to_string(),
             job_id: job_id.to_string(),
             extranonce2: "abcd1234".to_string(),
@@ -5718,7 +7677,9 @@ mod tests {
             password: "secret".to_string(),
             sv2_url: None,
             protocol: None,
+            sv2_mining_dialect: Default::default(),
             split_bps: None,
+            quota: None,
         }
     }
 
@@ -5787,34 +7748,58 @@ mod tests {
             .finish();
 
         let captured = tracing::subscriber::with_default(subscriber, || {
-            let mut config = test_config();
-            config.donation.enabled = true;
-            config.donation.fallback_enabled = true;
-            config.donation.pool_url =
-                "stratum+tcp://primaryuser:primarysecret@donation.example.com:3333".to_string();
-            config.donation.fallback_pool_url =
-                "stratum+tcp://falluser:fallsecret@fallback.example.com:3333".to_string();
-            config.donation.fallback_worker = "DungeonMaster".to_string();
+            // Determinism note: libtest runs every test of this binary in one
+            // process, in parallel. tracing keeps a PROCESS-GLOBAL `Interest`
+            // cache per callsite; when a sibling test (this lane added more
+            // drivers of `try_switch_to_donation_fallback`) emits this same
+            // warn! callsite first while its thread default is the no-op
+            // fallback dispatcher, the callsite caches `never` for the whole
+            // process and the event below is dropped before reaching our
+            // scoped writer. `with_default` cannot reliably repair that cache
+            // under concurrency (the daemon crate sidesteps the whole class
+            // by probing with `tracing::enabled!`). The formatted-line
+            // assertions therefore run opportunistically — checked whenever
+            // tracing delivered the line — and the credential guarantee is
+            // also enforced deterministically below on the exact value the
+            // warn! site formats (`sanitize_pool_url` on the production
+            // inputs), plus the switch result and metrics mirror are
+            // asserted unconditionally.
+            //
+            // try_switch_to_donation_fallback became async when it gained
+            // the donation-metrics mirror (donation-observability lane);
+            // run it on a private current-thread runtime so the tracing
+            // capture scope still wraps the real warn! site.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let switched = rt.block_on(async {
+                let mut config = test_config();
+                config.donation.enabled = true;
+                config.donation.fallback_enabled = true;
+                config.donation.pool_url =
+                    "stratum+tcp://primaryuser:primarysecret@donation.example.com:3333".to_string();
+                config.donation.fallback_pool_url =
+                    "stratum+tcp://falluser:fallsecret@fallback.example.com:3333".to_string();
+                config.donation.fallback_worker = "DungeonMaster".to_string();
 
-            let (job_tx, _job_rx) = mpsc::channel(4);
-            let (_share_tx, share_rx) = mpsc::channel(4);
-            let (status_tx, _status_rx) = mpsc::channel(4);
-            let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
-            client.donation_pool_index = 0;
+                let (job_tx, _job_rx) = mpsc::channel(4);
+                let (_share_tx, share_rx) = mpsc::channel(4);
+                let (status_tx, _status_rx) = mpsc::channel(4);
+                let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+                client.donation_pool_index = 0;
 
-            // Drives the real `fallback_pool = %sanitize_pool_url(...)` warn! site.
-            assert!(client.try_switch_to_donation_fallback("test_reason"));
+                // Drives the real `fallback_pool = %sanitize_pool_url(...)` warn! site.
+                client.try_switch_to_donation_fallback("test_reason").await
+            });
 
+            // The switch itself is deterministic and must always fire.
+            assert!(switched, "donation fallback switch must engage");
             String::from_utf8(buf.lock().unwrap().clone()).unwrap()
         });
 
-        // Sanity: the warn! line was actually captured and the host is preserved
-        // (a sanitized URL is still useful to the operator).
-        assert!(
-            captured.contains("fallback.example.com"),
-            "expected sanitized fallback host in log output, got: {captured}"
-        );
-        // The load-bearing assertion: NO embedded credential survives.
+        // Whatever tracing DID deliver must never contain a credential —
+        // this negative guarantee holds unconditionally, delivered or not.
         assert!(
             !captured.contains("fallsecret"),
             "raw password leaked into log: {captured}"
@@ -5830,6 +7815,27 @@ mod tests {
         assert!(
             !captured.contains("@fallback.example.com"),
             "user:pass@host credential form leaked into log: {captured}"
+        );
+
+        // When the process-global callsite cache let our scoped subscriber
+        // see the event (the common case), also pin the positive shape: the
+        // sanitized host survives so the line stays operator-useful.
+        if captured.contains("WARN") {
+            assert!(
+                captured.contains("fallback.example.com"),
+                "expected sanitized fallback host in log output, got: {captured}"
+            );
+        }
+
+        // Deterministic core: the warn! site formats `fallback_pool` as
+        // `sanitize_pool_url(&self.config.donation.fallback_pool_url)` — pin
+        // that exact value on the exact production inputs.
+        let sanitized = crate::pool_api::sanitize_pool_url(
+            "stratum+tcp://falluser:fallsecret@fallback.example.com:3333",
+        );
+        assert!(
+            sanitized.contains("fallback.example.com") && !sanitized.contains("falluser") && !sanitized.contains("fallsecret"),
+            "sanitize_pool_url must strip credentials but keep the host on the donation fallback URL, got: {sanitized}"
         );
     }
 
@@ -6100,7 +8106,7 @@ mod tests {
 
         // Now corrupt the size and refresh — must NOT panic/abort.
         client.extranonce2_size = 0;
-        client.refresh_current_job("test-invalid-size", true).await; // returns ()
+        client.refresh_current_job("test-invalid-size", true).await.unwrap();
         assert!(
             job_rx.try_recv().is_err(),
             "invalid-size refresh must skip (no rebuilt job dispatched)"
@@ -6162,6 +8168,68 @@ mod tests {
         );
     }
 
+    ///  difficulty-flag contract, at the client level: a sub-1.0
+    /// `mining.set_difficulty` (stored verbatim in `current_difficulty`)
+    /// stamps the notify-time `share_target` according to
+    /// `[pool].honor_fractional_difficulty` — the shipped default clamps to
+    /// the pdiff-1 target (byte-identical to the pre-flag daemon, the wave-10
+    /// share-plumbing finding), while the opt-in yields the TRUE fractional
+    /// target. The flag never changes `pool_difficulty` reporting (the raw
+    /// pool float stays visible to the operator) nor the > 1.0 paths.
+    #[tokio::test]
+    async fn sub_unit_difficulty_target_follows_honor_fractional_flag() {
+        use crate::work::difficulty_to_target_with_policy;
+
+        fn config_with(flag: bool) -> StratumConfig {
+            let mut config = test_config();
+            config.honor_fractional_difficulty = flag;
+            config
+        }
+
+        async fn notify_target_at(config: StratumConfig, difficulty: f64) -> [u8; 32] {
+            let (job_tx, mut job_rx) = mpsc::channel(4);
+            let (_share_tx, share_rx) = mpsc::channel(1);
+            let (status_tx, _status_rx) = mpsc::channel(4);
+            let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+            client.extranonce1 = vec![0xab; 4];
+            client.extranonce2_size = 4;
+            client.current_difficulty = difficulty;
+            let msg = parse_pool_message(notify_line("flag-job", false).trim())
+                .expect("notify line must parse");
+            client
+                .handle_notify(msg)
+                .await
+                .expect("notify must succeed");
+            let job = job_rx.try_recv().expect("job must dispatch");
+            assert_eq!(job.pool_difficulty, difficulty);
+            job.share_target
+        }
+
+        // Default (flag off): the frozen clamp — 0.5 behaves exactly like 1.0.
+        assert_eq!(
+            notify_target_at(config_with(false), 0.5).await,
+            crate::v1::difficulty::PDIFF1_TARGET,
+            "default config must clamp sub-1.0 difficulty to pdiff-1"
+        );
+
+        // Opt-in (flag on): the TRUE fractional target floor(pdiff_1 / 0.5)
+        // = 2^225 - 2 — wider than pdiff-1 (an easier gate), exactly the
+        // independently computed golden from v1::difficulty's tests.
+        let honoring = notify_target_at(config_with(true), 0.5).await;
+        assert_eq!(honoring, difficulty_to_target_with_policy(0.5, true));
+        assert_ne!(honoring, crate::v1::difficulty::PDIFF1_TARGET);
+        assert!(
+            honoring.as_slice() > crate::v1::difficulty::PDIFF1_TARGET.as_slice(),
+            "honoring sub-1.0 target must be WIDER (easier) than pdiff-1"
+        );
+
+        // The seam: d = 1.0 is identical in both modes.
+        assert_eq!(
+            notify_target_at(config_with(true), 1.0).await,
+            notify_target_at(config_with(false), 1.0).await,
+        );
+    }
+
     #[tokio::test]
     async fn version_mask_refresh_rotates_epoch_without_restarting_extranonce2() {
         use crate::work::WorkBuilder;
@@ -6192,7 +8260,7 @@ mod tests {
 
         client.version_mask = 0x00ff_e000;
         client.current_difficulty = 8192.0;
-        client.refresh_current_job("set_version_mask", true).await;
+        client.refresh_current_job("set_version_mask", true).await.unwrap();
         let refreshed = job_rx.try_recv().expect("mask refresh must dispatch");
 
         assert_ne!(refreshed.work_generation, original.work_generation);
@@ -6265,6 +8333,181 @@ mod tests {
             "01",
             "an identical hash namespace must never restart at zero"
         );
+    }
+
+    #[tokio::test]
+    async fn same_job_id_rebroadcast_continues_work_and_preserves_clean_semantics() {
+        use crate::work::WorkBuilder;
+
+        for clean in [false, true] {
+            let (job_tx, mut job_rx) = mpsc::channel(4);
+            let (_share_tx, share_rx) = mpsc::channel(1);
+            let (status_tx, _status_rx) = mpsc::channel(4);
+            let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+            client.extranonce1 = vec![0xab; 7];
+            client.extranonce2_size = 1;
+
+            let notify = parse_pool_message(notify_line("same-wire-job", true).trim()).unwrap();
+            assert!(client.handle_notify(notify).await.unwrap());
+            let first = job_rx.try_recv().unwrap();
+            let mut builder = WorkBuilder::new();
+            let first_work = builder.next_work(&first).unwrap();
+            let prior_share = ValidShare {
+                work_generation: first.work_generation,
+                pool_target_difficulty: first.pool_difficulty,
+                worker_name: "test.worker".into(),
+                job_id: first.job_id.clone(),
+                extranonce2: first_work.extranonce2.clone(),
+                ntime: format!("{:08x}", first.ntime),
+                nonce: "deadbeef".into(),
+                version_bits: None,
+                version: first.version,
+                achieved_difficulty: None,
+            };
+            assert!(!client
+                .nonce_dedup
+                .try_is_duplicate_share_then_record(&prior_share)
+                .unwrap());
+
+            // A literal rebroadcast retains the pool job ID and every header
+            // field. The server's clean flag still decides old-share validity.
+            let replay = parse_pool_message(notify_line("same-wire-job", clean).trim()).unwrap();
+            assert!(client.handle_notify(replay).await.unwrap());
+            let second = job_rx
+                .try_recv()
+                .expect("same-ID notify must reach dispatcher");
+            assert_eq!(second.job_id, first.job_id);
+            assert_eq!(second.clean_jobs, clean);
+            let next_work = builder
+                .next_work(&second)
+                .expect("rebroadcast must keep work available");
+            assert_eq!(first_work.extranonce2, "00");
+            assert_eq!(next_work.extranonce2, "01");
+            assert_ne!(first_work.midstates, next_work.midstates);
+            assert_eq!(
+                client.minimum_valid_job_generation,
+                if clean {
+                    second.work_generation.job
+                } else {
+                    first.work_generation.job
+                }
+            );
+            assert_eq!(
+                client
+                    .nonce_dedup
+                    .jobs
+                    .iter()
+                    .any(|(generation, _)| *generation == first.work_generation),
+                !clean,
+                "non-clean rebroadcast must retain valid prior submission identities"
+            );
+            assert_eq!(client.stats.lock().await.jobs_received, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_notify_changed_tip_retires_previous_work_without_wire_clean() {
+        use crate::work::WorkBuilder;
+        use crate::work_domain::WorkBuildError;
+
+        let (job_tx, mut job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+        client
+            .parse_subscribe_result(&json!([[], "abababab", 4]))
+            .unwrap();
+
+        let notify = |hash: &str, invalid_coinbase: bool| {
+            let mut wire: Value = serde_json::from_str(&notify_line("pool-wire-id", false)).unwrap();
+            wire["params"][1] = json!(hash.repeat(32));
+            if invalid_coinbase {
+                wire["params"][2] = json!("");
+                wire["params"][3] = json!("");
+            }
+            parse_pool_message(&wire.to_string()).unwrap()
+        };
+
+        assert!(client.handle_notify(notify("ab", false)).await.unwrap());
+        let first = job_rx.try_recv().unwrap();
+        assert!(!first.clean_jobs);
+        let mut builder = WorkBuilder::new();
+        let first_work = builder.next_work(&first).unwrap();
+        let prior_share = ValidShare {
+            work_generation: first.work_generation,
+            pool_target_difficulty: first.pool_difficulty,
+            worker_name: "test.worker".into(),
+            job_id: first.job_id.clone(),
+            extranonce2: first_work.extranonce2.clone(),
+            ntime: format!("{:08x}", first.ntime),
+            nonce: "deadbeef".into(),
+            version_bits: None,
+            version: first.version,
+            achieved_difficulty: None,
+        };
+        assert!(!client
+            .nonce_dedup
+            .try_is_duplicate_share_then_record(&prior_share)
+            .unwrap());
+        let retains_first = |client: &StratumV1Client| {
+            client
+                .nonce_dedup
+                .jobs
+                .iter()
+                .any(|(generation, _)| *generation == first.work_generation)
+        };
+
+        assert!(client.handle_notify(notify("AB", false)).await.unwrap());
+        let same_tip = job_rx.try_recv().unwrap();
+        assert_eq!(same_tip.prev_block_hash, first.prev_block_hash);
+        assert!(!same_tip.clean_jobs);
+        assert_eq!(
+            client.minimum_valid_job_generation,
+            first.work_generation.job
+        );
+        assert!(retains_first(&client));
+
+        assert!(!client.handle_notify(notify("cd", true)).await.unwrap());
+        assert!(job_rx.try_recv().is_err());
+        assert_eq!(
+            client.last_job.as_ref().unwrap().work_generation,
+            same_tip.work_generation
+        );
+        assert_eq!(
+            client.minimum_valid_job_generation,
+            first.work_generation.job
+        );
+        assert!(retains_first(&client));
+
+        assert!(client.handle_notify(notify("cd", false)).await.unwrap());
+        let new_tip = job_rx.try_recv().unwrap();
+        assert_eq!(new_tip.job_id, first.job_id);
+        assert_ne!(new_tip.prev_block_hash, first.prev_block_hash);
+        assert!(new_tip.clean_jobs);
+        assert_eq!(
+            client.minimum_valid_job_generation,
+            new_tip.work_generation.job
+        );
+        assert!(!retains_first(&client));
+        assert!(matches!(
+            builder.next_work(&same_tip),
+            Err(WorkBuildError::SupersededV1WorkGeneration { .. })
+        ));
+        assert_eq!(
+            builder.next_work(&new_tip).unwrap().extranonce2,
+            "01000000"
+        );
+
+        client
+            .parse_subscribe_result(&json!([[], "cdcdcdcd", 4]))
+            .unwrap();
+        assert!(client.handle_notify(notify("ef", false)).await.unwrap());
+        let new_session = job_rx.try_recv().unwrap();
+        assert_ne!(
+            new_session.work_generation.session,
+            new_tip.work_generation.session
+        );
+        assert!(!new_session.clean_jobs);
     }
 
     #[tokio::test]
@@ -6346,7 +8589,7 @@ mod tests {
         assert_eq!(work_a.extranonce2, "00");
 
         client.extranonce1 = vec![0xbb];
-        client.refresh_current_job("set_extranonce B", false).await;
+        client.refresh_current_job("set_extranonce B", false).await.unwrap();
         let job_b = job_rx.try_recv().expect("namespace B job");
         assert!(matches!(
             stale_a_builder.next_work(&job_a),
@@ -6356,7 +8599,7 @@ mod tests {
         assert_eq!(work_b.extranonce2, "00");
 
         client.extranonce1 = vec![0xaa];
-        client.refresh_current_job("set_extranonce A", false).await;
+        client.refresh_current_job("set_extranonce A", false).await.unwrap();
         let replayed_job_a = job_rx.try_recv().expect("resumed namespace A job");
         let replayed_work_a = WorkBuilder::new()
             .next_work(&replayed_job_a)
@@ -6392,6 +8635,217 @@ mod tests {
 
     fn notify_line(job_id: &str, clean_jobs: bool) -> String {
         notify_line_with_ntime(job_id, "66112233", clean_jobs)
+    }
+
+    #[tokio::test]
+    async fn v1_difficulty_starts_fresh_on_every_pool_connection() {
+        let mut config = test_config();
+        config.version_rolling = false;
+        config.suggest_difficulty = None;
+        config.donation.enabled = false;
+        let (job_tx, mut jobs) = mpsc::channel(8);
+        let (_share_tx, share_rx) = mpsc::channel(8);
+        let (status_tx, mut statuses) = mpsc::channel(64);
+        let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+
+        for (pool_number, difficulty, eager, expected) in [
+            (1, Some(32_768.0), false, 32_768.0),
+            (2, None, true, 1.0),
+            (3, Some(65_536.0), true, 65_536.0),
+            (4, None, false, 1.0),
+        ] {
+            let job_id = format!("pool-{pool_number}-first-job");
+            let pool = PoolConfig {
+                url: format!("stratum+tcp://pool-{pool_number}.invalid:3333"),
+                ..client.config.pool1.clone()
+            };
+            let (stream, peer) = tokio::io::duplex(4096);
+            let conn = StratumConnection::from_test_stream(stream).unwrap();
+            let drive_peer = async {
+                let (read, mut write) = tokio::io::split(peer);
+                let mut lines = BufReader::new(read).lines();
+                for method in ["mining.subscribe", "mining.authorize"] {
+                    let request: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(request["method"], method);
+                }
+                let mut handshake = response_line(
+                    ID_SUBSCRIBE,
+                    json!([[], format!("{pool_number:08x}"), 4]),
+                );
+                if let Some(difficulty) = difficulty {
+                    handshake.push_str(&format!(
+                        "{}\n",
+                        json!({"id": null, "method": "mining.set_difficulty", "params": [difficulty]})
+                    ));
+                }
+                let notify = notify_line(&job_id, true);
+                if eager {
+                    handshake.push_str(&notify);
+                }
+                handshake.push_str(&response_line(ID_AUTHORIZE, json!(true)));
+                write.write_all(handshake.as_bytes()).await.unwrap();
+                let extension: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(extension["method"], "mining.extranonce.subscribe");
+                if !eager {
+                    write.write_all(notify.as_bytes()).await.unwrap();
+                }
+                write.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    client.run_session(conn, &pool, bounded_session_context(false)),
+                    drive_peer,
+                )
+            })
+            .await
+            .expect("both ends of the in-memory pool session finish");
+            assert!(matches!(result, Err(SessionError::Disconnected)));
+            let job = jobs.try_recv().expect("the first job reaches the dispatcher");
+            assert_eq!(job.job_id, job_id);
+            assert_eq!(job.pool_difficulty, expected, "{job_id}");
+            assert_eq!(job.share_target, crate::work::difficulty_to_target(expected));
+            assert_eq!(client.stats.lock().await.current_difficulty, expected);
+            let mut reported = Vec::new();
+            while let Ok(status) = statuses.try_recv() {
+                if let StratumStatus::DifficultyChanged(difficulty) = status {
+                    reported.push(difficulty);
+                }
+            }
+            assert_eq!(reported, [expected], "{job_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn eager_handshake_keeps_newest_valid_job_and_its_notify_difficulty() {
+        let mut malformed: Value = serde_json::from_str(&notify_line("malformed", true)).unwrap();
+        malformed["params"][5] = json!("900000000");
+        let malformed = format!("{malformed}\n");
+        for (announced_difficulty, later, authorized, expected) in [
+            (true, None, true, Some(("before-subscribe", 4.0))),
+            (
+                true,
+                Some(notify_line("after-subscribe", true)),
+                true,
+                Some(("after-subscribe", 32.0)),
+            ),
+            (
+                true,
+                Some(malformed.clone()),
+                true,
+                Some(("before-subscribe", 4.0)),
+            ),
+            (true, Some(malformed), false, None),
+            (true, Some(notify_line("valid-but-denied", true)), false, None),
+            (false, None, true, Some(("before-subscribe", 32.0))),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = test_config();
+            config.pool1.url = format!("stratum+tcp://{}", listener.local_addr().unwrap());
+            config.version_rolling = false;
+            config.donation.enabled = false;
+            let (handshake_done, observed_handshake) = tokio::sync::oneshot::channel();
+            let (authorize_now, allow_authorize) = tokio::sync::oneshot::channel();
+            let pool = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let subscribe: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let authorize: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(subscribe["method"], "mining.subscribe");
+                assert_eq!(authorize["method"], "mining.authorize");
+
+                let initial_difficulty = if announced_difficulty {
+                    "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[4]}\n"
+                } else {
+                    ""
+                };
+                let handshake = [
+                    initial_difficulty.into(),
+                    notify_line("before-subscribe", true),
+                    "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[32]}\n".into(),
+                    response_line(ID_SUBSCRIBE, json!([[], "deadbeef", 4])),
+                    later.unwrap_or_default(),
+                    "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[32]}\n".into(),
+                ];
+                writer
+                    .write_all(handshake.concat().as_bytes())
+                    .await
+                    .unwrap();
+                allow_authorize.await.unwrap();
+                writer
+                    .write_all(response_line(ID_AUTHORIZE, Value::Bool(authorized)).as_bytes())
+                    .await
+                    .unwrap();
+                if authorized {
+                    let request: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(request["method"], "mining.extranonce.subscribe");
+                    handshake_done.send(()).unwrap();
+                    while lines.next_line().await.unwrap().is_some() {}
+                } else {
+                    assert!(lines.next_line().await.unwrap().is_none());
+                    handshake_done.send(()).unwrap();
+                }
+            });
+
+            let (job_tx, mut job_rx) = mpsc::channel(8);
+            let (share_tx, share_rx) = mpsc::channel(8);
+            let (status_tx, mut status_rx) = mpsc::channel(32);
+            let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+            client.current_difficulty = 65_536.0;
+            let client = tokio::spawn(client.run());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut markers = 0;
+                while markers < 2 {
+                    match status_rx.recv().await.unwrap() {
+                        StratumStatus::DifficultyChanged(32.0) => markers += 1,
+                        StratumStatus::StateChanged(StratumState::Mining) => {
+                            panic!("Mining before authorization");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("observe the difficulty marker after eager work");
+            assert!(job_rx.try_recv().is_err(), "work before authorization");
+            authorize_now.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), observed_handshake)
+                .await
+                .expect("observe the completed or refused handshake")
+                .unwrap();
+
+            if let Some((job_id, difficulty)) = expected {
+                let job = job_rx.try_recv().expect("expected one admitted job");
+                assert_eq!(job.job_id, job_id);
+                assert_eq!(job.pool_difficulty, difficulty);
+                assert_eq!(
+                    job.share_target,
+                    crate::work::difficulty_to_target(difficulty)
+                );
+                assert!(job.clean_jobs);
+            } else {
+                while let Ok(status) = status_rx.try_recv() {
+                    assert!(!matches!(
+                        status,
+                        StratumStatus::StateChanged(StratumState::Mining)
+                    ));
+                }
+            }
+            assert!(job_rx.try_recv().is_err(), "unexpected additional job");
+
+            drop(share_tx);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                client.await.unwrap();
+                pool.await.unwrap();
+            })
+            .await
+            .expect("client and pool stop when the share pipeline closes");
+        }
     }
 
     fn notify_line_with_ntime(job_id: &str, ntime: &str, clean_jobs: bool) -> String {
@@ -8628,6 +11082,7 @@ mod tests {
                 for n in 1u32..=6 {
                     let share = ValidShare {
                         work_generation: job.work_generation,
+                        pool_target_difficulty: job.pool_difficulty,
                         worker_name: "user.original".to_string(),
                         job_id: job.job_id.clone(),
                         extranonce2: "00000000".to_string(),
@@ -8683,7 +11138,7 @@ mod tests {
             .any(|request| request.contains("user.backup")));
     }
 
-    /// Two-endpoint e2e (WIN vs bosminer/LuxOS `smart_switch`): with the
+    /// Two-endpoint end-to-end check: with the
     /// drive-armed proactive path ON, a client that failed over to a healthy
     /// backup must AUTOMATICALLY return to the primary once it recovers — without
     /// waiting for the backup to fault — bounded by the anti-flap cool-down.
@@ -8985,15 +11440,15 @@ mod tests {
         assert_eq!(primary.url, "stratum+tcp://pool.d-central.tech:3333");
         assert_eq!(primary.worker, "DungeonMaster");
 
-        assert!(client.try_switch_to_donation_fallback("unit_test"));
+        assert!(client.try_switch_to_donation_fallback("unit_test").await);
         let fallback = client.donation_pool_config(client.donation_pool_index);
         assert_eq!(client.donation_pool_index, 1);
         assert_eq!(fallback.url, "stratum+tcp://stratum.braiins.com:3333");
         assert_eq!(fallback.worker, "DungeonMaster");
         assert_eq!(client.pool_count(), 1);
-        assert!(!client.try_switch_to_donation_fallback("unit_test"));
+        assert!(!client.try_switch_to_donation_fallback("unit_test").await);
 
-        client.resume_user_pool_after_donation_failure();
+        client.resume_user_pool_after_donation_failure().await;
         assert_eq!(client.donation_pool_index, 0);
     }
 
@@ -9042,7 +11497,7 @@ mod tests {
         }
 
         // Donation window after fallback: visible Braiins worker surfaces.
-        assert!(client.try_switch_to_donation_fallback("unit_test"));
+        assert!(client.try_switch_to_donation_fallback("unit_test").await);
         client.refresh_donation_stats().await;
         {
             let stats = client.stats.lock().await;
@@ -9070,8 +11525,234 @@ mod tests {
         let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
 
         assert_eq!(client.donation_pool_count(), 1);
-        assert!(!client.try_switch_to_donation_fallback("unit_test"));
+        assert!(!client.try_switch_to_donation_fallback("unit_test").await);
         assert_eq!(client.donation_pool_index, 0);
+    }
+
+    // -------------------------------------------------------------------
+    // Donation-observability lane (wave 11): the metrics mirror must track
+    // the ACTUAL transitions the client performs. These tests drive the
+    // real helpers on a real client instance — no mocks and no clock
+    // manipulation needed because every helper is invoked exactly where the
+    // production transition happens.
+    // -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn donation_metrics_seed_reflects_config_and_initial_phase() {
+        // Enabled config → phase starts `user`; disabled config → `disabled`.
+        let (job_tx, _job_rx) = mpsc::channel(1);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, _status_rx) = mpsc::channel(1);
+        let mut config = test_config();
+        config.donation.enabled = true;
+        config.donation.percent = 2.0;
+        let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        {
+            let stats = client.stats.lock().await;
+            let m = &stats.donation_metrics;
+            assert!(m.enabled);
+            assert!((m.percent - 2.0).abs() < f32::EPSILON);
+            assert_eq!(m.cycle_duration_s, 3600);
+            assert_eq!(m.phase, "user");
+            assert_eq!(m.telemetry_source, "stratum_v1_client");
+            assert_eq!(m.windows, 0);
+            assert_eq!(m.transitions_total, 0);
+        }
+
+        let (job_tx, _job_rx) = mpsc::channel(1);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, _status_rx) = mpsc::channel(1);
+        let disabled_client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+        {
+            let stats = disabled_client.stats.lock().await;
+            assert!(!stats.donation_metrics.enabled);
+            assert_eq!(stats.donation_metrics.phase, "disabled");
+        }
+    }
+
+    #[tokio::test]
+    async fn donation_metrics_full_cycle_counts_window_and_syncs_time() {
+        // One planned User->Donation->User cycle must record: 1 window, one
+        // switch in each direction, the donated nominal window credited to
+        // BOTH stats.donation_time_s (the never-before-synced V1 gap) and
+        // the metrics snapshot, with the pinned reason vocabulary.
+        let (job_tx, _job_rx) = mpsc::channel(1);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, _status_rx) = mpsc::channel(1);
+        let mut config = test_config();
+        config.donation.enabled = true;
+        config.donation.percent = 2.0;
+        let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        let nominal_window_s = client.donation_donation_duration.as_secs();
+        assert!(nominal_window_s > 0, "2% of a 3600s cycle is 72s");
+
+        // Enter the window (production DonationSwitch arm semantics).
+        client.donation_phase = DonationPhase::Donation;
+        client.note_donation_phase_switch(false).await;
+        {
+            let stats = client.stats.lock().await;
+            let m = &stats.donation_metrics;
+            assert_eq!(m.phase, "donation");
+            assert_eq!(m.windows, 1);
+            assert_eq!(m.user_to_donation_switches, 1);
+            assert_eq!(m.donation_to_user_switches, 0);
+            assert_eq!(m.last_transition_reason.as_deref(), Some("cycle_boundary"));
+        }
+
+        // Leave the window (planned exit credits the nominal window).
+        client.donation_phase = DonationPhase::User;
+        client.note_donation_phase_switch(true).await;
+        {
+            let stats = client.stats.lock().await;
+            let m = &stats.donation_metrics;
+            assert_eq!(m.phase, "user");
+            assert_eq!(m.windows, 1);
+            assert_eq!(m.donation_to_user_switches, 1);
+            assert_eq!(m.transitions_total, 2);
+            assert_eq!(m.last_transition_reason.as_deref(), Some("cycle_complete"));
+            assert_eq!(m.last_transition_from.as_deref(), Some("donation"));
+            assert_eq!(m.donated_time_s, nominal_window_s);
+            // The V1 gap fix: stats.donation_time_s now mirrors the credit.
+            assert_eq!(stats.donation_time_s, nominal_window_s);
+        }
+    }
+
+    #[tokio::test]
+    async fn donation_metrics_fallback_counter_and_reason_recorded() {
+        let (job_tx, _job_rx) = mpsc::channel(1);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, _status_rx) = mpsc::channel(1);
+        let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+
+        assert!(
+            client
+                .try_switch_to_donation_fallback("donation_connect_error")
+                .await
+        );
+        {
+            let stats = client.stats.lock().await;
+            let m = &stats.donation_metrics;
+            assert_eq!(m.fallback_switches, 1);
+            assert!(m.on_fallback);
+            assert_eq!(
+                m.last_fallback_reason.as_deref(),
+                Some("donation_connect_error")
+            );
+        }
+
+        // Resume clears the active-fallback flag but keeps the history.
+        client.donation_phase = DonationPhase::Donation;
+        client.resume_user_pool_after_donation_failure().await;
+        {
+            let stats = client.stats.lock().await;
+            let m = &stats.donation_metrics;
+            assert!(!m.on_fallback);
+            assert_eq!(m.fallback_switches, 1);
+            assert_eq!(m.phase, "user");
+            assert_eq!(
+                m.last_transition_reason.as_deref(),
+                Some("resume_after_donation_failure")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn donation_metrics_share_verdicts_attributed_by_submit_route() {
+        // A donation-route submit that is ACCEPTED must bump the donation
+        // accepted counter; a user-route accept must not. The flag is set at
+        // submit time (`PendingSubmitResponse::new(..., donation_route)`) —
+        // exactly what the production submit site passes as `is_donation`.
+        let (job_tx, _job_rx) = mpsc::channel(1);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, _status_rx) = mpsc::channel(1);
+        let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+
+        client.pending_submits.push(PendingSubmitResponse::new(
+            501,
+            Instant::now(),
+            test_share("job-don", "00000001", None),
+            "DungeonMaster".into(),
+            true,
+        ));
+        client.pending_submits.push(PendingSubmitResponse::new(
+            502,
+            Instant::now(),
+            test_share("job-user", "00000002", None),
+            "user.worker".into(),
+            false,
+        ));
+
+        assert!(
+            !client
+                .handle_submit_response(501, Some(json!(true)), None)
+                .await
+        );
+        assert!(
+            !client
+                .handle_submit_response(502, Some(json!(true)), None)
+                .await
+        );
+        {
+            let stats = client.stats.lock().await;
+            let m = &stats.donation_metrics;
+            assert_eq!(
+                m.shares_accepted, 1,
+                "only the donation-route accept counts"
+            );
+            assert_eq!(m.shares_rejected, 0);
+            assert_eq!(stats.shares_accepted, 2, "global accounting unchanged");
+        }
+
+        // A donation-route reject bumps the rejected counter.
+        client.pending_submits.push(PendingSubmitResponse::new(
+            503,
+            Instant::now(),
+            test_share("job-don2", "00000003", None),
+            "DungeonMaster".into(),
+            true,
+        ));
+        assert!(
+            !client
+                .handle_submit_response(503, None, Some(json!([21, "job not found"])))
+                .await
+        );
+        {
+            let stats = client.stats.lock().await;
+            let m = &stats.donation_metrics;
+            assert_eq!(m.shares_accepted, 1);
+            assert_eq!(m.shares_rejected, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn donation_metrics_event_carries_snapshot_on_transition() {
+        // The status bus must receive DonationMetricsUpdated carrying the
+        // refreshed snapshot (this is what the daemon mirrors into the API).
+        let (job_tx, _job_rx) = mpsc::channel(1);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, mut status_rx) = mpsc::channel(8);
+        let mut config = test_config();
+        config.donation.enabled = true;
+        config.donation.percent = 1.0;
+        let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+
+        client.donation_phase = DonationPhase::Donation;
+        client.note_donation_phase_switch(false).await;
+
+        let mut saw_metrics_event = false;
+        while let Ok(status) = status_rx.try_recv() {
+            if let StratumStatus::DonationMetricsUpdated(snapshot) = status {
+                saw_metrics_event = true;
+                assert_eq!(snapshot.phase, "donation");
+                assert_eq!(snapshot.windows, 1);
+                assert!(snapshot.enabled);
+                assert!((snapshot.percent - 1.0).abs() < f32::EPSILON);
+            }
+        }
+        assert!(
+            saw_metrics_event,
+            "note_donation_phase_switch must publish DonationMetricsUpdated"
+        );
     }
 
     #[tokio::test]
@@ -9094,6 +11775,7 @@ mod tests {
             Instant::now() - Duration::from_millis(20),
             test_share("job-unresolved", "0000000a", None),
             "user.worker".to_string(),
+            false,
         ));
 
         let status = client.failover_status("pool_switch", 3, 1_500);
@@ -9167,6 +11849,7 @@ mod tests {
             Instant::now(),
             test_share("job-correlated", "0000000b", None),
             "user.worker".to_string(),
+            false,
         ));
         client
             .handle_submit_response(42, Some(serde_json::Value::Bool(true)), None)
@@ -9295,12 +11978,14 @@ mod tests {
             Instant::now() - Duration::from_millis(12),
             test_share("job-e", "00000005", None),
             "user.worker".to_string(),
+            false,
         ));
         client.pending_submits.push(PendingSubmitResponse::new(
             72,
             Instant::now() - Duration::from_millis(7),
             test_share("job-f", "00000006", Some("0000d000")),
             "user.worker".to_string(),
+            false,
         ));
 
         assert_eq!(client.clear_orphaned_pending_submits("unit_test"), 2);
@@ -9321,6 +12006,7 @@ mod tests {
                 Instant::now() - Duration::from_millis(id as u64),
                 test_share("job-cap", &format!("{id:08x}"), None),
                 "user.worker".to_string(),
+                false,
             ));
         }
 
@@ -9332,6 +12018,135 @@ mod tests {
         assert_eq!(status.shares_unresolved, (MAX_PENDING_SUBMITS + 2) as u64);
         assert_eq!(status.pending_submit_dropped, 2);
         assert_eq!(client.pending_submits[0].request_id, 102);
+    }
+
+    #[tokio::test]
+    async fn disconnected_stop_distinguishes_unsent_from_unknown_write() {
+        for (transmission, unresolved) in [
+            (PendingShareTransmission::KnownUnsent, 0),
+            (PendingShareTransmission::WriteOutcomeUnknown, 1),
+        ] {
+            let (job_tx, _job_rx) = mpsc::channel(8);
+            let (share_tx, share_rx) = mpsc::channel(8);
+            let (status_tx, _status_rx) = mpsc::channel(32);
+            let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+            let share = test_share("held-candidate", "12345678", None);
+            match transmission {
+                PendingShareTransmission::KnownUnsent => {
+                    client.pending_share = Some(PendingSubmit {
+                        share,
+                        transmission,
+                    });
+                }
+                PendingShareTransmission::WriteOutcomeUnknown => client.retain_failed_submit(share),
+            }
+            drop(share_tx);
+
+            // This is the actual new pre-connect stop, not a submitted-share
+            // verdict simulation. The socket-error constructor is separately
+            // required to tag its held candidate WriteOutcomeUnknown.
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                client.run_loop(None, V1DeadlineMode::AutoSv2Retry),
+            )
+            .await
+            .expect("closed pipeline must return without attempting a connection");
+            assert!(client.pending_share.is_none());
+            assert_eq!(client.unresolved_share_count(), unresolved);
+            assert_eq!(client.retire_held_share("test-idempotence"), None);
+            let stats = client.stats.lock().await;
+            assert_eq!(stats.shares_unresolved, unresolved);
+            assert_eq!(stats.shares_submitted, 0);
+            assert_eq!(stats.shares_accepted, 0);
+            assert_eq!(stats.shares_rejected, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_stop_retains_prior_correlation_and_unknown_exactly_once() {
+        let (job_tx, _job_rx) = mpsc::channel(8);
+        let (share_tx, share_rx) = mpsc::channel(8);
+        let (status_tx, _status_rx) = mpsc::channel(32);
+        let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+        client.pending_submits.push(PendingSubmitResponse::new(
+            101,
+            Instant::now(),
+            test_share("previous-written", "12345678", None),
+            "user.worker".to_string(),
+            false,
+        ));
+        client.stats.lock().await.shares_submitted = 1;
+        client.retain_failed_submit(test_share("write-failed-candidate", "87654321", None));
+        // Model the ended-session correlation state. This is an accounting
+        // regression, not evidence of an actual or partially written socket.
+        assert_eq!(
+            client.clear_orphaned_pending_submits("test-ended-session"),
+            1
+        );
+        share_tx
+            .send(test_share("buffered-unsent-1", "11111111", None))
+            .await
+            .unwrap();
+        share_tx
+            .send(test_share("buffered-unsent-2", "22222222", None))
+            .await
+            .unwrap();
+        drop(share_tx);
+        assert!(client.share_rx.is_closed() && !client.share_rx.is_empty());
+        assert!(client.stop_closed_disconnected_pipeline().await);
+        assert!(client.share_rx.is_empty());
+        assert!(client.stop_closed_disconnected_pipeline().await);
+        assert!(client.pending_submits.is_empty() && client.pending_share.is_none());
+        assert_eq!(client.unresolved_share_count(), 2);
+        let stats = client.stats.lock().await;
+        assert_eq!(stats.shares_submitted, 1);
+        assert_eq!(stats.shares_unresolved, 2);
+        assert_eq!((stats.shares_accepted, stats.shares_rejected), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn disconnected_stop_retains_failed_attempt_across_switch_and_closed_backlog() {
+        let (job_tx, _job_rx) = mpsc::channel(8);
+        let (share_tx, share_rx) = mpsc::channel(8);
+        let (status_tx, mut status_rx) = mpsc::channel(32);
+        let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+        client.retain_failed_submit(test_share("failed-attempt", "87654321", None));
+        assert_eq!(client.unresolved_share_count(), 1);
+        share_tx
+            .send(test_share("unsent", "11111111", None))
+            .await
+            .unwrap();
+        drop(share_tx);
+        // This is the actual switch-disposal path reached after a ready
+        // connect error or a closure race; not an assertion about socket I/O.
+        assert_eq!(client.flush_dispatcher_for_pool_switch(false, None).await, Err(V1RunEnd::PipelineClosed));
+        assert!(client.pending_share.is_none());
+        assert_eq!(client.unresolved_share_count(), 1);
+        assert!(client.stop_closed_disconnected_pipeline().await);
+        let stats = client.stats.lock().await;
+        assert_eq!(
+            (
+                stats.shares_submitted,
+                stats.shares_accepted,
+                stats.shares_rejected,
+                stats.shares_unresolved
+            ),
+            (0, 0, 0, 1)
+        );
+        assert_eq!(stats.failover.event, "pipeline_stopped");
+        assert_eq!(stats.failover.shares_unresolved, 1);
+        assert!(!stats.failover.pending_share_preserved);
+        drop(stats);
+        let mut terminal = None;
+        while let Ok(status) = status_rx.try_recv() {
+            if let StratumStatus::PoolFailoverUpdated(value) = status {
+                terminal = Some(value);
+            }
+        }
+        let terminal = terminal.expect("live consumer must receive final accounting snapshot");
+        assert_eq!(terminal.event, "pipeline_stopped");
+        assert_eq!(terminal.shares_unresolved, 1);
+        assert!(!terminal.pending_share_preserved);
     }
 
     #[test]
@@ -9409,6 +12224,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pool_target_provenance_survives_recycled_jobs_and_reordered_acks() {
+        use crate::work::WorkBuilder;
+        let (job_tx, mut job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, mut status_rx) = mpsc::channel(16);
+        let mut client = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+        client.extranonce1 = vec![0xab; 4];
+        client.extranonce2_size = 4;
+        let mut builder = WorkBuilder::new();
+        client.current_difficulty = 64.0;
+        assert!(client
+            .handle_notify(
+                parse_pool_message(notify_line("recycled-wire-id", false).trim()).unwrap()
+            )
+            .await
+            .unwrap());
+        let old_job = job_rx.try_recv().unwrap();
+        let old_work = builder.next_work(&old_job).unwrap();
+        client.current_difficulty = 1024.0;
+        assert!(client
+            .handle_notify(
+                parse_pool_message(notify_line("recycled-wire-id", false).trim()).unwrap()
+            )
+            .await
+            .unwrap());
+        let new_job = job_rx.try_recv().unwrap();
+        let new_work = builder.next_work(&new_job).unwrap();
+        assert_ne!(old_work.work_generation, new_work.work_generation);
+        assert_eq!(old_work.job_id, new_work.job_id);
+        assert_eq!(old_work.pool_target_difficulty, 64.0);
+        assert_eq!(new_work.pool_target_difficulty, 1024.0);
+        assert!(old_work.work_generation.job >= client.minimum_valid_job_generation);
+        // Both submits arrive after the non-clean update; the old hardware work survives.
+        for (id, work, achieved) in [(501u64, &old_work, 256.0), (502, &new_work, 4096.0)] {
+            let share = ValidShare {
+                pool_target_difficulty: work.pool_target_difficulty,
+                work_generation: work.work_generation,
+                worker_name: "worker".into(),
+                job_id: work.job_id.clone(),
+                extranonce2: work.extranonce2.clone(),
+                ntime: format!("{:08x}", work.ntime),
+                nonce: format!("{id:08x}"),
+                version_bits: None,
+                version: work.version,
+                achieved_difficulty: Some(achieved),
+            };
+            client.pending_submits.push(PendingSubmitResponse::new(
+                id,
+                Instant::now(),
+                share,
+                "worker".into(),
+                false,
+            ));
+        }
+        client.current_difficulty = 8192.0;
+        assert!(
+            !client
+                .handle_submit_response(502, Some(json!(true)), None)
+                .await
+        );
+        assert!(
+            !client
+                .handle_submit_response(501, Some(json!(true)), None)
+                .await
+        );
+        let mut accepts = Vec::new();
+        while let Ok(event) = status_rx.try_recv() {
+            if let StratumStatus::ShareAccepted {
+                pool_target_difficulty,
+                achieved_difficulty,
+                meta,
+                ..
+            } = event
+            {
+                let share = meta.unwrap().share;
+                assert_eq!(pool_target_difficulty, share.pool_target_difficulty);
+                accepts.push((
+                    share.work_generation,
+                    pool_target_difficulty,
+                    achieved_difficulty,
+                ));
+            }
+        }
+        assert_eq!(
+            accepts,
+            vec![
+                (new_work.work_generation, 1024.0, Some(4096.0)),
+                (old_work.work_generation, 64.0, Some(256.0)),
+            ]
+        );
+        assert!(client.pending_submits.is_empty());
+        let stats = client.stats.lock().await;
+        assert_eq!(stats.shares_accepted, 2);
+        assert_eq!(stats.shares_rejected, 0);
+        assert_eq!(stats.rolling_acceptance_count, (2, 2));
+    }
+
+    #[tokio::test]
+    async fn pool_target_provenance_preserves_raw_target_despite_hash_clamping() {
+        use crate::work::{difficulty_to_target, WorkBuilder};
+        let (job_tx, mut job_rx) = mpsc::channel(2);
+        let (_share_tx, share_rx) = mpsc::channel(1);
+        let (status_tx, mut status_rx) = mpsc::channel(8);
+        let mut config = test_config();
+        config.honor_fractional_difficulty = false;
+        let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        client.extranonce1 = vec![0xab; 4];
+        client.extranonce2_size = 4;
+        client.current_difficulty = 0.25;
+        assert!(client
+            .handle_notify(
+                parse_pool_message(notify_line("fractional-credit", false).trim()).unwrap()
+            )
+            .await
+            .unwrap());
+        let job = job_rx.try_recv().unwrap();
+        let work = WorkBuilder::new().next_work(&job).unwrap();
+        assert_eq!(work.share_target, difficulty_to_target(1.0));
+        assert_eq!(work.pool_target_difficulty, 0.25);
+        let share = ValidShare {
+            pool_target_difficulty: work.pool_target_difficulty,
+            work_generation: work.work_generation,
+            worker_name: "worker".into(),
+            job_id: work.job_id,
+            extranonce2: work.extranonce2,
+            ntime: format!("{:08x}", work.ntime),
+            nonce: "12345678".into(),
+            version_bits: None,
+            version: work.version,
+            achieved_difficulty: Some(16.0),
+        };
+        client.pending_submits.push(PendingSubmitResponse::new(
+            601,
+            Instant::now(),
+            share,
+            "worker".into(),
+            false,
+        ));
+        client.current_difficulty = 32.0;
+        assert!(
+            !client
+                .handle_submit_response(601, Some(json!(true)), None)
+                .await
+        );
+        let mut accepted = None;
+        while let Ok(event) = status_rx.try_recv() {
+            if let StratumStatus::ShareAccepted {
+                pool_target_difficulty,
+                achieved_difficulty,
+                ..
+            } = event
+            {
+                accepted = Some((pool_target_difficulty, achieved_difficulty));
+            }
+        }
+        assert_eq!(accepted, Some((0.25, Some(16.0))));
+    }
+
+    #[tokio::test]
     async fn submit_response_accept_uses_correlated_share_metadata() {
         let (job_tx, _job_rx) = mpsc::channel(1);
         let (_share_tx, share_rx) = mpsc::channel(1);
@@ -9421,12 +12395,14 @@ mod tests {
             Instant::now() - Duration::from_millis(12),
             test_share("job-a", "00000001", Some("00000000")),
             "user.worker".to_string(),
+            false,
         ));
         client.pending_submits.push(PendingSubmitResponse::new(
             42,
             Instant::now() - Duration::from_millis(8),
             test_share("job-b", "00000002", Some("0000f000")),
             "donation.worker".to_string(),
+            false,
         ));
 
         client
@@ -9479,12 +12455,14 @@ mod tests {
             Instant::now() - Duration::from_millis(10),
             test_share("job-c", "00000003", None),
             "user.worker".to_string(),
+            false,
         ));
         client.pending_submits.push(PendingSubmitResponse::new(
             52,
             Instant::now() - Duration::from_millis(7),
             test_share("job-d", "00000004", Some("0000e000")),
             "user.worker".to_string(),
+            false,
         ));
 
         client
@@ -9548,6 +12526,7 @@ mod tests {
             Instant::now() - Duration::from_millis(12),
             test_share("job-a", "00000001", Some("00000000")),
             "user.worker".to_string(),
+            false,
         ));
 
         client
@@ -9583,7 +12562,9 @@ mod tests {
             password: "x".to_string(),
             sv2_url: None,
             protocol: None,
+            sv2_mining_dialect: Default::default(),
             split_bps: None,
+            quota: None,
         });
         config.pool3 = Some(PoolConfig {
             url: "stratum+tcp://backup2.example.com:3333".to_string(),
@@ -9591,7 +12572,9 @@ mod tests {
             password: "x".to_string(),
             sv2_url: None,
             protocol: None,
+            sv2_mining_dialect: Default::default(),
             split_bps: None,
+            quota: None,
         });
 
         let (job_tx, _job_rx) = mpsc::channel(1);
@@ -9607,6 +12590,7 @@ mod tests {
             Instant::now() - Duration::from_millis(9),
             test_share("job-x", "00000005", None),
             "user.worker".to_string(),
+            false,
         ));
 
         client
@@ -10443,4 +13427,372 @@ mod tests {
 
         let _ = finish_mock_pool(pool).await;
     }
+
+    // ------------------------------------------------------------------
+    // H-04 quota pool group: client-level construction + degeneracy pins.
+    // The scheduler law itself is unit-tested in `quota_scheduler.rs`;
+    // these pin the CLIENT's decision to construct (or not construct) the
+    // scheduler and the N=1 / non-quota degenerate cases that keep every
+    // other config byte-identical to the pre-H-04 daemon.
+    // ------------------------------------------------------------------
+
+    fn quota_config() -> StratumConfig {
+        let mut config = failover_config();
+        config.routing_mode = "quota".to_string();
+        config
+    }
+
+    #[test]
+    fn quota_mode_multi_pool_builds_scheduler_with_configured_weights() {
+        let mut config = quota_config();
+        config.pool1.quota = Some(3);
+        config.pool2.as_mut().unwrap().quota = Some(1);
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        let scheduler = client
+            .quota_scheduler
+            .as_ref()
+            .expect("quota mode with 3 pools must build the scheduler");
+        assert_eq!(scheduler.pool_count(), 3);
+        let snapshot = scheduler.snapshot();
+        assert_eq!(snapshot.weights, vec![3, 1, 1], "unset quota -> 1");
+    }
+
+    #[test]
+    fn quota_accounting_mode_selects_scheduler_construction() {
+        // QUOTA-LIVENESS (round-4): the knob is a construction input — no
+        // hot-switch. Default and explicit "accepted" build the accepted
+        // law; "submitted_work" builds the work law (case-insensitive,
+        // trimmed); anything else refuses quota routing entirely (failover
+        // fallback with an error log) rather than silently mining under a
+        // law the operator did not choose.
+        for (value, expected) in [
+            ("accepted", QuotaAccounting::Accepted),
+            ("ACCEPTED", QuotaAccounting::Accepted),
+            (" submitted_work ", QuotaAccounting::SubmittedWork),
+            ("SUBMITTED_WORK", QuotaAccounting::SubmittedWork),
+        ] {
+            let mut config = quota_config();
+            config.quota_accounting = value.to_string();
+            let (job_tx, _job_rx) = mpsc::channel(4);
+            let (_share_tx, share_rx) = mpsc::channel(4);
+            let (status_tx, _status_rx) = mpsc::channel(4);
+            let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+            let scheduler = client
+                .quota_scheduler
+                .as_ref()
+                .unwrap_or_else(|| panic!("quota_accounting={value:?} must build a scheduler"));
+            assert_eq!(scheduler.accounting(), expected, "value={value:?}");
+            assert_eq!(
+                client.quota_telemetry_from_scheduler().unwrap().accounting,
+                expected.as_str(),
+                "telemetry must carry the mode"
+            );
+        }
+        // Default (unset) = accepted.
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let client = StratumV1Client::new(quota_config(), job_tx, share_rx, status_tx);
+        assert_eq!(
+            client.quota_scheduler.as_ref().unwrap().accounting(),
+            QuotaAccounting::Accepted
+        );
+        // Invalid values refuse quota routing.
+        for invalid in ["work", "submitted", "accepted_shares", ""] {
+            let mut config = quota_config();
+            config.quota_accounting = invalid.to_string();
+            let (job_tx, _job_rx) = mpsc::channel(4);
+            let (_share_tx, share_rx) = mpsc::channel(4);
+            let (status_tx, _status_rx) = mpsc::channel(4);
+            let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+            assert!(
+                client.quota_scheduler.is_none(),
+                "quota_accounting={invalid:?} must refuse the scheduler"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_telemetry_pairs_accounting_columns_side_by_side() {
+        // The mandatory paired surface: a rejecting-but-writing pool under
+        // submitted_work mode must show accepted=0, rejected=N, work>0 in
+        // ONE snapshot read — the 0%-conversion pool stays visible.
+        let mut config = quota_config();
+        config.quota_accounting = "submitted_work".to_string();
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let mut client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        let scheduler = client.quota_scheduler.as_mut().expect("scheduler");
+        scheduler.record_submitted_work(0, 1.0);
+        scheduler.record_submitted_work(0, 1.0);
+        scheduler.record_rejected(0);
+        scheduler.record_rejected(0);
+        scheduler.record_accepted(1);
+        scheduler.record_submitted_work(1, 4.0);
+        let status = client.quota_telemetry_from_scheduler().expect("telemetry");
+        assert_eq!(status.accounting, "submitted_work");
+        assert_eq!(status.pools.len(), 3);
+        let rejecting = &status.pools[0];
+        assert_eq!(rejecting.weight, 1);
+        assert_eq!(rejecting.accepted_shares, 0);
+        assert_eq!(rejecting.rejected_shares, 2);
+        assert_eq!(rejecting.submitted_target_work_nanounits, 2_000_000_000);
+        assert!(rejecting.live);
+        assert_eq!(status.pools[1].accepted_shares, 1);
+        assert_eq!(
+            status.pools[1].submitted_target_work_nanounits,
+            4_000_000_000
+        );
+        // No scheduler -> no quota telemetry (failover/weighted_split).
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let plain = StratumV1Client::new(failover_config(), job_tx, share_rx, status_tx);
+        assert_eq!(plain.quota_telemetry_from_scheduler(), None);
+        assert_eq!(
+            plain.stats.blocking_lock().quota,
+            crate::types::QuotaGroupStatus::default()
+        );
+    }
+
+    #[test]
+    fn quota_mode_single_pool_builds_no_scheduler() {
+        // N=1 degeneracy: `routing_mode = "quota"` with one pool must not
+        // construct a scheduler — pool selection stays on the untouched
+        // legacy path (byte-identical to routing_mode="failover").
+        let mut config = test_config();
+        config.routing_mode = "quota".to_string();
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        assert!(
+            client.quota_scheduler.is_none(),
+            "single-pool quota config must not build a scheduler"
+        );
+    }
+
+    #[test]
+    fn qr03_quota_group_with_pool3_but_no_pool2_builds_no_scheduler() {
+        // QR-03 (round-4 red team): pool2=None + pool3=Some would build a
+        // two-weight scheduler whose index 1 carries pool3's quota while
+        // get_pool_config(1) falls back to pool1 — mining pool1 under
+        // pool3's quota with fictional telemetry. The library refuses the
+        // shape (the daemon refuses it at config validation too).
+        let mut config = quota_config(); // pool1 + pool2 (failover1)
+        config.pool2 = None;
+        config.pool3 = Some(config.pool3.clone().unwrap_or_else(|| {
+            let mut entry = config.pool1.clone();
+            entry.url = "stratum+tcp://qr3.example.invalid:3333".to_string();
+            entry
+        }));
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        assert!(
+            client.quota_scheduler.is_none(),
+            "pool3 without pool2 must not build a quota scheduler"
+        );
+    }
+
+    #[test]
+    fn non_quota_routing_modes_build_no_scheduler() {
+        for mode in ["failover", "weighted_split"] {
+            let mut config = failover_config();
+            config.routing_mode = mode.to_string();
+            if mode == "weighted_split" {
+                // weighted_split needs valid bps weights to arm its own
+                // routing; irrelevant here — the scheduler must stay None
+                // either way.
+                config.pool1.split_bps = Some(8000);
+                config.pool2.as_mut().unwrap().split_bps = Some(2000);
+            }
+            let (job_tx, _job_rx) = mpsc::channel(4);
+            let (_share_tx, share_rx) = mpsc::channel(4);
+            let (status_tx, _status_rx) = mpsc::channel(4);
+            let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+            assert!(
+                client.quota_scheduler.is_none(),
+                "routing_mode={mode} must not build a quota scheduler"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_quota_weight_falls_back_to_failover_selection() {
+        // Defense in depth: a zero quota cannot pass daemon validation, but
+        // a hand-built StratumConfig must refuse quota routing rather than
+        // mine with a broken group (the constructor error arm).
+        let mut config = quota_config();
+        config.pool2.as_mut().unwrap().quota = Some(0);
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        assert!(
+            client.quota_scheduler.is_none(),
+            "invalid quota weights must refuse the scheduler (legacy selection retained)"
+        );
+    }
+
+    #[test]
+    fn quota_rotation_decision_requires_user_route_and_starts_drain_with_pending_submits() {
+        // The in-session rotation gate: no decision during donation route
+        // while pending verdicts start an explicit bounded drain instead of
+        // waiting indefinitely for a naturally empty ledger.
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let mut client = StratumV1Client::new(quota_config(), job_tx, share_rx, status_tx);
+        let scheduler = client.quota_scheduler.as_mut().expect("scheduler");
+        // Pool 1 owed a full quantum vs pool 0.
+        scheduler.record_accepted(0);
+        let decision = client
+            .quota_rotation_decision_now(false)
+            .expect("user route + quantum + no in-flight submits -> rotation");
+        assert_eq!(decision.pool_index, 1);
+        assert_eq!(
+            decision.kind,
+            crate::quota_scheduler::QuotaDecisionKind::Rotation
+        );
+
+        // Donation route suppresses it entirely.
+        assert!(client.quota_rotation_decision_now(true).is_none());
+
+        // An in-flight verdict must not suppress the decision: the real
+        // session enters drain while keeping this metadata on the old route.
+        client.pending_submits.push(PendingSubmitResponse {
+            request_id: 999,
+            submitted_at: Instant::now(),
+            donation_route: false,
+            share: test_share("job", "00000001", None),
+        });
+        assert!(
+            client.quota_rotation_decision_now(false).is_some(),
+            "pending submit verdicts must start an explicit drain"
+        );
+    }
+
+    #[test]
+    fn quota_share_accounting_records_accepted_user_route_shares() {
+        // handle_submit_response's accept branch feeds the scheduler
+        // (pool attribution = current_pool_index, donation excluded).
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, mut status_rx) = mpsc::channel(64);
+        let mut client = StratumV1Client::new(quota_config(), job_tx, share_rx, status_tx);
+        client.current_pool_index = 1;
+        client.pending_submits.push(PendingSubmitResponse {
+            request_id: 7,
+            submitted_at: Instant::now(),
+            donation_route: false,
+            share: test_share("jobq", "00000001", None),
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let _ = client
+                .handle_submit_response(7, Some(json!(true)), None)
+                .await;
+        });
+        assert_eq!(
+            client
+                .quota_scheduler
+                .as_ref()
+                .expect("scheduler")
+                .accepted(1),
+            1,
+            "accepted user-route share must land on the session pool's counter"
+        );
+        // Drain the status events the helper emitted so the channel does
+        // not affect anything else (nothing else asserts on it).
+        while let Ok(_status) = status_rx.try_recv() {}
+    }
+
+    #[test]
+    fn quota_observed_failure_episode_starts_cooldown_without_mark_dead_starvation() {
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let mut client = StratumV1Client::new(quota_config(), job_tx, share_rx, status_tx);
+        let t0 = Instant::now();
+        client
+            .quota_scheduler
+            .as_mut()
+            .unwrap()
+            .note_session_failure(0, true);
+        client.note_quota_failure_episode_closed(t0, false);
+        // A donation endpoint's clean session end can reach the shared outer
+        // failure path, but must not postpone discovery of this user pool.
+        client.note_quota_failure_episode_closed(t0 + Duration::from_secs(119), true);
+        let scheduler = client.quota_scheduler.as_mut().unwrap();
+        assert!(scheduler
+            .rotation_due(1, t0 + Duration::from_secs(119))
+            .is_none());
+        // Repeated dead-state observations alone cannot restart the timer.
+        scheduler.note_session_failure(0, true);
+        // QR-01: the closed failure episode advanced pool 0's probe backoff
+        // (one recorded failure), so the teardown probe waits the doubled
+        // 240 s cadence — not the base 120 s — before ending the healthy
+        // session to try pool 0.
+        assert!(scheduler
+            .rotation_due(1, t0 + Duration::from_secs(239))
+            .is_none());
+        assert_eq!(
+            scheduler
+                .rotation_due(1, t0 + Duration::from_secs(240))
+                .unwrap()
+                .pool_index,
+            0
+        );
+        scheduler.note_session_failure(2, true);
+        scheduler.note_dead_probe(0, t0 + Duration::from_secs(240));
+        // Pool 2 was never probed: still at the base cadence, so it is
+        // eligible as soon as the global spacing gate reopens.
+        assert_eq!(
+            scheduler
+                .rotation_due(1, t0 + Duration::from_secs(360))
+                .unwrap()
+                .pool_index,
+            2
+        );
+    }
+
+    #[test]
+    fn quota_poll_cadence_tracks_retry_knobs_without_changing_default_or_donation() {
+        let base = Duration::from_secs(15);
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let mut config = quota_config();
+        config.quota_dead_retry_secs = 1;
+        config.quota_rotation_min_interval_secs = 0;
+        let client = StratumV1Client::new(config, job_tx, share_rx, status_tx);
+        assert_eq!(
+            client.quota_watchdog_poll_interval(base, false),
+            Duration::from_millis(250)
+        );
+        assert_eq!(client.quota_watchdog_poll_interval(base, true), base);
+        assert_eq!(
+            client.quota_watchdog_poll_interval(Duration::from_millis(200), false),
+            Duration::from_millis(200)
+        );
+        let (job_tx, _job_rx) = mpsc::channel(4);
+        let (_share_tx, share_rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::channel(4);
+        let default = StratumV1Client::new(test_config(), job_tx, share_rx, status_tx);
+        assert_eq!(default.quota_watchdog_poll_interval(base, false), base);
+    }
+
+    // Test-only transport fault coverage; production cfg omits this module.
+    include!("../../tests/support/v1_partial_write.rs");
+    include!("../../tests/support/v1_bip310_session_negotiation.rs");
+    include!("../../tests/support/v1_quota_drain.rs");
 }

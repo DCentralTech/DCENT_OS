@@ -1,0 +1,6 @@
+127.0.0.1|http_title|Braiins OS+ 24.09
+127.0.0.1|ssh_banner|SSH-2.0-dropbear_2020.81
+127.0.0.2|http_title|BITMAIN Antminer S21
+127.0.0.3|http_title|VNISH
+127.0.0.4|http_title|Family NAS
+127.0.0.5|http_title|ePIC Blockchain UMC OS

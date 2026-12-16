@@ -28,12 +28,14 @@ from dcent_toolbox.core.artifact_contract import inspect_archive_contract_bytes,
 from dcent_toolbox.core.install_package import verify_detached_release_signature  # noqa: E402
 
 BOARDS = PROJECT / 'br2_external_dcentos/board/amlogic'
-DONORS = Path(os.environ.get('DCENT_HELD_ASSETS', str(Path(__file__).resolve().parents[3] / 'knowledge-base'))) / 'extractions/vnish-farm'
+DONORS = Path(os.environ.get('DCENT_HELD_ASSETS', str(Path(__file__).resolve().parents[3] / 'vendor-inputs'))) / 'extractions/vnish-farm'
 REQUIRED = (
     'etc/init.d/S50dropbear', 'etc/init.d/S70ip_reporter', 'etc/init.d/S80dashboard',
     'etc/init.d/S81mcp', 'etc/init.d/S82dcentrald', 'usr/sbin/dropbear',
     'usr/local/bin/dcentrald', 'sbin/init', 'etc/init.d/S37board_setup',
     'etc/init.d/S99verify', 'usr/libexec/dcentos/verify-classic-aml-proof.py',
+    'usr/libexec/dcentos/classic-aml-storage.py', 'usr/libexec/dcentos/classic-native-boot.py',
+    'usr/bin/python3', 'usr/bin/openssl',
     'root/web/server.py', 'root/web/mcp_server.py', 'root/web/ip_reporter.py',
     'uninstall.sh', 'etc/dcentos-platform', 'etc/fw_env.config',
 )
@@ -42,11 +44,15 @@ REQUIRED = (
 def cpio_fixture(extra=None):
     result = bytearray()
     entries = dict.fromkeys(REQUIRED, b'package test fixture\n')
+    entries['etc/dropbear'] = b''
     entries.update(extra or {})
     entries['TRAILER!!!'] = b''
     for index, (name, payload) in enumerate(entries.items()):
         encoded = name.encode() + b'\0'
-        fields = (index, 0o100644, 0, 0, 1, 0, len(payload), 0, 0, 0, 0, len(encoded), 0)
+        is_directory = name == 'etc/dropbear'
+        mode = 0o40755 if is_directory else 0o100644
+        links = 2 if is_directory else 1
+        fields = (index, mode, 0, 0, links, 0, len(payload), 0, 0, 0, 0, len(encoded), 0)
         result.extend(b'070701' + b''.join(f'{field:08x}'.encode() for field in fields))
         result.extend(encoded)
         result.extend(b'\0' * (-len(result) % 4))

@@ -148,9 +148,10 @@ class EngineProbe:
             return None
         nonce = int(found.nonce)
         digest = bytes(found.digest)
-        # BE re-verification: the stub and the daemon compare big-endian.
+        # Share-gate re-verification (r10a-proven): the REVERSED digest
+        # (block-hash form) is compared big-endian, like the daemon and stub.
         rebuilt = sha256d(header80[:76] + struct.pack("<I", nonce))
-        if rebuilt != digest or rebuilt > target:
+        if rebuilt != digest or rebuilt[::-1] > target:
             self.skip_reason = (
                 "nonce_engine digest failed big-endian target verification "
                 "(LE-bignum convention mismatch — reported to orchestrator)"
@@ -176,7 +177,7 @@ def find_nonce_for_header(
     check_every = 4096
     for attempt in range(max_attempts):
         digest = sha256d(prefix + struct.pack("<I", nonce))
-        if digest <= target:
+        if digest[::-1] <= target:
             return nonce, digest
         nonce = (nonce + 1) & 0xFFFFFFFF
         if attempt % check_every == 0 and time.monotonic() > deadline:
@@ -597,7 +598,7 @@ def run_scenario(
             independent_hash = recomputed.hex()
             independent_ok = (
                 recomputed.hex() == share_record["share_hash"]
-                and recomputed <= bytes.fromhex(str(share_record["target"]))
+                and recomputed[::-1] <= bytes.fromhex(str(share_record["target"]))
             )
             step("independent-recompute", {"matches_stub": independent_ok})
 

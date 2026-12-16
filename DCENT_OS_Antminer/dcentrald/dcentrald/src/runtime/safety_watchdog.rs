@@ -98,15 +98,31 @@ pub(crate) fn watchdog_kick_decision(
 /// safety-critical loop (for example thermal sensing plus fan actuation) has
 /// completed one iteration.
 #[derive(Clone, Default)]
-pub(crate) struct SafetyLiveness(Arc<AtomicU64>);
+pub(crate) struct SafetyLiveness(Arc<SafetyProgress>);
+
+#[derive(Default)]
+struct SafetyProgress {
+    ticks: AtomicU64,
+    /// An existing route can hand a privately-opened cutoff descriptor to
+    /// the watchdog worker before its first energized transition.
+    stall_cut: std::sync::OnceLock<Box<dyn Fn() -> Result<()> + Send + Sync>>,
+}
 
 impl SafetyLiveness {
+    pub(crate) fn arm_stall_cut(
+        &self,
+        cut: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.0.stall_cut.set(Box::new(cut))
+            .map_err(|_| anyhow::anyhow!("watchdog stall cutoff already armed"))
+    }
+
     pub(crate) fn mark_progress(&self) {
-        self.0.fetch_add(1, Ordering::Release);
+        self.0.ticks.fetch_add(1, Ordering::Release);
     }
 
     fn snapshot(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.ticks.load(Ordering::Acquire)
     }
 }
 
@@ -367,6 +383,7 @@ pub(crate) enum SerialWatchdogComposition {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPicSerialThreadSlot {
+    FanIo,
     SerialIo,
     Track1SafetySampler,
 }
@@ -374,6 +391,7 @@ pub(crate) enum NoPicSerialThreadSlot {
 impl FixedThreadSlot for NoPicSerialThreadSlot {
     fn name(self) -> &'static str {
         match self {
+            Self::FanIo => "serial-fan-io",
             Self::SerialIo => "s19j-serial-io",
             Self::Track1SafetySampler => "s19k-track1-safety",
         }
@@ -382,6 +400,7 @@ impl FixedThreadSlot for NoPicSerialThreadSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Am2SerialThreadSlot {
+    FanIo,
     ApwHeartbeat,
     DspicHeartbeat,
     SerialIo,
@@ -390,6 +409,7 @@ pub(crate) enum Am2SerialThreadSlot {
 impl FixedThreadSlot for Am2SerialThreadSlot {
     fn name(self) -> &'static str {
         match self {
+            Self::FanIo => "serial-fan-io",
             Self::ApwHeartbeat => "s19j-serial-psu-hb",
             Self::DspicHeartbeat => "s19j-pic-hb",
             Self::SerialIo => "s19j-serial-io",
@@ -816,6 +836,8 @@ impl NoPicWatchdogShutdownManifest {
             self.serial_execution.authorizes_nopic_actors(&self.actors),
             "NoPic serial actor receipt was not issued by this watchdog route scope"
         );
+        anyhow::ensure!(self.actors.joined(NoPicSerialThreadSlot::FanIo),
+            "native NoPic closeout requires the joined pre-watchdog fan-I/O owner");
         if self.serial_execution.nopic_runtime_actors_were_admitted() {
             anyhow::ensure!(
                 self.actors.joined(NoPicSerialThreadSlot::SerialIo),
@@ -907,6 +929,8 @@ impl S19kTrack1WatchdogShutdownManifest {
             self.serial_execution.authorizes_nopic_actors(&self.actors),
             "S19k Track-1 actor receipt was not issued by this watchdog route scope"
         );
+        anyhow::ensure!(self.actors.topology_not_applicable(NoPicSerialThreadSlot::FanIo),
+            "Track-1 closeout must exclude the separate serial fan-I/O owner");
         if self.serial_execution.nopic_runtime_actors_were_admitted() {
             anyhow::ensure!(
                 self.actors.joined(NoPicSerialThreadSlot::SerialIo),
@@ -1029,6 +1053,8 @@ impl Am2SerialWatchdogShutdownManifest {
             self.serial_execution.authorizes_am2_actors(&self.actors),
             "AM2 serial actor receipt was not issued by this watchdog route scope"
         );
+        anyhow::ensure!(self.actors.joined(Am2SerialThreadSlot::FanIo),
+            "AM2 closeout requires the joined pre-watchdog fan-I/O owner");
         if self.serial_execution.am2_runtime_actors_were_admitted() {
             anyhow::ensure!(
                 self.actors.joined(Am2SerialThreadSlot::SerialIo),
@@ -1709,6 +1735,7 @@ impl SafetyWatchdogOwner {
         match route {
             SerialWatchdogComposition::NoPic => {
                 let (actor_owner, actor_expectation) = issue_thread_roster([
+                    ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::FanIo),
                     ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::SerialIo),
                     ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::Track1SafetySampler),
                 ])?;
@@ -1721,6 +1748,7 @@ impl SafetyWatchdogOwner {
             }
             SerialWatchdogComposition::S19kTrack1 => {
                 let (actor_owner, actor_expectation) = issue_thread_roster([
+                    ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::FanIo),
                     ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::SerialIo),
                     ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::Track1SafetySampler),
                 ])?;
@@ -1734,6 +1762,7 @@ impl SafetyWatchdogOwner {
             SerialWatchdogComposition::Am2Bm1362 => {
                 let (actor_owner, actor_expectation) = issue_thread_roster([
                     ThreadSlotDeclaration::conditional(Am2SerialThreadSlot::ApwHeartbeat),
+                    ThreadSlotDeclaration::conditional(Am2SerialThreadSlot::FanIo),
                     ThreadSlotDeclaration::conditional(Am2SerialThreadSlot::DspicHeartbeat),
                     ThreadSlotDeclaration::conditional(Am2SerialThreadSlot::SerialIo),
                 ])?;
@@ -1761,7 +1790,8 @@ impl SafetyWatchdogOwner {
         ThreadRosterExpectation<NoPicSerialThreadSlot>,
     )> {
         let (actor_owner, actor_expectation) = issue_thread_roster([
-            ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::SerialIo),
+            ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::FanIo),
+                    ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::SerialIo),
             ThreadSlotDeclaration::conditional(NoPicSerialThreadSlot::Track1SafetySampler),
         ])?;
         let scope = self.claim_composition(WatchdogComposition::S19kTrack1Serial)?;
@@ -2700,6 +2730,13 @@ fn service_watchdog_kick_deadline(
             if !should_kick {
                 *phase =
                     WatchdogPhase::FeedSuppressed(FeedSuppressionReason::MiningLivenessStalled);
+                feed_gate.close_terminal();
+                if let Some(cut) = liveness.0.stall_cut.get() {
+                    match cut() {
+                        Ok(()) => warn!("stalled mining owner: independent GPIO OFF readback confirmed"),
+                        Err(error) => error!(%error, "stalled mining owner: independent cutoff unconfirmed"),
+                    }
+                }
                 error!(
                     stalls = new_stalls,
                     stall_limit, "watchdog safety liveness stalled; feed suppression is terminal"
@@ -2940,6 +2977,9 @@ fn handle_command_at(
 }
 
 #[cfg(test)]
+pub(crate) use tests::b3_recording_bb_watchdog;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -3177,6 +3217,29 @@ mod tests {
         fn hardware_mutations_closed_and_drained(&self) -> bool {
             false
         }
+    }
+
+    /// Use the real worker and the packaged BB cadence with only its device
+    /// replaced. Events include the initial kick and every subsequent feed.
+    pub(crate) async fn b3_recording_bb_watchdog(
+        settings: &WatchdogConfig,
+        grace: Duration,
+        expected_interval: Duration,
+    ) -> (SafetyWatchdogOwner, SafetyLiveness, impl Fn() -> Vec<&'static str>) {
+        let state = Arc::new(FakeState::default());
+        let recording = Arc::clone(&state);
+        let liveness = SafetyLiveness::default();
+        let (owner, admission) = SafetyWatchdogOwner::start_with_factory(
+            settings,
+            grace,
+            expected_interval,
+            liveness.clone(),
+            Box::new(move || Ok(Box::new(FakeWatchdog { state: recording, closed: false }))),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(admission, WatchdogAdmission::Armed(_)));
+        (owner, liveness, move || state.events.lock().unwrap().clone())
     }
 
     fn config() -> WatchdogConfig {
@@ -3720,6 +3783,36 @@ mod tests {
     }
 
     #[test]
+    fn b3_bb_stalled_live_owner_issues_one_independent_cut_and_stops_feeds() {
+        let observed = Arc::new(AtomicU64::new(0));
+        let liveness = SafetyLiveness::default();
+        let count = Arc::clone(&observed);
+        liveness.arm_stall_cut(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(anyhow::anyhow!("ordinary-file GPIO readback fault"))
+        }).unwrap();
+        assert!(liveness.arm_stall_cut(|| Ok(())).is_err());
+        let state = Arc::new(FakeState::default());
+        let watchdog = RetainedArmedWatchdog::new(Box::new(FakeWatchdog {
+            state: Arc::clone(&state),
+            closed: false,
+        }));
+        let (_owner, gate) = test_feed_gate();
+        let limit = watchdog_stall_limit(30, 5, Some(Duration::from_secs(4)));
+        assert_eq!(limit, 3);
+        let mut phase = WatchdogPhase::Mining { last_live: 0, stalls: 0 };
+        for sampled_stall in 1..=3 {
+            service_watchdog_kick_deadline(&mut phase, &liveness, limit, &watchdog, &gate);
+            assert_eq!(observed.load(Ordering::Relaxed), u64::from(sampled_stall == 3));
+        }
+        assert!(matches!(phase, WatchdogPhase::FeedSuppressed(FeedSuppressionReason::MiningLivenessStalled)));
+        liveness.mark_progress();
+        service_watchdog_kick_deadline(&mut phase, &liveness, limit, &watchdog, &gate);
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        assert_eq!(state.events.lock().unwrap().iter().filter(|event| **event == "kick").count(), 2);
+    }
+
+    #[test]
     fn feed_suppression_receipt_makes_every_later_kick_deadline_inert() {
         let state = Arc::new(FakeState::default());
         let liveness = SafetyLiveness::default();
@@ -4166,6 +4259,10 @@ mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let worker_shutdown = shutdown.clone();
         let mut actors = actor_owner.activate(shutdown);
+        let fan_shutdown = actors.cancellation_token();
+        actors.reserve(NoPicSerialThreadSlot::FanIo).unwrap().attach(std::thread::spawn(move || {
+            while !fan_shutdown.is_cancelled() { std::thread::yield_now(); }
+        }));
         actors
             .resolve_conditional(
                 NoPicSerialThreadSlot::Track1SafetySampler,
@@ -4210,6 +4307,10 @@ mod tests {
         let dspic_shutdown = shutdown.clone();
         let serial_shutdown = shutdown.clone();
         let mut actors = actor_owner.activate(shutdown);
+        let fan_shutdown = actors.cancellation_token();
+        actors.reserve(Am2SerialThreadSlot::FanIo).unwrap().attach(std::thread::spawn(move || {
+            while !fan_shutdown.is_cancelled() { std::thread::yield_now(); }
+        }));
         actors
             .resolve_conditional(
                 Am2SerialThreadSlot::ApwHeartbeat,

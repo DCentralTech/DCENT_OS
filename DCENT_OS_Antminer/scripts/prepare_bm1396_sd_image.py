@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from removable_media_tools import remove_environment_writer
 import shutil
 import struct
 import uuid
@@ -236,8 +237,10 @@ def prepare_root(root: Path, target: str, binaries: Path, root_uuid: str, data_u
         if path.exists():
             path.unlink()
     foreign_files = ("etc/default/dcentrald-am2-xil-env", "etc/dcentrald/xil_override.toml",
-                     "etc/dcentos/rail_gpio", "etc/dcentos/psu_config", "etc/dcentos/partial_yield_floor",
+                     "etc/dcentos/rail_gpio", "etc/dcentos/psu_config", "etc/dcentos/partial_yield_floor", "etc/dcentos/fan_max_pwm",
                      "usr/libexec/dcentos/am2-fabric-identity.sh", "usr/libexec/dcentos/am2-native-ota.sh",
+                     "usr/libexec/dcentos/am2-nand-window", "usr/libexec/dcentos/am2_ota_boot.py",
+                     "usr/libexec/dcentos/prepare_am2_fabric_boot.py", "usr/sbin/dcent-am2-ota-rollback",
                      "etc/dcentrald-experimental.toml", "etc/dcentos/first-boot-grace",
                      "usr/sbin/sysupgrade", "usr/sbin/fw_setenv", "usr/sbin/nandwrite")
     for relative in foreign_files:
@@ -246,6 +249,7 @@ def prepare_root(root: Path, target: str, binaries: Path, root_uuid: str, data_u
             if not path.is_file():
                 raise ValueError("foreign image override is not a regular file")
             path.unlink()
+    remove_environment_writer(root)
     # The audited base has no active XIL seed directory. Reject one rather than
     # permitting an unknown baked payload to affect this image composition.
     if checked_path(root, "etc/dcentos/xil-seed").exists():
@@ -287,6 +291,9 @@ def prepare_root(root: Path, target: str, binaries: Path, root_uuid: str, data_u
     # This removable card carries no NAND writer, irrespective of other media.
     if (root / "etc/dcentos/mutation_policy").read_text() != "boot-safeoff\ndaemon-hardware\n":
         raise ValueError("BM1396 native card requires only boot cut and daemon capabilities")
+    from provision_recovery_defaults import provision
+    if version.split("+", 1)[0].split("-", 1)[0] == "0.11.0":
+        provision(root, reset_only=True)
     runtime.prepare(root, target, channel, version, key, public, "board-default")
     (root / "etc/dcentos/bm1396-runtime-inputs.json").write_text(json.dumps(inputs, indent=2) + "\n", encoding="utf-8")
     (root / "etc/dcentos/bm1396-userspace-source.json").write_text(json.dumps({"source_target": source_target,

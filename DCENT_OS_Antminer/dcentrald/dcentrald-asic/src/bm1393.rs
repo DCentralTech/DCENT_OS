@@ -32,9 +32,11 @@
 //! | `0x51` | write all | 9 |
 //! | `0x53` | chain_inactive | 5 |
 //!
-//! Short (non-VIL) frames use CRC5 over **27 bits**. The #2 capture
-//! `0xC4 = 0x4205781c` → `42 05 78 1c` reproduces bit-exact as 27-bit
-//! CRC5 of `[0x42, 0x05, 0x78]`.
+//! The [issue #2 correction](https://github.com/DCentralTech/DCENT_OS/issues/2#issuecomment-5342352768)
+//! interprets `0xC4 = 0x4205781c` and `0xC8 = 0x00000000` as the
+//! five-byte VIL read `42 05 78 1c 00`. The stock builder favours this
+//! reading. The words alone also fit a four-byte frame ending in CRC5/27
+//! (FU-49). The stock FIL branch uses its own 27-bit CRC5 layout.
 //!
 //! FPGA path: `set_BC_command_buffer` writes `axi[49..51]` =
 //! `0xC4/0xC8/0xCC`; `set_BC_write_command` writes `axi[48]` = `0xC0`.
@@ -50,8 +52,8 @@
 //!   `set_BC_command_buffer@45DE8`, `open_core_bm1393@21C12`,
 //!   `get_power_iic_value_from_voltage@3B710`,
 //!   `statusServiceThread@732A6`).
-//! - Live report: 3×60 chips, last addr `0x78`, `open_core_bm1393`,
-//!   Ctrl_C43 / XC7Z007S.
+//! - Live report: 3×60 chips, `open_core_bm1393`, Ctrl_C43 / XC7Z007S.
+//!   Under the VIL interpretation, address `0x78` is chip index 30 at stride four.
 
 #![allow(dead_code)]
 
@@ -147,11 +149,11 @@ pub const CRC5_VIL_SHORT_BITS: u32 = 32;
 /// VIL 9-byte set-config: CRC5 over 64 bits (`CRC5(buf, 64u)`).
 pub const CRC5_VIL_SET_CONFIG_BITS: u32 = 64;
 
-/// #2 live capture of FPGA `BC_COMMAND_BUFFER` word0 after stock enum.
-/// Bytes `42 05 78 1c`: VIL/read header + len 5 + last-chip addr
-/// `0x78` (60 chips × stride 2) + 27-bit CRC5 `0x1c`.
+/// #2 live capture of FPGA `BC_COMMAND_BUFFER` words after stock enum.
+/// In the VIL interpretation word 0 carries the header, length, address and register.
 pub const ISSUE2_CAPTURED_BC_WORD0: u32 = 0x4205_781C;
-pub const ISSUE2_CAPTURED_SHORT_FRAME: [u8; 4] = [0x42, 0x05, 0x78, 0x1C];
+/// Word 1 is zero both for a zero VIL CRC5 byte and for short-frame padding.
+pub const ISSUE2_CAPTURED_BC_WORD1: u32 = 0;
 
 /// EEPROM `CHIP_MAJOR_TYPE` low-3-bits: `0` → print `"1393"`
 /// (`statusServiceThread@732A6`).
@@ -323,20 +325,28 @@ mod tests {
     }
 
     #[test]
-    fn issue2_captured_short_frame_is_crc5_27() {
-        let [cmd, len, addr, crc] = ISSUE2_CAPTURED_SHORT_FRAME;
+    fn issue2_captured_vil_read_is_crc5_32() {
+        assert_eq!(ISSUE2_CAPTURED_BC_WORD0, 0x4205_781C);
+        assert_eq!(ISSUE2_CAPTURED_BC_WORD1, 0);
+        let [cmd, len, addr, register] = ISSUE2_CAPTURED_BC_WORD0.to_be_bytes();
+        let crc = ISSUE2_CAPTURED_BC_WORD1.to_be_bytes()[0];
         assert_eq!(cmd, uart::HDR_READ_SINGLE);
         assert_eq!(len, uart::VIL_LEN_SHORT);
-        assert_eq!(addr, 0x78, "60 chips × stride 2");
-        assert_eq!(crc5_bits(&[cmd, len, addr], CRC5_SHORT_BITS), crc);
+        assert_eq!(addr, 0x78, "chip index 30 at stride four");
+        assert_eq!(register, 0x1c);
+        assert_eq!(
+            crc5_bits(&[cmd, len, addr, register], CRC5_VIL_SHORT_BITS),
+            crc
+        );
+        // Appending the 27-bit CRC as the register byte gives a zero 32-bit residue.
+        assert_eq!(crc5_bits(&[cmd, len, addr], CRC5_SHORT_BITS), register);
         assert_eq!(
             crc5_bits(&[cmd, len, addr, 0], CRC5_SHORT_BITS),
-            crc,
+            register,
             "padding bits after the 24 data bits are zero"
         );
-        // Full-byte 24-bit CRC5 is a *different* value — do not use it.
-        assert_ne!(crc5_bits(&[cmd, len, addr], 24), crc);
-        assert_eq!(ISSUE2_CAPTURED_BC_WORD0, 0x4205_781C);
+        assert_eq!(crc5_bits(&[cmd, len, addr], 24), 0x11);
+        assert_ne!(crc5_bits(&[cmd, len, addr], 24), register);
     }
 
     #[test]

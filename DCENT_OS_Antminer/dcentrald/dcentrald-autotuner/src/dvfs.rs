@@ -1,9 +1,6 @@
 //! DVFS (Dynamic Voltage-Frequency Scaling) joint optimization.
 //!
-//! No competitor does joint V/F optimization. BraiinsOS+ does power-budget at
-//! fixed voltage. VNish does sequential V+F independently. We discover the
-//! *actual Pareto-optimal* operating point per chip by characterizing at
-//! multiple voltage points.
+//! Characterize each chip at several voltages and frequencies to find candidate operating points.
 //!
 //! Algorithm — Voltage-Stepped Characterization:
 //!   1. Start at operating voltage. Run TABS binary search → per-chip max_stable at V₁.
@@ -13,7 +10,6 @@
 //!   5. Select operating point per chip based on target mode.
 //!
 //! Total time: N voltage points × 15s binary search = 75s at 5 points.
-//! Still vastly faster than any competitor (hours).
 
 use serde::{Deserialize, Serialize};
 
@@ -117,12 +113,10 @@ impl DvfsOptimizer {
                     .max_by_key(|p| p.max_stable_mhz)
                     .map(|p| (p.voltage_mv, p.max_stable_mhz))
             }
-            TuneTarget::Efficiency | TuneTarget::EfficiencyJTH => {
-                // Pick lowest J/TH (usually lowest voltage). EfficiencyJTH uses
-                // the same Pareto-front selection here; the operator-confirmed
-                // wattmeter anchor enters higher up in the tuner — see
-                // `tuner.rs::evaluate_target_*` and `efficiency.rs::optimize`
-                // — to bias the model J/TH onto the measured baseline.
+            // Measured J/TH needs settled wall-energy and credited-work evidence.
+            TuneTarget::EfficiencyJTH => None,
+            TuneTarget::Efficiency => {
+                // Pick the lowest modeled J/TH from the characterized curve.
                 pareto
                     .iter()
                     .filter(|p| p.efficiency_jth.is_finite())
@@ -153,6 +147,89 @@ impl DvfsOptimizer {
                     .map(|p| (p.voltage_mv, p.max_stable_mhz))
             }
         }
+    }
+
+    /// Guarded operating-point selection (WP-38): enforces shipping actuator
+    /// permission (`voltage_actuation_allowed`) and any unit-level PSU DC
+    /// power ceiling before proposing a `(voltage_mv, freq_mhz)` point.
+    ///
+    /// When `voltage_actuation_allowed` is `false` (e.g. D19 shipping S9/PIC16),
+    /// only points at `current_rail_mv` are eligible so DVFS can never propose
+    /// a voltage change. When `unit_power_ceiling_w` is `Some`, each chip's
+    /// share of dynamic power is bounded by `(ceiling - static_overhead) / chips`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_operating_point_guarded(
+        &self,
+        curve: &ChipVfCurve,
+        target: TuneTarget,
+        power_budget_per_chip_w: Option<f64>,
+        voltage_actuation_allowed: bool,
+        current_rail_mv: Option<u16>,
+        unit_power_ceiling_w: Option<f64>,
+        chip_count: usize,
+        static_overhead_w: f64,
+    ) -> Option<(u16, u16)> {
+        let filtered_points: Vec<VfPoint> = curve
+            .points
+            .iter()
+            .filter(|pt| {
+                if !voltage_actuation_allowed {
+                    current_rail_mv.is_none_or(|rail| pt.voltage_mv == rail)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+
+        if filtered_points.is_empty() {
+            return None;
+        }
+
+        let ceiling_per_chip = unit_power_ceiling_w
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|ceiling| {
+                let dynamic = (ceiling - static_overhead_w.max(0.0)).max(0.0);
+                dynamic / (chip_count.max(1) as f64)
+            });
+
+        let effective_budget = match (power_budget_per_chip_w, ceiling_per_chip) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let constrained_curve = ChipVfCurve {
+            chip_index: curve.chip_index,
+            points: filtered_points,
+        };
+
+        // When a unit PSU ceiling is present, even Hashrate/Efficiency must not
+        // exceed the per-chip power ceiling.
+        if let Some(cap_w) = effective_budget {
+            let within_cap: Vec<VfPoint> = constrained_curve
+                .points
+                .iter()
+                .filter(|p| p.estimated_power_w <= cap_w)
+                .cloned()
+                .collect();
+            if !within_cap.is_empty() {
+                let capped = ChipVfCurve {
+                    chip_index: curve.chip_index,
+                    points: within_cap,
+                };
+                return self.select_operating_point(&capped, target, Some(cap_w));
+            }
+            // Nothing fits ceiling: return lowest-power permitted point.
+            return constrained_curve
+                .points
+                .iter()
+                .min_by(|a, b| a.estimated_power_w.total_cmp(&b.estimated_power_w))
+                .map(|p| (p.voltage_mv, p.max_stable_mhz));
+        }
+
+        self.select_operating_point(&constrained_curve, target, None)
     }
 
     /// Compute the Pareto frontier: remove dominated points.
@@ -283,5 +360,52 @@ mod tests {
         assert_eq!(deserialized.voltage_mv, 9100);
         assert_eq!(deserialized.max_stable_mhz, 650);
         assert!((deserialized.estimated_power_w - 6.24).abs() < 0.01);
+    }
+
+    #[test]
+    fn modeled_vf_curve_cannot_choose_a_measured_efficiency_point() {
+        let optimizer = DvfsOptimizer::new(make_power_model());
+        let curve = optimizer.build_vf_curve(0, &[(9100, 650), (8800, 600)]);
+        assert!(optimizer.select_operating_point(&curve, TuneTarget::EfficiencyJTH, None).is_none());
+        assert!(optimizer.select_operating_point(&curve, TuneTarget::Efficiency, None).is_some());
+    }
+
+    #[test]
+    fn wp38_dvfs_guarded_respects_shipping_permission_and_psu_ceiling() {
+        let optimizer = DvfsOptimizer::new(make_power_model());
+        let curve = optimizer.build_vf_curve(0, &[(9100, 650), (8800, 600), (8500, 525)]);
+
+        // When voltage actuation is disallowed, DVFS stays pinned to current rail (9100 mV).
+        let (v, f) = optimizer
+            .select_operating_point_guarded(
+                &curve,
+                TuneTarget::Efficiency,
+                None,
+                false,
+                Some(9100),
+                None,
+                63,
+                70.0,
+            )
+            .expect("pinned rail point");
+        assert_eq!(v, 9100);
+        assert_eq!(f, 650);
+
+        // With voltage actuation allowed and a tight PSU ceiling (350 W across 63 chips),
+        // even Hashrate mode is bounded to the lowest-power point.
+        let (v_cap, f_cap) = optimizer
+            .select_operating_point_guarded(
+                &curve,
+                TuneTarget::Hashrate,
+                None,
+                true,
+                Some(9100),
+                Some(350.0),
+                63,
+                70.0,
+            )
+            .expect("psu capped point");
+        assert_eq!(v_cap, 8500);
+        assert_eq!(f_cap, 525);
     }
 }

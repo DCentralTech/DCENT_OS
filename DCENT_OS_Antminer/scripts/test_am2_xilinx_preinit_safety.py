@@ -230,7 +230,7 @@ class Am2XilinxPreinitSafetyTests(unittest.TestCase):
         raw = bytearray(
             (
                 WORKSPACE_ROOT
-                / ""
+                / "vendor-inputs/extractions/s19j-am2-139/mtd4-uboot_env.bin"
             ).read_bytes()
         )
         raw[100] ^= 1

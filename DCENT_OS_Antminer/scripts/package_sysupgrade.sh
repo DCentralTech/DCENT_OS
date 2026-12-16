@@ -84,6 +84,11 @@ PACKAGE_PUBKEY_SIZE=""
 PACKAGE_VERSION="${DCENT_PACKAGE_VERSION:-}"
 PACKAGE_VERSION_SOURCE=""
 PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-release}"
+S9_STORAGE_PROFILE=legacy
+S9_STOCK95_FPGA=""
+S9_STOCK95_RECOVERY=""
+S9_CAPSULE_COMPILER=""
+FIT_WORKDIR=""
 
 # Colors
 RED='\033[1;31m'
@@ -140,26 +145,41 @@ kernel_is_bootm_ready() {
 #
 # Args: $1 = bare kernel (zImage) path
 #       $2 = S9 device tree (.dtb) path
-#       $3 = working/output dir for the .its/.itb (must be writable)
+#       $3 = newly allocated private temporary root (caller owns cleanup)
 #       $4 = FIT description string
 build_nand_kernel_fit() {
     bnkf_kernel="$1"
     bnkf_dtb="$2"
-    bnkf_workdir="$3"
+    bnkf_workroot="$3"
+    bnkf_workdir="$bnkf_workroot/work"
     bnkf_desc="$4"
 
     command -v mkimage >/dev/null 2>&1 \
         || error "mkimage not found (u-boot-tools) — required to wrap the bare zImage into a bootable FIT kernel. Install: sudo apt install u-boot-tools"
+    [ -f "$bnkf_kernel" ] \
+        || error "Bare kernel not found at '$bnkf_kernel'." >&2
     [ -f "$bnkf_dtb" ] \
         || error "S9 device tree not found at '$bnkf_dtb' — required to build the NAND kernel FIT (mirrors the SD build's fdt node)."
 
-    mkdir -p "$bnkf_workdir"
+    # Bash clears errexit inside command substitution. Every operation that
+    # supplies mkimage must therefore refuse explicitly; stale donor bytes
+    # must never survive a failed copy and get sealed into a new package.
+    [ -d "$bnkf_workroot" ] && [ ! -L "$bnkf_workroot" ] \
+        || error "FIT temporary root is absent or unsafe: $bnkf_workroot" >&2
+    mkdir -- "$bnkf_workdir" \
+        || error "Could not create the exclusive FIT staging directory." >&2
     # mkimage reads /incbin/ paths relative to the .its location; stage local
     # copies with stable names so the .its is self-contained and reproducible.
-    cp "$bnkf_kernel" "$bnkf_workdir/kernel.bin"
-    cp "$bnkf_dtb" "$bnkf_workdir/s9_devicetree.dtb"
+    cp -- "$bnkf_kernel" "$bnkf_workdir/kernel.bin" \
+        || error "Could not stage the bare kernel for FIT wrapping." >&2
+    cp -- "$bnkf_dtb" "$bnkf_workdir/s9_devicetree.dtb" \
+        || error "Could not stage the S9 device tree for FIT wrapping." >&2
+    cmp -s -- "$bnkf_kernel" "$bnkf_workdir/kernel.bin" \
+        || error "Staged bare kernel differs from its source." >&2
+    cmp -s -- "$bnkf_dtb" "$bnkf_workdir/s9_devicetree.dtb" \
+        || error "Staged S9 device tree differs from its source." >&2
 
-    cat > "$bnkf_workdir/nand-kernel.its" << ITS_EOF
+    if ! cat > "$bnkf_workdir/nand-kernel.its" << ITS_EOF
 /dts-v1/;
 / {
     description = "$bnkf_desc";
@@ -199,15 +219,58 @@ build_nand_kernel_fit() {
     };
 };
 ITS_EOF
+    then
+        error "Could not write the FIT source description." >&2
+    fi
 
     ( cd "$bnkf_workdir" && mkimage -f nand-kernel.its nand-kernel.itb >/dev/null ) \
         || error "mkimage failed to build the NAND kernel FIT from the bare zImage."
 
     # Defensive: the emitted FIT must actually carry the FIT magic.
-    if ! kernel_is_bootm_ready "$bnkf_workdir/nand-kernel.itb"; then
+    if [ ! -f "$bnkf_workdir/nand-kernel.itb" ] || \
+       [ -L "$bnkf_workdir/nand-kernel.itb" ] || \
+       [ "$(file_magic_hex "$bnkf_workdir/nand-kernel.itb")" != d00dfeed ]; then
         error "Built FIT '$bnkf_workdir/nand-kernel.itb' does not carry FIT magic (d00dfeed) — refusing to package a non-bootable kernel."
     fi
     printf '%s\n' "$bnkf_workdir/nand-kernel.itb"
+}
+
+cleanup_nand_fit_workspace() {
+    local fit_cleanup_status=$?
+    trap - EXIT HUP INT TERM
+    # Only the fixed leaves created by this producer are owned. Unknown
+    # entries are retained; no recursive or mounted-tree traversal occurs.
+    if [ -d "$FIT_WORKDIR" ] && [ ! -L "$FIT_WORKDIR" ]; then
+        if [ -d "$FIT_WORKDIR/work" ] && [ ! -L "$FIT_WORKDIR/work" ]; then
+            for fit_leaf in kernel.bin s9_devicetree.dtb nand-kernel.its nand-kernel.itb nand-kernel.itb.tmp; do
+                rm -f -- "$FIT_WORKDIR/work/$fit_leaf" || fit_cleanup_status=1
+            done
+            rmdir -- "$FIT_WORKDIR/work" || fit_cleanup_status=1
+        elif [ -e "$FIT_WORKDIR/work" ] || [ -L "$FIT_WORKDIR/work" ]; then
+            fit_cleanup_status=1
+        fi
+        rm -f -- "$FIT_WORKDIR/recovery-kernel.bin" || fit_cleanup_status=1
+        rmdir -- "$FIT_WORKDIR" || fit_cleanup_status=1
+    else
+        fit_cleanup_status=1
+    fi
+    [ "$fit_cleanup_status" -eq 0 ] || \
+        echo "FIT producer exited with failure or incomplete temporary-workspace cleanup." >&2
+    exit "$fit_cleanup_status"
+}
+
+ensure_nand_fit_workspace() {
+    if [ -n "${FIT_WORKDIR:-}" ]; then
+        [ -d "$FIT_WORKDIR" ] && [ ! -L "$FIT_WORKDIR" ] \
+            || error "FIT temporary workspace changed identity or disappeared." >&2
+        return 0
+    fi
+    FIT_WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/dcent-nand-fit.XXXXXXXX") \
+        || error "Could not allocate a private FIT wrapping workspace."
+    trap cleanup_nand_fit_workspace EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 }
 
 require_unsigned_lab_override() {
@@ -258,6 +321,10 @@ usage() {
     echo "  --verify-pubkey <pem>  Ed25519 public key used to verify MANIFEST.sig locally"
     echo "  --allow-unsigned-upload  Allow unsigned package upload in lab workflows"
     echo "  --images-dir <dir>  Path to Buildroot output (default: buildroot/output/images)"
+    echo "  --storage-profile <profile>  legacy (default) or am1-s9-stock95-v1"
+    echo "  --stock95-fpga <file>  Exact admitted BOSP system.bit.gz for signed stock95 artifact"
+    echo "  --stock95-recovery-fit <file>  Include exact signed rescue FIT for firmware2-source OTA"
+    echo "  --capsule-compiler <cc>  ARM cross compiler for the small static update owner"
     echo "  --help              Show this help"
     echo ""
     echo "The output tar can be used with:"
@@ -276,23 +343,56 @@ while [ $# -gt 0 ]; do
         --verify-pubkey) VERIFY_PUBKEY="$2"; shift 2 ;;
         --allow-unsigned-upload) ALLOW_UNSIGNED_UPLOAD=true; shift ;;
         --images-dir)  IMAGES_DIR="$2"; shift 2 ;;
+        --storage-profile) S9_STORAGE_PROFILE="$2"; shift 2 ;;
+        --stock95-fpga) S9_STOCK95_FPGA="$2"; shift 2 ;;
+        --stock95-recovery-fit) S9_STOCK95_RECOVERY="$2"; shift 2 ;;
+        --capsule-compiler) S9_CAPSULE_COMPILER="$2"; shift 2 ;;
         --help|-h)     usage; exit 0 ;;
         *)             error "Unknown option: $1" ;;
     esac
 done
+drop2_prepare=0
+if [ "${DCENT_DROP2_PREPARE:-0}" = 1 ]; then
+    [ -z "$SIGNING_KEY" ] && [ -z "$UPLOAD_IP" ] && [ "$VERIFY_PUBKEY" = /inputs/release_ed25519.pub ] ||
+        error "Private post-image capture requires a keyless offline build"
+    dcent_release_run_python "$SCRIPT_DIR/drop2_build_inputs.py" check "$BOARD_NAME" ||
+        error "Invalid private build context"
+    drop2_prepare=1
+fi
+case "$S9_STORAGE_PROFILE" in
+    legacy)
+        [ -z "$S9_STOCK95_RECOVERY" ] || error "--stock95-recovery-fit requires am1-s9-stock95-v1"
+        ;;
+    am1-s9-stock95-v1)
+        [ "$BOARD_NAME" = am1-s9 ] && { [ -n "$SIGNING_KEY" ] || [ "$drop2_prepare" = 1 ]; } || error "stock95 requires S9 and a detached release signing key"
+        [ -z "$UPLOAD_IP" ] || error "stock95 uses the authenticated toolbox install/fleet capsule route; --upload cannot bootstrap an old writer"
+        [ -f "$S9_STOCK95_FPGA" ] || error "stock95 requires --stock95-fpga with the exact admitted gzip artifact"
+        [ -z "$S9_STOCK95_RECOVERY" ] || [ -f "$S9_STOCK95_RECOVERY" ] || error "stock95 recovery FIT input is missing"
+        [ -f "$VERIFY_PUBKEY" ] || error "stock95 requires the independently selected --verify-pubkey"
+        ;;
+    *) error "Unknown storage profile: $S9_STORAGE_PROFILE" ;;
+esac
+if [ -z "$S9_CAPSULE_COMPILER" ]; then
+    for candidate in "$IMAGES_DIR/../host/bin"/arm*-gcc; do
+        [ -x "$candidate" ] || continue
+        S9_CAPSULE_COMPILER=$candidate
+        break
+    done
+    S9_CAPSULE_COMPILER=${S9_CAPSULE_COMPILER:-arm-linux-gnueabihf-gcc}
+fi
 
 # Default output
 if [ -z "$OUTPUT_FILE" ]; then
     OUTPUT_FILE="$IMAGES_DIR/dcentos-sysupgrade.tar"
 fi
 
-if [ "$REQUIRE_RELEASE_KEY" = "1" ] && [ -z "$SIGNING_KEY" ]; then
+if [ "$REQUIRE_RELEASE_KEY" = "1" ] && [ -z "$SIGNING_KEY" ] && [ "$drop2_prepare" = 0 ]; then
     error "DCENT_REQUIRE_RELEASE_KEY=1 but no signing key was provided. Use --signing-key or DCENT_RELEASE_SIGNING_KEY."
 fi
 
 case "$BOARD_NAME" in
     am1-s9)
-        # Probe public-safe vendor boot inputs first. Private knowledge-base/
+        # Probe public-safe vendor boot inputs first. Private vendor-inputs/
         # paths remain a last-resort lab fallback (never documented as required).
         # Honor DCENT_EXTRACTIONS_DIR / DCENT_VENDOR_SOC_BOOT overrides first.
         REPO_ROOT="$(dirname "$PROJECT_ROOT")"
@@ -305,9 +405,9 @@ case "$BOARD_NAME" in
             EXTRACTIONS_DIR="$FIRMWARE_DIR/extractions/s9"
         elif [ -d "$PROJECT_ROOT/extractions/s9" ]; then
             EXTRACTIONS_DIR="$PROJECT_ROOT/extractions/s9"
-        elif [ -d "$REPO_ROOT/knowledge-base/extractions/s9" ]; then
-            echo "WARN: using private lab knowledge-base/extractions/s9 (not a public build input)." >&2
-            EXTRACTIONS_DIR="$REPO_ROOT/knowledge-base/extractions/s9"
+        elif [ -d "$REPO_ROOT/vendor-inputs/extractions/s9" ]; then
+            echo "WARN: using private lab vendor-inputs/extractions/s9 (not a public build input)." >&2
+            EXTRACTIONS_DIR="$REPO_ROOT/vendor-inputs/extractions/s9"
         else
             error "No SoC boot inputs for am1-s9. Set \$DCENT_EXTRACTIONS_DIR or populate vendor/soc-boot/s9/ (see vendor/soc-boot/README.md)."
         fi
@@ -452,8 +552,12 @@ elif [ -f "$EXTRACTIONS_DIR/mtd6_recovery.bin" ]; then
     # Need to extract kernel from recovery FIT
     info "Extracting kernel from recovery FIT image..."
     if command -v dumpimage >/dev/null 2>&1; then
-        dumpimage -T flat_dt -p 0 -o "$IMAGES_DIR/kernel.bin" "$EXTRACTIONS_DIR/mtd6_recovery.bin"
-        KERNEL="$IMAGES_DIR/kernel.bin"
+        ensure_nand_fit_workspace || error "Could not allocate recovery-kernel scratch space."
+        KERNEL="$FIT_WORKDIR/recovery-kernel.bin"
+        dumpimage -T flat_dt -p 0 -o "$KERNEL" "$EXTRACTIONS_DIR/mtd6_recovery.bin" \
+            || error "Could not extract the kernel from the recovery FIT."
+        [ -f "$KERNEL" ] && [ ! -L "$KERNEL" ] && [ -s "$KERNEL" ] \
+            || error "Recovery FIT extraction did not produce a nonempty regular kernel."
     else
         error "dumpimage not found. Install u-boot-tools: sudo apt install u-boot-tools"
     fi
@@ -486,12 +590,16 @@ case "$BOARD_NAME" in
         else
             info "Kernel '$(basename "$KERNEL")' is a bare zImage (magic=$(file_magic_hex "$KERNEL")) — wrapping into a bootable FIT (kernel + S9 DTB, no ramdisk)..."
             FIT_DTB="$EXTRACTIONS_DIR/s9_devicetree.dtb"
-            FIT_WORKDIR="$IMAGES_DIR/nand-kernel-fit-${BOARD_NAME}"
+            # Wrapping reads input images without mutating their directory.
+            # A private unique root also prevents an old FIT/DTB from being
+            # reused after any failed staging operation.
+            ensure_nand_fit_workspace || error "Could not allocate FIT wrapping scratch space."
             FIT_KERNEL=$(build_nand_kernel_fit \
                 "$KERNEL" \
                 "$FIT_DTB" \
                 "$FIT_WORKDIR" \
-                "DCENT_OS $BOARD_NAME NAND kernel (Linux 4.4.92 BraiinsOS + S9 DTB, no ramdisk)")
+                "DCENT_OS $BOARD_NAME NAND kernel (Linux 4.4.92 BraiinsOS + S9 DTB, no ramdisk)") \
+                || error "NAND FIT wrapping failed; refusing to package."
             KERNEL="$FIT_KERNEL"
             info "  Wrapped FIT kernel: $KERNEL (magic=$(file_magic_hex "$KERNEL"))"
         fi
@@ -527,15 +635,18 @@ KERNEL_SIZE=$(stat -c%s "$KERNEL" 2>/dev/null || stat -f%z "$KERNEL" 2>/dev/null
 # the denial is fail-closed on both the host and the target.
 AM1_S9_SELF_UPDATE_FITS=1
 AM1_S9_WINDOW_OVERSIZED_NOTES=""
-if ! AM1_S9_ROOTFS_FIT=$(dcent_zynq_geometry_require_payload_fit "$BOARD_NAME" rootfs "$ROOTFS_SIZE" 2>&1); then
+if ! AM1_S9_ROOTFS_FIT=$(dcent_zynq_geometry_require_storage_payload_fit "$BOARD_NAME" "$S9_STORAGE_PROFILE" rootfs "$ROOTFS_SIZE" 2>&1); then
     AM1_S9_SELF_UPDATE_FITS=0
     AM1_S9_WINDOW_OVERSIZED_NOTES="$AM1_S9_WINDOW_OVERSIZED_NOTES$AM1_S9_ROOTFS_FIT
 "
 fi
-if ! AM1_S9_KERNEL_FIT=$(dcent_zynq_geometry_require_payload_fit "$BOARD_NAME" kernel "$KERNEL_SIZE" 2>&1); then
+if ! AM1_S9_KERNEL_FIT=$(dcent_zynq_geometry_require_storage_payload_fit "$BOARD_NAME" "$S9_STORAGE_PROFILE" kernel "$KERNEL_SIZE" 2>&1); then
     AM1_S9_SELF_UPDATE_FITS=0
     AM1_S9_WINDOW_OVERSIZED_NOTES="$AM1_S9_WINDOW_OVERSIZED_NOTES$AM1_S9_KERNEL_FIT
 "
+fi
+if [ "$S9_STORAGE_PROFILE" = am1-s9-stock95-v1 ] && [ "$AM1_S9_SELF_UPDATE_FITS" = 0 ]; then
+    error "stock95 package exceeds its explicit 8MiB/20MiB payload capacities"
 fi
 if [ "$AM1_S9_SELF_UPDATE_FITS" -eq 0 ]; then
     warn "am1-s9 payload exceeds the live-sysupgrade (self-update) window;"
@@ -555,15 +666,6 @@ info "Rootfs: $(basename "$ROOTFS") ($((ROOTFS_SIZE / 1024)) KB)"
 info "Board:  $BOARD_NAME"
 info "Version: $PACKAGE_VERSION (${PACKAGE_VERSION_SOURCE:-DCENT_PACKAGE_VERSION})"
 info "Status: $PACKAGE_STATUS"
-
-BUILD_TARGET_DIR="$FIRMWARE_DIR/buildroot/output/target"
-if [ -f "$BUILD_TARGET_DIR/usr/local/bin/dcentrald" ]; then
-    dcent_require_dcentrald_version_match \
-        "$BUILD_TARGET_DIR" \
-        "$BUILD_TARGET_DIR/usr/local/bin/dcentrald" \
-        "package_sysupgrade" \
-        "$FIRMWARE_DIR/dcentrald/Cargo.toml"
-fi
 
 # =============================================================================
 # Build Sysupgrade Tar
@@ -628,6 +730,40 @@ info "Toolbox route contract: install_mode=$S9_TOOLBOX_INSTALL_MODE"
 cp "$KERNEL" "$SYSUPGRADE_DIR/kernel"
 cp "$ROOTFS" "$SYSUPGRADE_DIR/root"
 
+# Inspect the bytes that will be signed, including --images-dir inputs. A
+# buildroot/output/target check can inspect an unrelated build or silently
+# disappear when only the completed images were retained. A mismatched version
+# installs successfully but can never satisfy the host's expected-version proof.
+python3 "$SCRIPT_DIR/lib/rootfs_package_version.py" \
+    --rootfs "$SYSUPGRADE_DIR/root" --version "$PACKAGE_VERSION" || \
+    error "Package version does not match the actual packaged runtime; refusing to seal"
+
+S9_STORAGE_FIELDS=""
+if [ "$S9_STORAGE_PROFILE" = am1-s9-stock95-v1 ]; then
+    S9_RECOVERY_ARGS=()
+    if [ -n "$S9_STOCK95_RECOVERY" ]; then
+        S9_RECOVERY_ARGS=(--recovery-fit "$S9_STOCK95_RECOVERY")
+    fi
+    S9_ARTIFACTS_JSON=$(python3 "$SCRIPT_DIR/build_stock95_capsule.py" \
+        --output "$SYSUPGRADE_DIR/stock95-updater.tar" --fpga "$S9_STOCK95_FPGA" \
+        --compiler "$S9_CAPSULE_COMPILER" --epoch "$SOURCE_DATE_EPOCH" \
+        "${S9_RECOVERY_ARGS[@]}" \
+        --build-receipt "$STAGING/stock95-runtime-build.json") || error "stock95 owner/artifact sealing failed"
+    S9_TARGET_RUNTIME=$(python3 "$SCRIPT_DIR/lib/stock95_target_runtime.py" \
+        --rootfs "$ROOTFS" --capsule "$SYSUPGRADE_DIR/stock95-updater.tar" \
+        --pubkey "${DCENT_RELEASE_ANCHOR_FILE:-$VERIFY_PUBKEY}" --s99 "$FIRMWARE_DIR/br2_external_dcentos/board/zynq/rootfs-overlay/etc/init.d/S99upgrade" \
+        --build-receipt "$STAGING/stock95-runtime-build.json") || error "stock95 target source/runtime/key admission failed"
+    S9_STORAGE_FIELDS='"storage_profile": "am1-s9-stock95-v1",
+  "initialize_inactive": true,
+  "artifacts": '"$S9_ARTIFACTS_JSON"',
+  "target_runtime": '"$S9_TARGET_RUNTIME"','
+else
+    # Ordinary S9 OTA staging must never carry stock95 companions.
+    for forbidden_stock95 in stock95-updater.tar system.bit.gz recovery.itb; do
+        [ ! -e "$SYSUPGRADE_DIR/$forbidden_stock95" ] || error "ordinary legacy OTA staging forbids stock95 companion $forbidden_stock95"
+    done
+fi
+
 # Brick-safety gate: the staged kernel member MUST be a bootm-ready container
 # (FIT d00dfeed or legacy uImage 27051956). A bare zImage here is the .135
 # brick. This is the last line of defense before the tar is sealed.
@@ -656,7 +792,7 @@ EOF
 METADATA_SIZE=$(stat -c%s "$SYSUPGRADE_DIR/METADATA" 2>/dev/null || stat -f%z "$SYSUPGRADE_DIR/METADATA" 2>/dev/null)
 METADATA_SHA256=$(sha256sum "$SYSUPGRADE_DIR/METADATA" | awk '{print $1}')
 
-if [ -n "$SIGNING_KEY" ]; then
+if [ -n "$SIGNING_KEY" ] || [ "$drop2_prepare" = 1 ]; then
     require_canonical_authority_status
     MANIFEST_PROFILE="dcentos.sysupgrade-authority/v1"
 else
@@ -711,6 +847,7 @@ cat > "$SYSUPGRADE_DIR/MANIFEST.json" << EOF
       "sha256": "$METADATA_SHA256"
     }
   },
+  $S9_STORAGE_FIELDS
   "toolbox": {
     "install_command": "dcent install <ip> -f $ARTIFACT_FILENAME",
     "update_command": $S9_TOOLBOX_UPDATE_COMMAND_JSON,
@@ -723,9 +860,9 @@ cat > "$SYSUPGRADE_DIR/MANIFEST.json" << EOF
 EOF
 
 SIGNED_PACKAGE=false
-if [ -n "$SIGNING_KEY" ]; then
+if [ -n "$SIGNING_KEY" ] || [ "$drop2_prepare" = 1 ]; then
     command -v openssl >/dev/null 2>&1 || error "openssl is required to sign MANIFEST.json"
-    [ -f "$SIGNING_KEY" ] || error "Signing key not found: $SIGNING_KEY"
+    [ "$drop2_prepare" = 1 ] || [ -f "$SIGNING_KEY" ] || error "Signing key not found: $SIGNING_KEY"
     if [ -n "$VERIFY_PUBKEY" ]; then
         [ -f "$VERIFY_PUBKEY" ] || error "Verification public key not found: $VERIFY_PUBKEY"
         PACKAGE_PUBKEY="$VERIFY_PUBKEY"
@@ -783,6 +920,7 @@ if [ -n "$SIGNING_KEY" ]; then
       "sha256": "$PACKAGE_PUBKEY_HASH"
     }
   },
+  $S9_STORAGE_FIELDS
   "toolbox": {
     "install_command": "dcent install <ip> -f $ARTIFACT_FILENAME",
     "update_command": $S9_TOOLBOX_UPDATE_COMMAND_JSON,
@@ -793,6 +931,11 @@ if [ -n "$SIGNING_KEY" ]; then
   }
 }
 EOF
+    if [ "$drop2_prepare" = 1 ]; then
+        dcent_release_run_python "$SCRIPT_DIR/drop2_build_inputs.py" package "$BOARD_NAME" "$SYSUPGRADE_DIR" ||
+            error "S9 unsigned post-image capture failed"
+        exit 0
+    fi
     [ -f "$SCRIPT_DIR/sign_release_artifact.py" ] \
         || error "Exact release artifact signer is missing: $SCRIPT_DIR/sign_release_artifact.py"
     dcent_release_run_python "$SCRIPT_DIR/sign_release_artifact.py" \
@@ -839,12 +982,14 @@ tar tf "$OUTPUT_FILE" | while read -r line; do
     echo "  $line"
 done
 
-tar tf "$OUTPUT_FILE" | grep -q "$SYSUPGRADE_SUBDIR/MANIFEST.json" || \
+# Drain the complete listing: grep -q can close its pipe after an early
+# match, making tar die with SIGPIPE under pipefail despite a valid archive.
+tar tf "$OUTPUT_FILE" | grep -Fx "$SYSUPGRADE_SUBDIR/MANIFEST.json" >/dev/null || \
     error "Manifest missing from sysupgrade tar"
 if $SIGNED_PACKAGE; then
-    tar tf "$OUTPUT_FILE" | grep -q "$SYSUPGRADE_SUBDIR/MANIFEST.sig" || \
+    tar tf "$OUTPUT_FILE" | grep -Fx "$SYSUPGRADE_SUBDIR/MANIFEST.sig" >/dev/null || \
         error "Signature missing from signed sysupgrade tar"
-    tar tf "$OUTPUT_FILE" | grep -q "$SYSUPGRADE_SUBDIR/release_ed25519.pub" || \
+    tar tf "$OUTPUT_FILE" | grep -Fx "$SYSUPGRADE_SUBDIR/release_ed25519.pub" >/dev/null || \
         error "Verification key missing from signed sysupgrade tar"
 fi
 
@@ -967,6 +1112,12 @@ if [ -n "$UPLOAD_IP" ]; then
         echo "  2. Ask the target sysupgrade flow to stage/write the inactive firmware slot"
         echo "  3. Request reboot into the staged DCENTos image"
         echo ""
+        echo "BraiinsOS settings are intentionally NOT carried across this one-time"
+        echo "vendor transition (foreign config would be unpacked into the Buildroot"
+        echo "DCENT_OS rootfs where nothing consumes it); after this transition,"
+        echo "DCENT->DCENT updates preserve operator settings — see the preserve"
+        echo "list in this script's post-build summary."
+        echo ""
         echo -e "${RED}The miner will be unreachable during sysupgrade/reboot (~2 minutes).${NC}"
         echo ""
 
@@ -976,8 +1127,21 @@ if [ -n "$UPLOAD_IP" ]; then
             $SSH_CMD "killall bosminer 2>/dev/null; sleep 1" 2>/dev/null || true
 
             info "Requesting sysupgrade (this will disconnect SSH)..."
-            # sysupgrade -n = no config preservation (clean DCENTos install)
-            # The -n flag ensures BraiinsOS config doesn't leak into DCENTos
+            # sysupgrade -n = no config preservation across the ONE-TIME
+            # BraiinsOS -> DCENT_OS vendor transition.
+            #
+            # EA-01 adjudication (adversarial campaign 2026-11-03): this
+            # leg is verified-BraiinsOS-only (FW_TYPE check above), so the
+            # RUNNING sysupgrade is BraiinsOS's OpenWrt-style one; -n
+            # prevents foreign BraiinsOS config (OpenWrt /etc/config,
+            # bosminer settings) being packed into sysupgrade.tgz and
+            # unpacked into the Buildroot DCENT_OS rootfs where nothing
+            # consumes it. It is NOT a settings-discard on DCENT updates:
+            # the DCENT am1-s9 writer (/usr/sbin/sysupgrade in the S9
+            # rootfs overlay) preserves operator settings unconditionally
+            # via the dcent_persist_* contract and REFUSES -n outright
+            # ("Unknown option: -n"). Do not copy this -n onto the
+            # DCENT->DCENT self-update path.
             $SSH_CMD "sysupgrade -n /data/dcentos-sysupgrade.tar" 2>/dev/null || true
 
             echo ""
@@ -1049,14 +1213,44 @@ if [ -z "$UPLOAD_IP" ]; then
         echo "  1. This script with --upload (S9 / am1-s9 only):"
         echo "     $(basename "$0") --upload <miner_ip>"
         echo ""
-        echo "  2. SSH + sysupgrade (stage on /data — /tmp is 64 MB tmpfs on S9):"
+        echo "  2. SSH + sysupgrade, settings preserved by default"
+        echo "     (stage on /data — /tmp is 64 MB tmpfs on S9):"
         echo "     scp -O $OUTPUT_FILE root@<miner_ip>:/data/"
-        echo "     ssh root@<miner_ip> 'sysupgrade -n /data/$(basename "$OUTPUT_FILE")'"
+        echo "     ssh root@<miner_ip> 'sysupgrade /data/$(basename "$OUTPUT_FILE")'"
         echo ""
-        echo "  3. BraiinsOS Web UI compatibility upload:"
+        echo "     Do NOT pass -n: the DCENT am1-s9 sysupgrade preserves"
+        echo "     operator settings on every update and REFUSES -n with"
+        echo "     'Unknown option: -n' (there is no discard mode)."
+        echo ""
+        echo "     PRESERVE LIST (am1-s9 self-update; carried across by the"
+        echo "     on-target dcent_persist_* contract, verified after staging):"
+        echo "       /data/keys            SSH host keys + authorized_keys +"
+        echo "                             entropy seed (seed itself rotates)"
+        echo "       /data/config          miner configuration"
+        echo "       /data/profiles        tuning profiles"
+        echo "       /data/dcent           dashboard auth.json + authorized_keys"
+        echo "       /data/network         network configuration"
+        echo "       /data/vendor-first-install   first-install bookkeeping"
+        echo "       /data/dcentrald.toml  daemon configuration"
+        echo "       /data/dcentos-compat compatibility state"
+        echo ""
+        echo "     Clean slate (opt-OUT, advanced): there is no -n on the"
+        echo "     DCENT writer — reset settings from the dashboard/API after"
+        echo "     the update, or move the listed /data entries aside BEFORE"
+        echo "     updating (a bare /data wipe loses the rollback identity)."
+        echo ""
+        echo "  3. BraiinsOS Web UI compatibility upload (one-time vendor"
+        echo "     transition, BraiinsOS -> DCENT_OS):"
         echo "     Open http://<miner_ip> → System → Firmware → Flash Image"
         echo "     Upload: $(basename "$OUTPUT_FILE")"
         echo "     Check 'Do not preserve settings' → Flash"
+        echo ""
+        echo "     The checkbox matters ONLY on this transition: the running"
+        echo "     sysupgrade is BraiinsOS's, and leaving 'preserve' checked"
+        echo "     would unpack foreign BraiinsOS config (OpenWrt /etc/config,"
+        echo "     bosminer settings) into the Buildroot DCENT_OS rootfs where"
+        echo "     nothing consumes it. DCENT->DCENT updates (method 2) preserve"
+        echo "     per the list above."
         echo ""
         echo -e "  After target reboot and management reachability: ${GREEN}ssh root@<miner_ip>${NC} (bootstrap password: ${BOLD}dcentral${NC})"
         echo "  First reachable boot: open the dashboard and set the owner password before using the API."

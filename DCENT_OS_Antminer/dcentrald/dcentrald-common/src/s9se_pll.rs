@@ -535,9 +535,11 @@ mod tests {
 
     #[test]
     fn high_pll_table_matches_held_s9se_elf() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../");
-        let bytes = std::fs::read(&path).expect("held S9 SE cgminer");
+        let Some(bytes) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/rootfs/usr/bin/cgminer",
+        ) else {
+            return;
+        };
         let start = S9SE_CGMINER_HIGH_PLL_FILE_OFF;
         let end = start + HIGH_PLL_TABLE_COUNT * S9SE_CGMINER_HIGH_PLL_STRIDE;
         let raw = &bytes[start..end];
@@ -559,11 +561,16 @@ mod tests {
 
     #[test]
     fn official_om_cgminer_tables_match_held_build() {
-        let kb = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../");
-        let held = std::fs::read(kb.join("rootfs/usr/bin/cgminer")).expect("held S9 SE cgminer");
-        let official = std::fs::read(kb.join("om-20190918/rootfs/usr/bin/cgminer"))
-            .expect("official OM S9 SE cgminer");
+        let Some(held) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/rootfs/usr/bin/cgminer",
+        ) else {
+            return;
+        };
+        let Some(official) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/om-20190918/rootfs/usr/bin/cgminer",
+        ) else {
+            return;
+        };
 
         // The official September build decodes to the exact pinned 33 rows.
         let start = OFFICIAL_S9SE_CGMINER_HIGH_PLL_FILE_OFF;

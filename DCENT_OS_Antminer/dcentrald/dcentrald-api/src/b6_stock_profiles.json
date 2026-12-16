@@ -1,0 +1,285 @@
+[
+  {
+    "board_target": "amlogic-s21plus",
+    "stock_sha256": "d2a511bacb9ae8817706bd4ce9a2298b084f9d82b29495288e28b03cfa95a548",
+    "member_sha256": "d2a511bacb9ae8817706bd4ce9a2298b084f9d82b29495288e28b03cfa95a548",
+    "release": "20250422",
+    "controller": "AML",
+    "medium": "air",
+    "engine": "bm1370-serial",
+    "route": "sd-trial",
+    "selectors": [
+      "A3HB70701"
+    ]
+  },
+  {
+    "board_target": "amlogic-s21plusplus",
+    "stock_sha256": "c0ab12a69d15de5cc4f1743d6aca946806f0a209e88ca660954e0440d02abfeb",
+    "member_sha256": "c0ab12a69d15de5cc4f1743d6aca946806f0a209e88ca660954e0440d02abfeb",
+    "release": "20260630",
+    "controller": "AML",
+    "medium": "air",
+    "engine": "bm1370-serial",
+    "route": "sd-trial",
+    "selectors": [
+      "A3HB70705"
+    ]
+  },
+  {
+    "board_target": "amlogic-s21proplus",
+    "stock_sha256": "e60fbd13e9c40e2a649a2667ef1ac3aaf98c2e96d8a4213671590fafe3a474ed",
+    "member_sha256": "e60fbd13e9c40e2a649a2667ef1ac3aaf98c2e96d8a4213671590fafe3a474ed",
+    "release": "20260814",
+    "controller": "AML",
+    "medium": "air",
+    "engine": "bm1370-serial",
+    "route": "sd-trial",
+    "selectors": [
+      "A3HB70606"
+    ]
+  },
+  {
+    "board_target": "amlogic-s21proplus",
+    "stock_sha256": "fd73468963458ee99d5bcdef62a6783f3533e33dbf05acaf6efb5f9d0bc9645d",
+    "member_sha256": "fd73468963458ee99d5bcdef62a6783f3533e33dbf05acaf6efb5f9d0bc9645d",
+    "release": "20261109",
+    "controller": "AML",
+    "medium": "air",
+    "engine": "bm1370-serial",
+    "route": "sd-trial",
+    "selectors": [
+      "A3HB70606"
+    ]
+  },
+  {
+    "board_target": "am2-s23e-u2h",
+    "stock_sha256": "ae5c7ba7ad9fc676ed3440ce1e10db314fa9627c1d917e7d4fd3f229652458d1",
+    "member_sha256": "ae5c7ba7ad9fc676ed3440ce1e10db314fa9627c1d917e7d4fd3f229652458d1",
+    "release": "20260921",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "s23e-stock240",
+    "route": "sd-trial",
+    "selectors": [
+      "U2HB83601",
+      "U2HB83602"
+    ]
+  },
+  {
+    "board_target": "am2-s21-hydro",
+    "stock_sha256": "66ee4e64a55c80ff026ec80b97c8ea4ae085f61845cecb9278b072dd276a1e69",
+    "member_sha256": "66ee4e64a55c80ff026ec80b97c8ea4ae085f61845cecb9278b072dd276a1e69",
+    "release": "20240519",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "HHB68501",
+      "HHB68502",
+      "HHB68503"
+    ]
+  },
+  {
+    "board_target": "am2-s21-hydro",
+    "stock_sha256": "b711fb6eee5b863c56bc8e7728778b4f979e9a2f7644cdfbf1d6c970a0da5934",
+    "member_sha256": "b711fb6eee5b863c56bc8e7728778b4f979e9a2f7644cdfbf1d6c970a0da5934",
+    "release": "20260224",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "HHB68501",
+      "HHB68502",
+      "HHB68503"
+    ]
+  },
+  {
+    "board_target": "am2-s21plus-hydro",
+    "stock_sha256": "9a8e5c90639c48ffbfc723f9423d81ba4c24031ee9366de130214977b3fd0e1e",
+    "member_sha256": "e02a8d9e6e7bf2bd4db60165c84c1b2f469b11f19abc3dddc658c6b944217902",
+    "release": "20250219",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70701"
+    ]
+  },
+  {
+    "board_target": "cv1835-s21plus-hydro",
+    "stock_sha256": "9a8e5c90639c48ffbfc723f9423d81ba4c24031ee9366de130214977b3fd0e1e",
+    "member_sha256": "de227bebfb81974d26dc6e111674b143b0e1eb0f114389a3282d458b4d47769e",
+    "release": "20250219",
+    "controller": "CV1835",
+    "medium": "liquid",
+    "engine": "cv1835-work",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70701"
+    ]
+  },
+  {
+    "board_target": "am2-s21plus-hydro",
+    "stock_sha256": "b7ece471d71f225965db94721a95a4e3c09ef1eed50c637e30639e7e3bf08719",
+    "member_sha256": "16b9e67520945d5ca2009b9810539cd1b2a5f302364a31c20974b97f5e4db0bd",
+    "release": "20251024",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70701"
+    ]
+  },
+  {
+    "board_target": "am2-s21plus-hydro-hv",
+    "stock_sha256": "b7ece471d71f225965db94721a95a4e3c09ef1eed50c637e30639e7e3bf08719",
+    "member_sha256": "16b9e67520945d5ca2009b9810539cd1b2a5f302364a31c20974b97f5e4db0bd",
+    "release": "20251024",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70704"
+    ]
+  },
+  {
+    "board_target": "am2-s21plus-hydro",
+    "stock_sha256": "ad8a695385bdd29a81975b5f8cefcc5a196546b9f825b7e5c5d5b92e937de53a",
+    "member_sha256": "e604ab785fa68964a35011ea73cfbeb8e25daf83d7008899ac936ed1e0b20b8d",
+    "release": "20261111",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70701"
+    ]
+  },
+  {
+    "board_target": "am2-s21plus-hydro-hv",
+    "stock_sha256": "ad8a695385bdd29a81975b5f8cefcc5a196546b9f825b7e5c5d5b92e937de53a",
+    "member_sha256": "e604ab785fa68964a35011ea73cfbeb8e25daf83d7008899ac936ed1e0b20b8d",
+    "release": "20261111",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70704"
+    ]
+  },
+  {
+    "board_target": "am2-s21xp-hydro",
+    "stock_sha256": "4b925e200ce5867d6c3b88789f22827cccb0c7900925761bf03f40716a3980d1",
+    "member_sha256": "4b925e200ce5867d6c3b88789f22827cccb0c7900925761bf03f40716a3980d1",
+    "release": "20260108",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70501"
+    ]
+  },
+  {
+    "board_target": "am2-s21xp-hydro-hv",
+    "stock_sha256": "4b925e200ce5867d6c3b88789f22827cccb0c7900925761bf03f40716a3980d1",
+    "member_sha256": "4b925e200ce5867d6c3b88789f22827cccb0c7900925761bf03f40716a3980d1",
+    "release": "20260108",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70502"
+    ]
+  },
+  {
+    "board_target": "am2-s21xp-hydro",
+    "stock_sha256": "383d57370af32ad207f4fe2d1bb01876ac75fad3bf013907f21455bc1cab645a",
+    "member_sha256": "383d57370af32ad207f4fe2d1bb01876ac75fad3bf013907f21455bc1cab645a",
+    "release": "20241011",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70501"
+    ]
+  },
+  {
+    "board_target": "am2-s21e-hydro",
+    "stock_sha256": "4c8343588ec93ce2395f0ea2fd2cb1d40d2cb88ff222d4d9f91f556a443ba660",
+    "member_sha256": "2c63387f2d5980f6f70dfcd7da2c3bb46eddfc05ff2748435a7dfcf9315a693d",
+    "release": "20251016",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70801",
+      "H6HB70802"
+    ]
+  },
+  {
+    "board_target": "am2-s21e-xp-hydro",
+    "stock_sha256": "e838420d04922a6295f418c74feb7c2234b2ef9e130a538231a010bf941c9491",
+    "member_sha256": "e838420d04922a6295f418c74feb7c2234b2ef9e130a538231a010bf941c9491",
+    "release": "20250106",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70602"
+    ]
+  },
+  {
+    "board_target": "am2-s21e-xp-hydro",
+    "stock_sha256": "7efcb55bc43bb3d3ae62c58f4b4e0180d53ddca583babcd26b0cb5678424f058",
+    "member_sha256": "7efcb55bc43bb3d3ae62c58f4b4e0180d53ddca583babcd26b0cb5678424f058",
+    "release": "20260227",
+    "controller": "Zynq",
+    "medium": "liquid",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "H6HB70602"
+    ]
+  },
+  {
+    "board_target": "cv1835-t21",
+    "stock_sha256": "d08a617223c8916c717f1aa1474e116782726d5c4f9667bfd2c28a170dca9edd",
+    "member_sha256": "0798c01c102f594c1d58060f80adf285f37c726a8bf1522bfcb1a4bf0a92bbc5",
+    "release": "20251113",
+    "controller": "CV1835",
+    "medium": "air",
+    "engine": "cv1835-work",
+    "route": "sd-trial",
+    "selectors": [
+      "BHB68701",
+      "BHB68703",
+      "BHB68705"
+    ]
+  },
+  {
+    "board_target": "t21-xil",
+    "stock_sha256": "d08a617223c8916c717f1aa1474e116782726d5c4f9667bfd2c28a170dca9edd",
+    "member_sha256": "19bb2be829d0f18c53e1d821b9f7d4dc996bbe833b36dd4fa6e074452b012f25",
+    "release": "20251113",
+    "controller": "Zynq",
+    "medium": "air",
+    "engine": "zynq-fifo",
+    "route": "sd-trial",
+    "selectors": [
+      "BHB68701",
+      "BHB68703",
+      "BHB68705"
+    ]
+  }
+]

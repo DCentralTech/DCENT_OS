@@ -111,7 +111,7 @@ class S9SeLedgerConvergenceTests(unittest.TestCase):
             "slot_policy: SlotPolicy::LabGated",
             "release_channel: ReleaseChannel::Beta",
             "first_install_supported: false",
-            "mining_default_enabled: false",
+            "mining_default_enabled: true",
             "enablement: C43_NATIVE_MEDIA_ENABLEMENT",
         ):
             self.assertIn(boundary, constructor)

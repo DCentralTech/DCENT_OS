@@ -52,6 +52,10 @@ try {
             throw "cargo build failed for $($target.board_target)"
         }
 
+        if ($target.PSObject.Properties["ds4432u"]) {
+            Write-Host "DS4432U: $($target.board_target) compile-only"
+            continue
+        }
         Write-Host "==> Packaging $($target.board_target)"
         & (Join-Path $PSScriptRoot "package-firmware.ps1") `
             -TargetDir $releaseDir `

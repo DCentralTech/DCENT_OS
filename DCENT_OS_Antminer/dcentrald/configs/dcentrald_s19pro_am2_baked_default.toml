@@ -1,5 +1,5 @@
 # DCENT_OS hardware beta default: AM2 S19 Pro / BM1398 / NBP1901.
-# Configure a pool and enable mining after this idle-first image boots.
+# Configure your pool and worker after this idle-first image boots.
 # The image includes exact am2-s19pro / BM1398 experimental admission.
 #
 # The native owner requires exact EEPROM identity, loaded-fabric evidence,
@@ -30,7 +30,7 @@ password = "x"
 protocol = "sv1"
 
 [mining]
-enabled = false
+enabled = true
 
 voltage_mv = 12800
 

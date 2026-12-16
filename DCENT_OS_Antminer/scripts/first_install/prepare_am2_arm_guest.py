@@ -76,7 +76,7 @@ def build(guest: Path, donor: Path, kernel: Path, tools: Path):
     # the host container decoder is independently exercised with real backup.
     metadata = json.dumps({"fixture": True}).encode()
     backup = (MAGIC + struct.pack(">I", len(metadata)) + metadata).ljust(1048576, b"\xff") + compressed
-    archive = WORKSPACE / ""
+    archive = WORKSPACE / "vendor-inputs/firmware-archive/braiins-26.08.1/braiins-os_zynq-bm3-am2_ssh_2026-08-20-0-33fea20e-26.08.1-plus.tar.gz"
     with tarfile.open(archive) as tar:
         bitstream = tar.extractfile("firmware/system.bit.gz").read()
     # The stage1 only writes this bounded recovery container. Bootstrap and

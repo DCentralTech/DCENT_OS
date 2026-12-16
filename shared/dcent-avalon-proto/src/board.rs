@@ -409,7 +409,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "24041001_08b0955_0196aba",
         aup_fmt_ver: 2,
         source_zip_sha256: "ea4a836f975ea4ed5b1220d89644bc39c4fc704a2f76047c4068e8bfec28b3e6",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a1346/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3200CPlus),
         hashboards_per_chassis: X3_CHASSIS,
         freq_envelope_mhz: NO_FREQ,
@@ -429,7 +429,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "23052402_6d4cd98_52772d0",
         aup_fmt_ver: 2,
         source_zip_sha256: "684dc6767f2eff38e2cb2f13d9899b5a0e3376876f0b90d6513e8566387d1e8f",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a1346n/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3200CPlus),
         hashboards_per_chassis: X3_CHASSIS,
         freq_envelope_mhz: NO_FREQ,
@@ -453,7 +453,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "24102511_08b0955_aeae7e2t",
         aup_fmt_ver: 2,
         source_zip_sha256: "ef1d0f9ef82ee8030b62afd42053adf44cdfc4db4f70e1a276f94de956e16f52",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a1466hs/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3198S),
         hashboards_per_chassis: X3_CHASSIS,
         // The +448-byte delta vs a14xi is BELIEVED to be exactly the extended
@@ -475,7 +475,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "24061401_08b0955_841e057",
         aup_fmt_ver: 2,
         source_zip_sha256: "e69606341ea56a9927b8c929dac13756264de1d75a866c4251997bc96520076d",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a14x/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3198S),
         hashboards_per_chassis: X3_CHASSIS,
         freq_envelope_mhz: NO_FREQ,
@@ -494,7 +494,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "24043002_08b0955_e9f87ac",
         aup_fmt_ver: 2,
         source_zip_sha256: "a2b49f19a93d294251dc9fa5299d315cdb6631b6d5f74d93896411c5ddaa9ec5",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a14xi/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3198S),
         hashboards_per_chassis: X3_CHASSIS,
         freq_envelope_mhz: NO_FREQ,
@@ -514,7 +514,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "24071901_25462b2_629a6f2t",
         aup_fmt_ver: 2,
         source_zip_sha256: "9e2b56c43ee05d0f91675b473ebcebcc92b60a883ec6a77f73c7346c19974317",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a1566hs/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3197S),
         hashboards_per_chassis: X3_CHASSIS,
         freq_envelope_mhz: NO_FREQ,
@@ -533,7 +533,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "24082801_25462b2_3a3e74f",
         aup_fmt_ver: 2,
         source_zip_sha256: "74f293c9ade16559f79f431a4d367208379fc5a5186c9b0897ec2cdc942a294d",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a15x/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3197S),
         hashboards_per_chassis: X3_CHASSIS,
         freq_envelope_mhz: NO_FREQ,
@@ -552,7 +552,7 @@ pub const REGISTRY: [AvalonBoardProfile; 8] = [
         firmware_ver: "24090201_25462b2_03d0d8f",
         aup_fmt_ver: 2,
         source_zip_sha256: "9fa5ad9ce40ca1284462beaeb83ba1459291a47c96d0a8fb018a8f30695ca6b9",
-        held_evidence_path: "",
+        held_evidence_path: "knowledge-base/extractions/avalon-industrial/a15xi/",
         asics_per_hashboard: asics_per_hashboard(AvalonSilicon::A3197S),
         hashboards_per_chassis: X3_CHASSIS,
         freq_envelope_mhz: NO_FREQ,
@@ -579,6 +579,104 @@ pub fn resolve(model: &str) -> Result<&'static AvalonBoardProfile, BoardRegistry
 /// Every registry row belonging to one silicon family.
 pub fn by_silicon(silicon: AvalonSilicon) -> impl Iterator<Item = &'static AvalonBoardProfile> {
     REGISTRY.iter().filter(move |b| b.silicon == silicon)
+}
+
+// ── Avalon Q (K230 industrial — 160×A3197S, 4-chain, 4-fan, PSU4100-G3) ─────
+//
+// Kept BESIDE the 8-row K210 AUP-backed `REGISTRY` because Avalon Q is a K230
+// platform for which we do NOT hold a stock AUP/kdimg donor yet. Resolution
+// supplies identity and architectural geometry ONLY; energizing and native TX
+// remain strictly fail-closed until bench gates B14/B15/B16 and a verified
+// stock donor / 512 MiB SPI-NAND map land.
+
+/// Identity-only target profile for the K230-based Canaan Avalon Q (160×A3197S,
+/// 4 chains × 40 chips, 4 fans via aux-MCU, PSU4100-G3 over I2C 0x2C,
+/// TCA9546A I2C mux at 0x70).
+#[derive(Debug, Clone, Copy)]
+pub struct AvalonQTargetProfile {
+    pub model_id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub product_name: &'static str,
+    pub silicon: AvalonSilicon,
+    pub controller_soc_name: &'static str,
+    pub total_asics: Evidence<u16>,
+    pub chain_count: u8,
+    pub asics_per_chain: u16,
+    pub fan_count: u8,
+    pub psu_model: &'static str,
+    pub psu_i2c_addr: u8,
+    pub tca9546a_i2c_addr: u8,
+    pub chain_uarts: [&'static str; 4],
+    pub freq_envelope_mhz: Evidence<FreqEnvelopeMhz>,
+    pub core_voltage_envelope_mv: Evidence<CoreVoltageEnvelopeMv>,
+}
+
+const AVALON_Q_MISSING_BENCH: &str = "Avalon Q K230 bench capture pending: B14 (chain-reset line), \
+     B15 (PSU4100-G3 hard-kill & setpoints), B16 (4-fan aux-MCU PWM init), and stock Avalon Q \
+     donor / 512 MiB SPI-NAND partition map are unverified";
+
+/// Canonical identity-only profile for Canaan Avalon Q (`avalon-q-k230`).
+pub const AVALON_Q: AvalonQTargetProfile = AvalonQTargetProfile {
+    model_id: "avalon-q-k230",
+    aliases: &["avalon-q", "avalon-q-k230", "avalonq", "avalon_q"],
+    product_name: "Avalon Q",
+    silicon: AvalonSilicon::A3197S,
+    controller_soc_name: "K230",
+    total_asics: Evidence::Derived {
+        value: 160,
+        source: " — 4 chains × 40×A3197S (derived; bench B13/B14 confirmation owed)",
+    },
+    chain_count: 4,
+    asics_per_chain: 40,
+    fan_count: 4,
+    psu_model: "PSU4100-G3",
+    psu_i2c_addr: 0x2C,
+    tca9546a_i2c_addr: 0x70,
+    chain_uarts: ["/dev/ttyS1", "/dev/ttyS2", "/dev/ttyS3", "/dev/ttyS4"],
+    freq_envelope_mhz: Evidence::Unknown {
+        why: AVALON_Q_MISSING_BENCH,
+    },
+    core_voltage_envelope_mv: Evidence::Unknown {
+        why: AVALON_Q_MISSING_BENCH,
+    },
+};
+
+impl AvalonQTargetProfile {
+    /// Native TX is NOT authorized until B14/B15/B16 and chain captures land.
+    pub const fn native_tx_authorized(&self) -> bool {
+        false
+    }
+
+    /// Energization is strictly forbidden until B15 (PSU4100-G3 hard-kill) and
+    /// thermal/fan custody are bench-verified on a physical Avalon Q unit.
+    pub const fn is_energizable(&self) -> bool {
+        false
+    }
+
+    /// Fail-closed mining validation naming every missing Avalon Q bench gate.
+    pub fn validate_for_mining(&self) -> Result<(), BoardRegistryError> {
+        Err(BoardRegistryError::NotEnergizable {
+            model_id: self.model_id,
+            parameter: "Avalon Q bench qualification (B14/B15/B16 + stock donor)",
+            tag: "[?]",
+            why: AVALON_Q_MISSING_BENCH,
+        })
+    }
+}
+
+/// Resolve an Avalon Q K230 target identifier (`"avalon-q"`, `"avalon-q-k230"`,
+/// `"avalonq"`). Kept distinct from K210 AUP-backed `board::resolve()`.
+pub fn resolve_avalon_q(model: &str) -> Option<&'static AvalonQTargetProfile> {
+    let needle = model.trim();
+    if AVALON_Q
+        .aliases
+        .iter()
+        .any(|alias| alias.eq_ignore_ascii_case(needle))
+    {
+        Some(&AVALON_Q)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -778,7 +876,7 @@ mod tests {
         for b in REGISTRY.iter() {
             assert!(
                 b.held_evidence_path
-                    .starts_with(""),
+                    .starts_with("knowledge-base/extractions/avalon-industrial/"),
                 "{}: evidence path must point at bytes we hold",
                 b.model_id
             );
@@ -818,6 +916,29 @@ mod tests {
             .parent()
             .and_then(|p| p.parent())
             .expect("manifest dir has a repo root two levels up");
+
+        // Narrow held-corpus self-skip matching `dcentrald-common::held_corpus`
+        // (commit 8277c5352):  is gitignored
+        // non-redistributable vendor firmware, absent in fresh worktrees/CI.
+        // Only genuine absence (NotFound) of the corpus root skips; when the
+        // corpus root exists, every model row must still resolve to a dir with
+        // both a `.aup` and `_summary.json`.
+        let corpus_root = repo_root.join("knowledge-base/extractions/avalon-industrial");
+        match std::fs::metadata(&corpus_root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => panic!(
+                "held-corpus root {} exists but is not a directory",
+                corpus_root.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "SKIP: held-corpus fixture knowledge-base/extractions/avalon-industrial/ absent — \
+                     populate via scripts/bootstrap-lane-worktree.sh or run in the canonical checkout"
+                );
+                return;
+            }
+            Err(err) => panic!("held-corpus root {}: {err}", corpus_root.display()),
+        }
 
         for b in REGISTRY.iter() {
             let dir = repo_root.join(b.held_evidence_path);
@@ -953,5 +1074,30 @@ mod tests {
         let gated = REGISTRY[0].chain_parameters().unwrap_err().to_string();
         assert!(gated.contains("does not authorize energizing"));
         assert!(gated.contains("a1346"));
+    }
+
+    #[test]
+    fn avalon_q_profile_resolves_distinctly_and_fails_closed_on_b14_b15_b16() {
+        for alias in ["avalon-q", "avalon-q-k230", "AVALONQ", "  avalon-q  "] {
+            let p = resolve_avalon_q(alias).expect("Avalon Q alias must resolve");
+            assert_eq!(p.model_id, "avalon-q-k230");
+            assert_eq!(p.silicon, AvalonSilicon::A3197S);
+            assert_eq!(p.controller_soc_name, "K230");
+            assert_eq!(p.chain_count, 4);
+            assert_eq!(p.asics_per_chain, 40);
+            assert_eq!(p.total_asics.any(), Some(&160));
+            assert_eq!(p.fan_count, 4);
+            assert_eq!(p.psu_model, "PSU4100-G3");
+            assert!(!p.native_tx_authorized());
+            assert!(!p.is_energizable());
+        }
+        assert!(resolve_avalon_q("a15x").is_none());
+        let err = AVALON_Q
+            .validate_for_mining()
+            .expect_err("Avalon Q must fail closed until bench capture")
+            .to_string();
+        for token in ["B14", "B15", "B16", "PSU4100-G3", "512 MiB"] {
+            assert!(err.contains(token), "missing `{token}` in: {err}");
+        }
     }
 }

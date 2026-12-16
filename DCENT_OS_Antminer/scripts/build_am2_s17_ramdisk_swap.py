@@ -4,7 +4,7 @@
 """Plan/packaging helper for the DCENT ramdisk-swap route on stock BM1397
 17-series units whose boot-chain eFuse is LOCKED (VNish model, A2 section 1).
 
-CAMPAIGN:  (agent B2), DESK ONLY.
+CAMPAIGN:, DESK ONLY.
 
 MODEL (A2_VNISH_BRAIINS_SUMMARY.md, verdict HIGH):
   * VNish on eFuse-locked boards swaps ONLY the ramdisk on the intact stock

@@ -66,11 +66,17 @@ require_rootfs_path "etc/init.d/S80dashboard"
 require_rootfs_path "etc/init.d/S81mcp"
 require_rootfs_path "etc/init.d/S82dcentrald"
 require_rootfs_path "usr/sbin/dropbear"
+require_rootfs_path "usr/sbin/sysupgrade"
+require_rootfs_path "etc/init.d/S99upgrade"
 require_rootfs_path "usr/local/bin/dcentrald"
 require_rootfs_path "sbin/init"
 require_rootfs_path "etc/init.d/S37board_setup"
 require_rootfs_path "etc/init.d/S99verify"
 require_rootfs_path "usr/libexec/dcentos/verify-classic-aml-proof.py"
+require_rootfs_path "usr/libexec/dcentos/classic-aml-storage.py"
+require_rootfs_path "usr/libexec/dcentos/classic-native-boot.py"
+require_rootfs_path "usr/bin/python3"
+require_rootfs_path "usr/bin/openssl"
 require_rootfs_path "root/web/server.py"
 require_rootfs_path "root/web/mcp_server.py"
 require_rootfs_path "root/web/ip_reporter.py"
@@ -192,7 +198,7 @@ Build: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
 Board: ${BOARD_NAME}
 Kernel: Amlogic 4.9.113 (am3-aml / S19j Pro classic fw89 variant)
 Rootfs: DCENTos (Buildroot, uImage-wrapped gzip CPIO)
-Install contract: exact Classic seven-MTD image for separate loader preparation; no NAND writer
+Install contract: exact 7-MTD nvdata UBIFS A/B slot image (mtd6 ubi0:nvdada_log; zero raw writes to mtd0..mtd5)
 EOF
 METADATA_SHA256=$(sha256sum "$SUP_DIR/METADATA" | awk '{print $1}')
 METADATA_SIZE=$(stat -c%s "$SUP_DIR/METADATA")
@@ -240,16 +246,16 @@ cat > "$SUP_DIR/MANIFEST.json" << EOF
 }
 EOF
 
-# Sign the exact package without claiming an incompatible six-MTD writer.
-# Current loader preparation is local-only; resident/cold entry, backup,
-# boot selection and restore remain separate implementation dependencies.
-DCENT_TOOLBOX_INSTALL_COMMAND=""
-DCENT_TOOLBOX_UPDATE_COMMAND=""
-DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=false
-DCENT_TOOLBOX_INSTALL_MODE=package_only_denied
-DCENT_TARGET_SIDE_SYSUPGRADE=false
+# Sign the exact 7-MTD package with the host-driven nvdata UBIFS A/B slot
+# contract (mtd6 ubi0:nvdada_log; zero raw writes to mtd0..mtd5). Never
+# advertise the incompatible 6-MTD mtd5 rootfs-window writer.
+DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f dcentos-sysupgrade-${BOARD_NAME}.tar --artifact-dir <restore_verified_dir>"
+DCENT_TOOLBOX_UPDATE_COMMAND="dcent ota update-fleet <ip> -f dcentos-sysupgrade-${BOARD_NAME}.tar --artifact-dir <restore_verified_dir>"
+DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=true
+DCENT_TOOLBOX_INSTALL_MODE=host_driven_7mtd_nvdata_ubifs
+DCENT_TARGET_SIDE_SYSUPGRADE=true
 DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-release}"
-DCENT_PACKAGE_INSTALLABLE=false
+DCENT_PACKAGE_INSTALLABLE=true
 dcent_stage_release_key
 dcent_write_sysupgrade_manifest
 dcent_sign_sysupgrade_manifest
@@ -286,10 +292,11 @@ Rootfs (uImage-wrapped gzip CPIO): uImage_rootfs.bin
   SHA256: ${ROOTFS_SHA256}
 
 Install contract:
-  Exact Classic seven-MTD image for separate loader preparation.
-  Existing data owner: mtd6 nvdata, UBI0 volume0 nvdada_log; mtd5 is config.
-  No writable offset, boot selector, cold-entry installer or restore
-  transaction is claimed. Do not use the six-MTD mtd5 rootfs-window writer.
+  Exact Classic seven-MTD nvdata UBIFS A/B slot image (host_driven_7mtd_nvdata_ubifs).
+  Existing data owner: mtd6 nvdata, UBI0 volume0 nvdada_log; mtd5 is 5 MiB config (UNTOUCHED).
+  Target-side sysupgrade stages into inactive /mnt/dcentos-nvdata/dcentos/native-boot/slot-{a,b}/
+  with 16 MiB vendor reserve and /dev/nand_env rollback (dcent_stock_bootcmd).
+  Do NOT use the six-MTD mtd5 rootfs-window writer.
 
 Target fleet:
   Exact BHB42601/42621/42641 Classic 126; boots idle after admitted entry.

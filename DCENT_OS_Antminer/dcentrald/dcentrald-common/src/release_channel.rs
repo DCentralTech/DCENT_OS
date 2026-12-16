@@ -6,6 +6,8 @@ pub enum ReleaseChannel {
     Stable,
     Beta,
     Unsupported,
+    LabPreview,
+    Experimental,
 }
 
 impl ReleaseChannel {
@@ -13,7 +15,21 @@ impl ReleaseChannel {
         match self {
             Self::Stable => "stable",
             Self::Beta => "beta",
+            Self::LabPreview => "lab-preview",
+            Self::Experimental => "experimental",
             Self::Unsupported => "unsupported",
+        }
+    }
+
+    pub const fn is_trial(self) -> bool {
+        matches!(self, Self::Experimental | Self::LabPreview)
+    }
+
+    pub fn from_v2_token(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "experimental" => Ok(Self::Experimental),
+            "lab-preview" => Ok(Self::LabPreview),
+            _ => value.parse(),
         }
     }
 

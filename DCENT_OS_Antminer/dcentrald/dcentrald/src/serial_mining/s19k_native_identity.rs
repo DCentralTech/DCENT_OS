@@ -58,7 +58,7 @@ fn decode_pages(
     pages: &[Option<Vec<u8>>; 3],
 ) -> Result<S19kNativeIdentityReceipt> {
     anyhow::ensure!(
-        board_target == "am3-s19k",
+        matches!(board_target, "am3-s19k" | "am3-s19kpro"),
         "native identity is for the S19k controller"
     );
     anyhow::ensure!(
@@ -141,15 +141,21 @@ mod tests {
 
     #[test]
     fn native_identity_decodes_held_page_for_every_nonempty_population() {
-        for mask in 1u8..8 {
-            let populated = std::array::from_fn(|slot| mask & (1 << slot) != 0);
-            let pages = std::array::from_fn(|slot| populated[slot].then(held_page));
-            let receipt = decode_pages("am3-s19k", populated, &pages).unwrap();
-            assert_eq!(receipt.profile.eeprom_presence(), populated);
-            assert_eq!(receipt.board_count, mask.count_ones() as usize);
-            assert_eq!(receipt.sha256.len(), 64);
-            assert_eq!(receipt.model_sha256.len(), 64);
+        for target in ["am3-s19k", "am3-s19kpro"] {
+            for mask in 1u8..8 {
+                let populated = std::array::from_fn(|slot| mask & (1 << slot) != 0);
+                let pages = std::array::from_fn(|slot| populated[slot].then(held_page));
+                let receipt = decode_pages(target, populated, &pages).unwrap();
+                assert_eq!(receipt.profile.eeprom_presence(), populated);
+                assert_eq!(receipt.board_count, mask.count_ones() as usize);
+                assert_eq!(receipt.sha256.len(), 64);
+                assert_eq!(receipt.model_sha256.len(), 64);
+            }
         }
+        let s19k = decode_pages("am3-s19k", [true, false, false], &[Some(held_page()), None, None]).unwrap();
+        let s19kpro = decode_pages("am3-s19kpro", [true, false, false], &[Some(held_page()), None, None]).unwrap();
+        assert_ne!(s19k.sha256, s19kpro.sha256);
+        assert_ne!(s19k.model_sha256, s19kpro.model_sha256);
     }
 
     #[test]
@@ -186,7 +192,8 @@ mod tests {
             decode_deployed_eeprom(&page).unwrap().board_name,
             "BHB56801"
         );
-        assert!(decode_pages("am3-s19k", [true, false, false], &[Some(page), None, None]).is_err());
+        assert!(decode_pages("am3-s19k", [true, false, false], &[Some(page.clone()), None, None]).is_err());
+        assert!(decode_pages("am3-s19kpro", [true, false, false], &[Some(page), None, None]).is_err());
     }
 
     #[test]

@@ -1,0 +1,31 @@
+# CPU model only. Physical controller and cooling remain outside this profile.
+[general]
+hostname = "dcentos-s21imm-model"
+log_level = "info"
+
+[mining]
+enabled = false
+model = "s21imm"
+passthrough = false
+
+[platform]
+target = "am3-aml-s21imm"
+board_target = "amlogic-s21imm"
+
+[pool]
+url = ""
+
+[api]
+http_port = 8080
+http_bind = "127.0.0.1"
+cgminer_bind_lan = false
+cgminer_lan_writes = false
+
+[watchdog]
+enabled = false
+
+[donation]
+enabled = false
+
+[hash_on_disconnect]
+enabled = false

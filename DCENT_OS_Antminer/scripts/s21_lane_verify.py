@@ -18,7 +18,7 @@ miner-contact code. It cannot create operator authority; the
 ``operator_authorization`` field records authority granted elsewhere.
 
 ``prepare`` builds a receipt for an already-staged evidence directory so
-operators and owner agents do not hand-write manifests.
+operators and maintainers do not hand-write manifests.
 """
 
 from __future__ import annotations

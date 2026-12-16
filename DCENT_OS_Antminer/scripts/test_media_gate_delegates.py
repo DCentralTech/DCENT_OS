@@ -12,6 +12,7 @@ CI = PROJECT / "scripts/ci_offline_gates.sh"
 S21XP_CONFIG = PROJECT / "br2_external_dcentos/board/amlogic/am3-s21xp/rootfs-overlay/etc/dcentrald.toml"
 HELPER = Path("br2_external_dcentos/board/zynq/rootfs-overlay/usr/libexec/dcentos/am2-native-ota.sh")
 NOPIC = Path("br2_external_dcentos/board/amlogic/am3-bm1362-nopic/post-build.sh")
+PREP = NOPIC.with_name("prepare-dropbear-mountpoint.sh")
 DELEGATE = Path("br2_external_dcentos/board/amlogic/am3-s21/post-build.sh")
 
 
@@ -76,6 +77,7 @@ class MediaDelegateContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             write(root, NOPIC, (PROJECT / NOPIC).read_text(encoding="utf-8"))
+            write(root, PREP, (PROJECT / PREP).read_text(encoding="utf-8"))
             write(root, DELEGATE, (PROJECT / DELEGATE).read_text(encoding="utf-8"))
             result = invoke(root, "nopic_post_build_release_delegate_ok", NOPIC)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -101,9 +103,22 @@ class MediaDelegateContracts(unittest.TestCase):
                 self.assertTrue(wrapper != original or delegate != target)
                 root = Path(temporary)
                 write(root, NOPIC, wrapper)
+                write(root, PREP, (PROJECT / PREP).read_text(encoding="utf-8"))
                 if delegate is not None:
                     write(root, DELEGATE, delegate)
                 self.assertNotEqual(invoke(root, "nopic_post_build_release_delegate_ok", NOPIC).returncode, 0)
+
+    def test_nopic_requires_the_reviewed_regular_mountpoint_helper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write(root, NOPIC, (PROJECT / NOPIC).read_text(encoding="utf-8"))
+            write(root, DELEGATE, (PROJECT / DELEGATE).read_text(encoding="utf-8"))
+            self.assertNotEqual(invoke(root, "nopic_post_build_release_delegate_ok", NOPIC).returncode, 0)
+            write(root, PREP, "#!/bin/sh\nexit 0\n")
+            self.assertNotEqual(invoke(root, "nopic_post_build_release_delegate_ok", NOPIC).returncode, 0)
+            (root / PREP).unlink()
+            (root / PREP).symlink_to(PROJECT / PREP)
+            self.assertNotEqual(invoke(root, "nopic_post_build_release_delegate_ok", NOPIC).returncode, 0)
 
     def test_s21xp_hardware_enabled_config_requires_watchdog_while_booting_idle(self):
         source = S21XP_CONFIG.read_text(encoding="utf-8")
@@ -112,10 +127,18 @@ class MediaDelegateContracts(unittest.TestCase):
         self.assertTrue(config.getboolean("watchdog", "enabled"))
         self.assertEqual(config.getint("watchdog", "timeout_s"), 30)
         self.assertEqual(config.getint("watchdog", "kick_interval_s"), 5)
-        self.assertFalse(config.getboolean("mining", "enabled"))
+        self.assertTrue(config.getboolean("mining", "enabled"))
+        # D19: empty pool/worker keeps the unit idle until operator configures a pool,
+        # and autotuning ships disabled by default.
+        self.assertEqual(config["pool"]["url"].strip().strip('"'), "")
+        self.assertEqual(config["pool"]["worker"].strip().strip('"'), "")
+        self.assertFalse(config.getboolean("autotuner", "enabled"))
         self.assertEqual(config["platform"]["target"], '"am3-aml-s21xp"')
         policy = PROJECT / "br2_external_dcentos/board/amlogic/am3-s21xp/rootfs-overlay/etc/dcentos/mutation_policy"
-        self.assertEqual(policy.read_text(encoding="utf-8"), "hardware-enabled\n")
+        self.assertEqual(
+            policy.read_text(encoding="utf-8"),
+            "boot-safeoff\ndaemon-hardware\nota-storage\n",
+        )
 
 
 if __name__ == "__main__":

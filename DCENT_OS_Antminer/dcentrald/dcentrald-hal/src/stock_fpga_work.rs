@@ -13,7 +13,17 @@
 //! Double-buffering: two 64 KiB DDR regions alternate at offsets 0x200000 and
 //! 0x210000. The separate 2 MiB region at offset zero is reserved for the
 //! FPGA-written nonce2/job-id mapping store. Physical base is admitted from the
-//! kernel module parameter as 0x0F000000, 0x1F000000, or 0x3F000000.
+//! kernel module parameter as 0x0F000000, 0x1F000000, or 0x3F000000 — the
+//! stock loaders pick it from `/proc/meminfo` `MemTotal` (the tier law pinned
+//! in [`stock_dma_base_for_memtotal_kb`]); a parameter still holding the
+//! compiled default 15 is refused before any mmap
+//! ([`FPGA_MEM_PARAM_COMPILED_DEFAULT`]).
+//!
+//! mmap-length caveat (RE doc F2/F7-1, 2026-10-11): the `fpga_mem_driver`
+//! mmap maps `pfn = fpga_mem_offset_addr >> 12` with length
+//! `vma->vm_end - vma->vm_start` — the USER-CHOSEN request, unclamped by the
+//! module. This path maps exactly [`DMA_SIZE`] (16 MiB, the full carveout);
+//! nothing about the module enforces that choice.
 //!
 //! Four-way AsicBoost remains fail-closed: exact S9j extra version lanes
 //! `0x164..0x16c` exceed the currently admitted logical aperture.
@@ -36,6 +46,88 @@ pub const STOCK_DMA_BASE_256M: u32 = 0x0F00_0000;
 pub const STOCK_DMA_BASE_512M: u32 = 0x1F00_0000;
 pub const STOCK_DMA_BASE_1G: u32 = 0x3F00_0000;
 pub const STOCK_DMA_BASES: [u32; 3] = [STOCK_DMA_BASE_256M, STOCK_DMA_BASE_512M, STOCK_DMA_BASE_1G];
+
+/// The compiled `.data` default of the `fpga_mem_driver` module parameter
+/// `fpga_mem_offset_addr` — **15 (0x0000000F)**, deliberately invalid.
+///
+/// The stock kernel module (every variant M1-M4, RE doc F4 of
+/// )
+/// ships this default and expects `insmod` to pass the RAM-size tier. If the
+/// parameter still reads 15 the module would mmap `pfn = 15 >> 12 = 0` —
+/// **physical page zero** — so this value is refused before any mmap (see
+/// [`refusal_for_compiled_default_param`]).
+pub const FPGA_MEM_PARAM_COMPILED_DEFAULT: u64 = 15;
+
+/// The stock loader's RAM-size tier law, byte-exact.
+///
+/// Every stock Bitmain startup script (`etc/init.d/S70cgminer` etc.) computes
+/// the `fpga_mem_offset_addr` value from `/proc/meminfo` `MemTotal` (kB) with
+/// this branch structure — corpus original, `S70cgminer` lines 62-72, sha256
+/// `15fe9d25924fa0cea64d6dc32b1b5fb89d6924194cbc65b475b3f62ecf584df8`
+/// (byte-identical across the `s19pro-plus-hydro-20230308` and `t19-20230320`
+/// trees of ; RE doc F4):
+///
+/// ```sh
+/// if   [ $memory_size -gt 1000000 ]; then fpga_mem_offset_addr=0x3F000000
+/// elif [ $memory_size -lt 1000000 -a $memory_size -gt 400000 ]; then
+///                                           fpga_mem_offset_addr=0x1F000000
+/// else                                     fpga_mem_offset_addr=0x0F000000
+/// fi
+/// ```
+///
+/// The tier is a 16 MiB window carved from the top of physical RAM
+/// (1 GB → 0x3F000000, 512 MB → 0x1F000000, 256 MB → 0x0F000000), DMA-shared
+/// with the FPGA. NOTE the exact-boundary gap faithfully reproduced here:
+/// `MemTotal == 1000000` matches neither `-gt 1000000` nor `-lt 1000000`, and
+/// `MemTotal == 400000` fails `-gt 400000` — both fall to the `else` tier
+/// (0x0F000000) in stock. Do not "fix" the boundaries without new corpus
+/// evidence.
+pub const fn stock_dma_base_for_memtotal_kb(memtotal_kb: u64) -> u32 {
+    if memtotal_kb > 1_000_000 {
+        STOCK_DMA_BASE_1G
+    } else if memtotal_kb < 1_000_000 && memtotal_kb > 400_000 {
+        STOCK_DMA_BASE_512M
+    } else {
+        STOCK_DMA_BASE_256M
+    }
+}
+
+/// Read `/proc/meminfo`'s `MemTotal` (kB) — the exact source the stock
+/// loaders awk. Returns `None` when unreadable (host/lab environment);
+/// callers treat that as "tier unknown", never as tier 0.
+fn read_memtotal_kb() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+            return Some(kb);
+        }
+    }
+    None
+}
+
+/// Typed refusal for a `fpga_mem_offset_addr` still holding the compiled
+/// default 15: the loader never ran the RAM-size tier, and admitting it would
+/// mmap `pfn 0` (physical page zero). The error names the stock-law reload
+/// value for the board's `MemTotal` so the operator's fix is one command.
+fn refusal_for_compiled_default_param(memtotal_kb: Option<u64>) -> HalError {
+    let reload = match memtotal_kb {
+        Some(kb) => format!(
+            "reload with: insmod fpga_mem_driver.ko fpga_mem_offset_addr=0x{:08X} \
+             (MemTotal {kb} kB per the stock S70cgminer tier law)",
+            stock_dma_base_for_memtotal_kb(kb)
+        ),
+        None => "reload with the stock S70cgminer tier law value for this \
+                 board's MemTotal (0x3F000000 / 0x1F000000 / 0x0F000000)"
+            .to_string(),
+    };
+    HalError::Other(format!(
+        "fpga_mem_offset_addr holds the compiled module default 15 \
+         (0x0000000F): the stock loader never selected the RAM-size tier, and \
+         the module mmap would map pfn 0 (physical page zero) — refusing to \
+         mmap. {reload}"
+    ))
+}
 
 /// FPGA-written nonce2/job-id mapping store (2 MiB) starts at DMA offset zero.
 pub const NONCE2_JOBID_STORE_OFFSET: u32 = 0;
@@ -121,12 +213,19 @@ fn parse_stock_dma_base(raw: &str) -> Result<u64> {
 }
 
 fn discover_stock_dma_layout() -> Result<StockDmaLayout> {
+    let memtotal_kb = read_memtotal_kb();
     let mut observed: Option<(String, u64)> = None;
     for path in FPGA_MEM_OFFSET_PARAMETER_PATHS {
         let Ok(raw) = std::fs::read_to_string(path) else {
             continue;
         };
         let base = parse_stock_dma_base(&raw)?;
+        if base == FPGA_MEM_PARAM_COMPILED_DEFAULT {
+            // Fail closed BEFORE the device is opened or mmap'd: the module
+            // would map pfn 0 (physical page zero). The refusal names the
+            // MemTotal-derived reload value (stock S70cgminer tier law).
+            return Err(refusal_for_compiled_default_param(memtotal_kb));
+        }
         if let Some((previous_path, previous_base)) = &observed {
             if *previous_base != base {
                 return Err(HalError::Other(format!(
@@ -144,6 +243,25 @@ fn discover_stock_dma_layout() -> Result<StockDmaLayout> {
         )));
     };
     let layout = StockDmaLayout::admit(base)?;
+    // Mismatch cross-check (warn, do not refuse): the observed parameter is
+    // authoritative for where the window actually is — a manual override or
+    // loader drift is legal stock configuration — but if it disagrees with
+    // the stock MemTotal tier law, say so loudly so a wrong-window deployment
+    // is diagnosable instead of silently writing jobs into foreign RAM.
+    if let Some(kb) = memtotal_kb {
+        let expected = stock_dma_base_for_memtotal_kb(kb);
+        if layout.physical_base() != expected {
+            tracing::warn!(
+                source,
+                observed_base = format_args!("0x{:08X}", layout.physical_base()),
+                memtotal_tier_base = format_args!("0x{expected:08X}"),
+                memtotal_kb = kb,
+                "stock FPGA DMA base disagrees with the S70cgminer MemTotal \
+                 tier law — proceeding on the observed module parameter \
+                 (authoritative), but verify this is a deliberate override"
+            );
+        }
+    }
     tracing::info!(
         source,
         physical_base = format_args!("0x{:08X}", layout.physical_base()),
@@ -991,5 +1109,105 @@ mod tests {
         assert_eq!(parse_stock_dma_base("1056964608\n").unwrap(), 0x3F00_0000);
         assert!(parse_stock_dma_base("").is_err());
         assert!(parse_stock_dma_base("0xnothex").is_err());
+        // The compiled module default parses as plain decimal 15 — the
+        // discovery path must refuse it before mmap (pinned below).
+        assert_eq!(parse_stock_dma_base("15\n").unwrap(), 15);
+    }
+
+    /// Stock loader tier law, byte-pinned from the corpus `S70cgminer`
+    /// (lines 62-72, sha256 `15fe9d25…`; RE doc F4). Includes the exact
+    /// shell-boundary gap: MemTotal == 1000000 and == 400000 both fall to
+    /// the else tier (0x0F000000) in stock.
+    #[test]
+    fn memtotal_tier_law_matches_stock_s70cgminer_branches() {
+        let cases = [
+            // (MemTotal kB, expected base)
+            (503_048u64, STOCK_DMA_BASE_512M),   // 512 MiB board (minus reserves)
+            (1_013_092, STOCK_DMA_BASE_1G),      // 1 GB S19-class
+            (100_000, STOCK_DMA_BASE_256M),      // small board
+            (1_000_001, STOCK_DMA_BASE_1G),      // just past the 1M boundary
+            (999_999, STOCK_DMA_BASE_512M),      // just under
+            (400_001, STOCK_DMA_BASE_512M),      // just past 400k
+            (399_999, STOCK_DMA_BASE_256M),      // just under
+            // Exact-boundary gap, faithful to the shell:
+            (1_000_000, STOCK_DMA_BASE_256M),    // `-gt` AND `-lt` both fail -> else
+            (400_000, STOCK_DMA_BASE_256M),      // `-gt 400000` fails -> else
+            (0, STOCK_DMA_BASE_256M),
+        ];
+        for (kb, expected) in cases {
+            assert_eq!(
+                stock_dma_base_for_memtotal_kb(kb),
+                expected,
+                "MemTotal {kb} kB"
+            );
+        }
+        // The three tiers land exactly at the RAM-top carveout addresses.
+        assert_eq!(STOCK_DMA_BASE_1G, 0x3F00_0000);
+        assert_eq!(STOCK_DMA_BASE_512M, 0x1F00_0000);
+        assert_eq!(STOCK_DMA_BASE_256M, 0x0F00_0000);
+    }
+
+    /// The compiled default 15 must be refused with the reload value named.
+    #[test]
+    fn compiled_default_param_refusal_names_memtotal_reload_value() {
+        assert_eq!(FPGA_MEM_PARAM_COMPILED_DEFAULT, 15);
+        // Refusal for a 1 GB board names 0x3F000000.
+        let err = refusal_for_compiled_default_param(Some(1_013_092));
+        let msg = match &err {
+            HalError::Other(m) => m.clone(),
+            other => panic!("expected HalError::Other, got {other:?}"),
+        };
+        assert!(msg.contains("pfn 0"), "must name the pfn-0 hazard: {msg}");
+        assert!(msg.contains("0x3F000000"), "must name the reload value: {msg}");
+        assert!(msg.contains("1013092"), "must cite the observed MemTotal: {msg}");
+        // Refusal for a 512 MB board names 0x1F000000.
+        let msg = match &refusal_for_compiled_default_param(Some(503_048)) {
+            HalError::Other(m) => m.clone(),
+            other => panic!("expected HalError::Other, got {other:?}"),
+        };
+        assert!(msg.contains("0x1F000000"), "{msg}");
+        // Unknown MemTotal still refuses (no tier -> generic guidance).
+        let msg = match &refusal_for_compiled_default_param(None) {
+            HalError::Other(m) => m.clone(),
+            other => panic!("expected HalError::Other, got {other:?}"),
+        };
+        assert!(msg.contains("refusing"), "{msg}");
+        // And the admit() path independently rejects 15 (defense in depth —
+        // discovery refuses it earlier, but admit() must also fail closed).
+        assert!(StockDmaLayout::admit(FPGA_MEM_PARAM_COMPILED_DEFAULT).is_err());
+    }
+
+    /// `/proc/meminfo` parsing: the exact `MemTotal:` line shape the stock
+    /// awk consumes. On a Linux host the real file must parse; the fallback
+    /// branch is exercised by a synthetic string.
+    #[test]
+    fn memtotal_reader_parses_proc_meminfo_shape() {
+        // Real file (present on every Linux host, including CI containers).
+        if let Some(kb) = read_memtotal_kb() {
+            assert!(kb > 0, "MemTotal must be positive, got {kb}");
+            // The parsed value must agree with the stock tier set (it is one
+            // of the three RAM classes — or a boundary-gap case).
+            let tier = stock_dma_base_for_memtotal_kb(kb);
+            assert!(STOCK_DMA_BASES.contains(&tier));
+        }
+        // grep-style single-line shape and the tab-padded kernel form.
+        let tmp = std::env::temp_dir().join("dcent_memtotal_shape_test");
+        std::fs::write(&tmp, "MemTotal:       1013092 kB\nMemFree:  1 kB\n").unwrap();
+        let parsed = std::fs::read_to_string(&tmp).ok().and_then(|_| {
+            // exercise the same parser logic against the synthetic content
+            let content = std::fs::read_to_string(&tmp).unwrap();
+            content
+                .lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|rest| {
+                    rest.trim()
+                        .trim_end_matches("kB")
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+        });
+        assert_eq!(parsed, Some(1_013_092));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

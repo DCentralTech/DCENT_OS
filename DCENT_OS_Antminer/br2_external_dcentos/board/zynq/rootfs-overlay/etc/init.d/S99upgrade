@@ -62,6 +62,30 @@ if [ -e "$EXTERNAL_MEDIA_MARKER" ] || [ -L "$EXTERNAL_MEDIA_MARKER" ]; then
 fi
 
 HEALTH_OK=true
+S9_STOCK95_HELPER=/usr/libexec/dcentos/sysupgrade-s9-stock95.py
+S9_QUALIFIED_HEALTH_START=
+S9_COMMIT_PREPARED=0
+
+stock95_witness_available() {
+    [ "$(cat /etc/dcentos/board_target 2>/dev/null)" = am1-s9 ] &&
+        [ -r "$S9_STOCK95_HELPER" ] && command -v python3 >/dev/null 2>&1
+}
+
+stock95_prepare_commit() {
+    stock95_witness_available || return 0
+    if [ -n "$S9_QUALIFIED_HEALTH_START" ]; then
+        printf '%s\n' "$PRECHK" | python3 "$S9_STOCK95_HELPER" prepare-commit \
+            --health-start "$S9_QUALIFIED_HEALTH_START" || return 1
+    else
+        printf '%s\n' "$PRECHK" | python3 "$S9_STOCK95_HELPER" prepare-commit || return 1
+    fi
+    S9_COMMIT_PREPARED=1
+}
+
+stock95_finalize_commit() {
+    [ "$S9_COMMIT_PREPARED" = 1 ] || return 0
+    printf '%s\n' "$1" | python3 "$S9_STOCK95_HELPER" finalize-commit
+}
 
 # Boot-success window: minimum sustained healthy uptime (seconds) the daemon
 # must accumulate before the slot is committed. Tunable via U-Boot-independent
@@ -75,6 +99,55 @@ MIN_HEALTHY_UPTIME_S=${DCENTOS_BOOT_SUCCESS_WINDOW_S:-25}
 # not persistent — the U-Boot upgrade_stage env is the durable truth).
 UPGRADE_COMMIT_MARKER=${DCENTOS_UPGRADE_COMMIT_MARKER:-/tmp/dcentos-upgrade-committed}
 
+# OTA-4 (2026-11-05): the durable env-flip journal mirror. sysupgrade writes
+# its env-commit-armed/env-committed phase here BEFORE fw_setenv, so a
+# crash+reboot leaves userspace evidence that an environment flip was in
+# flight. This script SURFACES the record at every boot; it clears it ONLY
+# after its own verified healthy commit resolved the flip. Observability
+# only — the repair path for an ambiguous flip remains the serial/SD
+# runbook; no boot decision is made from this record.
+ENV_FLIP_MIRROR=${DCENTOS_ENV_FLIP_MIRROR:-/data/dcent/sysupgrade/env-flip}
+
+# Surface the durable env-flip journal record (OTA-4). Never mutates the
+# environment and never changes a commit decision; prints the in-flight
+# flip's phase/receipt facts so an operator (or fleet log) can see that a
+# flip was armed without opening a serial console.
+surface_env_flip_mirror() {
+    [ -e "$ENV_FLIP_MIRROR" ] || [ -L "$ENV_FLIP_MIRROR" ] || return 0
+    if [ ! -f "$ENV_FLIP_MIRROR" ] || [ ! -r "$ENV_FLIP_MIRROR" ]; then
+        echo "  [env-flip-journal] record present but not a readable regular file: $ENV_FLIP_MIRROR"
+        echo "  [env-flip-journal] manual inspection required (serial/SD runbook)."
+        return 0
+    fi
+    _ef_schema=$(sed -n 's/^schema=//p' "$ENV_FLIP_MIRROR" | head -1)
+    _ef_phase=$(sed -n 's/^phase=//p' "$ENV_FLIP_MIRROR" | head -1)
+    _ef_boot=$(sed -n 's/^boot_id=//p' "$ENV_FLIP_MIRROR" | head -1)
+    _ef_when=$(sed -n 's/^written_at=//p' "$ENV_FLIP_MIRROR" | head -1)
+    _ef_flip=$(sed -n 's/^flip_firmware=//p' "$ENV_FLIP_MIRROR" | head -1)
+    if [ "$_ef_schema" != "dcentos-sysupgrade-env-flip-v1" ] ||
+       [ -z "$_ef_phase" ] || [ -z "$_ef_boot" ]; then
+        echo "  [env-flip-journal] malformed record at $ENV_FLIP_MIRROR"
+        echo "  [env-flip-journal] manual inspection required (serial/SD runbook)."
+        return 0
+    fi
+    case "$_ef_phase" in
+        env-commit-armed|env-committed) ;;
+        *)
+            echo "  [env-flip-journal] unknown phase '$_ef_phase' at $ENV_FLIP_MIRROR"
+            echo "  [env-flip-journal] manual inspection required (serial/SD runbook)."
+            return 0
+            ;;
+    esac
+    echo "  [env-flip-journal] an environment flip was in flight:"
+    echo "  [env-flip-journal]   phase=$_ef_phase boot_id=$_ef_boot written_at=$_ef_when flip_firmware=$_ef_flip"
+    if [ "$_ef_phase" = env-commit-armed ]; then
+        echo "  [env-flip-journal]   the flip was ARMED but never proven committed —"
+        echo "  [env-flip-journal]   inspect the complete CRC-valid firmware=/upgrade_stage=/first_boot="
+        echo "  [env-flip-journal]   tuple before trusting either slot (serial/SD runbook)."
+    fi
+    return 0
+}
+
 # U-Boot environment evidence is canonical in production. Only the explicit,
 # marker-guarded offline test harness may redirect these sources.
 MTD4_NODE=/dev/mtd4
@@ -82,6 +155,8 @@ FW_ENV_CONFIG=/etc/fw_env.config
 UBOOT_ENV_PROC_MTD=/proc/mtd
 UBOOT_ENV_SYSFS_MTD_ROOT=/sys/class/mtd
 UBOOT_ENV_ADMISSION_HELPER=/usr/libexec/dcentos/sysupgrade-uboot-env-admission.sh
+PROC_CMDLINE_PATH=/proc/cmdline
+UBI0_MTD_NUM_PATH=/sys/class/ubi/ubi0/mtd_num
 if [ "${DCENTOS_S99_OFFLINE_TEST:-0}" = 1 ]; then
     SCRIPT_REALPATH=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
     if [ "$SCRIPT_REALPATH" = /etc/init.d/S99upgrade ]; then
@@ -99,7 +174,39 @@ if [ "${DCENTOS_S99_OFFLINE_TEST:-0}" = 1 ]; then
     UBOOT_ENV_PROC_MTD=${DCENTOS_UBOOT_ENV_PROC_MTD:-$UBOOT_ENV_PROC_MTD}
     UBOOT_ENV_SYSFS_MTD_ROOT=${DCENTOS_UBOOT_ENV_SYSFS_MTD_ROOT:-$UBOOT_ENV_SYSFS_MTD_ROOT}
     UBOOT_ENV_ADMISSION_HELPER=${DCENTOS_UBOOT_ENV_ADMISSION_HELPER:-$UBOOT_ENV_ADMISSION_HELPER}
+    PROC_CMDLINE_PATH=${DCENTOS_S99_PROC_CMDLINE:-$PROC_CMDLINE_PATH}
+    UBI0_MTD_NUM_PATH=${DCENTOS_S99_UBI0_MTD_NUM:-$UBI0_MTD_NUM_PATH}
 fi
+
+# Both NAND boot layouts select the root on UBI0. Check the running kernel's
+# unique root and MTD arguments against the actual UBI0 attachment before
+# attributing userspace health to a trial slot.
+running_nand_slot() {
+    _s99_boot_mtd=$(awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^ubi\.mtd(=|$)/) {
+                    mtds++
+                    mtd = substr($i, 9)
+                }
+                if ($i ~ /^root(=|$)/) {
+                    roots++
+                    root = substr($i, 6)
+                }
+            }
+        }
+        END {
+            if (mtds != 1 || roots != 1 ||
+                (root != "/dev/ubiblock0_1" && root != "ubi0:rootfs")) exit 1
+            if (mtd == "7" || mtd == "firmware1") print "7"
+            else if (mtd == "8" || mtd == "firmware2") print "8"
+            else exit 1
+        }
+    ' "$PROC_CMDLINE_PATH" 2>/dev/null) || return 1
+    _s99_ubi_mtd=$(cat "$UBI0_MTD_NUM_PATH" 2>/dev/null) || return 1
+    [ "$_s99_boot_mtd" = "$_s99_ubi_mtd" ] || return 1
+    printf '%s\n' "$((_s99_boot_mtd - 6))"
+}
 
 UBOOT_ENV_ADMISSION_READY=0
 if [ -r "$UBOOT_ENV_ADMISSION_HELPER" ]; then
@@ -113,6 +220,8 @@ fi
 # Remaining test hooks do not redirect U-Boot evidence or mutation targets.
 DCENTRALD_BIN=${DCENTOS_DCENTRALD_BIN:-/usr/local/bin/dcentrald}
 DCENTOS_CONFIG_DIR=${DCENTOS_CONFIG_DIR:-/etc/dcentos}
+PRIMARY_CONFIG_PATH=${DCENTOS_PRIMARY_CONFIG_PATH:-/data/dcentrald.toml}
+DCENTRALD_LOG_PATH=${DCENTOS_DCENTRALD_LOG_PATH:-/var/log/dcentrald.log}
 DROPBEAR_DEFAULTS=${DCENTOS_DROPBEAR_DEFAULTS:-/etc/default/dropbear}
 ROOT_AUTHORIZED_KEYS=${DCENTOS_ROOT_AUTHORIZED_KEYS:-/root/.ssh/authorized_keys}
 DATA_AUTHORIZED_KEYS=${DCENTOS_DATA_AUTHORIZED_KEYS:-/data/dcent/authorized_keys}
@@ -183,6 +292,70 @@ daemon_real_health_verdict() {
         echo "unhealthy"
     fi
     return 0
+}
+
+# P0-4 (OTA safety): refuse to commit a new slot if a previously-mining
+# persistent config unexpectedly fell back to `management_only_default()`.
+# Brick-safe: only triggers when (1) `$PRIMARY_CONFIG_PATH` is a readable
+# regular file whose `[mining]` section declares `enabled = true`, AND
+# (2) positive runtime evidence shows `dcentrald` fell back to safe/management
+# defaults (via `/api/status` startup_config/fallback fields or daemon log).
+previously_mining_config_present() {
+    [ -f "$PRIMARY_CONFIG_PATH" ] && [ -r "$PRIMARY_CONFIG_PATH" ] || return 1
+    awk '
+        /^[[:space:]]*\[/ {
+            in_mining = ($0 ~ /^[[:space:]]*\[mining\][[:space:]]*(#.*)?$/)
+            next
+        }
+        in_mining && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/ {
+            found = 1
+            exit 0
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$PRIMARY_CONFIG_PATH" 2>/dev/null
+}
+
+daemon_fell_back_to_management_only_default() {
+    if command -v wget > /dev/null 2>&1; then
+        _status_body=$(wget -q -T 4 -O - "http://127.0.0.1:8080/api/status" 2>/dev/null || true)
+        case "$_status_body" in
+            *"safe_defaults"*|*"SafeDefaults"*|*"management-only-default"*|*"management_only_default"*|*"\"config_fallback\":true"*|*"\"config_fallback\": true"*)
+                return 0
+                ;;
+        esac
+    fi
+    if [ -f "$DCENTRALD_LOG_PATH" ] && [ -r "$DCENTRALD_LOG_PATH" ]; then
+        if grep -qE 'entering MANAGEMENT-ONLY with safe defaults|<management-only-default:' "$DCENTRALD_LOG_PATH" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+daemon_boot_identity() {
+    _boot_pid=$(pidof dcentrald 2>/dev/null) || return 1
+    case "$_boot_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$_boot_pid/stat" ] || return 1
+    IFS= read -r _boot_stat 2>/dev/null < "/proc/$_boot_pid/stat" || return 1
+    # Strip the comm field at its final delimiter. Field 22 (starttime) is
+    # the twentieth field in the remaining tail. A zombie is not alive.
+    _boot_start=$(printf '%s\n' "${_boot_stat##*) }" | awk '
+        NF >= 20 && $1 != "Z" && $1 != "X" && $20 ~ /^[0-9]+$/ { print $20 }
+    ')
+    [ -n "$_boot_start" ] || return 1
+    printf '%s:%s\n' "$_boot_pid" "$_boot_start"
+}
+
+recheck_commit_manageability() {
+    [ "$(daemon_boot_identity)" = "$START_DAEMON_IDENTITY" ] || return 1
+    wget -q -T 2 -O /dev/null http://127.0.0.1/api/dashboard/health 2>/dev/null || return 1
+    wget -q -T 2 -O /dev/null http://127.0.0.1:8080/api/status 2>/dev/null || return 1
+    _current_health=$(daemon_real_health_verdict)
+    case "$HEALTH_VERDICT:$_current_health" in
+        *:healthy|unknown:unknown) ;;
+        *) return 1 ;;
+    esac
+    [ "$(daemon_boot_identity)" = "$START_DAEMON_IDENTITY" ]
 }
 
 check_health() {
@@ -282,6 +455,11 @@ check_health() {
         return
     fi
     echo "  [OK] dcentrald is running"
+    if ! START_DAEMON_IDENTITY=$(daemon_boot_identity); then
+        echo "  [FAIL] Cannot identify the active dcentrald process before HTTP probes"
+        HEALTH_OK=false
+        return
+    fi
 
     # Check 4: dashboard owns port 80 and serves the local health endpoint.
     if ! wait_for_http "dashboard" "http://127.0.0.1/api/dashboard/health" 30; then
@@ -320,18 +498,32 @@ check_health() {
             ;;
     esac
 
+    # Check 6b (P0-4): refuse commit if a previously-mining config unexpectedly
+    # fell back to management_only_default() after OTA/upgrade.
+    if previously_mining_config_present && daemon_fell_back_to_management_only_default; then
+        echo "  [FAIL] previously-mining config fell back to management_only_default(); refusing upgrade commit"
+        HEALTH_OK=false
+        return
+    fi
+
     # Check 7 (W8 parity): BOOT-SUCCESS WINDOW. Require the daemon to stay up
     # for MIN_HEALTHY_UPTIME_S as the SAME process. This catches the
     # bind-then-exit failure: /api/status answers the instant the socket binds,
     # and S82dcentrald leaves that abnormal exit stopped pending resolution.
     # Committing such a slot is exactly the W8 "defeated by S99" hole. We snap
     # the current PID, sleep the window, and re-confirm the SAME PID is alive.
-    START_PID=$(pidof dcentrald 2>/dev/null | awk '{print $1}')
-    if [ -z "$START_PID" ]; then
-        # Lost the daemon between Check 3 and here -> positive failure.
-        echo "  [FAIL] dcentrald PID disappeared before the boot-success window"
+    START_PID=${START_DAEMON_IDENTITY%%:*}
+    if [ "$(daemon_boot_identity)" != "$START_DAEMON_IDENTITY" ]; then
+        echo "  [FAIL] dcentrald process changed before the boot-success window"
         HEALTH_OK=false
         return
+    fi
+    # Separate strict evidence. Legacy/native unknown-health commit behavior
+    # is retained; only this qualified observation may authorize stock95 init.
+    S9_QUALIFIED_HEALTH_START=
+    if [ "$HEALTH_VERDICT" = healthy ] && stock95_witness_available; then
+        S9_QUALIFIED_HEALTH_START=$(python3 "$S9_STOCK95_HELPER" health-start 2>/dev/null) || \
+            S9_QUALIFIED_HEALTH_START=
     fi
     echo "  Boot-success window: confirming dcentrald PID $START_PID stays up ${MIN_HEALTHY_UPTIME_S}s..."
     WINDOW_LEFT=$MIN_HEALTHY_UPTIME_S
@@ -346,9 +538,8 @@ check_health() {
             return
         fi
     done
-    NOW_PID=$(pidof dcentrald 2>/dev/null | awk '{print $1}')
-    if [ "$NOW_PID" != "$START_PID" ]; then
-        echo "  [FAIL] dcentrald PID changed during the window ($START_PID -> ${NOW_PID:-none}); hardware-owner continuity was lost"
+    if [ "$(daemon_boot_identity)" != "$START_DAEMON_IDENTITY" ]; then
+        echo "  [FAIL] dcentrald process changed during the window; hardware-owner continuity was lost"
         HEALTH_OK=false
         return
     fi
@@ -371,8 +562,81 @@ observe_update_jobs() {
     return 0
 }
 
+# TERM to the start shell is remembered until this one admitted store has
+# been classified. Its foreground worker and the tools it execs inherit
+# ignored TERM, including during journal disposition. Only exact old state
+# authorizes a later, separately admitted attempt.
+commit_once() (
+    trap '' TERM
+    [ "$COMMIT_TERM" = 0 ] || return 143
+    # Exactly one redundant-copy store per attempt. Commit key last.
+    printf '%s\n' 'first_boot=' 'upgrade_stage=' | fw_setenv -c "$FW_ENV_CONFIG" --script -
+    SET_RC=$?
+
+    # Flush + brief settle so the verify reads the just-written pages,
+    # not cached state.
+    sync 2>/dev/null || true
+
+    # Verify from a fresh full read. Desired state wins even if
+    # fw_setenv reported a late failure after completing the store.
+    VERIFY_RC=0
+    VERIFY=$(fw_printenv -c "$FW_ENV_CONFIG" 2>&1) || VERIFY_RC=$?
+    VERIFY_VALID=0
+    if [ "$VERIFY_RC" -eq 0 ]; then
+        case "$VERIFY" in
+            *"Bad CRC"*|*"bad CRC"*|*"using default environment"*) ;;
+            *)
+                if printf '%s\n' "$VERIFY" | awk -F= '
+                    index($0, "=") < 2 { exit 1 }
+                    {
+                        name = substr($0, 1, index($0, "=") - 1)
+                        if (seen[name]++) exit 1
+                    }
+                '; then
+                    VERIFY_VALID=1
+                fi
+                ;;
+        esac
+    fi
+
+    if [ "$VERIFY_VALID" -eq 1 ] && [ "$VERIFY" = "$PRECHK_RETAINED" ]; then
+        echo "  OK: firmware committed via one fw_setenv store (attempt ${ATTEMPT}/${FW_COMMIT_RETRIES}, CRC-valid exact readback)"
+        stock95_finalize_commit "$VERIFY" || \
+            echo "  Stock95 durable health witness needs a later qualified retry."
+        echo "committed" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
+        # OTA-4: this script just PROVED the flipped slot healthy and
+        # committed it — resolve the durable env-flip record. This is
+        # the ONLY clear path: an unresolved record stays visible on
+        # every boot until a proven-healthy commit (or an operator
+        # following the runbook) resolves it.
+        if [ -e "$ENV_FLIP_MIRROR" ]; then
+            rm -f "$ENV_FLIP_MIRROR" 2>/dev/null || \
+                echo "  [env-flip-journal] could not clear $ENV_FLIP_MIRROR after the verified commit." >&2
+            sync 2>/dev/null || true
+        fi
+        observe_update_jobs "$VERIFY"
+        return 0
+    fi
+    if [ "$VERIFY_VALID" -ne 1 ] || [ "$VERIFY" != "$PRECHK" ]; then
+        echo "  *** ERROR: commit readback is unreadable, mixed, duplicated, or drifted ***"
+        echo "  *** Manual resolution required; refusing another environment store ***"
+        return 1
+    fi
+
+    echo "  [retry] exact old environment still present (attempt ${ATTEMPT}/${FW_COMMIT_RETRIES}: set_rc=${SET_RC}) - weak-ECC mtd4 retry"
+    # Keep this decision visible if shutdown interrupts the retry backoff.
+    echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
+    return 75  # temporary failure: exact old state
+)
+
 case "$1" in
     start)
+        # OTA-4: surface the durable env-flip record FIRST, in every boot
+        # posture (normal boot, upgrade boot, blocked commit) — an
+        # in-flight-flip record must be visible even on the paths that exit
+        # before the upgrade_stage classification. Report-only.
+        surface_env_flip_mirror
+
         # Check if upgrade_stage needs clearing.
         if [ ! -e "$MTD4_NODE" ]; then
             exit 0
@@ -419,6 +683,19 @@ case "$1" in
         case "$STAGE_COUNT" in
             0)
                 # CRC-valid exact absence is the only normal-boot shortcut.
+                # A retained prepared record can survive a crash between the
+                # verified env store and durable witness publication. Recover
+                # custody with NEW strict health, never infer it from absence.
+                if stock95_witness_available && \
+                   [ -f /data/dcent/sysupgrade/s9-health-v1.json ]; then
+                    HEALTH_OK=true
+                    check_health
+                    if [ "$HEALTH_OK" = true ] && [ -n "$S9_QUALIFIED_HEALTH_START" ]; then
+                        printf '%s\n' "$STAGE_SNAPSHOT" | python3 "$S9_STOCK95_HELPER" finalize-commit \
+                            --health-start "$S9_QUALIFIED_HEALTH_START" || \
+                            echo "  Stock95 historical commit custody remains unqualified."
+                    fi
+                fi
                 observe_update_jobs "$STAGE_SNAPSHOT"
                 exit 0
                 ;;
@@ -435,6 +712,18 @@ case "$1" in
                 exit 0
                 ;;
         esac
+
+        if ! RUNNING_FW=$(running_nand_slot); then
+            echo "  *** ERROR: cannot establish the running NAND slot from kernel and UBI evidence ***"
+            echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
+            exit 0
+        fi
+        STAGE_FIRMWARE=$(printf '%s\n' "$STAGE_SNAPSHOT" | sed -n 's/^firmware=//p')
+        if [ "$STAGE_FIRMWARE" != "$RUNNING_FW" ]; then
+            echo "  *** ERROR: trial selector does not match the running NAND slot ***"
+            echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
+            exit 0
+        fi
 
         echo "Upgrade detected (upgrade_stage set) - running health checks before committing..."
         check_health
@@ -544,11 +833,21 @@ case "$1" in
             echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
             exit 0
         fi
+        if [ "$PRECHK" != "$STAGE_SNAPSHOT" ]; then
+            echo "  *** ERROR: U-Boot environment changed during the health checks ***"
+            echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
+            exit 0
+        fi
         # Removing only the transaction keys yields the sole admissible desired
         # snapshot. Exact comparison preserves firmware and every unrelated
         # variable, including order and values.
         PRECHK_RETAINED=$(printf '%s\n' "$PRECHK" |
             sed -e '/^first_boot=/d' -e '/^upgrade_stage=/d')
+        # Failure leaves no new initialization authority. It does not change
+        # the established S99 decision on legacy/native installations.
+        if ! stock95_prepare_commit; then
+            echo "  Stock95 durable commit preparation unavailable; no initialization authority minted."
+        fi
 
         # Let early-boot NAND I/O drain before the first env flip. `sync` flushes
         # any pending writeback; the settle pause lets the controller go idle so
@@ -557,54 +856,41 @@ case "$1" in
         echo "  Settling NAND ${FW_COMMIT_SETTLE_S}s before env flip (weak-ECC mtd4)..."
         sleep "$FW_COMMIT_SETTLE_S"
 
+        COMMIT_TERM=0
         COMMIT_OK=0
         COMMIT_MANUAL=0
         ATTEMPT=1
         while [ "$ATTEMPT" -le "$FW_COMMIT_RETRIES" ]; do
-            # Exactly one redundant-copy store per attempt. Commit key last.
-            printf '%s\n' 'first_boot=' 'upgrade_stage=' | fw_setenv -c "$FW_ENV_CONFIG" --script -
-            SET_RC=$?
-
-            # Flush + brief settle so the verify reads the just-written pages,
-            # not cached state.
-            sync 2>/dev/null || true
-
-            # Verify from a fresh full read. Desired state wins even if
-            # fw_setenv reported a late failure after completing the store.
-            VERIFY_RC=0
-            VERIFY=$(fw_printenv -c "$FW_ENV_CONFIG" 2>&1) || VERIFY_RC=$?
-            VERIFY_VALID=0
-            if [ "$VERIFY_RC" -eq 0 ]; then
-                case "$VERIFY" in
-                    *"Bad CRC"*|*"bad CRC"*|*"using default environment"*) ;;
-                    *)
-                        if printf '%s\n' "$VERIFY" | awk -F= '
-                            index($0, "=") < 2 { exit 1 }
-                            {
-                                name = substr($0, 1, index($0, "=") - 1)
-                                if (seen[name]++) exit 1
-                            }
-                        '; then
-                            VERIFY_VALID=1
-                        fi
-                        ;;
-                esac
+            if ! recheck_commit_manageability; then
+                echo "  [FAIL] dcentrald or dashboard lost qualified manageability before the commit store"
+                echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
+                exit 0
             fi
-
-            if [ "$VERIFY_VALID" -eq 1 ] && [ "$VERIFY" = "$PRECHK_RETAINED" ]; then
-                COMMIT_OK=1
-                echo "  OK: firmware committed via one fw_setenv store (attempt ${ATTEMPT}/${FW_COMMIT_RETRIES}, CRC-valid exact readback)"
-                break
-            fi
-
-            if [ "$VERIFY_VALID" -ne 1 ] || [ "$VERIFY" != "$PRECHK" ]; then
+            # The NAND settle and each backoff leave time for an interrupted
+            # transaction to change. Recheck the admitted snapshot before
+            # every store, even after a proven-old readback.
+            if ! BEFORE_STORE=$(fw_printenv -c "$FW_ENV_CONFIG" 2>&1) ||
+               [ "$BEFORE_STORE" != "$PRECHK" ]; then
                 COMMIT_MANUAL=1
-                echo "  *** ERROR: commit readback is unreadable, mixed, duplicated, or drifted ***"
-                echo "  *** Manual resolution required; refusing another environment store ***"
+                echo "  *** ERROR: U-Boot environment changed before the commit store or could not be reread ***"
                 break
             fi
-
-            echo "  [retry] exact old environment still present (attempt ${ATTEMPT}/${FW_COMMIT_RETRIES}: set_rc=${SET_RC}) - weak-ECC mtd4 retry"
+            if [ "$(daemon_boot_identity)" != "$START_DAEMON_IDENTITY" ]; then
+                echo "  [FAIL] dcentrald process changed before the commit store"
+                echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
+                exit 0
+            fi
+            trap 'COMMIT_TERM=1' TERM
+            commit_once
+            COMMIT_RC=$?
+            case "$COMMIT_RC" in
+                0) COMMIT_OK=1; break ;;
+                75) ;; # Only the verified old snapshot permits retry.
+                143) exit 143 ;;
+                *) COMMIT_MANUAL=1; break ;;
+            esac
+            trap - TERM
+            [ "$COMMIT_TERM" = 0 ] || exit 143
             ATTEMPT=$((ATTEMPT + 1))
             # Backoff grows with the attempt number so a busy NAND gets more
             # idle time on each retry.
@@ -612,19 +898,18 @@ case "$1" in
             sleep "$ATTEMPT"
         done
 
-        if [ "$COMMIT_OK" -eq 1 ]; then
-            echo "committed" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
-            observe_update_jobs "$VERIFY"
-        elif [ "$COMMIT_MANUAL" -eq 1 ]; then
+        if [ "$COMMIT_MANUAL" -eq 1 ]; then
             echo "  *** Slot commit is blocked pending manual U-Boot environment resolution. ***"
             echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
-        else
+        elif [ "$COMMIT_OK" -ne 1 ]; then
             echo "  *** ERROR: upgrade_stage could NOT be cleared after ${FW_COMMIT_RETRIES} proven-old retries ***"
             echo "  *** (weak-ECC pl35x-nand mtd4 - DO NOT raw-nandwrite, load-bearing rule) ***"
             echo "  *** Slot remains uncommitted. Use the platform recovery runbook; ***"
             echo "  *** do not assume automatic rollback unless proven for this lane. ***"
             echo "blocked" > "$UPGRADE_COMMIT_MARKER" 2>/dev/null || true
         fi
+        trap - TERM
+        [ "$COMMIT_TERM" = 0 ] || exit 143
         ;;
 
     stop)

@@ -1,0 +1,12 @@
+{
+   "blockdevices": [
+      {
+         "name": "nvme0n1", "type": "disk", "size": "1.9T", "model": "WD Blue SN570",
+         "rm": "0", "ro": "0", "mountpoints": null,
+         "children": [
+            {"name": "nvme0n1p1", "type": "part", "size": "512M", "model": null, "rm": "0", "ro": "0", "mountpoints": ["/boot/efi"]},
+            {"name": "nvme0n1p2", "type": "part", "size": "1.9T", "model": null, "rm": "0", "ro": "0", "mountpoints": ["/"]}
+         ]
+      }
+   ]
+}

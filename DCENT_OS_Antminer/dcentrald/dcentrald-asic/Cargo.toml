@@ -9,11 +9,17 @@ license = "GPL-3.0"
 dcentrald-api-types = { path = "../dcentrald-api-types" }
 dcentrald-common = { path = "../dcentrald-common" }  # pure no-HAL helpers (dspic_decode rail-readback guard)
 dcentrald-hal = { path = "../dcentrald-hal" }
+#  vf-actuation lane (2026-10-15): promoted dev-dep → runtime dep for
+# the per-family V/f envelope tables the `vf_actuation` planner admits
+# against. Same workspace member, same lock graph — additive.
+dcentrald-silicon-profiles = { path = "../dcentrald-silicon-profiles" }
 thiserror.workspace = true
 bytes.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 libc = "0.2"
+serde.workspace = true  # vf_actuation audit-trail serialization
+serde_json.workspace = true  # vf_actuation audit-trail JSON rendering
 
 [features]
 # Hardware environment overrides; excluded from signed Beta/Stable builds.
@@ -40,7 +46,6 @@ scrypt-l7 = []
 
 [dev-dependencies]
 dcentrald-re-catalog = { path = "../dcentrald-re-catalog" }
-dcentrald-silicon-profiles = { path = "../dcentrald-silicon-profiles" }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 

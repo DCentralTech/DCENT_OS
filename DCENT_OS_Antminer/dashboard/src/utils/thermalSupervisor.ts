@@ -11,7 +11,7 @@
 //
 // Pure logic only (no React) so it is unit-testable under the node-env vitest
 // config, mirroring utils/health.ts and utils/format.ts.
-import type { ThermalSupervisorSnapshot, BoardStateSnapshot } from '../api/types';
+import type { ThermalSupervisorSnapshot, BoardStateSnapshot, HydroCustodySnapshot } from '../api/types';
 
 export type ThermalSupervisorAvailability = 'unavailable' | 'disabled' | 'active';
 
@@ -39,6 +39,49 @@ export interface ThermalSupervisorView {
   dieFallbackCaveat: boolean;
   /** Inter-chip imbalance diagnostic — null unless the supervisor is active. */
   imbalance: ThermalImbalanceView | null;
+  /**
+   * Hydro coolant-custody row (round-5 lane L-O §4.2) — null on air units
+   * (no hydro platform: an absent capability, never a false). On a hydro
+   * unit the values are measured-or-None: absent feeds stay null and the
+   * gate badge tells the truth (armed / latched cause).
+   */
+  hydro: HydroCoolantView | null;
+}
+
+/** Honest view of the hydro owner's published custody (§4.2 dashboard row). */
+export interface HydroCoolantView {
+  inletC: number | null;
+  outletC: number | null;
+  deltaC: number | null;
+  /** 'armed' or the latched cutoff cause label. */
+  gate: string;
+  /** Permit verdict: 'granted' or the refusal reason label. */
+  permit: string;
+  frozenWatchdogTrips: number;
+}
+
+/**
+ * Map the hydro custody snapshot to the view. Absent-or-null on an air unit
+ * maps to null (the dashboard shows no coolant row at all — absent
+ * capability); measured-or-None fields pass through unchanged.
+ */
+export function classifyHydroCustody(
+  hydro: HydroCustodySnapshot | null | undefined,
+): HydroCoolantView | null {
+  if (!hydro) return null;
+  const gate =
+    hydro.gate_state === 'armed'
+      ? 'armed'
+      : `latched: ${hydro.gate_state.latched.cause}`;
+  const permit = hydro.permit === 'granted' ? 'granted' : `refused: ${hydro.permit.refused.reason}`;
+  return {
+    inletC: hydro.hydro_inlet_c ?? null,
+    outletC: hydro.hydro_outlet_c ?? null,
+    deltaC: hydro.delta_c ?? null,
+    gate,
+    permit,
+    frozenWatchdogTrips: hydro.frozen_watchdog_trips,
+  };
 }
 
 /**
@@ -50,7 +93,7 @@ export function classifyThermalSupervisor(
   snap: ThermalSupervisorSnapshot | null | undefined,
 ): ThermalSupervisorView {
   if (!snap) {
-    return { availability: 'unavailable', dieFallbackCaveat: false, imbalance: null };
+    return { availability: 'unavailable', dieFallbackCaveat: false, imbalance: null, hydro: null };
   }
 
   const boards = snap.board_states ?? [];
@@ -59,7 +102,7 @@ export function classifyThermalSupervisor(
   const dieFallbackCaveat = boards.length === 0;
 
   if (!snap.enabled) {
-    return { availability: 'disabled', dieFallbackCaveat, imbalance: null };
+    return { availability: 'disabled', dieFallbackCaveat, imbalance: null, hydro: null };
   }
 
   const worst = snap.worst_chip_imbalance_c;
@@ -76,5 +119,6 @@ export function classifyThermalSupervisor(
       flagged,
       boards,
     },
+    hydro: classifyHydroCustody(snap.hydro),
   };
 }

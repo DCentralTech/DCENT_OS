@@ -21,7 +21,7 @@ from t21_production_route_evidence import (
 _WORKSPACE = Path(__file__).resolve().parents[3]
 _ROOTFS = (
     _WORKSPACE
-    / ""
+    / "vendor-inputs/extractions/vnish-farm/t21"
     / "awesome-1.2.6-aml-nand-install/rootfs"
 )
 _PATHS = {

@@ -171,6 +171,41 @@ class HardwareSessionTests(unittest.TestCase):
                     f"finalize-{session['receipt_id']}",
                 )
 
+    def test_rollback_template_requests_observed_slot_sequence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            session, directory, _matrix, _target = self.make_session(Path(temporary))
+            artifact = json.loads(
+                (directory / "gates" / "ota-rollback.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(artifact["passed"])
+            self.assertFalse(artifact["live_device_contact"])
+            measurements = artifact["measurements"]
+            for flag in (
+                "signed_update_accepted",
+                "bad_signature_rejected",
+                "rollback_exercised",
+                "previous_slot_restored",
+                "recovery_boot_verified",
+                "candidate_restored_after_test",
+                "accepted_share_after_recovery",
+            ):
+                self.assertIs(measurements[flag], False, f"{flag} must default to False")
+            guide = measurements["slot_observation_guide"]
+            for field in (
+                "previous_slot",
+                "previous_image_sha256",
+                "trial_slot",
+                "trial_image_sha256",
+                "restored_slot",
+                "restored_image_sha256",
+                "bootloader_sha256",
+                "factory_image_sha256",
+                "rollback_trigger_observed",
+                "serial_trace_reference",
+            ):
+                self.assertIn(field, guide)
+                self.assertIsNone(guide[field], f"guide.{field} must start unobserved (None)")
+
 
 if __name__ == "__main__":
     unittest.main()

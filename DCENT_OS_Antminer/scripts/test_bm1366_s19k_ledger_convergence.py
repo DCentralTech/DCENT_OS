@@ -120,7 +120,11 @@ class Bm1366S19kLedgerConvergenceTests(unittest.TestCase):
             "registry.register(Box::new(bm1366::Bm1366Driver::new()));", registry
         )
         self.assertIn("pub const S19K_NATIVE_MINING_REFUSAL", admission)
-        self.assertIn("S19kMiningDisposition::NotImplemented", admission)
+        # ff7efb61b codified the S19k native constraints: the disposition
+        # moved from NotImplemented to NativeOwnerRequired (native BM1366
+        # mining is implemented by serial_mining; the fabric admission
+        # carries the owner-refusal message instead).
+        self.assertIn("S19kMiningDisposition::NativeOwnerRequired", admission)
         self.assertIn(
             "if is_bm1366 && !passthrough && !self.s19k_native_cold_start_requested()",
             serial,

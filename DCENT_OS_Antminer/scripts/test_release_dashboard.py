@@ -6,11 +6,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import release_dashboard as dashboard
+SCRIPT_DIR = Path(__file__).resolve().parent
+if os.fspath(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, os.fspath(SCRIPT_DIR))
+
+import release_dashboard as dashboard  # noqa: E402
 
 
 def assets(root):
@@ -86,6 +91,118 @@ class DashboardTests(unittest.TestCase):
             self.skipTest("host does not permit unprivileged symlinks")
         with self.assertRaises((ValueError, dashboard.ReceiptError)):
             dashboard.verify(self.source, self.output)
+
+    def test_verify_dist_succeeds_under_isolated_python_and_refuses_tamper(self):
+        dist = self.source / "dist"
+        assets(dist)
+        result = dashboard.verify_dist(self.source)
+        self.assertEqual(len(result["assets"]), 4)
+        self.assertEqual(len(result["source"]), 2)
+        self.assertEqual(result["external_inputs"], [])
+
+        cli = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRIPT_DIR / "release_dashboard.py"),
+                "verify-dist",
+                "--source",
+                str(self.source),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        self.assertIn("verified dashboard dist: 4 assets", cli.stdout)
+
+        # verify action without --output must still fail closed under -I.
+        verify_no_out = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRIPT_DIR / "release_dashboard.py"),
+                "verify",
+                "--source",
+                str(self.source),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(verify_no_out.returncode, 0)
+        self.assertIn("--output is required", verify_no_out.stderr)
+
+        # verify-dist rejects unexpected --output.
+        bad_opt = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRIPT_DIR / "release_dashboard.py"),
+                "verify-dist",
+                "--source",
+                str(self.source),
+                "--output",
+                str(self.output),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad_opt.returncode, 0)
+        self.assertIn("not valid for verify-dist", bad_opt.stderr)
+
+        # Tampered digest fails closed.
+        digest_path = dist / "index.html.sha256"
+        orig_digest = digest_path.read_bytes()
+        digest_path.write_bytes(b"0" * 64 + b"\n")
+        with self.assertRaisesRegex(ValueError, "HTML/gzip/digest disagree"):
+            dashboard.verify_dist(self.source)
+        digest_path.write_bytes(orig_digest)
+
+        # Concatenated gzip fails closed.
+        gz_path = dist / "index.html.gz"
+        orig_gz = gz_path.read_bytes()
+        gz_path.write_bytes(orig_gz + gzip.compress(b"trailing"))
+        with self.assertRaisesRegex(ValueError, "HTML/gzip/digest disagree"):
+            dashboard.verify_dist(self.source)
+        gz_path.write_bytes(orig_gz)
+
+        # Symlink in dist fails closed.
+        try:
+            (dist / "linked").symlink_to(self.source / "package.json")
+        except OSError:
+            pass
+        else:
+            with self.assertRaises((ValueError, dashboard.ReceiptError)):
+                dashboard.verify_dist(self.source)
+            (dist / "linked").unlink()
+
+        # Present receipt in dist/ is verified and tampered receipt is refused.
+        receipt = {
+            "manifest_profile": dashboard.PROFILE,
+            "node": "v22.0.0",
+            "npm": "10.0.0",
+            "source": dashboard.inventory(self.source, source=True),
+            "external_inputs": [],
+            "assets": dashboard.verify_assets(dist),
+        }
+        receipt_path = dist / dashboard.RECEIPT
+        receipt_path.write_bytes(dashboard.canonical(receipt))
+        self.assertEqual(dashboard.verify_dist(self.source)["manifest_profile"], dashboard.PROFILE)
+        receipt_path.write_bytes(b'{"tampered":true}\n')
+        with self.assertRaisesRegex(ValueError, "invalid dashboard build observation"):
+            dashboard.verify_dist(self.source)
+        receipt_path.unlink()
+
+        # Missing lockfile fails closed.
+        (self.source / "package-lock.json").unlink()
+        with self.assertRaisesRegex(ValueError, "package and lockfile are required"):
+            dashboard.verify_dist(self.source)
+
+    def test_verify_dist_refuses_missing_dist(self):
+        with self.assertRaises((OSError, ValueError, dashboard.ReceiptError)):
+            dashboard.verify_dist(self.source)
 
     def test_npm_build_uses_disposable_copy_and_seals_complete_output(self):
         # Exercise the real copy/build/publication path with a deterministic npm

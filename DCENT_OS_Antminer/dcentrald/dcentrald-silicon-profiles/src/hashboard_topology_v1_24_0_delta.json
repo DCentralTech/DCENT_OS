@@ -1,8 +1,8 @@
 {
 "schema": "dcent-hashboard-topology-v1",
-"source_db": " (sha256 cb3c84f25639b5737155042f4b36f2d408e333e9913dd4f6a2fcdcc493ee617e) per-model DB records, length-prefixed 0x8c <len> <str> blobs; decoded + validated 2026-08-25 (all 50 v1.22.0 records re-decoded from this binary with zero diffs on imported fields)",
+"source_db": "vendor-inputs/extractions/epic-umcos/v1.24.0/fs-amlogic/usr/bin/bms-miner (sha256 cb3c84f25639b5737155042f4b36f2d408e333e9913dd4f6a2fcdcc493ee617e) per-model DB records, length-prefixed 0x8c <len> <str> blobs; decoded + validated 2026-08-25 (all 50 v1.22.0 records re-decoded from this binary with zero diffs on imported fields)",
 "source_eeprom_samples": "none held for the 11 delta SKUs",
-"roster_scope": "ePIC UMC OS bms-miner v1.24.0 (build f7feb46c) jig hashboard DB delta vs v1.22.0: the 11 new-in-v1.24.0 base model_ids only; Bitmain-derived, ePIC-transcribed; NOT a complete Bitmain roster",
+"roster_scope": "ePIC UMC OS bms-miner v1.24.0 (build f7feb46c) jig hashboard DB changes since v1.22.0: the 11 new-in-v1.24.0 base model_ids only; Bitmain-derived, ePIC-transcribed; NOT a complete Bitmain roster",
 "decode_record_offsets": {"A3HB70505":17509594,"A3HB70608":17380525,"A3HB70609":17385121,"A3HB70705":17521649,"A3HB70707":17518851,"A3HB70708":17520250,"BHB56601":17407990,"BHB56701":17409474,"H6HB70801":17388309,"M1HB70602":17451293,"TS007":17413908},
 "decode_notes": "record offsets are file offsets of the 0x8c length-prefixed model_id key; two 9-byte 0x95 annotation blobs of unknown semantics exist in the DB region (0x10a34ab inside BHB42621 tpl row 1, 0x10b34b6 before A3HB70501 asic_small_core_num) and were skipped during decode; both sit in v1.22.0-carried records, not in the 11 delta records",
 "boards": [

@@ -10,7 +10,7 @@ hostname = "dcentos-s19jpro-aml"
 log_level = "info"
 
 [mining]
-enabled = false
+enabled = true
 frequency_mhz = 400
 voltage_mv = 13700
 model = "s19jpro"
@@ -25,6 +25,7 @@ target = "am3-aml-s19jpro"
 board_target = "am3-s19jpro-aml"
 
 [pool]
+protocol = "sv1"
 url = ""
 worker = ""
 password = "d=1"
@@ -107,8 +108,8 @@ celebration_on_lucky_share = true
 chain_status_blink_codes = true
 
 [autotuner]
-# Preserve the operator's enabled preference. This classic native lifecycle
+# Autotune ships off by default (D19). This classic native lifecycle
 # currently exposes a read-only API and uses the selected fixed400..500MHz
 # profile; it does not yet launch an autotuner or admit generic rail mutations.
-enabled = true
+enabled = false
 preset = "balanced_home"

@@ -12,9 +12,13 @@ fn bm1398_profile_config(profile: platform::Bm1398Platform) -> DcentraldConfig {
         P::T19 => include_str!("../../configs/dcentrald_t19_am2_baked_default.toml"),
         P::S19a => include_str!("../../configs/dcentrald_s19a_am2_baked_default.toml"),
         P::S19Plus => include_str!("../../configs/dcentrald_s19plus_am2_baked_default.toml"),
+        P::S19aPro => include_str!(
+            "../../../br2_external_dcentos/board/zynq/am2-s19apro/rootfs-overlay/etc/dcentrald-default.toml"
+        ),
     };
     let mut config: DcentraldConfig = toml::from_str(image).unwrap();
-    assert!(!config.mining.enabled);
+    assert!(config.mining.enabled);
+    assert!(config.pool.url.is_empty() && config.pool.worker.is_empty());
     assert_eq!(config.mining.serial_chip_type.as_deref(), Some("BM1398"));
     assert_eq!(
         config.mining.serial_chip_count,
@@ -428,5 +432,146 @@ fn injected_marker_requires_exact_image_fabric_slots_and_same_simulated_command_
         assert!(rig.snapshot().frames.is_empty());
         assert_eq!(rig.snapshot().factory_bytes, [0; 3]);
     }
+    rig.close(Instant::now() + Duration::from_secs(2)).unwrap();
+}
+
+/// HP-01 (2026-11-03): custody whose health observation fails exactly ONCE
+/// (the exact transient class that used to power the unit OFF on first
+/// strike — one I2C NACK / tach flap / PIC heartbeat miss). The graded
+/// ladder must log + count it and keep the adapter alive: no latch, no
+/// terminal power cut, startup and nonce polling unaffected.
+struct TransientCustody {
+    powered: std::sync::atomic::AtomicBool,
+    terminal: std::sync::atomic::AtomicBool,
+    observations: std::sync::atomic::AtomicUsize,
+}
+impl TransientCustody {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            powered: std::sync::atomic::AtomicBool::new(false),
+            terminal: std::sync::atomic::AtomicBool::new(false),
+            observations: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+impl Am2Bm1398Custody for TransientCustody {
+    async fn start(&self, chains: &[u8]) -> std::result::Result<(), String> {
+        if chains != [0, 1, 2] {
+            return Err("transient fixture requires all three owned slots".into());
+        }
+        Ok(())
+    }
+    async fn check_health(&self) -> std::result::Result<(), String> {
+        let seen = self
+            .observations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        // Fail exactly the FIRST observation — even during startup — then
+        // stay healthy forever.
+        if seen == 1 {
+            return Err("injected single transient PIC NACK".into());
+        }
+        if self.terminal.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("transient fixture terminal power cut".into());
+        }
+        Ok(())
+    }
+    async fn hash_power(&self, enabled: bool) -> std::result::Result<(), String> {
+        if enabled && self.terminal.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("transient fixture cannot re-energize".into());
+        }
+        self.powered
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    async fn terminal_power_off(&self) -> std::result::Result<(), String> {
+        self.terminal
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.powered
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    async fn chain_reset(&self, chain: u8, _: bool) -> std::result::Result<(), String> {
+        if chain > 2 {
+            return Err("unowned transient-fixture reset".into());
+        }
+        Ok(())
+    }
+    async fn stop(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hp01_single_transient_health_failure_never_cuts_power_or_latches() {
+    use dcentrald_hal::platform::am2_bm1398::simulation::{Rig, WireFault};
+    use dcentrald_hal::platform::sim::SimBm1398WireFault;
+    let profile = platform::Bm1398Platform::S19Pro;
+    let pages = (0..3)
+        .map(|_| {
+            crate::am3_bb_mining::deployed_sim_identity_page(
+                profile.stock_board_names()[0],
+                "",
+                None,
+            )
+        })
+        .collect();
+    let mut rig = Rig::new(pages, WireFault::None).unwrap();
+    let (handles, chains) = adapter_chain_handles(profile, SimBm1398WireFault::None);
+    let custody = TransientCustody::new();
+    let adapter = rig
+        .open_adapter(
+            profile.board_target(),
+            chains,
+            custody.clone(),
+            Am2Bm1398BoardKind::from_board_target(profile.board_target()).unwrap(),
+        )
+        .unwrap();
+    let (frequency_mhz, voltage_cv) = profile.default_operating_point();
+    let mut runtime = Bm1398Runtime::new(
+        profile.board_target(),
+        Bm1398RuntimeConfig {
+            plan: profile.desk_plan(
+                PacedEnumerationPolicy::new(
+                    Duration::from_millis(1),
+                    Duration::from_millis(1),
+                    Duration::from_millis(50),
+                    2,
+                )
+                .unwrap(),
+                Bm1398FpgaMidstateMode::Four,
+            ),
+            active_chains: vec![0, 1, 2],
+            frequency_mhz,
+            voltage_cv,
+        },
+        adapter,
+    )
+    .unwrap();
+    // Startup itself consumes the single transient (the first graded health
+    // observation fails and is logged + counted, never fatal — HP-01).
+    tokio::time::timeout(Duration::from_secs(60), runtime.start())
+        .await
+        .expect("actual AM2 adapter startup deadline")
+        .unwrap();
+    // Let the real 1 Hz watcher tick several times past the transient.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !custody.terminal.load(std::sync::atomic::Ordering::Acquire),
+        "a single transient health observation must NOT execute terminal_power_off"
+    );
+    assert!(
+        custody.powered.load(std::sync::atomic::Ordering::Acquire),
+        "hash power must stay on through a graded transient"
+    );
+    // No latch: nonce polling still works through the graded gate.
+    let _ = runtime
+        .transport()
+        .poll_nonce(0)
+        .await
+        .expect("no health_fault latch after a graded transient");
+    // The watcher is still alive (its exit would have cut power above).
+    drop(runtime);
+    drop(handles);
     rig.close(Instant::now() + Duration::from_secs(2)).unwrap();
 }

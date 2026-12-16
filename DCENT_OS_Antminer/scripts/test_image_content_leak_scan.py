@@ -40,7 +40,7 @@ LEAKS = {
     "lab-ip-10.0.1": 'pool_host = "10.0.' + '1.109"\n',
     "memory-rule-slug": "# see feed" + "back_fan_never_blast.md\n",
     "internal-doc-path": "# docs/" + "dev/2026-06-14-notes/RUNBOOK.md\n",
-    "knowledge-base-path": '"source": "knowledge' + '-base/extractions/x.md"\n',
+    "vendor-inputs-path": '"source": "knowledge' + '-base/extractions/x.md"\n',
     "claude-md": "# policy lives in CLAUDE" + ".md\n",
 }
 
@@ -123,6 +123,84 @@ class ScannerUnitTests(unittest.TestCase):
 
     def test_usage_error_for_missing_directory(self) -> None:
         self.assertEqual(scan.main([str(self.base / "missing")]), 2)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("sh") and shutil.which("python3"), "requires POSIX sh")
+class PythonVenvPruneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.env = {key: value for key, value in os.environ.items()
+                    if key not in {"DCENT_RELEASE_IMAGE", "DCENT_DEV_IMAGE"}}
+        self.env["BR2_EXTERNAL_DCENTOS_PATH"] = str(PROJECT / "br2_external_dcentos")
+
+    def templates(self, root: Path) -> tuple[Path, dict[Path, bytes]]:
+        scripts = root / "usr/lib/python3.13/venv/scripts"
+        windows = scripts / "common/Activate.ps1"
+        windows.parent.mkdir(parents=True, exist_ok=True)
+        windows.write_text("# Windows activation example\n" + LEAKS["windows-user-path"])
+        native = {}
+        for relative in ("common/activate", "posix/activate.csh", "common/activate.fish"):
+            path = scripts / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            native[path] = ("native template " + relative + "\n").encode()
+            path.write_bytes(native[path])
+        return windows, native
+
+    def run_prune(self, root: Path, **posture: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["sh", str(PRUNE), str(root)], env={**self.env, **posture},
+                              capture_output=True, text=True, check=False)
+
+    def test_release_removes_python313_windows_template_and_preserves_native(self) -> None:
+        root = make_rootfs(self.base)
+        windows, native = self.templates(root)
+        self.assertIn("windows-user-path", {finding.rule for finding in scan.scan_tree(root)})
+        result = self.run_prune(root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(windows.exists())
+        for path, original in native.items():
+            self.assertEqual(path.read_bytes(), original)
+        repeated = self.run_prune(root)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+
+    def test_dev_and_explicit_release_optout_preserve_all_templates(self) -> None:
+        for index, posture in enumerate(({"DCENT_DEV_IMAGE": "1"}, {"DCENT_RELEASE_IMAGE": "0"})):
+            with self.subTest(posture=posture):
+                root = make_rootfs(self.base / str(index))
+                windows, native = self.templates(root)
+                original = windows.read_bytes()
+                result = self.run_prune(root, **posture)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(windows.read_bytes(), original)
+                for path, original in native.items():
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_every_venv_intermediate_symlink_preserves_external_sentinel(self) -> None:
+        components = ("usr/lib", "usr/lib/python3.13", "usr/lib/python3.13/venv",
+                      "usr/lib/python3.13/venv/scripts", "usr/lib/python3.13/venv/scripts/common")
+        target = Path("usr/lib/python3.13/venv/scripts/common/Activate.ps1")
+        for index, component in enumerate(components):
+            with self.subTest(component=component):
+                base = self.base / str(index)
+                root = make_rootfs(base)
+                outside = base / "outside"
+                external_template = outside / target.relative_to(component)
+                external_template.parent.mkdir(parents=True)
+                external_template.write_bytes(b"external Windows template sentinel\n")
+                external_native = external_template.parent / "activate"
+                external_native.write_bytes(b"external native template sentinel\n")
+                link = root / component
+                if link.exists():
+                    shutil.rmtree(link)
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(outside, target_is_directory=True)
+                result = self.run_prune(root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("symlinked delete-path component", result.stderr)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(external_template.read_bytes(), b"external Windows template sentinel\n")
+                self.assertEqual(external_native.read_bytes(), b"external native template sentinel\n")
 
 
 class ShippedSourceTests(unittest.TestCase):
@@ -216,7 +294,7 @@ class BuildGlueTests(unittest.TestCase):
             env["BR2_EXTERNAL_DCENTOS_PATH"] = str(PROJECT / "br2_external_dcentos")
             (root / "etc/dcentos").mkdir(parents=True, exist_ok=True)
             unread_manifest = root / "etc/dcentos/stock-bitmain-manifest.json"
-            unread_manifest.write_text(LEAKS["knowledge-base-path"])
+            unread_manifest.write_text(LEAKS["vendor-inputs-path"])
             clean = subprocess.run(["sh", str(PRUNE), str(root)], env=env, capture_output=True, text=True)
             self.assertEqual(clean.returncode, 0, clean.stderr)
             self.assertFalse(unread_manifest.exists(), "release prune must drop the unread lab manifest copy")

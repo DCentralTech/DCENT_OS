@@ -4,68 +4,83 @@
   "sources": {
     "braiins-am3-production": {
       "vendor": "braiins",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/s21/bin/bosminer.unpacked-r13",
       "sha256": "64e120df8c8011aa5199c87ebbd30276766ec3c746d597ab67a6119cf1c3cbe1"
     },
     "vnish-s19xp-startup": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19xp/awesome-1.2.6-aml-nand-install/rootfs/etc/init.d/S11board",
       "sha256": "bbc25a2137fd35ff97d6aa545992d21e4d7d35303fe5650b1b226fdd94b249c4"
     },
     "vnish-s19j-xp-startup": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19j-xp/awesome-1.2.6-aml-nand-install/rootfs/etc/init.d/S11board",
       "sha256": "bbc25a2137fd35ff97d6aa545992d21e4d7d35303fe5650b1b226fdd94b249c4"
     },
     "vnish-s19jpro-a-startup": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19jpro-a/awesome-1.2.6-aml-nand-install/rootfs/etc/init.d/S11board",
       "sha256": "bbc25a2137fd35ff97d6aa545992d21e4d7d35303fe5650b1b226fdd94b249c4"
     },
     "vnish-s19jpro-plus-startup": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19jpro-plus/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/init.d/S11board",
       "sha256": "bbc25a2137fd35ff97d6aa545992d21e4d7d35303fe5650b1b226fdd94b249c4"
     },
     "vnish-s19jpro-startup": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19jpro/awesome-1.2.6-aml-nand-install/rootfs/etc/init.d/S11board",
       "sha256": "bbc25a2137fd35ff97d6aa545992d21e4d7d35303fe5650b1b226fdd94b249c4"
     },
     "vnish-s19xp-hwscan": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19xp/awesome-1.2.6-aml-nand-install/rootfs/usr/bin/hwscan",
       "sha256": "dcd1e869dd96150775e09f7a5181e53844b7140dd75e9679e0d03aff0ee0da6f"
     },
     "vnish-s19j-xp-hwscan": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19j-xp/awesome-1.2.6-aml-nand-install/rootfs/usr/bin/hwscan",
       "sha256": "425e99950e9f8539caa209f88b472090c400d27dbe6555124e8e69537ab96909"
     },
     "vnish-am3-production-1-2-6": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-farm/s19xp/awesome-1.2.6-aml-nand-install/rootfs/usr/bin/cgminer",
       "sha256": "6f90b49d4047f9e329140ae5bc0918129aa36be1de8262fb6aeeb7ea69f489e1"
     },
     "vnish-am3-production-1-2-7": {
       "vendor": "vnish",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/vnish-s19jpro-aml-1.2.7/rootfs/usr/bin/cgminer",
       "sha256": "69e7134530eed4e6182eb937c2025d52eb86f5b84405f5b1fc1bf1a0e94bebaf"
     },
     "epic-amlogic-production-1-22-0": {
       "vendor": "epic",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/epic-umcos/v1.22.0/fs-amlogic/usr/bin/bms-miner",
       "sha256": "3bae7f924823c22b604a594f432a06fd474eeb6c892d8f401557a8ebe042b8ed"
     },
     "epic-amlogic-kernel-1-22-0": {
       "vendor": "epic",
-      "artifact": "",
+      "artifact": "vendor-inputs/extractions/epic-umcos/v1.22.0/fs-amlogic/boot/Image",
       "sha256": "7082909a47f4262784831f0a80bc800de584ec8b424c61df6c9c5675cf42a67d"
     },
     "epic-amlogic-dtb-1-22-0": {
       "vendor": "epic",
-      "artifact": "",
-      "sha256": "85379f43a7e417f06e665b88d7e68432d89287f10267035abfdc5778959bae8f"
+      "artifact": "vendor-inputs/extractions/epic-umcos/v1.22.0/fs-amlogic/boot/axg_s400_antminer.dtb",
+      "sha256": "85379f43a7e417f066665b88d7e68432d89287f10267035abfdc5778959bae8f"
+    },
+    "vnish-t21-1-2-6-startup": {
+      "vendor": "vnish",
+      "artifact": "vendor-inputs/extractions/vnish-farm/t21/awesome-1.2.6-aml-nand-install/rootfs/etc/init.d/S11board",
+      "sha256": "bbc25a2137fd35ff97d6aa545992d21e4d7d35303fe5650b1b226fdd94b249c4"
+    },
+    "vnish-t21-1-2-7-startup": {
+      "vendor": "vnish",
+      "artifact": "vendor-inputs/extractions/re-armada-unpacked/vnish-1.2.7-t21-aml-nand-v1.2.7-install/ramdisk_extracted/etc/init.d/S11board",
+      "sha256": "bbc25a2137fd35ff97d6aa545992d21e4d7d35303fe5650b1b226fdd94b249c4"
+    },
+    "vnish-t21-1-2-7-cgminer": {
+      "vendor": "vnish",
+      "artifact": "vendor-inputs/extractions/re-armada-unpacked/vnish-1.2.7-t21-aml-nand-v1.2.7-install/ramdisk_extracted/usr/bin/cgminer",
+      "sha256": "b3cd4024ff1eaa9362a7702f3a7f2689efad59bef37b17505fe6d9c41a4e65d7"
     }
   },
   "profiles": [
@@ -536,6 +551,62 @@
         "BHB42601",
         "BHB42621",
         "BHB42641"
+      ]
+    },
+    {
+      "board_target": "am3-t21",
+      "note": "Two independent vendor complete-model traces now cover BHB68701/BHB68703 with agreeing raw levels (raw0=ON/raw1=OFF): Braiins r13 (2026-10-12 lane C9) and the VNish T21 1.2.7 cgminer semantic dispatch trace completed by the 2026-10-12 ghidra-quad lane (binder/wrapper/raw-callback/sysfs-writer chain all verified in-binary; the earlier 'interleaved obfuscation' blocker resolved as opaque-predicate n*(n-1)&1==0 dead-branch duplication that preserves the raw value). Qualification is software-only: parameters, not a physical measurement, signed runtime authority, or permission to energize; runtime identity and retained ownership remain required.",
+      "evidence": [
+        {
+          "board_target": "am3-t21",
+          "source": "braiins-am3-production",
+          "kind": "complete-model-trace",
+          "on_raw": 0,
+          "off_raw": 1,
+          "model_join": "Exact T21 constructor0x6f98ac (sub sp,#0x140 prologue) passes the BHB68701/BHB68703 name table: plaintext strings BHB68701 at0x12dbd50 and BHB68703 at0x12dbd58 (.rodata); name-table entries 0x198c050/0x198c070 (ptr,len slices); the constructor loads chip-profile GOT0x1aaf000+0x920 at0x6f99fc/0x6f9a14 and supplies the table via adrp x10,0x198c000 + add#0x50 at0x6f9a24/0x6f9a28 with str x10,[sp] at0x6f9a40 to common model constructor0x7ac0ec (bl at0x6f9a44) — the same wrapper every S21/S19k profile of this binary uses. Derived by lane C9 2026-10-12 from original AArch64 and pointer bytes of the same sha this contract already cites; vendor executable never run.",
+          "trace": "Enable 0x86ef78/0x86efc0 passes false at 0x86f000; disable 0x86f084/0x86f0cc passes true at 0x86f110. Pin forwarding 0x9363c8/0x936e1c reaches raw sysfs setter 0xbed8fc; rodata 0x1394e8c is value10. AM3 key3 descriptor 0x1abdd60 names GPIO437 and PSU provider 0x8640ac. Retained disassembly:  and r13/am3-s21-production-psu.asm. Software trace only; no DMM claim.",
+          "hashboard_names": [
+            "BHB68701",
+            "BHB68703"
+          ]
+        },
+        {
+          "board_target": "am3-t21",
+          "source": "vnish-t21-1-2-6-startup",
+          "kind": "startup-only",
+          "on_raw": null,
+          "off_raw": null,
+          "model_join": "",
+          "trace": "config_gpios lines 14..17 exports437 (pwr_en 437), directionout, writesraw1. stop arm performs no power action. Script bytes are sha-identical to the five model packages already cited as vnish-*-startup sources. Package name and startup raw1 do not establish semantic OFF or an exact runtime model join.",
+          "hashboard_names": []
+        },
+        {
+          "board_target": "am3-t21",
+          "source": "vnish-t21-1-2-7-startup",
+          "kind": "startup-only",
+          "on_raw": null,
+          "off_raw": null,
+          "model_join": "",
+          "trace": "config_gpios lines 14..17 exports437 (pwr_en 437), directionout, writesraw1. stop arm performs no power action. Script bytes are sha-identical to the five model packages already cited as vnish-*-startup sources. Package name and startup raw1 do not establish semantic OFF or an exact runtime model join.",
+          "hashboard_names": []
+        },
+        {
+          "board_target": "am3-t21",
+          "hashboard_names": [
+            "BHB68701",
+            "BHB68703"
+          ],
+          "source": "vnish-t21-1-2-7-cgminer",
+          "kind": "complete-model-trace",
+          "on_raw": 0,
+          "off_raw": 1,
+          "model_join": "BHB68701/BHB68703 constants VA0x57d91a(key7a)/0x57d92d(key96), executed XOR writes 0x7cb18..0x7cb2c (literal 0x7dad0) and 0x7cbd0..0x7cc0c (literal 0x7db88), comparator references 0x65030/0x65068 select model IDs31/32 written at runtime+0x18 through hashboard+0x1c (store 0x64e30); classifier 0x59c74 accepts IDs26..58. Semantic Power ON 0x698d8 (first 40 bytes byte-identical to the s19jpro-1.2.7 build's semantic ON 0x6a6f8, instruction-for-instruction relocation-matched) calls continuation 0xefaf4 which invokes the ON wrapper at 0xefb2c/0xefb50; the command dispatcher at 0x38d18 invokes the OFF wrapper at 0x38eac/0x38f30 gated on command codes 11/4 (cmp r4,#11; cmpne r4,#4 at 0x38ea0/0x38ea4).",
+          "trace": "Binder 0xe8334 (prologue-identical to the s19jpro-1.2.7 binder 0xe6d64) AML case arm stores at 0xe878c/0xe87a0: ON global 0x5c7c28 <- GOT slot 0x577e1c (= raw callback 0x10add8) and OFF global 0x5c7c2c <- GOT slot 0x5769d8 (= raw callback 0x10ae70); both function pointers exist nowhere else in the image (single data-slot storage each). Tail-call wrappers 0xeaaec/0xeaafc load the globals pc-directly (pool words 0x4dd130/0x4dd124 at 0xeaaf8/0xeab08) and bx r0. Raw ON callback 0x10add8: mov r0,#181; mov r1,#0; orr r0,r0,#0x100 (=437); bl writer 0x1131f4 (0x10adfc..0x10ae0c). Raw OFF callback 0x10ae70: mov r0,#181; mov r1,#1; orr; bl writer (0x10aec4..0x10aed0), duplicated at 0x10aef4..0x10af00 behind the opaque predicate sub/mul n*(n-1); tst #1; beq — always taken since n*(n-1) is even, so both copies write raw1 (this is the earlier lane's 'interleaved obfuscation', resolved). Writer 0x1131f4: snprintf 256-byte path from XOR-obfuscated sysfs strings (pc-relative 0x11336c/0x113370), value normalized cmp r5,#0; movne r5,#1 (0x11324c..0x113254) — %d(raw!=0) — matching the s19jpro writer 0x112074 shape. Cross-build polarity parallel: s19jpro 1.2.7 (sha 69e71345…) ON callback 0x109de0 writes 437 raw0 at 0x109e64..0x109e74 and OFF 0x109f14 writes raw1 at 0x109f38..0x109f48. Static ARM ELF, VA=offset+0x10000, readelf-verified LOAD segments; original ARM/data bytes checked via objdump windows and raw pointer searches, 2026-10-12 ghidra-quad lane; vendor executable never run. Software evidence only, no DMM measurement."
+        }
+      ],
+      "hashboard_names": [
+        "BHB68701",
+        "BHB68703"
       ]
     }
   ]

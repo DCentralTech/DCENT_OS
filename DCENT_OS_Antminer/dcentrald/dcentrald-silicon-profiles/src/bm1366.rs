@@ -140,7 +140,7 @@ pub const BM1366_HASHCOUNTING_S19K_PRO_STOCK: u32 = 0x0000_115A;
 // from the in-repo RE corpus — NO fabricated values:
 //   -  §5
 //     (BM1366) + §13 cheat-sheet + §6.3 cores + §14 coverage table.
-//
+//   -
 //     "## BM1366 (S19k Pro / S19 XP)" SPEC BLOCK (chip ID, cores, stride,
 //     baud, HASHCOUNTING) + family-preamble / PLL / MISCCTRL steps.
 //   -  §1 chip
@@ -1026,7 +1026,7 @@ mod tests {
     /// "Amlogic NoPic only" module-doc narrative this PR corrected.
     ///
     /// Resolution + full citation index (Zynq "xil" S19k Pro/S19 XP
-    /// stock+VNish firmware, the 7-vs-13 voltage-domain conflation
+    /// stock+VNish firmware, the conflation of 7 and 13 voltage domains
     /// correction, the carrier-vs-NoPic distinction):
     /// .
     /// Static-analysis only; additive; asserts existing constants — no

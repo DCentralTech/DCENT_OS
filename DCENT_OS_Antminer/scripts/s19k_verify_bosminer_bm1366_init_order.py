@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 DEFAULT_REL = Path(
-    ""
+    "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/"
     "04-binaries/bosminer.unpacked"
 )
 EXPECTED_SIZE = 23_963_080

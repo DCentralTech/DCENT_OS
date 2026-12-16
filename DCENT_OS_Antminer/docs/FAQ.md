@@ -9,11 +9,11 @@ the dashboard when active and is one tap off. D-Central makes its living repairi
 mining hardware — not by skimming your hashrate. Prefer not to touch hashrate at all?
 [Support the project directly](https://d-central.tech/fund/).
 
-## How is DCENT_OS different from Braiins OS+, LuxOS, and VNish?
+## What features does DCENT_OS offer?
 
 DCENT_OS is **fully open source (GPL-3.0)**, has **no mandatory fee**, avoids smart-PSU lock-in on
 supported lanes, **auto-detects supported hash boards** via ChipID, and is designed **home-first as
-a space heater**. See [`COMPARISON.md`](COMPARISON.md) for the full table.
+a space heater**.
 
 ## Which Antminer models actually work?
 
@@ -45,6 +45,10 @@ in [`PLATFORMS.md`](PLATFORMS.md).
 Yes. DCENT_OS has **zero lock-in** — point it at any Stratum V1/V2 pool. The default and recommended
 pool is **DCENT_Pool**, D-Central's [Solo/Guild pool](#what-is-dcent_pool).
 
+On a native image with a crash-cut gap, configuring a pool saves the pool. Before mining, review the separate warning for that device. Power can remain on at the hashboards if mining software crashes. Use the setup wizard or `dcent fleet rail --device <ip> --dry-run` to review the board revision, running image and route. Enter the displayed scope with `--accept-crash-cut-gap` and confirm the physical revision with `--pcb-revision <ip>=<revision>`. The running device must confirm the grant. To withdraw it, use `--revoke-crash-cut-gap` with the current scope and revision.
+
+On DS4432U revisions, the electrical warning also covers excessive core voltage and the unverified cutoff. These revisions have a separate `--accept-ds4432u-risk` and corresponding revoke action. Each decision applies to the individual device and image.
+
 ## What is DCENT_Pool?
 
 DCENT_Pool is D-Central's own **Solo/Guild pool** — a trustless, MMORPG-style take on solo mining.
@@ -57,17 +61,13 @@ Yes — that's a core design goal. Fans boot at a low PWM and are PID-controlled
 policy **cuts hash power before raising fan noise**. For home and night use it's much quieter than
 stock firmware, which pins fans at 100% from boot.
 
-## Is it faster than Braiins / VNish?
+## What affects efficiency?
 
-DCENT_OS prioritizes **efficiency and quiet home operation over maximum overclock**. On a typical
-home unit you'll see solid efficiency gains over stock firmware; if your only goal is the highest
-possible hashrate on a heavily-cooled warehouse machine, a performance-tuned closed firmware may
-push further. DCENT_OS is built for the home, where cutting noise and running efficiently matters
-more than the last few percent of hashrate.
+Use measurements for the exact board, power supply and cooling conditions when choosing a tuning profile.
 
 ## Can I run an old miner as a space heater?
 
-That's the whole point. DCENT_OS shows **BTU/h** in every dashboard mode, has a Space Heater mode
+That's the whole point. DCENT_OS shows **BTU/h** in every dashboard mode, has a Heating mode
 with thermostat-style control, and can drive hashrate from *room* temperature when paired with an
 external sensor (e.g. the [DCENT Expansion Pack](https://github.com/DCentralTech/DCENT_ExpansionPack)).
 
@@ -79,8 +79,8 @@ and no remote-management backdoor. All UI assets ship with the firmware (no Goog
 ## How do I install it?
 
 See [`INSTALL/`](INSTALL/) for per-platform guides. In short, you build a flashable image and install
-it (the DCENT Toolbox auto-detects the stock firmware). A fresh install boots **management-only**
-(no hash power) until you explicitly enable mining.
+it (the DCENT Toolbox auto-detects the stock firmware). On 0.11.0, a fresh install waits for your pool and worker.
+If the mining route lacks a verified crash cut, review the displayed device, image and risk before acknowledging it.
 
 ## Can I contribute? Who decides what gets merged?
 

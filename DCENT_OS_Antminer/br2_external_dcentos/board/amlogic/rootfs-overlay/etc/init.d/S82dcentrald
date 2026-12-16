@@ -21,6 +21,11 @@ OPERATION_LOCK="/run/dcentos/dcentrald-lifecycle-operation.lock"
 MUTATION_POLICY_FILE="/etc/dcentos/mutation_policy"
 MUTATION_POLICY_HELPER="/usr/libexec/dcentos/mutation-policy.sh"
 
+if [ "${1:-}" = stop ]; then
+    . /usr/libexec/dcentos/dcentrald-process-identity.sh || exit 1
+    dcent_stop_budget_begin || exit 1
+fi
+
 require_runtime_authority() {
     if [ ! -r "$MUTATION_POLICY_HELPER" ]; then
         echo "  [FAIL] mutation-policy helper is missing; refusing hardware lifecycle action"
@@ -69,7 +74,8 @@ detect_platform() {
         am3-aml-s19xp:am3-s19xp|\
         am3-aml-s19jxp:am3-s19jxp|\
         am3-aml-s19jproa:am3-s19jproa|\
-        am3-aml-s19jproplus:am3-s19jproplus)
+        am3-aml-s19jproplus:am3-s19jproplus|\
+        am3-aml-t21:am3-t21)
             echo "amlogic"
             return
             ;;
@@ -107,6 +113,34 @@ child_identity_is_live() {
     [ "$STATE" != Z ]
 }
 
+wait_for_supervised_child() {
+    # The supervisor publishes PID/start ticks/token/boot ID before releasing
+    # admission. Its child may still be between fork and exec, so retry until
+    # /proc also identifies the exact daemon. A same-name process is not proof.
+    START_BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
+    [ -n "$START_BOOT_ID" ] || return 1
+    START_ATTEMPTS=30
+    while [ "$START_ATTEMPTS" -gt 0 ]; do
+        START_RECORD=$(cat "$CHILD_PIDFILE" 2>/dev/null || true)
+        set -f
+        set -- $START_RECORD
+        set +f
+        if [ "$#" -eq 4 ] && [ "$3" = "$SESSION_TOKEN" ] \
+            && [ "$4" = "$START_BOOT_ID" ] \
+            && child_identity_is_live "$1" "$2"; then
+            STARTED_CHILD_PID=$1
+            return 0
+        fi
+        START_ATTEMPTS=$((START_ATTEMPTS - 1))
+        if [ "$START_ATTEMPTS" -ne 0 ]; then
+            # Older recovery userlands may omit BusyBox fractional durations.
+            # Keep a real retry delay there instead of exhausting probes at once.
+            sleep 0.1 2>/dev/null || sleep 1
+        fi
+    done
+    return 1
+}
+
 dcentrald_may_execute() {
     for PID in $(pidof dcentrald 2>/dev/null || true); do
         case "$PID" in
@@ -116,6 +150,74 @@ dcentrald_may_execute() {
         [ "$STATE" = Z ] || return 0
     done
     return 1
+}
+
+dcent_write_mining_installed_handoff() {
+    [ -r /proc/sys/kernel/random/boot_id ] || return 0
+    [ -r /etc/dcentos/board_target ] || return 0
+    _boot_id=$(tr -cd 'A-Za-z0-9._:-' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    _board=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/board_target 2>/dev/null || true)
+    [ -n "$_boot_id" ] && [ -n "$_board" ] || return 0
+    if [ -d /data ] && [ ! -L /data ]; then
+        mkdir -p /data/dcentos 2>/dev/null && chmod 0755 /data/dcentos 2>/dev/null || true
+    fi
+    if [ -f /run/dcentos/mining-installed.json ] && [ ! -L /run/dcentos/mining-installed.json ] \
+        && grep -Fq "\"boot_id\":\"${_boot_id}\"" /run/dcentos/mining-installed.json 2>/dev/null \
+        && grep -Fq "\"board_target\":\"${_board}\"" /run/dcentos/mining-installed.json 2>/dev/null; then
+        return 0
+    fi
+    _sha=""
+    if [ -r /etc/dcentos/image_sha256 ]; then
+        _sha=$(tr -cd '0-9a-f' < /etc/dcentos/image_sha256 2>/dev/null || true)
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /etc/dcentos/runtime-image.json ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /etc/dcentos/runtime-image.json 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r "$DAEMON" ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum "$DAEMON" 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    [ "${#_sha}" -eq 64 ] || return 0
+    _device=""
+    if [ -r /etc/dcentos/device_id ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/device_id 2>/dev/null || true)
+    elif [ -r /sys/class/net/eth0/address ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /sys/class/net/eth0/address 2>/dev/null || true)
+    fi
+    if [ -z "$_device" ] && [ -r /etc/hostname ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/hostname 2>/dev/null || true)
+    fi
+    [ -n "$_device" ] || _device="$_board"
+    _rev=""
+    if [ -r /etc/dcentos/revision ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos/revision 2>/dev/null || true)
+    elif [ -r /etc/dcentos-version ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos-version 2>/dev/null || true)
+    fi
+    [ -n "$_rev" ] || _rev="0.11.0"
+    _route=""
+    if [ -r /etc/dcentos/install_route ]; then
+        _route=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/install_route 2>/dev/null || true)
+    elif [ -f /etc/dcentos/native-sd-profile.json ]; then
+        _route="sd_trial_boot_only"
+    else
+        case "$_board" in
+            am3-s19k|am3-s19kpro|am3-s21|am3-s21pro|am3-s19jpro-aml|am3-s19jproplus|am3-s19jproa|am3-s19xp|am3-s19jxp|am3-s21xp|am3-t21)
+                _route="self_update_only"
+                ;;
+            *)
+                _route="operator_staged"
+                ;;
+        esac
+    fi
+    mkdir -p /run/dcentos 2>/dev/null || return 0
+    chmod 0700 /run/dcentos 2>/dev/null || true
+    _tmp="/run/dcentos/.mining-installed.json.tmp.$$"
+    printf '{"boot_id":"%s","device":"%s","board_target":"%s","revision":"%s","image_sha256":"%s","install_route":"%s"}\n' \
+        "$_boot_id" "$_device" "$_board" "$_rev" "$_sha" "$_route" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" /run/dcentos/mining-installed.json 2>/dev/null || rm -f "$_tmp"
 }
 
 migrate_legacy_api_port() {
@@ -129,8 +231,8 @@ migrate_legacy_api_port() {
     TMPFILE="${CONFIG}.tmp.$$"
     if awk '
         BEGIN { in_api = 0 }
-        /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
-            in_api = ($0 ~ /^[[:space:]]*\[api\][[:space:]]*$/)
+        /^[[:space:]]*(\[[^]]+\]|\[\[[^]]+\]\])[[:space:]]*(#.*)?$/ {
+            in_api = ($0 ~ /^[[:space:]]*\[api\][[:space:]]*(#.*)?$/)
         }
         in_api && /^[[:space:]]*http_port[[:space:]]*=[[:space:]]*80([[:space:]]*(#.*)?)?$/ {
             sub(/80/, "8080")
@@ -330,8 +432,6 @@ case "$1" in
             chmod 0600 /data/dcent/auth.json 2>/dev/null
         fi
 
-        migrate_legacy_api_port
-
         RUNNING_PIDS=$(pidof dcentrald 2>/dev/null || true)
         if [ -n "$RUNNING_PIDS" ]; then
             echo "  [FAIL] Refusing a second dcentrald owner (PID(s): $RUNNING_PIDS)"
@@ -342,11 +442,25 @@ case "$1" in
             emergency_hardware_safe_state || true
             exit 1
         fi
+        . /usr/libexec/dcentos/dcentrald-start-interruption.sh || exit 1
+        dcent_start_phase preparing
         SESSION_TOKEN=$(/bin/sh "$SESSION_LATCH_HELPER" prepare 2>> "$LOGFILE") || {
             echo "  [FAIL] Hardware-session admission is blocked; see $LOGFILE"
             emergency_hardware_safe_state || true
             exit 1
         }
+        dcent_start_phase prepared
+        if [ "${DCENT_DEPLOY_CONFIG_BINDING_ACTIVE:-0}" = 0 ]; then
+            if [ "$CONFIG" = /data/dcentrald.toml ]; then
+                # Preserve the original before the port writer changes it.
+                if [ "$DAEMON" = /usr/local/bin/dcentrald ] && "$DAEMON" --prepare-drop1-primary; then
+                    migrate_legacy_api_port
+                fi
+            else
+                migrate_legacy_api_port
+            fi
+        fi
+
         if ! fan_safety_override; then
             /bin/sh "$SESSION_LATCH_HELPER" abandon "$SESSION_TOKEN" prelaunch-cooling-failed \
                 >> "$LOGFILE" 2>&1 || true
@@ -362,6 +476,7 @@ case "$1" in
             echo "  [FAIL] Amlogic boot-to-runtime handoff failed"
             exit 1
         fi
+        dcent_write_mining_installed_handoff
 
         echo "  Starting dcentrald (platform=$PLATFORM)..."
         echo "  Config: $CONFIG"
@@ -371,19 +486,23 @@ case "$1" in
             amlogic|beaglebone) set -- "$DAEMON" --serial-mining --config "$CONFIG" ;;
             *) set -- "$DAEMON" --config "$CONFIG" ;;
         esac
+        dcent_start_phase launching
         if ! start-stop-daemon -S -b -m -p "$PIDFILE" \
             -x /bin/sh -- "$SESSION_LATCH_HELPER" supervise "$SESSION_TOKEN" \
             "$SCRIPT" "$LOGFILE" "$CHILD_PIDFILE" "$EXPECTFILE" "$@"; then
+            # A signal during a detached launch makes its result ambiguous.
+            # Preserve the exact session and request termination through it.
+            [ "$DCENT_START_INTERRUPTED" -eq 0 ] || dcent_start_phase transferred
             /bin/sh "$SESSION_LATCH_HELPER" abandon "$SESSION_TOKEN" supervisor-launch-failed \
                 >> "$LOGFILE" 2>&1 || true
             emergency_hardware_safe_state || true
             echo "  [FAIL] dcentrald supervisor did not start"
             exit 1
         fi
+        dcent_start_phase transferred
 
-        sleep 3
-        if pidof dcentrald > /dev/null 2>&1; then
-            echo "  [OK] dcentrald running (PID $(pidof dcentrald), REST/WebSocket :$API_PORT)"
+        if wait_for_supervised_child; then
+            echo "  [OK] dcentrald running (PID $STARTED_CHILD_PID, REST/WebSocket :$API_PORT)"
         else
             echo "  [FAIL] dcentrald not started"
             emergency_hardware_safe_state || true
@@ -419,32 +538,34 @@ case "$1" in
             && child_identity_matches "$CHILD_PID" "$CHILD_START_TICKS" \
             && kill -TERM "$CHILD_PID" 2>/dev/null
 
-        for i in $(seq 1 30); do
-            if [ -z "$CHILD_PID" ] \
-                || ! child_identity_is_live "$CHILD_PID" "$CHILD_START_TICKS"; then
-                break
-            fi
-            sleep 1
+        dcent_stop_clock || exit 1
+        GRACE_END=$((DCENT_STOP_NOW + 3500))
+        while [ -n "$CHILD_PID" ] && child_identity_is_live "$CHILD_PID" "$CHILD_START_TICKS"; do
+            dcent_stop_pause_until "$GRACE_END" || break
         done
 
         TIMED_OUT=0
         if [ -n "$CHILD_PID" ] \
             && child_identity_is_live "$CHILD_PID" "$CHILD_START_TICKS"; then
-            echo "  [WARN] dcentrald did not exit in 30s - force killing"
+            if ! dcent_stop_in_budget || [ "$DCENT_STOP_NOW" -lt "$GRACE_END" ]; then
+                echo "  [FAIL] Stop budget exhausted while exact TERM owner is live; retaining custody"
+                exit 1
+            fi
+            echo "  [WARN] dcentrald did not exit in 35s - force killing"
             rm -f "$EXPECTFILE"
             TIMED_OUT=1
-            child_identity_matches "$CHILD_PID" "$CHILD_START_TICKS" \
-                && kill -9 "$CHILD_PID" 2>/dev/null
+            if child_identity_matches "$CHILD_PID" "$CHILD_START_TICKS"; then
+                dcent_stop_in_budget || exit 1
+                kill -9 "$CHILD_PID" 2>/dev/null
+            fi
         fi
 
         # SIGKILL delivery is not process-death evidence. Observe the exact
         # PID as gone before permitting the monotonic emergency-cut custodian.
-        for i in 1 2 3 4 5; do
-            if [ -z "$CHILD_PID" ] \
-                || ! child_identity_is_live "$CHILD_PID" "$CHILD_START_TICKS"; then
-                break
-            fi
-            sleep 1
+        dcent_stop_clock || exit 1
+        REAP_END=$((DCENT_STOP_NOW + 500))
+        while [ -n "$CHILD_PID" ] && child_identity_is_live "$CHILD_PID" "$CHILD_START_TICKS"; do
+            dcent_stop_pause_until "$REAP_END" || break
         done
         if [ -n "$CHILD_PID" ] \
             && child_identity_is_live "$CHILD_PID" "$CHILD_START_TICKS"; then
@@ -459,15 +580,17 @@ case "$1" in
         TERMINAL_SAFE=0
         if [ "$PLATFORM" = amlogic ] && [ "$HAD_VERIFIED_CHILD" = 1 ]; then
             for ATTEMPT in 1 2; do
+                dcent_stop_in_budget || exit 1
                 if "$BOARD_SETUP" verify-terminal-safe-state >> "$LOGFILE" 2>&1; then
                     TERMINAL_SAFE=1
                     break
                 fi
-                [ "$ATTEMPT" = 2 ] || sleep 1
+                [ "$ATTEMPT" = 2 ] || dcent_stop_pause_until "$DCENT_STOP_DEADLINE" || break
             done
         fi
         # The raw start-stop-daemon wrapper PID is never signaled because it
         # lacks a start-time identity record.
+        dcent_stop_in_budget || exit 1
         if [ "$TERMINAL_SAFE" != 1 ] && ! emergency_hardware_safe_state; then
             echo "  [FAIL] dcentrald exited but emergency hardware SafeOff failed"
             exit 1
@@ -480,7 +603,9 @@ case "$1" in
             /bin/sh "$SESSION_LATCH_HELPER" latch forced-stop-timeout >> "$LOGFILE" 2>&1 || true
         fi
 
+        dcent_stop_in_budget || exit 1
         rm -f "$PIDFILE" "$CHILD_PIDFILE"
+        dcent_stop_in_budget || exit 1
         echo "  [OK] dcentrald stopped; software SafeOff readback recorded, physical rail remains unmeasured"
         ;;
 
@@ -510,6 +635,7 @@ case "$1" in
             echo "dcentrald: running (PID $(pidof dcentrald), REST/WebSocket :$API_PORT)"
         else
             echo "dcentrald: stopped"
+            exit 3
         fi
         ;;
 

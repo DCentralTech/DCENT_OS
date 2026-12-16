@@ -1,0 +1,54 @@
+# =============================================================================
+# SRI stack env template — copied to the runtime dir by tests/run_sri_interop.sh
+# and passed to `docker compose --env-file`. Values follow the sv2-apps v0.8.0
+# docker_env.example layout (docker/.github.com/stratum-mining/sv2-apps).
+#
+# Network-shape choices for the interop (deltas from SRI defaults):
+#   * POOL__SHARES_PER_MINUTE=60 (SRI default 6) — a CPU-side interop driver
+#     nominates a tiny hashrate, so we ask the pool for a loose share target
+#     to keep the share stage reachable without hardware.
+#   * regtest everywhere; the coinbase reward script is a fixed regtest
+#     P2WPKH (bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080, the BIP173
+#     example program under the bcrt HRP).
+#   * authority keys are the SRI repo's published example keys (public test
+#     material from sv2-apps config examples) — regtest lab only.
+#   * the translator's vardiff minimum hashrate is lowered to CPU scale.
+# =============================================================================
+
+# --- Pool (mining listener 3333, embedded JDS listener 3334) ----------------
+POOL__LISTEN_ADDRESS=0.0.0.0:3333
+POOL__AUTHORITY_PUBLIC_KEY=9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72
+POOL__AUTHORITY_SECRET_KEY=mkDLTBBRxdBv998612qipDYoTK3YUrqLe8uWw7gu3iXbSrn2n
+POOL__CERT_VALIDITY_SEC=3600
+POOL__COINBASE_REWARD_SCRIPT=addr(bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080)
+POOL__SERVER_ID=1
+POOL__POOL_SIGNATURE=SRI-Interop-DCENT
+POOL__SHARES_PER_MINUTE=60
+POOL__SHARE_BATCH_SIZE=10
+POOL__MONITORING_ADDRESS=127.0.0.1:9090
+POOL__MONITORING_CACHE_REFRESH_SECS=15
+POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION=31
+POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__NETWORK=regtest
+POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__DATA_DIR=/bitcoin
+POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__FEE_THRESHOLD=100
+POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__MIN_INTERVAL=5
+POOL__JDS__LISTEN_ADDRESS=0.0.0.0:3334
+
+# --- Translator Proxy (SV1 downstream :34255 -> SV2 upstream pool_sv2:3333) --
+TPROXY__DOWNSTREAM_ADDRESS=0.0.0.0
+TPROXY__DOWNSTREAM_PORT=34255
+TPROXY__MAX_SUPPORTED_VERSION=2
+TPROXY__MIN_SUPPORTED_VERSION=2
+TPROXY__DOWNSTREAM_EXTRANONCE2_SIZE=4
+TPROXY__VERIFY_PAYOUT=false
+TPROXY__AGGREGATE_CHANNELS=false
+TPROXY__MONITORING_ADDRESS=127.0.0.1:9092
+TPROXY__MONITORING_CACHE_REFRESH_SECS=15
+TPROXY__DOWNSTREAM_DIFFICULTY_CONFIG__MIN_INDIVIDUAL_MINER_HASHRATE=1000000.0
+TPROXY__DOWNSTREAM_DIFFICULTY_CONFIG__SHARES_PER_MINUTE=60
+TPROXY__DOWNSTREAM_DIFFICULTY_CONFIG__ENABLE_VARDIFF=false
+TPROXY__DOWNSTREAM_DIFFICULTY_CONFIG__JOB_KEEPALIVE_INTERVAL_SECS=60
+TPROXY__UPSTREAM_PRIMARY__ADDRESS=pool_sv2
+TPROXY__UPSTREAM_PRIMARY__PORT=3333
+TPROXY__UPSTREAM_PRIMARY__AUTHORITY_PUBKEY=9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72
+TPROXY__UPSTREAM_PRIMARY__USER_IDENTITY=dcent.v1.interop

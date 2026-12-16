@@ -39,6 +39,10 @@ LEGACY_SCHEMAS = {
     "org.dcentral.dcentos.source-closure.v2": "legacy source-closure v2 receipts lack retained prebuilt Rust input binding",
 }
 CANONICAL_BUILDROOT_REPOSITORY = "https://github.com/buildroot/buildroot.git"
+MAINTENANCE_POLICY = "exact-base-plus-source-bound-maintenance-only"
+MAINTENANCE_RELATIVE = "DCENT_OS_Antminer/scripts/buildroot-maintenance/openssl-3.6.5"
+COMPOSED_MAINTENANCE_PROFILE = "openssl-3.6.5-ncurses-6.5-20250720"
+COMPOSED_MAINTENANCE_POLICY = "exact-base-plus-source-bound-openssl365-ncurses-maintenance-only"
 HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 HEX_COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 CONTAINER_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -64,7 +68,7 @@ PREBUILT_BUILD_INPUT_SELECTION_AUTHORITY = (
 )
 PREBUILT_BUILD_INPUT_MANIFEST = "DCENT_OS_Antminer/scripts/build_inputs.manifest"
 AM2_S17_DONOR_RELATIVE_PATH = (
-    ""
+    "vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img"
 )
 AM2_S17_DONOR_DISCOVERY_PREFIX = "braiins-os_am2-s17"
 AM2_S17_DONOR_SIZE = 112_197_632
@@ -90,14 +94,14 @@ AMLOGIC_EXACT_MODEL_BY_TARGET = {
 }
 AMLOGIC_EXACT_INPUTS_BY_TARGET = {
     target: tuple(
-        f"/"
+        f"vendor-inputs/extractions/vnish-farm/{model}/"
         "vnishfarm-1.2.6-rc5-aml-nand-install/" + suffix
         for suffix in ("vmlinux.bin", "devicetree.dtb", "rootfs/etc/fw-info")
     )
     for target, model in AMLOGIC_EXACT_MODEL_BY_TARGET.items()
 }
 AMLOGIC_EXACT_INPUTS_BY_TARGET["am3-s19kpro-nopic"] = tuple(
-    "" + suffix
+    "vendor-inputs/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install/" + suffix
     for suffix in ("vmlinux.bin", "devicetree.dtb", "rootfs/etc/fw-info")
 )
 PREBUILT_RUST_INPUTS_BY_TARGET = {
@@ -130,33 +134,33 @@ COMMON_CARGO_BUILD_INPUTS = ()
 TARGET_BUILD_INPUTS = {
     "cargo-workspace": COMMON_CARGO_BUILD_INPUTS,
     "s9": (
-        "",
-        "",
+        "vendor-inputs/extractions/s9/kernel.bin",
+        "vendor-inputs/extractions/s9/s9_devicetree.dtb",
     ),
     # 2026-08-29 packaging-lane wave: the S9 SE / S9k post-image scripts
     # consume the same am1-s9 vendor SoC boot inputs (fail-closed when
     # absent) — see board/zynq/am1-s9{se,k}/post-image.sh.
     "am1-s9se": (
-        "",
-        "",
+        "vendor-inputs/extractions/s9/kernel.bin",
+        "vendor-inputs/extractions/s9/s9_devicetree.dtb",
     ),
     "am1-s9k": (
-        "",
-        "",
+        "vendor-inputs/extractions/s9/kernel.bin",
+        "vendor-inputs/extractions/s9/s9_devicetree.dtb",
     ),
     "am2-s19jpro": (
-        "",
-        "",
+        "vendor-inputs/extractions/s19j/kernel.bin",
+        "vendor-inputs/extractions/s19j/fpga_bitstream.bit",
     ),
     # Both aliases use the same S19j extraction staging path and the same
     # am2-s19jpro post-image consumer as the canonical Zynq lane.
     "am2-s19jpro-sd": (
-        "",
-        "",
+        "vendor-inputs/extractions/s19j/kernel.bin",
+        "vendor-inputs/extractions/s19j/fpga_bitstream.bit",
     ),
     "am2-s19pro": (
-        "",
-        "",
+        "vendor-inputs/extractions/s19j/kernel.bin",
+        "vendor-inputs/extractions/s19j/fpga_bitstream.bit",
     ),
     # A2 section 3: the ONE held Braiins am2-s17 donor serves the whole
     # 17 family (S17/S17 Pro/S17+/T17/T17+ share its boot chain).
@@ -173,6 +177,9 @@ TARGET_BUILD_INPUTS = {
 REFERENCE_ONLY_BUILD_INPUTS = ()
 SEPARATELY_VERIFIED_BUILD_INPUTS = (
     "DCENT_OS_Antminer/buildroot/dl/toolchain-external-custom/gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz",
+    # AM2 fabric FIT pin (33568b41c): verified by its own pinned-sha256 path in
+    # test_release_am2_boot_reproduction.py, not consumed as a target input.
+    "toolchain-cache/u-boot-2026.04-mkimage/mkimage",
 )
 BLOCKED_BUILD_INPUT_TARGETS = {
     "am3-bb": (
@@ -288,25 +295,25 @@ BUILD_TARGET_POLICIES = {
 # Current native media consumes exact boot components, never the earlier
 # research-shell S9 donor substitution for C43 or a saved rootfs checkpoint.
 AM1_S9_NATIVE_INPUTS = (
-    "",
-    "",
-    "",
-    "",
+    "vendor-inputs/extractions/s9/sd_recovery_BOOT.BIN",
+    "vendor-inputs/extractions/s9/s9_devicetree.dtb",
+    "vendor-inputs/extractions/s9/kernel.bin",
+    "vendor-inputs/extractions/s9/mtd2_fpga1.bin",
 )
 C43_NATIVE_INPUTS = tuple(
-    "" + name
+    "vendor-inputs/extractions/s9se/inner/" + name
     for name in ("BOOT.bin", "uImage", "devicetree.dtb")
 )
 BM1391_NATIVE_INPUTS = tuple(
-    "" + name
+    "vendor-inputs/extractions/mskminers/s15-1.2.2-sd/bin/" + name
     for name in ("BOOT.bin", "uImage", "devicetree.dtb")
 )
 BM1396_NATIVE_INPUTS = tuple(
-    "" + name
+    "vendor-inputs/extractions/asicminingsupplies/t17e-om-20210108/fw/" + name
     for name in ("BOOT.bin", "uImage", "devicetree.dtb")
 )
 BM1396_S17E_NATIVE_INPUTS = tuple(
-    "" + name
+    "vendor-inputs/extractions/asicminingsupplies/s17e-om-20210108/fw/" + name
     for name in ("BOOT.bin", "uImage", "devicetree.dtb")
 )
 for _target in ("am1-s9i", "am1-s9j", "am1-s15", "am1-t15", "am2-t17e", "am2-s17e"):
@@ -338,6 +345,20 @@ for _target in ("am2-s19", "am2-t19", "am2-s19a", "am2-s19plus"):
     PREBUILT_RUST_VARIANT_BY_TARGET[_target] = "zynq"
     BUILD_TARGET_POLICIES[_target] = dict(BUILD_TARGET_POLICIES["am2-s19jpro"])
     TARGET_BUILD_INPUTS[_target] = (AM2_S17_DONOR_RELATIVE_PATH,)
+# A separate media target preserves the S19j NAND source/producer contract.
+AM2_S19J_NATIVE_INPUTS = (AM2_S17_DONOR_RELATIVE_PATH,
+                        "vendor-inputs/extractions/s19j/kernel.bin",
+                        "vendor-inputs/extractions/s19j/fpga_bitstream.bit")
+TARGET_BUILD_INPUTS["am2-s19j-native-sd"] = AM2_S19J_NATIVE_INPUTS
+PREBUILT_RUST_INPUTS_BY_TARGET["am2-s19j-native-sd"] = ("dcentos-init", "dcentrald", "dcentos-discovery")
+PREBUILT_RUST_VARIANT_BY_TARGET["am2-s19j-native-sd"] = "zynq"
+BUILD_TARGET_POLICIES["am2-s19j-native-sd"] = dict(BUILD_TARGET_POLICIES["am2-s19jpro"])
+# Generic S9 trial media owns its boot/data profile without changing the
+# existing S9 NAND producer's inputs or two-binary packaging contract.
+TARGET_BUILD_INPUTS["am1-s9-native-sd"] = AM1_S9_NATIVE_INPUTS
+PREBUILT_RUST_INPUTS_BY_TARGET["am1-s9-native-sd"] = ("dcentos-init", "dcentrald", "dcentos-discovery")
+PREBUILT_RUST_VARIANT_BY_TARGET["am1-s9-native-sd"] = "zynq"
+BUILD_TARGET_POLICIES["am1-s9-native-sd"] = dict(BUILD_TARGET_POLICIES["s9"])
 PREBUILT_RUST_VARIANT_BY_TARGET["am3-bb-s19jpro-payload"] = "zynq"
 BUILD_TARGET_POLICIES["am3-bb-s19jpro-payload"] = {
     "arch": "armv7-unknown-linux-musleabihf",
@@ -346,6 +367,75 @@ BUILD_TARGET_POLICIES["am3-bb-s19jpro-payload"] = {
         "DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos_am3_bb_s19jpro_defconfig",
     ),
 }
+# AM1 T9+ native SD rides the exact S9 native-SD boot inputs & userspace recipe.
+TARGET_BUILD_INPUTS["am1-t9plus"] = AM1_S9_NATIVE_INPUTS
+PREBUILT_RUST_INPUTS_BY_TARGET["am1-t9plus"] = ("dcentos-init", "dcentrald", "dcentos-discovery")
+PREBUILT_RUST_VARIANT_BY_TARGET["am1-t9plus"] = "zynq"
+BUILD_TARGET_POLICIES["am1-t9plus"] = dict(BUILD_TARGET_POLICIES["s9"])
+
+# / AM2 Zynq air + 14 Zynq Hydro sysupgrade lanes share the held
+# AM2 Zynq-7007S kernel + FPGA bitstream extraction with per-board defconfigs.
+_AM2_ZYNQ_SYSUPGRADE_DEFCONFIGS = {
+    "am2-s19apro": "dcentos_am2_s19apro_defconfig",
+    "am2-s19j-classic": "dcentos_am2_s19j_classic_defconfig",
+    "am2-s19-sysupgrade": "dcentos_am2_s19_defconfig",
+    "am2-t19-sysupgrade": "dcentos_am2_t19_defconfig",
+    "am2-s19a-sysupgrade": "dcentos_am2_s19a_defconfig",
+    "am2-s19plus-sysupgrade": "dcentos_am2_s19plus_defconfig",
+    "am2-s17e-sysupgrade": "dcentos_am2_s17e_defconfig",
+    "am2-t17e-sysupgrade": "dcentos_am2_t17e_defconfig",
+    "am2-s19-hydro": "dcentos_am2_s19_hydro_defconfig",
+    "am2-t19-hydro": "dcentos_am2_t19_hydro_defconfig",
+    "am2-s19pro-hydro": "dcentos_am2_s19pro_hydro_defconfig",
+    "am2-s19pro-plus-hydro": "dcentos_am2_s19pro_plus_hydro_defconfig",
+    "am2-s19xp-hydro": "dcentos_am2_s19xp_hydro_defconfig",
+    "am2-s19exp-hydro": "dcentos_am2_s19exp_hydro_defconfig",
+    "am2-t19pro-hydro": "dcentos_am2_t19pro_hydro_defconfig",
+    "am2-s21-hydro": "dcentos_am2_s21_hydro_defconfig",
+    "am2-s21xp-hydro": "dcentos_am2_s21xp_hydro_defconfig",
+    "am2-s21xp-hydro-hv": "dcentos_am2_s21xp_hv_hydro_defconfig",
+    "am2-s21plus-hydro": "dcentos_am2_s21plus_hydro_defconfig",
+    "am2-s21plus-hydro-hv": "dcentos_am2_s21plus_hv_hydro_defconfig",
+    "am2-s21e-hydro": "dcentos_am2_s21e_hydro_defconfig",
+    "am2-s21e-xp-hydro": "dcentos_am2_s21e_xp_hydro_defconfig",
+}
+for _target, _defconfig in _AM2_ZYNQ_SYSUPGRADE_DEFCONFIGS.items():
+    TARGET_BUILD_INPUTS[_target] = (
+        "vendor-inputs/extractions/s19j/kernel.bin",
+        "vendor-inputs/extractions/s19j/fpga_bitstream.bit",
+    )
+    PREBUILT_RUST_INPUTS_BY_TARGET[_target] = ("dcentos-init", "dcentrald")
+    PREBUILT_RUST_VARIANT_BY_TARGET[_target] = "zynq"
+    BUILD_TARGET_POLICIES[_target] = {
+        "arch": "armv7-unknown-linux-musleabihf",
+        "configs": (
+            "DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos-common.fragment",
+            f"DCENT_OS_Antminer/br2_external_dcentos/configs/{_defconfig}",
+        ),
+    }
+
+# / Sophgo CV1835 reversible /nvdata & p3 overlay lanes ride the
+# verified stock 4.9.38 aarch64 kernel and consume zero external boot-chain
+# components (fip.bin, gpt.img, and p1 boot.emmc remain strictly untouched).
+_CV1835_OVERLAY_DEFCONFIGS = {
+    "cv1835-s19jpro": "dcentos_cv1835_s19jpro_defconfig",
+    "cv1835-s19kpro": "dcentos_cv1835_s19kpro_defconfig",
+    "cv1835-s19xp": "dcentos_cv1835_s19xp_defconfig",
+    "cv1835-s19jxp": "dcentos_cv1835_s19jxp_defconfig",
+    "cv1835-t21": "dcentos_cv1835_t21_defconfig",
+    "cv1835-s21plus-hydro": "dcentos_cv1835_s21plus_hydro_defconfig",
+}
+for _target, _defconfig in _CV1835_OVERLAY_DEFCONFIGS.items():
+    TARGET_BUILD_INPUTS[_target] = ()
+    PREBUILT_RUST_INPUTS_BY_TARGET[_target] = ("dcentrald",)
+    PREBUILT_RUST_VARIANT_BY_TARGET[_target] = "amlogic"
+    BUILD_TARGET_POLICIES[_target] = {
+        "arch": "aarch64-unknown-linux-musl",
+        "configs": (
+            "DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos-common.fragment",
+            f"DCENT_OS_Antminer/br2_external_dcentos/configs/{_defconfig}",
+        ),
+    }
 
 BUILD_DRIVER_TARGETS = frozenset(BUILD_TARGET_POLICIES) | frozenset(
     BLOCKED_BUILD_INPUT_TARGETS
@@ -423,6 +513,55 @@ def source_file(root: pathlib.Path, path_text: str, label: str) -> Dict[str, Any
         "sha256": sha256_file(path),
         "size": path.stat().st_size,
     }
+
+
+def buildroot_maintenance_evidence(
+    root: pathlib.Path, base_commit: str, profile: str = "openssl-3.6.5"
+) -> Dict[str, Any]:
+    """Bind one exact maintained profile from its source snapshot; run no helper."""
+    if profile not in ("openssl-3.6.5", COMPOSED_MAINTENANCE_PROFILE):
+        fail("unknown maintained Buildroot profile")
+    composed = profile == COMPOSED_MAINTENANCE_PROFILE
+    directory = root / pathlib.PurePosixPath(MAINTENANCE_RELATIVE).parent / profile
+    definition = source_file(root, str(directory / "manifest.json"), "maintenance manifest")
+    policy = json.loads((directory / "manifest.json").read_bytes())
+    expected_schema = ("dcentos.buildroot-openssl365-ncurses-maintenance/v2" if composed
+                       else "dcentos.buildroot-openssl365-maintenance/v1")
+    if (policy.get("schema") != expected_schema or policy.get("base_commit") != base_commit
+            or base_commit != "7c8edc1b402efcd7bba2dabfe0b3be877adaed7a"):
+        fail("maintenance definition/base identity invalid")
+    actions = policy.get("actions", [])
+    expected_paths = ["package/libopenssl/libopenssl.mk", "package/libopenssl/libopenssl.hash",
+                      "package/libopenssl/0004-Scope-aes_cfb128_vaes_encdec_wrapper-to-x64.patch"]
+    expected_actions = ["replace", "replace", "delete"]
+    if composed:
+        expected_paths.append("package/ncurses/ncurses.mk")
+        expected_actions.append("replace")
+        if (policy.get("profile") != COMPOSED_MAINTENANCE_PROFILE
+                or len(actions) != 4
+                or actions[-1].get("after_sha256") != "056704515d1a812fe4d91b9fecf401adbc90e830a64615bd63310c75e89d64d0"):
+            fail("qualified composed ncurses identity invalid")
+    if ([row.get("path") for row in actions] != expected_paths
+            or [row.get("action") for row in actions] != expected_actions):
+        fail("maintenance must describe only exact profile paths/actions")
+    patch = source_file(root, str(directory / "maintenance.patch"), "maintenance patch")
+    if patch["sha256"] != policy.get("patch_sha256"):
+        fail("maintenance patch identity differs")
+    helper = source_file(root, str(root / "DCENT_OS_Antminer/scripts/buildroot_maintenance.py"), "maintenance helper")
+    postimages = []
+    for row in actions:
+        if row["action"] != "replace":
+            continue
+        evidence = source_file(root, str(directory / pathlib.PurePosixPath(row["path"]).name), "maintenance postimage")
+        if evidence["sha256"] != row.get("after_sha256") or evidence["size"] != row.get("after_bytes"):
+            fail("maintenance postimage identity differs")
+        postimages.append(evidence)
+    value = {"schema": "dcentos.buildroot-maintenance-evidence/v2" if composed else "dcentos.buildroot-maintenance-evidence/v1",
+             "base_commit": base_commit, "patch_sha256": patch["sha256"],
+             "files": [helper, definition, patch, *postimages]}
+    if composed:
+        value["profile"] = COMPOSED_MAINTENANCE_PROFILE
+    return value
 
 
 def discover_am2_s17_donor(root: pathlib.Path, assets: pathlib.Path | None = None) -> Dict[str, Any]:
@@ -1120,19 +1259,31 @@ def validate_receipt_schema(manifest: Any) -> Dict[str, Any]:
         "source-closure.build.cargo.dependency_resolution",
     )
 
-    buildroot = require_exact_object(
-        build["buildroot"],
-        "source-closure.build.buildroot",
-        (
-            "repository",
-            "commit",
-            "checkout_policy",
-            "checkout_verification",
-            "configs",
-            "config_merge_order",
-            "external_tree",
-        ),
-    )
+    buildroot_keys = ("repository", "commit", "checkout_policy", "checkout_verification",
+                      "configs", "config_merge_order", "external_tree")
+    if isinstance(build["buildroot"], dict) and build["buildroot"].get("checkout_policy") in (MAINTENANCE_POLICY, COMPOSED_MAINTENANCE_POLICY):
+        if schema != SCHEMA:
+            fail("maintenance extension requires current schema-v4")
+        buildroot_keys += ("maintenance",)
+    buildroot = require_exact_object(build["buildroot"], "source-closure.build.buildroot", buildroot_keys)
+    if "maintenance" in buildroot:
+        composed = buildroot["checkout_policy"] == COMPOSED_MAINTENANCE_POLICY
+        keys = ("schema", "base_commit", "patch_sha256", "files")
+        if composed:
+            keys += ("profile",)
+        maintenance = require_exact_object(buildroot["maintenance"], "Buildroot maintenance", keys)
+        expected_schema = "dcentos.buildroot-maintenance-evidence/v2" if composed else "dcentos.buildroot-maintenance-evidence/v1"
+        if maintenance["schema"] != expected_schema:
+            fail("unknown Buildroot maintenance evidence")
+        if composed and maintenance["profile"] != COMPOSED_MAINTENANCE_PROFILE:
+            fail("unknown composed Buildroot maintenance profile")
+        if maintenance["base_commit"] != buildroot["commit"] or not HEX_64.fullmatch(maintenance["patch_sha256"]):
+            fail("maintenance base/patch identity invalid")
+        files = require_array(maintenance["files"], "Buildroot maintenance files")
+        if len(files) != (6 if composed else 5):
+            fail("exact maintained profile source files required")
+        for index, evidence in enumerate(files):
+            validate_file_evidence(evidence, f"Buildroot maintenance files[{index}]")
     for key in ("repository", "commit", "checkout_policy", "checkout_verification"):
         require_string(buildroot[key], f"source-closure.build.buildroot.{key}")
     configs = require_array(
@@ -2015,6 +2166,11 @@ def build_manifest(args: argparse.Namespace) -> Dict[str, Any]:
         fail("prebuilt Rust semantic inputs must not duplicate generic artifacts")
 
     epoch = int(args.source_date_epoch)
+    selected_maintenance_profile = getattr(args, "buildroot_maintenance_profile", None)
+    if selected_maintenance_profile is not None and not getattr(args, "buildroot_maintenance", False):
+        fail("explicit maintenance profile requires maintenance generation")
+    maintenance = (buildroot_maintenance_evidence(root, buildroot_commit, selected_maintenance_profile or "openssl-3.6.5")
+                   if getattr(args, "buildroot_maintenance", False) else None)
     return {
         "schema": SCHEMA,
         "created_at_utc": iso_utc(epoch),
@@ -2036,7 +2192,9 @@ def build_manifest(args: argparse.Namespace) -> Dict[str, Any]:
             "buildroot": {
                 "repository": args.buildroot_repository,
                 "commit": buildroot_commit,
-                "checkout_policy": "exact-commit-and-no-untracked-or-modified-source-required",
+                "checkout_policy": (COMPOSED_MAINTENANCE_POLICY if selected_maintenance_profile == COMPOSED_MAINTENANCE_PROFILE
+                                    else MAINTENANCE_POLICY) if maintenance else "exact-commit-and-no-untracked-or-modified-source-required",
+                **({"maintenance": maintenance} if maintenance else {}),
                 "checkout_verification": "build-driver-definition-bound",
                 "configs": configs,
                 "config_merge_order": merge_order,
@@ -2145,10 +2303,10 @@ def verify_manifest(args: argparse.Namespace) -> None:
         fail("source-closure Buildroot repository is not canonical")
     if not HEX_COMMIT.fullmatch(str(buildroot.get("commit", ""))):
         fail("source-closure Buildroot commit is not an immutable full object id")
-    if (
-        buildroot.get("checkout_policy")
-        != "exact-commit-and-no-untracked-or-modified-source-required"
-    ):
+    if buildroot.get("checkout_policy") in (MAINTENANCE_POLICY, COMPOSED_MAINTENANCE_POLICY):
+        if schema != SCHEMA:
+            fail("maintenance policy is not available for historical receipts")
+    elif buildroot.get("checkout_policy") != "exact-commit-and-no-untracked-or-modified-source-required":
         fail("source-closure Buildroot checkout policy is weakened")
     if buildroot.get("checkout_verification") != "build-driver-definition-bound":
         fail("source-closure Buildroot verification scope is invalid")
@@ -2198,6 +2356,12 @@ def verify_manifest(args: argparse.Namespace) -> None:
             fail("historical source-closure tree state disagrees with Git")
     if manifest["created_at_utc"] != iso_utc(manifest["source_date_epoch"]):
         fail("source-closure timestamp disagrees with source epoch")
+
+    if buildroot.get("checkout_policy") in (MAINTENANCE_POLICY, COMPOSED_MAINTENANCE_POLICY):
+        profile = (COMPOSED_MAINTENANCE_PROFILE if buildroot["checkout_policy"] == COMPOSED_MAINTENANCE_POLICY
+                   else "openssl-3.6.5")
+        if buildroot["maintenance"] != buildroot_maintenance_evidence(root, buildroot["commit"], profile):
+            fail("Buildroot maintenance closure changed")
 
     expected_lock = source_file(
         root, str(root / cargo["lockfile"]["path"]), "Cargo.lock"
@@ -2494,6 +2658,9 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--cargo-build-script", required=True)
     generate.add_argument("--buildroot-repository", required=True)
     generate.add_argument("--buildroot-commit", required=True)
+    generate.add_argument("--buildroot-maintenance", action="store_true",
+                          help="Bind exact tracked OpenSSL maintenance definitions; never call them clean upstream")
+    generate.add_argument("--buildroot-maintenance-profile", choices=("openssl-3.6.5", COMPOSED_MAINTENANCE_PROFILE))
     generate.add_argument("--buildroot-config", action="append", required=True)
     generate.add_argument("--external-tree", required=True)
     generate.add_argument("--toolchain-id", required=True)

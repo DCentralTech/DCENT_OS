@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 DEFAULT = Path(
-    ""
+    "vendor-inputs/repos/amtc-s19kpro-jig/single_board_test_bm1366"
 )
 
 

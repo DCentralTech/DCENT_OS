@@ -27,9 +27,11 @@ fn s19jpro_full_chain_126_roster_metadata_contract() {
         "s19jproam2 must keep chips_per_chain_hint Some(126); got block:\n{am2_block}"
     );
 
-    // S19j Pro+ keeps its distinct 120 roster (BHB42612, 3x120).
+    // S19j Pro+ keeps its distinct 120 roster (BHB42612, 3x120). The arm
+    // later gained the marketing-name alias "antminers19jpro+" — the
+    // contract pins the roster, not the alias list length.
     let plus_start = MODEL_RS
-        .find("\"s19jpro+\" | \"s19jproplus\" => ModelSpec {")
+        .find("\"s19jpro+\" | \"s19jproplus\" | \"antminers19jpro+\" => ModelSpec {")
         .expect("s19jproplus ModelSpec arm must exist");
     let plus_block = &MODEL_RS[plus_start..plus_start + 600];
     assert!(

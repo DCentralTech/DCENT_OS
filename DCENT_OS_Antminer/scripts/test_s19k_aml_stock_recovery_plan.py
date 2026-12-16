@@ -106,7 +106,7 @@ class S19kAmlStockRecoveryPlanTests(unittest.TestCase):
     def test_held_archive_if_present(self) -> None:
         held = (
             SCRIPT.parents[3]
-            / "knowledge-base"
+            / "vendor-inputs"
             / "firmware-archive"
             / "vnish-farm-2026-05-01"
             / "stock"

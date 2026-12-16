@@ -51,7 +51,7 @@
 //! ### Status
 //!
 //! **SKELETON ONLY (2026-04-20).** This file compiles and enforces the
-//! preconditions; the Stratum + WORK_TX loop is a TODO for Phase 6 Agent B.
+//! preconditions; the Stratum + WORK_TX loop is a TODO for Phase engineering review B.
 
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,9 @@ const MIDSTATE_CNT_LOG2: u32 = 1;
 #[derive(Clone)]
 struct WorkEntry {
     work_generation: dcentrald_stratum::WorkGeneration,
+    /// Raw pool target for this exact job, independent of achieved difficulty
+    /// and effective hash-target clamping.
+    pool_target_difficulty: f64,
     job_id: String,
     extranonce2: String,
     ntime: u32,
@@ -167,7 +170,7 @@ impl S19jTapMiner {
     /// 1. Open FPGA chain via devmem (am2 layout)
     /// 2. Verify CTRL == AM2_EXPECTED_CTRL (bail if bosminer isn't hashing)
     /// 3. Verify UART relay is enabled (warn-only)
-    /// 4. [TODO: Phase 6 Agent B] Connect Stratum + run dispatch/poll loop
+    /// 4. [TODO: Phase engineering review B] Connect Stratum + run dispatch/poll loop
     /// 5. On shutdown, do NOT disable the chain (bosminer resumes after us)
     /// ```
     pub async fn run(&mut self) -> Result<()> {
@@ -494,6 +497,7 @@ impl S19jTapMiner {
                             asic_job_id,
                             WorkEntry {
                                 work_generation: work.work_generation,
+                                pool_target_difficulty: work.pool_target_difficulty,
                                 job_id: work.job_id.clone(),
                                 extranonce2: work.extranonce2.clone(),
                                 ntime: work.ntime,
@@ -621,6 +625,7 @@ impl S19jTapMiner {
                             let vdelta = rolled_version ^ entry.version;
                             let share = dcentrald_stratum::types::ValidShare {
                                 work_generation: entry.work_generation,
+                                pool_target_difficulty: entry.pool_target_difficulty,
                                 worker_name: self.config.pool.worker.clone(),
                                 job_id: entry.job_id.clone(),
                                 extranonce2: entry.extranonce2.clone(),

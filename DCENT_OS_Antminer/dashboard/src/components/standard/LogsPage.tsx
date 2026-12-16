@@ -1,8 +1,9 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { api } from '../../api/client';
 import type { LogManifestResponse } from '../../api/types';
 import { useMinerStore, type LogEntry } from '../../store/miner';
 import { useWindowedList } from '../../hooks/useWindowedList';
+import { useTranslation } from '../../i18n/i18n';
 import { StatePanel } from '../common/StatePanel';
 import { EmptyState } from '../common/EmptyState';
 import { NoLogsIllustration } from '../common/illustrations';
@@ -73,9 +74,16 @@ function parseLogLine(line: string, id: number): LogEntry | null {
 }
 
 export function LogsPage() {
+  const { t } = useTranslation();
   const logEntries = useMinerStore(s => s.logEntries);
   const wsConnected = useMinerStore(s => s.wsConnected);
   const [filter, setFilter] = useState<FilterLevel>('all');
+  // P6 (wave 9): text search over the RENDERED log stream. Composes with the
+  // level filter (level first, then text) and only changes which entries are
+  // rendered — retention, the WebSocket stream and the REST fallback keep
+  // their existing semantics, and the windowing below simply counts the
+  // filtered array exactly as it did for the level filter alone.
+  const [search, setSearch] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
   const [restLogs, setRestLogs] = useState<LogEntry[]>([]);
   const [restLoading, setRestLoading] = useState(false);
@@ -128,7 +136,16 @@ export function LogsPage() {
   }, [fetchLogManifest]);
 
   const allLogs = logEntries.length > 0 ? logEntries : restLogs;
-  const filtered = filter === 'all' ? allLogs : allLogs.filter(log => log.level === filter);
+  // P6: level filter first, then case-insensitive substring match on the
+  // parsed message text. An empty/whitespace search is a pure passthrough so
+  // the page behaves exactly as before until the operator types.
+  const normalizedSearch = search.trim().toLowerCase();
+  const searchActive = normalizedSearch.length > 0;
+  const filtered = useMemo(() => {
+    const byLevel = filter === 'all' ? allLogs : allLogs.filter(log => log.level === filter);
+    if (!searchActive) return byLevel;
+    return byLevel.filter(log => log.message.toLowerCase().includes(normalizedSearch));
+  }, [allLogs, filter, normalizedSearch, searchActive]);
   const logWindow = useWindowedList<HTMLDivElement>({
     count: filtered.length,
     itemHeight: 42,
@@ -184,6 +201,7 @@ export function LogsPage() {
           <div className="page-hero-substat">
             {wsConnected ? 'Live WebSocket stream' : restLogs.length > 0 ? 'REST fallback active' : 'Awaiting log data'}
             {' · filter: '}{filter}
+            {searchActive ? ` · ${t('logs.searchActive', 'search on')}` : ''}
           </div>
         </div>
         <div className="hero-kpi-strip">
@@ -221,6 +239,33 @@ export function LogsPage() {
           <span className={`small-tag ${heroBadgeTone}`}>{heroBadgeLabel}</span>
         </div>
         <div className="page-toolbar-actions">
+          {/* P6 (wave 9): text search. `ds-input` matches the FleetView
+              filter-input grammar; `type="search"` gives the browser's own
+              clear affordance, the explicit Clear button below keeps a
+              keyboard/screen-reader path that does not depend on it. */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '0 1 auto' }}>
+            <input
+              type="search"
+              className="ds-input"
+              placeholder={t('logs.searchPlaceholder', 'Search messages…')}
+              value={search}
+              onChange={event => setSearch(event.target.value)}
+              aria-label={t('logs.searchLabel', 'Search log messages')}
+              data-testid="logs-search-input"
+              style={{ width: 200 }}
+            />
+            {searchActive && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-compact"
+                onClick={() => setSearch('')}
+                aria-label={t('logs.searchClear', 'Clear search')}
+                data-testid="logs-search-clear"
+              >
+                ✕
+              </button>
+            )}
+          </div>
           {/* Kit LogsPage level tab bar — kit `.tab-underline` grammar
               (Pages.jsx All/Info/Warn/Error). Dual-classed with the
               production `time-range-tabs`/`time-tab` hooks so the handoff
@@ -301,8 +346,16 @@ export function LogsPage() {
           substat + Errors/Warnings/Info 1h). The only unique datum, the
           mining-vs-system source split of the visible entries, is kept as a
           compact line. */}
-      <div className="log-source-split">
-        {miningCount.toLocaleString()} mining · {systemCount.toLocaleString()} system entries in view
+      <div className="log-source-split" data-testid="logs-source-split">
+        {searchActive ? (
+          <>
+            {filtered.length.toLocaleString()} {t('logs.searchMatches', 'matching entries')} · {miningCount.toLocaleString()} mining · {systemCount.toLocaleString()} system
+          </>
+        ) : (
+          <>
+            {miningCount.toLocaleString()} mining · {systemCount.toLocaleString()} system entries in view
+          </>
+        )}
       </div>
 
       {manifest && (
@@ -353,7 +406,29 @@ export function LogsPage() {
       )}
 
       <div ref={logWindow.containerRef} onScroll={logWindow.onScroll} className="log-viewer">
-        {filtered.length === 0 && (
+        {filtered.length === 0 && searchActive && (
+          /* P6: a search that matches nothing is its own state — distinct
+             from "no logs", so the operator never reads an empty stream as
+             a dead daemon. */
+          <div style={{ padding: 24 }} data-testid="logs-search-empty">
+            <EmptyState
+              illustration={<NoLogsIllustration />}
+              title={t('logs.searchNoMatchesTitle', 'No matching log entries')}
+              hint={t('logs.searchNoMatchesHint', 'No log entries match the search text within the current level filter. Clear the search to see the full stream.')}
+            />
+            <div style={{ display: 'flex', justifyContent: 'center', marginTop: 8 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-compact"
+                onClick={() => setSearch('')}
+                data-testid="logs-search-empty-clear"
+              >
+                {t('logs.searchClear', 'Clear search')}
+              </button>
+            </div>
+          </div>
+        )}
+        {filtered.length === 0 && !searchActive && (
           <div style={{ padding: 24 }}>
             {restError ? (
               <StatePanel

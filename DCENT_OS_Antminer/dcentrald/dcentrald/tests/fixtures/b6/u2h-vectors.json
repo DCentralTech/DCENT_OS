@@ -1,0 +1,54 @@
+{
+  "license": "GPL-3.0-only",
+  "stock_sha256": "ae5c7ba7ad9fc676ed3440ce1e10db314fa9627c1d917e7d4fd3f229652458d1",
+  "minerfs_sha256": "b0e514964b6f8642c5028990283e3bccabafe83e8b31ef0a6baceb5cbdcb995e",
+  "extent": {
+    "start": 6855846,
+    "length": 8433527
+  },
+  "subtype": "zynq7007_U2HB83XXX",
+  "profiles": [
+    {
+      "selector": "U2HB83601",
+      "topology_sha256": "b766947ec4e27add208350fb1cae2aef07bddfbf9471df389a0c2cf1471976a5",
+      "board_positions": 4,
+      "chips_per_board": 80,
+      "domains": 40,
+      "asics_per_domain": 2
+    },
+    {
+      "selector": "U2HB83602",
+      "topology_sha256": "422a5724ab460c3db79a4fe67893181ae2aae0c1619713d9194905b646f3083f",
+      "board_positions": 4,
+      "chips_per_board": 80,
+      "domains": 40,
+      "asics_per_domain": 2
+    }
+  ],
+  "stock_fields": {
+    "elf_sha256": "d334bd6c6307fa83121571c02c64c99eff29590e6c8de1945a5d77470c7beff1",
+    "tx_work_assembler": "0x52ea4",
+    "rx_fifo_order": "0x52308",
+    "rx_classification": "0x505e8",
+    "rx_history_stride": "0x52c26,0x52c5e",
+    "nonce2_loads": "0x52c62,0x52c64",
+    "version_or": "0x7c22e"
+  },
+  "test_inputs": {
+    "chain_selectors": [
+      7,
+      15,
+      0,
+      9
+    ],
+    "history_slot": "0x7534",
+    "header_source": "mainnet block 400001, bm1396_mining_probe_vectors.json cases[0]",
+    "word_source": "Synthetic four-word return with tag, indicator, selector, big-endian nonce and zero version delta. No hardware capture.",
+    "block_oracle_sha256": "bb8ebdc60dcc706c9e7e114d01f205209b449813d901f5665f8a7905204d7fea",
+    "tx_payload_sha256": "9521721f73b9a8cf5c6801a45052294ef7035821cb89bc5e51d55b9f75a9062e",
+    "tx_payload_length": 480,
+    "derivation": "Zero bytes 52..56 of the retained coinbase, append SHA-256 padding and length in bits, then concatenate ordered 32-byte oracle Merkle branches. SHA-256 computed independently in Python."
+  },
+  "release": "20260921",
+  "member_sha256": "ae5c7ba7ad9fc676ed3440ce1e10db314fa9627c1d917e7d4fd3f229652458d1"
+}

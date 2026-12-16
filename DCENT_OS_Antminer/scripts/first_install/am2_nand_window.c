@@ -100,8 +100,9 @@ static void text_file(const char *path, char *out, size_t size) {
     if(out[got-1]=='\n') out[got-1]='\0';
     if(close(fd)) die("identity file close");
 }
+enum window_operation { WINDOW_CHECK, WINDOW_READ, WINDOW_WRITE, WINDOW_ENV_VERIFY };
 static void layout_check(const struct part *parts, unsigned count, const struct window *window,
-                         int environment_verification) {
+                         enum window_operation operation) {
     FILE *file=fopen("/proc/mtd","r");
     char line[512], name[256], path[128], observed[256], extra;
     unsigned index, size, erase, row=0;
@@ -127,17 +128,19 @@ static void layout_check(const struct part *parts, unsigned count, const struct 
     text_file("/proc/cmdline",line,sizeof(line));
     char *slot=strstr(line,"ubi.mtd=");
     if(slot) {
-        /* Only the O_RDONLY redundant-environment verifier may inspect mtd4
-           from a native boot. The generic writer still admits only the
-           opposite FPGA; all stock/recovery windows require a RAM boot. */
+        /* Native READ may capture either existing FPGA partition O_RDONLY.
+           CHECK is write admission, so CHECK/WRITE remain opposite-slot only.
+           The distinct redundant-environment verifier retains its exact map;
+           every other stock/recovery window still requires a RAM boot. */
         if(count!=10 || (slot!=line && slot[-1]!=' ') || strstr(slot+1,"ubi.mtd=") ||
            (slot[8]!='7' && slot[8]!='8') || (slot[9]!='\0' && slot[9]!=' '))
             die("native boot selector differs");
-        if(environment_verification) {
+        if(operation==WINDOW_ENV_VERIFY) {
             if(window->part!=4 || window->offset!=0 || window->size!=2*ERASE)
                 die("read-only environment window differs");
         } else if((window->part!=2 && window->part!=3) ||
-                  slot[8]!=(window->part==2 ? '8' : '7'))
+                  window->offset!=0 || window->size!=2*MIB ||
+                  (operation!=WINDOW_READ && slot[8]!=(window->part==2 ? '8' : '7')))
             die("window is not the inactive FPGA or recovery RAM boot");
     }
     /* Refuse mounted UBI destinations, even with a RAM root. A caller must
@@ -157,6 +160,20 @@ static void transfer(int fd, void *data, size_t size, off_t offset, int writing)
         if(got<0 && errno==EINTR && !writing) continue;
         if(got<=0) die(writing ? "bounded write failed" : "bounded read failed");
         p+=got; offset+=got; size-=(size_t)got;
+    }
+}
+/* mtdchar can return bytes even when NAND ECC is uncorrectable. Keep
+ * regular-file transfer separate, and observe the device failed counter
+ * around every complete page. Corrected bitflips alone remain accepted.
+ * Any failed-counter change (including wrap) or unavailable status refuses. */
+static void nand_read_page(int fd, void *data, off_t offset) {
+    struct mtd_ecc_stats before,after;
+    if(ioctl(fd,ECCGETSTATS,&before)) die("NAND ECC status unavailable before read");
+    transfer(fd,data,PAGE,offset,0);
+    if(ioctl(fd,ECCGETSTATS,&after)) die("NAND ECC status unavailable after read");
+    if(after.failed!=before.failed) {
+        errno=EIO;
+        die("NAND uncorrectable ECC; capture/readback invalid");
     }
 }
 static void verify_environment_keys(unsigned char *record, const char *expected_path) {
@@ -205,7 +222,7 @@ static int verify_environment(const char *layout, const char *expected_path) {
     struct window window={layout,"environment-verification",stock ? 0 : 4,
                           stock ? 24*MIB : 0,2*ERASE};
     if(geteuid()!=0) die("root required");
-    layout_check(parts,stock ? 8 : 10,&window,1);
+    layout_check(parts,stock ? 8 : 10,&window,WINDOW_ENV_VERIFY);
     char path[128],identity[128];
     snprintf(path,sizeof(path),"/dev/mtd%u",window.part);
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
@@ -227,7 +244,8 @@ static int verify_environment(const char *layout, const char *expected_path) {
     for(unsigned copy=0;copy<2;copy++) {
         int64_t offset=window.offset+copy*ERASE;
         if(ioctl(fd,MEMGETBADBLOCK,&offset)!=0) die("environment fixed copy has bad block");
-        transfer(fd,record,ERASE,offset,0);
+        for(size_t pos=0;pos<ERASE;pos+=PAGE)
+            nand_read_page(fd,record+pos,(off_t)offset+(off_t)pos);
         uint32_t crc=UINT32_MAX;
         for(unsigned byte=5;byte<ERASE;byte++) {
             crc^=record[byte];
@@ -276,7 +294,8 @@ int main(int argc,char **argv) {
                    !strcmp(window->name,"stock-env-tail")))
         die("original FSBL and U-Boot prefix is read-only");
     if(geteuid()!=0) die("root required");
-    layout_check(parts,count,window,0);
+    enum window_operation operation=writing ? WINDOW_WRITE : reading ? WINDOW_READ : WINDOW_CHECK;
+    layout_check(parts,count,window,operation);
     char path[128], identity[128];
     snprintf(path,sizeof(path),"/dev/mtd%u",window->part);
     int fd=open(path,(writing ? O_RDWR : O_RDONLY)|O_CLOEXEC|O_NOFOLLOW);
@@ -319,7 +338,7 @@ int main(int argc,char **argv) {
         if(fstat(file,&status) || status.st_size!=file_status.st_size ||
            status.st_mtim.tv_sec!=file_status.st_mtim.tv_sec ||
            status.st_mtim.tv_nsec!=file_status.st_mtim.tv_nsec) die("payload changed before write");
-        layout_check(parts,count,window,0);
+        layout_check(parts,count,window,WINDOW_WRITE);
         /* mtdchar has no fsync operation: its writable close calls mtd_sync.
            Keep the original descriptor/flock alive while closing this
            independent write descriptor, then read back under the same lock. */
@@ -339,7 +358,7 @@ int main(int argc,char **argv) {
             transfer(writer,payload+pos,PAGE,(off_t)window->offset+(off_t)pos,1);
         if(close(writer)) die("NAND sync/close failed");
         for(size_t pos=0;pos<window->size;pos+=PAGE) {
-            transfer(fd,page,PAGE,(off_t)window->offset+(off_t)pos,0);
+            nand_read_page(fd,page,(off_t)window->offset+(off_t)pos);
             if(pos<padded) {
                 if(memcmp(page,payload+pos,PAGE)) die("NAND readback differs");
             } else {
@@ -348,7 +367,8 @@ int main(int argc,char **argv) {
             }
         }
     } else {
-        transfer(fd,payload,length,window->offset,0);
+        for(size_t pos=0;pos<length;pos+=PAGE)
+            nand_read_page(fd,payload+pos,(off_t)window->offset+(off_t)pos);
         transfer(file,payload,length,0,1);
         if(fsync(file)) die("backup sync failed");
     }

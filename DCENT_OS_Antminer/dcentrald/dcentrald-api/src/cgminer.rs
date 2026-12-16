@@ -5,7 +5,7 @@
 //! - hass-miner (Home Assistant miner integration)
 //! - CGMiner-compatible monitoring tools
 //!
-//! Protocol: TCP socket, newline-terminated JSON.
+//! Protocol: TCP socket, newline/NUL-terminated JSON or legacy commands; EOF also ends a request.
 //! Request:  `{"command":"summary"}` or `summary` (plain text shorthand)
 //! Response: JSON object with STATUS array and command-specific data.
 //!
@@ -17,6 +17,7 @@
 //!   version       - Firmware and API version
 //!   coin          - Current coin being mined
 //!   config        - CGMiner configuration summary
+//!   tempctrl      - Live temperature-control settings
 //!   switchpool|N  - Switch to pool N as primary
 //!   enablepool|N  - Enable pool N
 //!   disablepool|N - Disable pool N
@@ -97,7 +98,7 @@ pub const MAX_REQUEST_SIZE: usize = 4096;
 /// and optionally LAN-exposed, so slow clients must not create unbounded tasks.
 pub const MAX_CGMINER_CONNECTIONS: usize = 32;
 
-/// Per-read idle timeout while waiting for one newline/EOF-delimited command.
+/// Per-read idle timeout while waiting for one newline/NUL/EOF-delimited command.
 pub const CGMINER_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -121,7 +122,7 @@ async fn read_cgminer_request_with_timeout<R: AsyncRead + Unpin>(
     let mut chunk = [0u8; 512];
 
     loop {
-        if buf.contains(&b'\n') {
+        if buf.iter().any(|byte| matches!(byte, b'\n' | b'\0')) {
             break;
         }
         if buf.len() >= MAX_REQUEST_SIZE {
@@ -147,7 +148,7 @@ async fn read_cgminer_request_with_timeout<R: AsyncRead + Unpin>(
 
     let end = buf
         .iter()
-        .position(|b| *b == b'\n')
+        .position(|byte| matches!(byte, b'\n' | b'\0'))
         .map(|idx| idx + 1)
         .unwrap_or(buf.len());
     Ok(Some(String::from_utf8_lossy(&buf[..end]).to_string()))
@@ -268,6 +269,19 @@ impl CgMinerCommand {
     /// - JSON: `{"command":"summary","parameter":""}`
     /// - Plain text: `summary` or `switchpool|0`
     pub fn parse(raw: &str) -> Option<Self> {
+        // A plaintext addpool password is the complete final field. Strip
+        // transport terminators without stripping meaningful password spaces.
+        // Keep every other command's existing normalization below.
+        let framed = raw.trim_start().trim_end_matches(['\r', '\n', '\0']);
+        if let Some((command, parameter)) = framed.split_once('|') {
+            if command.eq_ignore_ascii_case("addpool") {
+                return Some(Self {
+                    command: command.to_lowercase(),
+                    parameter: Some(parameter.to_string()),
+                });
+            }
+        }
+
         let trimmed = raw.trim().trim_end_matches('\0');
 
         // Try JSON format first
@@ -603,7 +617,7 @@ async fn dispatch_single(state: &Arc<AppState>, cmd: &CgMinerCommand) -> serde_j
     // existing pyasic/hass-miner consumers are byte-unaffected.
     match cmd.command.as_str() {
         "summary" | "stats" | "pools" | "devs" | "version" | "coin" | "config" | "restart"
-        | "quit" | "devdetails" | "asccount" | "check" | "notify" => {
+        | "quit" | "devdetails" | "asccount" | "check" | "notify" | "tempctrl" => {
             handle_command(state.as_ref(), cmd).await
         }
         // Pool-mutation + every LuxOS session/mutating/telemetry verb goes
@@ -638,6 +652,7 @@ async fn handle_command(state: &AppState, cmd: &CgMinerCommand) -> serde_json::V
         "asccount" => handle_asccount(state).await,
         "check" => handle_check(state, &cmd.parameter).await,
         "notify" => handle_notify(state).await,
+        "tempctrl" => handle_tempctrl(state, &cmd.parameter),
         "switchpool" => handle_switchpool(state, &cmd.parameter).await,
         "enablepool" => handle_enablepool(state, &cmd.parameter).await,
         "disablepool" => handle_disablepool(state, &cmd.parameter).await,
@@ -1519,6 +1534,7 @@ fn is_known_command(cmd: &str) -> bool {
             | "asccount"
             | "check"
             | "notify"
+            | "tempctrl"
     ) || crate::cgminer_luxos::is_luxos_command(cmd)
 }
 
@@ -1607,6 +1623,84 @@ async fn handle_check(_state: &AppState, param: &Option<String>) -> serde_json::
             "Access": if exists { "Y" } else { "N" },
         }],
         "id": 1
+    })
+}
+
+fn handle_tempctrl(state: &AppState, param: &Option<String>) -> serde_json::Value {
+    use crate::ThermalControlCooling;
+    use dcentrald_api_types::luxos_response_payloads::LuxosTempCtrlEntry;
+
+    if param.is_some() {
+        return serde_json::json!({
+            "STATUS": [CgMinerStatus::error_for(
+                CgminerStatusCode::LuxInvalidParamValue, "tempctrl takes no parameter",
+            )],
+            "id": 1,
+        });
+    }
+    let observation = state.thermal_control_rx.as_ref().and_then(|rx| {
+        // A closed receiver can still borrow its last value.
+        rx.has_changed().ok()?;
+        let sample = (*rx.borrow())?;
+        let age = std::time::Instant::now().checked_duration_since(sample.observed_at)?;
+        (age <= sample.valid_for).then_some((sample, age))
+    });
+    let Some((sample, age)) = observation else {
+        return serde_json::json!({
+            "STATUS": [CgMinerStatus::error_for(
+                CgminerStatusCode::NoDevs, "Live temperature control is unavailable",
+            )],
+            "TEMPCTRL": [],
+            "_DCENTThermal": {"Available": false},
+            "id": 1,
+        });
+    };
+
+    let (mode, cooling) = match sample.cooling {
+        ThermalControlCooling::AutomaticAir => (Some("Automatic".to_string()), "automatic_air"),
+        ThermalControlCooling::External => (None, "external"),
+        ThermalControlCooling::Unavailable => (None, "unavailable"),
+    };
+    let (hot, dangerous, chip_hot, chip_dangerous, supervisor_board) = sample.supervisor.map_or(
+        (sample.hot_c, sample.dangerous_c, None, None, None),
+        |limits| {
+            (
+                sample.hot_c.min(limits.board_hot_c),
+                sample.dangerous_c.min(limits.board_panic_c),
+                Some(f64::from(limits.chip_hot_c)),
+                Some(f64::from(limits.chip_panic_c)),
+                Some(serde_json::json!({
+                    "Target": limits.board_target_c,
+                    "Hot": limits.board_hot_c,
+                    "Dangerous": limits.board_panic_c,
+                })),
+            )
+        },
+    );
+    let entry = LuxosTempCtrlEntry {
+        mode,
+        target: f64::from(sample.target_c),
+        hot: f64::from(hot),
+        dangerous: f64::from(dangerous),
+        chip_hot,
+        chip_dangerous,
+        water_inlet_startup: sample.water_inlet.map(|limits| f64::from(limits.startup_c)),
+        water_inlet_hot: sample.water_inlet.map(|limits| f64::from(limits.derate_c)),
+        water_inlet_dangerous: sample.water_inlet.map(|limits| f64::from(limits.panic_c)),
+        ..Default::default()
+    };
+    serde_json::json!({
+        "STATUS": [CgMinerStatus::success_for(CgminerStatusCode::LuxTempCtrl, "Temperature control")],
+        "TEMPCTRL": [entry],
+        "_DCENTThermal": {
+            "Available": true,
+            "AgeMs": age.as_millis().min(u128::from(u64::MAX)) as u64,
+            "Cooling": cooling,
+            "TargetMeaning": "controller regulation setpoint",
+            "ControllerBoard": {"Target": sample.target_c, "Hot": sample.hot_c, "Dangerous": sample.dangerous_c},
+            "SupervisorBoard": supervisor_board,
+        },
+        "id": 1,
     })
 }
 
@@ -1923,6 +2017,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cgminer_request_reader_accepts_nul_without_client_eof() {
+        for request in [
+            b"{\"command\":\"version\"}\0".as_slice(),
+            b"summary\0".as_slice(),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            client.write_all(request).await.unwrap();
+            let raw = read_cgminer_request_with_timeout(&mut server, Duration::from_millis(100))
+                .await
+                .expect("NUL must finish a request while the client waits for its reply")
+                .expect("request should be present");
+            assert_eq!(raw.as_bytes(), request);
+            assert!(CgMinerCommand::parse(&raw).is_some());
+            drop(client); // Deliberately keep the write side open throughout the read.
+        }
+    }
+
+    #[tokio::test]
+    async fn cgminer_request_reader_stops_at_first_nul_or_newline() {
+        for (request, expected) in [
+            (b"version\0restart\n".as_slice(), b"version\0".as_slice()),
+            (b"summary\nrestart\0".as_slice(), b"summary\n".as_slice()),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            client.write_all(request).await.unwrap();
+            let raw = read_cgminer_request_with_timeout(&mut server, Duration::from_millis(100))
+                .await
+                .expect("first terminator must finish request")
+                .expect("request should be present");
+            assert_eq!(raw.as_bytes(), expected);
+            drop(client);
+        }
+    }
+
+    #[tokio::test]
+    async fn cgminer_request_reader_accepts_nul_at_exact_size_limit() {
+        let mut request = vec![b'a'; MAX_REQUEST_SIZE - 1];
+        request.push(0);
+        let (mut client, mut server) = tokio::io::duplex(MAX_REQUEST_SIZE);
+        client.write_all(&request).await.unwrap();
+        let raw = read_cgminer_request_with_timeout(&mut server, Duration::from_millis(100))
+            .await
+            .expect("terminator inside the size bound must be accepted")
+            .expect("request should be present");
+        assert_eq!(raw.as_bytes(), request);
+        drop(client);
+    }
+
+    #[tokio::test]
     async fn cgminer_request_reader_times_out_idle_client() {
         let (_client, mut server) = tokio::io::duplex(64);
 
@@ -2147,6 +2290,133 @@ mod tests {
             "/../../contracts/cgminer/dcentos_cgminer_golden.json"
         )))
         .expect("shared CGMiner fixture must parse")
+    }
+
+    #[tokio::test]
+    async fn tempctrl_projects_applied_thresholds_for_single_and_batch_reads() {
+        use crate::{ThermalControlCooling, ThermalControlSample};
+        use dcentrald_thermal::controller::ThermalController;
+        use dcentrald_thermal::profiles::ThermalProfile;
+        use dcentrald_thermal::supervisor::{ThermalSupervisor, ThermalSupervisorConfig};
+
+        let controller = ThermalController::new(ThermalProfile {
+            target_temp_c: 57,
+            hot_temp_c: 72,
+            dangerous_temp_c: 100,
+            ..ThermalProfile::default()
+        });
+        let (target_c, hot_c, dangerous_c) = controller.effective_thresholds();
+        assert_eq!((target_c, hot_c, dangerous_c), (57.0, 72.0, 90.0));
+        let mut sample = ThermalControlSample {
+            observed_at: std::time::Instant::now(),
+            valid_for: Duration::from_secs(30),
+            cooling: ThermalControlCooling::AutomaticAir,
+            target_c,
+            hot_c,
+            dangerous_c,
+            supervisor: None,
+            water_inlet: None,
+        };
+        let (tx, rx) = tokio::sync::watch::channel(Some(sample));
+        let mut app = golden_app_state();
+        Arc::get_mut(&mut app).unwrap().thermal_control_rx = Some(rx);
+        let peer = "192.0.2.20:4028".parse().unwrap();
+        let reply = handle_command_from_peer(&app, &command("tempctrl"), peer).await;
+        assert_success_status(&reply, "Temperature control");
+        assert_eq!(reply["STATUS"][0]["Code"], 200);
+        assert_eq!(
+            reply["TEMPCTRL"],
+            serde_json::json!([{
+                "Target": 57.0, "Hot": 72.0, "Dangerous": 90.0, "Mode": "Automatic",
+            }])
+        );
+        assert_eq!(reply["_DCENTThermal"]["Cooling"], "automatic_air");
+
+        let supervisor = ThermalSupervisor::new(ThermalSupervisorConfig {
+            enabled: true,
+            hydro_configured: true,
+            hydro_inlet_derate_c: 60.0,
+            ..ThermalSupervisorConfig::default()
+        });
+        sample.cooling = ThermalControlCooling::External;
+        sample.supervisor = Some(supervisor.effective_thresholds());
+        sample.water_inlet = supervisor.hydro_inlet_thresholds();
+        tx.send_replace(Some(sample));
+        let batch = handle_command_from_peer(&app, &command("tempctrl+summary"), peer).await;
+        assert!(batch["SUMMARY"].is_array());
+        assert_eq!(
+            batch["TEMPCTRL"],
+            serde_json::json!([{
+                "Target": 57.0, "Hot": 65.0, "Dangerous": 70.0,
+                "ChipHot": 93.0, "ChipDangerous": 100.0,
+                "WaterInletStartup": 15.0, "WaterInletHot": 49.5, "WaterInletDangerous": 50.0,
+            }])
+        );
+        assert_eq!(batch["_DCENTThermal"]["Cooling"], "external");
+        assert_eq!(batch["_DCENTThermal"]["ControllerBoard"]["Dangerous"], 90.0);
+        assert_eq!(batch["_DCENTThermal"]["SupervisorBoard"]["Dangerous"], 70.0);
+        assert_eq!(
+            batch["_DCENTThermal"]["TargetMeaning"],
+            "controller regulation setpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn tempctrl_marks_unwired_missing_expired_and_closed_owners_unavailable() {
+        use crate::{ThermalControlCooling, ThermalControlSample};
+
+        let mut app = golden_app_state();
+        let peer = "127.0.0.1:4028".parse().unwrap();
+        let cmd = command("tempctrl");
+        let assert_unavailable = |reply: serde_json::Value| {
+            assert_eq!(reply["STATUS"][0]["STATUS"], "E");
+            assert_eq!(reply["TEMPCTRL"], serde_json::json!([]));
+            assert_eq!(reply["_DCENTThermal"]["Available"], false);
+        };
+        assert_unavailable(handle_command_from_peer(&app, &cmd, peer).await);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        Arc::get_mut(&mut app).unwrap().thermal_control_rx = Some(rx);
+        assert_unavailable(handle_command_from_peer(&app, &cmd, peer).await);
+        let sample = ThermalControlSample {
+            observed_at: std::time::Instant::now() - Duration::from_secs(3),
+            valid_for: Duration::from_secs(2),
+            cooling: ThermalControlCooling::Unavailable,
+            target_c: 55.0,
+            hot_c: 65.0,
+            dangerous_c: 75.0,
+            supervisor: None,
+            water_inlet: None,
+        };
+        tx.send_replace(Some(sample));
+        assert_unavailable(handle_command_from_peer(&app, &cmd, peer).await);
+        tx.send_replace(Some(ThermalControlSample {
+            observed_at: std::time::Instant::now(),
+            ..sample
+        }));
+        assert_eq!(
+            handle_command_from_peer(&app, &cmd, peer).await["STATUS"][0]["Code"],
+            200
+        );
+        drop(tx);
+        assert_unavailable(handle_command_from_peer(&app, &cmd, peer).await);
+
+        let check = CgMinerCommand {
+            command: "check".into(),
+            parameter: Some("tempctrl".into()),
+        };
+        let status = handle_command_from_peer(&app, &check, peer).await;
+        assert_eq!(
+            status["CHECK"],
+            serde_json::json!([{"Exists": "Y", "Access": "Y"}])
+        );
+        let parameterized = CgMinerCommand {
+            command: "tempctrl".into(),
+            parameter: Some("sid".into()),
+        };
+        assert_eq!(
+            handle_command_from_peer(&app, &parameterized, peer).await["STATUS"][0]["Code"],
+            401
+        );
     }
 
     fn assert_fixture_status(actual: &serde_json::Value, expected: &serde_json::Value) {

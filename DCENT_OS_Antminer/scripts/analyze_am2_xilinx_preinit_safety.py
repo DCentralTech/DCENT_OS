@@ -72,7 +72,7 @@ PROFILES = {
         "am2-s19j",
         "Antminer S19j Pro",
         Path(
-            ""
+            "vendor-inputs/extractions/vnish-farm/s19jpro/"
             "awesome-1.2.6-xil-sd-install/"
             "awesome-s19jpro-xil-sd-v1.2.6-install.img"
         ),
@@ -88,7 +88,7 @@ PROFILES = {
         "am2-s19pro",
         "Antminer S19 Pro",
         Path(
-            ""
+            "vendor-inputs/extractions/vnish-farm/s19pro/"
             "awesome-1.2.6-xil-sd-install/"
             "awesome-s19pro-xil-sd-v1.2.6-install.img"
         ),
@@ -102,12 +102,12 @@ PROFILES = {
     ),
 }
 
-RESIDENT_BOOT_PATH = Path("")
+RESIDENT_BOOT_PATH = Path("vendor-inputs/extractions/s19j-am2-139/mtd0-boot.bin")
 RESIDENT_BOOT_SIZE = 8_388_608
 RESIDENT_BOOT_SHA256 = (
     "5dc89d1a853a9c63f5ef12cc02d9bc95173662298f2bb01993e65acbed3900be"
 )
-RESIDENT_ENV_PATH = Path("")
+RESIDENT_ENV_PATH = Path("vendor-inputs/extractions/s19j-am2-139/mtd4-uboot_env.bin")
 RESIDENT_ENV_SIZE = 524_288
 RESIDENT_ENV_SHA256 = (
     "a0565f2afaf92d269824cde211526c20ea6e300c2dfcda9b682324f57ea36d1d"
@@ -150,7 +150,7 @@ STOCK_PACKAGES = (
         "Antminer S19j Pro",
         "2021-05-15",
         Path(
-            ""
+            "vendor-inputs/extractions/antminer-stock/s19jpro/"
             "stock-20210515/bin/update.bmu"
         ),
         17_906_637,
@@ -160,7 +160,7 @@ STOCK_PACKAGES = (
         "Antminer S19 Pro",
         "2020-06-01",
         Path(
-            ""
+            "vendor-inputs/extractions/antminer-stock/s19pro/"
             "stock-20200601/bin/update.bmu"
         ),
         18_106_509,
@@ -170,7 +170,7 @@ STOCK_PACKAGES = (
         "Antminer S19 Pro",
         "2022-12-26",
         Path(
-            ""
+            "vendor-inputs/extractions/antminer-stock/s19pro/"
             "stock-20221226_dup2/update.bmu"
         ),
         17_964_303,

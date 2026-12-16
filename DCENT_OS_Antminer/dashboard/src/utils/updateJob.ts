@@ -68,6 +68,9 @@ export function updateJobCopy(job: UpdateJobStatus | null) {
   if (state === 'boot_committed' && job?.boot_verified === true) {
     return { label: 'Update complete', detail: 'The miner booted into this update and confirmed its boot settings.', terminal: true, failed: false };
   }
+  if (state === 'boot_rolled_back' && job?.boot_verified === false) {
+    return { label: 'Update rolled back', detail: 'The miner is running its previous firmware slot.', terminal: true, failed: true };
+  }
   if (['failed_before_start', 'command_failed', 'worker_failed'].includes(state ?? '')) {
     return { label: 'Update failed', detail: job?.error || 'The update stopped. Review its result before starting another update.', terminal: true, failed: true };
   }

@@ -54,7 +54,7 @@ make_package()
 }
 
 mkdir -p "$SAFE_PARENT"
-chmod 700 "$SAFE_PARENT"
+chmod 700 "$WORK_ROOT" "$SAFE_PARENT"
 
 expect_success "path metadata inspection forces the C locale" \
     grep -Fq 'LC_ALL=C stat -c "$1" -- "$2"' "$HELPER"
@@ -295,7 +295,14 @@ caller_packaged_close_precedes_ubi()
 caller_raw_close_follows_readback()
 {
     _dcent_input_caller=$1
-    _dcent_input_readback=$(caller_line "$_dcent_input_caller" 'preflip_verify_volume rootfs /dev/ubi1_1 "$ROOTFS"')
+    case "$_dcent_input_caller" in
+        */board/zynq/rootfs-overlay/usr/sbin/sysupgrade)
+            _dcent_input_readback=$(caller_line "$_dcent_input_caller" 'preflip_verify_volume rootfs /dev/ubi1_1 "$ROOTFS"')
+            ;;
+        *)
+            _dcent_input_readback=$(caller_line "$_dcent_input_caller" 'preflip_verify_volume rootfs /dev/ubi1_1 "$AM2_OTA_ROOTFS_SIZE" "$ROOTFS_SHA"')
+            ;;
+    esac
     _dcent_input_checkpoint=$(caller_line "$_dcent_input_caller" 'verify_and_close_sysupgrade_input || preflip_fail "sysupgrade input stability checkpoint failed after inactive-slot readback."')
     case "$_dcent_input_readback:$_dcent_input_checkpoint" in
         *[!0-9:]*|:|*:|*:*:*) return 1 ;;

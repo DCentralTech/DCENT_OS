@@ -27,7 +27,7 @@ snapshot = _load("s17_build_input_snapshot_test", SCRIPT_DIR / "build_input_snap
 
 class S17BuildInputTests(unittest.TestCase):
     def _donor_directory(self, root: Path) -> Path:
-        directory = root / ""
+        directory = root / "vendor-inputs/firmware-archive"
         directory.mkdir(parents=True)
         return directory
 
@@ -108,17 +108,23 @@ class S17BuildInputTests(unittest.TestCase):
     def test_other_target_input_policies_and_container_env_are_unchanged(self) -> None:
         self.assertEqual(
             (
-                "",
-                "",
+                "vendor-inputs/extractions/s9/kernel.bin",
+                "vendor-inputs/extractions/s9/s9_devicetree.dtb",
             ),
             closure.TARGET_BUILD_INPUTS["s9"],
         )
         expected_s19 = (
-            "",
-            "",
+            "vendor-inputs/extractions/s19j/kernel.bin",
+            "vendor-inputs/extractions/s19j/fpga_bitstream.bit",
         )
-        for target in ("am2-s19jpro", "am2-s19jpro-sd", "am2-s19pro"):
+        for target in ("am2-s19jpro", "am2-s19jpro-sd"):
             self.assertEqual(expected_s19, closure.TARGET_BUILD_INPUTS[target])
+        # bd73b7e0a remapped am2-s19pro: current signed SD composition uses
+        # fresh AM2 base userspace plus the exact held AM2-S17 boot set.
+        self.assertEqual(
+            ("vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img",),
+            closure.TARGET_BUILD_INPUTS["am2-s19pro"],
+        )
 
         driver = (SCRIPT_DIR / "build_in_docker.sh").read_text(encoding="utf-8")
         self.assertIn('AM2_S17_DONOR_ENV_ARGS=()', driver)

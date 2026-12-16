@@ -63,6 +63,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Inputs
@@ -86,6 +87,14 @@ pub struct ThermalTick {
     /// Optional hydro inlet/outlet (°C). `None` for air-cooled units.
     pub hydro_inlet_c: Option<f32>,
     pub hydro_outlet_c: Option<f32>,
+    /// Actual monotonic acquisition stamps for inlet and outlet, supplied
+    /// by their retained source owner. Configured hydro requires these;
+    /// invoking this supervisor cannot manufacture a fresh observation.
+    pub hydro_observed_at: Option<(u64, u64)>,
+    /// Optional exact S19/Gen1 retained-owner flow evaluation and the
+    /// caller's current monotonic time in that owner's clock domain.
+    /// It selects only flow policy; absolute temperature gates still apply.
+    pub hydro_owner_flow: Option<(crate::hydro_owner::S19HydroFlowObservation, u64)>,
     /// Seconds elapsed since `tick()` was last called. Drives ATM startup +
     /// post-ramp grace counters.
     pub tick_elapsed_secs: u32,
@@ -187,6 +196,16 @@ pub enum ThermalReason {
     ChipPanic,
     /// Hydro inlet reached `hydro_inlet_panic_c`.
     HydroPanic,
+    /// **Hydro warm derate band — ADVISORY, never a hash cut** ( /
+    /// R1 §3.1). Inlet at/above `hydro_inlet_derate_c` (default 45 °C) but
+    /// below the panic cut (50 °C): the supervisor requests a profile
+    /// step-down (`RequestProfileStepDown { HydroWarm }`) so power derates
+    /// BEFORE the coolant reaches the panic cut. This is the derate rung
+    /// the stock Bitmain hydro ladder implies (derate → sleep → stop);
+    /// direction corroborated by the held corpus only — the 45 °C constant
+    /// is DCENT-authored (C2-F2 oracle rule). The panic/flow-loss cuts
+    /// still return early and are unchanged.
+    HydroWarm,
     /// Hydro inlet below `hydro_inlet_startup_min_c`; mining gated.
     HydroStartupCold,
     /// **Hydro flow loss / reversal — PROTECTIVE, fails closed (cut hash).**
@@ -294,6 +313,34 @@ pub struct ThermalSupervisorConfig {
     /// Chip die panic threshold (°C). RE-005 default 100.0.
     #[serde(default = "default_chip_panic")]
     pub chip_panic_c: f32,
+    /// **Board→chip die approximation offset (°C). DEFAULT 0.0 = OFF.**
+    ///
+    /// T1/T3 (competitor-diff 2026-11-01): every runtime path today feeds the
+    /// supervisor `chip_temps_c = []` (no platform exposes a live per-chip
+    /// die readback yet — the BM1368 Synopsys decoder in
+    /// `dcentrald-api-types::bm1368_temperature` stays `NotProven`/unwired),
+    /// so the `chip_hot_c`/`chip_panic_c` tiers are data-starved. This knob
+    /// is the explicit board→chip ESTIMATE input: when > 0 and a board
+    /// carries no measured chip sensors, the supervisor estimates
+    /// `chip_die ≈ board_pcb_max + offset` and feeds that estimate into the
+    /// chip-tier classification only. VNish's per-model census is +15 °C on
+    /// 63 models / +10 on 5 / +5 on 3 / 0 on 6 (`vnish_thermal.rs`);
+    /// Braiins carries `approx_chip_temperature_offset_celsius`. With our
+    /// RE-005 tier spacing (board panic 70 vs chip tiers 93/100) a
+    /// census-range offset cannot fire the chip tiers ahead of the board
+    /// tiers — the estimate only arms the chip tier for deliberately larger
+    /// offsets or raised board panics; it never disables the board tiers.
+    ///
+    /// **Only-tightens contract:** the estimate is `board + offset ≥ board`
+    /// and the chip tiers can only ADD actions (fans-max / step-down /
+    /// power-off) on top of the unchanged board classification. The estimate
+    /// NEVER counts toward `valid_chip` (the `min_chip_per_board`
+    /// sensor-failure guard and the diagnostic imbalance spread stay
+    /// measured-sensors-only), never affects the PCB reliability filter, and
+    /// can only make overtemp recovery HARDER, never easier. 0.0 keeps the
+    /// tick byte-identical to the pre-T1 tree.
+    #[serde(default = "default_chip_temp_offset_estimate_c")]
+    pub chip_temp_offset_estimate_c: f32,
 
     /// ATM cool hysteresis on board (°C). RE-005 default 5.0 (step-up when
     /// board < hot - 5).
@@ -396,6 +443,39 @@ pub struct ThermalSupervisorConfig {
     #[serde(default = "default_hydro_panic")]
     pub hydro_inlet_panic_c: f32,
 
+    /// **Hydro warm-derate band (°C). ADVISORY rung BEFORE the panic cut**
+    /// ( / R1 §3.1). When `hydro_configured` and the inlet is
+    /// at/above this value (but below `hydro_inlet_panic_c`), the supervisor
+    /// emits `RequestProfileStepDown { ThermalReason::HydroWarm }` — power
+    /// derates before the coolant reaches the panic cut. Default 45.0 °C
+    /// (< the 50.0 °C panic); clamped to `panic - 0.5` at the point of use
+    /// so the advisory always precedes the cut even under a misconfigured
+    /// derate ≥ panic. Direction corroborated by the stock hydro
+    /// derate→sleep→stop ladder (oracle-class); the constant is ours (C2-F2).
+    #[serde(default = "default_hydro_inlet_derate")]
+    pub hydro_inlet_derate_c: f32,
+    /// **Hydro soft differential derate margin (°C).** The differential
+    /// guard's advisory rung: while the inlet is warmer than
+    /// `outlet - hydro_flow_derate_margin_c` (but still meaningfully colder
+    /// than the hard `hydro_flow_loss_margin_c` boundary), the supervisor
+    /// emits `RequestProfileStepDown { HydroWarm }` — a derate while flow is
+    /// DEGRADING but not yet lost. The hard reversal cut stays at
+    /// `hydro_flow_loss_margin_c` (default 1.0 °C) and returns early as
+    /// before. Default 3.0 °C (> the 1.0 °C hard margin); clamped to
+    /// `>= hydro_flow_loss_margin_c` at the point of use so the soft rung
+    /// is never narrower than the hard cut.
+    #[serde(default = "default_hydro_flow_derate_margin")]
+    pub hydro_flow_derate_margin_c: f32,
+    /// **Hydro feed staleness watchdog (ticks).** While `hydro_configured`,
+    /// an inlet or outlet acquisition stamp that does not advance for
+    /// MORE than this many consecutive ticks is treated as a frozen feed
+    /// → MISSING → the existing fail-closed path (`HydroFlowLoss` cut).
+    /// Closes the "present but frozen sensor" hole (R1 §3.3). Default 3.
+    /// Also applies to repeated inlet Celsius values. Poll timestamps alone
+    /// cannot distinguish a steady inlet from a stuck sensor.
+    #[serde(default = "default_hydro_feed_stale_ticks")]
+    pub hydro_feed_stale_ticks: u32,
+
     /// Per-board reboot budget for overtemp recovery. RE-005 default 5.
     #[serde(default = "default_max_reboot")]
     pub max_reboot: u32,
@@ -417,6 +497,7 @@ impl Default for ThermalSupervisorConfig {
             board_panic_c: default_board_panic(),
             chip_hot_c: default_chip_hot(),
             chip_panic_c: default_chip_panic(),
+            chip_temp_offset_estimate_c: default_chip_temp_offset_estimate_c(),
             atm_temp_window_c: default_atm_temp_window(),
             atm_chip_temp_window_c: default_atm_chip_temp_window(),
             atm_startup_grace_secs: default_atm_startup_secs(),
@@ -433,6 +514,9 @@ impl Default for ThermalSupervisorConfig {
             hydro_flow_loss_margin_c: default_hydro_flow_loss_margin(),
             hydro_inlet_startup_min_c: default_hydro_startup_min(),
             hydro_inlet_panic_c: default_hydro_panic(),
+            hydro_inlet_derate_c: default_hydro_inlet_derate(),
+            hydro_flow_derate_margin_c: default_hydro_flow_derate_margin(),
+            hydro_feed_stale_ticks: default_hydro_feed_stale_ticks(),
             max_reboot: default_max_reboot(),
             overtemp_auto_recovery: default_overtemp_recovery(),
         }
@@ -446,13 +530,70 @@ fn default_board_hot() -> f32 {
     65.0
 }
 fn default_board_panic() -> f32 {
-    70.0
+    BOARD_PANIC_CUT_AUTHORITY_C
+}
+
+/// **X1 SSOT (competitor-diff 2026-11-01, follow-up 3): the board
+/// temperature (°C) at which hash power is actually CUT.**
+///
+/// Pre-X1, three layers carried three different "panic" numbers (profile
+/// default 75, this supervisor 70, shipped tomls 80) and only one of them
+/// cut power — the operator-facing `dangerous_temp_c` knob sat ABOVE the
+/// cutting threshold and was unreachable on every supervisor-enabled unit.
+/// The collapse: **this constant is the single cutting authority's default**.
+/// Every code default that names a board panic binds to it BY CONSTRUCTION:
+/// - `default_board_panic()` (this crate's `[thermal.supervisor]` default);
+/// - `ThermalProfile::default()/home_quiet().dangerous_temp_c`
+///   (`crate::profiles`);
+/// - `dcentrald::config::default_dangerous_temp()` (the daemon's
+///   `[thermal] dangerous_temp_c` omitted-key default).
+///
+/// `dangerous_temp_c` is NOT a dead knob, but it is an *upper bound* on
+/// supervisor-enabled units: the effective cut is
+/// [`effective_board_panic_c`] = `min(dangerous_temp_c, board_panic_c)`. See
+/// that function for the per-platform trace of which layer wins.
+pub const BOARD_PANIC_CUT_AUTHORITY_C: f32 = 70.0;
+
+/// **X1: the effective board cutting threshold (°C), given the operator's
+/// `dangerous_temp_c` knob and the supervisor's armed state.**
+///
+/// Config-plumbing trace (which layer wins per platform):
+/// - **Supervisor armed** (every registered board target — the daemon arms
+///   it when `[thermal.supervisor].enabled` AND
+///   `supervisor_default_enabled(platform)`): both the supervisor
+///   (`RequestBoardPowerOff { BoardPanic }` at `board_panic_c`) and the
+///   controller (`EmergencyShutdown` at `dangerous_temp_c`) tick each
+///   interval and `crate::controller::reconcile_with_supervisor` takes the
+///   strongest response, so the unit cuts at
+///   `min(dangerous_temp_c, board_panic_c)`. An operator value ABOVE the
+///   panic never cuts there (X1's dead-knob trap); a value BELOW tightens
+///   (the controller cuts first) and is honored.
+/// - **Supervisor not armed** (unknown/unregistered platform, or explicit
+///   `[thermal.supervisor].enabled = false`): `dangerous_temp_c` IS the
+///   cutting threshold — the controller's fail-closed `EmergencyShutdown`
+///   (residential ceiling 90 °C enforced in `ThermalController::new`).
+///
+/// Pure function so the cross-layer contract is named and testable; the
+/// daemon-side reconciliation it describes is
+/// `reconcile_with_supervisor` + the supervisor tick in the thermal loop.
+pub fn effective_board_panic_c(dangerous_temp_c: u8, supervisor_armed: bool, board_panic_c: f32) -> f32 {
+    let knob = f32::from(dangerous_temp_c);
+    if supervisor_armed {
+        knob.min(board_panic_c)
+    } else {
+        knob
+    }
 }
 fn default_chip_hot() -> f32 {
     93.0
 }
 fn default_chip_panic() -> f32 {
     100.0
+}
+/// Board→chip die estimate offset (°C). 0.0 = OFF (byte-identical tick).
+/// See [`ThermalSupervisorConfig::chip_temp_offset_estimate_c`].
+fn default_chip_temp_offset_estimate_c() -> f32 {
+    0.0
 }
 fn default_atm_temp_window() -> f32 {
     5.0
@@ -513,6 +654,22 @@ fn default_hydro_startup_min() -> f32 {
 fn default_hydro_panic() -> f32 {
     50.0
 }
+/// ADVISORY hydro warm-derate band (°C): 45.0 sits below the 50.0 °C panic
+/// cut so power derates before the coolant panics. DCENT-authored constant
+/// (C2-F2: the stock hydro ladder corroborates the DIRECTION only).
+fn default_hydro_inlet_derate() -> f32 {
+    45.0
+}
+/// Soft differential derate margin (°C): wider than the 1.0 °C hard
+/// flow-loss cut so the advisory rung fires while flow is degrading but not
+/// yet lost.
+fn default_hydro_flow_derate_margin() -> f32 {
+    3.0
+}
+/// Hydro feed staleness watchdog (ticks of bit-identical inlet readings).
+fn default_hydro_feed_stale_ticks() -> u32 {
+    3
+}
 fn default_max_reboot() -> u32 {
     5
 }
@@ -539,6 +696,8 @@ pub enum SupervisorPlatform {
     Am3Aml,
     /// am3 — BeagleBone Black S19j Pro (BM1362).
     Am3Bb,
+    /// cv1835 — Sophgo CV1835 kernel-ABI serial lane.
+    Cv1835,
     /// Anything not yet classified.
     Unknown,
 }
@@ -555,6 +714,7 @@ impl From<dcentrald_common::board_desc::SupervisorClass> for SupervisorPlatform 
             SupervisorClass::Am2Zynq => Self::Am2Zynq,
             SupervisorClass::Am3Aml => Self::Am3Aml,
             SupervisorClass::Am3Bb => Self::Am3Bb,
+            SupervisorClass::Cv1835 => Self::Cv1835,
             SupervisorClass::Unclassified => Self::Unknown,
         }
     }
@@ -624,15 +784,243 @@ struct BoardState {
 pub struct ThermalSupervisor {
     config: ThermalSupervisorConfig,
     boards: HashMap<u8, BoardState>,
-    /// Total seconds since the supervisor was constructed (drives ATM
-    /// startup grace).
-    uptime_secs: u32,
-    /// Seconds since the most recent profile step (drives ATM post-ramp
-    /// grace).
-    secs_since_last_step: u32,
+    /// Elapsed time since construction (drives ATM startup grace).
+    uptime: Duration,
+    /// Elapsed time since the most recent profile step (drives ATM post-ramp grace).
+    time_since_last_step: Duration,
     /// Same fail-closed arming as [`crate::controller::ThermalController`].
     immersion_active: bool,
     immersion_temp_offset_c: u8,
+    /// Last source acquisition stamps for both water channels; progression
+    /// is independent of temperature quantization and controller invocation.
+    hydro_last_observed_at: Option<(u64, u64)>,
+    hydro_unchanged_ticks: [u32; 2],
+    hydro_last_inlet_c: Option<f32>,
+    hydro_unchanged_inlet_ticks: u32,
+    hydro_flow_owner: Option<crate::hydro_owner::S19HydroFlowBinding>,
+    /// ePIC v1.28.4 PSU thermal pre-start gate (<65°C for 10s) and perpetual
+    /// >=100°C target derate state.
+    psu_thermal: PsuThermalProtection,
+}
+
+/// ePIC v1.28.4 PSU pre-start thermal gate ceiling (°C).
+pub const PSU_PRESTART_MAX_TEMP_C: f32 = 65.0;
+/// ePIC v1.28.4 continuous pre-start hold below `PSU_PRESTART_MAX_TEMP_C` (s).
+pub const PSU_PRESTART_HOLD_SECS: u32 = 10;
+/// ePIC v1.28.4 PSU overtemperature threshold that latches perpetual target derate (°C).
+pub const PSU_PERPETUAL_DERATE_TRIGGER_C: f32 = 100.0;
+/// Default perpetual target derate percentage after PSU reaches `>= 100°C`.
+pub const PSU_PERPETUAL_DERATE_DEFAULT_PCT: u8 = 15;
+
+/// Outcome of evaluating PSU temperature telemetry against ePIC v1.28.4
+/// thermal protection rules.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PsuThermalDecision {
+    /// No PSU temperature sensor telemetry is present on this unit.
+    TelemetryAbsent,
+    /// PSU telemetry is present; pre-start mining must wait until PSU stays
+    /// `< 65°C` continuously for 10 seconds.
+    PreStartWaiting {
+        psu_temp_c: f32,
+        cool_hold_secs: u32,
+        required_secs: u32,
+    },
+    /// PSU passed the 10s `< 65°C` pre-start gate and has no perpetual derate latched.
+    Ready,
+    /// PSU reached `>= 100°C` (or telemetry faulted); perpetual target derate is
+    /// retained even after cooling until explicit operator reset.
+    PerpetualDerate {
+        reduction_pct: u8,
+        peak_temp_c: f32,
+    },
+}
+
+/// Tracks ePIC v1.28.4 PSU pre-start `<65°C` (10s) gating and `>=100°C`
+/// perpetual target derate latching.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsuThermalProtection {
+    cool_hold_secs: u32,
+    prestart_passed: bool,
+    perpetual_derate_active: bool,
+    perpetual_derate_pct: u8,
+    peak_psu_temp_c: f32,
+}
+
+impl Default for PsuThermalProtection {
+    fn default() -> Self {
+        Self {
+            cool_hold_secs: 0,
+            prestart_passed: false,
+            perpetual_derate_active: false,
+            perpetual_derate_pct: PSU_PERPETUAL_DERATE_DEFAULT_PCT,
+            peak_psu_temp_c: 0.0,
+        }
+    }
+}
+
+impl PsuThermalProtection {
+    pub fn observe(&mut self, psu_temp_c: Option<f32>, elapsed_secs: u32) -> PsuThermalDecision {
+        let Some(temp_c) = psu_temp_c else {
+            if self.perpetual_derate_active {
+                return PsuThermalDecision::PerpetualDerate {
+                    reduction_pct: self.perpetual_derate_pct,
+                    peak_temp_c: self.peak_psu_temp_c,
+                };
+            }
+            return PsuThermalDecision::TelemetryAbsent;
+        };
+
+        if !temp_c.is_finite() {
+            self.cool_hold_secs = 0;
+            self.perpetual_derate_active = true;
+            return PsuThermalDecision::PerpetualDerate {
+                reduction_pct: self.perpetual_derate_pct,
+                peak_temp_c: self.peak_psu_temp_c,
+            };
+        }
+
+        if temp_c > self.peak_psu_temp_c {
+            self.peak_psu_temp_c = temp_c;
+        }
+
+        if temp_c >= PSU_PERPETUAL_DERATE_TRIGGER_C {
+            self.perpetual_derate_active = true;
+        }
+
+        if !self.prestart_passed {
+            if temp_c < PSU_PRESTART_MAX_TEMP_C {
+                self.cool_hold_secs = self.cool_hold_secs.saturating_add(elapsed_secs);
+                if self.cool_hold_secs >= PSU_PRESTART_HOLD_SECS {
+                    self.prestart_passed = true;
+                }
+            } else {
+                self.cool_hold_secs = 0;
+            }
+        }
+
+        if self.perpetual_derate_active {
+            return PsuThermalDecision::PerpetualDerate {
+                reduction_pct: self.perpetual_derate_pct,
+                peak_temp_c: self.peak_psu_temp_c,
+            };
+        }
+
+        if !self.prestart_passed {
+            return PsuThermalDecision::PreStartWaiting {
+                psu_temp_c: temp_c,
+                cool_hold_secs: self.cool_hold_secs,
+                required_secs: PSU_PRESTART_HOLD_SECS,
+            };
+        }
+
+        PsuThermalDecision::Ready
+    }
+
+    pub const fn prestart_passed(&self) -> bool {
+        self.prestart_passed
+    }
+
+    pub const fn perpetual_derate_active(&self) -> bool {
+        self.perpetual_derate_active
+    }
+
+    pub const fn peak_psu_temp_c(&self) -> f32 {
+        self.peak_psu_temp_c
+    }
+
+    /// Explicitly clear a latched PSU `>=100°C` perpetual target derate after
+    /// operator inspection/acknowledgement.
+    pub fn operator_reset_perpetual_derate(&mut self) {
+        self.perpetual_derate_active = false;
+    }
+}
+
+/// One frequency step in a normal graceful shutdown ramp-down sequence.
+/// Never used to delay an emergency safety power-cut (emergency cuts remain
+/// immediate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownRampStep {
+    pub target_freq_mhz: u16,
+    pub dwell_ms: u64,
+}
+
+/// Compute a monotonic gradual clock ramp-down schedule for normal graceful
+/// shutdown (ePIC v1.28.4 parity). Returns an empty schedule if already at or
+/// below `floor_freq_mhz`.
+pub fn gradual_clock_ramp_down_plan(
+    current_freq_mhz: u16,
+    floor_freq_mhz: u16,
+    step_mhz: u16,
+    step_dwell_ms: u64,
+) -> Vec<ShutdownRampStep> {
+    let step = step_mhz.max(1);
+    if current_freq_mhz <= floor_freq_mhz {
+        return Vec::new();
+    }
+    let mut plan = Vec::new();
+    let mut freq = current_freq_mhz;
+    while freq > floor_freq_mhz {
+        let next = freq.saturating_sub(step).max(floor_freq_mhz);
+        plan.push(ShutdownRampStep {
+            target_freq_mhz: next,
+            dwell_ms: step_dwell_ms,
+        });
+        freq = next;
+    }
+    plan
+}
+
+/// Execute a gradual clock ramp-down hook on normal shutdown, invoking
+/// `apply_step` for each descending step. Stops immediately on error.
+pub fn execute_gradual_clock_ramp_down<E>(
+    current_freq_mhz: u16,
+    floor_freq_mhz: u16,
+    step_mhz: u16,
+    step_dwell_ms: u64,
+    mut apply_step: impl FnMut(ShutdownRampStep) -> Result<(), E>,
+) -> Result<usize, E> {
+    let plan = gradual_clock_ramp_down_plan(
+        current_freq_mhz,
+        floor_freq_mhz,
+        step_mhz,
+        step_dwell_ms,
+    );
+    let mut applied = 0usize;
+    for step in plan {
+        apply_step(step)?;
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+/// True for chip families (such as BM1368 on S21) where loss of die-temperature
+/// telemetry mandates an immediate mining halt rather than continuing blind.
+pub fn chip_family_requires_die_temp_telemetry(chip_family: &str) -> bool {
+    let normalized = chip_family.trim().to_ascii_lowercase();
+    normalized.contains("bm1368") || normalized.contains("s21")
+}
+
+/// ePIC v1.28.4 BM1368/die-temp loss immediate mining halt guard.
+/// When a powered chain belongs to a die-temp-mandatory chip family and has
+/// zero finite die-temperature readings, returns an immediate
+/// `RequestEmergencyShutdown { reason: ThermalReason::SensorFailure }`.
+pub fn check_mandatory_die_temp_loss(
+    chip_family: &str,
+    _chain_id: u8,
+    chip_temps_c: &[f32],
+    powered_on: bool,
+) -> Option<SupervisorAction> {
+    if !powered_on || !chip_family_requires_die_temp_telemetry(chip_family) {
+        return None;
+    }
+    let has_finite_die = chip_temps_c.iter().any(|t| t.is_finite());
+    if !has_finite_die {
+        Some(SupervisorAction::RequestEmergencyShutdown {
+            reason: ThermalReason::SensorFailure,
+        })
+    } else {
+        None
+    }
 }
 
 /// Offset + 90 °C-clamped supervisor thresholds (immersion bar).
@@ -645,17 +1033,56 @@ pub struct SupervisorThresholds {
     pub chip_panic_c: f32,
 }
 
+/// Inlet temperature thresholds owned by the Hydro supervisor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SupervisorInletThresholds {
+    pub startup_c: f32,
+    pub derate_c: f32,
+    pub panic_c: f32,
+}
+
 impl ThermalSupervisor {
     /// Construct a supervisor with documented spec defaults.
     pub fn new(config: ThermalSupervisorConfig) -> Self {
         Self {
             config,
             boards: HashMap::new(),
-            uptime_secs: 0,
-            secs_since_last_step: u32::MAX, // start fully cooled-down
+            uptime: Duration::ZERO,
+            time_since_last_step: Duration::MAX, // start fully cooled-down
             immersion_active: false,
             immersion_temp_offset_c: 0,
+            hydro_last_observed_at: None,
+            hydro_unchanged_ticks: [0; 2],
+            hydro_last_inlet_c: None,
+            hydro_unchanged_inlet_ticks: 0,
+            hydro_flow_owner: None,
+            psu_thermal: PsuThermalProtection::default(),
         }
+    }
+
+    /// Observe PSU temperature telemetry for the 10s `<65°C` pre-start gate
+    /// and `>=100°C` perpetual target derate latch.
+    pub fn observe_psu_temperature(
+        &mut self,
+        psu_temp_c: Option<f32>,
+        elapsed_secs: u32,
+    ) -> PsuThermalDecision {
+        self.psu_thermal.observe(psu_temp_c, elapsed_secs)
+    }
+
+    pub fn psu_thermal_protection(&self) -> &PsuThermalProtection {
+        &self.psu_thermal
+    }
+
+    /// Operator-initiated reset of a latched PSU `>=100°C` perpetual derate.
+    pub fn reset_psu_perpetual_derate(&mut self) {
+        self.psu_thermal.operator_reset_perpetual_derate();
+    }
+
+    /// Compose the existing exact S19 Hydro fused-flow custodian. This
+    /// binding is issued by the retained owner, never a TOML policy flag.
+    pub fn bind_hydro_flow_owner(&mut self, binding: crate::hydro_owner::S19HydroFlowBinding) {
+        self.hydro_flow_owner = Some(binding);
     }
 
     /// Arm immersion the same way the PID controller does. Default-off:
@@ -709,6 +1136,21 @@ impl ThermalSupervisor {
         self.config.enabled
     }
 
+    fn hydro_inlet_derate_threshold(&self) -> f32 {
+        self.config
+            .hydro_inlet_derate_c
+            .min(self.config.hydro_inlet_panic_c - 0.5)
+    }
+
+    /// Report the same startup, derate and panic thresholds used by the Hydro policy.
+    pub fn hydro_inlet_thresholds(&self) -> Option<SupervisorInletThresholds> {
+        (self.config.enabled && self.config.hydro_configured).then(|| SupervisorInletThresholds {
+            startup_c: self.config.hydro_inlet_startup_min_c,
+            derate_c: self.hydro_inlet_derate_threshold(),
+            panic_c: self.config.hydro_inlet_panic_c,
+        })
+    }
+
     /// Public read-only snapshot for `/api/thermal/supervisor`.
     pub fn snapshot(&self) -> SupervisorSnapshot {
         // DIAGNOSTIC: worst inter-chip spread across all boards this snapshot.
@@ -721,8 +1163,8 @@ impl ThermalSupervisor {
             .fold(None::<f32>, |acc, s| Some(acc.map_or(s, |m: f32| m.max(s))));
         SupervisorSnapshot {
             enabled: self.config.enabled,
-            uptime_secs: self.uptime_secs,
-            secs_since_last_step: self.secs_since_last_step,
+            uptime_secs: self.uptime.as_secs().min(u64::from(u32::MAX)) as u32,
+            secs_since_last_step: self.time_since_last_step.as_secs().min(u64::from(u32::MAX)) as u32,
             board_states: self
                 .boards
                 .iter()
@@ -739,6 +1181,7 @@ impl ThermalSupervisor {
             chip_imbalance_threshold_c: self.config.chip_imbalance_threshold_c,
             worst_chip_imbalance_c,
             hydro_configured: self.config.hydro_configured,
+            hydro: None,
         }
     }
 
@@ -746,14 +1189,31 @@ impl ThermalSupervisor {
     /// (`RequestEmergencyShutdown` first; per-board panic next; ATM/fans
     /// last). Empty when dormant.
     pub fn tick(&mut self, sample: &ThermalTick) -> Vec<SupervisorAction> {
+        self.tick_with_elapsed(sample, Duration::from_secs(sample.tick_elapsed_secs.into()), false)
+    }
+
+    /// Use the daemon's sustained-blindness guards when every PCB sample is absent.
+    /// Unavailable samples cannot justify lower cooling, a power increase or
+    /// recovery. Measured chip temperatures and other safety checks still run.
+    pub fn tick_with_deferred_missing_pcb(&mut self, sample: &ThermalTick) -> Vec<SupervisorAction> {
+        self.tick_with_elapsed(sample, Duration::from_secs(sample.tick_elapsed_secs.into()), true)
+    }
+
+    /// Advance ATM clocks using measured monotonic time between samples.
+    pub fn tick_with_elapsed(
+        &mut self,
+        sample: &ThermalTick,
+        elapsed: Duration,
+        defer_if_all_pcb_absent: bool,
+    ) -> Vec<SupervisorAction> {
         if !self.is_enabled() {
             return Vec::new();
         }
 
-        self.uptime_secs = self.uptime_secs.saturating_add(sample.tick_elapsed_secs);
-        self.secs_since_last_step = self
-            .secs_since_last_step
-            .saturating_add(sample.tick_elapsed_secs);
+        self.uptime = self.uptime.saturating_add(elapsed);
+        self.time_since_last_step = self.time_since_last_step.saturating_add(elapsed);
+        let defer_missing_pcb = defer_if_all_pcb_absent
+            && sample.board_sensors.iter().all(|board| board.pcb_temps_c.is_empty());
 
         let mut actions: Vec<SupervisorAction> = Vec::new();
 
@@ -804,6 +1264,67 @@ impl ThermalSupervisor {
         //       inlet >= outlet - margin means flow stalled/reversed and
         //       stagnant hot coolant is sitting on the cold side.
         if self.config.hydro_configured {
+            // Source observation progress, on BOTH water channels. Celsius
+            // equality cannot diagnose a stopped acquisition: the held
+            // hydro factory polls store integer sensor bytes. Source age
+            // and future stamps are checked by the retained cooling owner
+            // before it publishes this tuple and the corresponding values.
+            let Some(stamps) = sample.hydro_observed_at else {
+                actions.push(SupervisorAction::RequestEmergencyShutdown {
+                    reason: ThermalReason::HydroFlowLoss,
+                });
+                return actions;
+            };
+            if let Some(previous) = self.hydro_last_observed_at {
+                for (index, (current, old)) in [(stamps.0, previous.0), (stamps.1, previous.1)]
+                    .into_iter().enumerate()
+                {
+                    if current < old {
+                        actions.push(SupervisorAction::RequestEmergencyShutdown {
+                            reason: ThermalReason::HydroFlowLoss,
+                        });
+                        return actions;
+                    }
+                    self.hydro_unchanged_ticks[index] = if current == old {
+                        self.hydro_unchanged_ticks[index].saturating_add(1)
+                    } else { 0 };
+                    if self.hydro_unchanged_ticks[index] > self.config.hydro_feed_stale_ticks {
+                        actions.push(SupervisorAction::RequestEmergencyShutdown {
+                            reason: ThermalReason::HydroFlowLoss,
+                        });
+                        return actions;
+                    }
+                }
+            }
+            self.hydro_last_observed_at = Some(stamps);
+            if sample.hydro_inlet_c.is_some() && sample.hydro_inlet_c == self.hydro_last_inlet_c {
+                self.hydro_unchanged_inlet_ticks = self.hydro_unchanged_inlet_ticks.saturating_add(1);
+                if self.hydro_unchanged_inlet_ticks > self.config.hydro_feed_stale_ticks {
+                    actions.push(SupervisorAction::RequestEmergencyShutdown {
+                        reason: ThermalReason::HydroFlowLoss,
+                    });
+                    return actions;
+                }
+            } else {
+                self.hydro_last_inlet_c = sample.hydro_inlet_c;
+                self.hydro_unchanged_inlet_ticks = 0;
+            }
+            let retained_s19_flow = match (&self.hydro_flow_owner, &sample.hydro_owner_flow) {
+                (None, None) => false, // Existing unowned-family differential law.
+                (Some(binding), Some((observation, now)))
+                    if sample.hydro_inlet_c.zip(sample.hydro_outlet_c)
+                        .is_some_and(|(inlet, outlet)| binding.validates(
+                            observation, *now, inlet, outlet, stamps)) => true,
+                _ => {
+                    // A missing/replayed/foreign proof cannot silently fall
+                    // back after an owner was explicitly bound. The owner
+                    // remains the flow authority, including fuse expiry.
+                    actions.push(SupervisorAction::RequestEmergencyShutdown {
+                        reason: ThermalReason::HydroFlowLoss,
+                    });
+                    return actions;
+                }
+            };
             if let Some(outlet) = sample.hydro_outlet_c {
                 if !outlet.is_finite() {
                     actions.push(SupervisorAction::RequestEmergencyShutdown {
@@ -825,9 +1346,9 @@ impl ThermalSupervisor {
                     });
                     return actions;
                 }
-                (Some(inlet), Some(outlet)) => {
+                (Some(inlet), Some(outlet)) if !retained_s19_flow => {
                     // (b) Inlet no longer meaningfully colder than outlet →
-                    //     flow loss / reversal.
+                    //     flow loss / reversal (hard cut, unchanged).
                     if inlet >= outlet - self.config.hydro_flow_loss_margin_c {
                         tracing::warn!(
                             inlet_c = inlet,
@@ -842,12 +1363,53 @@ impl ThermalSupervisor {
                         });
                         return actions;
                     }
+                    // (b') SOFT differential derate rung ( / R1 §3.2):
+                    //      inlet inside the wider `hydro_flow_derate_margin_c`
+                    //      band (but still colder than the hard boundary) —
+                    //      flow is DEGRADING, not yet lost. ADVISORY ONLY:
+                    //      a `HydroWarm` profile step-down, never a cut. The
+                    //      hard reversal cut above stays at the 1.0 °C
+                    //      margin and still returns early.
+                    let soft_margin = self
+                        .config
+                        .hydro_flow_derate_margin_c
+                        .max(self.config.hydro_flow_loss_margin_c);
+                    if inlet >= outlet - soft_margin {
+                        actions.push(SupervisorAction::RequestProfileStepDown {
+                            reason: ThermalReason::HydroWarm,
+                        });
+                    }
                 }
+                // The exact S19/Gen1 owner's unchanged fused law and
+                // 100-second fuse have already evaluated this same sample.
+                // Reapplying an incompatible lower differential here would
+                // reject healthy equal-temperature startup indefinitely.
+                (Some(_), Some(_)) => {}
                 // inlet present but NO outlet sensor: the reversal proxy needs
                 // both. The inlet panic / startup-cold checks above still guard
                 // the absolute inlet temperature; we can't infer direction
                 // without an outlet, so we don't fabricate a flow verdict here.
                 (Some(_), None) => {}
+            }
+
+            // (c) Warm-derate band ( / R1 §3.1): inlet at/above
+            //     `hydro_inlet_derate_c` (default 45 °C) but below the
+            //     panic cut — ADVISORY `HydroWarm` profile step-down so
+            //     power derates BEFORE the coolant reaches the panic cut.
+            //     Only reached when no harder verdict already returned.
+            //     Clamped to `panic - 0.5` so the advisory always precedes
+            //     the cut even under a misconfigured derate ≥ panic.
+            if let Some(inlet) = sample.hydro_inlet_c {
+                let derate_band = self.hydro_inlet_derate_threshold();
+                if inlet >= derate_band
+                    && !actions
+                        .iter()
+                        .any(|a| matches!(a, SupervisorAction::RequestProfileStepDown { reason: ThermalReason::HydroWarm }))
+                {
+                    actions.push(SupervisorAction::RequestProfileStepDown {
+                        reason: ThermalReason::HydroWarm,
+                    });
+                }
             }
         }
 
@@ -959,7 +1521,12 @@ impl ThermalSupervisor {
             // controller constructor), so a config min_per_board=0 would make this
             // guard (len < 0) never fire → board_max folds over an empty valid_pcb to
             // f32::MIN → ice-cold fail-open. At least one valid sensor is required.
-            if (valid_pcb.len() as u8) < self.config.min_per_board.max(1) {
+            let pending_pcb = defer_missing_pcb
+                && board.pcb_temps_c.is_empty()
+                && self.config.min_per_board <= 1;
+            if pending_pcb {
+                max_board_was_cool = false;
+            } else if (valid_pcb.len() as u8) < self.config.min_per_board.max(1) {
                 if board.powered_on {
                     bs.ever_thermal_off = true;
                     actions.push(SupervisorAction::RequestBoardPowerOff {
@@ -1008,6 +1575,23 @@ impl ThermalSupervisor {
                 valid_chip.iter().cloned().fold(f32::MIN, f32::max)
             };
 
+            // T1/T3 board→chip ESTIMATE (config-gated; default offset 0.0 =
+            // off ⇒ both sources stay f32::MIN and the tick is byte-identical
+            // to the pre-T1 tree). When enabled and a board carries no
+            // measured chip sensors, chip-die is estimated from THIS board's
+            // own PCB max: the filtered max feeds the hot tier (so a
+            // reliability-dropped "liar" cannot drag the estimate), the raw
+            // finite max feeds the panic tier (F-thermal-1 convention: a
+            // dropped sensor's panic reading must not blind the cut). The
+            // estimate is classified-only: it never joins `valid_chip`, so
+            // the `min_chip_per_board` sensor-failure guard and the
+            // diagnostic imbalance spread stay measured-sensors-only.
+            let chip_estimate_offset_c = if pending_pcb {
+                0.0
+            } else {
+                self.config.chip_temp_offset_estimate_c
+            };
+
             // F-thermal-1: the reliability filter (dropped "liar" sensors) must NOT
             // blind the PANIC tier. A sensor dropped because it strays past the
             // ±bad_average_threshold band (which normal per-chip die spreads do —
@@ -1031,6 +1615,16 @@ impl ThermalSupervisor {
                 .copied()
                 .filter(|t| t.is_finite())
                 .fold(f32::MIN, f32::max);
+            let estimated_chip_hot_source = if chip_estimate_offset_c > 0.0 {
+                board_max + chip_estimate_offset_c
+            } else {
+                f32::MIN
+            };
+            let estimated_chip_panic_source = if chip_estimate_offset_c > 0.0 {
+                raw_finite_pcb_max + chip_estimate_offset_c
+            } else {
+                f32::MIN
+            };
 
             // Inter-chip temperature imbalance — DIAGNOSTIC / TELEMETRY ONLY.
             //
@@ -1085,8 +1679,22 @@ impl ThermalSupervisor {
                 any_above_target = true;
                 continue;
             }
-            if raw_finite_chip_max >= th.chip_panic_c {
+            if raw_finite_chip_max >= th.chip_panic_c
+                || estimated_chip_panic_source >= th.chip_panic_c
+            {
                 if board.powered_on {
+                    if raw_finite_chip_max < th.chip_panic_c {
+                        tracing::warn!(
+                            chain_id,
+                            board_max = raw_finite_pcb_max,
+                            offset_c = chip_estimate_offset_c,
+                            estimated_chip_c = estimated_chip_panic_source,
+                            chip_panic_c = th.chip_panic_c,
+                            "CHIP PANIC fired on the BOARD-DERIVED ESTIMATE (board + offset), \
+                             not on measured per-chip sensors — estimate provenance is explicit \
+                             and the board tiers below remain in force unchanged"
+                        );
+                    }
                     bs.ever_thermal_off = true;
                     actions.push(SupervisorAction::RequestBoardPowerOff {
                         chain_id,
@@ -1100,8 +1708,11 @@ impl ThermalSupervisor {
             }
 
             // Hot — request fans toward home cap (NOT 100%) + ATM step
-            // down.
-            let hot = board_max >= th.board_hot_c || chip_max >= th.chip_hot_c;
+            // down. The board→chip estimate (T1/T3) can arm the ChipHot rung
+            // on its own when enabled; it never disarms the board rungs.
+            let hot = board_max >= th.board_hot_c
+                || chip_max >= th.chip_hot_c
+                || estimated_chip_hot_source >= th.chip_hot_c;
             if hot {
                 actions.push(SupervisorAction::RequestFansMax {
                     reason: if board_max >= th.board_hot_c {
@@ -1110,17 +1721,20 @@ impl ThermalSupervisor {
                         ThermalReason::ChipHot
                     },
                 });
-                if self.uptime_secs >= self.config.atm_startup_grace_secs
-                    && self.secs_since_last_step >= self.config.atm_post_ramp_grace_secs
+                if self.uptime >= Duration::from_secs(self.config.atm_startup_grace_secs.into())
+                    && self.time_since_last_step
+                        >= Duration::from_secs(self.config.atm_post_ramp_grace_secs.into())
                 {
                     actions.push(SupervisorAction::RequestProfileStepDown {
-                        reason: if chip_max >= th.chip_hot_c {
+                        reason: if chip_max >= th.chip_hot_c
+                            || estimated_chip_hot_source >= th.chip_hot_c
+                        {
                             ThermalReason::ChipHot
                         } else {
                             ThermalReason::BoardHot
                         },
                     });
-                    self.secs_since_last_step = 0;
+                    self.time_since_last_step = Duration::ZERO;
                 }
                 max_board_was_cool = false;
                 any_above_target = true;
@@ -1133,11 +1747,18 @@ impl ThermalSupervisor {
                 max_board_was_cool = false;
             }
 
-            // Recovery: powered-off board returning to cool band.
-            if !board.powered_on && bs.ever_thermal_off && self.config.overtemp_auto_recovery {
+            // Recovery: powered-off board returning to cool band. The
+            // board→chip estimate participates ONLY as an extra refusal
+            // condition (T1/T3 only-tightens: an estimate still inside the
+            // chip hot band with recovery hysteresis blocks recovery; when
+            // the offset is 0 the source is f32::MIN and this arm is
+            // byte-identical to the pre-T1 tree).
+            if !pending_pcb && !board.powered_on && bs.ever_thermal_off && self.config.overtemp_auto_recovery {
                 let cool_enough = board_max < th.board_hot_c - self.config.atm_temp_window_c
                     && (valid_chip.is_empty()
-                        || chip_max < th.chip_hot_c - self.config.atm_chip_temp_window_c);
+                        || chip_max < th.chip_hot_c - self.config.atm_chip_temp_window_c)
+                    && estimated_chip_hot_source
+                        < th.chip_hot_c - self.config.atm_chip_temp_window_c;
                 if cool_enough {
                     if bs.recovery_attempts < self.config.max_reboot {
                         bs.recovery_attempts += 1;
@@ -1161,11 +1782,12 @@ impl ThermalSupervisor {
                 actions.push(SupervisorAction::RequestFansCurve);
             } else if max_board_was_cool {
                 actions.push(SupervisorAction::RequestFansMin);
-                if self.uptime_secs >= self.config.atm_startup_grace_secs
-                    && self.secs_since_last_step >= self.config.atm_post_ramp_grace_secs
+                if self.uptime >= Duration::from_secs(self.config.atm_startup_grace_secs.into())
+                    && self.time_since_last_step
+                        >= Duration::from_secs(self.config.atm_post_ramp_grace_secs.into())
                 {
                     actions.push(SupervisorAction::RequestProfileStepUp);
-                    self.secs_since_last_step = 0;
+                    self.time_since_last_step = Duration::ZERO;
                 }
             }
         }
@@ -1220,18 +1842,18 @@ fn run_reliability_filter(
         return newly_dropped;
     }
 
-    // Peer reference = MEDIAN across non-dropped sensors (robust to a single
-    // drifting sensor; see the THERMAL-5 doc-comment above).
+    // Only finite, non-dropped sensors may define the peer reference.
+    // Otherwise [55.0, +Inf] would also mark the valid 55.0 sensor bad.
     let live_readings: Vec<f32> = readings
         .iter()
         .enumerate()
-        .filter(|(i, _)| !states.get(*i).map(|s| s.dropped).unwrap_or(false))
+        .filter(|(i, t)| {
+            t.is_finite() && !states.get(*i).map(|s| s.dropped).unwrap_or(false)
+        })
         .map(|(_, t)| *t)
         .collect();
-    if live_readings.len() < 2 {
-        // With <2 sensors there's no peer to disagree with.
-        return newly_dropped;
-    }
+    // A lone finite reading references itself. With none, every reading is
+    // already invalid or dropped; still accrue invalid-reading failures below.
     let peer_ref = median_f32(&live_readings);
 
     for (i, t) in readings.iter().enumerate() {
@@ -1260,12 +1882,11 @@ fn run_reliability_filter(
     newly_dropped
 }
 
-/// Median of a slice (robust center for the reliability filter). For an even
-/// count, returns the mean of the two middle elements. NaN-safe ordering
-/// (NaNs sort to one end and never become the chosen median unless every
-/// reading is NaN). Mirrors `dcentrald_api_types::sensor_outlier::median_f32`,
-/// kept local so `supervisor.rs` carries no cross-crate coupling for its
-/// safety-critical center.
+/// Median of finite values (robust center for the reliability filter).
+/// The caller must exclude non-finite readings before calling this helper.
+/// For an even count, returns the mean of the two middle elements; an empty
+/// slice returns 0.0. Kept local so `supervisor.rs` carries no cross-crate
+/// coupling for its safety-critical center.
 fn median_f32(values: &[f32]) -> f32 {
     if values.is_empty() {
         return 0.0;
@@ -1303,8 +1924,22 @@ pub struct SupervisorSnapshot {
     pub worst_chip_imbalance_c: Option<f32>,
     /// True iff hydro/water-cooling is configured on this unit (the hydro
     /// flow-loss / inlet-missing protective checks are active). False on a
-    /// normal air-cooled unit (checks inert).
+    /// normal air-cooled unit (checks inert). Once the hydro owner lane
+    /// constructs (wave-3 §4.1), the DAEMON derives this true on the
+    /// composed snapshot — admission, not the manual supervisor key, is
+    /// the live source (the manual key stays parsed for one release as
+    /// the escape hatch).
     pub hydro_configured: bool,
+    /// The hydro owner's published custody (§4.2: inlet/outlet/delta,
+    /// gate state, permit verdict, frozen-watchdog trips, per-chain
+    /// sensor verdicts). `None` = no hydro platform on this unit — an
+    /// ABSENT capability, never a false. The supervisor itself cannot
+    /// see the owner (it is a pure tick consumer); the daemon composes
+    /// the owner's snapshot here when the three-key admission
+    /// constructed one, so the field is live-tick-backed on hydro units
+    /// and simply absent on air units (no staleness contract change).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hydro: Option<crate::hydro_config::HydroSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1344,6 +1979,8 @@ mod tests {
             current_fan_pwm: pwm,
             hydro_inlet_c: None,
             hydro_outlet_c: None,
+            hydro_observed_at: Some((0, 0)),
+            hydro_owner_flow: None,
             tick_elapsed_secs: dt,
         }
     }
@@ -1355,6 +1992,88 @@ mod tests {
             chip_temps_c: chips,
             powered_on: true,
         }
+    }
+
+    #[test]
+    fn atm_grace_uses_fractional_and_delayed_sample_time() {
+        let mut supervisor = ThermalSupervisor::new(ThermalSupervisorConfig {
+            atm_startup_grace_secs: 3,
+            atm_post_ramp_grace_secs: 2,
+            ..cfg_enabled()
+        });
+        let sample = tick(vec![board(0, vec![40.0], vec![])], vec![2000; 4], 10, 0);
+        let mut steps_up = |elapsed_ms| {
+            supervisor.tick_with_elapsed(&sample, Duration::from_millis(elapsed_ms), false)
+                .contains(&SupervisorAction::RequestProfileStepUp)
+        };
+        assert!(!steps_up(500));
+        assert!(!steps_up(1500));
+        assert!(!steps_up(500));
+        assert!(steps_up(500));
+        assert!(!steps_up(1500));
+        assert!(steps_up(60_000));
+        assert_eq!(supervisor.snapshot().uptime_secs, 64);
+        assert_eq!(supervisor.snapshot().secs_since_last_step, 0);
+    }
+
+    #[test]
+    fn deferred_missing_pcb_blocks_cool_advice_and_preserves_hot_chip_cutoff() {
+        let config = ThermalSupervisorConfig {
+            atm_startup_grace_secs: 0,
+            atm_post_ramp_grace_secs: 0,
+            ..cfg_enabled()
+        };
+        let mut supervisor = ThermalSupervisor::new(config);
+        let mut sample = tick(
+            vec![board(7, vec![], vec![]), board(8, vec![40.0], vec![])],
+            vec![2000; 4],
+            10,
+            1,
+        );
+        assert!(supervisor.tick_with_deferred_missing_pcb(&sample).iter().any(|action| {
+            matches!(action, SupervisorAction::RequestBoardPowerOff {
+                chain_id: 7, reason: ThermalReason::SensorFailure, ..
+            })
+        }));
+
+        sample.board_sensors[1].pcb_temps_c.clear();
+        assert!(matches!(
+            supervisor.tick_with_deferred_missing_pcb(&sample).as_slice(),
+            [SupervisorAction::NoOp],
+        ));
+
+        sample.board_sensors[0].chip_temps_c.push(110.0);
+        assert!(supervisor.tick_with_deferred_missing_pcb(&sample).iter().any(|action| {
+            matches!(action, SupervisorAction::RequestBoardPowerOff {
+                chain_id: 7, reason: ThermalReason::ChipPanic, ..
+            })
+        }));
+    }
+
+    #[test]
+    fn deferred_missing_pcb_never_rearms_a_powered_off_board() {
+        let config = ThermalSupervisorConfig {
+            overtemp_auto_recovery: true,
+            ..cfg_enabled()
+        };
+        let mut supervisor = ThermalSupervisor::new(config);
+        let mut sample = tick(vec![board(7, vec![100.0], vec![])], vec![2000; 4], 10, 1);
+        assert!(supervisor.tick_with_deferred_missing_pcb(&sample).iter().any(|action| {
+            matches!(action, SupervisorAction::RequestBoardPowerOff {
+                chain_id: 7, reason: ThermalReason::BoardPanic, ..
+            })
+        }));
+
+        sample.board_sensors[0].powered_on = false;
+        sample.board_sensors[0].pcb_temps_c.clear();
+        assert!(matches!(
+            supervisor.tick_with_deferred_missing_pcb(&sample).as_slice(),
+            [SupervisorAction::NoOp],
+        ));
+        sample.board_sensors[0].pcb_temps_c.push(40.0);
+        assert!(supervisor.tick_with_deferred_missing_pcb(&sample).iter().any(|action| {
+            matches!(action, SupervisorAction::AttemptBoardRecovery { chain_id: 7, .. })
+        }));
     }
 
     // -- 1. Default-off contract --
@@ -1680,6 +2399,230 @@ mod tests {
         )));
     }
 
+    // ====================================================================
+    // T1 (competitor-diff 2026-11-01): the chip 93/100 °C tiers were
+    // implemented but data-starved — every production tick feeds
+    // `chip_temps_c: []`. The board→chip estimate input below is the
+    // gated, only-tightens stand-in until a real die readback (BM1368
+    // Synopsys reg 0xB0/0xB4, currently NotProven/unwired) is plumbed.
+    // ====================================================================
+
+    /// T1 pin, part 1 (the defect, honestly stated): with the DEFAULT
+    /// offset 0.0 a board-only tick — the shape every production path
+    /// constructs today — can NEVER arm the chip tiers, no matter how hot
+    /// the board reading is. The board tiers still fire; the chip rungs
+    /// stay data-starved until either measured chip sensors or the
+    /// estimate input arrive.
+    #[test]
+    fn t1_default_offset_zero_leaves_chip_tiers_data_starved() {
+        assert_eq!(
+            ThermalSupervisorConfig::default().chip_temp_offset_estimate_c,
+            0.0,
+            "the estimate input must ship OFF (0.0) — opt-in only"
+        );
+        let mut s = ThermalSupervisor::new(cfg_enabled());
+        let sample = tick(
+            vec![board(0, vec![95.0, 95.0], Vec::new())],
+            vec![1000],
+            30,
+            5,
+        );
+        let actions = s.tick(&sample);
+        // Board panic still fires (70 °C crossed): safety is NOT weakened.
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SupervisorAction::RequestBoardPowerOff {
+                reason: ThermalReason::BoardPanic,
+                ..
+            }
+        )));
+        // ...but no chip-tier action exists because no chip data exists.
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestBoardPowerOff {
+                    reason: ThermalReason::ChipPanic,
+                    ..
+                }
+            )),
+            "no chip data ⇒ no chip-tier verdict (the T1 defect, pinned)"
+        );
+    }
+
+    /// T1 pin, part 2 (the estimate arms the hot tier on the board-only
+    /// production shape): board 64 °C is below board_hot 65 and below
+    /// board_panic 70, so with the default offset nothing fires; with a
+    /// 30 °C offset the estimate 94 °C ≥ chip_hot 93 arms the ChipHot
+    /// rung — fans-max + step-down carry the ChipHot reason.
+    #[test]
+    fn t1_chip_estimate_arms_chip_hot_on_board_only_tick() {
+        let boards = vec![board(0, vec![64.0, 64.0], Vec::new())];
+        // Off (default): no chip-tier action at all.
+        let mut s_off = ThermalSupervisor::new(ThermalSupervisorConfig {
+            atm_startup_grace_secs: 0,
+            atm_post_ramp_grace_secs: 0,
+            ..cfg_enabled()
+        });
+        let off_actions = s_off.tick(&tick(boards.clone(), vec![1000], 30, 5));
+        assert!(off_actions.iter().all(|a| !matches!(
+            a,
+            SupervisorAction::RequestFansMax {
+                reason: ThermalReason::ChipHot
+            }
+                | SupervisorAction::RequestProfileStepDown {
+                    reason: ThermalReason::ChipHot
+                }
+        )));
+        // On: the estimate arms ChipHot (fans max + profile step-down).
+        let mut s_on = ThermalSupervisor::new(ThermalSupervisorConfig {
+            chip_temp_offset_estimate_c: 30.0,
+            atm_startup_grace_secs: 0,
+            atm_post_ramp_grace_secs: 0,
+            ..cfg_enabled()
+        });
+        let on_actions = s_on.tick(&tick(boards, vec![1000], 30, 5));
+        assert!(
+            on_actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestFansMax {
+                    reason: ThermalReason::ChipHot
+                }
+            )),
+            "estimate 64+30=94 °C ≥ chip_hot 93 must arm ChipHot fans-max: {on_actions:?}"
+        );
+        assert!(
+            on_actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestProfileStepDown {
+                    reason: ThermalReason::ChipHot
+                }
+            )),
+            "estimate-armed ChipHot must also carry the step-down advisory: {on_actions:?}"
+        );
+    }
+
+    /// T1 pin, part 3 (the estimate reaches the PANIC cut below the board
+    /// panic): board 66 °C < board_panic 70, estimate 66+35 = 101 °C ≥
+    /// chip_panic 100 ⇒ ChipPanic power-off fires with the board tiers
+    /// silent — previously an unreachable verdict on any production tick.
+    #[test]
+    fn t1_chip_estimate_fires_chip_panic_below_board_panic() {
+        let mut s = ThermalSupervisor::new(ThermalSupervisorConfig {
+            chip_temp_offset_estimate_c: 35.0,
+            ..cfg_enabled()
+        });
+        let actions = s.tick(&tick(
+            vec![board(0, vec![66.0, 66.0], Vec::new())],
+            vec![1000],
+            30,
+            5,
+        ));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SupervisorAction::RequestBoardPowerOff {
+                reason: ThermalReason::ChipPanic,
+                ..
+            }
+        )));
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestBoardPowerOff {
+                    reason: ThermalReason::BoardPanic,
+                    ..
+                }
+            )),
+            "board 66 °C is below board_panic 70 — the cut must be attributed to the chip estimate"
+        );
+    }
+
+    /// T1 pin, part 4 (only-tightens: the estimate is NOT a chip sensor).
+    /// With `min_chip_per_board = 2` and no measured chip sensors, the
+    /// SensorFailure power-off must fire even with the estimate enabled —
+    /// an offset can never satisfy a sensor-COUNT requirement.
+    #[test]
+    fn t1_chip_estimate_never_satisfies_the_chip_sensor_count_guard() {
+        let mut s = ThermalSupervisor::new(ThermalSupervisorConfig {
+            chip_temp_offset_estimate_c: 30.0,
+            min_chip_per_board: 2,
+            ..cfg_enabled()
+        });
+        let actions = s.tick(&tick(
+            vec![board(0, vec![50.0, 50.0], Vec::new())],
+            vec![1000],
+            30,
+            5,
+        ));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SupervisorAction::RequestBoardPowerOff {
+                reason: ThermalReason::SensorFailure,
+                ..
+            }
+        )));
+    }
+
+    /// T1 pin, part 5 (only-tightens: a cool board stays cool with the
+    /// estimate on, and the estimate can block an over-temperature
+    /// recovery that the measured-only path would allow).
+    #[test]
+    fn t1_chip_estimate_tightens_recovery_but_never_relaxes_cool_ticks() {
+        // Cool tick: identical FansMin verdict with the estimate on/off.
+        let cool = vec![board(0, vec![45.0, 45.0], Vec::new())];
+        let mut s_off = ThermalSupervisor::new(cfg_enabled());
+        let mut s_on = ThermalSupervisor::new(ThermalSupervisorConfig {
+            chip_temp_offset_estimate_c: 20.0,
+            ..cfg_enabled()
+        });
+        let a_off = s_off.tick(&tick(cool.clone(), vec![1000], 30, 5));
+        let a_on = s_on.tick(&tick(cool.clone(), vec![1000], 30, 5));
+        assert_eq!(
+            a_off.iter().any(|a| matches!(a, SupervisorAction::RequestFansMin)),
+            a_on.iter().any(|a| matches!(a, SupervisorAction::RequestFansMin)),
+            "a cool board's fans-min verdict must not change with the estimate on"
+        );
+
+        // Recovery: board tripped BoardPanic at 72 °C, then cools to 59 °C
+        // (inside the board cool band, 65-5). Measured-only path attempts
+        // recovery; with a 40 °C offset the estimate 99 °C stays inside the
+        // chip hot band (93-8) so recovery is REFUSED.
+        let trip = tick(
+            vec![BoardSensors {
+                chain_id: 0,
+                pcb_temps_c: vec![72.0, 72.0],
+                chip_temps_c: Vec::new(),
+                powered_on: true,
+            }],
+            vec![1000],
+            30,
+            5,
+        );
+        let cooled = tick(
+            vec![BoardSensors {
+                chain_id: 0,
+                pcb_temps_c: vec![59.0, 59.0],
+                chip_temps_c: Vec::new(),
+                powered_on: false,
+            }],
+            vec![1000],
+            30,
+            5,
+        );
+        let mut s_recover = ThermalSupervisor::new(ThermalSupervisorConfig {
+            chip_temp_offset_estimate_c: 40.0,
+            ..cfg_enabled()
+        });
+        let _ = s_recover.tick(&trip);
+        let actions = s_recover.tick(&cooled);
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::AttemptBoardRecovery { .. }
+            )),
+            "an estimate (59+40=99 °C) still inside the chip hot band must block recovery: {actions:?}"
+        );
+    }
+
     // -- 6b. All-NaN board fails CLOSED, never "cool" (NaN-fail-open guard) --
     #[test]
     fn all_nan_board_fails_closed_not_classified_cool() {
@@ -1824,6 +2767,67 @@ mod tests {
                 reason: ThermalReason::HydroStartupCold
             }
         ));
+    }
+
+
+    #[test]
+    fn invalid_peer_does_not_drop_the_remaining_valid_sensor() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = ThermalSupervisor::new(ThermalSupervisorConfig {
+                enabled: true,
+                max_bad_readings: 3,
+                min_per_board: 1,
+                ..ThermalSupervisorConfig::default()
+            });
+            for _ in 0..4 {
+                let actions = s.tick(&tick(
+                    vec![board(0, vec![55.0, invalid], vec![60.0])],
+                    vec![1000], 30, 5,
+                ));
+                assert!(!actions.iter().any(|a| matches!(
+                    a, SupervisorAction::RequestBoardPowerOff { .. }
+                        | SupervisorAction::RequestEmergencyShutdown { .. }
+                )), "invalid peer must not blind the valid sensor: {actions:?}");
+            }
+            let snapshot = s.snapshot();
+            assert_eq!(snapshot.board_states[0].dropped_pcb_sensors, 1);
+            assert_eq!(snapshot.fan_max_pwm, 30);
+            // The surviving sensor still carries the existing panic threshold.
+            let actions = s.tick(&tick(
+                vec![board(0, vec![72.0, invalid], vec![60.0])],
+                vec![1000], 30, 5,
+            ));
+            assert!(actions.iter().any(|a| matches!(
+                a, SupervisorAction::RequestBoardPowerOff {
+                    chain_id: 0, reason: ThermalReason::BoardPanic, ..
+                }
+            )), "valid peer must still trigger panic: {actions:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_peer_still_cannot_satisfy_a_two_sensor_floor() {
+        let mut s = ThermalSupervisor::new(ThermalSupervisorConfig {
+            enabled: true,
+            max_bad_readings: 3,
+            min_per_board: 2,
+            ..ThermalSupervisorConfig::default()
+        });
+        for _ in 0..4 {
+            let actions = s.tick(&tick(
+                vec![board(0, vec![55.0, f32::INFINITY], vec![60.0])],
+                vec![1000], 30, 5,
+            ));
+            assert!(actions.iter().any(|a| matches!(
+                a, SupervisorAction::RequestBoardPowerOff {
+                    chain_id: 0, reason: ThermalReason::SensorFailure,
+                    recoverable: false,
+                }
+            )), "sensor floor must remain fail-closed: {actions:?}");
+            assert!(!actions.iter().any(|a| matches!(
+                a, SupervisorAction::RequestProfileStepUp
+            )));
+        }
     }
 
     // -- 11. Sensor reliability filter drops outlier after max_bad_readings --
@@ -2048,7 +3052,8 @@ mod tests {
 
         for marker in [
             "am1-s11",
-            "am1-t9plus",
+            "am1-t9",
+            "am1-t9plus-extra",
             "am1-s9se-extra",
             "am1-s9i-extra",
             "am1-s9j-extra",
@@ -2675,6 +3680,246 @@ mod tests {
         );
     }
 
+    // =====================================================================
+    //  / R1 §3 — hydro derate ladder (warm band, soft differential,
+    // feed watchdog). Advisories NEVER cut hash; the hard cuts above are
+    // unchanged and still win.
+    // =====================================================================
+
+    fn hydro_cfg() -> ThermalSupervisorConfig {
+        ThermalSupervisorConfig {
+            enabled: true,
+            hydro_configured: true,
+            ..ThermalSupervisorConfig::default()
+        }
+    }
+
+    fn hydro_tick(inlet: Option<f32>, outlet: Option<f32>) -> ThermalTick {
+        ThermalTick {
+            board_sensors: vec![board(0, vec![55.0], vec![60.0])],
+            fan_tach_rpms: vec![1000],
+            current_fan_pwm: 30,
+            hydro_inlet_c: inlet,
+            hydro_outlet_c: outlet,
+            hydro_observed_at: Some((0, 0)),
+            hydro_owner_flow: None,
+            tick_elapsed_secs: 5,
+        }
+    }
+
+    /// Class 4 (R1 test 4): inlet 47 °C (inside the 45 °C warm band, below
+    /// the 50 °C panic) → a `HydroWarm` step-DOWN advisory, NO shutdown;
+    /// inlet 51 °C → `HydroPanic` emergency shutdown. The derate rung fires
+    /// BEFORE the panic cut.
+    #[test]
+    fn hydro_warm_derate_before_panic() {
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        // Warm band: advisory, no shutdown, healthy differential.
+        let actions = s.tick(&hydro_tick(Some(47.0), Some(52.0)));
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestProfileStepDown {
+                    reason: ThermalReason::HydroWarm
+                }
+            )),
+            "47 °C inlet must derate (HydroWarm advisory): {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SupervisorAction::RequestEmergencyShutdown { .. })),
+            "the warm band is ADVISORY — no shutdown at 47 °C: {actions:?}"
+        );
+        // Below the band (44 °C): no HydroWarm advisory.
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        let actions = s.tick(&hydro_tick(Some(44.0), Some(52.0)));
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestProfileStepDown {
+                    reason: ThermalReason::HydroWarm
+                }
+            )),
+            "44 °C is below the 45 °C derate band: {actions:?}"
+        );
+        // Panic still cuts: 51 °C → HydroPanic (checked before everything).
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        let actions = s.tick(&hydro_tick(Some(51.0), Some(55.0)));
+        assert!(matches!(
+            actions[0],
+            SupervisorAction::RequestEmergencyShutdown {
+                reason: ThermalReason::HydroPanic
+            }
+        ));
+    }
+
+    /// The `HydroWarm` advisory never powers a board off or demands fans —
+    /// it is a pure derate request (the stock derate→sleep→stop ladder's
+    /// first rung, ours as an advisory).
+    #[test]
+    fn hydro_warm_derate_is_advisory_not_hash_cut() {
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        let actions = s.tick(&hydro_tick(Some(47.0), Some(52.0)));
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestBoardPowerOff { .. }
+                    | SupervisorAction::RequestEmergencyShutdown { .. }
+            )),
+            "HydroWarm must not cut hash or power off a board: {actions:?}"
+        );
+        // Default band constant is 45.0 < panic 50.0 (C2-F2: ours).
+        assert_eq!(ThermalSupervisorConfig::default().hydro_inlet_derate_c, 45.0);
+        assert_eq!(ThermalSupervisorConfig::default().hydro_inlet_panic_c, 50.0);
+    }
+
+    /// A misconfigured derate ≥ panic is clamped to `panic - 0.5` so the
+    /// advisory always precedes the cut.
+    #[test]
+    fn hydro_derate_band_clamped_below_panic() {
+        let cfg = ThermalSupervisorConfig {
+            hydro_inlet_derate_c: 60.0, // nonsense: above the 50 °C panic
+            ..hydro_cfg()
+        };
+        let mut s = ThermalSupervisor::new(cfg);
+        let actions = s.tick(&hydro_tick(Some(49.6), Some(53.0)));
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestProfileStepDown {
+                    reason: ThermalReason::HydroWarm
+                }
+            )),
+            "derate clamped to 49.5 must still advise at 49.6: {actions:?}"
+        );
+    }
+
+    /// Soft differential derate: inlet inside the wider 3.0 °C soft band
+    /// (but colder than the hard 1.0 °C boundary) → `HydroWarm` advisory,
+    /// no cut. At/inside the hard boundary → `HydroFlowLoss` cut (unchanged).
+    #[test]
+    fn hydro_soft_differential_derates_before_hard_cut() {
+        // Soft band: outlet 42, inlet 40.5 → hard boundary 41.0 (no cut),
+        // soft boundary 39.0 (advisory).
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        let actions = s.tick(&hydro_tick(Some(40.5), Some(42.0)));
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestProfileStepDown {
+                    reason: ThermalReason::HydroWarm
+                }
+            )),
+            "40.5 vs 42.0 outlet is inside the soft band — advisory: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SupervisorAction::RequestEmergencyShutdown { .. })),
+            "soft band must NOT cut hash: {actions:?}"
+        );
+        // Hard boundary: inlet 41.5 ≥ 42.0 - 1.0 → flow-loss cut.
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        let actions = s.tick(&hydro_tick(Some(41.5), Some(42.0)));
+        assert!(matches!(
+            actions[0],
+            SupervisorAction::RequestEmergencyShutdown {
+                reason: ThermalReason::HydroFlowLoss
+            }
+        ));
+        // Defaults pin the ladder shape (ours, C2-F2).
+        assert_eq!(
+            ThermalSupervisorConfig::default().hydro_flow_derate_margin_c,
+            3.0
+        );
+        assert_eq!(
+            ThermalSupervisorConfig::default().hydro_flow_loss_margin_c,
+            1.0
+        );
+    }
+
+    /// Acquisitions must advance on each water channel. Temperature
+    /// changes cannot refresh a stalled source, and advancing stamps
+    /// cannot refresh a stuck inlet.
+    #[test]
+    fn hydro_stale_feed_watchdog_fails_closed() {
+        assert_eq!(ThermalSupervisorConfig::default().hydro_feed_stale_ticks, 3);
+        for stalled_channel in [0usize, 1] {
+            let mut s = ThermalSupervisor::new(hydro_cfg());
+            for now in 0..4u64 {
+                let mut sample = hydro_tick(Some(30.0 + now as f32 * 0.25), Some(42.0));
+                sample.hydro_observed_at = Some(if stalled_channel == 0 { (0, now) } else { (now, 0) });
+                let actions = s.tick(&sample);
+                assert!(!actions.iter().any(|a| matches!(a,
+                    SupervisorAction::RequestEmergencyShutdown { .. }
+                )), "within replay budget: {actions:?}");
+            }
+            let mut sample = hydro_tick(Some(31.0), Some(42.0));
+            sample.hydro_observed_at = Some(if stalled_channel == 0 { (0, 4) } else { (4, 0) });
+            assert!(matches!(s.tick(&sample)[0], SupervisorAction::RequestEmergencyShutdown {
+                reason: ThermalReason::HydroFlowLoss
+            }));
+        }
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        for now in 0..=120u64 {
+            let mut sample = hydro_tick(Some(30.0), Some(42.0));
+            sample.hydro_observed_at = Some((now, now));
+            let actions = s.tick(&sample);
+            if now < 4 {
+                assert!(!actions.iter().any(|a| matches!(a,
+                    SupervisorAction::RequestEmergencyShutdown { .. }
+                )), "within frozen-value budget t={now}");
+            } else {
+                assert!(matches!(actions[0], SupervisorAction::RequestEmergencyShutdown {
+                    reason: ThermalReason::HydroFlowLoss
+                }), "fresh stamp on a stuck inlet t={now}");
+            }
+        }
+        let mut s = ThermalSupervisor::new(hydro_cfg());
+        for now in 0..=120u64 {
+            let mut sample = hydro_tick(Some(30.0 + (now % 2) as f32), Some(42.0));
+            sample.hydro_observed_at = Some((now, now));
+            assert!(!s.tick(&sample).iter().any(|a| matches!(a,
+                SupervisorAction::RequestEmergencyShutdown { .. }
+            )), "moving inlet, fresh acquisition t={now}");
+        }
+    }
+
+    #[test]
+    fn hydro_missing_or_backwards_source_stamps_cannot_refresh_feed() {
+        for stamps in [None, Some((9, 10)), Some((10, 9))] {
+            let mut s = ThermalSupervisor::new(hydro_cfg());
+            let mut sample = hydro_tick(Some(30.0), Some(42.0));
+            sample.hydro_observed_at = Some((10, 10));
+            s.tick(&sample);
+            sample.hydro_observed_at = stamps;
+            assert!(matches!(s.tick(&sample)[0], SupervisorAction::RequestEmergencyShutdown {
+                reason: ThermalReason::HydroFlowLoss
+            }));
+        }
+    }
+
+    /// The feed watchdog and the warm band are inert when hydro is NOT
+    /// configured (default-off byte identity for air units).
+    #[test]
+    fn hydro_derate_and_watchdog_inert_when_not_configured() {
+        let mut s = ThermalSupervisor::new(cfg_enabled());
+        // Frozen warm reading on an air unit: no HydroWarm, no HydroFlowLoss.
+        for _ in 0..6 {
+            let actions = s.tick(&hydro_tick(Some(47.0), Some(52.0)));
+            assert!(
+                !actions.iter().any(|a| matches!(
+                    a,
+                    SupervisorAction::RequestProfileStepDown {
+                        reason: ThermalReason::HydroWarm
+                    }
+                )),
+                "hydro bands must be inert when hydro_configured=false: {actions:?}"
+            );
+        }
+    }
+
     // -- Round-15 A3: cooling-medium action filter ------------------------
 
     use dcentrald_common::cooling_medium::CoolingMedium;
@@ -2929,5 +4174,94 @@ mod tests {
                 .any(|a| matches!(a, SupervisorAction::RequestBoardPowerOff { .. })),
             "91 °C must still cut hash at the 90 °C ceiling: {actions:?}"
         );
+    }
+
+    #[test]
+    fn psu_prestart_gate_requires_10s_below_65c_and_100c_latches_perpetual_derate() {
+        let mut sup = ThermalSupervisor::new(cfg_enabled());
+        // Absent telemetry passes through.
+        assert_eq!(
+            sup.observe_psu_temperature(None, 5),
+            PsuThermalDecision::TelemetryAbsent
+        );
+        // Too hot (>= 65°C) resets hold timer.
+        assert_eq!(
+            sup.observe_psu_temperature(Some(66.0), 5),
+            PsuThermalDecision::PreStartWaiting {
+                psu_temp_c: 66.0,
+                cool_hold_secs: 0,
+                required_secs: 10,
+            }
+        );
+        // 5s cool (<65°C): still waiting.
+        assert_eq!(
+            sup.observe_psu_temperature(Some(58.0), 5),
+            PsuThermalDecision::PreStartWaiting {
+                psu_temp_c: 58.0,
+                cool_hold_secs: 5,
+                required_secs: 10,
+            }
+        );
+        // Another 5s cool reaches 10s -> Ready.
+        assert_eq!(
+            sup.observe_psu_temperature(Some(59.0), 5),
+            PsuThermalDecision::Ready
+        );
+        // Crossing >= 100°C latches perpetual derate.
+        assert_eq!(
+            sup.observe_psu_temperature(Some(101.5), 5),
+            PsuThermalDecision::PerpetualDerate {
+                reduction_pct: PSU_PERPETUAL_DERATE_DEFAULT_PCT,
+                peak_temp_c: 101.5,
+            }
+        );
+        // Cooling back down to 55°C retains perpetual derate until operator reset.
+        assert_eq!(
+            sup.observe_psu_temperature(Some(55.0), 5),
+            PsuThermalDecision::PerpetualDerate {
+                reduction_pct: PSU_PERPETUAL_DERATE_DEFAULT_PCT,
+                peak_temp_c: 101.5,
+            }
+        );
+        assert!(sup.psu_thermal_protection().perpetual_derate_active());
+        // Explicit operator reset clears the latch.
+        sup.reset_psu_perpetual_derate();
+        assert_eq!(
+            sup.observe_psu_temperature(Some(55.0), 5),
+            PsuThermalDecision::Ready
+        );
+    }
+
+    #[test]
+    fn bm1368_die_temp_loss_halts_immediately_and_normal_shutdown_ramps_down() {
+        assert_eq!(
+            check_mandatory_die_temp_loss("BM1368", 0, &[], true),
+            Some(SupervisorAction::RequestEmergencyShutdown {
+                reason: ThermalReason::SensorFailure,
+            })
+        );
+        assert_eq!(
+            check_mandatory_die_temp_loss("BM1368", 0, &[f32::NAN], true),
+            Some(SupervisorAction::RequestEmergencyShutdown {
+                reason: ThermalReason::SensorFailure,
+            })
+        );
+        assert_eq!(
+            check_mandatory_die_temp_loss("BM1368", 0, &[72.0], true),
+            None
+        );
+        assert_eq!(
+            check_mandatory_die_temp_loss("BM1387", 0, &[], true),
+            None
+        );
+
+        let mut visited = Vec::new();
+        let count = execute_gradual_clock_ramp_down(500, 200, 100, 250, |step| {
+            visited.push(step.target_freq_mhz);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(visited, vec![400, 300, 200]);
     }
 }

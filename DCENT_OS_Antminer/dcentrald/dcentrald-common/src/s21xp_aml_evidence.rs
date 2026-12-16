@@ -274,10 +274,10 @@ mod tests {
         ));
         assert_eq!(
             board.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        assert!(!board.public_beta_install());
-        assert!(!board.mining_default_enabled);
+        assert!(board.public_beta_install());
+        assert!(board.mining_default_enabled);
 
         let acceptance = include_str!("../../../scripts/hw-acceptance/skus.conf");
         let line = acceptance

@@ -4,12 +4,12 @@
 //! Campaign `2026-09-07-antminer-beta-execution`, task R05 (2026-09-11).
 //! Every byte vector below is derived from held stock binaries:
 //!
-//!
+//! -
 //!   (factory jig): `set_dsPIC33EP16GS202_voltage@23D40`,
 //!   `set_PIC16F1704_voltage@22AB8`, `heart_beat_dsPIC33EP16GS202@24190`,
 //!   `heart_beat_PIC16F1704@22F58`, `get_PIC16F1704_software_version@2302C`,
 //!   `enable_PIC16F1704_dc_dc@22E6C`.
-//!
+//! -
 //!   (production S17 bmminer `1404e188…`: bus0 `0x20|slot` bytewise framed
 //!   ops, 500 ms settle, six-byte heartbeat reply, `[0x15, 0x01]` enable ACK;
 //!   APW9 bus1 `0x10` via register `0x11`, SUM_LE16).

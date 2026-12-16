@@ -30,7 +30,7 @@
 //! | 1 |  (sha256 `ddb73ebe…`, 169,928 B) | AMTC S19 Pro factory repair jig; XXTEA key table at **VA `0x487a4`** (file offset `0x287a4`, PT_LOAD `0x46f08`) |
 //! | 2 |  (sha256 `e91e6d9f…`, 392,380 B — the dossier's pinned stock NBP1901 miner) | independent second copy of the same key table at **VA `0x7e2ac`** (file offset `0x5e2ac`); source of the G4/G5 wire evidence |
 //! | 3 | , `…/amtc-s19kpro-jig/single_board_test_bm1366`, `…/amtc-s21-jig/single_board_test_bm1368` | the sibling key-table generation (below) |
-//! | 4 | /components/minerfs.image.gz.tree/etc/{topol.conf,levels.json}` | first-party stock per-SKU topology + V/F ladders |
+//! | 4 |  | first-party stock per-SKU topology + V/F ladders |
 //!
 //! Provenance caveat (Gauntlet invariant 5, same class as the Phase A
 //! mirror): the asicminingsupplies trees are a third-party mirror of

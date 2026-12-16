@@ -41,6 +41,7 @@ RUN apt-get update && apt-get install -y \
     mtools \
     e2fsprogs \
     gzip \
+    pigz \
     bzip2 \
     xz-utils \
     patch \

@@ -52,7 +52,7 @@
 //!   (`desk_vnish_firmware_experimental` provenance), **no held stock
 //!   bytes**. The U3 exception: held factory-jig decompilations for
 //!   `U3S21EXPH` and `S21xp-hydro` single-board-test binaries exist
-//!, which prove the
+//!   (), which prove the
 //!   cutoff LAW (`pt_read_temp`, see `hydro_cooling_feedback`) but NOT a
 //!   shipping tuple (no chains/ASIC/PSU row). They stay absent here.
 //! - **No per-board chip-geometry for immersion kits, no fan geometry, no
@@ -250,13 +250,16 @@ pub struct HydroBoard {
 }
 
 /// The two-sensor HHB28 PIC path (LM75A right/bottom, right/top).
-const PIC_SENSORS_HHB28: &[HydroPicSensor] = &[
+/// `pub` since the round-5 hydro sensor census (lane L-O,
+/// `hydro_cooling_feedback::HYDRO_SENSOR_CENSUS`) restates these held
+/// rosters per acquisition row; the arrays stay the single data source.
+pub const PIC_SENSORS_HHB28: &[HydroPicSensor] = &[
     HydroPicSensor { index: 0, stock_type: "LM75A", i2c_addr: 72, x: "right", y: "bottom" },
     HydroPicSensor { index: 1, stock_type: "LM75A", i2c_addr: 73, x: "right", y: "top" },
 ];
 
 /// The four-sensor HHB42 PIC path (3x LM75A + TMP451).
-const PIC_SENSORS_HHB42: &[HydroPicSensor] = &[
+pub const PIC_SENSORS_HHB42: &[HydroPicSensor] = &[
     HydroPicSensor { index: 0, stock_type: "LM75A", i2c_addr: 74, x: "left", y: "bottom" },
     HydroPicSensor { index: 1, stock_type: "LM75A", i2c_addr: 72, x: "right", y: "bottom" },
     HydroPicSensor { index: 2, stock_type: "LM75A", i2c_addr: 73, x: "right", y: "top" },
@@ -264,7 +267,7 @@ const PIC_SENSORS_HHB42: &[HydroPicSensor] = &[
 ];
 
 /// The four-sensor HHB56/HHB68/HHB70 PIC path (4x LM75A).
-const PIC_SENSORS_HHB56_68_70: &[HydroPicSensor] = &[
+pub const PIC_SENSORS_HHB56_68_70: &[HydroPicSensor] = &[
     HydroPicSensor { index: 0, stock_type: "LM75A", i2c_addr: 74, x: "left", y: "bottom" },
     HydroPicSensor { index: 1, stock_type: "LM75A", i2c_addr: 72, x: "right", y: "bottom" },
     HydroPicSensor { index: 2, stock_type: "LM75A", i2c_addr: 73, x: "right", y: "top" },

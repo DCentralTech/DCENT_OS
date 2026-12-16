@@ -140,7 +140,19 @@ impl Am335xGpioMap {
 /// aml). RE2 §8.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmlogicGpioMap {
-    /// GPIO 437 — hashboard power enable (active-high).
+    /// GPIO 437 — hashboard power enable. **Polarity is board_target-scoped
+    /// and is NOT defined here**: the sole authority is
+    /// `dcentrald_common::amlogic_gpio437` (generated from
+    /// `contracts/hardware/amlogic-gpio437.json`; two independent vendor
+    /// production traces required per target). RE2 §8.3's "OUT=1" column is
+    /// the boot-time output direction/initial value — the glitch-free
+    /// SafeOff level — not the active level. The earlier platform-wide
+    /// "active-high" reading of that column ( Q10, 2026-05-10) was
+    /// superseded 2026-09-07/13 by R13/R14 disassembly: exact am3-s21,
+    /// am3-s21pro and am3-s21xp are all raw 0 = ON / raw 1 = OFF
+    /// (software active-LOW; R13 also names the pin `PSU_nEN`). Software
+    /// traces only — no DMM rail measurement exists; the physical
+    /// meter-check stays an operator-gated bench item.
     pub pwr_en: u32,
     /// GPIO 446 — recovery button.
     pub recovery: u32,
@@ -159,9 +171,12 @@ pub struct AmlogicGpioMap {
 }
 
 impl AmlogicGpioMap {
-    /// Canonical Amlogic S905 GPIO map per RE2 §8.3.
+    /// Canonical Amlogic S905 GPIO map per RE2 §8.3. The pwr_en pin number
+    /// is consumed from the dcentrald-common GPIO437 authority (generated
+    /// from `contracts/hardware/amlogic-gpio437.json`) so this catalog
+    /// cannot drift from the polarity contract's pin.
     pub const STANDARD: AmlogicGpioMap = AmlogicGpioMap {
-        pwr_en: 437,
+        pwr_en: dcentrald_common::amlogic_gpio437::GPIO437,
         recovery: 446,
         ip_get: 445,
         plug_detect: [439, 440, 441],
@@ -388,6 +403,41 @@ mod tests {
     fn amlogic_pwr_en_is_437() {
         // RE2 §8.3 — Amlogic S905 PSU enable is GPIO 437.
         assert_eq!(AmlogicGpioMap::STANDARD.pwr_en, 437);
+    }
+
+    #[test]
+    fn amlogic_pwr_en_pin_is_consumed_from_the_gpio437_authority() {
+        // Single source of truth (2026-10-11 reconciliation): the pin number
+        // is consumed from dcentrald-common's generated amlogic_gpio437
+        // contract so this catalog can never drift from the polarity
+        // authority's pin. Both sides of the former board_desc-vs-gpio_maps
+        // contradiction now resolve against one constant.
+        assert_eq!(
+            AmlogicGpioMap::STANDARD.pwr_en,
+            dcentrald_common::amlogic_gpio437::GPIO437
+        );
+    }
+
+    #[test]
+    fn amlogic_pwr_en_polarity_stays_board_target_scoped_never_active_high() {
+        // Regression pin (2026-10-11): this module's doc once claimed GPIO
+        // 437 "active-high" platform-wide — a  Q10 (2026-05-10)
+        // misreading of the RE2 §8.3 "OUT=1" boot-direction column, which
+        // board_desc.rs's S21 Pro/XP rows ("GPIO437 active-low")
+        // contradicted. R13/R14 two-vendor disassembly settled it: every
+        // qualified S21-family target resolves raw 0 = ON / raw 1 = OFF
+        // (software active-LOW). This test fails if a platform-universal
+        // polarity ever reappears or the authority's levels flip.
+        // Software mapping only — the DMM rail meter-check stays owed.
+        for target in ["am3-s21", "am3-s21pro", "am3-s21xp"] {
+            let recipe = dcentrald_common::amlogic_gpio437::resolve_drive_recipe(target)
+                .unwrap_or_else(|refusal| panic!("{target}: authority refused: {refusal:?}"));
+            assert_eq!(
+                (recipe.on_raw(), recipe.off_raw()),
+                (0, 1),
+                "{target}: qualified S21-family mapping is raw 0 = ON"
+            );
+        }
     }
 
     #[test]

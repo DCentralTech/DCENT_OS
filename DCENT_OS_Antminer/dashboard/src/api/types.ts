@@ -125,6 +125,16 @@ export interface PerFanReading {
   pwm_percent: number;
 }
 
+//  P5: one genuinely-read PSU temperature sensor sample. The daemon
+// only emits entries when a platform's PSU driver actually decodes a PSU
+// temperature; an absent/empty list means "not readable on this platform",
+// never 0 °C.
+export interface PsuTempReading {
+  sensor: string;
+  temp_c: number;
+  source?: string;
+}
+
 export interface FanState {
   pwm: number;
   rpm: number;
@@ -168,6 +178,7 @@ export interface PsuOverrideRequest {
   enabled: boolean;
   model: string;
   voltage_v: number;
+  psu_hardware_variant?: 'loki' | 'bare-apw3' | 'stock-apw12';
 }
 
 export interface PowerCalibrationResponse {
@@ -438,6 +449,139 @@ export interface DonationInfoResponse {
   trust_model: string;
   disclosure: string;
 }
+
+/**
+ * Chain-observability lane (wave 12): per-producer-path §9.6 chain-tag
+ * derivation counters from `GET /api/chains/info`. Counts LEDGER
+ * DECISIONS (how work bodies were tagged, degraded or refused) — never
+ * share verdicts.
+ */
+export interface ChainTagRetagPathInfo {
+  /** `native_multi_uart` | `am2_dual_chain`. */
+  path: string;
+  /** Tagged work bodies/frames dispatched (all slots, incl. slot 0). */
+  tagged: number;
+  /** Tagged decisions per dispatching chain slot (runtime_chain[4] order). */
+  tagged_by_slot: [number, number, number, number];
+  /** Subset of `tagged` where slot 0's tag is the all-zero fill
+   * (byte-identical to the proven historical broadcast). */
+  slot0_degenerate: number;
+  /** Bodies left untouched (control/register/foreign-producer forms). */
+  not_taggable: number;
+  /** Fail-closed refusals (impossible chain slot on a taggable body). */
+  refused: number;
+}
+
+/** One chip-family tagged-decision count. */
+export interface ChainTagGenerationCount {
+  /** `BM1362` | `BM1366` | `BM1368` | `BM1370`. */
+  generation: string;
+  tagged: number;
+}
+
+/** Live §9.6 chain-tag ledger snapshot (null before the first publish). */
+export interface ChainTagLedgerSnapshotInfo {
+  paths: ChainTagRetagPathInfo[];
+  retag_by_generation: ChainTagGenerationCount[];
+  checks: number;
+  matched: number;
+  /** HW-error-class accounting observable — diagnostics, NEVER a share gate. */
+  mismatched: number;
+  out_of_range: number;
+}
+
+/**
+ * `GET /api/chains/info` — §9.6 chain-tag law descriptor + live ledger
+ * readout. `ledger`/`ledger_source`/`ledger_line` are null until the
+ * first mining-loop publish (unbound passthrough, legacy single-UART,
+ * management-only boot) — honest absence, never a fabricated zero.
+ */
+/**
+ * `GET /api/system/rollback/targets` — REVERT-RAIL (wave 17) read-only
+ * enumeration. Honest states: verified_previous / eligible /
+ * not_eligible / unknown — the panel never fabricates a rollback the
+ * device cannot prove.
+ */
+export interface RollbackTargetInfo {
+  kind: string;
+  target_id: string;
+  state: 'verified_previous' | 'eligible' | 'not_eligible' | 'unknown' | string;
+  reason?: string | null;
+  provenance?: string | null;
+  env_key?: string | null;
+  env_value_current?: string | null;
+  env_value_target?: string | null;
+  target_slot_mtd?: string | null;
+}
+
+export interface RollbackTargetsResponse {
+  status: string;
+  read_only: boolean;
+  board_target?: string | null;
+  storage_topology?: string | null;
+  targets: RollbackTargetInfo[];
+  limitations?: string[];
+}
+
+/** `POST /api/system/rollback` plan leg (`confirm:false`). */
+export interface RollbackPlanResponse {
+  status: string;
+  dry_run: boolean;
+  plan: {
+    schema: number;
+    plan_id: string;
+    kind: string;
+    target_id: string;
+    board_target: string;
+    env_key?: string | null;
+    env_value_current?: string | null;
+    env_value_target?: string | null;
+    target_slot_mtd?: string | null;
+    executor: string;
+    verification: string[];
+    never_destructive: boolean;
+    reboot_after_commit: boolean;
+  };
+  confirm_string_required: string;
+}
+
+/** `POST /api/system/rollback` confirm leg (`confirm:true`). */
+export interface RollbackExecuteResponse {
+  status: string;
+  update_started?: boolean;
+  plan?: RollbackPlanResponse['plan'];
+  detail?: string;
+  error?: string;
+  message?: string;
+}
+
+/** `GET /api/system/rollback/status` — receipts + post-reboot verdict. */
+export interface RollbackStatusResponse {
+  status: string;
+  read_only: boolean;
+  last_plan?: RollbackPlanResponse['plan'] | null;
+  last_execution?: Record<string, unknown> | null;
+  receipts?: Record<string, unknown>[];
+  post_reboot_verification?: {
+    plan_id: string;
+    state: 'verified' | 'pending_reboot' | 'env_mismatch' | 'not_committed' | string;
+    boot_changed?: boolean;
+    env_selects_target?: boolean;
+  } | null;
+  limitations?: string[];
+}
+
+export interface ChainTagLedgerInfoResponse {
+  law: string;
+  runtime_slots: number;
+  share_gate: string;
+  mismatch_policy: string;
+  supported_generations: string[];
+  ledger: ChainTagLedgerSnapshotInfo | null;
+  ledger_source: string | null;
+  ledger_line: string | null;
+}
+
 
 export interface RecentShareEvent {
   timestamp_ms: number;
@@ -1127,6 +1271,13 @@ export interface ThermalPostureThresholds {
   reason: string;
 }
 
+export interface ThermalPostureControlBoardReading {
+  available: boolean;
+  temp_c: number | null;
+  age_ms: number | null;
+  source: 'zynq_xadc';
+}
+
 export interface ThermalPowerPostureResponse {
   schema: 'dcentos.thermal.posture.v1';
   status: ThermalPostureStatus;
@@ -1148,6 +1299,7 @@ export interface ThermalPowerPostureResponse {
     valid_chain_count: number;
     missing_chain_count: number;
     chains: ThermalPostureChainReading[];
+    control_board?: ThermalPostureControlBoardReading | null;
     thresholds: ThermalPostureThresholds;
   };
   fans: {
@@ -1225,6 +1377,16 @@ export interface ThermalPowerPostureResponse {
 }
 
 export interface StatusResponse {
+  /** Running image capability. Older daemons omit it. Pool-session capability
+   * and live work telemetry describe the connection separately. */
+  mining_capable?: boolean;
+  /** Read-only activation-owner verdicts for this image, independent of work. */
+  mining_operation?: {
+    consent: 'covered' | 'crash_cut_gap_acknowledged' | 'ds4432u_risk_acknowledged' | 'crash_cut_gap_required' | 'ds4432u_risk_required' | 'unverified';
+    interlock: 'clear' | 'tripped' | 'unverified';
+    pool_configured: boolean | null;
+    hashing: boolean | null;
+  };
   hashrate_ghs: number;
   hashrate_5s_ghs: number;
   accepted: number;
@@ -1235,6 +1397,10 @@ export interface StatusResponse {
   chains: ChainState[];
   serial_endpoints?: SerialEndpointState[];
   chains_scope?: ChainsScope;
+  //  P5: PSU temperature samples. Absent while no platform driver can
+  // genuinely read a PSU temperature (the honest state today on every
+  // supported platform) — rendered as "not readable", never as zero.
+  psu_temps?: PsuTempReading[];
   fans: FanState;
   pool: PoolState;
   share_efficiency?: PoolState['share_efficiency'];
@@ -1277,11 +1443,36 @@ export interface StatusResponse {
 }
 
 // ─── GET /api/config ────────────────────────────────────────
+export type MiningOwnerView = { available: false; reason?: string } | {
+  available: true;
+  covered: boolean;
+  acknowledged: boolean;
+  disclosure: string | null;
+  scope: {
+    device: string;
+    flag: string;
+    risk: string;
+    release: {
+      board_target: string; revision: string; image_sha256: string;
+      install_route: string; dispatch: string; energizing_owner: string; channel: string; evidence_class: string;
+    };
+  };
+};
+
 export interface ConfigResponse {
+  saved_mining_enabled?: boolean | null;
   initial_idle_activation_available?: boolean;
   mode: { active: OperatingMode };
   firmware_version: string;
   donation?: DonationConfig;
+  thermal?: {
+    target_temp_c?: number;
+    hot_temp_c?: number;
+    dangerous_temp_c?: number;
+    fan_min_pwm?: number;
+    fan_max_pwm?: number;
+    [key: string]: unknown;
+  };
   api: {
     cgminer_port: number;
     cgminer_bind_lan?: boolean;
@@ -1366,6 +1557,29 @@ export interface ConfigUpdateRequest {
 export interface ConfigUpdateResponse {
   status: string;
   message: string;
+}
+
+// ─── GET /api/telemetry/consent ──────────────────────────────
+// W9-D2 G7 — live state of the opt-in qualification-receipts
+// program. The route always answers on an image carrying the feature
+// (regardless of switch state); a 404 means the image predates it.
+// `error`/`warning` are empty strings when there is nothing to report
+// (strict-parse refusals land in `error`; a transmit-without-collect
+// consent lands in `warning` with the route held inert).
+export interface TelemetryConsentResponse {
+  profile: string;
+  schema: number;
+  collect_enabled: boolean;
+  classes: string[];
+  health_tier: number;
+  transmit_enabled: boolean;
+  route_exposed: boolean;
+  error: string;
+  spool_root: string;
+  // G2 (wave 9): the device receipt key's PUBLIC half (64 lowercase
+  // hex) so a receiver can verify device-signed packs. Never secret.
+  device_receipt_pubkey: string;
+  warning: string;
 }
 
 // Per-channel webhook delivery format. The firmware `[webhook].format` field
@@ -2033,6 +2247,7 @@ export interface SystemAsicResponse {
 }
 
 // ─── Pools ──────────────────────────────────────────────────
+export type Sv2MiningDialect = 'legacy_braiins' | 'sri_min_ntime';
 export interface PoolInfo {
   id: number;
   url: string;
@@ -2056,6 +2271,8 @@ export interface PoolInfo {
   stratum_active: boolean;
   protocol?: string;
   sv2_url?: string;
+  sv2_mining_dialect?: Sv2MiningDialect;
+  inherit_sv2_mining_dialect?: boolean;
   encrypted?: boolean;
   donating?: boolean;
   telemetry_source?: string;
@@ -2081,7 +2298,7 @@ export interface PoolInfo {
 /**
  * W5.5: active donation route surfaced on /api/pools so the dashboard can
  * render which donation pool the donation slice is currently flowing
- * through (primary D-Central vs visible Braiins fallback).
+ * through (D-Central primary or the visible Braiins fallback).
  */
 export interface PoolsDonationStatus {
   /** Whether the donation slice is currently active. Mirrors `pool.donating`. */
@@ -2103,6 +2320,7 @@ export interface PoolsDonationStatus {
 }
 
 export interface PoolsResponse {
+  experimental_sv2_ack?: boolean;
   pools: PoolInfo[];
   failover?: PoolFailoverStatus;
   hashrate_split?: HashrateSplitState;
@@ -2117,6 +2335,8 @@ export interface PoolConfigEntry {
   priority?: number;
   protocol?: string;
   sv2_url?: string;
+  sv2_mining_dialect?: Sv2MiningDialect;
+  inherit_sv2_mining_dialect?: boolean;
   split_bps?: number;
 }
 
@@ -2132,8 +2352,8 @@ export type PoolConfigRequest = PoolConfigEntry | { pools: PoolConfigEntry[]; ha
 export interface PoolConfigResponse {
   status: string;
   message: string;
-  pool: { url: string; worker: string; priority: number; protocol?: string; sv2_url?: string };
-  pools?: Array<{ url: string; worker: string; priority: number; protocol?: string; sv2_url?: string }>;
+  pool: { url: string; worker: string; priority: number; protocol?: string; sv2_url?: string; sv2_mining_dialect?: Sv2MiningDialect };
+  pools?: Array<{ url: string; worker: string; priority: number; protocol?: string; sv2_url?: string; sv2_mining_dialect?: Sv2MiningDialect }>;
 }
 
 export interface PoolTestResponse {
@@ -2271,6 +2491,73 @@ export interface RollingMetricsResponse {
   w5s: RollingAverageBucket;
   w1m: RollingAverageBucket;
   w5m: RollingAverageBucket;
+}
+
+// ─── Per-hashboard telemetry history ( H5, dcentos.chain-history/v1) ──
+// Frozen daemon contract: GET /api/metrics/chain-history?window=10m|1h|2h|48h.
+// RAM rings (2 h @ 10 s + 48 h @ 5 m) — reboot clears them, so the horizon
+// is honestly a "session window". Provenance rides on every point with the
+// same vocabulary the live /api/status chains[] uses; temps are NULL when
+// the board sensor is silent (nulls-never-zeros law — never a fabricated 0).
+
+/** Provenance of a per-chain hashrate point (D-1 live vocabulary). */
+export type ChainHistoryHashrateSource =
+  | 'per_chain'
+  | 'derived_topline_split'
+  | 'idle';
+
+/** Provenance of a per-chain temp point (BUG-11 live vocabulary). */
+export type ChainHistoryTempSource = 'board_sensor' | 'soc_die_fallback';
+
+export interface ChainHistoryPoint {
+  /** Unix epoch ms. */
+  timestamp_ms: number;
+  /** GH/s (may be a `derived_topline_split` estimate — render styled). */
+  hashrate_ghs: number;
+  hashrate_source: ChainHistoryHashrateSource;
+  /** °C, or null when the board sensor is silent (degradation law). */
+  temp_c: number | null;
+  /** `soc_die_fallback` | `board_sensor` | null (no temp at all). */
+  temp_source: ChainHistoryTempSource | null;
+  /** Monotonic cumulative HW/CRC error counter snapshot (render deltas). */
+  errors: number;
+  frequency_mhz: number;
+  voltage_mv: number;
+}
+
+export interface FanHistoryPoint {
+  timestamp_ms: number;
+  /** 0 = not connected / not spinning. */
+  rpm: number;
+  /** PWM duty percent 0..100. */
+  pwm_percent: number;
+}
+
+export interface ChainHistoryChain {
+  id: number;
+  points: ChainHistoryPoint[];
+}
+
+export interface FanHistoryFan {
+  id: number;
+  points: FanHistoryPoint[];
+}
+
+export interface ChainHistoryResponse {
+  /** Always 'dcentos.chain-history/v1'. */
+  profile: string;
+  /** Effective sample cadence of the served tier (10 or 300 s). */
+  cadence_s: number;
+  /** Requested window width in seconds. */
+  window_s: number;
+  /** Retention of the serving tier in seconds. */
+  retention_s: number;
+  now_ms: number;
+  sample_count: number;
+  chains: ChainHistoryChain[];
+  /** Chassis fans — per-DEVICE, honestly NOT per-board (no descriptor
+   *  declares a fan→board mapping today). */
+  fans: FanHistoryFan[];
 }
 
 // ─── Autotuner ────────────────────────────────────────────────
@@ -2488,6 +2775,29 @@ export interface BoardStateSnapshot {
   chip_imbalance_flagged: boolean;
 }
 
+/**
+ * Hydro cooling-custody row (round-5 lane L-O §4.2) — the platform owner's
+ * published snapshot riding the supervisor document. `null`/absent on air
+ * units: an ABSENT capability, never a false. Measured-or-None discipline:
+ * `hydro_inlet_c`/`hydro_outlet_c` are null until a live feed exists (the
+ * HYDRO_I18N law — never an invented inlet).
+ */
+export interface HydroCustodySnapshot {
+  hydro_inlet_c: number | null;
+  hydro_outlet_c: number | null;
+  delta_c: number | null;
+  gate_state: 'armed' | { latched: { cause: string } };
+  permit: 'granted' | { refused: { reason: string } };
+  frozen_watchdog_trips: number;
+  s9_average_c: number | null;
+  per_chain_sensor_verdicts: {
+    chain: number;
+    chip_max_present: boolean;
+    board_channels: number;
+    pic_channels: number;
+  }[];
+}
+
 export interface ThermalSupervisorSnapshot {
   enabled: boolean;
   uptime_secs: number;
@@ -2497,6 +2807,8 @@ export interface ThermalSupervisorSnapshot {
   chip_imbalance_threshold_c: number;
   worst_chip_imbalance_c: number | null;
   hydro_configured?: boolean;
+  /** Hydro platform custody — absent/null on air units (no hydro platform). */
+  hydro?: HydroCustodySnapshot | null;
 }
 
 // ─── Persistent audit log (W10) — GET /api/audit-log?offset&limit ──────────
@@ -2723,6 +3035,13 @@ export interface ProfilesResponse {
 }
 
 // ─── Heater ─────────────────────────────────────────────────
+export interface RoomThermostatStatus {
+  target_millicelsius: number | null;
+  state: 'manual' | 'waiting_for_sensor' | 'at_target' | 'waiting_for_restart' | 'heat_requested';
+}
+
+export type RoomTargetRequest = { mode: 'setpoint'; target_c: number } | { mode: 'manual' };
+
 export interface HeaterStatusResponse {
   power_watts: number;
   wall_watts?: number;
@@ -2756,6 +3075,11 @@ export interface HeaterStatusResponse {
   airflow_cfm: number;
   preset: string | null;
   room_temp_c: number | null;
+  room_temp_source?: 'manual' | 'swarm' | 'bridge' | null;
+  room_temp_age_s?: number | null;
+  room_temp_age_ms?: number | null;
+  room_thermostat?: RoomThermostatStatus | null;
+  room_heat_holds?: string[];
   cost_today_usd: number;
   daily_cost_usd?: number;
   daily_cost_power_watts?: number;

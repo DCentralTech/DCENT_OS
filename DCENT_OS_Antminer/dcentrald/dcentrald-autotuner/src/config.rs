@@ -187,6 +187,103 @@ pub fn am2_voltage_autotune_enabled(env_value: Option<&str>) -> bool {
     env_value.map(env_flag_is_truthy).unwrap_or(false)
 }
 
+/// W4-D4 (2026-10-06): env override that opts the power-target watt loop into
+/// per-domain VOLTAGE actuation. **Default OFF is load-bearing** — the
+/// historical power-target loop trims frequency only at a fixed voltage
+/// (tuner design §1.5). The
+/// V axis is a rail move, so it ships behind the same opt-in posture as the
+/// am2 voltage search (`DCENT_AM2_VOLTAGE_AUTOTUNE`): every move goes
+/// PVT-envelope → tune_guard → guarded dispatcher SET_VOLTAGE → readback
+/// VERIFY, one domain per tick, never simultaneous with a frequency move,
+/// single-writer against `voltage_search` (config `validate()` refuses
+/// `voltage_optimization` / `dvfs_enabled` alongside this flag). Mirrors the
+/// `[autotuner] power_target_voltage_actuation` TOML key; either source
+/// enables it, neither (default) keeps the loop frequency-only — byte-identical
+/// to today. Per C1-F4, platforms without an authoritative PMBus/ADC power
+/// measurement and a published chain-rail envelope REFUSE voltage actuation
+/// regardless of this flag (see
+/// [`power_target_voltage_actuation_effective`]); they stay freq-only.
+pub const POWER_TARGET_VOLTAGE_ACTUATION_ENV: &str = "DCENT_POWER_TARGET_VOLTAGE_ACTUATION";
+
+/// W4-D4: lower bound of the per-domain V step (mV) the power-target loop may
+/// take in one move. A finer step is rail noise, not actuation.
+pub const POWER_TARGET_VOLTAGE_STEP_MIN_MV: u16 = 10;
+/// W4-D4: default per-domain V step (mV) — matches the voltage_search coarse
+/// step so the loop's rail moves are the same granularity the standalone
+/// search was validated at.
+pub const POWER_TARGET_VOLTAGE_STEP_DEFAULT_MV: u16 = 20;
+/// W4-D4: upper bound of the per-domain V step (mV). A larger single rail
+/// move is a step-change, not a trim — the loop must walk it in bounded
+/// verified steps.
+pub const POWER_TARGET_VOLTAGE_STEP_MAX_MV: u16 = 50;
+
+/// W6d-F2 (2026-10-07): env override that opts the tuner into the bounded
+/// first-contact SELF-CALIBRATION protocol (`wave6/e2-selfcal-design.md`).
+/// **Default OFF is load-bearing** — with neither this env nor the
+/// `[autotuner] selfcal_enabled` TOML key set, no self-cal session is ever
+/// constructed and the post-first-boot-gate path is byte-identical to today
+/// (pinned by test). The protocol is a supervisor FSM around the existing
+/// lifecycle: safe-stock observe -> fit (c_eff plausibility-clamped to
+/// [0.5, 2.0]x the family prior) -> holdout -> capability-gated bounded
+/// widen (F to the stock-class ceiling only, V descent-only via the W4-D4
+/// guarded SET -> readback VERIFY path) -> per-UNIT store at
+/// `<profile_path>/selfcal.json`. Same surface class as W4-D4's
+/// `DCENT_POWER_TARGET_VOLTAGE_ACTUATION`: the TOML key is the operator
+/// product surface in signed builds; this env is lab-gated
+/// (`lab_env`, compiled out of signed capsules).
+pub const SELFCAL_ENABLED_ENV: &str = "DCENT_SELFCAL_ENABLED";
+
+/// W4-D4 (C1-F4): resolve the effective power-target V-actuation enable.
+///
+/// Pure. Returns [`PowerTargetVoltageActuationStatus::Enabled`] iff (a) the
+/// operator opted in via the TOML key OR the
+/// `DCENT_POWER_TARGET_VOLTAGE_ACTUATION` env override, AND (b) the platform
+/// capability admits voltage actuation inside the power loop
+/// ([`AutotunerCapabilityStatus::power_target_voltage_actuation_supported`]
+/// — set ONLY for profiles with a published chain-rail envelope AND the
+/// verified SET_VOLTAGE/VerifyVoltage dispatcher path; the daemon-side
+/// PMBus/ADC authority requirement is additionally enforced per tick on the
+/// live power sample). `env_value` is the caller-read env string so this
+/// stays host-testable.
+pub fn power_target_voltage_actuation_effective(
+    config_enabled: bool,
+    env_value: Option<&str>,
+    capabilities: &AutotunerCapabilityStatus,
+) -> PowerTargetVoltageActuationStatus {
+    let opted_in = config_enabled
+        || env_value.map(env_flag_is_truthy).unwrap_or(false);
+    if !opted_in {
+        return PowerTargetVoltageActuationStatus::Disabled {
+            reason: "power_target_voltage_actuation default-off (no TOML key, no env override)",
+        };
+    }
+    if !capabilities.power_target_voltage_actuation_supported {
+        return PowerTargetVoltageActuationStatus::Disabled {
+            reason: "platform capability refuses power-target voltage actuation — no \
+                     authoritative PMBus/ADC wall-power sequencing and/or no published \
+                     chain-rail envelope; frequency-only power targeting stays",
+        };
+    }
+    PowerTargetVoltageActuationStatus::Enabled
+}
+
+/// W4-D4: outcome of [`power_target_voltage_actuation_effective`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerTargetVoltageActuationStatus {
+    /// V actuation may run when a measured (PMBus/ADC) power sample is
+    /// flowing; the per-tick sample gate still applies.
+    Enabled,
+    /// Refused, with the surfaced reason (config gate or platform
+    /// capability, per C1-F4).
+    Disabled { reason: &'static str },
+}
+
+impl PowerTargetVoltageActuationStatus {
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// True iff `value` is an affirmative env-flag string. Shared so the
 /// daemon and the unit tests agree on env-truthiness.
 pub fn env_flag_is_truthy(value: &str) -> bool {
@@ -213,6 +310,19 @@ pub struct AutotunerCapabilityStatus {
     pub mixed_family_ready: bool,
     #[serde(default)]
     pub supported_preset_slugs: Vec<String>,
+    /// W4-D4 (C1-F4): whether this platform profile may actuate VOLTAGE
+    /// inside the power-target watt loop. True ONLY where BOTH (a) a
+    /// published chain-rail envelope exists (the tune_guard declares a
+    /// chain-volt band — every V move re-validates against it) and (b) the
+    /// verified SET_VOLTAGE → readback VERIFY dispatcher path is live for
+    /// this controller (today: BM1387 + PIC16, the S9 chain rail). The
+    /// daemon-side requirement — an authoritative PMBus/ADC power sample —
+    /// is enforced per tick on the live sample (estimate-only ⇒ the loop
+    /// HOLDs and no V move is proposed). **Default `false` everywhere**;
+    /// platforms without it stay frequency-only in Power mode regardless of
+    /// the `power_target_voltage_actuation` opt-in.
+    #[serde(default)]
+    pub power_target_voltage_actuation_supported: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -373,6 +483,12 @@ pub fn autotuner_capabilities_for_chip(
         dvfs_runtime_supported: false,
         mixed_family_ready: false,
         supported_preset_slugs,
+        // W4-D4 (C1-F4): only the S9 profile couples a published chain-rail
+        // band (tune_guard `[8400, 9400] mV`) with the live, readback-verified
+        // SET_VOLTAGE dispatcher path (`optimize_voltage` /
+        // `verify_voltage_checked`). Every other profile stays frequency-only
+        // in Power mode until its envelope + verify path lands.
+        power_target_voltage_actuation_supported: profile_key == "bm1387-home-pic16",
     }
 }
 
@@ -444,6 +560,9 @@ pub fn autotuner_capabilities_for_mixed_families() -> AutotunerCapabilityStatus 
         dvfs_runtime_supported: false,
         mixed_family_ready: false,
         supported_preset_slugs: vec!["advanced_manual".to_string()],
+        // Mixed families already refuse closed-loop power targeting outright;
+        // V actuation is doubly refused (W4-D4).
+        power_target_voltage_actuation_supported: false,
     }
 }
 
@@ -563,7 +682,13 @@ impl Default for TunerMode {
 ///
 /// Copied from `[mode.home.night_mode]` when the daemon starts the tuner.
 /// `enabled = false` (default) leaves `target_watts` unchanged.
+///
+///  config-robust2 quirk 3: `deny_unknown_fields` adopted — this is
+/// a TOML surface (`[autotuner.night_power]`), the whole shipped corpus
+/// parses strict (proven by `dcentrald/tests/config_corpus_sweep.rs`), and
+/// a typo'd key here silently disabled night power curtailment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NightPowerPolicy {
     #[serde(default)]
     pub enabled: bool,
@@ -607,17 +732,8 @@ impl NightPowerPolicy {
     }
 
     /// True when the live tuner policy matches the persisted home night fields.
-    pub fn matches_saved(
-        &self,
-        enabled: bool,
-        start_hour: u8,
-        end_hour: u8,
-        power_reduction_pct: u8,
-    ) -> bool {
-        self.enabled == enabled
-            && self.start_hour == start_hour
-            && self.end_hour == end_hour
-            && self.power_reduction_pct == power_reduction_pct
+    pub fn matches_saved(&self, saved: &Self) -> bool {
+        self == saved
     }
 }
 
@@ -634,20 +750,11 @@ pub struct NightModeReadTruth {
 ///
 /// GET must call this — do not hard-code `runtimeAdopted: false`.
 pub fn night_mode_read_truth(
-    saved_enabled: bool,
-    saved_start_hour: u8,
-    saved_end_hour: u8,
-    saved_power_reduction_pct: u8,
+    saved: &NightPowerPolicy,
     live: Option<&NightPowerPolicy>,
 ) -> NightModeReadTruth {
     match live {
-        Some(policy)
-            if policy.matches_saved(
-                saved_enabled,
-                saved_start_hour,
-                saved_end_hour,
-                saved_power_reduction_pct,
-            ) =>
+        Some(policy) if policy.matches_saved(saved) =>
         {
             NightModeReadTruth {
                 runtime_adopted: true,
@@ -684,14 +791,20 @@ fn default_night_power_reduction_pct() -> u8 {
 }
 
 /// Auto-tuner configuration.
+///
+///  config-robust2 quirk 3: `deny_unknown_fields` adopted. This is
+/// the `[autotuner]` TOML section of `dcentrald.toml`; it was the ONE
+/// permissive TOML-surface struct family left in the daemon workspace
+/// (the daemon's own config.rs structs are all strict by law). The whole
+/// shipped corpus still parses strict — proven by
+/// `dcentrald/tests/config_corpus_sweep.rs` — and a typo like
+/// `measurement_windows_s` used to silently zero the real window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutoTunerConfig {
     /// Whether auto-tuning is enabled.
     ///
-    /// **Default `true` (operator decision 2026-09-01, Supremacy Gauntlet
-    /// lane C3a):** DCENT_OS ships with the autotuner enabled by default on
-    /// every supported variant. This flip is shippable ONLY because the
-    /// C3a safety substrate stands behind it — every tuning step validates
+    /// D19 ships autotuning off. An explicit opt-in still validates each step
     /// against the variant's BoardDesc cut-ladder + published envelope
     /// BEFORE execution and REFUSES out-of-envelope / unknown-envelope
     /// variants with a surfaced `NotTunable` reason (see
@@ -702,7 +815,7 @@ pub struct AutoTunerConfig {
     /// the default-OFF `DCENT_AM2_VOLTAGE_AUTOTUNE` live-safety fence, and
     /// the am2/BM1362 frequency-autotuner still requires its explicit
     /// operator opt-in (`am2_frequency_autotune`).
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
 
     /// Requested operator-facing preset.
@@ -823,6 +936,9 @@ pub struct AutoTunerConfig {
     #[serde(default)]
     pub night_power: NightPowerPolicy,
 
+    #[serde(default)]
+    pub schedule: crate::schedule::PowerSchedule,
+
     /// Operator/API power step for DPS target changes.
     #[serde(default = "default_power_step_w")]
     pub power_step_w: u32,
@@ -844,18 +960,20 @@ pub struct AutoTunerConfig {
     #[serde(default = "default_min_hashrate_ratio")]
     pub min_hashrate_ratio: f64,
 
-    /// Whether profile rollback is enabled.
+    /// Whether profile backup and bounded post-tune frequency backoff are enabled (FU-95).
     ///
-    /// When enabled, profiles are backed up before voltage optimization or
-    /// re-characterization. If the new settings produce worse error rates,
-    /// the backup is automatically restored.
+    /// When enabled, tuning profiles are backed up to disk before voltage
+    /// optimization or re-characterization. If post-tune monitoring detects
+    /// sustained instability, the autotuner applies acknowledged, bounded
+    /// per-chip frequency backoff (clamped to the backup ceiling and `min_freq_mhz`)
+    /// rather than silently mutating rails without readback.
     #[serde(default = "default_true")]
     pub enable_rollback: bool,
 
-    /// Rollback error multiplier threshold.
+    /// Backoff sensitivity multiplier retained for persisted TOML compatibility (FU-95).
     ///
-    /// After optimization, if the error rate exceeds `pre_optimization_rate * multiplier`,
-    /// the autotuner reverts to the backup profile.
+    /// Controls the error-rate sensitivity threshold paired with `enable_rollback`
+    /// and bounded frequency backoff.
     /// Default: 2.0. Range: [1.5, 10.0].
     #[serde(default = "default_rollback_error_multiplier")]
     pub rollback_error_multiplier: f64,
@@ -926,6 +1044,41 @@ pub struct AutoTunerConfig {
     #[serde(default)]
     pub immersion_mode: bool,
 
+    /// **Automatic cooling-mode profile switching ( / R1 tier 2).
+    /// DEFAULT FALSE.** When true, the tier-2 cooling-switch arbiter
+    /// (`dcentrald_thermal::cooling_switch`) may re-select the active
+    /// preset slug from (declared medium × supervisor thermal class × hydro
+    /// coolant band), executing through the existing
+    /// `AutoTunerCommand::ApplySiliconProfile` path with an announcement +
+    /// single-action revert. Tier 2 rides tier 1's class input — it is
+    /// REFUSED by `validate()` while `thermal_supervisor_authority` is
+    /// false. The cooling MEDIUM itself stays operator-declared forever;
+    /// the only automatic medium movement is the fail-safe
+    /// external-loop → air fallback. None of the tier-2 keys are settable
+    /// via signed config push (denylist).
+    #[serde(default)]
+    pub auto_profile_switch: bool,
+
+    /// Whether the thermal supervisor (`[thermal.supervisor]`) is the
+    /// ENABLED thermal authority on this unit. Seeded by the daemon at
+    /// tuner spawn (same pattern as `night_power`); default false. Tier-2
+    /// auto profile switching consumes the supervisor's thermal-class
+    /// summary, so `validate()` refuses `auto_profile_switch = true`
+    /// while this is false (tier 2 without tier 1 has no honest input).
+    #[serde(default)]
+    pub thermal_supervisor_authority: bool,
+
+    /// Tier-2 oscillation bound: maximum automatic slug switches per rolling
+    /// hour. Default 4; validated to [2, 12].
+    #[serde(default = "default_auto_profile_switch_max_per_hour")]
+    pub auto_profile_switch_max_per_hour: u32,
+
+    /// Tier-2 oscillation bound: minimum dwell between slug switches
+    /// (seconds). Default 900 (matching the supervisor's ATM post-ramp
+    /// grace); validated to [300, 3600].
+    #[serde(default = "default_auto_profile_switch_min_dwell_s")]
+    pub auto_profile_switch_min_dwell_s: u32,
+
     /// Temperature offset for immersion mode (degrees C).
     ///
     /// Added to all thermal thresholds when `immersion_mode` is true.
@@ -985,12 +1138,13 @@ pub struct AutoTunerConfig {
     #[serde(default)]
     pub circuit_capacity_watts: Option<u32>,
 
-    /// Enable automatic post-tune rollback.
+    /// Enable automatic post-tune bounded frequency backoff (FU-95).
     ///
-    /// If the average error rate across all chips exceeds 2x the pre-tune rate
-    /// within the first 5 background monitoring windows after tuning completes,
-    /// automatically revert to the backup profile. Prevents bad tunes from
-    /// running for hours before a human notices.
+    /// Within the first 5 background monitoring windows after tuning completes,
+    /// if more than 10% of active chips show consecutive errors (and accepted-work
+    /// validation does not refute degradation), the autotuner applies acknowledged,
+    /// bounded per-chip frequency backoff bounded by the backup profile and
+    /// `min_freq_mhz` without unverified voltage writes.
     #[serde(default = "default_true")]
     pub auto_rollback_post_tune: bool,
 
@@ -1088,16 +1242,188 @@ pub struct AutoTunerConfig {
     /// There is no value reading faster than the dsPIC's own ~1 Hz ADC sweep.
     #[serde(default = "default_at3_rail_read_interval")]
     pub at3_rail_read_interval_s: u64,
+
+    /// W4-D4: opt the Power-target watt loop into per-domain VOLTAGE
+    /// actuation (default **false**).
+    ///
+    /// While `false`, the loop is byte-identical to today: frequency-only at
+    /// fixed voltage. While `true` (AND the platform capability admits it —
+    /// see [`power_target_voltage_actuation_effective`]; AND a measured
+    /// PMBus/ADC power sample is flowing), the loop alternates bounded,
+    /// readback-verified chain-rail steps with its frequency allocation: one
+    /// domain per tick, never simultaneous with a frequency move, each move
+    /// PVT-envelope- and tune_guard-validated BEFORE execution and confirmed
+    /// by a rail readback within tolerance before the next move. A readback
+    /// mismatch, an unverifiable rail, or a divergence-watchdog trip reverts
+    /// to the last verified rail, permanently disables V actuation for the
+    /// session, logs a `SafetyEvent`, and continues frequency-only.
+    ///
+    /// Single-writer: mutually exclusive with `voltage_optimization` and
+    /// `dvfs_enabled` (`validate()` refuses the combination — the standalone
+    /// voltage search and the in-loop actuator must never both drive V).
+    #[serde(default)]
+    pub power_target_voltage_actuation: bool,
+
+    /// W4-D4: per-domain V step bound (mV) for in-loop power-target voltage
+    /// moves. Range-clamped to
+    /// [`POWER_TARGET_VOLTAGE_STEP_MIN_MV`, `POWER_TARGET_VOLTAGE_STEP_MAX_MV`]
+    /// (10..=50) by `validate()`; default 20 mV (the voltage_search coarse
+    /// step). Each move additionally re-validates against the variant's
+    /// published chain-rail envelope via the tune_guard, so this bound is a
+    /// rate limit, not the safety band.
+    #[serde(default = "default_power_target_voltage_step_mv")]
+    pub power_target_voltage_step_mv: u16,
+
+    /// W15-D4 (2026-10-15): watts-anchored power targeting — opt the
+    /// Power-target mode into the anchored control loop (default **false**).
+    ///
+    /// While `false`, the tuner's Power path is byte-identical to today
+    /// (the bare W4-D4 watt PID). While `true` (or the lab env override
+    /// `DCENT_WATTS_ANCHOR`), the loop runs with the full D4 rail set:
+    /// thermal-guard yield (park, never fight), telemetry-freshness
+    /// fallback to the frequency-anchored mode on a dead watts feed (never
+    /// holding the last commanded trajectory), deadband +
+    /// minimum-actuation-interval hysteresis, per-chip frequency slew, a
+    /// four-state machine (`converging`/`anchored`/`yielded_to_thermal`/
+    /// `degraded_no_telemetry`) and a decision-audit trail. Requires
+    /// `target_mode = "power"` (`validate()` refuses anything else — the
+    /// anchor IS the Power-mode loop). Default-ON is a later operator
+    /// decision; this key ships the capability live but dormant.
+    #[serde(default)]
+    pub watts_anchor: crate::watts_anchor::WattsAnchorSettings,
+
+    /// W6d-F2: opt the tuner into the bounded first-contact
+    /// SELF-CALIBRATION protocol (default **false**).
+    ///
+    /// While `false`, no self-cal session is ever constructed — the path
+    /// after the first-boot gate is byte-identical to today (pinned by
+    /// test). While `true` (OR the `DCENT_SELFCAL_ENABLED` env override),
+    /// the supervisor FSM runs at the first-boot-gate exit:
+    /// safe-stock observe -> plausibility-clamped c_eff fit -> holdout ->
+    /// capability-gated bounded widen (never above the stock-class
+    /// ceiling; V descent-only through the W4-D4 guarded/verified path) ->
+    /// per-UNIT store (`selfcal.json`, fingerprint + cooling-medium
+    /// keyed). Every refusal surfaces verbatim and NEVER blocks the
+    /// frequency-only TABS lifecycle (E2 §3.3).
+    ///
+    /// Single-writer: mutually exclusive with `voltage_optimization` and
+    /// `dvfs_enabled` (`validate()` refuses the combination — a self-cal
+    /// S4 session owns V; two writers on one rail is exactly the failure
+    /// the guard exists to prevent).
+    #[serde(default)]
+    pub selfcal_enabled: bool,
+
+    /// W6d-F2: global safe-stock watchdog (seconds). Starts when S1
+    /// (Observe) starts; expiry in ANY state is an immediate safe-stock +
+    /// `Refused:timeout`. Default 2700 (45 min); `validate()` refuses
+    /// values outside
+    /// [`crate::selfcal::SELFCAL_TIMEOUT_MIN_S`, `SELFCAL_TIMEOUT_MAX_S`]
+    /// (600..=7200) and above the sum of the per-state budgets
+    /// (`crate::selfcal::SELFCAL_STATE_BUDGET_SUM_S`). A recal (R) session
+    /// is a NEW session with its own watchdog (C6-F3 fold note).
+    #[serde(default = "default_selfcal_timeout_s")]
+    pub selfcal_timeout_s: u64,
+
+    /// W6d-F2: minimum quasi-steady samples before the S1 Observe phase
+    /// may resolve into the fit (default 60; clamped 30..=300 by
+    /// `validate()`).
+    #[serde(default = "default_selfcal_observe_min_samples")]
+    pub selfcal_observe_min_samples: u64,
+
+    /// W6d-F2: provisional commissioning window (hours). The calibrated
+    /// c_eff lifts the `allocate_budget_safe` family derate ONLY from
+    /// Provisional onward; a residual breach (>15% sustained 30 min)
+    /// drops it again and schedules recal. Default 24; clamped 1..=168.
+    #[serde(default = "default_selfcal_provisional_h")]
+    pub selfcal_provisional_h: u64,
+
+    /// W6d-F2: allow the estimate-tier feed as a calibration input when
+    /// no measured (PMBus/ADC) authority exists (default **false** —
+    /// C1-F4: platforms without authoritative wall power never leave
+    /// freq-only mode; estimate feeds are never calibration inputs).
+    #[serde(default)]
+    pub selfcal_allow_estimate_tier: bool,
+
+    /// Autotuner v2 (WS-W3-2): explicit capability opt-in gating closed-loop
+    /// `measured_efficiency` + online `mcr_online` actuation. Default **false**;
+    /// even when true, every V-move freezes on stale/missing metered power and
+    /// requires verified voltage readback before committing F after V.
+    #[serde(default)]
+    pub closed_loop_measured_efficiency: bool,
+
+    /// Autotuner v2 (WS-W3-2): opt-in VNish-beating per-chip throttle
+    /// compensation. When a hot or weak chip is downclocked, optionally
+    /// redistributes recoverable MHz headroom to cooler neighbors on the same
+    /// board strictly bounded by PVT, voltage-domain, PSU, and Home PWM-30 caps.
+    /// Default **false**.
+    #[serde(default)]
+    pub throttle_neighbor_compensation: bool,
+}
+
+/// D19 production shipping permission boundary (WP-38 / FU-93).
+///
+/// Separate from intrinsic hardware capabilities (`autotuner_capabilities_for_chip`),
+/// which unit tests inspect independently. On shipping S9/PIC16 (`0x1387` + `pic16`),
+/// D19 permits **frequency-only** opt-in: voltage optimization, DVFS voltage sweeps,
+/// and in-loop power-target voltage actuation are stripped at the production boundary
+/// regardless of persisted TOML settings or saved warm voltage data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShippingTuningPermission {
+    pub frequency_only: bool,
+    pub voltage_actuation_permitted: bool,
+    pub reason: &'static str,
+}
+
+impl ShippingTuningPermission {
+    pub fn for_shipping_target(chip_id: u16, voltage_control: &str) -> Self {
+        let vc = voltage_control.trim().to_ascii_lowercase();
+        if chip_id == 0x1387 && vc == "pic16" {
+            Self {
+                frequency_only: true,
+                voltage_actuation_permitted: false,
+                reason: "D19 shipping policy: S9/PIC16 opt-in is strictly frequency-only (no voltage readback)",
+            }
+        } else if vc == "none" || vc == "nopic" || vc == "unknown" || vc.is_empty() {
+            Self {
+                frequency_only: true,
+                voltage_actuation_permitted: false,
+                reason: "Controller lacks verified voltage actuation capability",
+            }
+        } else {
+            Self {
+                frequency_only: false,
+                voltage_actuation_permitted: true,
+                reason: "Verified voltage-capable route (still subject to explicit opt-in and readback verification)",
+            }
+        }
+    }
+
+    /// Enforce this shipping permission on an effective [`AutoTunerConfig`].
+    pub fn apply_to_config(self, config: &mut AutoTunerConfig) {
+        if self.frequency_only || !self.voltage_actuation_permitted {
+            config.voltage_optimization = false;
+            config.dvfs_enabled = false;
+            config.power_target_voltage_actuation = false;
+        }
+    }
+}
+
+fn default_selfcal_timeout_s() -> u64 {
+    crate::selfcal::SELFCAL_TIMEOUT_DEFAULT_S
+}
+
+fn default_selfcal_observe_min_samples() -> u64 {
+    crate::selfcal::SELFCAL_OBSERVE_MIN_SAMPLES_DEFAULT
+}
+
+fn default_selfcal_provisional_h() -> u64 {
+    crate::selfcal::SELFCAL_PROVISIONAL_DEFAULT_H
 }
 
 impl Default for AutoTunerConfig {
     fn default() -> Self {
         Self {
-            // C3a (2026-09-01): default-ON per the operator decision. The
-            // envelope guard + first-boot start gate (tune_guard.rs) are the
-            // safety substrate that makes this default shippable — refuse,
-            // never tune blind.
-            enabled: true,
+            enabled: false,
             preset: None,
             target_mode: TuneTarget::default(),
             tuner_mode: None,
@@ -1119,6 +1445,7 @@ impl Default for AutoTunerConfig {
             voltage_margin_mv: default_voltage_margin(),
             target_watts: 0,
             night_power: NightPowerPolicy::default(),
+            schedule: crate::schedule::PowerSchedule::default(),
             power_step_w: default_power_step_w(),
             thermal_hysteresis_c: default_thermal_hysteresis(),
             min_hashrate_ratio: default_min_hashrate_ratio(),
@@ -1133,6 +1460,10 @@ impl Default for AutoTunerConfig {
             hashrate_step_ths: default_hashrate_step_ths(),
             dps_high_performance_mode: false,
             immersion_mode: false,
+            auto_profile_switch: false,
+            thermal_supervisor_authority: false,
+            auto_profile_switch_max_per_hour: default_auto_profile_switch_max_per_hour(),
+            auto_profile_switch_min_dwell_s: default_auto_profile_switch_min_dwell_s(),
             immersion_temp_offset_c: default_immersion_offset(),
             immersion_confirmed: false,
             boost_back_threshold: default_boost_back_threshold(),
@@ -1156,6 +1487,25 @@ impl Default for AutoTunerConfig {
             // explicitly opts in (AND opts into the freq autotuner).
             at3_rail_read: false,
             at3_rail_read_interval_s: default_at3_rail_read_interval(),
+            // W4-D4 power-target V-actuation. Default OFF — the watt loop
+            // stays frequency-only (byte-identical) until the operator opts
+            // in AND the platform capability admits it (C1-F4).
+            power_target_voltage_actuation: false,
+            power_target_voltage_step_mv: default_power_target_voltage_step_mv(),
+            // W15-D4 watts-anchored targeting. Default OFF — the Power path
+            // keeps the bare watt PID (byte-identical) until the operator
+            // opts in via this key (or the lab env override).
+            watts_anchor: crate::watts_anchor::WattsAnchorSettings::default(),
+            // W6d-F2 self-calibration. Default OFF — no session is ever
+            // constructed and the post-gate path stays byte-identical
+            // until the operator opts in (TOML key or the lab env).
+            selfcal_enabled: false,
+            selfcal_timeout_s: default_selfcal_timeout_s(),
+            selfcal_observe_min_samples: default_selfcal_observe_min_samples(),
+            selfcal_provisional_h: default_selfcal_provisional_h(),
+            selfcal_allow_estimate_tier: false,
+            closed_loop_measured_efficiency: false,
+            throttle_neighbor_compensation: false,
         }
     }
 }
@@ -1263,6 +1613,7 @@ impl AutoTunerConfig {
 
     /// Validate configuration values.
     pub fn validate(&self) -> std::result::Result<(), String> {
+        self.schedule.validate()?;
         if self.min_freq_mhz > self.max_freq_mhz {
             return Err(format!(
                 "autotuner.min_freq_mhz ({}) must be <= max_freq_mhz ({})",
@@ -1416,6 +1767,34 @@ impl AutoTunerConfig {
                 self.immersion_temp_offset_c
             ));
         }
+        //  / R1 tier 2: auto profile switching rides the supervisor's
+        // thermal-class input — refuse it while the thermal supervisor is
+        // not the enabled thermal authority (tier 2 without tier 1 has no
+        // honest input signal).
+        if self.auto_profile_switch && !self.thermal_supervisor_authority {
+            return Err(
+                "autotuner.auto_profile_switch requires the thermal supervisor to be the \
+                 enabled thermal authority ([thermal.supervisor].enabled) — tier-2 profile \
+                 switching consumes the supervisor's thermal-class summary"
+                    .to_string(),
+            );
+        }
+        if self.auto_profile_switch
+            && !(2..=12).contains(&self.auto_profile_switch_max_per_hour)
+        {
+            return Err(format!(
+                "autotuner.auto_profile_switch_max_per_hour ({}) must be in [2, 12]",
+                self.auto_profile_switch_max_per_hour
+            ));
+        }
+        if self.auto_profile_switch
+            && !(300..=3600).contains(&self.auto_profile_switch_min_dwell_s)
+        {
+            return Err(format!(
+                "autotuner.auto_profile_switch_min_dwell_s ({}) must be in [300, 3600]",
+                self.auto_profile_switch_min_dwell_s
+            ));
+        }
         // Hard power caps for residential safety (120V/15A).
         if self.total_power_limit_w > 0 && self.total_power_limit_w < 200 {
             return Err(format!(
@@ -1535,6 +1914,174 @@ impl AutoTunerConfig {
                     "autotuner.dvfs_voltage_points ({}) must be in [2, 8]",
                     self.dvfs_voltage_points
                 ));
+            }
+        }
+        // W4-D4: power-target V-actuation bounds + single-writer pin.
+        if self.power_target_voltage_actuation {
+            if self.power_target_voltage_step_mv < POWER_TARGET_VOLTAGE_STEP_MIN_MV
+                || self.power_target_voltage_step_mv > POWER_TARGET_VOLTAGE_STEP_MAX_MV
+            {
+                return Err(format!(
+                    "autotuner.power_target_voltage_step_mv ({}) must be in [{}, {}]",
+                    self.power_target_voltage_step_mv,
+                    POWER_TARGET_VOLTAGE_STEP_MIN_MV,
+                    POWER_TARGET_VOLTAGE_STEP_MAX_MV
+                ));
+            }
+            // Single-writer: the standalone post-characterization voltage
+            // search and the in-loop actuator must never both drive V — two
+            // writers on one rail is exactly the failure the guard exists to
+            // prevent. Refuse the combination at load, loudly.
+            if self.voltage_optimization {
+                return Err(
+                    "autotuner.power_target_voltage_actuation and voltage_optimization are \
+                     mutually exclusive — one voltage writer per rail (the in-loop actuator \
+                     owns V while the power-target loop runs)"
+                        .to_string(),
+                );
+            }
+            if self.dvfs_enabled {
+                return Err(
+                    "autotuner.power_target_voltage_actuation and dvfs_enabled are mutually \
+                     exclusive — one voltage writer per rail (the in-loop actuator owns V \
+                     while the power-target loop runs)"
+                        .to_string(),
+                );
+            }
+            // Actuating V means the min-voltage floor becomes load-bearing on
+            // the live path (not just inside voltage_optimization), so apply
+            // the same sanity band here.
+            if self.min_voltage_mv < 5000 {
+                return Err(format!(
+                    "autotuner.min_voltage_mv ({}) must be >= 5000 when \
+                     power_target_voltage_actuation is enabled",
+                    self.min_voltage_mv
+                ));
+            }
+            if self.min_voltage_mv > 20000 {
+                return Err(format!(
+                    "autotuner.min_voltage_mv ({}) must be <= 20000 when \
+                     power_target_voltage_actuation is enabled",
+                    self.min_voltage_mv
+                ));
+            }
+        }
+        // W15-D4: watts-anchored targeting bounds. The anchor IS the
+        // Power-mode loop — enabling it in any other target mode is a
+        // config contradiction, and its rail knobs are load-bearing (a
+        // zero/negative deadband or interval would re-create the dithering
+        // the hysteresis exists to prevent). Refuse loudly at load.
+        if self.watts_anchor.enabled {
+            if !matches!(self.target_mode, TuneTarget::Power) {
+                return Err(format!(
+                    "autotuner.watts_anchor.enabled requires target_mode = \"power\" \
+                     (the anchor is the Power-mode control loop; got {:?})",
+                    self.target_mode
+                ));
+            }
+            if !self.watts_anchor.deadband_w.is_finite() || self.watts_anchor.deadband_w <= 0.0 {
+                return Err(format!(
+                    "autotuner.watts_anchor.deadband_w ({}) must be a finite, positive watt \
+                     value — the deadband is the anti-dither hysteresis band",
+                    self.watts_anchor.deadband_w
+                ));
+            }
+            if self.watts_anchor.min_actuation_interval_ticks == 0 {
+                return Err(
+                    "autotuner.watts_anchor.min_actuation_interval_ticks must be >= 1 — a \
+                     zero minimum interval removes the actuation hysteresis"
+                        .to_string(),
+                );
+            }
+            if self.watts_anchor.freshness_budget_ticks == 0 {
+                return Err(
+                    "autotuner.watts_anchor.freshness_budget_ticks must be >= 1 — a zero \
+                     freshness budget would degrade on every tick boundary"
+                        .to_string(),
+                );
+            }
+            if self.watts_anchor.max_freq_step_mhz == 0 {
+                return Err(
+                    "autotuner.watts_anchor.max_freq_step_mhz must be >= 1 — a zero frequency \
+                     slew rail pins actuation"
+                        .to_string(),
+                );
+            }
+        }
+        // W6d-F2: self-calibration bounds + single-writer pin. The
+        // selfcal S4 session is the sole V writer while it runs — refuse
+        // the standalone search / DVFS combination at load, loudly.
+        if self.selfcal_enabled {
+            if self.selfcal_timeout_s < crate::selfcal::SELFCAL_TIMEOUT_MIN_S
+                || self.selfcal_timeout_s > crate::selfcal::SELFCAL_TIMEOUT_MAX_S
+            {
+                return Err(format!(
+                    "autotuner.selfcal_timeout_s ({}) must be in [{}, {}]",
+                    self.selfcal_timeout_s,
+                    crate::selfcal::SELFCAL_TIMEOUT_MIN_S,
+                    crate::selfcal::SELFCAL_TIMEOUT_MAX_S,
+                ));
+            }
+            if self.selfcal_timeout_s > crate::selfcal::SELFCAL_STATE_BUDGET_SUM_S {
+                return Err(format!(
+                    "autotuner.selfcal_timeout_s ({}) must be <= the sum of the self-cal \
+                     state budgets ({}) — the global watchdog is the tighter bound, not a \
+                     license to exceed every per-state budget at once",
+                    self.selfcal_timeout_s,
+                    crate::selfcal::SELFCAL_STATE_BUDGET_SUM_S,
+                ));
+            }
+            if self.selfcal_observe_min_samples < crate::selfcal::SELFCAL_OBSERVE_MIN_SAMPLES_MIN
+                || self.selfcal_observe_min_samples
+                    > crate::selfcal::SELFCAL_OBSERVE_MIN_SAMPLES_MAX
+            {
+                return Err(format!(
+                    "autotuner.selfcal_observe_min_samples ({}) must be in [{}, {}]",
+                    self.selfcal_observe_min_samples,
+                    crate::selfcal::SELFCAL_OBSERVE_MIN_SAMPLES_MIN,
+                    crate::selfcal::SELFCAL_OBSERVE_MIN_SAMPLES_MAX,
+                ));
+            }
+            if self.selfcal_provisional_h < crate::selfcal::SELFCAL_PROVISIONAL_MIN_H
+                || self.selfcal_provisional_h > crate::selfcal::SELFCAL_PROVISIONAL_MAX_H
+            {
+                return Err(format!(
+                    "autotuner.selfcal_provisional_h ({}) must be in [{}, {}]",
+                    self.selfcal_provisional_h,
+                    crate::selfcal::SELFCAL_PROVISIONAL_MIN_H,
+                    crate::selfcal::SELFCAL_PROVISIONAL_MAX_H,
+                ));
+            }
+            // Single-writer: self-cal's S4 owns V while its session runs.
+            if self.voltage_optimization {
+                return Err(
+                    "autotuner.selfcal_enabled and voltage_optimization are mutually \
+                     exclusive — one voltage writer per rail (the self-cal S4 session \
+                     owns V while it runs)"
+                        .to_string(),
+                );
+            }
+            if self.dvfs_enabled {
+                return Err(
+                    "autotuner.selfcal_enabled and dvfs_enabled are mutually exclusive — \
+                     one voltage writer per rail (the self-cal S4 session owns V while \
+                     it runs)"
+                        .to_string(),
+                );
+            }
+            // W6d-F2 (E2 §3.1.3): the watt-loop V coordinator is a second
+            // writer against the self-cal session — refused at load exactly
+            // as `coordinate_power_target_voltage` refuses it at runtime
+            // (the session-level mirror of the W4-D4 D4-F1 single-writer
+            // refusals).
+            if self.power_target_voltage_actuation {
+                return Err(
+                    "autotuner.selfcal_enabled and power_target_voltage_actuation are \
+                     mutually exclusive — one voltage writer per rail (the self-cal S4 \
+                     session owns V while it runs; the watt-loop coordinator is refused \
+                     for the session's duration)"
+                        .to_string(),
+                );
             }
         }
         Ok(())
@@ -1956,6 +2503,11 @@ fn default_at3_rail_read_interval() -> u64 {
     AT3_RAIL_READ_INTERVAL_DEFAULT_S
 }
 
+/// W4-D4: default per-domain V step for in-loop power-target voltage moves.
+fn default_power_target_voltage_step_mv() -> u16 {
+    POWER_TARGET_VOLTAGE_STEP_DEFAULT_MV
+}
+
 fn default_verification_window() -> u64 {
     15
 }
@@ -2064,6 +2616,19 @@ fn default_immersion_offset() -> f32 {
     20.0
 }
 
+/// Tier-2 oscillation bound: max automatic slug switches per rolling hour
+/// (default 4; validated [2, 12]). DCENT-authored constant (C2-F2).
+fn default_auto_profile_switch_max_per_hour() -> u32 {
+    4
+}
+
+/// Tier-2 oscillation bound: minimum dwell between slug switches (seconds;
+/// default 900 matching the supervisor's ATM post-ramp grace; validated
+/// [300, 3600]).
+fn default_auto_profile_switch_min_dwell_s() -> u32 {
+    900
+}
+
 fn default_boost_back_threshold() -> u32 {
     30
 }
@@ -2080,27 +2645,40 @@ mod tests {
     fn test_default_config_validates() {
         let config = AutoTunerConfig::default();
         assert!(config.validate().is_ok());
-        // C3a (2026-09-01): the autotuner ships default-ON (operator
-        // decision). The envelope guard + first-boot start gate
-        // (tune_guard.rs) are the safety substrate that makes this
-        // shippable; voltage_optimization stays default-off.
-        assert!(config.enabled);
+        assert!(!config.enabled, "D19 requires an explicit autotuner opt-in");
         assert!(!config.voltage_optimization);
+    }
+
+    #[test]
+    fn missing_tuner_preference_requires_explicit_frequency_opt_in() {
+        for (source, enabled) in [("", false), ("enabled = false", false), ("enabled = true", true)] {
+            let config: AutoTunerConfig = toml::from_str(source).unwrap();
+            assert_eq!(config.enabled, enabled, "{source:?}");
+            assert!(config.validate().is_ok());
+            assert!(!config.voltage_optimization);
+            assert!(!config.dvfs_enabled);
+            assert!(!config.power_target_voltage_actuation);
+        }
     }
 
     #[test]
     fn night_mode_read_truth_reflects_live_tuner_policy() {
         let live = NightPowerPolicy::from_home_night_mode(true, 22, 7, 40, 0);
-        let adopted = night_mode_read_truth(true, 22, 7, 40, Some(&live));
+        let adopted = night_mode_read_truth(&live, Some(&live));
         assert!(adopted.runtime_adopted);
         assert!(!adopted.saved_only);
         assert_eq!(adopted.runtime_source, "autotuner.night_power");
 
-        let mismatch = night_mode_read_truth(true, 22, 7, 50, Some(&live));
+        let mismatch = night_mode_read_truth(&NightPowerPolicy { timezone_offset_hours: -5, ..live.clone() }, Some(&live));
         assert!(!mismatch.runtime_adopted);
         assert!(mismatch.pending_restart);
 
-        let none = night_mode_read_truth(true, 22, 7, 40, None);
+        let saved = NightPowerPolicy { power_reduction_pct: 50, ..live.clone() };
+        let mismatch = night_mode_read_truth(&saved, Some(&live));
+        assert!(!mismatch.runtime_adopted);
+        assert!(mismatch.pending_restart);
+
+        let none = night_mode_read_truth(&live, None);
         assert!(!none.runtime_adopted);
         assert!(none.saved_only);
         assert_eq!(none.runtime_source, "none");
@@ -3003,4 +3581,394 @@ mod tests {
             autotuner_capabilities_for_chip_with_voltage_autotune(0x1398, "pic16", Some("1"));
         assert!(!pic16.voltage_optimization_supported);
     }
+
+    // ------------------------------------------------------------------
+    // W4-D4: power-target V-actuation gate (C1-F4 capability sequencing).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn w4d4_capability_only_s9_pic16_admits_in_loop_voltage_actuation() {
+        // The only profile coupling a published chain-rail envelope with the
+        // verified SET/VERIFY dispatcher path: bm1387-home-pic16.
+        let s9 = autotuner_capabilities_for_chip(0x1387, "pic16");
+        assert!(s9.power_target_voltage_actuation_supported);
+        // Every other profile refuses (freq-only power targeting stays) —
+        // including the am2 voltage-autotune overlay (a standalone clamped
+        // search is NOT in-loop rail actuation) and mixed families.
+        for (chip, control, env) in [
+            (0x1362u16, "dspic", Some("1")),
+            (0x1362, "pic16", None),
+            (0x1397, "dspic", Some("1")),
+            (0x1398, "dspic", None),
+            (0x1366, "nopic", None),
+            (0x1368, "nopic", None),
+            (0x1370, "nopic", None),
+            (0x1387, "dspic", None),
+        ] {
+            let caps = autotuner_capabilities_for_chip_with_voltage_autotune(chip, control, env);
+            assert!(
+                !caps.power_target_voltage_actuation_supported,
+                "chip 0x{chip:04X}/{control} must refuse in-loop V actuation (C1-F4)"
+            );
+        }
+        assert!(!autotuner_capabilities_for_mixed_families()
+            .power_target_voltage_actuation_supported);
+    }
+
+    #[test]
+    fn w4d4_actuation_default_off_and_validator_bounds() {
+        let mut config = AutoTunerConfig::default();
+        assert!(!config.power_target_voltage_actuation, "default OFF");
+        assert_eq!(
+            config.power_target_voltage_step_mv,
+            POWER_TARGET_VOLTAGE_STEP_DEFAULT_MV
+        );
+        assert!(config.validate().is_ok(), "default config validates");
+
+        config.power_target_voltage_actuation = true;
+        assert!(config.validate().is_ok(), "flag alone validates (bounds ok)");
+
+        config.power_target_voltage_step_mv = POWER_TARGET_VOLTAGE_STEP_MIN_MV - 1;
+        assert!(config.validate().is_err(), "step below the floor rejected");
+        config.power_target_voltage_step_mv = POWER_TARGET_VOLTAGE_STEP_MAX_MV + 1;
+        assert!(config.validate().is_err(), "step above the ceiling rejected");
+        config.power_target_voltage_step_mv = POWER_TARGET_VOLTAGE_STEP_DEFAULT_MV;
+
+        // min_voltage_mv sanity band applies while actuating V.
+        config.min_voltage_mv = 4000;
+        assert!(config.validate().is_err());
+        config.min_voltage_mv = 21000;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn w4d4_actuation_single_writer_rejects_voltage_search_and_dvfs() {
+        let mut config = AutoTunerConfig::default();
+        config.power_target_voltage_actuation = true;
+
+        config.voltage_optimization = true;
+        assert!(
+            config.validate().is_err(),
+            "standalone voltage search + in-loop actuator = two V writers, refused"
+        );
+        config.voltage_optimization = false;
+
+        config.dvfs_enabled = true;
+        assert!(
+            config.validate().is_err(),
+            "DVFS + in-loop actuator = two V writers, refused"
+        );
+        config.dvfs_enabled = false;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn w4d4_effective_gate_refuses_non_capable_platform() {
+        // Opt-in TOML + env on a NON-capable platform: still refused (C1-F4
+        // — platforms without authoritative PMBus/ADC sequencing and a
+        // published rail envelope never leave freq-only).
+        let bm1366 = autotuner_capabilities_for_chip(0x1366, "nopic");
+        for config_enabled in [true, false] {
+            for env in [Some("1"), None] {
+                let status = power_target_voltage_actuation_effective(
+                    config_enabled,
+                    env,
+                    &bm1366,
+                );
+                assert!(
+                    !status.is_enabled(),
+                    "non-capable platform must refuse regardless of opt-in (cfg={config_enabled}, env={env:?})"
+                );
+            }
+        }
+        // Default config on the capable platform: still off (no opt-in).
+        let s9 = autotuner_capabilities_for_chip(0x1387, "pic16");
+        assert!(!power_target_voltage_actuation_effective(false, None, &s9).is_enabled());
+        // Opt-in (either source) on the capable platform: enabled.
+        assert!(power_target_voltage_actuation_effective(true, None, &s9).is_enabled());
+        assert!(power_target_voltage_actuation_effective(false, Some("on"), &s9).is_enabled());
+        // A non-truthy env does not opt in.
+        assert!(!power_target_voltage_actuation_effective(false, Some("0"), &s9).is_enabled());
+    }
+
+    // ---- W6d-F2: self-calibration config surface ----
+
+    #[test]
+    fn selfcal_defaults_off_and_within_bounds() {
+        let config = AutoTunerConfig::default();
+        assert!(!config.selfcal_enabled, "default OFF is load-bearing");
+        assert_eq!(config.selfcal_timeout_s, crate::selfcal::SELFCAL_TIMEOUT_DEFAULT_S);
+        assert_eq!(config.selfcal_timeout_s, 2700, "45-min watchdog default");
+        assert_eq!(
+            config.selfcal_observe_min_samples,
+            crate::selfcal::SELFCAL_OBSERVE_MIN_SAMPLES_DEFAULT
+        );
+        assert_eq!(
+            config.selfcal_provisional_h,
+            crate::selfcal::SELFCAL_PROVISIONAL_DEFAULT_H
+        );
+        assert!(!config.selfcal_allow_estimate_tier, "C1-F4 default");
+        // The default config validates.
+        config.validate().expect("default selfcal config validates");
+    }
+
+    #[test]
+    fn selfcal_validate_refuses_conflicting_voltage_writers() {
+        let mut config = AutoTunerConfig::default();
+        config.selfcal_enabled = true;
+        config.validate().expect("selfcal alone validates");
+
+        let mut conflicting = config.clone();
+        conflicting.voltage_optimization = true;
+        assert!(conflicting.validate().is_err(), "voltage_optimization refuses");
+
+        let mut conflicting = config.clone();
+        conflicting.dvfs_enabled = true;
+        assert!(conflicting.validate().is_err(), "dvfs_enabled refuses");
+
+        // The W4-D4 single-writer pin still holds independently.
+        let mut both = config.clone();
+        both.power_target_voltage_actuation = true;
+        assert!(both.validate().is_err());
+    }
+
+    #[test]
+    fn selfcal_validate_range_refusals() {
+        let mut config = AutoTunerConfig::default();
+        config.selfcal_enabled = true;
+
+        let mut bad = config.clone();
+        bad.selfcal_timeout_s = crate::selfcal::SELFCAL_TIMEOUT_MIN_S - 1;
+        assert!(bad.validate().is_err(), "timeout under floor");
+
+        let mut bad = config.clone();
+        bad.selfcal_timeout_s = crate::selfcal::SELFCAL_TIMEOUT_MAX_S + 1;
+        assert!(bad.validate().is_err(), "timeout above ceiling");
+
+        // Timeout above the sum of the per-state budgets is refused even
+        // inside the raw clamp band (E2 §4.2).
+        let mut bad = config.clone();
+        bad.selfcal_timeout_s = crate::selfcal::SELFCAL_STATE_BUDGET_SUM_S + 60;
+        assert!(
+            bad.validate().is_err(),
+            "timeout above the state-budget sum refused"
+        );
+
+        let mut bad = config.clone();
+        bad.selfcal_observe_min_samples = crate::selfcal::SELFCAL_OBSERVE_MIN_SAMPLES_MIN - 1;
+        assert!(bad.validate().is_err(), "observe samples under floor");
+
+        let mut bad = config.clone();
+        bad.selfcal_provisional_h = crate::selfcal::SELFCAL_PROVISIONAL_MAX_H + 1;
+        assert!(bad.validate().is_err(), "provisional window above ceiling");
+
+        // In-band values validate.
+        config.selfcal_timeout_s = crate::selfcal::SELFCAL_STATE_BUDGET_SUM_S;
+        config.selfcal_provisional_h = crate::selfcal::SELFCAL_PROVISIONAL_MAX_H;
+        config
+            .validate()
+            .expect("in-band selfcal bounds validate");
+    }
+
+    #[test]
+    fn selfcal_env_const_and_effective_resolution() {
+        assert_eq!(SELFCAL_ENABLED_ENV, "DCENT_SELFCAL_ENABLED");
+        assert!(!crate::selfcal::selfcal_enabled_effective(false, None));
+        assert!(crate::selfcal::selfcal_enabled_effective(true, None));
+        assert!(crate::selfcal::selfcal_enabled_effective(false, Some("1")));
+        assert!(!crate::selfcal::selfcal_enabled_effective(false, Some("nope")));
+    }
+
+    // --  / R1 tier 2: auto profile switching (default-off) ---------
+
+    /// Default-off + honest defaults: `auto_profile_switch` defaults false
+    /// (byte-identical daemon), the supervisor-authority seed defaults
+    /// false, and a default config validates.
+    #[test]
+    fn auto_profile_switch_defaults_off() {
+        let cfg = AutoTunerConfig::default();
+        assert!(!cfg.auto_profile_switch, "tier 2 must ship default-off");
+        assert!(!cfg.thermal_supervisor_authority);
+        assert_eq!(cfg.auto_profile_switch_max_per_hour, 4);
+        assert_eq!(cfg.auto_profile_switch_min_dwell_s, 900);
+        assert!(cfg.validate().is_ok());
+        // Enabling WITHOUT the supervisor authority is refused (tier 2
+        // rides tier 1's class input).
+        let mut cfg = AutoTunerConfig::default();
+        cfg.auto_profile_switch = true;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.contains("thermal_supervisor_authority")
+                || err.contains("thermal supervisor"),
+            "refusal must name the supervisor-authority requirement: {err}"
+        );
+        // With the authority seeded (daemon-side, from
+        // [thermal.supervisor].enabled) the same config validates.
+        cfg.thermal_supervisor_authority = true;
+        assert!(cfg.validate().is_ok());
+    }
+
+    /// Tier-2 oscillation clamps: max/hour ∈ [2,12], dwell ∈ [300,3600].
+    #[test]
+    fn auto_profile_switch_oscillation_clamps_validated() {
+        let base = || {
+            let mut cfg = AutoTunerConfig::default();
+            cfg.auto_profile_switch = true;
+            cfg.thermal_supervisor_authority = true;
+            cfg
+        };
+        for bad in [0u32, 1, 13, 100] {
+            let mut cfg = base();
+            cfg.auto_profile_switch_max_per_hour = bad;
+            assert!(cfg.validate().is_err(), "hour {bad} must be refused");
+        }
+        for bad in [0u32, 299, 3601, 9_999] {
+            let mut cfg = base();
+            cfg.auto_profile_switch_min_dwell_s = bad;
+            assert!(cfg.validate().is_err(), "dwell {bad} must be refused");
+        }
+        for ok_hour in [2u32, 8, 12] {
+            let mut cfg = base();
+            cfg.auto_profile_switch_max_per_hour = ok_hour;
+            assert!(cfg.validate().is_ok());
+        }
+        for ok_dwell in [300u32, 1800, 3600] {
+            let mut cfg = base();
+            cfg.auto_profile_switch_min_dwell_s = ok_dwell;
+            assert!(cfg.validate().is_ok());
+        }
+    }
+
+    /// The tier-2 keys deserialize default-off from an empty TOML section —
+    /// a config file that never mentions them yields the dormant defaults.
+    #[test]
+    fn auto_profile_switch_keys_deserialize_default_off() {
+        let cfg: AutoTunerConfig = toml::from_str("").expect("empty TOML deserializes");
+        assert!(!cfg.auto_profile_switch);
+        assert!(!cfg.thermal_supervisor_authority);
+        assert_eq!(cfg.auto_profile_switch_max_per_hour, 4);
+        assert_eq!(cfg.auto_profile_switch_min_dwell_s, 900);
+    }
+
+    // -------------------------------------------------------------------
+    //  config-robust2 quirk 3: `[autotuner]` is now a STRICT TOML
+    // surface (deny_unknown_fields on AutoTunerConfig + NightPowerPolicy).
+    // The shipped corpus sweep
+    // (dcentrald/tests/config_corpus_sweep.rs) proves every tracked
+    // dcentrald*.toml still parses; these pins hold the line against
+    // future drift.
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn autotuner_config_rejects_unknown_keys() {
+        // A typo'd measurement window used to be silently ignored,
+        // leaving the real window at its default.
+        let err = toml::from_str::<AutoTunerConfig>(
+            "measurement_windows_s = 6\n# typo: plural\n",
+        )
+        .expect_err("unknown key must fail the parse");
+        assert!(
+            err.to_string().contains("measurement_windows_s"),
+            "the error names the unknown key: {err}"
+        );
+        // Unknown nested keys are rejected too.
+        assert!(toml::from_str::<AutoTunerConfig>("[night_power]\nenabledd = true\n").is_err());
+        // And the correct keys still parse.
+        let good: AutoTunerConfig =
+            toml::from_str("measurement_window_s = 6\n[night_power]\nenabled = true\n")
+                .expect("valid keys must parse");
+        assert_eq!(good.measurement_window_s, 6);
+        assert!(good.night_power.enabled);
+        // The empty section (all defaults) still parses — every field is
+        // serde(default).
+        assert!(toml::from_str::<AutoTunerConfig>("").is_ok());
+        assert!(toml::from_str::<NightPowerPolicy>("").is_ok());
+    }
+    // ---------------------------------------------------------------
+    // W15-D4 — watts-anchored power targeting (default OFF)
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn watts_anchor_defaults_off_and_stays_valid() {
+        // Default-OFF is load-bearing: with the key unset, validate() is
+        // clean and the tuner's Power path is byte-identical to the
+        // pre-W15 bare watt PID.
+        let cfg = AutoTunerConfig::default();
+        assert!(!cfg.watts_anchor.enabled, "DEFAULT OFF is load-bearing");
+        assert!(cfg.validate().is_ok(), "default config must validate");
+        // Neither config nor env → opt-in stays closed.
+        assert!(!crate::watts_anchor::watts_anchor_enabled_effective(
+            &cfg.watts_anchor,
+            None
+        ));
+        assert!(!crate::watts_anchor::watts_anchor_enabled_effective(
+            &cfg.watts_anchor,
+            Some("0")
+        ));
+        assert!(!crate::watts_anchor::watts_anchor_enabled_effective(
+            &cfg.watts_anchor,
+            Some("false")
+        ));
+        assert!(crate::watts_anchor::watts_anchor_enabled_effective(
+            &cfg.watts_anchor,
+            Some("1")
+        ));
+    }
+
+    #[test]
+    fn watts_anchor_requires_power_mode_and_sane_knobs() {
+        // The anchor IS the Power-mode loop: enabling it in any other
+        // target mode is refused at load.
+        let mut cfg = AutoTunerConfig::default();
+        cfg.watts_anchor.enabled = true;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.contains("requires target_mode"),
+            "non-Power target must be refused: {err}"
+        );
+
+        cfg.target_mode = TuneTarget::Power;
+        cfg.target_watts = 1000;
+        assert!(cfg.validate().is_ok());
+
+        // Rail knobs are load-bearing: garbage is refused loudly.
+        cfg.watts_anchor.deadband_w = 0.0;
+        assert!(cfg.validate().is_err());
+        cfg.watts_anchor.deadband_w = 15.0;
+        cfg.watts_anchor.min_actuation_interval_ticks = 0;
+        assert!(cfg.validate().is_err());
+        cfg.watts_anchor.min_actuation_interval_ticks = 2;
+        cfg.watts_anchor.freshness_budget_ticks = 0;
+        assert!(cfg.validate().is_err());
+        cfg.watts_anchor.freshness_budget_ticks = 3;
+        cfg.watts_anchor.max_freq_step_mhz = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn wp38_d19_shipping_permission_enforces_s9_frequency_only() {
+        let perm = ShippingTuningPermission::for_shipping_target(0x1387, "pic16");
+        assert!(perm.frequency_only);
+        assert!(!perm.voltage_actuation_permitted);
+
+        let mut cfg = AutoTunerConfig {
+            enabled: true,
+            voltage_optimization: true,
+            dvfs_enabled: true,
+            power_target_voltage_actuation: true,
+            ..AutoTunerConfig::default()
+        };
+        perm.apply_to_config(&mut cfg);
+        assert!(cfg.enabled);
+        assert!(!cfg.voltage_optimization);
+        assert!(!cfg.dvfs_enabled);
+        assert!(!cfg.power_target_voltage_actuation);
+
+        // Capability-only flags stay default OFF for v2 opt-ins too.
+        let def = AutoTunerConfig::default();
+        assert!(!def.enabled);
+        assert!(!def.closed_loop_measured_efficiency);
+        assert!(!def.throttle_neighbor_compensation);
+    }
+
 }

@@ -108,6 +108,23 @@ async fn actual_completed_publications_and_all_chain_headers_drive_two_probe_seq
     assert_eq!(registry.lifetime_jobs(), 2);
     assert!(registry.probes_complete());
     assert_eq!(registry.retained_returns().len(), 4);
+    let (progress, mut observed) = watch::channel(DispatchProgress::default());
+    input.publish_progress(&registry, &progress);
+    assert!(observed.has_changed().unwrap());
+    {
+        let actual = observed.borrow_and_update();
+        assert_eq!(actual.phase, DispatchPhase::WaitingForPool);
+        assert_eq!(actual.retained_jobs, 2);
+        assert_eq!(actual.retained_returns, 4);
+    }
+    input.publish_progress(&registry, &progress);
+    assert!(!observed.has_changed().unwrap());
+    input
+        .status(&mut registry, StratumStatus::Latency(7))
+        .unwrap();
+    input.publish_progress(&registry, &progress);
+    assert!(observed.has_changed().unwrap());
+    assert_eq!(observed.borrow_and_update().latency_ms, Some(7));
     // Four exact acks were queued but no continuous worker was started in this
     // component test. The actual raw producer still retains all four records.
     assert_eq!(owner.pending_returns().unwrap().len(), 4);
@@ -775,4 +792,163 @@ async fn original_launch_deadline_bounds_entry_first_pool_receipts_and_full_requ
         }
         owner.drain(deadline()).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn actual_queued_nonclean_notify_supersession_preserves_fixed_work_owner() {
+    replay_superseded_notify(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn actual_cached_nonclean_notify_supersession_preserves_fixed_work_owner() {
+    replay_superseded_notify(true).await.unwrap();
+}
+
+async fn replay_superseded_notify(cached: bool) -> Result<()> {
+    use dcentrald_stratum::{types::StratumConfig, v1::client::StratumV1Client};
+    use serde_json::{json, Value};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let config: StratumConfig = serde_json::from_value(json!({
+        "pool1": {
+            "url": format!("stratum+tcp://{}", listener.local_addr()?),
+            "worker": "offline.fixed-domain",
+            "password": "x"
+        },
+        "donation": {"enabled": false},
+        "version_rolling": false,
+        "hash_on_disconnect": false
+    }))?;
+    let (notify, mut commands) = mpsc::channel::<(&str, &str, bool)>(2);
+    let mut server = tokio::spawn(async move {
+        let (socket, peer) = listener.accept().await?;
+        ensure!(peer.ip().is_loopback());
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        loop {
+            tokio::select! {
+                next = commands.recv() => {
+                    let Some((id, ntime, clean)) = next else { break };
+                    let message = json!({"id":null,"method":"mining.notify","params":[id,
+                        "00".repeat(32), format!("0100000001{}ffffffff05","00".repeat(32)),
+                        "ffffffff010000000000000000015100000000",[], "20000000","1d00ffff",ntime,clean]});
+                    writer.write_all(format!("{message}\n").as_bytes()).await?;
+                }
+                line = lines.next_line() => {
+                    let Some(line) = line? else { break };
+                    let request: Value = serde_json::from_str(&line)?;
+                    let result = match request["method"].as_str() {
+                        Some("mining.subscribe") => json!([[], "deadbeef", 1]),
+                        _ => json!(true),
+                    };
+                    let reply = json!({"id":request["id"],"result":result,"error":null});
+                    writer.write_all(format!("{reply}\n").as_bytes()).await?;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let (jobs_tx, mut jobs) = mpsc::channel(16);
+    let (statuses_tx, mut statuses) = mpsc::channel(128);
+    let (shares, shares_rx) = mpsc::channel(1);
+    let mut client =
+        tokio::spawn(StratumV1Client::new(config, jobs_tx, shares_rx, statuses_tx).run());
+    let (memory, owner, mut registry) = fixture().await;
+    probes(&memory, &owner, &mut registry).await;
+    let pic = PicApplication::claim(owner.clone()).unwrap();
+    let (control, _events, _health, _inbox) = pic.fixed_work_channels();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut input = Inputs::new(deadline());
+        let mut builder = WorkBuilder::new();
+        while !input.ever_authorized {
+            input.status(
+                &mut registry,
+                statuses
+                    .recv()
+                    .await
+                    .context("fixture authorization status closed")?,
+            )?;
+        }
+        notify.send(("A", "65010203", false)).await?;
+        while jobs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if cached {
+            input.drain(&mut registry, &mut jobs, &mut statuses)?;
+            ensure!(input.latest.as_ref().context("A not cached")?.job_id == "A");
+        }
+
+        notify.send(("B", "65010204", false)).await?;
+        let queued = if cached { 1 } else { 2 };
+        while jobs.len() < queued {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if cached {
+            let stale = input.latest.as_ref().context("A not cached")?;
+            let observed = stale
+                .v1_work_domain
+                .as_ref()
+                .context("A domain missing")?
+                .generation();
+            ensure!(observed.session == stale.work_generation.session);
+            ensure!(observed.job > stale.work_generation.job);
+            input.advance(&mut registry, &control, &mut builder).await?;
+            ensure!(input.latest.is_none() && input.pending_publication.is_none());
+        }
+        input.drain(&mut registry, &mut jobs, &mut statuses)?;
+        let current = input.latest.clone().context("newest job not admitted")?;
+        ensure!(current.job_id == "B");
+        ensure!(registry.lifetime_jobs() == 2 && !input.pool_issued);
+        ensure!(owner.publications().map_err(anyhow::Error::msg)?.len() == 2);
+
+        let mut foreign = current.clone();
+        foreign.work_generation.session += 1;
+        ensure!(input.job(&mut registry, foreign).is_err());
+        input.advance(&mut registry, &control, &mut builder).await?;
+        ensure!(input.pending_publication == Some(2) && input.pool_issued);
+        ensure!(registry.lifetime_jobs() == 3);
+        ensure!(builder.next_work(&current)?.extranonce2 == "01");
+        ensure!(owner.publications().map_err(anyhow::Error::msg)?.len() == 2);
+
+        // A real clean transition must retire active work even after another
+        // notify has already advanced the same shared domain in its queue.
+        notify.send(("C", "65010205", true)).await?;
+        notify.send(("D", "65010206", false)).await?;
+        while jobs.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let error = input
+            .drain(&mut registry, &mut jobs, &mut statuses)
+            .expect_err("superseded clean notification must stop active work");
+        ensure!(
+            error.to_string() == "BM1396 active pool work was invalidated; terminal epoch required"
+        );
+        ensure!(input.latest.is_none() && registry.lifetime_jobs() == 3);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+
+    drop(shares);
+    let client_clean = tokio::time::timeout(Duration::from_secs(3), &mut client).await;
+    if client_clean.is_err() {
+        client.abort();
+        let _ = client.await;
+    }
+    drop(notify);
+    let server_clean = tokio::time::timeout(Duration::from_secs(3), &mut server).await;
+    if server_clean.is_err() {
+        server.abort();
+        let _ = server.await;
+    }
+    owner.drain(deadline()).await.map_err(anyhow::Error::msg)?;
+    outcome??;
+    ensure!(matches!(client_clean, Ok(Ok(()))));
+    ensure!(matches!(server_clean, Ok(Ok(Ok(())))));
+    Ok(())
 }

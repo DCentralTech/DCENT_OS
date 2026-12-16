@@ -52,8 +52,9 @@
 //! the desk tests can include it by path without the daemon crate.
 
 use dcentrald_api_types::bm1398_protocol::{
-    Bm1398BoardGeometry, S19A_BHB28611_BOARD_GEOMETRY, S19_NBS1902_BOARD_GEOMETRY,
-    S19_PLUS_BHB28701_BOARD_GEOMETRY, S19_PRO_NBP1901_BOARD_GEOMETRY, T19_NBT1903_BOARD_GEOMETRY,
+    Bm1398BoardGeometry, S19A_BHB28611_BOARD_GEOMETRY, S19A_PRO_BHB28501_BOARD_GEOMETRY,
+    S19_NBS1902_BOARD_GEOMETRY, S19_PLUS_BHB28701_BOARD_GEOMETRY, S19_PRO_NBP1901_BOARD_GEOMETRY,
+    T19_NBT1903_BOARD_GEOMETRY,
 };
 use dcentrald_common::s19_bm1398_runtime::{
     Bm1398FpgaMidstateMode, Bm1398HybridDeskPlan, Bm1398HybridModel,
@@ -73,16 +74,30 @@ pub enum Bm1398Platform {
     S19a,
     /// S19+ exact BHB28701 VNish rc5 profile, 80 chips at interval 3.
     S19Plus,
+    /// S19a Pro — exact BHB28501 BM1398S stock topology (100/chain, interval 2, AWP12).
+    S19aPro,
 }
 
 impl Bm1398Platform {
-    /// Every admitted family member. Anything else refuses at admission.
-    pub const ALL: [Bm1398Platform; 5] = [
+    /// Promoted family members whose `BoardDesc` rows carry `FpgaUio` + `FpgaWorkFifo`.
+    pub const ALL: [Bm1398Platform; 6] = [
         Self::S19Pro,
         Self::S19Classic,
         Self::T19,
         Self::S19a,
         Self::S19Plus,
+        Self::S19aPro,
+    ];
+
+    /// Every implemented BM1398 native platform variant including  staged
+    /// `S19aPro` (`am2-s19apro`, BHB28501 100/chain interval 2).
+    pub const ALL_WITH_STAGED: [Bm1398Platform; 6] = [
+        Self::S19Pro,
+        Self::S19Classic,
+        Self::T19,
+        Self::S19a,
+        Self::S19Plus,
+        Self::S19aPro,
     ];
 
     /// Exact admission join for the native dispatch: the board target must be
@@ -103,8 +118,9 @@ impl Bm1398Platform {
             "am2-t19" => Ok(Self::T19),
             "am2-s19a" => Ok(Self::S19a),
             "am2-s19plus" => Ok(Self::S19Plus),
+            "am2-s19apro" => Ok(Self::S19aPro),
             other => Err(format!(
-                "board target {other:?} is not a BM1398 native family member (am2-s19pro/am2-s19/am2-t19/am2-s19a/am2-s19plus)"
+                "board target {other:?} is not a BM1398 native family member (am2-s19pro/am2-s19/am2-t19/am2-s19a/am2-s19plus/am2-s19apro)"
             )),
         }
     }
@@ -122,6 +138,7 @@ impl Bm1398Platform {
             Self::T19 => Bm1398HybridModel::T19,
             Self::S19a => Bm1398HybridModel::S19a,
             Self::S19Plus => Bm1398HybridModel::S19Plus,
+            Self::S19aPro => Bm1398HybridModel::S19aPro,
         }
     }
 
@@ -134,6 +151,7 @@ impl Bm1398Platform {
             Self::T19 => T19_NBT1903_BOARD_GEOMETRY,
             Self::S19a => S19A_BHB28611_BOARD_GEOMETRY,
             Self::S19Plus => S19_PLUS_BHB28701_BOARD_GEOMETRY,
+            Self::S19aPro => S19A_PRO_BHB28501_BOARD_GEOMETRY,
         }
     }
 
@@ -248,6 +266,7 @@ impl std::fmt::Display for Bm1398Platform {
             Self::T19 => ("NBT1903", "am2-t19"),
             Self::S19a => ("BHB28611", "am2-s19a"),
             Self::S19Plus => ("BHB28701", "am2-s19plus"),
+            Self::S19aPro => ("BHB28501", "am2-s19apro"),
         };
         write!(f, "{label}/{board}")
     }
@@ -422,7 +441,9 @@ mod tests {
         assert_eq!(Bm1398Platform::T19.board_target(), "am2-t19");
         assert_eq!(Bm1398Platform::S19a.stock_board_names(), &["BHB28611"]);
         assert_eq!(Bm1398Platform::S19a.board_target(), "am2-s19a");
-        assert_eq!(Bm1398Platform::ALL.len(), 5);
+        assert_eq!(Bm1398Platform::S19aPro.stock_board_names(), &["BHB28501"]);
+        assert_eq!(Bm1398Platform::S19aPro.board_target(), "am2-s19apro");
+        assert_eq!(Bm1398Platform::ALL.len(), 6);
         assert_eq!(format!("{}", Bm1398Platform::S19Classic), "NBS1902/am2-s19");
     }
 
@@ -483,5 +504,56 @@ mod tests {
         assert!(Bm1398Platform::S19Classic
             .resolve_operating_point(645, 14000)
             .is_err());
+    }
+
+    #[test]
+    fn s19apro_bhb28501_uses_exact_100chip_interval2_and_refuses_siblings() {
+        let p = Bm1398Platform::S19aPro;
+        assert_eq!(
+            Bm1398Platform::from_admission("am2-s19apro", AsicProtocolIdentity::Bm1398),
+            Ok(p)
+        );
+        assert_eq!(p.board_target(), "am2-s19apro");
+        assert_eq!(p.stock_board_names(), &["BHB28501"]);
+        assert_eq!(p.geometry(), S19A_PRO_BHB28501_BOARD_GEOMETRY);
+        assert_eq!(p.chips_per_chain(), 100);
+        assert_eq!(p.address_interval(), 2);
+        assert_eq!(format!("{p}"), "BHB28501/am2-s19apro");
+        assert_eq!(Bm1398Platform::ALL_WITH_STAGED.len(), 6);
+        assert!(Bm1398Platform::ALL_WITH_STAGED.contains(&p));
+
+        let plan = p.desk_plan(policy(), Bm1398FpgaMidstateMode::Four);
+        let expected = plan.expected_addresses();
+        assert_eq!(expected.len(), 100);
+        assert_eq!(expected.first(), Some(&0));
+        assert_eq!(expected.last(), Some(&198));
+        assert!(plan.certify_chain(&expected).is_ok());
+        assert!(plan.certify_chain(&expected[..99]).is_err());
+
+        // Default and every declared rung admit cleanly; sibling rungs refuse.
+        assert_eq!(p.resolve_operating_point(0, 0).unwrap(), (575, 1340));
+        for &(mhz, cv) in p.stock_ladder() {
+            assert_eq!(p.resolve_operating_point(mhz, cv * 10).unwrap(), (mhz, cv));
+        }
+        for (mhz, mv) in [
+            (500, 12800), // S19Pro rung
+            (660, 12800), // S19a 9-domain rung
+            (645, 14000), // S19Plus rung
+            (575, 14600), // Above 14.5 V AM2 ceiling
+            (574, 13400), // Non-rung frequency
+            (575, 13405), // Non-10mV increment
+        ] {
+            assert!(p.resolve_operating_point(mhz, mv).is_err(), "{mhz}/{mv}");
+        }
+        for wrong in ["am2-s19a-pro", "am2-s19apro ", "am2-s19proa", "am2-s19i"] {
+            assert!(Bm1398Platform::from_admission(wrong, AsicProtocolIdentity::Bm1398).is_err());
+        }
+        for wrong_id in [
+            AsicProtocolIdentity::Bm1362,
+            AsicProtocolIdentity::Bm1397,
+            AsicProtocolIdentity::RuntimeDiscovered,
+        ] {
+            assert!(Bm1398Platform::from_admission("am2-s19apro", wrong_id).is_err());
+        }
     }
 }

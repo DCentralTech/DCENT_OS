@@ -133,10 +133,7 @@ pub(super) fn decode(board: &str, page: &[u8]) -> Result<FactoryRecord> {
             .map(|byte| u16::from(*byte) * 5)
             .min()
             .unwrap();
-        ensure!(
-            (1450..=2100).contains(&voltage),
-            "S17 factory APW9 target outside transfer-law envelope"
-        );
+        super::clamp_pic_voltage_cv(voltage)?;
         ensure!(
             (100..=1270).contains(&minimum_frequency),
             "S17 factory frequency table invalid"

@@ -7,11 +7,13 @@
 // and the device reboots onto their network.
 //
 // Flow:
-//   1. Start WiFi AP: "DCENTaxe_XXXX" (last 4 of MAC, open network)
-//   2. Start HTTP server on 192.168.4.1
+//   1. Start WiFi AP: "DCENTaxe_XXXX" (last 4 of MAC; WPA2 when display is
+//      present with password shown on screen + serial console, or open captive
+//      AP when headless/no display so operators are never locked out)
+//   2. Start HTTP server on 192.168.71.1
 //   3. Serve captive portal HTML (config form)
 //   4. On POST /api/config — validate, save to NVS, reboot
-//   5. DNS redirect: all domains → 192.168.4.1 (captive portal detection)
+//   5. DNS redirect: all domains → 192.168.71.1 (captive portal detection)
 
 use std::io::Write;
 
@@ -158,6 +160,24 @@ fn start_dns_server() {
         .ok();
 }
 
+/// Optional redacted setup/migration notice shown in the captive portal
+/// (e.g. when an imported AxeOS pool used a factory worker or unsupported TLS).
+static PENDING_SETUP_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Record a redacted setup reason to display in the captive portal banner.
+pub fn set_pending_setup_notice(reason: Option<String>) {
+    if let Ok(mut guard) = PENDING_SETUP_NOTICE.lock() {
+        *guard = reason;
+    }
+}
+
+fn current_setup_notice() -> Option<String> {
+    PENDING_SETUP_NOTICE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
 /// Start the provisioning captive portal. Blocks until config is saved.
 ///
 /// Returns the saved config. After this returns, the caller should reboot.
@@ -181,18 +201,34 @@ pub fn run_provisioning(
     // Get MAC address for unique AP name (use AP interface MAC)
     let mac = wifi.ap_netif().get_mac().unwrap_or([0; 6]);
     let ap_ssid = format!("DCENTaxe_{:02X}{:02X}", mac[4], mac[5]);
-    let ap_password = random_setup_password();
+    // On boards with a live screen (OLED or ST7789V), secure the setup AP with
+    // a per-boot random WPA2 password displayed on screen AND printed to the
+    // boot serial console. On headless / displayless boards (`!display.initialized`),
+    // an unseen random WPA2 password would permanently lock out users without a
+    // USB console — start an open captive AP and still log the setup details.
+    let display_present = display.initialized;
+    let ap_password = if display_present {
+        random_setup_password()
+    } else {
+        String::new()
+    };
 
     let mut ssid_buf = heapless::String::<32>::new();
     ssid_buf.push_str(&ap_ssid).ok();
     let mut pass_buf = heapless::String::<64>::new();
-    pass_buf.push_str(&ap_password).ok();
+    if display_present {
+        pass_buf.push_str(&ap_password).ok();
+    }
 
     wifi.set_configuration(&Configuration::AccessPoint(AccessPointConfiguration {
         ssid: ssid_buf,
         channel: 1,
         ssid_hidden: false,
-        auth_method: AuthMethod::WPA2Personal,
+        auth_method: if display_present {
+            AuthMethod::WPA2Personal
+        } else {
+            AuthMethod::None
+        },
         password: pass_buf,
         max_connections: 4,
         ..Default::default()
@@ -204,17 +240,29 @@ pub fn run_provisioning(
     // Wait for AP to fully initialize before starting services
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    info!(
-        "WiFi AP started: '{}' — connect and open http://{}",
-        ap_ssid, AP_IP
-    );
+    if display_present {
+        info!(
+            "WiFi AP started: SSID='{}' WPA2 password='{}' — connect and open http://{}",
+            ap_ssid, ap_password, AP_IP
+        );
+    } else {
+        info!(
+            "WiFi AP started (headless/no display — open setup network): SSID='{}' — connect and open http://{}",
+            ap_ssid, AP_IP
+        );
+    }
 
     // Show setup info on display (no-op on headless boards)
+    let pass_line = if display_present {
+        format!("Pass: {}", ap_password)
+    } else {
+        "Open setup AP".to_string()
+    };
     display.show_status(
         i2c,
         "DCENT_axe Setup",
         &format!("WiFi: {}", ap_ssid),
-        &format!("Pass: {}", ap_password),
+        &pass_line,
         &format!("http://{}", AP_IP),
     );
 
@@ -236,7 +284,11 @@ pub fn run_provisioning(
     // who disconnect from the hotspot and need to rejoin otherwise have no
     // way to recover the randomly-generated password.
     let ssid_for_portal = ap_ssid.clone();
-    let pass_for_portal = ap_password.clone();
+    let pass_for_portal = if display_present {
+        ap_password.clone()
+    } else {
+        "(open — no password)".to_string()
+    };
     server
         .fn_handler(
             "/",
@@ -465,6 +517,7 @@ fn build_submission(
     worker: String,
     pool_pass: String,
     board_model: String,
+    board_version: String,
     frequency: f32,
     voltage: u16,
     owner_password: String,
@@ -477,16 +530,16 @@ fn build_submission(
         return Err("WiFi SSID is required".into());
     }
 
-    if worker == "dcentaxe" || worker.is_empty() {
-        return Err("Bitcoin address required as worker name. Enter your BTC address (bc1q..., 1..., or 3...).".into());
+    // Both owner fields may be omitted when commissioning WiFi only.
+    if !pool_url.is_empty() || !worker.is_empty() {
+        if worker.trim() == "dcentaxe"
+            || worker.trim().is_empty()
+            || crate::config::axeos_pools::is_reserved_factory_worker(&worker)
+        {
+            return Err("Bitcoin address required as worker name. Enter your payout address or pool worker.".into());
+        }
+        crate::config::validate_pool_endpoint(&pool_url, pool_port)?;
     }
-
-    // CFG-12: reject an unconnectable pool endpoint (empty url / port 0 / a
-    // scheme with no host) BEFORE we build + return the config the POST handler
-    // saves and renders "Configuration Saved!" for. The caller surfaces this Err
-    // as HTTP 400, so the operator is told instead of silently saving a config
-    // the miner can never connect with.
-    crate::config::validate_pool_endpoint(&pool_url, pool_port)?;
 
     if let Some(confirm) = owner_password_confirm {
         if confirm != owner_password {
@@ -506,7 +559,7 @@ fn build_submission(
     // If the worker name contains a dot (e.g. "bc1q...address.workername"), validate the part before the dot.
     {
         let addr_part = worker.split('.').next().unwrap_or(&worker);
-        if !is_valid_btc_address(addr_part) {
+        if !worker.is_empty() && !is_valid_btc_address(addr_part) {
             // B-ESP-10: this warn is a read surface (serial console / log buffer);
             // the worker prefix is the operator BTC payout address, so mask it
             // (first6…last4) — enough to recognize the rejected value, no full leak.
@@ -520,7 +573,13 @@ fn build_submission(
     }
 
     let resolved_model = validate_provisioning_board_model(&board_model)?;
-    let resolved_profile = BoardVersionProfile::default_for_model(resolved_model);
+    let resolved_profile = if board_version.trim().is_empty() || !BoardConfig::family_has_ds4432u(resolved_model) {
+        BoardVersionProfile::default_for_model(resolved_model)
+    } else {
+        BoardVersionProfile::find(board_version.trim())
+            .filter(|row| row.model == resolved_model)
+            .ok_or("PCB revision does not match this DS-capable board family")?
+    };
     let resolved_board = BoardConfig::for_profile(resolved_profile);
     let mut donation = crate::config::DonationConfig::default();
     donation.enabled = donation_enabled;
@@ -530,11 +589,17 @@ fn build_submission(
     let mesh_payout = base_worker_address(&worker);
 
     let base_config = DcentAxeConfig {
-        // XPSAFE-8: fan population is per-unit physical truth that no
-        // migration source or setup form knows. Default to the reference
-        // both-headers build; the operator declares otherwise via
-        // `fansPopulated` on /api/system.
-        fans_populated: dcentaxe_hal::board::FanPopulation::Both,
+        // XPSAFE-8 / #9: default fan population follows the resolved board row
+        // (Fan1Only on stock multi-phase Nerd boards, Both on BitAxe Hex/Lucky).
+        fans_populated: resolved_profile.default_fan_population(),
+        owner_pool_saved: true,
+        confirmed_revision: Some(resolved_profile.board_version.to_string()),
+        legacy_xor_pools: Vec::new(),
+        fuse_rated_amps: 0,
+        aio_headroom_w: 0.0,
+        nerdqx_tmp451_verified: false,
+        nerdqaxe_pp_rev7: resolved_profile.board_version == "502",
+        migration_setup_reason: None,
         wifi_ssid: ssid,
         wifi_password: password,
         stratum: dcentaxe_stratum::StratumConfig {
@@ -730,7 +795,7 @@ fn parse_json_submission(body: &str) -> Result<ProvisioningSubmission, String> {
         .unwrap_or_else(|| {
             get_bool(
                 &["donation.enabled", "donation_enabled", "donationEnabled"],
-                true,
+                false,
             )
         });
     let donation_percent = json
@@ -744,14 +809,15 @@ fn parse_json_submission(body: &str) -> Result<ProvisioningSubmission, String> {
                 .find_map(|key| json.get(*key).and_then(|value| value.as_f64()))
                 .map(|value| value as f32)
         })
-        .unwrap_or(2.0);
+        .unwrap_or(0.0);
 
+    let (pool_url, worker) = crate::config::provisioning_pool_json(&json)?;
     build_submission(
         get_str(&["ssid"]),
         get_str(&["password", "wifi_password", "wifiPassword"]),
-        get_str(&["pool_url", "stratumURL"]),
+        pool_url,
         get_u16(&["pool_port", "stratumPort"], 21496),
-        get_str(&["worker", "stratumUser"]),
+        worker,
         {
             let pool_password = get_str(&["pool_password", "stratumPassword"]);
             if pool_password.is_empty() {
@@ -768,6 +834,7 @@ fn parse_json_submission(body: &str) -> Result<ProvisioningSubmission, String> {
                 model
             }
         },
+        get_str(&["board_version", "boardVersion"]),
         get_f32(&["frequency"]),
         get_u16(&["voltage"], 0),
         get_str(&["owner_password", "ownerPassword"]),
@@ -782,19 +849,19 @@ fn parse_json_submission(body: &str) -> Result<ProvisioningSubmission, String> {
 fn parse_form_submission(body: &str) -> Result<ProvisioningSubmission, String> {
     let mut ssid = String::new();
     let mut password = String::new();
-    let mut pool_url = String::from("public-pool.io");
+    let (pool_url, worker) = crate::config::provisioning_pool_form(body);
     let mut pool_port: u16 = 21496;
-    let mut worker = String::from("dcentaxe");
     let mut pool_pass = String::from("x");
     let default_cfg = DcentAxeConfig::default();
     let mut board_model = default_cfg.board_model.clone();
+    let mut board_version = String::new();
     let mut frequency: f32 = 0.0;
     let mut voltage: u16 = 0;
     let mut owner_password = String::new();
     let mut owner_password_confirm = String::new();
     let mut mining_mode = crate::config::MiningMode::Pool;
     let mut donation_enabled = false;
-    let mut donation_percent = 2.0_f32;
+    let mut donation_percent = 0.0_f32;
 
     for pair in body.split('&') {
         let mut kv = pair.splitn(2, '=');
@@ -807,11 +874,10 @@ fn parse_form_submission(body: &str) -> Result<ProvisioningSubmission, String> {
         match key {
             "ssid" => ssid = value,
             "password" | "wifi_password" => password = value,
-            "pool_url" | "stratumURL" => pool_url = value,
             "pool_port" | "stratumPort" => pool_port = value.parse().unwrap_or(21496),
-            "worker" | "stratumUser" => worker = value,
             "pool_password" => pool_pass = value,
             "board_model" | "model" => board_model = value,
+            "board_version" | "boardVersion" => board_version = value,
             "frequency" => frequency = value.parse().unwrap_or(0.0),
             "voltage" => voltage = value.parse().unwrap_or(0),
             "owner_password" | "ownerPassword" => owner_password = value,
@@ -840,6 +906,7 @@ fn parse_form_submission(body: &str) -> Result<ProvisioningSubmission, String> {
         worker,
         pool_pass,
         board_model,
+        board_version,
         frequency,
         voltage,
         owner_password,
@@ -882,8 +949,25 @@ fn portal_html(ap_ssid: &str, ap_password: &str) -> String {
     PORTAL_WIZARD_HTML
         .replace("{{AP_SSID}}", &html_escape(ap_ssid))
         .replace("{{AP_PASSWORD}}", &html_escape(ap_password))
+        .replace(
+            "{{SETUP_NOTICE}}",
+            &current_setup_notice()
+                .map(|reason| {
+                    format!(
+                        "<div class='callout'><b>Owner pool setup required</b><br>{}</div>",
+                        html_escape(&reason)
+                    )
+                })
+                .unwrap_or_default(),
+        )
         .replace("{{DEFAULT_MODEL}}", &default_cfg.board_model)
         .replace("{{MODEL_OPTIONS}}", &portal_model_options())
+        .replace("{{PCB_REVISION}}", if BoardConfig::family_has_ds4432u(default_cfg.bitaxe_model()) {
+            r#"<label for="board_version">Revision printed on the PCB</label><input id="board_version" name="board_version" maxlength="12">"#
+        } else { "" })
+        .replace("{{DS_REVIEW}}", &if BoardConfig::family_has_ds4432u(default_cfg.bitaxe_model()) {
+            format!("<aside class='callout'><b>Experimental DS4432U revisions</b><p>{}</p><p>Save settings to claim the device. After reboot, open the dashboard, sign in as owner, and review the displayed device, PCB revision, route and image. Selecting <code>--accept-ds4432u-risk</code> there confirms “I accept this risk for the displayed device and image.” Saving this form grants no rail permission.</p><label for='dsMinerIp'>Miner IP shown after reboot</label><input id='dsMinerIp' type='text' inputmode='decimal' placeholder='IPv4 address'><button type='button' id='dsOpen'>Review --accept-ds4432u-risk on the running miner</button></aside>", crate::rail_consent::WARNING)
+        } else { String::new() })
         .replace("{{DEFAULT_FREQ}}", &stock.default_frequency.to_string())
         .replace("{{DEFAULT_VOLT}}", &stock.default_voltage_mv.to_string())
         .replace(
@@ -902,22 +986,23 @@ const PORTAL_WIZARD_HTML: &str = r#"<!DOCTYPE html>
 *{box-sizing:border-box}body{margin:0;background:#070710;color:#f4f4f5;font:15px system-ui,sans-serif;min-height:100vh;padding:24px}.shell{max-width:820px;margin:auto;background:#101019;border:1px solid #2b2b39;border-radius:16px;overflow:hidden;box-shadow:0 18px 70px #000}.head{padding:22px 26px;border-bottom:1px solid #2b2b39}.brand{color:#FAA500;font-weight:800;letter-spacing:.08em}.sub,.hint{color:#a1a1aa;font-size:13px}.rail{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;padding:14px;background:#0b0b12}.rail span{font-size:11px;text-align:center;color:#71717a}.rail span.on{color:#FAA500}.rail b{display:block;margin:auto auto 5px;width:24px;height:24px;line-height:24px;border-radius:50%;background:#222230}.rail .on b{background:#FAA500;color:#070710}.content{padding:28px;min-height:410px}.step{display:none}.step.on{display:block}.step h2{color:#FAA500;margin-top:0}label{display:block;color:#d4d4d8;font-size:13px;margin:12px 0 5px}input,select{width:100%;border:1px solid #3f3f50;border-radius:8px;background:#09090f;color:#fff;padding:11px}.row{display:grid;grid-template-columns:1fr 1fr;gap:14px}.callout{padding:14px;border:1px solid #4a3a12;background:#171307;border-radius:9px;margin:14px 0}.toggle{display:flex;align-items:center;gap:10px}.toggle input{width:auto}.pct{font:700 22px ui-monospace;color:#FAA500}.review{display:grid;grid-template-columns:170px 1fr;gap:9px}.review dt{color:#a1a1aa}.review dd{margin:0;word-break:break-word}.actions{display:flex;gap:10px;padding:18px 28px;border-top:1px solid #2b2b39}.actions button{border:1px solid #3f3f50;border-radius:8px;padding:11px 18px;background:#181822;color:#fff;font-weight:700}.actions .primary{margin-left:auto;background:#FAA500;color:#070710;border-color:#FAA500}.actions button:disabled{opacity:.35}.status{padding:0 28px 18px;color:#fca5a5}.ap{font:12px ui-monospace;background:#09090f;padding:10px;border-radius:8px}.ap code{color:#FAA500}@media(max-width:700px){.rail span{font-size:0}.rail{grid-template-columns:repeat(8,1fr)}.row{grid-template-columns:1fr}.review{grid-template-columns:1fr}.content{padding:22px}}
 </style></head><body><div class="shell"><div class="head"><div class="brand">DCENT_axe / FIRST BOOT</div><div class="sub">One onboarding contract, axe transport and amber skin.</div></div>
 <div class="rail" id="rail"></div><form id="configForm" action="/api/config" method="POST"><div class="content">
-<section class="step" data-label="Welcome"><h2>Welcome</h2><p>This wizard secures the device, joins your network, configures mining, and discloses the optional donation before anything is saved.</p><div class="ap">Hotspot: <code>{{AP_SSID}}</code><br>Password: <code>{{AP_PASSWORD}}</code></div><div class="callout">No live pool or wallet credentials are shown on read APIs. You can change every setting later.</div></section>
+<section class="step" data-label="Welcome"><h2>Welcome</h2>{{SETUP_NOTICE}}<p>This wizard secures the device, joins your network, configures mining, and discloses the optional donation before anything is saved.</p><div class="ap">Hotspot: <code>{{AP_SSID}}</code><br>Password: <code>{{AP_PASSWORD}}</code></div><div class="callout">No live pool or wallet credentials are shown on read APIs. You can change every setting later.</div></section>
 <section class="step" data-label="Network"><h2>Network</h2><label for="ssid">WiFi SSID *</label><input id="ssid" name="ssid" required autocomplete="off"><label for="password">WiFi password</label><input type="password" id="password" name="password" autocomplete="new-password"></section>
 <section class="step" data-label="Password"><h2>Owner password</h2><p class="hint">Protects settings, MCP control, and firmware updates.</p><label for="owner_password">Owner password *</label><input type="password" id="owner_password" name="owner_password" required minlength="8"><label for="owner_password_confirm">Confirm password *</label><input type="password" id="owner_password_confirm" name="owner_password_confirm" required minlength="8"></section>
 <section class="step" data-label="Mode" data-skippable="true"><h2>Mining mode</h2><label for="mining_mode">Mode</label><select id="mining_mode" name="mining_mode"><option value="pool">Pool</option><option value="solo">Solo pool</option><option value="gateway-solo" {{LORA_MODE_DISABLED}}>Gateway-solo (LoRa build)</option><option value="mesh-solo" {{LORA_MODE_DISABLED}}>Mesh-solo (LoRa build)</option></select><p class="hint">Pool details on the next step remain the network fallback. LoRa solo modes are fail-closed unless the matching radio build is installed.</p></section>
-<section class="step" data-label="Pool"><h2>Pool</h2><label for="pool_url">Pool URL</label><input id="pool_url" name="pool_url" value="public-pool.io" required><div class="row"><div><label for="pool_port">Port</label><input type="number" id="pool_port" name="pool_port" value="21496" required></div><div><label for="pool_password">Password</label><input id="pool_password" name="pool_password" value="x"></div></div><label for="worker">Worker / payout address *</label><input id="worker" name="worker" required placeholder="bc1q..."><p class="hint">Your worker is masked on all read surfaces.</p></section>
-<section class="step" data-label="Hardware" data-skippable="true"><h2>Hardware</h2><label for="model">Board model</label><select id="model" name="board_model">{{MODEL_OPTIONS}}</select><div class="row"><div><label for="frequency">Frequency (MHz)</label><input type="number" id="frequency" name="frequency" value="{{DEFAULT_FREQ}}" step="5"></div><div><label for="voltage">Voltage (mV)</label><input type="number" id="voltage" name="voltage" value="{{DEFAULT_VOLT}}" step="10"></div></div><p class="hint">Values are clamped through the board safety envelope at submission.</p></section>
-<section class="step" data-label="Donation"><h2>Donation</h2><div class="toggle"><input type="checkbox" id="donation_enabled" name="donation.enabled" value="1" checked><label for="donation_enabled">Enable voluntary donation</label></div><label for="donation_percent">Donation percent: <span class="pct" id="pct">2.0%</span></label><input type="range" id="donation_percent" name="donation.percent" min="0" max="5" step="0.1" value="2"><div class="callout"><b>No mandatory fee — turn it off anytime.</b><br>Time-sliced routing defaults to 72 seconds per hour at 2%. Payout: <code>bc1q04lzwddzgmtjex6jlsv2fwhe4se4jxje6rhzp6</code><br><a style="color:#FAA500" target="_blank" href="https://mempool.space/address/bc1q04lzwddzgmtjex6jlsv2fwhe4se4jxje6rhzp6">Verify payout history</a> · <a style="color:#FAA500" target="_blank" href="https://d-central.tech/donation/">Fund D-Central</a></div></section>
-<section class="step" data-label="Review"><h2>Review</h2><dl class="review"><dt>Network</dt><dd id="rSsid"></dd><dt>Mode</dt><dd id="rMode"></dd><dt>Pool</dt><dd id="rPool"></dd><dt>Worker</dt><dd id="rWorker"></dd><dt>Board</dt><dd id="rBoard"></dd><dt>Donation</dt><dd id="rDonation"></dd></dl><div class="callout">Saving reboots the device. Existing units that receive this release by OTA adopt the disclosed 2% default unless the toggle is turned off.</div></section>
+<section class="step" data-label="Pool" data-skippable="true"><h2>Pool</h2><label for="pool_url">Pool URL</label><input id="pool_url" name="pool_url" value="" required><div class="row"><div><label for="pool_port">Port</label><input type="number" id="pool_port" name="pool_port" value="21496" required></div><div><label for="pool_password">Password</label><input id="pool_password" name="pool_password" value="x"></div></div><label for="worker">Worker / payout address</label><input id="worker" name="worker" placeholder="bc1q..."><p class="hint">Your worker is masked on all read surfaces.</p></section>
+<section class="step" data-label="Hardware" data-skippable="true"><h2>Hardware</h2><label for="model">Board model</label><select id="model" name="board_model">{{MODEL_OPTIONS}}</select>{{PCB_REVISION}}<div class="row"><div><label for="frequency">Frequency (MHz)</label><input type="number" id="frequency" name="frequency" value="{{DEFAULT_FREQ}}" step="5"></div><div><label for="voltage">Voltage (mV)</label><input type="number" id="voltage" name="voltage" value="{{DEFAULT_VOLT}}" step="10"></div></div><p class="hint">Values are clamped through the board safety envelope at submission.</p></section>
+<section class="step" data-label="Donation"><h2>Donation</h2><div class="toggle"><input type="checkbox" id="donation_enabled" name="donation.enabled" value="1"><label for="donation_enabled">Enable voluntary donation</label></div><label for="donation_percent">Donation percent: <span class="pct" id="pct">0.0%</span></label><input type="range" id="donation_percent" name="donation.percent" min="0" max="5" step="0.1" value="0"><div class="callout"><b>No mandatory fee — 0% by default, opt-in anytime.</b><br>Optional time-sliced routing is off by default (0%). Payout: <code>bc1q04lzwddzgmtjex6jlsv2fwhe4se4jxje6rhzp6</code><br><a style="color:#FAA500" target="_blank" href="https://mempool.space/address/bc1q04lzwddzgmtjex6jlsv2fwhe4se4jxje6rhzp6">Verify payout history</a> · <a style="color:#FAA500" target="_blank" href="https://d-central.tech/fund/">Fund D-Central</a></div></section>
+<section class="step" data-label="Review"><h2>Review</h2>{{DS_REVIEW}}<dl class="review"><dt>Network</dt><dd id="rSsid"></dd><dt>Mode</dt><dd id="rMode"></dd><dt>Pool</dt><dd id="rPool"></dd><dt>Worker</dt><dd id="rWorker"></dd><dt>Board</dt><dd id="rBoard"></dd><dt>Donation</dt><dd id="rDonation"></dd></dl><div class="callout">Saving reboots the device. Voluntary donation is 0% (off) by default unless explicitly enabled above.</div></section>
 </div><div id="status" class="status"></div><div class="actions"><button type="button" id="back">Back</button><button type="button" id="skip">Skip</button><button type="button" class="primary" id="next">Next</button><button type="submit" class="primary" id="save" style="display:none">Secure &amp; connect</button></div></form></div>
 <script>
 const labels=['Welcome','Network','Password','Mode','Pool','Hardware','Donation','Review'];let at=0;const steps=[...document.querySelectorAll('.step')],rail=document.getElementById('rail');rail.innerHTML=labels.map((x,i)=>'<span><b>'+(i+1)+'</b>'+x+'</span>').join('');
-const E=id=>document.getElementById(id);function mask(v){v=v.trim();return v.length>12?v.slice(0,6)+'…'+v.slice(-4):v||'—'}function review(){E('rSsid').textContent=E('ssid').value||'—';E('rMode').textContent=E('mining_mode').value;E('rPool').textContent=E('pool_url').value+':'+E('pool_port').value;E('rWorker').textContent=mask(E('worker').value);E('rBoard').textContent=E('model').value;E('rDonation').textContent=E('donation_enabled').checked?E('donation_percent').value+'% voluntary':'Off'}
+const E=id=>document.getElementById(id);function mask(v){v=v.trim();return v.length>12?v.slice(0,6)+'…'+v.slice(-4):v||'—'}function review(){E('rSsid').textContent=E('ssid').value||'—';E('rMode').textContent=E('mining_mode').value;E('rPool').textContent=E('pool_url').value+':'+E('pool_port').value;E('rWorker').textContent=mask(E('worker').value);E('rBoard').textContent=E('model').value+(E('board_version')?' / PCB '+(E('board_version').value||'unconfirmed'):'');E('rDonation').textContent=E('donation_enabled').checked?E('donation_percent').value+'% voluntary':'Off'}
 function show(){steps.forEach((s,i)=>s.classList.toggle('on',i===at));[...rail.children].forEach((s,i)=>s.classList.toggle('on',i<=at));E('back').disabled=at===0;E('skip').style.display=steps[at].dataset.skippable?'block':'none';E('next').style.display=at===steps.length-1?'none':'block';E('save').style.display=at===steps.length-1?'block':'none';if(at===steps.length-1)review()}
 function valid(){const fields=[...steps[at].querySelectorAll('input,select')];for(const f of fields){if(!f.checkValidity()){f.reportValidity();return false}}if(at===2&&E('owner_password').value!==E('owner_password_confirm').value){E('status').textContent='Owner password confirmation does not match.';return false}return true}
-E('next').onclick=()=>{if(valid()){at++;show()}};E('back').onclick=()=>{if(at){at--;show()}};E('skip').onclick=()=>{at++;show()};E('donation_percent').oninput=e=>E('pct').textContent=Number(e.target.value).toFixed(1)+'%';
+E('next').onclick=()=>{if(valid()){at++;show()}};E('back').onclick=()=>{if(at){at--;show()}};E('skip').onclick=()=>{if(steps[at].dataset.label==='Pool'){E('pool_url').value='';E('worker').value=''}at++;show()};E('donation_percent').oninput=e=>E('pct').textContent=Number(e.target.value).toFixed(1)+'%';
 const freq={max:425,ultra:485,hexultra:485,supra:490,hexsupra:490,gamma:525,gammaduo:400,gammaturbo:525},volt={max:1400,ultra:1200,hexultra:1200,supra:1166,hexsupra:1166,gamma:1150,gammaduo:1150,gammaturbo:1150};E('model').value='{{DEFAULT_MODEL}}';E('model').onchange=function(){if(freq[this.value])E('frequency').value=freq[this.value];if(volt[this.value])E('voltage').value=volt[this.value]};
+if(E('dsOpen')) E('dsOpen').onclick=()=>{const ip=E('dsMinerIp').value.trim();if(!/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/.test(ip)||ip.split('.').some(s=>String(Number(s))!==s||Number(s)>255)){E('status').textContent='Enter the miner IP shown after reboot.';return}window.location.assign('http://'+ip+'/#ds4432uBanner')};
 E('configForm').onsubmit=e=>{e.preventDefault();if(!valid())return;E('save').disabled=true;E('status').textContent='Saving configuration…';fetch('/api/config',{method:'POST',body:new URLSearchParams(new FormData(e.target))}).then(async r=>{if(!r.ok)throw new Error(await r.text());E('status').style.color='#86efac';E('status').textContent='Saved. Device is rebooting…';E('save').textContent='Rebooting…'}).catch(err=>{E('status').textContent=err.message;E('save').disabled=false})};show();
 </script></body></html>"#;
 
@@ -982,7 +1067,7 @@ button:disabled{background:#64748b;cursor:not-allowed}
 <div class="section">
 <h2>Mining Pool</h2>
 <label for="pool_url">Pool URL</label>
-<input type="text" id="pool_url" name="pool_url" value="public-pool.io">
+<input type="text" id="pool_url" name="pool_url" value="">
 <div class="row">
 <div>
 <label for="pool_port">Port</label>
@@ -994,7 +1079,7 @@ button:disabled{background:#64748b;cursor:not-allowed}
 </div>
 </div>
 <label for="worker">Worker Name (your BTC address)</label>
-<input type="text" id="worker" name="worker" value="" required placeholder="bc1q... (required)">
+<input type="text" id="worker" name="worker" value="" placeholder="bc1q...">
 <div style="font-size:11px;color:#64748b;margin-top:-8px;margin-bottom:12px">Your BTC wallet address. Mining rewards go here.</div>
 </div>
 

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "expires_at": "2026-12-07T00:00:00Z",
+  "expires_at": "2027-03-01T00:00:00Z",
   "packages": [
     {
       "name": "rumqttc",
@@ -29,31 +29,49 @@
       "advisory": "RUSTSEC-2026-0098",
       "package": "rustls-webpki",
       "version": "0.102.8",
-      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced."
+      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced.",
+      "reviewer": "DCENT_SEC (D-Central Technologies), 0.11.0 WP-34",
+      "reviewed_at": "2026-11-30T00:00:00Z"
     },
     {
       "advisory": "RUSTSEC-2026-0099",
       "package": "rustls-webpki",
       "version": "0.102.8",
-      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced."
+      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced.",
+      "reviewer": "DCENT_SEC (D-Central Technologies), 0.11.0 WP-34",
+      "reviewed_at": "2026-11-30T00:00:00Z"
     },
     {
       "advisory": "RUSTSEC-2026-0049",
       "package": "rustls-webpki",
       "version": "0.102.8",
-      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced."
+      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced.",
+      "reviewer": "DCENT_SEC (D-Central Technologies), 0.11.0 WP-34",
+      "reviewed_at": "2026-11-30T00:00:00Z"
     },
     {
       "advisory": "RUSTSEC-2026-0104",
       "package": "rustls-webpki",
       "version": "0.102.8",
-      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced."
+      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced.",
+      "reviewer": "DCENT_SEC (D-Central Technologies), 0.11.0 WP-34",
+      "reviewed_at": "2026-11-30T00:00:00Z"
     },
     {
       "advisory": "RUSTSEC-2025-0134",
       "package": "rustls-pemfile",
       "version": "2.2.0",
-      "reason": "Unmaintained helper is used only by rumqttc Simple configuration. DCENT injects TlsConfiguration::Rustls; exact adapter and upstream source bytes are enforced."
+      "reason": "Unmaintained helper is used only by rumqttc Simple configuration. DCENT injects TlsConfiguration::Rustls; exact adapter and upstream source bytes are enforced.",
+      "reviewer": "DCENT_SEC (D-Central Technologies), 0.11.0 WP-34",
+      "reviewed_at": "2026-11-30T00:00:00Z"
+    },
+    {
+      "advisory": "RUSTSEC-2026-0382",
+      "package": "rustls-webpki",
+      "version": "0.102.8",
+      "reason": "Only rumqttc uses this crate, solely for its Error enum. Verification uses rustls 0.23 and patched rustls-webpki 0.103. Reviewed source bytes and incoming graph edges are enforced.",
+      "reviewer": "DCENT_SEC (D-Central Technologies), 0.11.0 WP-34",
+      "reviewed_at": "2026-11-30T00:00:00Z"
     }
   ]
 }

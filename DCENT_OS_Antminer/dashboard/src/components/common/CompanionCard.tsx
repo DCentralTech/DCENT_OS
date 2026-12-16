@@ -48,7 +48,7 @@ const ACHIEVEMENTS: CompanionAchievement[] = [
   { id: 'clean-50', name: 'Clean 50', hint: 'Accept 50 shares with no rejects.', test: c => c.accepted >= 50 && c.rejected === 0 },
   { id: 'night-shift', name: 'Night Shift', hint: 'Stay up for 8 hours.', test: c => c.uptimeS >= 28_800 },
   { id: 'marathon', name: 'Marathon', hint: 'Stay up for 24 hours.', test: c => c.uptimeS >= 86_400 },
-  { id: 'efficiency-burn', name: 'Efficiency Burn', hint: 'Run under 85 J/TH with live wall power.', test: c => c.efficiencyJth > 0 && c.efficiencyJth < 85 },
+  { id: 'efficiency-burn', name: 'Efficiency Burn', hint: 'Observe efficiency with live wall power.', test: c => c.efficiencyJth > 0 },
   { id: 'silicon-whisperer', name: 'Silicon Whisperer', hint: 'Complete an autotuner run.', test: c => c.autotunerComplete },
   { id: 'hot-stuff', name: 'Hot Stuff', hint: 'Survive a 65 C+ thermal event.', test: c => c.maxTempC >= 65 },
 ];

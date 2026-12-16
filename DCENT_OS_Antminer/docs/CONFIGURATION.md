@@ -9,13 +9,21 @@ directly over SSH, then restart the daemon (`/etc/init.d/S82dcentrald restart`).
 
 ```toml
 [mining]
-enabled        = false   # fresh installs boot management-only until you enable mining
+enabled        = true    # waits for an owner pool and worker
 frequency_mhz  = 525     # per-platform; the autotuner adjusts within safe bounds
 
 [[pool]]                 # your pool (you keep 100% of this hashtime)
 url      = "stratum+tcp://your.pool:3333"
 worker   = "your-btc-address-or-account"
 password = "x"
+# Sub-1.0 share difficulties: default false = the daemon clamps any pool
+# difficulty below 1.0 to the difficulty-1 target (conservative floor,
+# byte-identical to historical behavior). Set true only if your pool genuinely
+# sends fractional difficulties (solo/lottery pools to low-hashrate miners)
+# AND your platform's nonce source can report sub-difficulty-1 shares — then
+# shares are gated at the true fractional target floor(pdiff_1 / difficulty).
+# Decision record: 
+# honor_fractional_difficulty = false
 
 [donation]               # 0% default — opt-in, transparent, fully disableable
 enabled       = false    # DCENT_OS ships with ZERO mandatory fee
@@ -49,7 +57,7 @@ percentage and is never part of your own pool's failover.
 
 - **`[thermal].fan_max_pwm`** caps fan noise for home/quiet operation. The daemon cuts hash power
   before exceeding this cap; raising it is an explicit choice.
-- **`[mining].enabled = false`** keeps a fresh unit management-only (no hash power) until you opt in.
+- Fresh images wait for your pool URL and worker. Set **`[mining].enabled = false`** to pause mining. Pool configuration cannot grant consent for a crash-cut gap; review the risk and confirm `--accept-crash-cut-gap` for the displayed Antminer device, revision, route and image.
 - Voltage and frequency are bounded by per-chip silicon profiles with hard clamps you can't exceed
   from config.
 

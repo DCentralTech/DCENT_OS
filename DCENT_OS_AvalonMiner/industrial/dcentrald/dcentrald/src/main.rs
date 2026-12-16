@@ -18,9 +18,11 @@
 // References:
 //   -  (Plan 3)
 //   - dcentos-esp/dcentaxe/src/main.rs:1868-2020 — wiring template
-//
+//   -
 //   -  — Avalon_mm is BUSL-1.1, cleanroom RE only
 
+mod a3197s_runtime;
+mod api_server;
 mod bridge;
 mod config;
 mod nano3_observer;
@@ -30,6 +32,8 @@ pub mod nano3_watchdog_backend;
 mod ownership;
 mod platform;
 mod stock_observer;
+
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use tracing::{error, info};
@@ -63,8 +67,11 @@ fn main() -> Result<()> {
             .block_on(nano3_observer::run_once());
     }
 
+    let api_status_only =
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--api-status-only"));
+
     info!("dcentrald-avalon {} starting", env!("CARGO_PKG_VERSION"));
-    info!("target: explicitly profiled Canaan Avalon devices (Nano 3 non-S + industrial)");
+    info!("target: explicitly profiled Canaan Avalon devices (Nano 3/3S + Avalon Q + industrial)");
 
     let board = platform::detect_platform();
     info!(?board, "platform detection complete");
@@ -82,7 +89,8 @@ fn main() -> Result<()> {
     // still pure data: no transport or actuator is opened here. Nano 3 has its
     // own K230/non-S identity-only profile and is never projected into the K210
     // industrial registry.
-    match cfg.resolve_target()? {
+    let resolved_target = cfg.resolve_target()?;
+    match resolved_target {
         Some(config::ResolvedTargetProfile::Industrial(profile)) => info!(
             model = profile.model_id,
             product = profile.product_token,
@@ -91,6 +99,18 @@ fn main() -> Result<()> {
             firmware_ver = profile.firmware_ver,
             energizable = profile.is_energizable(),
             "board profile resolved from registry (descriptive only — no chain parameters)"
+        ),
+        Some(config::ResolvedTargetProfile::AvalonQ(profile)) => info!(
+            model = profile.model_id,
+            product = profile.product_name,
+            silicon = %profile.silicon,
+            soc = profile.controller_soc_name,
+            chains = profile.chain_count,
+            fans = profile.fan_count,
+            psu = profile.psu_model,
+            native_tx_authorized = profile.native_tx_authorized(),
+            energizable = profile.is_energizable(),
+            "Avalon Q target profile resolved (identity only; B14/B15/B16 bench capture owed)"
         ),
         Some(config::ResolvedTargetProfile::Nano3(profile)) => info!(
             model = profile.model_id,
@@ -104,39 +124,134 @@ fn main() -> Result<()> {
             energizable = profile.is_energizable(),
             "Nano 3 target profile resolved (identity only; non-3S; no TX or mining authority)"
         ),
+        Some(config::ResolvedTargetProfile::Nano3s(profile)) => info!(
+            model = profile.model_id,
+            product = profile.product_name,
+            variant = %profile.variant,
+            controller_soc = %profile.controller_soc,
+            rt_chain_uart = profile.rt_chain_uart,
+            asic_family = profile.asic_family,
+            required_observed_asics = profile.required_observed_asic_count,
+            enumeration_baud = profile.enumeration_baud,
+            native_tx_authorized = profile.native_tx_authorized(),
+            energizable = profile.is_energizable(),
+            "Nano 3S target profile resolved (development stage, identity only; \
+             register map is desk evidence from the TNA-OS RE; no TX or mining authority)"
+        ),
         None => info!("no [miner].model configured; target registries not consulted"),
     }
 
+    let runtime = Arc::new(Mutex::new(a3197s_runtime::A3197sRuntime::from_config(
+        &cfg,
+        resolved_target,
+        0,
+    )));
+
+    // Read-only status/OTA + CGMiner 4028 API server mode: serves honest
+    // status & locked OTA validation WITHOUT energizing rails or opening any
+    // ASIC transport (BenchConfirm gates stay 100% fail-closed).
+    if api_status_only {
+        return run_api_servers_only(&cfg, runtime);
+    }
+
     // Final fail-closed gate before `run_unix_main` can open mm_pkg or any
-    // future native UART transport. The explicit Nano 3 error names every
-    // missing independent cut/TX/cooling/sensor/watchdog custody requirement.
+    // future native UART transport. The explicit Nano 3/3S/Avalon Q errors name
+    // every missing cut/TX/cooling/sensor/watchdog/bench custody requirement.
     let _production_profile = cfg.validate_for_mining()?;
+    a3197s_runtime::verify_a3197s_admission()?;
 
     #[cfg(not(unix))]
     {
+        let _ = runtime;
         error!("dcentrald-avalon requires a Unix host (SysV msgq is unsupported on Windows)");
         return Ok(());
     }
 
     #[cfg(unix)]
     {
-        run_unix_main(&cfg)
+        run_unix_main(&cfg, runtime)
     }
 }
 
+fn run_api_servers_only(
+    cfg: &config::Config,
+    runtime: Arc<Mutex<a3197s_runtime::A3197sRuntime>>,
+) -> Result<()> {
+    let http_bind = cfg
+        .api
+        .http_bind
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+    let cgminer_bind = cfg
+        .api
+        .cgminer_bind
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:4028".to_string());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let http_rt = Arc::clone(&runtime);
+        let cg_rt = Arc::clone(&runtime);
+        tokio::try_join!(
+            api_server::serve_http_api(http_bind, http_rt),
+            api_server::serve_cgminer_api(cgminer_bind, cg_rt),
+        )?;
+        Ok(())
+    })
+}
+
 #[cfg(unix)]
-fn run_unix_main(cfg: &config::Config) -> Result<()> {
+#[allow(deprecated)]
+fn run_unix_main(
+    cfg: &config::Config,
+    runtime: Arc<Mutex<a3197s_runtime::A3197sRuntime>>,
+) -> Result<()> {
     use std::cell::RefCell;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use tracing::{debug, warn};
 
-    use dcentaxe_asic::common::{AsicModel, AsicResult};
+    use dcentaxe_asic::common::AsicModel;
     use dcentaxe_asic::AsicDriver;
     use dcentaxe_mining::dispatcher::{DispatcherConfig, MiningDispatcher};
     use dcentaxe_stratum::{MiningEvent, MiningWork, StratumClient, StratumConfig, StratumEvent};
     use dcentrald_avalon_asic::AvalonShimDriver;
+
+    if cfg.api.http_bind.is_some() || cfg.api.cgminer_bind.is_some() {
+        let http_bind = cfg.api.http_bind.clone();
+        let cgminer_bind = cfg.api.cgminer_bind.clone();
+        let api_rt = Arc::clone(&runtime);
+        let _api_thread = std::thread::Builder::new()
+            .name("avalon-api".into())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async move {
+                        if let Some(addr) = http_bind {
+                            let hrt = Arc::clone(&api_rt);
+                            tokio::spawn(async move {
+                                if let Err(e) = api_server::serve_http_api(addr, hrt).await {
+                                    error!(error = %e, "HTTP status/OTA server exited");
+                                }
+                            });
+                        }
+                        if let Some(addr) = cgminer_bind {
+                            let crt = Arc::clone(&api_rt);
+                            tokio::spawn(async move {
+                                if let Err(e) = api_server::serve_cgminer_api(addr, crt).await {
+                                    error!(error = %e, "CGMiner 4028 server exited");
+                                }
+                            });
+                        }
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+    }
 
     let mut driver = match AvalonShimDriver::open_default() {
         Ok(d) => {
@@ -203,17 +318,7 @@ fn run_unix_main(cfg: &config::Config) -> Result<()> {
         match driver_cell.borrow_mut().read_responses(LOOP_TICK_MS as u16) {
             Ok(rs) => rs
                 .into_iter()
-                .filter_map(|r| match r {
-                    AsicResult::Nonce {
-                        job_id,
-                        nonce,
-                        rolled_version,
-                        rolled_ntime,
-                        asic_nr,
-                        ..
-                    } => Some((job_id, nonce, rolled_version, rolled_ntime, asic_nr)),
-                    AsicResult::Register { .. } => None,
-                })
+                .filter_map(bridge::avalon_nonce_for_dispatcher)
                 .collect(),
             Err(e) => {
                 debug!(error = %e, "read_responses failed");

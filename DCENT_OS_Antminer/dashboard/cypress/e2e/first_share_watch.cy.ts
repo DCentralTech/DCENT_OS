@@ -3,18 +3,20 @@
 const WATCH_KEY = 'dcentos-first-share-watch';
 const BASELINE_KEY = 'dcentos-first-share-watch-baseline';
 
-type Phase = 0 | 1 | 2;
+type Phase = 0 | 1 | 2 | 3;
 
 function statusForPhase(phase: Phase) {
-  const accepted = phase >= 2 ? 1 : 0;
-  const poolStatus = phase === 0 ? 'connecting' : phase === 1 ? 'authorized' : 'mining';
+  const accepted = phase >= 3 ? 1 : 0;
+  const rejected = phase >= 2 ? 1 : 0;
+  const poolStatus = phase === 0 ? 'connecting' : phase < 3 ? 'authorized' : 'mining';
   return {
     hashrate_ghs: phase === 0 ? 0 : 12_000,
     hashrate_5s_ghs: phase === 0 ? 0 : 12_000,
     accepted,
-    rejected: 0,
+    rejected,
     uptime_s: 240,
     firmware_version: '0.5.0',
+    mining_capable: true, mining_operation: { consent: 'covered', interlock: 'clear', pool_configured: true, hashing: true },
     mode: 'standard',
     chains: [
       {
@@ -58,10 +60,11 @@ function statusForPhase(phase: Phase) {
 
 function postureForPhase(phase: Phase) {
   const jobAvailable = phase >= 1;
-  const accepted = phase >= 2 ? 1 : 0;
+  const accepted = phase >= 3 ? 1 : 0;
+  const rejected = phase >= 2 ? 1 : 0;
   return {
     schema: 'dcentos.mining.work.posture.v1',
-    status: phase === 0 ? 'connecting' : phase === 1 ? 'mining_capable' : 'active',
+    status: phase === 0 ? 'connecting' : phase < 3 ? 'mining_capable' : 'active',
     read_only: true,
     control_actions: false,
     hardware_writes: false,
@@ -74,7 +77,7 @@ function postureForPhase(phase: Phase) {
     pool: {
       available: true,
       url: 'stratum+tcp://pool.example.com:3333',
-      status: phase === 0 ? 'connecting' : phase === 1 ? 'authorized' : 'mining',
+      status: phase === 0 ? 'connecting' : phase < 3 ? 'authorized' : 'mining',
       active: phase >= 1,
       connected: phase >= 1,
       connecting: phase === 0,
@@ -140,9 +143,9 @@ function postureForPhase(phase: Phase) {
     shares: {
       available: true,
       accepted_total: accepted,
-      rejected_total: 0,
+      rejected_total: rejected,
       accept_rate_pct: accepted > 0 ? 100 : 0,
-      reject_rate_pct: 0,
+      reject_rate_pct: rejected > 0 && accepted === 0 ? 100 : 0,
       recent_count: accepted > 0 ? 1 : 0,
       latest_event_age_s: accepted > 0 ? 8 : null,
       recent_events: accepted > 0 ? shareEvents() : [],
@@ -176,7 +179,7 @@ function installWatchFixtures(getPhase: () => Phase) {
     req.reply({ statusCode: 200, body: postureForPhase(getPhase()) });
   }).as('posture');
   cy.intercept('GET', '/api/history/shares', req => {
-    req.reply({ statusCode: 200, body: { events: getPhase() >= 2 ? shareEvents() : [] } });
+    req.reply({ statusCode: 200, body: { events: getPhase() >= 3 ? shareEvents() : [] } });
   }).as('shareHistory');
 }
 
@@ -209,11 +212,20 @@ describe('First-Share Watch', () => {
     cy.get('[data-testid="first-share-step-connected"]').should('have.class', 'is-done');
     cy.get('[data-testid="first-share-step-authorized"]').should('have.class', 'is-done');
     cy.get('[data-testid="first-share-step-job"]').should('have.class', 'is-done');
+    // Unresolved writes alone must not claim confirmed pool submission.
+    cy.get('[data-testid="first-share-step-submitted"]')
+      .should('have.class', 'is-current')
+      .and('contain.text', '1 unresolved share write attempt; pool receipt is not confirmed.');
+
+    cy.then(() => {
+      phase.current = 2;
+    });
+    cy.wait(5500);
     cy.get('[data-testid="first-share-step-submitted"]').should('have.class', 'is-done');
     cy.get('[data-testid="first-share-step-accepted"]').should('have.class', 'is-current');
 
     cy.then(() => {
-      phase.current = 2;
+      phase.current = 3;
     });
     cy.wait(5500);
     cy.get('[data-testid="first-share-watch-card"]').should('be.visible');
@@ -230,7 +242,7 @@ describe('First-Share Watch', () => {
   });
 
   it('does not show when accepted shares predate the watch baseline', () => {
-    installWatchFixtures(() => 2);
+    installWatchFixtures(() => 3);
 
     cy.visit('/', { onBeforeLoad: armWatch });
     cy.wait('@status');

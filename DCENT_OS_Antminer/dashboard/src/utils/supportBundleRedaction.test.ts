@@ -53,14 +53,14 @@ describe('support bundle redaction', () => {
         worker: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq.rig2',
       },
       system: {
-        mac: 'aa:bb:cc:dd:ee:ff',
-        macAddr: '32304127f6ab', // colonless field value
+        mac: '02:00:00:00:00:25',
+        macAddr: '020000000025', // colonless field value
         miner_serial: 'ANTS9-DEADBEEF-0001',
         mac_present: true, // boolean must survive (only string values redact)
       },
       logs: [
         'first-light: enumerated 189 chips for bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq',
-        'net: link up on aa:bb:cc:dd:ee:ff',
+        'net: link up on 02:00:00:00:00:25',
       ],
     };
 
@@ -68,8 +68,8 @@ describe('support bundle redaction', () => {
     const encoded = JSON.stringify(redacted);
 
     expect(encoded).not.toContain('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq');
-    expect(encoded).not.toContain('aa:bb:cc:dd:ee:ff');
-    expect(encoded).not.toContain('32304127f6ab');
+    expect(encoded).not.toContain('02:00:00:00:00:25');
+    expect(encoded).not.toContain('020000000025');
     expect(encoded).not.toContain('ANTS9-DEADBEEF-0001');
     expect(encoded).toContain(SUPPORT_BUNDLE_REDACTED);
     // Boolean presence flags are not PII and must survive.

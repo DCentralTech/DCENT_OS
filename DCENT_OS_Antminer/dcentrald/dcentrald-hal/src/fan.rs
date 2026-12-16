@@ -94,10 +94,31 @@ pub const PWM_QUIET_BOOT: u8 = 10;
 /// Must stay equal to `dcentrald_common::HOME_FAN_PWM_SAFETY_MAX` (pinned in tests).
 pub const PWM_SAFETY_MAX: u8 = 30;
 
+/// Explicit Home/Quiet mode fan PWM ceiling (strictly equal to [`PWM_SAFETY_MAX`]).
+pub const PWM_HOME_MAX: u8 = PWM_SAFETY_MAX;
+
 /// Safety maximum PWM for industrial full-power S19j Pro / S19 hashrates.
 /// User-configurable via profile.fan_max_pwm; 80 is the upper envelope seen
 /// in BraiinsOS on am2 under sustained 64+ TH/s load.
 pub const PWM_INDUSTRIAL_MAX: u8 = 80;
+
+/// Resolve the active fan PWM ceiling for the configured operating mode.
+///
+/// **Fail-closed:** ONLY explicit non-home operating modes (`standard`,
+/// `advanced`, `industrial`, `hacker`, `performance`, `balanced`, `mining`)
+/// honor `configured_max_pwm` up to [`PWM_MAX`] (100 PWM) so 2.7–3.5 kW miners
+/// can cool under full load and HOT thermal escalation. Home/Quiet/Heating
+/// aliases (`""`, `"home"`, `"quiet"`, `"silent"`, `"heater"`, `"heating"`,
+/// `"home_quiet"`) and ANY unknown or misspelled mode string remain strictly
+/// capped at [`PWM_HOME_MAX`] (30 PWM).
+pub fn mode_fan_pwm_ceiling(mode_active: &str, configured_max_pwm: u8) -> u8 {
+    let normalized = mode_active.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "standard" | "advanced" | "industrial" | "hacker" | "performance" | "balanced"
+        | "mining" => configured_max_pwm.min(PWM_MAX),
+        _ => configured_max_pwm.min(PWM_HOME_MAX),
+    }
+}
 
 /// Fan hardware variant (drives how many tach channels to read).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,7 +736,7 @@ impl FanController {
     pub fn get_rpm(&self) -> u32 {
         let rps_list = self.read_all_rps();
         let max_rps = rps_list.iter().copied().max().unwrap_or(0);
-        max_rps * 60
+        rpm_from_rps(max_rps)
     }
 
     /// Read RPM evidence by physical fan position using the variant's explicit
@@ -723,17 +744,7 @@ impl FanController {
     /// behind another channel's higher RPM.
     pub fn get_tach_snapshot(&self) -> FanTachSnapshot {
         let rps = self.read_all_rps();
-        let rpm_by_physical_fan = (0..self.variant.physical_fan_count())
-            .map(|physical_fan| {
-                self.variant
-                    .tach_channel_for_physical_fan(physical_fan)
-                    .map(|tach_channel| rps.get(tach_channel as usize).copied().unwrap_or(0) * 60)
-            })
-            .collect();
-        FanTachSnapshot {
-            variant: self.variant,
-            rpm_by_physical_fan,
-        }
+        tach_snapshot_from_rps(self.variant, &rps)
     }
 
     /// Get the current PWM value (0-100).
@@ -828,22 +839,46 @@ impl FanController {
     }
 }
 
+/// An unrepresentable tach conversion is not evidence of motion. Preserve
+/// zero in the existing RPM APIs so startup motion admission refuses it and
+/// runtime fan-loss policy can act, rather than wrapping to a positive RPM.
+/// This is an arithmetic bound, not a hardware-calibrated maximum fan speed.
+fn rpm_from_rps(rps: u32) -> u32 {
+    rps.checked_mul(60).unwrap_or(0)
+}
+
+fn tach_snapshot_from_rps(variant: FanVariant, rps: &[u32]) -> FanTachSnapshot {
+    let rpm_by_physical_fan = (0..variant.physical_fan_count())
+        .map(|physical_fan| {
+            variant
+                .tach_channel_for_physical_fan(physical_fan)
+                .map(|tach_channel| {
+                    rpm_from_rps(rps.get(tach_channel as usize).copied().unwrap_or(0))
+                })
+        })
+        .collect();
+    FanTachSnapshot {
+        variant,
+        rpm_by_physical_fan,
+    }
+}
+
 fn per_fan_rpm_from_rps(variant: FanVariant, rps_list: &[u32]) -> Vec<(u8, u32)> {
     let mut fans = Vec::new();
     match variant {
         FanVariant::Am1S9 => {
             // S9 suppresses unwired fan 0 (common hardware configuration).
             if rps_list.first().copied().unwrap_or(0) > 0 {
-                fans.push((0, rps_list[0] * 60));
+                fans.push((0, rpm_from_rps(rps_list[0])));
             }
             if let Some(&rps1) = rps_list.get(1) {
-                fans.push((1, rps1 * 60));
+                fans.push((1, rpm_from_rps(rps1)));
             }
         }
         FanVariant::Am2Uio16 => {
             // All 4 channels exposed so a failed fan is visible (not hidden).
             for (idx, rps) in rps_list.iter().copied().enumerate() {
-                fans.push((idx as u8, rps * 60));
+                fans.push((idx as u8, rpm_from_rps(rps)));
             }
         }
     }
@@ -928,6 +963,43 @@ mod tests {
             PWM_SAFETY_MAX, 30,
             "home-safe fan cap must stay PWM 30 (fan-never-blast rule)"
         );
+        assert_eq!(PWM_HOME_MAX, PWM_SAFETY_MAX);
+        // Fail-closed: home/quiet/heating aliases and any unknown/typo string cap at 30.
+        for home_or_unknown in [
+            "",
+            "home",
+            "HOME",
+            "quiet",
+            "silent",
+            "heater",
+            "heating",
+            "Heating",
+            "home_quiet",
+            "standrad",
+            "unknown_mode",
+        ] {
+            assert_eq!(
+                mode_fan_pwm_ceiling(home_or_unknown, 100),
+                PWM_HOME_MAX,
+                "mode {home_or_unknown:?} must fail closed to PWM_HOME_MAX"
+            );
+            assert_eq!(mode_fan_pwm_ceiling(home_or_unknown, 20), 20);
+        }
+        // Explicit non-home modes honor configured_max_pwm up to PWM_MAX (100).
+        for non_home in [
+            "standard",
+            "STANDARD",
+            "advanced",
+            "industrial",
+            "hacker",
+            "performance",
+            "balanced",
+            "mining",
+        ] {
+            assert_eq!(mode_fan_pwm_ceiling(non_home, 80), 80);
+            assert_eq!(mode_fan_pwm_ceiling(non_home, 100), PWM_MAX);
+            assert_eq!(mode_fan_pwm_ceiling(non_home, 127), PWM_MAX);
+        }
     }
 
     /// The final floor-level clamp must cap at the IP ceiling (the BraiinsOS
@@ -1005,6 +1077,60 @@ mod tests {
             per_fan_rpm_from_rps(FanVariant::Am2Uio16, &[0, 42, 0, 1]),
             vec![(0, 0), (1, 2520), (2, 0), (3, 60)],
             "AM2 must expose all four fans, including stalled zero-RPM channels"
+        );
+    }
+
+    #[test]
+    fn tach_conversion_rejects_overflow_without_changing_representable_values() {
+        let largest = u32::MAX / 60;
+        for rps in [0, 1, 42, largest - 1, largest] {
+            assert_eq!(u64::from(rpm_from_rps(rps)), u64::from(rps) * 60);
+        }
+        for rps in [largest + 1, u32::MAX - 1, u32::MAX] {
+            assert!(u64::from(rps) * 60 > u64::from(u32::MAX));
+            assert_eq!(rpm_from_rps(rps), 0, "overflow cannot prove motion");
+        }
+    }
+
+    #[test]
+    fn overflowing_required_tach_refuses_startup_motion_in_both_variants() {
+        for invalid in [u32::MAX / 60 + 1, u32::MAX] {
+            let s9 = tach_snapshot_from_rps(FanVariant::Am1S9, &[0, invalid]);
+            assert_eq!(s9.rpm_by_physical_fan, vec![None, Some(0)]);
+            assert!(!s9.all_required_channels_moving());
+            assert_eq!(
+                per_fan_rpm_from_rps(FanVariant::Am1S9, &[0, invalid]),
+                vec![(1, 0)]
+            );
+            for failed_channel in 0..4 {
+                let mut raw = [42, 43, 44, 45];
+                raw[failed_channel] = invalid;
+                let snapshot = tach_snapshot_from_rps(FanVariant::Am2Uio16, &raw);
+                let per_fan = per_fan_rpm_from_rps(FanVariant::Am2Uio16, &raw);
+                assert!(!snapshot.all_required_channels_moving());
+                assert_eq!(per_fan.len(), 4, "invalid tach must stay visible");
+                for channel in 0..4 {
+                    let expected = if channel == failed_channel {
+                        0
+                    } else {
+                        raw[channel] * 60
+                    };
+                    assert_eq!(snapshot.rpm_by_physical_fan[channel], Some(expected));
+                    assert_eq!(per_fan[channel], (channel as u8, expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unwired_s9_tach_does_not_become_required_on_conversion_failure() {
+        let snapshot = tach_snapshot_from_rps(FanVariant::Am1S9, &[u32::MAX, 42]);
+        assert_eq!(snapshot.rpm_by_physical_fan, vec![None, Some(2520)]);
+        assert!(snapshot.all_required_channels_moving());
+        assert_eq!(
+            per_fan_rpm_from_rps(FanVariant::Am1S9, &[u32::MAX, 42]),
+            vec![(0, 0), (1, 2520)],
+            "legacy diagnostic channel visibility is unchanged"
         );
     }
 

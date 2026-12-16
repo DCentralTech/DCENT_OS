@@ -40,7 +40,8 @@ tar -tf "$WORK/payload.tar" > "$WORK/members" || fail archive_invalid
 printf '%s\n' am2-fabric.itb dcentrald.toml env.boot kernel network-static request rootfs ssh-authorized_keys ssh-host-ed25519 ssh-host-rsa > "$WORK/expected-members"
 sort "$WORK/members" > "$WORK/sorted-members"
 cmp "$WORK/expected-members" "$WORK/sorted-members" || fail archive_inventory
-tar -tvf "$WORK/payload.tar" | awk 'substr($0,1,1)!="-" {exit 1}' || fail archive_nonregular_member
+tar -tvf "$WORK/payload.tar" > "$WORK/verbose-members" || fail archive_invalid
+awk 'substr($0,1,1)!="-" {exit 1}' "$WORK/verbose-members" || fail archive_nonregular_member
 mkdir -m 700 "$WORK/inputs"
 tar -xf "$WORK/payload.tar" -C "$WORK/inputs" || fail archive_extract
 rm "$WORK/payload.tar"

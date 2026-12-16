@@ -42,7 +42,8 @@ use dcentrald_hal::platform::{
 use dcentrald_hal::watchdog::Watchdog;
 use dcentrald_hal::xadc::Xadc;
 use dcentrald_silicon_profiles::sensor_topology::SensorSweep;
-use dcentrald_thermal::controller::{ThermalAction, ThermalController};
+use dcentrald_thermal::controller::{ControllerEmergencyCause, ThermalAction, ThermalController};
+use dcentrald_thermal::curtailment::{CurtailmentOwner, CurtailmentState};
 use dcentrald_thermal::profiles::ThermalProfile;
 
 use crate::asic_identity_publication::{
@@ -70,7 +71,7 @@ use crate::runtime::safety_watchdog::{
 };
 use crate::runtime::task_guard::{
     RuntimeTaskGuard, StandardMiningActorQuiescenceReceipt, StandardMiningActorSlot,
-    StandardMiningTaskGuard,
+    StandardMiningTaskGuard, TaskStopSummary,
 };
 use crate::runtime::teardown_budget::{
     TeardownBudgetIssuer, TeardownBudgetPolicy, TeardownBudgetView, TeardownDisarmAuthority,
@@ -85,6 +86,10 @@ use crate::runtime::watchdog_feed_gate::{
 use crate::voltage_mailbox::{voltage_command_mailbox, VoltageCommandSender, VoltageTrySendError};
 use crate::work_dispatcher::{VoltageCommand, VoltageCommandReply};
 
+use dcentrald_common::init_watchdog_custody::{
+    handoff_marker_disposition, handoff_retry_wait, CustodyHandoffPolicy,
+    HandoffMarkerDisposition, CUSTODY_MARKER_DIR, HANDOFF_REQUEST_MARKER, OWNER_MARKER,
+};
 use dcentrald_common::mutation_disposition::{
     admit_hardware_after_mutation_adjudication, clear_mutation_disposition,
     current_slot_image_identity, load_and_adjudicate_mutation_disposition,
@@ -99,7 +104,7 @@ use dcentrald_common::thermal_lockout::{
 };
 use dcentrald_common::{
     map_watchdog_safety_state, measured_startup_thermal_state,
-    should_revoke_work_dispatch_for_controller_health, ControllerHeartbeatObservation,
+    ControllerHeartbeatObservation,
     DispatchRevocationCause, HeartbeatRequirement, ThermalSafetyState, WatchdogSafetyState,
     WorkDispatchAdmissionPublication, WorkDispatchAdmissionReceipt, WorkDispatchLifecycle,
     WorkDispatchSafetyError, WorkDispatchSafetyInputs,
@@ -1703,23 +1708,40 @@ fn fan_pwm_percent(pwm: u8) -> u8 {
 /// per-channel loads; treating the resulting zeroes as measured stopped fans
 /// would turn I/O loss into a false FanPanic. Re-readiness requires a complete
 /// measurement window, so an unavailable second check cannot ABA back to ready
-/// during this call.
+/// during this call. On Zynq the wiring-aware snapshot represents an unwired
+/// position as None and a required tach reporting zero as Some(0).
 fn collect_fan_tach_evidence<Available, Read>(
     mut available: Available,
     read: Read,
 ) -> (bool, Vec<u32>)
 where
     Available: FnMut() -> bool,
-    Read: FnOnce() -> Vec<u32>,
+    Read: FnOnce() -> Vec<Option<u32>>,
 {
     if !available() {
         return (false, Vec::new());
     }
-    let readings = read();
+    let readings: Vec<u32> = read().into_iter().flatten().collect();
     if readings.is_empty() || !available() {
         return (false, Vec::new());
     }
     (true, readings)
+}
+
+fn read_fan_tach_evidence(fan: Option<&FanController>) -> (bool, Vec<u32>) {
+    fan.map(|fan| {
+        collect_fan_tach_evidence(
+            || fan.tach_available(),
+            || fan.get_tach_snapshot().rpm_by_physical_fan,
+        )
+    })
+    .unwrap_or_default()
+}
+
+fn fan_recovery_proven(tach_available: bool, rpms: &[u32], minimum_fans: u8) -> bool {
+    tach_available
+        && rpms.len() >= usize::from(minimum_fans.max(1))
+        && rpms.iter().all(|rpm| *rpm > 0)
 }
 
 #[cfg(test)]
@@ -1734,7 +1756,7 @@ mod fan_tach_evidence_tests {
             || available.get(),
             || {
                 available.set(false);
-                vec![0, 0, 0, 0]
+                vec![Some(0); 4]
             },
         );
         assert!(!admitted);
@@ -1743,10 +1765,23 @@ mod fan_tach_evidence_tests {
 
     #[test]
     fn stable_available_snapshot_preserves_per_fan_readings() {
-        let (admitted, readings) =
-            collect_fan_tach_evidence(|| true, || vec![1200, 1180, 1210, 1195]);
+        let (admitted, readings) = collect_fan_tach_evidence(
+            || true,
+            || vec![Some(1200), Some(1180), Some(1210), Some(1195)],
+        );
         assert!(admitted);
         assert_eq!(readings, [1200, 1180, 1210, 1195]);
+    }
+
+    #[test]
+    fn am1_unwired_position_is_excluded_and_required_zero_is_retained() {
+        let (available, readings) = collect_fan_tach_evidence(|| true, || vec![None, Some(2520)]);
+        assert!(available);
+        assert_eq!(readings, [2520]);
+
+        let (available, readings) = collect_fan_tach_evidence(|| true, || vec![None, Some(0)]);
+        assert!(available);
+        assert_eq!(readings, [0]);
     }
 
     #[test]
@@ -2158,98 +2193,66 @@ fn hardware_bringup_permitted(cooling: &CoolingReadiness, presence: &[BoardPrese
     matches!(cooling, CoolingReadiness::Ready { .. }) && presence.contains(&BoardPresence::Present)
 }
 
-/// C3a fix lane (DCENT_Thermal merge condition): the autotuner first-boot
-/// start gate's fan-evidence rule — ALL observable per-fan tach channels
-/// must show motion before characterization may begin. A partially stalled
-/// fan array (e.g. 3 of 4 fans at 0 RPM) must PARK, not pass: the
-/// gate-open event is immediately followed by a characterization search
-/// that can probe above stock (750 vs 650 nominal on S9). Mirrors the P0
-/// preflight's own rule (`cooling_readiness_from_tach` refuses when any
-/// observable channel's max sample is 0) and the S19k stock admission
-/// (all 4 channels >= 2000 RPM). The legacy primary-tach arm survives ONLY
-/// as the fallback when no per-fan channels are observable (`per_fan`
-/// empty). A declared fanless (external-loop) medium keeps its bypass —
-/// there is no fan actuator to check. Fail-closed: an air-shaped variant
-/// with no fan telemetry parks.
+/// Every required tach must show motion before the autotuner can characterize
+/// an air-cooled unit. The thermal loop and this gate use the variant's
+/// wiring-aware evidence from the admitted fan owner. A declared external loop
+/// has no chassis fan actuator to sample.
 fn autotuner_gate_fans_ok(
     fanless_medium: bool,
-    primary_tach_rpm: u32,
-    per_fan: &[dcentrald_api::PerFanReading],
+    read_tach: impl FnOnce() -> (bool, Vec<u32>),
 ) -> bool {
     if fanless_medium {
         return true;
     }
-    if per_fan.is_empty() {
-        // No per-fan channels observable — fall back to the legacy
-        // primary-tach motion check.
-        return primary_tach_rpm > 0;
-    }
-    per_fan.iter().all(|f| f.rpm > 0)
+    let (available, readings) = read_tach();
+    available && readings.iter().min().is_some_and(|&rpm| rpm > 0)
 }
 
 #[cfg(test)]
 mod autotuner_start_gate_fans_policy_tests {
-    //! C3a fix lane (DCENT_Thermal merge condition) pins for the autotuner
-    //! first-boot gate's fan rule — mirrors `cooling_readiness_from_tach`'s
-    //! zero-channel and partial-stall cases (`hardware_preflight_policy_tests`
-    //! above): the characterization gate must never admit a fan array the P0
-    //! preflight itself would have refused.
-    use super::autotuner_gate_fans_ok;
-    use dcentrald_api::PerFanReading;
+    use super::{autotuner_gate_fans_ok, collect_fan_tach_evidence, read_fan_tach_evidence};
+    use std::cell::Cell;
 
-    fn fan(id: u8, rpm: u32) -> PerFanReading {
-        PerFanReading {
-            id,
-            rpm,
-            pwm_percent: 30,
-        }
+    fn gate_for(readings: Vec<Option<u32>>) -> bool {
+        autotuner_gate_fans_ok(false, || collect_fan_tach_evidence(|| true, || readings))
     }
 
     #[test]
     fn all_channels_moving_passes() {
-        assert!(autotuner_gate_fans_ok(
-            false,
-            0,
-            &[fan(0, 2_400), fan(1, 2_460), fan(2, 2_400), fan(3, 2_520),]
-        ));
-    }
-
-    /// MUTATION PIN (the merge condition itself): 3 of 4 fans at 0 RPM must
-    /// PARK — the old any-channel-motion rule admitted exactly this array.
-    #[test]
-    fn partial_stall_three_of_four_dead_parks() {
-        assert!(
-            !autotuner_gate_fans_ok(
-                false,
-                4_560,
-                &[fan(0, 4_560), fan(1, 0), fan(2, 0), fan(3, 0)],
-            ),
-            "a partially stalled fan array must NOT open the characterization gate"
-        );
-        // ... including when the legacy primary tach is one of the spinners
-        // (it must not rescue a stalled per-fan array).
-        assert!(!autotuner_gate_fans_ok(
-            false,
-            4_560,
-            &[fan(0, 0), fan(1, 0), fan(2, 4_560), fan(3, 0)],
-        ));
-    }
-
-    /// Mirrors `cooling_readiness_from_tach`'s no-observable-channel case:
-    /// empty `per_fan` falls back to the legacy primary tach; zero there
-    /// parks (fail-closed).
-    #[test]
-    fn zero_channels_fall_back_to_primary_tach_and_zero_parks() {
-        assert!(autotuner_gate_fans_ok(false, 3_000, &[]));
-        assert!(!autotuner_gate_fans_ok(false, 0, &[]));
-        // All-zero per-fan entries park even with a spinning primary.
-        assert!(!autotuner_gate_fans_ok(false, 3_000, &[fan(0, 0)]));
+        let am2 = vec![Some(2400), Some(2460), Some(2400), Some(2520)];
+        assert!(gate_for(am2));
+        assert!(gate_for(vec![None, Some(2520)]));
     }
 
     #[test]
-    fn fanless_medium_bypass_is_unchanged() {
-        assert!(autotuner_gate_fans_ok(true, 0, &[]));
-        assert!(autotuner_gate_fans_ok(true, 0, &[fan(0, 0)]));
+    fn required_stalls_park_even_when_another_fan_is_moving() {
+        assert!(!gate_for(vec![Some(4560), Some(0), Some(0), Some(0)]));
+        assert!(!gate_for(vec![Some(0), Some(0), Some(4560), Some(0)]));
+        assert!(!gate_for(vec![None, Some(0)]));
+    }
+
+    #[test]
+    fn unavailable_tach_parks_even_with_a_moving_snapshot() {
+        assert!(!gate_for(vec![None, None]));
+        assert!(!autotuner_gate_fans_ok(false, || (true, Vec::new())));
+        let missing_owner = || read_fan_tach_evidence(None);
+        assert!(!autotuner_gate_fans_ok(false, missing_owner));
+        let available = Cell::new(true);
+        assert!(!autotuner_gate_fans_ok(false, || {
+            collect_fan_tach_evidence(
+                || available.get(),
+                || {
+                    available.set(false);
+                    vec![None, Some(2520)]
+                },
+            )
+        }));
+    }
+
+    #[test]
+    fn fanless_medium_bypasses_the_tach_read() {
+        let forbidden_read = || panic!("external loop has no chassis tach");
+        assert!(autotuner_gate_fans_ok(true, forbidden_read));
     }
 }
 
@@ -2518,12 +2521,19 @@ fn effective_sleep_fan_pwm(sleep_fan_pwm: u8, cfg_fan_max_pwm: u8) -> u8 {
     .effective_pwm()
 }
 
+/// Both fan channels receive the same command. Retain the higher running PWM
+/// while boards may still be energized, within the configured profile ceiling.
+fn pending_curtailment_fan_pwm(requested: u8, (rear, front): (u8, u8), profile_max: u8) -> u8 {
+    requested.max(rear).max(front).min(clamp_fan_pwm(profile_max))
+}
+
 /// THERM-3 (fail-closed defense-in-depth): the per-round result of a thermal
 /// emergency / fan-failure voltage-disable attempt.
 ///
 /// Returns `true` ("this round disabled all boards") ONLY when the runtime
-/// voltage channel exists (`channel_present`) AND every queued `DisableVoltage`
-/// was acknowledged (`all_addrs_acked`). With no channel no command can be sent,
+/// voltage channel exists (`channel_present`) AND every required endpoint
+/// returned its qualified disable receipt (`all_addrs_acked`). A PIC16 write
+/// alone leaves the rail unresolved. With no channel no command can be sent,
 /// so the round MUST be reported as FAILED rather than silently claiming
 /// `all_disabled = true` while the hash boards stay energized.
 ///
@@ -2533,6 +2543,449 @@ fn effective_sleep_fan_pwm(sleep_fan_pwm: u8, cfg_fan_max_pwm: u8) -> u8 {
 /// channel can never report a false all-clear after a thermal emergency.
 const fn thermal_disable_round_ok(channel_present: bool, all_addrs_acked: bool) -> bool {
     channel_present && all_addrs_acked
+}
+
+/// The standard S9 has no EE-qualified transient NACK class.
+fn should_revoke_work_dispatch_for_controller_health(required: usize, responding: usize) -> bool {
+    responding < required
+}
+
+/// Close the measured work generation before issuing peer cuts. An entered
+/// work commit can drain during shutdown. Its completion cannot certify OFF.
+fn stop_s9_heartbeat_run(
+    publication: &WorkDispatchAdmissionPublication,
+    composition: &DispatcherCompositionAuthority,
+    service: &dcentrald_hal::i2c::I2cServiceHandle,
+    firmware: dcentrald_hal::i2c::I2cPicFirmware,
+    endpoints: &[u8],
+    request_shutdown: impl FnOnce(),
+) {
+    publication.publish_revoked();
+    let _execution_fence = composition.begin_invalidation();
+    service.latch_terminal_safe_off();
+    request_shutdown();
+    for &peer in endpoints {
+        if let Err(error) = write_pic16_shutdown_cut(service, peer, firmware) {
+            warn!(peer, %error, "S9 DISABLE unresolved. Watchdog remains armed");
+        }
+    }
+}
+
+/// PIC16F1704 exposes no qualified OFF readback unless independently observed.
+/// Fence every service clone before the write so a queued SET cannot
+/// re-energize an uncertain rail.
+fn write_pic16_shutdown_cut(
+    service: &dcentrald_hal::i2c::I2cServiceHandle,
+    address: u8,
+    firmware: dcentrald_hal::i2c::I2cPicFirmware,
+) -> Result<VoltageCommandReply> {
+    service.latch_terminal_safe_off();
+    let operation_started_at = Instant::now();
+    let status = service.disable_pic16_with_status(address, firmware)?;
+    let operation_completed_at = Instant::now();
+    match status {
+        dcentrald_hal::i2c::Pic16CompensationStatus::Disabled => Ok(VoltageCommandReply::Disabled {
+            operation_started_at,
+            operation_completed_at,
+        }),
+        dcentrald_hal::i2c::Pic16CompensationStatus::WriteCompleted => {
+            Ok(VoltageCommandReply::Pic16DisableWritten {
+                operation_started_at,
+                operation_completed_at,
+            })
+        }
+        dcentrald_hal::i2c::Pic16CompensationStatus::OutcomeUnknown { detail } => {
+            anyhow::bail!("PIC16 DISABLE outcome unknown at 0x{address:02x}: {detail}")
+        }
+        other => anyhow::bail!("unexpected PIC16 DISABLE status at 0x{address:02x}: {other:?}"),
+    }
+}
+
+fn confirmed_shutdown_cut(reply: VoltageCommandReply) -> Result<(Instant, Instant)> {
+    match reply {
+        VoltageCommandReply::Disabled { operation_started_at, operation_completed_at } => {
+            anyhow::ensure!(operation_started_at <= operation_completed_at,
+                "voltage-cut receipt completed before its operation start");
+            Ok((operation_started_at, operation_completed_at))
+        }
+        VoltageCommandReply::Pic16DisableWritten { operation_started_at, operation_completed_at } => {
+            anyhow::bail!("PIC16 DISABLE write completed in {:?}. Rail power-down remains unconfirmed",
+                operation_completed_at.saturating_duration_since(operation_started_at))
+        }
+        other => anyhow::bail!("unexpected voltage-cut reply: {other:?}"),
+    }
+}
+
+const CURTAILMENT_VOLTAGE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, PartialEq, Eq)]
+enum SleepCutProgress {
+    Pending,
+    Confirmed,
+    Exhausted,
+}
+
+#[derive(Default)]
+struct CurtailmentSleepCut {
+    replies: Vec<(
+        u8,
+        oneshot::Receiver<std::result::Result<VoltageCommandReply, String>>,
+    )>,
+    requested_at: Option<Instant>,
+    failures: u8,
+}
+
+impl CurtailmentSleepCut {
+    /// Queue all required disables and poll without suspending thermal supervision.
+    /// A round has one deadline for the entire roster. The worker timestamps its
+    /// receipt so a delayed thermal poll can still recognize an on-time operation.
+    fn advance(
+        &mut self,
+        pic_type: PicType,
+        tx: Option<&VoltageCommandSender>,
+        addrs: &[u8],
+        chip_id: u16,
+        now: Instant,
+        disable_no_pic: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> SleepCutProgress {
+        let result = if pic_type == PicType::NoPic {
+            disable_no_pic()
+        } else {
+            if self.requested_at.is_none() {
+                if pic_type == PicType::Pic16F1704 {
+                    if let Some(tx) = tx {
+                        tx.latch_terminal();
+                    }
+                }
+                let mut complete_roster = !addrs.is_empty();
+                for &addr in addrs {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if let Some(tx) = tx {
+                        match tx.try_send(VoltageCommand::DisableVoltage {
+                            chain_id: None,
+                            chip_id,
+                            pic_addr: addr,
+                            reply_tx: Some(reply_tx),
+                        }) {
+                            Ok(()) => {
+                                self.replies.push((addr, reply_rx));
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!(pic_addr = addr, error = %e, "Curtailment disable refused")
+                            }
+                        }
+                    }
+                    complete_roster = false;
+                }
+                if !complete_roster {
+                    return self.failed("incomplete voltage-disable roster");
+                }
+            }
+            let requested_at = *self.requested_at.get_or_insert(now);
+            let deadline = requested_at + CURTAILMENT_VOLTAGE_TIMEOUT;
+            let mut error = None;
+            self.replies
+                .retain_mut(|(addr, reply)| match reply.try_recv() {
+                    Ok(Ok(VoltageCommandReply::Disabled {
+                        operation_started_at,
+                        operation_completed_at,
+                    })) if pic_type != PicType::Pic16F1704
+                        && operation_started_at <= operation_completed_at
+                        && (requested_at..=deadline).contains(&operation_completed_at) => false,
+                    Err(oneshot::error::TryRecvError::Empty) if now < deadline => true,
+                    other => {
+                        error = Some(format!(
+                            "PIC {addr:#04x} did not confirm disable by the deadline: {other:?}"
+                        ));
+                        false
+                    }
+                });
+            if let Some(error) = error {
+                Err(error)
+            } else if self.replies.is_empty() {
+                Ok(())
+            } else {
+                return SleepCutProgress::Pending;
+            }
+        };
+        match result {
+            Ok(()) => {
+                *self = Self::default();
+                SleepCutProgress::Confirmed
+            }
+            Err(reason) => self.failed(&reason),
+        }
+    }
+
+    fn failed(&mut self, reason: &str) -> SleepCutProgress {
+        self.replies.clear();
+        self.requested_at = None;
+        self.failures = self.failures.saturating_add(1);
+        warn!(
+            reason,
+            consecutive_failures = self.failures,
+            "Curtailment sleep cut unconfirmed"
+        );
+        if self.failures >= 3 {
+            SleepCutProgress::Exhausted
+        } else {
+            SleepCutProgress::Pending
+        }
+    }
+}
+
+/// Advance a wake one mailbox submission at a time. The caller holds the
+/// curtailment controller lock and rechecks the paired room and die evidence
+/// before each submission and before releasing work.
+#[derive(Default)]
+struct CurtailmentWake {
+    next_address: usize,
+    pending: Option<(
+        Instant,
+        oneshot::Receiver<std::result::Result<VoltageCommandReply, String>>,
+    )>,
+    observed_reply: Option<std::result::Result<VoltageCommandReply, String>>,
+}
+
+impl CurtailmentWake {
+    /// Wake receipts have no worker timestamp. Observe the reply on the original
+    /// deadline in the thermal select, independently of when the next PID tick runs.
+    async fn observe_reply(&mut self) {
+        let Some((deadline, reply)) = self.pending.as_mut() else {
+            return std::future::pending().await;
+        };
+        let result = match tokio::time::timeout_at((*deadline).into(), reply).await {
+            Ok(Ok(receipt)) if Instant::now() <= *deadline => receipt,
+            Ok(Err(_)) => Err("voltage-enable acknowledgement dropped".into()),
+            _ => Err("voltage-enable deadline expired".into()),
+        };
+        self.observed_reply = Some(result);
+        self.pending = None;
+    }
+
+    fn advance(
+        &mut self,
+        tx: Option<&VoltageCommandSender>,
+        addrs: &[u8],
+        chip_id: u16,
+        target_mv: u16,
+        expected_mv: u16,
+        now: Instant,
+    ) -> std::result::Result<bool, String> {
+        let tx = tx.ok_or("runtime voltage channel unavailable")?;
+        if addrs.is_empty() {
+            return Err("empty voltage-enable roster".into());
+        }
+        if self.pending.is_some() {
+            return Ok(false);
+        }
+        if let Some(reply) = self.observed_reply.take() {
+            match reply? {
+                VoltageCommandReply::Applied(mv) if mv == expected_mv => self.next_address += 1,
+                other => return Err(format!("unexpected wake acknowledgement: {other:?}")),
+            }
+        }
+        let Some(&addr) = addrs.get(self.next_address) else {
+            return Ok(true);
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(VoltageCommand::SetVoltage {
+            chain_id: None,
+            chip_id,
+            pic_addr: addr,
+            target_mv,
+            reply_tx: Some(reply_tx),
+        })
+        .map_err(|e| e.to_string())?;
+        self.pending = Some((now + CURTAILMENT_VOLTAGE_TIMEOUT, reply_rx));
+        Ok(false)
+    }
+}
+
+/// Submit every required cut before waiting on any one controller.
+async fn attempt_terminal_emergency_pic_disable(
+    thermal_voltage_tx: Option<&crate::voltage_mailbox::VoltageCommandSender>,
+    thermal_pic_addrs: &[u8],
+    thermal_chip_id: u16,
+) {
+    // Disable all hash board voltages via the runtime voltage thread.
+    // Retry up to 3 times — I2C bus may be stuck on first attempt.
+    let mut all_disabled = false;
+    for retry in 0..3u8 {
+        let mut round_ok = !thermal_pic_addrs.is_empty();
+        if let Some(tx) = thermal_voltage_tx {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut replies = Vec::with_capacity(thermal_pic_addrs.len());
+            for &addr in thermal_pic_addrs {
+                let (reply_tx, reply_rx) =
+                    tokio::sync::oneshot::channel();
+                if let Err(e) = tx.try_send(
+                    VoltageCommand::DisableVoltage {
+                        chain_id: None,
+                        chip_id: thermal_chip_id,
+                        pic_addr: addr,
+                        reply_tx: Some(reply_tx),
+                    },
+                ) {
+                    match &e {
+                        VoltageTrySendError::Full(_) => warn!(addr = format_args!("0x{:02X}", addr), "voltage mailbox full, rejecting DisableVoltage (thermal emergency)"),
+                        VoltageTrySendError::Disconnected => error!(addr = format_args!("0x{:02X}", addr), "voltage worker thread dead — daemon shutdown imminent (thermal emergency)"),
+                        other => warn!(addr = format_args!("0x{:02X}", addr), error = %other, "voltage mailbox rejected DisableVoltage (thermal emergency)"),
+                    }
+                    round_ok = false;
+                    error!(addr = format_args!("0x{:02X}", addr), error = %e, "Thermal emergency: failed to queue voltage disable");
+                    continue;
+                }
+                replies.push((addr, reply_rx));
+            }
+            for (addr, reply_rx) in replies {
+                match tokio::time::timeout_at(deadline, reply_rx).await {
+                    Ok(Ok(Ok(VoltageCommandReply::Disabled {
+                        operation_started_at, operation_completed_at,
+                    }))) if operation_started_at <= operation_completed_at
+                        && operation_completed_at <= deadline.into_std() => {}
+                    Ok(Ok(Ok(VoltageCommandReply::Pic16DisableWritten { .. }))) => {
+                        round_ok = false;
+                        warn!(addr, "PIC16 DISABLE write completed. Rail OFF remains unconfirmed");
+                    }
+                    Ok(Ok(Ok(other))) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), reply = ?other, "Thermal emergency: unexpected voltage-disable reply");
+                    }
+                    Ok(Ok(Err(detail))) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), error = %detail, "Thermal emergency: voltage disable failed");
+                    }
+                    Ok(Err(_)) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), "Thermal emergency: voltage disable acknowledgement dropped");
+                    }
+                    Err(_) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), "Thermal emergency: voltage disable timed out");
+                    }
+                }
+            }
+        } else {
+            // THERM-3 (fail-closed): with no runtime
+            // voltage channel, no DisableVoltage can be
+            // sent — this round did NOT power the boards
+            // down, so it must not count as success.
+            error!("Thermal emergency: runtime voltage channel unavailable — cannot disable hash boards (fail-closed)");
+        }
+        let round_ok = thermal_disable_round_ok(
+            thermal_voltage_tx.is_some(),
+            round_ok,
+        );
+        if round_ok {
+            all_disabled = true;
+            break;
+        }
+        if retry < 2 {
+            tokio::time::sleep(
+                std::time::Duration::from_millis(200),
+            )
+            .await;
+            warn!(
+                retry,
+                "Thermal emergency: retrying voltage disable"
+            );
+        }
+    }
+    if !all_disabled {
+        error!("Thermal emergency: one or more controllers may still be energized after retries");
+    }
+}
+
+/// Submit every required cut before waiting on any one controller.
+async fn attempt_terminal_fan_failure_pic_disable(
+    thermal_voltage_tx: Option<&crate::voltage_mailbox::VoltageCommandSender>,
+    thermal_pic_addrs: &[u8],
+    thermal_chip_id: u16,
+) {
+    // Disable hash board voltages via the runtime voltage thread.
+    let mut all_disabled = false;
+    for retry in 0..3u8 {
+        let mut round_ok = !thermal_pic_addrs.is_empty();
+        if let Some(tx) = thermal_voltage_tx {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut replies = Vec::with_capacity(thermal_pic_addrs.len());
+            for &addr in thermal_pic_addrs {
+                let (reply_tx, reply_rx) =
+                    tokio::sync::oneshot::channel();
+                if let Err(e) = tx.try_send(
+                    VoltageCommand::DisableVoltage {
+                        chain_id: None,
+                        chip_id: thermal_chip_id,
+                        pic_addr: addr,
+                        reply_tx: Some(reply_tx),
+                    },
+                ) {
+                    match &e {
+                        VoltageTrySendError::Full(_) => warn!(addr = format_args!("0x{:02X}", addr), "voltage mailbox full, rejecting DisableVoltage (fan failure)"),
+                        VoltageTrySendError::Disconnected => error!(addr = format_args!("0x{:02X}", addr), "voltage worker thread dead — daemon shutdown imminent (fan failure)"),
+                        other => warn!(addr = format_args!("0x{:02X}", addr), error = %other, "voltage mailbox rejected DisableVoltage (fan failure)"),
+                    }
+                    round_ok = false;
+                    error!(addr = format_args!("0x{:02X}", addr), error = %e, "Fan failure: failed to queue voltage disable");
+                    continue;
+                }
+                replies.push((addr, reply_rx));
+            }
+            for (addr, reply_rx) in replies {
+                match tokio::time::timeout_at(deadline, reply_rx).await {
+                    Ok(Ok(Ok(VoltageCommandReply::Disabled {
+                        operation_started_at, operation_completed_at,
+                    }))) if operation_started_at <= operation_completed_at
+                        && operation_completed_at <= deadline.into_std() => {}
+                    Ok(Ok(Ok(VoltageCommandReply::Pic16DisableWritten { .. }))) => {
+                        round_ok = false;
+                        warn!(addr, "PIC16 DISABLE write completed. Rail OFF remains unconfirmed");
+                    }
+                    Ok(Ok(Ok(other))) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), reply = ?other, "Fan failure: unexpected voltage-disable reply");
+                    }
+                    Ok(Ok(Err(detail))) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), error = %detail, "Fan failure: voltage disable failed");
+                    }
+                    Ok(Err(_)) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), "Fan failure: voltage disable acknowledgement dropped");
+                    }
+                    Err(_) => {
+                        round_ok = false;
+                        error!(addr = format_args!("0x{:02X}", addr), "Fan failure: voltage disable timed out");
+                    }
+                }
+            }
+        } else {
+            error!("Fan failure: runtime voltage channel unavailable — cannot disable hash boards (fail-closed)");
+        }
+        let round_ok = thermal_disable_round_ok(
+            thermal_voltage_tx.is_some(),
+            round_ok,
+        );
+        if round_ok {
+            all_disabled = true;
+            break;
+        }
+        if retry < 2 {
+            tokio::time::sleep(
+                std::time::Duration::from_millis(200),
+            )
+            .await;
+            warn!(
+                retry,
+                "Fan failure: retrying voltage disable"
+            );
+        }
+    }
+    if !all_disabled {
+        error!("Fan failure: one or more controllers may still be energized after retries");
+    }
 }
 
 fn terminal_thermal_lockout_path() -> std::path::PathBuf {
@@ -2767,23 +3220,138 @@ pub(crate) fn persist_unresolved_mutation_dispositions_with_reason(
 /// terminal generation whose feed is closed and typed closeout already
 /// requested. A stuck filesystem is evidence for the pre-launch session latch,
 /// never permission to energize or keep a live generation watchdog-feedable.
+fn start_terminal_thermal_persistence(
+    path: &std::path::Path,
+    lockout: TerminalThermalLockout,
+) -> tokio::task::JoinHandle<Result<dcentrald_common::atomic_file::AtomicWriteOutcome>> {
+    let owned_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        persist_terminal_thermal_generation(&owned_path, lockout)
+    })
+}
+
 async fn persist_terminal_thermal_generation_bounded(
     path: &std::path::Path,
     lockout: TerminalThermalLockout,
 ) -> Result<dcentrald_common::atomic_file::AtomicWriteOutcome> {
-    let owned_path = path.to_path_buf();
-    let persistence = tokio::task::spawn_blocking(move || {
-        persist_terminal_thermal_generation(&owned_path, lockout)
-    });
+    let mut persistence = start_terminal_thermal_persistence(path, lockout);
+    await_terminal_thermal_persistence(&mut persistence).await.result
+}
+
+struct TerminalThermalPersistenceWait {
+    result: Result<dcentrald_common::atomic_file::AtomicWriteOutcome>,
+    worker_was_joined: bool,
+}
+
+async fn await_terminal_thermal_persistence(
+    persistence: &mut tokio::task::JoinHandle<
+        Result<dcentrald_common::atomic_file::AtomicWriteOutcome>,
+    >,
+) -> TerminalThermalPersistenceWait {
     match tokio::time::timeout(TERMINAL_THERMAL_LOCKOUT_PERSIST_TIMEOUT, persistence).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(join_error)) => Err(anyhow::anyhow!(
-            "terminal thermal lockout persistence worker failed: {join_error}"
-        )),
-        Err(_) => Err(anyhow::anyhow!(
-            "terminal thermal lockout persistence exceeded the {:?} fail-closed bound; the detached blocking operation may still complete, but its durability is not admitted",
-            TERMINAL_THERMAL_LOCKOUT_PERSIST_TIMEOUT
-        )),
+        Ok(Ok(result)) => TerminalThermalPersistenceWait {
+            result,
+            worker_was_joined: true,
+        },
+        Ok(Err(join_error)) => TerminalThermalPersistenceWait {
+            result: Err(anyhow::anyhow!(
+                "terminal thermal lockout persistence worker failed: {join_error}"
+            )),
+            worker_was_joined: true,
+        },
+        Err(_) => TerminalThermalPersistenceWait {
+            result: Err(anyhow::anyhow!(
+                "terminal thermal lockout persistence exceeded the {:?} fail-closed bound; the detached blocking operation may still complete, but its durability is not admitted",
+                TERMINAL_THERMAL_LOCKOUT_PERSIST_TIMEOUT
+            )),
+            worker_was_joined: false,
+        },
+    }
+}
+
+struct TerminalThermalGenerationContext<'a> {
+    latch: &'a AtomicBool,
+    admission: &'a WorkDispatchAdmissionPublication,
+    feed_stop: Option<&'a crate::runtime::watchdog_feed_gate::WatchdogFeedStopSignal>,
+    lifecycle_shutdown: &'a CancellationToken,
+    home_pwm: u8,
+    profile_max_pwm: u8,
+}
+
+struct TerminalThermalGenerationResult {
+    disposition: ThermalCloseoutDisposition,
+    lockout: TerminalThermalLockout,
+    persistence_result: Result<dcentrald_common::atomic_file::AtomicWriteOutcome>,
+    // Production drops this immediately, preserving the previous detach-on-timeout
+    // policy. A test can release and join its injected blocking worker normally.
+    persistence_worker: Option<tokio::task::JoinHandle<
+        Result<dcentrald_common::atomic_file::AtomicWriteOutcome>,
+    >>,
+}
+
+/// One production ordering boundary for EmergencyShutdown and FanFailure.
+/// I/O closures retain each branch's original implementation and ownership;
+/// this function owns every ordering step exercised by the regression test.
+async fn orchestrate_terminal_thermal_generation<BeforeCut, CutFuture, Fan, Prepare>(
+    action: ThermalAction,
+    context: TerminalThermalGenerationContext<'_>,
+    before_cut: BeforeCut,
+    cut: CutFuture,
+    command_fan: Fan,
+    prepare_persistence: Prepare,
+) -> TerminalThermalGenerationResult
+where
+    BeforeCut: FnOnce(),
+    CutFuture: std::future::Future<Output = ()>,
+    Fan: FnOnce(u8),
+    Prepare: FnOnce() -> (
+        TerminalThermalLockout,
+        tokio::task::JoinHandle<Result<dcentrald_common::atomic_file::AtomicWriteOutcome>>,
+    ),
+{
+    let TerminalThermalGenerationContext {
+        latch, admission, feed_stop, lifecycle_shutdown, home_pwm, profile_max_pwm,
+    } = context;
+    mark_thermal_emergency_and_revoke_work_dispatch(latch, admission, home_pwm);
+    before_cut();
+    let safety = action
+        .as_safety_action(profile_max_pwm)
+        .expect("terminal thermal action maps to SafetyAction");
+    debug_assert!(dcentrald_common::power_precedes_fan_raise(&safety.steps()));
+    let mut plan_cut = false;
+    let mut plan_fan_pwm = None;
+    let _plan = dcentrald_common::apply_safety_action(
+        safety,
+        |_cut| {
+            plan_cut = true;
+            Ok::<(), ()>(())
+        },
+        |pwm| {
+            plan_fan_pwm = Some(pwm);
+            Ok(())
+        },
+    );
+    if plan_cut {
+        cut.await;
+    }
+    let disposition = request_typed_closeout_for_terminal_thermal_generation(
+        latch, admission, feed_stop, lifecycle_shutdown,
+    );
+    if let Some(pwm) = plan_fan_pwm {
+        command_fan(pwm);
+    }
+    let (lockout, mut persistence_worker) = prepare_persistence();
+    let waited = await_terminal_thermal_persistence(&mut persistence_worker).await;
+    let unjoined_worker = if waited.worker_was_joined {
+        None
+    } else {
+        Some(persistence_worker)
+    };
+    TerminalThermalGenerationResult {
+        disposition,
+        lockout,
+        persistence_result: waited.result,
+        persistence_worker: unjoined_worker,
     }
 }
 
@@ -3103,6 +3671,10 @@ mod watchdog_interval_tests {
         // Valid values pass through; the documented default sits mid-range.
         assert_eq!(thermal_pid_interval_secs(2.0), 2.0);
         assert_eq!(thermal_pid_interval_secs(5.0), 5.0);
+        for (pid, expected) in [(0.5, 0.5), (2.0, 2.0), (5.0, 5.0), (60.0, 5.0), (f32::NAN, 5.0)] {
+            assert_eq!(std::time::Duration::from_secs_f32(thermal_pid_interval_secs(pid)).min(super::MAX_THERMAL_SENSING_INTERVAL),
+                std::time::Duration::from_secs_f32(expected));
+        }
     }
 
     #[test]
@@ -3255,6 +3827,187 @@ mod watchdog_interval_tests {
     }
 }
 
+#[cfg(test)]
+mod watchdog_custody_handoff_tests {
+    use super::{
+        custody_handoff_open, is_watchdog_custody_busy, publish_watchdog_custody_markers,
+        retire_watchdog_custody_markers,
+    };
+    use dcentrald_common::init_watchdog_custody::{
+        CustodyHandoffPolicy, HandoffMarkerDisposition,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum FakeOpenError {
+        Busy,
+        Missing,
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        // Unique per-test scratch dir under the host temp root; removed on
+        // drop like the atomic_file tests (std only, no new dev-deps).
+        let dir = std::env::temp_dir().join(format!(
+            "dcentrald-watchdog-custody-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn fake_policy() -> CustodyHandoffPolicy {
+        CustodyHandoffPolicy::new(Duration::from_millis(300), Duration::from_millis(1))
+    }
+
+    #[test]
+    fn busy_opens_retry_until_the_custodian_yields() {
+        let dir = test_dir("busy-retry");
+        let attempts = AtomicUsize::new(0);
+        let sleeps = AtomicUsize::new(0);
+        let outcome = custody_handoff_open(
+            &fake_policy(),
+            &dir,
+            |error| matches!(error, FakeOpenError::Busy),
+            || {
+                if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(FakeOpenError::Busy)
+                } else {
+                    Ok(7u8)
+                }
+            },
+            |marker_dir| publish_watchdog_custody_markers(marker_dir),
+            |_| {
+                sleeps.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(outcome, Ok(7));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(sleeps.load(Ordering::SeqCst), 2);
+        // Success keeps the owner marker (the custodian watches this pid)
+        // and clears the one-shot request.
+        assert!(!dir.join("handoff-request").exists());
+        assert!(dir.join("owner").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_busy_errors_do_not_retry_and_clear_both_markers() {
+        let dir = test_dir("non-busy");
+        let attempts = AtomicUsize::new(0);
+        let outcome: Result<u8, FakeOpenError> = custody_handoff_open(
+            &fake_policy(),
+            &dir,
+            |error| matches!(error, FakeOpenError::Busy),
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(FakeOpenError::Missing)
+            },
+            |marker_dir| publish_watchdog_custody_markers(marker_dir),
+            |_| panic!("a missing device must not be slept on"),
+        );
+        assert_eq!(outcome, Err(FakeOpenError::Missing));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!dir.join("handoff-request").exists());
+        assert!(!dir.join("owner").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_past_the_deadline_gives_up_and_clears_both_markers() {
+        let dir = test_dir("deadline");
+        // Zero deadline: the first busy open is already past it.
+        let policy = CustodyHandoffPolicy::new(Duration::from_secs(0), Duration::from_millis(1));
+        let attempts = AtomicUsize::new(0);
+        let outcome: Result<u8, FakeOpenError> = custody_handoff_open(
+            &policy,
+            &dir,
+            |error| matches!(error, FakeOpenError::Busy),
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(FakeOpenError::Busy)
+            },
+            |marker_dir| publish_watchdog_custody_markers(marker_dir),
+            |_| panic!("a past-deadline busy device must not be slept on"),
+        );
+        assert_eq!(outcome, Err(FakeOpenError::Busy));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!dir.join("handoff-request").exists());
+        assert!(!dir.join("owner").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_publication_failure_still_attempts_the_open() {
+        let dir = test_dir("marker-io-fail");
+        // Publisher fails (broken /run analog): the open still runs once and
+        // its error propagates — a system without the custodian must not
+        // regress.
+        let outcome: Result<u8, FakeOpenError> = custody_handoff_open(
+            &fake_policy(),
+            &dir,
+            |error| matches!(error, FakeOpenError::Busy),
+            || Err(FakeOpenError::Missing),
+            |_| {
+                // Deliberately broken publisher.
+            },
+            |_| panic!("no sleep expected"),
+        );
+        assert_eq!(outcome, Err(FakeOpenError::Missing));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_ebusy_device_opens_count_as_custody_busy() {
+        let busy = dcentrald_hal::HalError::DeviceOpen {
+            path: "/dev/watchdog".to_string(),
+            source: std::io::Error::from_raw_os_error(libc::EBUSY),
+        };
+        let missing = dcentrald_hal::HalError::DeviceOpen {
+            path: "/dev/watchdog".to_string(),
+            source: std::io::Error::from_raw_os_error(libc::ENOENT),
+        };
+        assert!(is_watchdog_custody_busy(&busy));
+        assert!(!is_watchdog_custody_busy(&missing));
+    }
+
+    #[test]
+    fn marker_helpers_write_and_retire_exactly_the_protocol_files() {
+        let dir = test_dir("markers");
+        publish_watchdog_custody_markers(&dir);
+        assert!(dir.join("handoff-request").exists());
+        let owner = dir.join("owner");
+        assert!(owner.exists());
+        let owner_pid: i32 = std::fs::read_to_string(&owner)
+            .expect("owner marker")
+            .trim()
+            .parse()
+            .expect("owner marker holds this daemon pid");
+        assert_eq!(owner_pid, std::process::id() as i32);
+
+        retire_watchdog_custody_markers(&dir, HandoffMarkerDisposition::RetainOwner);
+        assert!(!dir.join("handoff-request").exists());
+        assert!(owner.exists(), "success keeps owner for the re-take watch");
+
+        publish_watchdog_custody_markers(&dir);
+        retire_watchdog_custody_markers(&dir, HandoffMarkerDisposition::ClearAll);
+        assert!(!dir.join("handoff-request").exists());
+        assert!(!owner.exists(), "give-up clears owner so the custodian re-feeds");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retire_is_idempotent_on_missing_markers() {
+        let dir = test_dir("idempotent");
+        retire_watchdog_custody_markers(&dir, HandoffMarkerDisposition::ClearAll);
+        retire_watchdog_custody_markers(&dir, HandoffMarkerDisposition::RetainOwner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Arm the hardware `/dev/watchdog` and spawn the kicker task **iff** enabled in
 /// config. Byte-faithful extraction of the standard `Daemon::run` watchdog
 /// arming so every mining entry path arms the SAME supervision the standard path
@@ -3290,6 +4043,136 @@ struct WatchdogKickerSetup {
 
 type WatchdogDisarmResult = std::result::Result<(), String>;
 
+/// Would this open error be resolved by the init custodian yielding the
+/// single-open device? Only `EBUSY` means "someone else holds the device";
+/// every other error (absent node, permissions) is not a custody race.
+fn is_watchdog_custody_busy(error: &dcentrald_hal::HalError) -> bool {
+    matches!(
+        error,
+        dcentrald_hal::HalError::DeviceOpen { source, .. }
+            if source.raw_os_error() == Some(libc::EBUSY)
+    )
+}
+
+/// Publish the daemon-side custody handoff markers (best effort — a marker
+/// failure must never block the open itself; a system without the custodian
+/// does not need the markers, and one with a broken /run degrades exactly
+/// like a bare image: bounded retry, then the existing warn-and-continue).
+fn publish_watchdog_custody_markers(marker_dir: &std::path::Path) {
+    use std::io::Write as _;
+
+    if let Err(error) = std::fs::create_dir_all(marker_dir) {
+        warn!(%error, dir = %marker_dir.display(), "watchdog custody marker dir unavailable");
+        return;
+    }
+    let owner = marker_dir.join(OWNER_MARKER.rsplit('/').next().unwrap_or("owner"));
+    match std::fs::File::create(&owner).and_then(|mut file| {
+        file.write_all(format!("{}\n", std::process::id()).as_bytes())
+    }) {
+        Ok(()) => {}
+        Err(error) => warn!(%error, path = %owner.display(), "watchdog custody owner marker write failed"),
+    }
+    let request =
+        marker_dir.join(HANDOFF_REQUEST_MARKER.rsplit('/').next().unwrap_or("handoff-request"));
+    match std::fs::File::create(&request) {
+        // FIX-H lane note (2026-11-03): one-token compile unblock of the
+        // FIX-B lane's in-flight edit — `File::create` yields `Ok(File)`,
+        // not `Ok(())`. Success still does nothing; error arm unchanged.
+        Ok(_) => {}
+        Err(error) => warn!(%error, path = %request.display(), "watchdog custody request marker write failed"),
+    }
+}
+
+/// Retire the markers per the pure disposition: on success the request goes
+/// away (the custodian stops waiting) and `owner` stays so the custodian can
+/// watch this pid for the re-take law; on give-up both are removed so a live
+/// custodian resumes box-level feeding instead of waiting on a daemon that
+/// never took the device.
+fn retire_watchdog_custody_markers(
+    marker_dir: &std::path::Path,
+    disposition: HandoffMarkerDisposition,
+) {
+    let remove = |relative: &str| {
+        let path = marker_dir.join(relative);
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(%error, path = %path.display(), "watchdog custody marker removal failed");
+            }
+        }
+    };
+    remove("handoff-request");
+    if matches!(disposition, HandoffMarkerDisposition::ClearAll) {
+        remove("owner");
+    }
+}
+
+/// Generic, injectable core of the custody handoff open (unit-testable
+/// without touching a real device: `open` and `sleep` are closures).
+///
+/// Publishes the handoff request, retries the open while the classifier says
+/// the device is busy and the deadline (from
+/// `dcentrald_common::init_watchdog_custody`) has not passed, then retires
+/// the markers per the pure disposition.
+fn custody_handoff_open<T, E>(
+    policy: &CustodyHandoffPolicy,
+    marker_dir: &std::path::Path,
+    is_busy: impl Fn(&E) -> bool,
+    mut open: impl FnMut() -> std::result::Result<T, E>,
+    publish: impl FnOnce(&std::path::Path),
+    mut sleep: impl FnMut(Duration),
+) -> std::result::Result<T, E> {
+    publish(marker_dir);
+    let started = Instant::now();
+    loop {
+        match open() {
+            Ok(value) => {
+                retire_watchdog_custody_markers(marker_dir, handoff_marker_disposition(true));
+                return Ok(value);
+            }
+            Err(error) => {
+                let busy = is_busy(&error);
+                let wait = if busy {
+                    handoff_retry_wait(policy, started.elapsed())
+                } else {
+                    None
+                };
+                match (busy, wait) {
+                    (true, Some(delay)) => sleep(delay),
+                    _ => {
+                        retire_watchdog_custody_markers(marker_dir, handoff_marker_disposition(false));
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Production open: the engine-admission watchdog open, routed through the
+/// boot-custody handoff protocol (finding B-02 — see
+/// `dcentrald_common::init_watchdog_custody` for the law).
+///
+/// The init custodian (S13watchdog_custody) holds the single-open device
+/// from early boot; this publishes the yield request and retries for up to
+/// ten seconds while it polls (1 s), SIGKILLs its feeder and releases. On
+/// any non-busy error — or a busy device past the deadline — the caller
+/// keeps its existing warn-and-continue-without-watchdog behavior.
+///
+/// Blocking note: the worst case sleeps the calling thread for the deadline
+/// (10 s) and only when the custodian is alive but never yields (a broken
+/// feeder state); the healthy handoff settles within ~1.25 s and the calls
+/// run during engine setup, not in a hot loop.
+fn open_watchdog_with_custody_handoff() -> dcentrald_hal::Result<Watchdog> {
+    custody_handoff_open(
+        &CustodyHandoffPolicy::default(),
+        std::path::Path::new(CUSTODY_MARKER_DIR),
+        is_watchdog_custody_busy,
+        Watchdog::open,
+        publish_watchdog_custody_markers,
+        std::thread::sleep,
+    )
+}
+
 fn prepare_watchdog_kicker(
     watchdog: &crate::config::WatchdogConfig,
     expected_liveness_interval: Option<Duration>,
@@ -3301,13 +4184,17 @@ fn prepare_watchdog_kicker(
     // Ordinary mining opens after initialization. The bounded census owner
     // calls this before bootstrap and requires verified configuration + initial
     // feed readiness before hardware access. Kernel action remains unmeasured.
-    let wd = match Watchdog::open() {
+    // The open is routed through the boot-custody handoff protocol (B-02):
+    // the S13 init custodian holds the single-open device until we publish
+    // the yield request, so a bare open here would race EBUSY and silently
+    // leave a mining image with no daemon-owned watchdog.
+    let wd = match open_watchdog_with_custody_handoff() {
         Ok(wd) => {
             info!("Watchdog device opened at /dev/watchdog; timeout configuration, feed admission, and target reset action are verified separately");
             wd
         }
         Err(e) => {
-            warn!(error = %e, "Watchdog device unavailable; no kernel-watchdog recovery action is claimed");
+            warn!(error = %e, "Watchdog device unavailable (boot-custody handoff exhausted if the init custodian held it); no kernel-watchdog recovery action is claimed");
             return None;
         }
     };
@@ -4277,28 +5164,10 @@ pub(crate) fn spawn_watchdog_kicker(
     })
 }
 
-/// THERMAL-8 pure tick (non-XADC / Amlogic twin of THERMAL-7): update the
-/// board-temp-blindness counter and decide whether to escalate to a fail-closed
-/// `EmergencyShutdown`. Factored out of the thermal loop so it is unit-testable
-/// without a running daemon (mirrors [`atm_step_ceiling_decision`]).
-///
-/// On a non-XADC platform (Amlogic) the control-board `die_temp` is a hardcoded
-/// 45.0 °C FALLBACK, not a real readback, so THERMAL-7 (XADC-gated) can never
-/// fire. The SOLE real thermal source is the per-chain board/chip-temp pipeline;
-/// if it goes fully stale the controller would otherwise see a permanent
-/// fake-cool 45 °C and mine with ZERO thermal proof — the non-XADC fail-OPEN
-/// twin of THERMAL-7.
-///
-/// Returns `(new_consecutive_failures, escalate)`:
-/// - A single tick with ANY real board-temp proof (or any XADC platform) RESETS
-///   the counter to 0 and never escalates — so a single empty tick can NEVER
-///   force a shutdown (respects "never emergency on empty board temps ALONE";
-///   only sustained TOTAL blindness escalates).
-/// - `escalate` is true only on sustained total blindness (`failures >= limit`)
-///   AND when the action this tick is not already an emergency (never WEAKENs a
-///   more-severe action already chosen).
-/// - Strictly gated on `!has_xadc`, so the XADC (Zynq, beta-gating) path is
-///   byte-identical (counter pinned at 0, never escalates).
+// Cap the sensing interval even when the operator selects slow fan PID.
+const MAX_THERMAL_SENSING_INTERVAL: Duration = Duration::from_secs(5);
+const THERMAL_VISIBILITY_GRACE: Duration = Duration::from_secs(10);
+
 fn thermal8_board_blind_tick(
     has_xadc: bool,
     had_board_temp_proof: bool,
@@ -4343,18 +5212,639 @@ fn thermal7_xadc_blind_escalates(
         && !action_is_emergency
 }
 
+#[derive(Default)]
+struct ThermalVisibility {
+    missing_since: Option<Instant>,
+    consecutive_failures: u32,
+    last_observation: Option<Instant>,
+}
+
+impl ThermalVisibility {
+    /// One transient loss starts the deadline. A measured temperature clears it.
+    fn expired(&mut self, now: Instant, measured_temperature: bool) -> bool {
+        if measured_temperature {
+            self.missing_since = None;
+            return false;
+        }
+        let missing_since = *self.missing_since.get_or_insert(now);
+        now.saturating_duration_since(missing_since) >= THERMAL_VISIBILITY_GRACE
+    }
+
+    fn blind_limit_reached(
+        &mut self,
+        now: Instant,
+        has_xadc: bool,
+        die: bool,
+        board: bool,
+        already_terminal: bool,
+    ) -> bool {
+        const LIMIT: u32 = 5;
+        let elapsed = self.expired(now, die || board);
+        let previous = self.consecutive_failures;
+        let same_poll = self.last_observation == Some(now);
+        self.last_observation = Some(now);
+        let count_cut = if has_xadc {
+            self.consecutive_failures = if die || board {
+                0
+            } else if same_poll {
+                previous
+            } else {
+                previous.saturating_add(1)
+            };
+            thermal7_xadc_blind_escalates(
+                true,
+                !die,
+                board,
+                self.consecutive_failures,
+                LIMIT,
+                already_terminal,
+            )
+        } else {
+            // A pending sleep receives the full controller evaluation on the same
+            // sensing tick. Preserve the earlier count on this second evaluation.
+            let prior = if same_poll {
+                previous.saturating_sub(1)
+            } else {
+                previous
+            };
+            let (count, cut) =
+                thermal8_board_blind_tick(false, board || die, prior, LIMIT, already_terminal);
+            self.consecutive_failures = count;
+            cut
+        };
+        count_cut || (elapsed && !already_terminal)
+    }
+
+    fn expired_during_curtailment(
+        &mut self,
+        now: Instant,
+        state: dcentrald_thermal::curtailment::CurtailmentState,
+        has_xadc: bool,
+        _pic_type: PicType,
+        measured_die_temp: bool,
+        fresh_board_temperature: impl FnOnce() -> bool,
+    ) -> bool {
+        use dcentrald_thermal::curtailment::CurtailmentState;
+        if state == CurtailmentState::Active {
+            return false; // The active branch evaluates accepted board samples.
+        }
+        if !has_xadc && state == CurtailmentState::Sleeping {
+            // Board sensors are unpowered only after the full cut receipt.
+            *self = Self::default();
+            return false;
+        }
+        self.blind_limit_reached(
+            now,
+            has_xadc,
+            measured_die_temp,
+            fresh_board_temperature(),
+            false,
+        )
+    }
+}
+
+/// Same freshness/range predicate used by the active thermal loop and the
+/// pre-curtailment priority gate. No new sample or timestamp is manufactured.
+fn fresh_runtime_board_temperature(bits: u32, seen_at_s: u32, now_s: u32) -> Option<f32> {
+    let temp = f32::from_bits(bits);
+    let fresh = seen_at_s != 0
+        && now_s.saturating_sub(seen_at_s)
+            <= dcentrald_autotuner::chip_stats::BOARD_TEMP_STALE_TIMEOUT_S as u32;
+    (bits != 0 && fresh && temp > 0.0 && temp < 150.0).then_some(temp)
+}
+
+/// Read the retained publication through the unchanged freshness/range policy.
+/// Production callers provide only the two shared-atomic loads. This boundary
+/// also lets fixtures coordinate the real publisher between those actual reads.
+pub(crate) fn read_fresh_runtime_board_temperature(
+    read_seen_at: impl FnOnce() -> u32,
+    read_bits: impl FnOnce() -> u32,
+    now_s: u32,
+) -> Option<(u32, f32)> {
+    let seen_at_s = read_seen_at();
+    let bits = read_bits();
+    fresh_runtime_board_temperature(bits, seen_at_s, now_s).map(|temp| (bits, temp))
+}
+
+/// An observed XADC board proxy, valid through the next scheduled poll plus
+/// one second of scheduling slack. A failed poll withdraws it immediately.
+#[derive(Clone, Copy)]
+pub(crate) struct XadcProxyMeasurement {
+    temp_c: f32,
+    expires_at: Instant,
+}
+
+impl XadcProxyMeasurement {
+    pub(crate) fn new(temp_c: f32, observed_at: Instant, poll_interval: Duration) -> Option<Self> {
+        if temp_c > 0.0 && temp_c < 125.0 {
+            Some(Self {
+                temp_c,
+                expires_at: observed_at + poll_interval + Duration::from_secs(1),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn fresh_temperature(self, now: Instant) -> Option<f32> {
+        (now <= self.expires_at).then_some(self.temp_c)
+    }
+}
+
+pub(crate) fn fresh_xadc_proxy(
+    measurement: &watch::Receiver<Option<XadcProxyMeasurement>>,
+    now: Instant,
+) -> Option<f32> {
+    (*measurement.borrow()).and_then(|sample| sample.fresh_temperature(now))
+}
+
+fn tick_runtime_thermal_supervisor(
+    supervisor: &mut dcentrald_thermal::supervisor::ThermalSupervisor,
+    tick: &dcentrald_thermal::supervisor::ThermalTick,
+    elapsed: Duration,
+    had_board_temp_proof: bool,
+    measured_die_temp: Option<f32>,
+) -> Vec<dcentrald_thermal::supervisor::SupervisorAction> {
+    // The visibility deadline owns the grace while all PCB sources are absent.
+    supervisor.tick_with_elapsed(tick, elapsed, !had_board_temp_proof && measured_die_temp.is_none())
+}
+
+/// Identity captured before the complete chain Vec moves to the dispatcher.
+/// Raw slots include non-mining chains; physical IDs need not be dense or ordered.
+#[derive(Debug, Clone)]
+struct RuntimeThermalChainTopology {
+    raw_chain_ids: Vec<u8>,
+    mining_chains: Vec<(usize, u8)>,
+}
+
+impl RuntimeThermalChainTopology {
+    fn from_metadata(chains: impl IntoIterator<Item = (u8, bool)>) -> Self {
+        let metadata: Vec<(u8, bool)> = chains.into_iter().collect();
+        let raw_chain_ids = metadata.iter().map(|&(chain_id, _)| chain_id).collect();
+        let mining_chains = metadata
+            .into_iter()
+            .enumerate()
+            .filter_map(|(raw_slot, (chain_id, mining))| mining.then_some((raw_slot, chain_id)))
+            .collect();
+        Self { raw_chain_ids, mining_chains }
+    }
+
+    fn supervisor_board_sensors(
+        &self,
+        raw_board_temps: &[Option<f32>],
+        measured_die_temp: Option<f32>,
+    ) -> Vec<dcentrald_thermal::supervisor::BoardSensors> {
+        self.mining_chains
+            .iter()
+            .map(|&(raw_slot, chain_id)| dcentrald_thermal::supervisor::BoardSensors {
+                chain_id,
+                // A real S9 XADC reading can proxy for the board sensor.
+                // The primary controller's provisional temperature is private.
+                pcb_temps_c: raw_board_temps.get(raw_slot).copied().flatten()
+                    .or(measured_die_temp).into_iter().collect(),
+                // T1/W4 follow-up 1 (2026-11-01): REAL per-chip die
+                // temperatures, when an evidence-pinned serial runtime has
+                // published a fresh snapshot into the HAL die-temp store
+                // (BM1362/BM1368/BM1370 — `dcentrald_hal::bm13xx_die_temp`;
+                // today the gated am2-hybrid BM1362 poll is the publisher).
+                // Absent or stale feed keeps the historical `Vec::new()` —
+                // the supervisor's gated board→chip estimator
+                // (`chip_temp_offset_estimate_c`, THERMAL_FIX_NOTES T1)
+                // then remains the only chip-tier input, exactly as before.
+                chip_temps_c: dcentrald_hal::bm13xx_die_temp::chain_die_temps(
+                    chain_id,
+                    dcentrald_hal::bm13xx_die_temp::DIE_TEMP_STALE_TIMEOUT,
+                )
+                .map(|snapshot| snapshot.measured())
+                .unwrap_or_default(),
+                powered_on: true,
+            })
+            .collect()
+    }
+
+    fn lockout_source_for_raw_slot(
+        &self,
+        raw_slot: usize,
+    ) -> dcentrald_common::thermal_lockout::ThermalLockoutSource {
+        use dcentrald_common::thermal_lockout::ThermalLockoutSource;
+        self.raw_chain_ids.get(raw_slot).copied()
+            .map(|chain_id| ThermalLockoutSource::BoardSensor { chain_id })
+            .unwrap_or(ThermalLockoutSource::Unknown)
+    }
+
+    fn fresh_board_temp_count(
+        &self,
+        raw_board_temps: &[Arc<AtomicU32>],
+        raw_seen_at: &[Arc<AtomicU32>],
+        now_s: u32,
+    ) -> usize {
+        self.mining_chains.iter().filter(|&&(raw_slot, _)| {
+            raw_board_temps.get(raw_slot).zip(raw_seen_at.get(raw_slot))
+                .and_then(|(temp, seen)| read_fresh_runtime_board_temperature(
+                    || seen.load(Ordering::Acquire), || temp.load(Ordering::Acquire), now_s,
+                )).is_some()
+        }).count()
+    }
+
+    fn first_boot_temperature_in_envelope(
+        &self,
+        fresh_board_temp_count: usize,
+        measured_die_temp: Option<f32>,
+        require_board_temp_gate: bool,
+    ) -> bool {
+        let active_count = self.mining_chains.len();
+        let has_valid_die_temp = measured_die_temp.is_some_and(|t| t > 0.0 && t < 125.0);
+        if require_board_temp_gate {
+            (fresh_board_temp_count >= active_count && active_count > 0) || has_valid_die_temp
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ThermalShutdownEvidence {
+    source: ThermalLockoutSource,
+    temp_c: Option<f32>,
+    cutoff_c: Option<f32>,
+}
+
+impl ThermalShutdownEvidence {
+    const UNKNOWN: Self = Self {
+        source: ThermalLockoutSource::Unknown,
+        temp_c: None,
+        cutoff_c: None,
+    };
+    const BLIND: Self = Self {
+        source: ThermalLockoutSource::SensorBlind,
+        ..Self::UNKNOWN
+    };
+    const FAN: Self = Self {
+        source: ThermalLockoutSource::FanFailure,
+        ..Self::UNKNOWN
+    };
+
+    /// Preserve the stricter restart requirement when independent cuts coincide.
+    fn merge(self, other: Self) -> Self {
+        use ThermalLockoutSource::{BoardSensor, FanFailure, SensorBlind, SocDie, Unknown};
+        let selected = match (self.source, other.source) {
+            (SensorBlind, _) | (_, SensorBlind) => Self::BLIND,
+            (Unknown, Unknown) if self.temp_c.is_none() => other,
+            (Unknown, _) => self,
+            (_, Unknown) => other,
+            (SocDie | FanFailure, BoardSensor { .. })
+            | (BoardSensor { .. }, SocDie | FanFailure) => Self {
+                // The record schema has no compound PCB recovery proof.
+                temp_c: self.temp_c.into_iter().chain(other.temp_c).reduce(f32::max),
+                ..Self::UNKNOWN
+            },
+            (SocDie, FanFailure) | (FanFailure, SocDie) => Self {
+                temp_c: self.temp_c.or(other.temp_c),
+                ..Self::FAN
+            },
+            _ if self.temp_c.zip(other.temp_c).is_some_and(|(a, b)| a >= b)
+                || other.temp_c.is_none() =>
+            {
+                self
+            }
+            _ => other,
+        };
+        let cutoff_c = self
+            .cutoff_c
+            .into_iter()
+            .chain(other.cutoff_c)
+            .reduce(f32::min);
+        Self {
+            cutoff_c,
+            ..selected
+        }
+    }
+
+    fn record(self, slot: &mut Option<Self>) {
+        *slot = Some(slot.map_or(self, |previous| previous.merge(self)));
+    }
+
+    fn lockout_policy(
+        self,
+        configured_boundary: u8,
+        hysteresis_c: u8,
+    ) -> (ThermalLockoutSource, u8) {
+        let cutoff_c = self
+            .cutoff_c
+            .filter(|t| t.is_finite())
+            .map_or(configured_boundary, |t| {
+                configured_boundary.min(t.floor() as u8)
+            });
+        if cutoff_c <= hysteresis_c {
+            // The persisted format cannot express a nonpositive restart band.
+            return (ThermalLockoutSource::Unknown, configured_boundary);
+        }
+        (self.source, cutoff_c)
+    }
+}
+
+fn controller_shutdown_evidence(
+    topology: &RuntimeThermalChainTopology,
+    controller: &ThermalController,
+    action: &ThermalAction,
+    board_max: Option<(usize, f32)>,
+    admitted_die_temp: Option<f32>,
+) -> Option<ThermalShutdownEvidence> {
+    use ControllerEmergencyCause::{MeasuredOvertemperature, SensorVisibility};
+    match action {
+        ThermalAction::FanFailure => Some(ThermalShutdownEvidence::FAN),
+        ThermalAction::EmergencyShutdown => Some(match controller.emergency_cause() {
+            Some(SensorVisibility) => ThermalShutdownEvidence::BLIND,
+            Some(MeasuredOvertemperature) => {
+                let dangerous = controller.effective_thresholds().2;
+                let board = board_max.filter(|(_, temp_c)| *temp_c >= dangerous).map(
+                    |(raw_slot, temp_c)| ThermalShutdownEvidence {
+                        source: topology.lockout_source_for_raw_slot(raw_slot),
+                        temp_c: Some(temp_c),
+                        cutoff_c: Some(dangerous),
+                    },
+                );
+                let die = admitted_die_temp
+                    .filter(|temp_c| *temp_c >= dangerous)
+                    .map(|temp_c| ThermalShutdownEvidence {
+                        source: ThermalLockoutSource::SocDie,
+                        temp_c: Some(temp_c),
+                        cutoff_c: Some(dangerous),
+                    });
+                match (board, die) {
+                    (Some(board), Some(die)) => board.merge(die),
+                    (Some(evidence), None) | (None, Some(evidence)) => evidence,
+                    (None, None) => ThermalShutdownEvidence::UNKNOWN,
+                }
+            }
+            None => ThermalShutdownEvidence::UNKNOWN,
+        }),
+        _ => None,
+    }
+}
+
+fn record_supervisor_shutdown_evidence(
+    evidence: &mut Option<ThermalShutdownEvidence>,
+    topology: &RuntimeThermalChainTopology,
+    raw_board_temps: &[Option<f32>],
+    measured_die_temp: Option<f32>,
+    tick: &dcentrald_thermal::supervisor::ThermalTick,
+    actions: &[dcentrald_thermal::supervisor::SupervisorAction],
+    thresholds: dcentrald_thermal::supervisor::SupervisorThresholds,
+) {
+    use dcentrald_thermal::supervisor::{SupervisorAction, ThermalReason};
+    for action in actions {
+        let (reason, chain_id) = match *action {
+            SupervisorAction::RequestEmergencyShutdown { reason } => (reason, None),
+            SupervisorAction::RequestBoardPowerOff {
+                reason, chain_id, ..
+            } => (reason, Some(chain_id)),
+            _ => continue,
+        };
+        let trip = match reason {
+            ThermalReason::SensorFailure => ThermalShutdownEvidence::BLIND,
+            ThermalReason::FanPanic => ThermalShutdownEvidence::FAN,
+            ThermalReason::BoardPanic => {
+                let board = chain_id.and_then(|id| {
+                    topology
+                        .mining_chains
+                        .iter()
+                        .find(|(_, chain)| *chain == id)
+                });
+                match board {
+                    Some(&(raw_slot, id)) => match raw_board_temps.get(raw_slot).copied().flatten()
+                    {
+                        Some(temp_c) => ThermalShutdownEvidence {
+                            source: ThermalLockoutSource::BoardSensor { chain_id: id },
+                            temp_c: Some(temp_c),
+                            cutoff_c: Some(thresholds.board_panic_c),
+                        },
+                        None if measured_die_temp.is_some() => ThermalShutdownEvidence {
+                            source: ThermalLockoutSource::SocDie,
+                            temp_c: measured_die_temp,
+                            cutoff_c: Some(thresholds.board_panic_c),
+                        },
+                        None => ThermalShutdownEvidence::UNKNOWN,
+                    },
+                    None => ThermalShutdownEvidence::UNKNOWN,
+                }
+            }
+            ThermalReason::ChipPanic => ThermalShutdownEvidence {
+                // This chip domain has no automatic startup proof. Only report
+                // a real measurement that independently crossed the threshold.
+                temp_c: tick
+                    .board_sensors
+                    .iter()
+                    .find(|board| Some(board.chain_id) == chain_id)
+                    .and_then(|board| {
+                        board
+                            .chip_temps_c
+                            .iter()
+                            .copied()
+                            .filter(|temp| temp.is_finite() && *temp >= thresholds.chip_panic_c)
+                            .max_by(f32::total_cmp)
+                    }),
+                ..ThermalShutdownEvidence::UNKNOWN
+            },
+            ThermalReason::HydroPanic => ThermalShutdownEvidence {
+                temp_c: tick.hydro_inlet_c.filter(|t| t.is_finite()),
+                ..ThermalShutdownEvidence::UNKNOWN
+            },
+            _ => ThermalShutdownEvidence::UNKNOWN,
+        };
+        trip.record(evidence);
+    }
+}
+
+enum ThermalCurtailmentStep {
+    Continue,
+    Active,
+    Terminal(TerminalThermalGenerationResult),
+}
+
+/// Enforce total visibility loss before ordinary curtailment or wake I/O.
+async fn curtailment_with_sensor_priority<BoardProof, Ordinary, OrdinaryFuture,
+    BeforeCut, CutFuture, Fan, Prepare>(
+    visibility_expired: BoardProof,
+    context: TerminalThermalGenerationContext<'_>,
+    ordinary: Ordinary,
+    before_cut: BeforeCut,
+    cut: CutFuture,
+    command_fan: Fan,
+    prepare_persistence: Prepare,
+) -> ThermalCurtailmentStep
+where
+    BoardProof: FnOnce() -> bool,
+    Ordinary: FnOnce() -> OrdinaryFuture,
+    OrdinaryFuture: std::future::Future<Output = ThermalCurtailmentStep>,
+    BeforeCut: FnOnce(),
+    CutFuture: std::future::Future<Output = ()>,
+    Fan: FnOnce(u8),
+    Prepare: FnOnce() -> (
+        TerminalThermalLockout,
+        tokio::task::JoinHandle<Result<dcentrald_common::atomic_file::AtomicWriteOutcome>>,
+    ),
+{
+    if visibility_expired() {
+        ThermalCurtailmentStep::Terminal(orchestrate_terminal_thermal_generation(
+            ThermalAction::EmergencyShutdown, context, before_cut, cut,
+            command_fan, prepare_persistence,
+        ).await)
+    } else {
+        ordinary().await
+    }
+}
+
+///  / R1 tier-2 daemon leg (B10): summarize one supervisor tick's
+/// actions into the cooling-switch arbiter's inputs (thermal class + hydro
+/// coolant band). Tier 2 rides tier 1's OUTPUT — the same actions the ATM
+/// dispatch and the reconcile path already consume — so this is a pure fold,
+/// no new sensing:
+/// - **Panic dominates**: any hash-cut action (`RequestEmergencyShutdown` /
+///   `RequestBoardPowerOff`) maps the class to Panic regardless of whatever
+///   else rode the tick.
+/// - `RequestProfileStepDown` → Hot (the derate advisory); a StepDown whose
+///   reason is `HydroWarm` additionally sets the hydro band to Warm (the
+///   derate rung BEFORE the panic cut).
+/// - `RequestProfileStepUp` (cool + post-grace) → Cool, but a same-tick hot
+///   or panic advisory always wins (we never raise on a tick that also cut).
+/// - hydro cut reasons on the hash-cut actions set the band: `HydroPanic` →
+///   Hot, `HydroFlowLoss` → FlowLoss. `HydroBand::NoFeed` is deliberately
+///   unreachable here: the supervisor expresses BOTH missing-inlet (feeds
+///   stay `None` this wave — no platform sensor map) and flow reversal as
+///   the fail-closed `HydroFlowLoss` cut, and both bands select the
+///   conservative floor anyway.
+/// - otherwise Nominal / Healthy (hold).
+fn cooling_switch_summary(
+    actions: &[dcentrald_thermal::supervisor::SupervisorAction],
+) -> (
+    dcentrald_thermal::cooling_switch::ThermalSwitchClass,
+    dcentrald_thermal::cooling_switch::HydroBand,
+) {
+    use dcentrald_thermal::cooling_switch::{HydroBand, ThermalSwitchClass};
+    use dcentrald_thermal::supervisor::SupervisorAction as SupAct;
+    use dcentrald_thermal::supervisor::ThermalReason;
+
+    let mut class = ThermalSwitchClass::Nominal;
+    let mut band = HydroBand::Healthy;
+    let mut saw_step_up = false;
+    for action in actions {
+        match action {
+            SupAct::RequestEmergencyShutdown { reason }
+            | SupAct::RequestBoardPowerOff { reason, .. } => {
+                class = ThermalSwitchClass::Panic;
+                match reason {
+                    ThermalReason::HydroPanic => band = HydroBand::Hot,
+                    ThermalReason::HydroFlowLoss => band = HydroBand::FlowLoss,
+                    _ => {}
+                }
+            }
+            SupAct::RequestProfileStepDown { reason } => {
+                if class != ThermalSwitchClass::Panic {
+                    class = ThermalSwitchClass::Hot;
+                }
+                if *reason == ThermalReason::HydroWarm {
+                    band = HydroBand::Warm;
+                }
+            }
+            SupAct::RequestProfileStepUp => saw_step_up = true,
+            _ => {}
+        }
+    }
+    if class == ThermalSwitchClass::Nominal && saw_step_up {
+        class = ThermalSwitchClass::Cool;
+    }
+    (class, band)
+}
+
+#[cfg(test)]
+mod cooling_switch_summary_tests {
+    use super::cooling_switch_summary;
+    use dcentrald_thermal::cooling_switch::{HydroBand, ThermalSwitchClass};
+    use dcentrald_thermal::supervisor::SupervisorAction as SupAct;
+    use dcentrald_thermal::supervisor::ThermalReason;
+
+    #[test]
+    fn quiet_tick_holds_nominal_and_healthy() {
+        let (class, band) = cooling_switch_summary(&[
+            SupAct::RequestFansCurve,
+            SupAct::EmitSensorDropped {
+                chain_id: 0,
+                sensor_index: 1,
+            },
+        ]);
+        assert_eq!(class, ThermalSwitchClass::Nominal);
+        assert_eq!(band, HydroBand::Healthy);
+    }
+
+    #[test]
+    fn step_advisories_map_hot_and_cool() {
+        let (hot, _) = cooling_switch_summary(&[SupAct::RequestProfileStepDown {
+            reason: ThermalReason::BoardHot,
+        }]);
+        assert_eq!(hot, ThermalSwitchClass::Hot);
+        let (cool, _) = cooling_switch_summary(&[SupAct::RequestProfileStepUp]);
+        assert_eq!(cool, ThermalSwitchClass::Cool);
+    }
+
+    #[test]
+    fn hash_cuts_dominate_every_other_advisory() {
+        // Panic wins over a same-tick step-up: never raise on a tick that cut.
+        let (class, _) = cooling_switch_summary(&[
+            SupAct::RequestProfileStepUp,
+            SupAct::RequestEmergencyShutdown {
+                reason: ThermalReason::BoardPanic,
+            },
+        ]);
+        assert_eq!(class, ThermalSwitchClass::Panic);
+        // Panic also wins over a step-down (Hot would understate it).
+        let (class, _) = cooling_switch_summary(&[
+            SupAct::RequestProfileStepDown {
+                reason: ThermalReason::ChipHot,
+            },
+            SupAct::RequestBoardPowerOff {
+                chain_id: 2,
+                reason: ThermalReason::ChipPanic,
+                recoverable: true,
+            },
+        ]);
+        assert_eq!(class, ThermalSwitchClass::Panic);
+    }
+
+    #[test]
+    fn hydro_reasons_set_the_coolant_band() {
+        // The advisory warm-derate rung: Hot class + Warm band.
+        let (class, band) = cooling_switch_summary(&[SupAct::RequestProfileStepDown {
+            reason: ThermalReason::HydroWarm,
+        }]);
+        assert_eq!(class, ThermalSwitchClass::Hot);
+        assert_eq!(band, HydroBand::Warm);
+        // The fail-closed cuts: Panic class + Hot / FlowLoss band.
+        let (class, band) = cooling_switch_summary(&[SupAct::RequestEmergencyShutdown {
+            reason: ThermalReason::HydroPanic,
+        }]);
+        assert_eq!(class, ThermalSwitchClass::Panic);
+        assert_eq!(band, HydroBand::Hot);
+        // Missing inlet while hydro is configured is the supervisor's
+        // HydroFlowLoss cut (feeds stay None this wave) — FlowLoss band,
+        // floor selection either way.
+        let (class, band) = cooling_switch_summary(&[SupAct::RequestEmergencyShutdown {
+            reason: ThermalReason::HydroFlowLoss,
+        }]);
+        assert_eq!(class, ThermalSwitchClass::Panic);
+        assert_eq!(band, HydroBand::FlowLoss);
+    }
+}
+
 const BOARD_TEMP_STUCK_IDENTICAL_TICKS: u32 = 12;
 const ENV_THERMAL_INCLUDE_DIE_ON_AM2: &str = "DCENT_THERMAL_INCLUDE_DIE_ON_AM2";
 
 fn thermal_die_crosscheck_enabled(
-    has_xadc: bool,
-    die_temp: f32,
+    measured_die_temp: Option<f32>,
     platform_marker: &str,
     am2_override: bool,
 ) -> bool {
-    has_xadc
-        && die_temp > 0.0
-        && die_temp < 125.0
+    measured_die_temp.is_some_and(|t| t > 0.0 && t < 125.0)
         && (!platform_marker.trim().starts_with("zynq-bm3-am2") || am2_override)
 }
 
@@ -4400,32 +5890,27 @@ mod saf2_thermal_crosscheck_tests {
     #[test]
     fn die_crosscheck_is_default_off_on_am2_zynq() {
         assert!(!thermal_die_crosscheck_enabled(
-            true,
-            70.0,
+            Some(70.0),
             "zynq-bm3-am2",
             false
         ));
         assert!(thermal_die_crosscheck_enabled(
-            true,
-            70.0,
+            Some(70.0),
             "zynq-bm3-am2",
             true
         ));
         assert!(thermal_die_crosscheck_enabled(
-            true,
-            70.0,
+            Some(70.0),
             "zynq-bm1-s9",
             false
         ));
         assert!(!thermal_die_crosscheck_enabled(
-            false,
-            70.0,
+            None,
             "amlogic-a113d",
             true
         ));
         assert!(!thermal_die_crosscheck_enabled(
-            true,
-            150.0,
+            Some(150.0),
             "zynq-bm1-s9",
             false
         ));
@@ -4468,6 +5953,9 @@ fn thermal_reason_label(reason: dcentrald_thermal::supervisor::ThermalReason) ->
         R::HydroPanic => "hydro_panic",
         R::HydroStartupCold => "hydro_startup_cold",
         R::HydroFlowLoss => "hydro_flow_loss",
+        //  / R1 §3.1: the hydro warm-derate ADVISORY rung (45 °C band,
+        // never a hash cut). Audit label mirrors the serde snake_case name.
+        R::HydroWarm => "hydro_warm",
         R::FanPanic => "fan_panic",
         R::SensorFailure => "sensor_failure",
     }
@@ -4549,6 +6037,266 @@ fn apply_bad_chip_actuation(
             ack_tx: None,
         }),
     }
+}
+
+/// Latest thermal-producer intent for one chain. A reply is only a dispatcher
+/// software response: its logical slot may already have changed before an
+/// MMIO error, and a same-limit retry is not physical readback evidence.
+struct PendingAtmStep {
+    generation: u64,
+    target: Option<u16>,
+    reply: Option<(
+        u64,
+        tokio::sync::oneshot::Receiver<std::result::Result<(), String>>,
+    )>,
+    confirmed: bool,
+    // Most restrictive value this producer has admitted to the queue since
+    // its latest successful reply. None is the dispatcher's default empty slot.
+    conservative_ceiling: Option<u16>,
+}
+
+/// Bounded by the actor's fixed active-chain set; no tasks, sleeps or awaits.
+/// Full queues and retryable dispatcher rejections retain the latest intent.
+#[derive(Default)]
+struct AtmStepOutbox {
+    chains: std::collections::BTreeMap<u8, PendingAtmStep>,
+    latest: Option<(u64, Option<u16>)>,
+    confirmed: Option<(u64, Option<u16>)>,
+    // Advance only on successful admission, including a later failed reply.
+    retry_after: Option<u8>,
+    closed_reported: bool,
+}
+
+impl AtmStepOutbox {
+    fn stage(&mut self, chain_ids: &[u8], target: Option<u16>) {
+        if self.latest.map(|(_, value)| value) == Some(target) {
+            return;
+        }
+        let generation = self.latest.map_or(0, |(old, _)| old.wrapping_add(1));
+        self.latest = Some((generation, target));
+        for &chain_id in chain_ids {
+            let conservative_ceiling = self
+                .chains
+                .get(&chain_id)
+                .and_then(|old| old.conservative_ceiling);
+            // Dropping the old receiver prevents its reply from retiring this
+            // replacement. Already queued commands cannot be recalled; newer
+            // commands from this same producer follow them in FIFO order.
+            self.chains.insert(
+                chain_id,
+                PendingAtmStep {
+                    generation,
+                    target,
+                    reply: None,
+                    confirmed: false,
+                    conservative_ceiling,
+                },
+            );
+        }
+    }
+
+    /// Returns true once if the sender has closed. This leaves intent
+    /// unconfirmed; it grants no cut, restart, fan, voltage or power authority.
+    fn flush(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<dcentrald_autotuner::FreqCommand>,
+        action: &ThermalAction,
+    ) -> bool {
+        if matches!(
+            action,
+            ThermalAction::EmergencyShutdown
+                | ThermalAction::FanFailure
+                | ThermalAction::RestartInit
+        ) {
+            return false;
+        }
+        let throttling = matches!(action, ThermalAction::ThrottleAndFan { .. });
+        let mut closed = false;
+        let mut order: Vec<u8> = self.chains.keys().copied().collect();
+        if let Some(after) = self.retry_after {
+            let pivot = order.partition_point(|chain_id| *chain_id <= after);
+            order.rotate_left(pivot);
+        }
+        for chain_id in order {
+            let Some(pending) = self.chains.get_mut(&chain_id) else { continue; };
+            if pending.confirmed {
+                continue;
+            }
+            let reply = pending
+                .reply
+                .as_mut()
+                .map(|(generation, rx)| (*generation, rx.try_recv()));
+            match reply {
+                Some((generation, Ok(Ok(())))) if generation == pending.generation => {
+                    pending.reply = None;
+                    pending.confirmed = true;
+                    pending.conservative_ceiling = pending.target;
+                    continue;
+                }
+                Some((_, Err(tokio::sync::oneshot::error::TryRecvError::Empty))) => continue,
+                Some(_) => pending.reply = None,
+                None => {}
+            }
+            let relaxes = match (pending.conservative_ceiling, pending.target) {
+                (Some(_), None) => true,
+                (Some(old), Some(new)) => new > old,
+                _ => false,
+            };
+            // A delayed step-up/clear must not escape the current hot action.
+            // A retained decrease can still join the normal throttle path.
+            if throttling && relaxes {
+                continue;
+            }
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            match tx.try_send(dcentrald_autotuner::FreqCommand::SetFrequencyLimit {
+                chain_id,
+                max_freq_mhz: pending.target,
+                source: dcentrald_autotuner::FrequencyLimitSource::AtmStep,
+                ack_tx: Some(ack_tx),
+            }) {
+                Ok(()) => {
+                    // Full must never change even this conservative queue
+                    // cache, and no cache is committed as confirmed here.
+                    pending.conservative_ceiling = match (
+                        pending.conservative_ceiling,
+                        pending.target,
+                    ) {
+                        (Some(old), Some(new)) => Some(old.min(new)),
+                        (old, None) => old,
+                        (None, new) => new,
+                    };
+                    pending.reply = Some((pending.generation, ack_rx));
+                    self.retry_after = Some(chain_id);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => closed = true,
+            }
+        }
+        if let Some(latest) = self.latest {
+            if self.confirmed != Some(latest)
+                && !self.chains.is_empty()
+                && self.chains.values().all(|pending| {
+                    pending.generation == latest.0 && pending.confirmed
+                })
+            {
+                self.confirmed = Some(latest);
+            }
+        }
+        let report_closed = closed && !self.closed_reported;
+        self.closed_reported |= closed;
+        report_closed
+    }
+}
+
+// Private callable segment of the production thermal actor. Software
+// request/cache/channel semantics only; no hardware/readback authority.
+// Construct the real thermal-origin command only after the caller has staged
+// the AtmStep reset for every fixed active thermal chain.
+fn thermal_cooling_medium_change_command(
+    medium: dcentrald_common::cooling_medium::CoolingMedium,
+    ack_tx: tokio::sync::oneshot::Sender<dcentrald_autotuner::AutoTunerCommandResult>,
+) -> dcentrald_autotuner::AutoTunerCommand {
+    dcentrald_autotuner::AutoTunerCommand::CoolingMediumChangedWithThermalReset { medium, ack_tx }
+}
+
+fn thermal_atm_profile_step_tick(
+    atm_step_request: &mut Option<dcentrald_thermal::supervisor::SupervisorAction>,
+    action: &ThermalAction,
+    atm_requested_ceiling_mhz: &mut Option<u16>,
+    atm_last_step_requested_at: &mut Option<Instant>,
+    atm_step_min_interval: Duration,
+    thermal_state_tx: &watch::Sender<dcentrald_api::MinerState>,
+    thermal_chain_ids: &[u8],
+    thermal_nominal_freq: u16,
+    atm_step_size_mhz: u16,
+    floor_mhz: u16,
+    _thermal_freq_tx: &mpsc::Sender<dcentrald_autotuner::FreqCommand>,
+    atm_step_outbox: &mut AtmStepOutbox,
+) {
+    if let Some(req) = atm_step_request.take() {
+        use dcentrald_thermal::supervisor::SupervisorAction as SupAct;
+
+        let step_dir = match req {
+            SupAct::RequestProfileStepDown { .. } => AtmStepDir::Down,
+            _ => AtmStepDir::Up,
+        };
+
+        // Thermal safety ALWAYS wins. The reconciled thermal
+        // action this tick being an emergency / fan-failure /
+        // throttle / restart response means hash is being cut
+        // — a step-UP must yield (a hot event wins). Step-DOWN
+        // is the safe direction and is honored regardless.
+        let is_cutting_hash = matches!(
+            action,
+            ThermalAction::EmergencyShutdown
+                | ThermalAction::FanFailure
+                | ThermalAction::ThrottleAndFan { .. }
+                | ThermalAction::RestartInit
+        );
+
+        // Debounce/rate-limit: at most one ATM step per
+        // `atm_step_min_interval` so a flapping temperature
+        // cannot thrash the profile.
+        let debounced = atm_last_step_requested_at
+            .map(|t| t.elapsed() < atm_step_min_interval)
+            .unwrap_or(false);
+
+        let live_operating_mhz = {
+            let st = thermal_state_tx.borrow();
+            st.chains
+                .iter()
+                .filter(|c| {
+                    thermal_chain_ids.contains(&c.id) && c.frequency_mhz > 0
+                })
+                .map(|c| c.frequency_mhz)
+                .min()
+        };
+        let desired_ceiling = atm_step_ceiling_decision(
+            step_dir,
+            *atm_requested_ceiling_mhz,
+            thermal_nominal_freq,
+            atm_step_size_mhz,
+            floor_mhz,
+            is_cutting_hash,
+            debounced,
+            live_operating_mhz,
+        );
+
+        if desired_ceiling != *atm_requested_ceiling_mhz {
+            *atm_requested_ceiling_mhz = desired_ceiling;
+            *atm_last_step_requested_at = Some(Instant::now());
+            let dir = match step_dir {
+                AtmStepDir::Down => "down",
+                AtmStepDir::Up => "up",
+            };
+            info!(
+                direction = dir,
+                ceiling_mhz = desired_ceiling
+                    .map(|c| c as i32)
+                    .unwrap_or(-1),
+                nominal_mhz = thermal_nominal_freq,
+                step_mhz = atm_step_size_mhz,
+                "ATM profile-step: thermal supervisor requested a profile \
+                 step {} (pending AtmStep ceiling = {})",
+                dir,
+                desired_ceiling
+                    .map(|c| format!("{c} MHz"))
+                    .unwrap_or_else(|| "cleared (at nominal max)".to_string()),
+            );
+            atm_step_outbox.stage(&thermal_chain_ids, desired_ceiling);
+        }
+    }
+
+}
+
+fn thermal_atm_profile_reset_tick(
+    atm_requested_ceiling_mhz: &mut Option<u16>,
+    thermal_chain_ids: &[u8],
+    _thermal_freq_tx: &mpsc::Sender<dcentrald_autotuner::FreqCommand>,
+    atm_step_outbox: &mut AtmStepOutbox,
+) {
+    *atm_requested_ceiling_mhz = None;
+    atm_step_outbox.stage(&thermal_chain_ids, None);
 }
 
 fn atm_step_ceiling_decision(
@@ -4805,7 +6553,7 @@ const STANDARD_DAEMON_BOARD_SLOTS: usize = 3;
 // SCL clock recovery` line on every attempt (the captured 13 s log is 19,704+
 // NACK lines — the entire log ring is this one storm).
 //
-// The CLAUDE-documented contract ("AXI IIC Controller Stuck State": *skip
+// The documented contract ("AXI IIC Controller Stuck State": *skip
 // after 10 failures, probe every 30s, declare dead*) was NEVER implemented in
 // the heartbeat loop — `daemon.rs` only incremented a counter and logged. This
 // state machine implements that contract. It is a pure, host-testable struct
@@ -4823,7 +6571,7 @@ const STANDARD_DAEMON_BOARD_SLOTS: usize = 3;
 const PIC_BACKOFF_FAIL_THRESHOLD: u32 = 10;
 
 /// Reprobe interval (seconds) for a PIC that is backing off / declared dead.
-/// Matches the CLAUDE "probe every 30s" contract.
+/// Matches the documented "probe every 30s" contract.
 const PIC_BACKOFF_REPROBE_SECS: u64 = 30;
 
 /// How many tick-aligned NACK log lines to emit before rate-limiting kicks in.
@@ -5242,6 +6990,10 @@ pub struct Daemon {
     /// API task ownership remains attached to the standard lifecycle instead
     /// of being accidentally discarded during the mining run.
     standard_api_tasks: Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>,
+    /// Network-only ownership. This group cannot mint hardware closeout evidence.
+    /// Producer closure and status EOF provide cooperative completion; its token
+    /// closes registration and its existing bounded abort path is the fallback.
+    pool_tasks: RuntimeTaskGuard,
     /// Active mining chains (initialized during init phase, moved to WorkDispatcher in run).
     chains: Vec<Chain>,
     /// Fan controller (initialized during init phase, shared via Arc).
@@ -5352,7 +7104,7 @@ pub struct Daemon {
     voltage_cmd_tx: Option<VoltageCommandSender>,
     /// Generation authority for measured ASIC identity publication. It is
     /// daemon-owned so a future dispatcher replacement invalidates older ports.
-    dispatcher_composition_authority: DispatcherCompositionAuthority,
+    dispatcher_composition_authority: Arc<DispatcherCompositionAuthority>,
     /// Successful GetAddress results from this initialization generation.
     /// Assumed model/profile fields never mint entries in this receipt set.
     asic_enumeration_receipts: Vec<EnumeratedMiningChainReceipt>,
@@ -5413,6 +7165,55 @@ impl crate::daemon_lifecycle::RecoveryPublisher for BootProgressRecoveryPublishe
     }
 }
 
+// Pool network cleanup runs only after the hardware lifecycle has returned.
+// The normal V1 stop has separate bounded ACK, write-shutdown and read-drain
+// windows. A slow backlog or another protocol can still need forced cleanup;
+// its diagnostic outcome must not be represented as graceful pool completion.
+const POOL_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum PoolStatusEvent {
+    Status(dcentrald_stratum::types::StratumStatus),
+    PowerChanged,
+}
+
+/// Keep the status consumer alive until the actual producer is gone. Global
+/// signal cancellation happens before dispatcher teardown and is therefore not
+/// a drain-completion signal. A closed power watch must not discard late pool
+/// verdicts/accounting, nor leave a permanently ready branch spinning.
+async fn next_pool_status_event<P>(
+    statuses: &mut mpsc::Receiver<dcentrald_stratum::types::StratumStatus>,
+    power: &mut watch::Receiver<P>,
+    power_open: &mut bool,
+) -> Option<PoolStatusEvent> {
+    loop {
+        tokio::select! {
+            status = statuses.recv() => return status.map(PoolStatusEvent::Status),
+            changed = power.changed(), if *power_open => {
+                if changed.is_ok() {
+                    return Some(PoolStatusEvent::PowerChanged);
+                }
+                *power_open = false;
+            }
+        }
+    }
+}
+
+async fn finish_pool_tasks(
+    tasks: &mut RuntimeTaskGuard,
+    timeout: Duration,
+) -> TaskStopSummary {
+    // Neither network task uses this group's cancellation token: a normal
+    // close drains the protocol/status stream. The guard retains both handles,
+    // closes registration and aborts/joins at its shared fallback deadline.
+    let summary = tasks.stop_and_join(timeout).await;
+    if !summary.is_empty() && summary.all_completed() {
+        info!("Pool router and status consumer completed and were joined");
+    } else if !summary.all_completed() {
+        warn!(?summary, "Pool network closeout required forced or incomplete cleanup; this is not graceful protocol completion or hardware closeout evidence");
+    }
+    summary
+}
+
 impl Daemon {
     /// Create a new daemon instance with the given configuration.
     pub fn new(
@@ -5465,6 +7266,7 @@ impl Daemon {
             watchdog_receipt_rx: None,
             shutdown_attempted: false,
             standard_api_tasks: None,
+            pool_tasks: RuntimeTaskGuard::new(CancellationToken::new()),
             chains: Vec::new(),
             fan: None,
             gpio: None,
@@ -5497,7 +7299,7 @@ impl Daemon {
             thermal_generation_prearmed: false,
             terminal_thermal_generation_latch: Arc::new(AtomicBool::new(false)),
             voltage_cmd_tx: None,
-            dispatcher_composition_authority: DispatcherCompositionAuthority::default(),
+            dispatcher_composition_authority: Arc::new(DispatcherCompositionAuthority::default()),
             asic_enumeration_receipts: Vec::new(),
         }
     }
@@ -5576,11 +7378,14 @@ impl Daemon {
                 sv2_session: None,
                 sv2_session_source: dcentrald_api::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: dcentrald_api::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: dcentrald_api::pool_quality_honest_default_source(),
@@ -5602,6 +7407,9 @@ impl Daemon {
             uptime_s: 0,
             firmware_version: version,
             mode: initial_mode,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         };
 
         let (_state_tx, state_rx) = watch::channel(initial_state);
@@ -5633,9 +7441,13 @@ impl Daemon {
             watch::channel(dcentrald_autotuner::TelemetryExportState::default());
         let (jd_status_tx, jd_status_rx) =
             watch::channel(initial_job_declaration_status(&self.config.job_declaration));
+        // Idle-first boot: no share pipeline runs here, so the PushSolution
+        // ingress stays un-attached (jd-blockfound lane — the mining path in
+        // `run_mining` creates and wires the channel).
         spawn_job_declaration_supervisor(
             self.config.job_declaration.clone(),
             jd_status_tx,
+            None,
             self.shutdown_token.clone(),
         );
 
@@ -5667,7 +7479,7 @@ impl Daemon {
         let curtailment = Arc::new(tokio::sync::Mutex::new(
             dcentrald_thermal::curtailment::CurtailmentController::new(),
         ));
-        let curtailment_sleeping = Arc::new(AtomicBool::new(false));
+
         let power_calibration = Arc::new(std::sync::RwLock::new(
             self.config.power.calibration.clone().unwrap_or_default(),
         ));
@@ -5681,6 +7493,7 @@ impl Daemon {
 
         let app_state = Arc::new(dcentrald_api::AppState {
             state_rx,
+            control_board_temperature_rx: None,
             mode_rx,
             stats_tx: stats_broadcast_tx,
             mining_sync_tx: mining_sync_broadcast_tx,
@@ -5725,7 +7538,7 @@ impl Daemon {
             audit_ring: Arc::new(std::sync::Mutex::new(
                 dcentrald_api_types::audit_log::AuditRing::with_default_capacity(),
             )),
-            room_temp_c10: std::sync::atomic::AtomicU32::new(0),
+            room_temperature: dcentrald_api::RoomTemperature::default(),
             hardware_info,
             pic_firmware_snapshot_rx: None,
             // W13.D1 boot phase tracker — default Generic(Booting), cold-boot
@@ -5735,7 +7548,10 @@ impl Daemon {
             offgrid_rx: None,
             // run_api_only has no thermal loop → honest "unavailable".
             pid_state_rx: None,
+            thermal_control_rx: None,
+            s21_board_temperature_rx: None,
             pid_command_tx: None,
+            hydro_reset_tx: None,
             solar_rx: None,
             solar_history,
             // P3-2: read-only status handlers read this in-memory mirror of
@@ -5743,7 +7559,20 @@ impl Daemon {
             config_cache: std::sync::Arc::new(dcentrald_api::ConfigTableCache::new()),
         });
 
-        match dcentrald_api::start_api_servers(app_state).await {
+        match crate::runtime::api::start_runtime_api_stack(
+            crate::runtime::api::RuntimeApiStartup {
+                config: self.config.clone(),
+                app_state,
+                shutdown: self.shutdown_token.clone(),
+                reload_path: Some(self.config_path.clone()),
+                has_live_state: false,
+                has_external_stats_producer: false,
+                command_sink: None,
+                board_target_hint: None,
+            },
+        )
+        .await
+        {
             Ok((_cgminer_handle, _http_handle)) => {
                 info!(
                     cgminer_port = self.config.api.cgminer_port,
@@ -5753,7 +7582,7 @@ impl Daemon {
             }
             Err(e) => {
                 error!(error = %e, "Failed to start API servers in idle-first mode");
-                return Err(e.into());
+                return Err(e);
             }
         }
 
@@ -6058,43 +7887,53 @@ impl Daemon {
         // management-only operation. The api-only path energizes no hardware, so
         // its errors retain a distinct never-energized disposition.
         let mining = self.config.mining_start_enabled();
-        match self.run_lifecycle().await {
-            Ok(()) => Ok(()),
-            Err(e) if mining => {
-                if self.shutdown_attempted {
+        // Preserve the one-shot hardware result and urgent safe-off ordering
+        // before waiting on an unrelated network actor. The async block also
+        // keeps the existing early return inside this hardware-result scope.
+        let hardware_result = async {
+            match self.run_lifecycle().await {
+                Ok(()) => Ok(()),
+                Err(e) if mining => {
+                    if self.shutdown_attempted {
+                        error!(
+                            error = %e,
+                            "mining lifecycle failed during or after its one-shot shutdown; \
+                             closeout remains unproven and watchdog reset is pending"
+                        );
+                        return Err(StandardDaemonLifecycleError::reset_pending(e.context(
+                            "standard daemon shutdown was already attempted without producing terminal closeout evidence",
+                        )));
+                    }
                     error!(
                         error = %e,
-                        "mining lifecycle failed during or after its one-shot shutdown; \
-                         closeout remains unproven and watchdog reset is pending"
+                        "mining lifecycle errored after hardware init — running graceful \
+                         software-closeout teardown (voltage-disable commands, fans to idle, explicit \
+                         watchdog close attempt) before reporting the error (no-brick #6)"
                     );
-                    return Err(StandardDaemonLifecycleError::reset_pending(e.context(
-                        "standard daemon shutdown was already attempted without producing terminal closeout evidence",
-                    )));
-                }
-                error!(
-                    error = %e,
-                    "mining lifecycle errored after hardware init — running graceful \
-                     software-closeout teardown (voltage-disable commands, fans to idle, explicit \
-                     watchdog close attempt) before reporting the error (no-brick #6)"
-                );
-                match self.shutdown().await {
-                    Ok(closeout) => Err(StandardDaemonLifecycleError::terminal_safe_off_closed(
-                        e, closeout,
-                    )),
-                    Err(te) => {
-                        error!(
-                            teardown_error = %te,
-                            "graceful teardown after lifecycle error also errored — closeout \
-                             is unproven and watchdog reset remains the hardware safety path"
-                        );
-                        Err(StandardDaemonLifecycleError::reset_pending(te.context(
-                            format!("standard daemon lifecycle first failed: {e:#}"),
-                        )))
+                    match self.shutdown().await {
+                        Ok(closeout) => Err(StandardDaemonLifecycleError::terminal_safe_off_closed(
+                            e, closeout,
+                        )),
+                        Err(te) => {
+                            error!(
+                                teardown_error = %te,
+                                "graceful teardown after lifecycle error also errored — closeout \
+                                 is unproven and watchdog reset remains the hardware safety path"
+                            );
+                            Err(StandardDaemonLifecycleError::reset_pending(te.context(
+                                format!("standard daemon lifecycle first failed: {e:#}"),
+                            )))
+                        }
                     }
                 }
+                Err(e) => Err(StandardDaemonLifecycleError::never_energized(e)),
             }
-            Err(e) => Err(StandardDaemonLifecycleError::never_energized(e)),
-        }
+        }.await;
+        let _network_closeout =
+            finish_pool_tasks(&mut self.pool_tasks, POOL_TASK_DRAIN_TIMEOUT).await;
+        // These are diagnostic network outcomes, not authority to change the
+        // existing hardware disposition or mint another safety receipt.
+        hardware_result
     }
 
     /// Resolve and seal the standard runtime's complete composition before any
@@ -6330,7 +8169,8 @@ impl Daemon {
         let thermal_liveness = Arc::new(AtomicU64::new(0));
         let future = owned_watchdog_kicker(
             self.config.watchdog.clone(),
-            Duration::from_secs_f32(thermal_pid_interval_secs(self.config.thermal.pid_interval_s)),
+            Duration::from_secs_f32(thermal_pid_interval_secs(self.config.thermal.pid_interval_s))
+                .min(MAX_THERMAL_SENSING_INTERVAL),
             self.watchdog_tasks.cancellation_token(),
             feed_owner.gate(),
             intent_rx,
@@ -6792,11 +8632,14 @@ impl Daemon {
                 sv2_session: None,
                 sv2_session_source: dcentrald_api::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: dcentrald_api::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: dcentrald_api::pool_quality_honest_default_source(),
@@ -6818,6 +8661,9 @@ impl Daemon {
             uptime_s: 0,
             firmware_version: version,
             mode: initial_mode,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         };
 
         let (state_tx, state_rx) = watch::channel(initial_state);
@@ -6896,6 +8742,13 @@ impl Daemon {
                 enabled: true,
                 live_runtime: false,
                 stale: false,
+                // F2's E2 §4.1 serde-default field (selfcal session status);
+                // bootstrap value is None exactly as the autotuner's own
+                // Default impl (tuner.rs). One-line wiring tail, wave6d F3
+                // (D4-precedent exception) so the daemon binary builds while
+                // F2's daemon-side consult lands.
+                selfcal: None,
+                measured_efficiency: None,
                 age_s: 0,
                 source: "runtime_bootstrap".to_string(),
                 state: "Waiting".to_string(),
@@ -6972,10 +8825,20 @@ impl Daemon {
         // Receiver → AppState. run() is the full path with a thermal loop.
         let (pid_state_tx, pid_state_rx) =
             watch::channel(None::<dcentrald_thermal::controller::PidState>);
+        let (thermal_control_tx, thermal_control_rx) =
+            watch::channel(None::<dcentrald_api::ThermalControlSample>);
         // Runtime thermal-PID tuning command channel (P1, expert-gated:
         // ).
         // Handler clamps; thermal safety overrides stay independent.
         let (pid_command_tx, pid_command_rx) = tokio::sync::mpsc::channel::<(f32, f32, f32)>(8);
+        // Round-5 lane L-O wave 3 (§4.2): the hydro operator-reset command
+        // channel. The REST handler (`POST /api/thermal/hydro/reset`) sends
+        // only after the request explicitly acknowledged physical
+        // verification; the thermal task owns the receiver and clears BOTH
+        // hydro gates through the token-minting operator surface — the
+        // mining path never sees a mint capability.
+        let (thermal_hydro_reset_tx, mut thermal_hydro_reset_rx) =
+            tokio::sync::mpsc::channel::<dcentrald_api::HydroOperatorResetCommand>(4);
         let (autotuner_telemetry_tx, autotuner_telemetry_rx) =
             watch::channel(dcentrald_autotuner::TelemetryExportState::default());
         let (autotuner_command_tx, autotuner_command_rx) =
@@ -6984,9 +8847,23 @@ impl Daemon {
             watch::channel(None::<dcentrald_autotuner::AcceptedWorkSignal>);
         let (jd_status_tx, jd_status_rx) =
             watch::channel(initial_job_declaration_status(&self.config.job_declaration));
+        // jd-blockfound lane (2026-10-13): the PushSolution ingress channel.
+        // The receiver feeds the JD persistent session (which owns the JDS
+        // connection); the sender goes to the stratum router, whose SV2 client
+        // pushes a `PushSolution` (JDP 0x60) whenever the daemon-side
+        // block-found producer proves a custom-job share meets the network
+        // target (`dcentrald_stratum::v2::jd_block_found`). The channel is
+        // created unconditionally: without an enabled+configured
+        // `[job_declaration]` the supervisor stays on the TCP-free probe
+        // heartbeat and the client never sees a custom job, so the channel
+        // simply stays empty — no wire activity, no behavior change.
+        let (jd_solution_tx, jd_solution_rx) = tokio::sync::mpsc::channel::<
+            dcentrald_stratum::v2::jd::PushSolution,
+        >(16);
         spawn_job_declaration_supervisor(
             self.config.job_declaration.clone(),
             jd_status_tx,
+            Some(jd_solution_rx),
             shutdown.clone(),
         );
         let autotuner_status_rx_for_ws = autotuner_status_rx.clone();
@@ -7015,7 +8892,7 @@ impl Daemon {
         let curtailment = Arc::new(tokio::sync::Mutex::new(
             dcentrald_thermal::curtailment::CurtailmentController::new(),
         ));
-        let curtailment_sleeping = Arc::new(AtomicBool::new(false));
+        let curtailment_gate = curtailment.lock().await.dispatch_gate();
 
         // Clone power_rx before it moves into AppState
         let power_rx_for_publisher = power_rx.clone();
@@ -7110,7 +8987,7 @@ impl Daemon {
                     controller.enter_sensor_fault();
                     {
                         let mut curt = curtailment.lock().await;
-                        curt.enter_sleep();
+                        curt.request_sleep(CurtailmentOwner::OffGrid);
                     }
                     let _ = og_tx.send(controller.fault_telemetry(
                         &configured_source_name,
@@ -7140,7 +9017,7 @@ impl Daemon {
                                 controller.enter_sensor_fault();
                                 {
                                     let mut curt = og_curtailment.lock().await;
-                                    curt.enter_sleep();
+                                    curt.request_sleep(CurtailmentOwner::OffGrid);
                                 }
                                 let _ = og_tx.send(controller.fault_telemetry(
                                     &configured_source_name,
@@ -7179,11 +9056,11 @@ impl Daemon {
                                             match action {
                                                 dcentrald_thermal::offgrid::OffGridAction::Sleep => {
                                                     let mut curt = og_curtailment.lock().await;
-                                                    curt.enter_sleep();
+                                                    curt.request_sleep(CurtailmentOwner::OffGrid);
                                                 }
                                                 dcentrald_thermal::offgrid::OffGridAction::Wake(freq) => {
                                                     let mut curt = og_curtailment.lock().await;
-                                                    curt.wake();
+                                                    curt.release_sleep(CurtailmentOwner::OffGrid);
                                                     // Apply the wake frequency ceiling across active chains.
                                                     if let Err(e) = og_freq_tx.try_send(
                                                         dcentrald_autotuner::FreqCommand::SetFrequencyLimit {
@@ -7223,7 +9100,7 @@ impl Daemon {
                                             controller.enter_sensor_fault();
                                             {
                                                 let mut curt = og_curtailment.lock().await;
-                                                curt.enter_sleep();
+                                                curt.request_sleep(CurtailmentOwner::OffGrid);
                                             }
                                             let _ = og_tx.send(controller.fault_telemetry(
                                                 &sensor_source,
@@ -7334,7 +9211,7 @@ impl Daemon {
                 let solar_shutdown = self.shutdown_token.clone();
                 let solar_curtailment = curtailment.clone();
                 let solar_freq_tx = freq_cmd_tx.clone();
-                let solar_sleeping_state = curtailment_sleeping.clone();
+                let solar_sleeping_state = curtailment_gate.clone();
                 let solar_history_task = solar_history.clone();
 
                 tokio::spawn(async move {
@@ -7381,7 +9258,7 @@ impl Daemon {
                                         if decision.sleep {
                                             if !solar_forced_sleep {
                                                 let mut curt = solar_curtailment.lock().await;
-                                                curt.enter_sleep();
+                                                curt.request_sleep(CurtailmentOwner::Solar);
                                                 solar_forced_sleep = true;
                                             }
                                             let _ = solar_freq_tx.try_send(
@@ -7395,22 +9272,8 @@ impl Daemon {
                                         } else {
                                             if decision.wake && solar_forced_sleep {
                                                 let mut curt = solar_curtailment.lock().await;
-                                                // wake() only succeeds from Sleeping; during the
-                                                // EnteringSleep window (thermal loop hasn't run
-                                                // sleep_complete() yet) it returns false — keep
-                                                // ownership so the next tick retries instead of
-                                                // stranding the controller OFF (stuck-OFF trap).
-                                                // Also release if some other owner already made it Active.
-                                                let woke = curt.wake();
-                                                if woke
-                                                    || matches!(
-                                                        curt.state(),
-                                                        dcentrald_thermal::curtailment::CurtailmentState::Active
-                                                            | dcentrald_thermal::curtailment::CurtailmentState::Waking
-                                                    )
-                                                {
-                                                    solar_forced_sleep = false;
-                                                }
+                                                curt.release_sleep(CurtailmentOwner::Solar);
+                                                solar_forced_sleep = false;
                                             }
 
                                             let _ = solar_freq_tx.try_send(
@@ -7483,7 +9346,7 @@ impl Daemon {
                                             battery_soc_pct: snapshot.battery_soc_pct,
                                             solar_only_mode: solar_cfg.solar_only_mode,
                                             control_active: decision.control_active,
-                                            sleeping: solar_forced_sleep || solar_sleeping_state.load(Ordering::Acquire),
+                                            sleeping: solar_sleeping_state.state() == CurtailmentState::Sleeping,
                                             battery_floor_active: decision.battery_floor_active,
                                             target_freq_mhz: decision.target_freq_mhz,
                                             action: decision.action,
@@ -7511,7 +9374,7 @@ impl Daemon {
                                             && consecutive_failures >= failure_hysteresis_for_mode;
                                         if fail_closed_triggered && !solar_forced_sleep {
                                             let mut curt = solar_curtailment.lock().await;
-                                            curt.enter_sleep();
+                                            curt.request_sleep(CurtailmentOwner::Solar);
                                             solar_forced_sleep = true;
                                         }
                                         if !require_fail_closed_sleep || fail_closed_triggered {
@@ -7536,7 +9399,7 @@ impl Daemon {
                                                 consecutive_failures
                                             )
                                         } else if require_fail_closed_sleep {
-                                            format!("Solar provider error: {}. DCENT_OS entered fail-closed sleep for this power mode.", e)
+                                            format!("Solar provider error: {}. DCENT_OS requested fail-closed sleep for this power mode.", e)
                                         } else {
                                             format!("Solar provider error: {}", e)
                                         };
@@ -7591,7 +9454,7 @@ impl Daemon {
                                             mining_watts_note: mining_power.note.to_string(),
                                             solar_only_mode: solar_cfg.solar_only_mode,
                                             control_active: fail_closed_triggered,
-                                            sleeping: solar_forced_sleep || solar_sleeping_state.load(Ordering::Acquire),
+                                            sleeping: solar_sleeping_state.state() == CurtailmentState::Sleeping,
                                             battery_floor_active: matches!(source_profile.as_str(), "solar_battery" | "direct_dc"),
                                             action: if require_fail_closed_sleep && !fail_closed_triggered {
                                                 "fault_hysteresis".to_string()
@@ -7636,10 +9499,8 @@ impl Daemon {
         // here, so the PWM-30 cap and fail-closed thermal behaviour still bound
         // everything downstream.
         //
-        // SAFETY: curtailment is strictly the safe direction — sleeping CUTS
-        // hash power and LOWERS fans. We only ever call `enter_sleep()` (in the
-        // window) or `wake()` (outside it); we never raise fan speed or push
-        // power up.
+        // The schedule records only its own hold. Power restoration requires
+        // every policy hold to clear and the existing thermal wake checks.
         //
         // DEFAULT-OFF: spawned only when `[power.curtailment].enabled`. When the
         // section is absent (`None`) or disabled, the controller is left
@@ -7665,10 +9526,6 @@ impl Daemon {
             tokio::spawn(async move {
                 let mut interval =
                     tokio::time::interval(Duration::from_secs(curtail_cfg.poll_interval_s.max(1)));
-                // Mirrors the solar driver's `solar_forced_sleep`: tracks whether
-                // THIS driver put the controller to sleep, so we only `wake()`
-                // what we slept and don't fight the off-grid/solar/API owners.
-                let mut schedule_forced_sleep = false;
                 loop {
                     tokio::select! {
                         _ = schedule_shutdown.cancelled() => {
@@ -7692,46 +9549,17 @@ impl Daemon {
                             };
                             let in_window = curtail_cfg.is_active_at_hour(hour);
 
-                            if in_window && !schedule_forced_sleep {
-                                let mut curt = schedule_curtailment.lock().await;
-                                // enter_sleep() only transitions from Active;
-                                // if another owner already slept it, that's
-                                // fine — claim ownership so we wake it later.
-                                let entered = curt.enter_sleep();
-                                schedule_forced_sleep = true;
-                                if entered {
+                            let mut curt = schedule_curtailment.lock().await;
+                            if in_window {
+                                if curt.request_sleep(CurtailmentOwner::Schedule) {
                                     info!(
                                         hour,
                                         "Scheduled curtailment: entering off-peak sleep \
                                          (hash will be cut, fans dropped to standby)"
                                     );
                                 }
-                            } else if !in_window && schedule_forced_sleep {
-                                let mut curt = schedule_curtailment.lock().await;
-                                // wake() only succeeds from Sleeping; during the
-                                // EnteringSleep window (thermal loop hasn't run
-                                // sleep_complete() yet) it returns false — keep
-                                // ownership so the next tick retries instead of
-                                // stranding the controller OFF (stuck-OFF trap).
-                                // Also release if some other owner already made it
-                                // Active/Waking. (Same pattern as the solar driver.)
-                                let woke = curt.wake();
-                                if woke
-                                    || matches!(
-                                        curt.state(),
-                                        dcentrald_thermal::curtailment::CurtailmentState::Active
-                                            | dcentrald_thermal::curtailment::CurtailmentState::Waking
-                                    )
-                                {
-                                    schedule_forced_sleep = false;
-                                    if woke {
-                                        info!(
-                                            hour,
-                                            "Scheduled curtailment: window ended — waking miner \
-                                             (voltage restored, mining resumes)"
-                                        );
-                                    }
-                                }
+                            } else if curt.release_sleep(CurtailmentOwner::Schedule) {
+                                info!(hour, "Scheduled curtailment: final sleep hold released");
                             }
                         }
                     }
@@ -7824,6 +9652,7 @@ impl Daemon {
 
         let app_state = Arc::new(dcentrald_api::AppState {
             state_rx: state_rx.clone(),
+            control_board_temperature_rx: None,
             mode_rx: mode_rx.clone(),
             stats_tx: stats_broadcast_tx.clone(),
             mining_sync_tx: mining_sync_broadcast_tx.clone(),
@@ -7866,7 +9695,7 @@ impl Daemon {
             audit_ring: Arc::new(std::sync::Mutex::new(
                 dcentrald_api_types::audit_log::AuditRing::with_default_capacity(),
             )),
-            room_temp_c10: std::sync::atomic::AtomicU32::new(0),
+            room_temperature: dcentrald_api::RoomTemperature::default(),
             hardware_info: hardware_info.clone(),
             pic_firmware_snapshot_rx,
             // W13.D1 boot phase tracker — published into by cold-boot
@@ -7874,7 +9703,10 @@ impl Daemon {
             boot_phase_tracker: Arc::new(dcentrald_api::boot_phase_tracker::BootPhaseTracker::new()),
             offgrid_rx: offgrid_rx.clone(),
             pid_state_rx: Some(pid_state_rx),
+            thermal_control_rx: Some(thermal_control_rx),
+            s21_board_temperature_rx: None,
             pid_command_tx: Some(pid_command_tx),
+            hydro_reset_tx: Some(thermal_hydro_reset_tx),
             solar_rx: solar_rx.clone(),
             solar_history: solar_history.clone(),
             // P3-2: read-only status handlers read this in-memory mirror of
@@ -7886,7 +9718,7 @@ impl Daemon {
         // [bridge].enabled = true (default off). Cancellation-aware via the
         // shared `shutdown` token, matching the other spawned tasks above. The
         // bridge crate is no-HAL; the daemon supplies the room-temp sink (the
-        // EXISTING room_temp_c10 atomic) + a live miner-status snapshot via the
+        // shared ambient observation) + a live miner-status snapshot via the
         // adapters in `crate::bridge_glue`. Spawned BEFORE `app_state` is moved
         // into `start_api_servers` below — uses `app_state.clone()` for the sink.
         if self.config.bridge.enabled {
@@ -7951,13 +9783,29 @@ impl Daemon {
         // `push_audit_event` is fail-safe (never panics, no-op on a poisoned
         // lock), so this can never affect mining.
         let thermal_audit_app_state = app_state.clone();
+        let thermal_room_app_state = app_state.clone();
 
         // Keep the API server JoinHandles owned for the lifetime of run().
         // Detaching them via `_` discard caused the dashboard / CGMiner ports to
         // never bind reliably under heavy mining-loop runtime pressure on
         // S19j Pro `a lab unit` (DCENT_CE 2026-04-24 finding). Storing them here also
         // lets a future shutdown path call `abort()` cleanly.
-        self.standard_api_tasks = match dcentrald_api::start_api_servers(app_state).await {
+        self.standard_api_tasks = match crate::runtime::api::start_runtime_api_stack(
+            crate::runtime::api::RuntimeApiStartup {
+                config: self.config.clone(),
+                app_state,
+                shutdown: self.shutdown_token.clone(),
+                reload_path: Some(self.config_path.clone()),
+                has_live_state: true,
+                has_external_stats_producer: true,
+                command_sink: Some(dcentrald_api::rest::app_state_mqtt_command_sink(
+                    mqtt_command_state,
+                )),
+                board_target_hint: None,
+            },
+        )
+        .await
+        {
             Ok((cgminer_handle, http_handle)) => {
                 info!(
                         cgminer_port = self.config.api.cgminer_port,
@@ -8153,34 +10001,9 @@ impl Daemon {
             }
         });
 
-        // ---- Start notification stack (MQTT + event-bus webhook dispatcher) ----
-        // P1-4 (Omega): the MQTT publisher AND the event-bus webhook dispatcher
-        // (+ its mining-sync bridge) are now brought up by a single shared
-        // entrypoint, `runtime::notifications::spawn_notification_stack`, so
-        // every mining mode wires them identically — S9 here, plus the am2/am3
-        // `--s19j-hybrid` and `--stratum-proxy` paths via
-        // `runtime::api::spawn_proxy_mode_api`. The MQTT half is
-        // behaviour-equivalent to the prior inline block (same 5 s live-reload,
-        // same default-OFF gate); the webhook dispatcher is purely additive and
-        // default-OFF (drops every event until `[webhook]` is enabled w/ a URL).
-        {
-            let mqtt_mac = std::fs::read_to_string("/sys/class/net/eth0/address")
-                .unwrap_or_else(|_| "00:00:00:00:00:00".to_string())
-                .trim()
-                .to_string();
-            spawn_notification_stack(
-                RuntimeNotificationConfig::from_config(&self.config),
-                Some(self.config_path.clone()),
-                mqtt_mac,
-                self.config.general.hostname.clone(),
-                stats_broadcast_tx.clone(),
-                mining_sync_broadcast_tx.clone(),
-                self.shutdown_token.clone(),
-                Some(dcentrald_api::rest::app_state_mqtt_command_sink(
-                    mqtt_command_state,
-                )),
-            );
-        }
+        // WP-37: Notification stack (MQTT + webhook dispatcher + mining-sync bridge)
+        // is now started inside `runtime::api::start_runtime_api_stack` above with
+        // the same 5 s config reload path and clamped `mqtt_command_state` sink.
 
         // The receiver exists before pool startup; capacity remains withdrawn
         // until the admitted dispatcher publishes its applied operating state.
@@ -8225,19 +10048,39 @@ impl Daemon {
             );
 
             let stratum_router = dcentrald_stratum::StratumRouter::new(stratum_config)
-                .with_job_declaration_status_rx(jd_status_rx.clone());
+                .with_job_declaration_status_rx(jd_status_rx.clone())
+                // jd-blockfound: producing half of the PushSolution ingress
+                // (the consuming half was attached to the JD persistent
+                // session above). When mining is disabled the sender drops
+                // and the session treats the ingress as closed — by design.
+                .with_jd_solution_tx(jd_solution_tx.clone());
+            // Z4 DATUM D4 daemon wiring (2026-11-08): a present [datum]
+            // section is handed to the router — the DATUM primary path
+            // with the ordinary V1 pool list as its fallback ladder
+            // (`StratumRouter::with_datum_config`; the additive seam, no
+            // StratumConfig field). Datum-feature builds only: every
+            // other build refused a present section at startup (config
+            // validate, fail-closed feature cut), so the None arm is the
+            // law, not a silent ignore.
+            #[cfg(feature = "datum")]
+            let stratum_router = if let Some(datum) = self.config.router_datum_config() {
+                stratum_router.with_datum_config(datum)
+            } else {
+                stratum_router
+            };
             let stratum_router = if let Some(rx) = stratum_capacity_rx {
                 stratum_router.with_capacity_rx(rx)
             } else {
                 stratum_router
             };
 
-            tokio::spawn(async move {
+            if !self.pool_tasks.spawn("stratum-router", async move {
                 stratum_router.run(job_tx, share_rx, status_tx).await;
-            });
+            }) {
+                anyhow::bail!("pool router ownership refused; not detaching a replacement");
+            }
 
             // Stratum status handler — updates MinerState watch channel with pool info + LED events
-            let stratum_status_shutdown = shutdown.clone();
             let stratum_state_tx = state_tx.clone();
             let stratum_led_tx = self.led_tx.clone();
             let stratum_mining_sync_tx = mining_sync_broadcast_tx.clone();
@@ -8247,42 +10090,26 @@ impl Daemon {
             //  W5: clone boot_progress so the stratum status loop
             // can record the FirstShareAccepted phase when it lands.
             let stratum_boot_progress = boot_progress.clone();
-            tokio::spawn(async move {
+            if !self.pool_tasks.spawn("stratum-status", async move {
                 let mut share_efficiency_tracker =
                     ShareEfficiencyTracker::new(&stratum_power_rx.borrow().clone());
-                loop {
-                    tokio::select! {
-                        _ = stratum_status_shutdown.cancelled() => {
-                            info!("Stratum status handler stopping");
-                            break;
-                        }
-                        power_changed = stratum_power_rx.changed() => {
-                            if power_changed.is_err() {
-                                break;
-                            }
+                let mut power_open = true;
+                while let Some(event) = next_pool_status_event(
+                    &mut status_rx, &mut stratum_power_rx, &mut power_open,
+                ).await {
+                    match event {
+                        PoolStatusEvent::PowerChanged => {
                             let power = stratum_power_rx.borrow().clone();
                             share_efficiency_tracker.observe_power(&power);
                             let snapshot = share_efficiency_tracker.snapshot();
-                            let _ = autotuner_share_efficiency_tx.send(Some(dcentrald_autotuner::AcceptedWorkSignal {
-                                window_s: snapshot.window_s,
-                                accepted_share_count: snapshot.accepted_share_count,
-                                accepted_difficulty_sum: snapshot.accepted_difficulty_sum,
-                                accepted_pool_target_difficulty_sum: snapshot.accepted_pool_target_difficulty_sum,
-                                achieved_difficulty_sum: snapshot.achieved_difficulty_sum,
-                                estimated_wall_energy_kwh: snapshot.estimated_wall_energy_kwh,
-                                accepted_shares_per_kwh: snapshot.accepted_shares_per_kwh,
-                                accepted_difficulty_per_kwh: snapshot.accepted_difficulty_per_kwh,
-                                accepted_pool_target_difficulty_per_kwh: snapshot.accepted_pool_target_difficulty_per_kwh,
-                                achieved_difficulty_per_kwh: snapshot.achieved_difficulty_per_kwh,
-                                difficulty_source: snapshot.difficulty_source.clone(),
-                                power_source: snapshot.power_source.clone(),
-                                calibrated: snapshot.calibrated,
-                            }));
+                            let _ = autotuner_share_efficiency_tx.send(
+                                share_efficiency_tracker.work_signal(&snapshot),
+                            );
                             stratum_state_tx.send_modify(|s| {
                                 s.pool.share_efficiency = Some(snapshot.clone());
                             });
                         }
-                        Some(status) = status_rx.recv() => {
+                        PoolStatusEvent::Status(status) => {
                             match status {
                             dcentrald_stratum::types::StratumStatus::StateChanged(state) => {
                                 let (status_str, explanation) = match state {
@@ -8293,9 +10120,21 @@ impl Daemon {
                                     dcentrald_stratum::types::StratumState::Donating => ("Donating", "Optional donation mining active (transparent, configurable)"),
                                     dcentrald_stratum::types::StratumState::AuthFailed => ("AuthFailed", "Pool REJECTED our worker credentials — check the worker name / wallet address (solo pools require a valid BTC address)"),
                                 };
+                                let was_donating = stratum_state_tx.borrow().pool.donating;
+                                if share_efficiency_tracker.set_user_mining(status_str == "Alive" && !was_donating) {
+                                    let _ = autotuner_share_efficiency_tx.send(None);
+                                }
                                 info!(state = status_str, "Pool: {}", explanation);
                                 stratum_state_tx.send_modify(|s| {
                                     s.pool.status = status_str.to_string();
+                                    if matches!(
+                                        state,
+                                        dcentrald_stratum::types::StratumState::Disconnected
+                                            | dcentrald_stratum::types::StratumState::Connecting
+                                            | dcentrald_stratum::types::StratumState::AuthFailed
+                                    ) {
+                                        s.pool_work_warning = None;
+                                    }
                                 });
                                 let pool_authorized = matches!(status_str, "Authorized" | "Alive" | "Donating");
                                 let authorize_state = match status_str {
@@ -8317,6 +10156,7 @@ impl Daemon {
                                             intensity: None,
                                             error_code: None,
                                             error_msg: None,
+                                            block_hash: None,
                                         },
                                         vec![
                                             ("pool_authorized", serde_json::json!(pool_authorized)),
@@ -8344,12 +10184,11 @@ impl Daemon {
                                 });
                             }
                             dcentrald_stratum::types::StratumStatus::ShareAccepted { job_id, pool_target_difficulty, achieved_difficulty, meta } => {
-                                let target_difficulty = if pool_target_difficulty > 0.0 {
-                                    pool_target_difficulty
-                                } else {
-                                    stratum_state_tx.borrow().pool.difficulty
-                                }
-                                .max(1.0);
+                                let target_difficulty =
+                                    crate::runtime::efficiency::resolve_accepted_pool_target_difficulty(
+                                        pool_target_difficulty,
+                                        stratum_state_tx.borrow().pool.difficulty,
+                                    );
                                 let achieved_difficulty = achieved_difficulty
                                     .filter(|value| value.is_finite() && *value > 0.0);
                                 let lucky_share = achieved_difficulty
@@ -8376,6 +10215,7 @@ impl Daemon {
                                             intensity: Some(intensity.clamp(0.1, 1.0)),
                                             error_code: None,
                                             error_msg: None,
+                                            block_hash: None,
                                         },
                                     ),
                                 );
@@ -8413,23 +10253,21 @@ impl Daemon {
                                     version_bits = meta.as_ref().and_then(|meta| meta.share.version_bits.as_deref()),
                                     "Share ACCEPTED - pool confirmed target-difficulty work; achieved difficulty is shown only when locally proven"
                                 );
-                                share_efficiency_tracker.record_share(target_difficulty, achieved_difficulty, now_unix_ms());
+                                share_efficiency_tracker.record_share(pool_target_difficulty, achieved_difficulty);
+                                let exact_credit = meta.as_ref().is_some_and(|event| {
+                                    event.share.work_generation.session != 0
+                                        && event.share.work_generation.job != 0
+                                        && event.share.pool_target_difficulty == pool_target_difficulty
+                                        && pool_target_difficulty.is_finite()
+                                        && pool_target_difficulty > 0.0
+                                });
+                                if !exact_credit {
+                                    share_efficiency_tracker.invalidate_work_evidence();
+                                }
                                 let share_efficiency = share_efficiency_tracker.snapshot();
-                                let _ = autotuner_share_efficiency_tx.send(Some(dcentrald_autotuner::AcceptedWorkSignal {
-                                    window_s: share_efficiency.window_s,
-                                    accepted_share_count: share_efficiency.accepted_share_count,
-                                    accepted_difficulty_sum: share_efficiency.accepted_difficulty_sum,
-                                    accepted_pool_target_difficulty_sum: share_efficiency.accepted_pool_target_difficulty_sum,
-                                    achieved_difficulty_sum: share_efficiency.achieved_difficulty_sum,
-                                    estimated_wall_energy_kwh: share_efficiency.estimated_wall_energy_kwh,
-                                    accepted_shares_per_kwh: share_efficiency.accepted_shares_per_kwh,
-                                    accepted_difficulty_per_kwh: share_efficiency.accepted_difficulty_per_kwh,
-                                    accepted_pool_target_difficulty_per_kwh: share_efficiency.accepted_pool_target_difficulty_per_kwh,
-                                    achieved_difficulty_per_kwh: share_efficiency.achieved_difficulty_per_kwh,
-                                    difficulty_source: share_efficiency.difficulty_source.clone(),
-                                    power_source: share_efficiency.power_source.clone(),
-                                    calibrated: share_efficiency.calibrated,
-                                }));
+                                let _ = autotuner_share_efficiency_tx.send(
+                                    share_efficiency_tracker.work_signal(&share_efficiency),
+                                );
                                 stratum_state_tx.send_modify(|s| {
                                     s.accepted += 1;
                                     s.pool.last_share_at = std::time::SystemTime::now()
@@ -8479,6 +10317,7 @@ impl Daemon {
                                             intensity: Some(0.75),
                                             error_code: Some(error_code),
                                             error_msg: Some(error_msg.clone()),
+                                            block_hash: None,
                                         },
                                     ),
                                 );
@@ -8552,6 +10391,17 @@ impl Daemon {
                                     reason = ?failover.last_switch_reason,
                                     "Pool failover state updated"
                                 );
+                                let active_route_changed = {
+                                    let state = stratum_state_tx.borrow();
+                                    let previous = &state.pool.failover;
+                                    previous.active_pool_priority != failover.active_pool_priority
+                                        || previous.active_pool_url != failover.active_pool_url
+                                        || previous.switch_count != failover.switch_count
+                                };
+                                if active_route_changed {
+                                    share_efficiency_tracker.change_pool_route();
+                                    let _ = autotuner_share_efficiency_tx.send(None);
+                                }
                                 stratum_state_tx.send_modify(|s| {
                                     if !failover.active_pool_url.is_empty() && !s.pool.donating {
                                         s.pool.url = failover.active_pool_url.clone();
@@ -8570,6 +10420,16 @@ impl Daemon {
                                     remaining_s = split.cycle_remaining_s,
                                     "Hashrate split state updated"
                                 );
+                                let split_route_changed = {
+                                    let state = stratum_state_tx.borrow();
+                                    let previous = &state.pool.hashrate_split;
+                                    previous.active_route != split.active_route
+                                        || previous.active_pool_priority != split.active_pool_priority
+                                };
+                                if split_route_changed {
+                                    share_efficiency_tracker.change_pool_route();
+                                    let _ = autotuner_share_efficiency_tx.send(None);
+                                }
                                 stratum_state_tx.send_modify(|s| {
                                     s.pool.hashrate_split = split.clone();
                                     s.pool.hashrate_split_source =
@@ -8599,6 +10459,10 @@ impl Daemon {
                                 active_worker,
                                 pool_index,
                             } => {
+                                let user_mining = !active && stratum_state_tx.borrow().pool.status == "Alive";
+                                if share_efficiency_tracker.set_user_mining(user_mining) {
+                                    let _ = autotuner_share_efficiency_tx.send(None);
+                                }
                                 if active {
                                     info!(
                                         percent,
@@ -8626,6 +10490,46 @@ impl Daemon {
                                     s.pool.donating_source = dcentrald_api::pool_quality_source_tag(
                                         dcentrald_stratum::pool_quality::PoolQualitySource::STRATUM_STATUS,
                                     );
+                                });
+                            }
+                            dcentrald_stratum::types::StratumStatus::DonationMetricsUpdated(metrics) => {
+                                // Donation-observability lane (wave 11): mirror
+                                // the client-owned donation metrics snapshot
+                                // (phase gauge, cumulative counters, last
+                                // transition + reason) into the API PoolState.
+                                // One structured info! line per ACTUAL
+                                // transition (pinned status_line shape);
+                                // per-share refreshes stay at trace level so
+                                // steady mining doesn't double-log share acks.
+                                let is_transition = stratum_state_tx
+                                    .borrow()
+                                    .pool
+                                    .donation_metrics
+                                    .as_ref()
+                                    .map(|prior| {
+                                        prior.transitions_total != metrics.transitions_total
+                                            || prior.fallback_switches != metrics.fallback_switches
+                                    })
+                                    .unwrap_or(true);
+                                let line = metrics.status_line();
+                                if is_transition {
+                                    info!(
+                                        donation_metrics = %line,
+                                        "Donation observability: {}",
+                                        line
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        donation_metrics = %line,
+                                        "Donation metrics refreshed (share accounting)"
+                                    );
+                                }
+                                stratum_state_tx.send_modify(|s| {
+                                    s.pool.donation_metrics = Some(metrics);
+                                    s.pool.donation_metrics_source =
+                                        dcentrald_api::pool_quality_source_tag(
+                                            dcentrald_stratum::pool_quality::PoolQualitySource::STRATUM_STATUS,
+                                        );
                                 });
                             }
                             dcentrald_stratum::types::StratumStatus::AutoFallbackStateChanged {
@@ -8752,6 +10656,81 @@ impl Daemon {
                                     });
                                 });
                             }
+                            // jd-blockfound lane (2026-10-13): a JD custom-job
+                            // share provably met the network target. The
+                            // daemon-side producer already logged one parseable
+                            // line (`jd_block_found` target) and queued the
+                            // SV2 PushSolution for the Job Declarator; this arm
+                            // fans the event out to the same surfaces every
+                            // share event reaches (websocket, API latch, LED).
+                            dcentrald_stratum::types::StratumStatus::Sv2JdBlockFound {
+                                job_id,
+                                template_id,
+                                channel_id,
+                                block_hash_hex,
+                                coinbase_txid_hex,
+                                nonce,
+                                ntime,
+                                version,
+                                nbits,
+                                extranonce_hex,
+                                network_difficulty,
+                                achieved_difficulty,
+                                found_at_unix_ms,
+                            } => {
+                                let _ = stratum_mining_sync_tx.send(
+                                    dcentrald_api::websocket::build_mining_sync_message_with_fields(
+                                        &dcentrald_api::websocket::WsMiningSyncMessage {
+                                            msg_type: "mining_sync".to_string(),
+                                            timestamp_ms: now_unix_ms(),
+                                            event: dcentrald_api::websocket::WsMiningSyncEventKind::BlockFound,
+                                            chain_id: None,
+                                            count: Some(1),
+                                            job_id: Some(job_id.to_string()),
+                                            difficulty: Some(achieved_difficulty),
+                                            target_difficulty: Some(network_difficulty),
+                                            intensity: Some(1.0),
+                                            error_code: None,
+                                            error_msg: None,
+                                            block_hash: Some(block_hash_hex.clone()),
+                                        },
+                                        vec![
+                                            ("template_id", serde_json::json!(template_id)),
+                                            ("channel_id", serde_json::json!(channel_id)),
+                                            ("coinbase_txid", serde_json::json!(coinbase_txid_hex)),
+                                            ("nonce", serde_json::json!(format!("0x{nonce:08x}"))),
+                                            ("ntime", serde_json::json!(format!("0x{ntime:08x}"))),
+                                            ("version", serde_json::json!(format!("0x{version:08x}"))),
+                                            ("nbits", serde_json::json!(format!("0x{nbits:08x}"))),
+                                            ("extranonce", serde_json::json!(extranonce_hex)),
+                                            ("found_at_unix_ms", serde_json::json!(found_at_unix_ms)),
+                                        ],
+                                    ),
+                                );
+                                stratum_state_tx.send_modify(|s| {
+                                    s.pool.sv2_jd_block_found =
+                                        Some(dcentrald_api::Sv2JdBlockFoundInfo {
+                                            job_id,
+                                            template_id,
+                                            channel_id,
+                                            block_hash_hex: block_hash_hex.clone(),
+                                            coinbase_txid_hex,
+                                            nonce,
+                                            ntime,
+                                            version,
+                                            nbits,
+                                            extranonce_hex,
+                                            network_difficulty,
+                                            achieved_difficulty,
+                                            found_at_unix_ms,
+                                        });
+                                });
+                                // LED: the block-found flash — reuse the green
+                                // share flash, longer. Purely cosmetic.
+                                if let Some(ref led) = stratum_led_tx {
+                                    let _ = led.try_send(LedCommand::FlashGreen { duration_ms: 1000 });
+                                }
+                            }
                             dcentrald_stratum::types::StratumStatus::Sv2SessionUpdated {
                                 cipher_suite,
                                 handshake_latency_ms,
@@ -8810,7 +10789,9 @@ impl Daemon {
                         }
                     }
                 }
-            });
+            }) {
+                anyhow::bail!("pool status ownership refused; not detaching a replacement");
+            }
         } else {
             info!(
                 "Mining auto-start disabled — dashboard is live, but Stratum will not start until a pool is configured and mining is explicitly enabled"
@@ -8901,9 +10882,8 @@ impl Daemon {
         let thermal_pic_addrs: Vec<u8> = self.pic_addrs()?.to_vec();
         let voltage_cmd_tx = self.voltage_cmd_tx.clone();
 
-        // Gap 2: Shared XADC temperature for autotuner snapshots.
-        // Thermal loop writes die temp, work dispatcher reads it into snapshots.
-        let shared_xadc_temp = Arc::new(AtomicU32::new(0));
+        // The thermal loop publishes only sampled XADC proxy readings.
+        let (xadc_measurement_tx, xadc_measurement_rx) = watch::channel(None);
         self.terminal_thermal_generation_latch
             .store(false, Ordering::Release);
         let thermal_emergency_latch = Arc::clone(&self.terminal_thermal_generation_latch);
@@ -8977,6 +10957,9 @@ impl Daemon {
                 }
             }
         }
+        let runtime_thermal_chain_topology = RuntimeThermalChainTopology::from_metadata(
+            dispatch_chains.iter().map(|chain| (chain.chain_id, chain.mining)),
+        );
         let chain_infos: Vec<dcentrald_autotuner::ChainTuneInfo> = dispatch_chains
             .iter()
             .enumerate()
@@ -9014,12 +10997,22 @@ impl Daemon {
             })
             .collect();
 
-        // FIX (swarm review 2026-03-26): use hardware TicketMask difficulty,
+        // FIX (engineering review 2026-03-26): use hardware TicketMask difficulty,
         // NOT pool suggest_difficulty. This must come from the miner profile so
         // non-BM1387 families keep truthful hashrate math too.
-        let hw_difficulty: u64 = MinerProfile::for_chip(self.chip_id)
-            .map(|profile| profile.hardware_difficulty as u64)
+        // FIX-M01 (adversarial campaign wave 3): resolve through the adaptive
+        // share-difficulty policy so this bookkeeping value equals the mask
+        // the driver's init_chain writes (both read the same lab env; default
+        // OFF = profile value, byte-identical).
+        let profile_hw_difficulty: u32 = MinerProfile::for_chip(self.chip_id)
+            .map(|profile| profile.hardware_difficulty)
             .unwrap_or(256);
+        let hw_difficulty: u64 = u64::from(
+            dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+                &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+                profile_hw_difficulty,
+            ),
+        );
         // v0.15.4: Send heartbeats right BEFORE work dispatcher starts.
         // The work dispatcher's initial burst of FPGA WORK_TX writes permanently
         // wedges PICs that receive I2C during AXI contention. By heartbeating
@@ -9202,7 +11195,8 @@ impl Daemon {
         let watchdog_feed_gate = watchdog_feed_owner.gate();
         let watchdog_liveness_interval = Duration::from_secs_f32(thermal_pid_interval_secs(
             self.config.thermal.pid_interval_s,
-        ));
+        ))
+        .min(MAX_THERMAL_SENSING_INTERVAL);
         let watchdog_future = owned_watchdog_kicker(
             self.config.watchdog.clone(),
             watchdog_liveness_interval,
@@ -9253,7 +11247,6 @@ impl Daemon {
         // Shared lock-free publication for WorkDispatcher mid-run gate + HB/thermal
         // terminal revoke (cross-task; lifecycle stays on this task).
         let work_dispatch_admission = std::sync::Arc::new(WorkDispatchAdmissionPublication::new());
-        let controllers_required_at_admit = controller_heartbeats.len();
         match daemon_admit_standard_work_dispatch(&mut dispatch_life, &dispatch_inputs) {
             Ok(receipt) => {
                 // Copy the receipt fields first so the `&mut dispatch_life`
@@ -9302,6 +11295,46 @@ impl Daemon {
             .fan_max_pwm
             .min(dcentrald_hal::fan::PWM_SAFETY_MAX);
 
+        // Round-5 lane L-O wave 3 (HYDRO-PLATFORM-DESIGN §4.1 sites 1+5):
+        // the hydro owner capture. `[thermal.hydro]` is default-off, so on
+        // every air unit the plan is `OperatorGateDisabled` and every
+        // consumer below is `None` — the daemon path stays byte-identical.
+        // The wire identity (admission key 2) is scanned ONCE here — a
+        // best-effort, read-only, exact-roster-name match over the
+        // hashboard EEPROM sysfs pages (no format law assumed; the
+        // format-precise decode is the bench residual). The pure plan is
+        // re-evaluated at the P0 readiness arm (init) and inside the
+        // thermal task, so every site decides the same conjunction:
+        // registry medium (BoardDesc product row, wave-3 registration) +
+        // wire identity + the operator gate.
+        let thermal_hydro_cfg = self.config.thermal.hydro.clone();
+        let thermal_hydro_board_target = platform_identity.board_target().trim().to_string();
+        let thermal_hydro_declared_medium = dcentrald_common::BoardDesc::lookup(
+            thermal_hydro_board_target.as_str(),
+        )
+        .and_then(|desc| desc.cooling_medium);
+        let thermal_hydro_wire_identity =
+            crate::thermal_hydro::scan_wire_identity(&thermal_hydro_board_target);
+        let thermal_hydro_plan = crate::thermal_hydro::plan_hydro_owner(
+            thermal_hydro_declared_medium,
+            &thermal_hydro_board_target,
+            thermal_hydro_wire_identity.as_deref(),
+            &thermal_hydro_cfg,
+        );
+        // The thermal owner and dispatcher use the same monotonic clock
+        // for sample freshness and the flow fuse. An admitted hydro unit
+        // cannot dispatch before the thermal task binds its actual owner.
+        let thermal_hydro_epoch = Instant::now();
+        let thermal_hydro_water_permit = thermal_hydro_plan
+            .is_admitted()
+            .then(|| crate::thermal_hydro::HydroWaterPermit::new(thermal_hydro_epoch));
+        if thermal_hydro_water_permit.is_some() {
+            info!(
+                board_target = %thermal_hydro_board_target,
+                "hydro water-permit work-dispatch join armed (fail-closed until the owner's first granted evaluation)"
+            );
+        }
+
         let mut dispatcher = crate::work_dispatcher::WorkDispatcher::new(
             job_rx,
             share_tx,
@@ -9317,7 +11350,7 @@ impl Daemon {
             Some(freq_cmd_rx),
             autotune_window_s,
             voltage_cmd_tx,
-            shared_xadc_temp.clone(),
+            xadc_measurement_rx.clone(),
             i2c_active,
             board_temps,
             board_temp_seen_at,
@@ -9326,7 +11359,7 @@ impl Daemon {
             power_tx.clone(),
             psu_efficiency,
             power_calibration.clone(),
-            curtailment_sleeping.clone(),
+            curtailment_gate.clone(),
             self.config.mining.skip_board_temp,
         )
         .context("measured dispatcher bundle contradicted its live chain ownership")?;
@@ -9347,6 +11380,11 @@ impl Daemon {
         // Default 4 (= 64-cycle threshold for BM1387's 8-bit ring) per
         // the analysis in
         dispatcher.set_stale_age_divisor(self.config.mining.stale_age_divisor);
+        // §4.1 site 5: install the hydro water-permit join (None on every
+        // air unit — no behavioral change; Some only on a three-key
+        // admitted hydro platform, where dispatch additionally requires
+        // the owner's granted water permit).
+        dispatcher.set_hydro_water_permit(thermal_hydro_water_permit.clone());
         if !self
             .mining_tasks
             .spawn(StandardMiningActorSlot::WorkDispatcher, async move {
@@ -9386,7 +11424,7 @@ impl Daemon {
             // `Vec<Arc<AtomicU32>>` clones the Arcs (same underlying atomics) so
             // the shadow OBSERVES the identical samples the rest of the daemon
             // writes — it never mutates them.
-            let shadow_xadc_temp = shared_xadc_temp.clone();
+            let shadow_xadc_temp = xadc_measurement_rx.clone();
             let shadow_board_temps: Vec<Arc<AtomicU32>> = board_temps_autotune.clone();
             let shadow_board_seen_at: Vec<Arc<AtomicU32>> = board_temp_seen_at_autotune.clone();
             let shadow_time_base = board_temp_time_base_autotune.clone();
@@ -9466,26 +11504,21 @@ impl Daemon {
                             last_tick = now;
 
                             // --- Read live state (READ-ONLY) ---
-                            // Die temp (XADC), f32 bits in the shared atomic.
-                            let die_temp_c =
-                                f32::from_bits(shadow_xadc_temp.load(Ordering::Acquire));
+                            let measured_die_temp = fresh_xadc_proxy(&shadow_xadc_temp, Instant::now());
                             // Max fresh board temp (best-effort). Falls back to 0.
                             let now_s = shadow_time_base.elapsed().as_secs() as u32;
                             let mut max_board_temp_c = 0.0f32;
                             for (temp_atomic, seen_at_atomic) in
                                 shadow_board_temps.iter().zip(shadow_board_seen_at.iter())
                             {
-                                let bits = temp_atomic.load(Ordering::Acquire);
-                                let seen_at_s = seen_at_atomic.load(Ordering::Acquire);
-                                if bits == 0 || seen_at_s == 0 {
-                                    continue;
-                                }
-                                let temp_c = f32::from_bits(bits);
-                                let fresh = now_s.saturating_sub(seen_at_s)
-                                    <= dcentrald_autotuner::chip_stats::BOARD_TEMP_STALE_TIMEOUT_S
-                                        as u32;
-                                if fresh && temp_c > 0.0 && temp_c < 150.0 && temp_c > max_board_temp_c {
-                                    max_board_temp_c = temp_c;
+                                if let Some((_, temp_c)) = read_fresh_runtime_board_temperature(
+                                    || seen_at_atomic.load(Ordering::Acquire),
+                                    || temp_atomic.load(Ordering::Acquire),
+                                    now_s,
+                                ) {
+                                    if temp_c > max_board_temp_c {
+                                        max_board_temp_c = temp_c;
+                                    }
                                 }
                             }
                             // Board temp the governor reasons on: max fresh board
@@ -9496,16 +11529,10 @@ impl Daemon {
                             // the safe (no-spurious-scale-down) reading.
                             let board_temp_c = if max_board_temp_c > 0.0 {
                                 max_board_temp_c
-                            } else if die_temp_c > 0.0 && die_temp_c < 125.0 {
-                                die_temp_c
                             } else {
-                                0.0
+                                measured_die_temp.unwrap_or_default()
                             };
-                            let chip_temp_c = if die_temp_c > 0.0 && die_temp_c < 125.0 {
-                                die_temp_c
-                            } else {
-                                0.0
-                            };
+                            let chip_temp_c = measured_die_temp.unwrap_or_default();
 
                             // Fan PWM percent from the shared mining status.
                             let fan_speed_pct = shadow_state_rx.borrow().fans.pwm;
@@ -9719,7 +11746,7 @@ impl Daemon {
         // `dcentrald_autotuner::vnish_phase_fsm::VnishPhaseAdapter` (the VNish
         // 5-phase voltage-walk FSM), then LOGS the returned `VnishTuneAction`. It
         // NEVER acts on the action — no freq/voltage/power/fan/PSU command, no
-        // setter, no I2C/UART/GPIO. This lets an operator compare what the VNish
+        // setter, no I2C/UART/GPIO. This records what the VNish
         // phase strategy WOULD decide vs reality on a live soak. The phase FSM
         // actually driving voltage/freq is its own separate, soak- +
         // operator-gated Stage-B flip (the adapter's `[autotune.vnish_phase]
@@ -10169,6 +12196,17 @@ impl Daemon {
                         self.config.mode.home.night_mode.power_reduction_pct,
                         self.config.thermal.night_mode.timezone_offset_hours,
                     );
+                //  / B10 ( R1 autotuner contract): seed
+                // `thermal_supervisor_authority` from the daemon's parsed
+                // `[thermal.supervisor].enabled` (same daemon-seeding
+                // pattern as night_power above). validate() refuses
+                // `auto_profile_switch` while this is false — tier 2 rides
+                // tier 1's thermal-class input, and without the enabled
+                // supervisor there is no honest class feed. Without this
+                // seeding an operator setting auto_profile_switch would
+                // fail validate() forever.
+                autotune_config.thermal_supervisor_authority =
+                    self.config.thermal.supervisor.enabled;
 
                 //  am2/BM1362 frequency-only PIN.
                 //
@@ -10229,36 +12267,6 @@ impl Daemon {
                     );
                 }
 
-                // W1.3 — Mode-aware tune target.
-                //
-                // `TuneTarget::default()` is now `Efficiency` (was `Hashrate`)
-                // so home miners optimize the J/TH bill instead of the
-                // leaderboard. Hacker mode opts back into `Hashrate` because
-                // raw-register users explicitly asked for the leaderboard.
-                // We only override when the loaded config still has the
-                // structural default — operator TOML overrides (`target_mode =
-                // "power"`, `"hashrate_target"`, or an explicit `"hashrate"` /
-                // `"efficiency"`) are preserved.
-                //
-                // Donation default = 2% (operator-locked). NOT touched here.
-                let mode_str = self.config.mode.active.as_str();
-                if matches!(
-                    autotune_config.target_mode,
-                    dcentrald_autotuner::config::TuneTarget::Efficiency
-                ) {
-                    let mode_default = dcentrald_autotuner::config::TuneTarget::for_mode(mode_str);
-                    if mode_default != autotune_config.target_mode {
-                        info!(
-                            operating_mode = %mode_str,
-                            old = ?autotune_config.target_mode,
-                            new = ?mode_default,
-                            "Autotuner target_mode adjusted by operating-mode default \
-                             (W1.3 — Heater/Mining → Efficiency, Hacker → Hashrate)"
-                        );
-                        autotune_config.target_mode = mode_default;
-                    }
-                }
-
                 let pic_type = self.pic_type()?;
                 // PERF-006/011: honor the default-OFF `DCENT_AM2_VOLTAGE_AUTOTUNE`
                 // gate. Gate unset ⇒ identical conservative capability set as
@@ -10282,15 +12290,22 @@ impl Daemon {
                     );
                     autotune_config.dvfs_enabled = false;
                 }
-                if autotune_config.voltage_optimization
-                    && (self.config.mining.model_chip_id().unwrap_or(self.chip_id) != 0x1387
-                        || !matches!(pic_type, PicType::Pic16F1704))
-                {
+                if effective_chip_id == 0x1387 && matches!(pic_type, PicType::Pic16F1704) {
+                    if autotune_config.voltage_optimization
+                        || autotune_config.dvfs_enabled
+                        || autotune_config.power_target_voltage_actuation
+                    {
+                        warn!("S9 tuning is frequency-only pending PIC16 bench qualification");
+                    }
+                    autotune_config.voltage_optimization = false;
+                    autotune_config.dvfs_enabled = false;
+                    autotune_config.power_target_voltage_actuation = false;
+                } else if autotune_config.voltage_optimization {
                     warn!(
-                    chip_id = format_args!("0x{:04X}", self.config.mining.model_chip_id().unwrap_or(self.chip_id)),
-                    ?pic_type,
-                    "Autotuner runtime voltage optimization is currently limited to BM1387/PIC16 until other controller paths have a proven live-safe implementation"
-                );
+                        chip_id = effective_chip_id,
+                        ?pic_type,
+                        "Autotuner runtime voltage optimization is unavailable for this controller"
+                    );
                     autotune_config.voltage_optimization = false;
                 }
                 let autotune_shutdown = shutdown.clone();
@@ -10321,9 +12336,11 @@ impl Daemon {
                 );
 
                 let chain_infos_clone = chain_infos.clone();
+                let gate_thermal_chain_topology = runtime_thermal_chain_topology.clone();
                 let autotune_freq_tx = freq_cmd_tx.clone();
                 let autotune_power_calibration = power_calibration.clone();
-                let autotune_xadc_temp = shared_xadc_temp.clone();
+                let autotune_xadc_temp = xadc_measurement_rx.clone();
+                let gate_fan = self.fan.clone();
                 // C3a (2026-09-01): variant guard + first-boot start-gate
                 // inputs, resolved from the variant's registered BoardDesc
                 // row; image admission has already been verified at startup.
@@ -10342,6 +12359,20 @@ impl Daemon {
                     .unwrap_or(false);
                 let autotune_variant_cooling =
                     autotune_board_desc.map(|d| (d.cooling_medium, d.cut_ladder));
+                let autotune_psu_budget = crate::runtime::efficiency::resolve_psu_budget_for_model(
+                    self.config
+                        .power
+                        .psu_override
+                        .as_ref()
+                        .filter(|ovr| ovr.enabled)
+                        .map(|ovr| ovr.model.as_str()),
+                    autotune_config.circuit_capacity_watts.or(
+                        (self.config.power.circuit_capacity_watts > 0)
+                            .then_some(self.config.power.circuit_capacity_watts),
+                    ),
+                    autotune_config.total_power_limit_w,
+                );
+                let autotune_live_power_rx = power_rx.clone();
                 tokio::spawn(async move {
                     let mut tuner = dcentrald_autotuner::AutoTuner::new(
                         autotune_config,
@@ -10354,6 +12385,15 @@ impl Daemon {
                         },
                         autotune_power_calibration,
                     );
+                    // WP-38: bind State v2 running firmware identity, resolved PSU
+                    // continuous ceiling, and D19 shipping permission boundary.
+                    if let Some(firmware_identity) =
+                        crate::build_identity::current_runtime_firmware_identity()
+                    {
+                        tuner.set_firmware_identity(firmware_identity);
+                    }
+                    tuner.set_psu_budget_ceiling(autotune_psu_budget);
+                    tuner.enforce_d19_shipping_permission();
                     // CE-011: register any classified BM1362 SKU so `AutoTuner::run`
                     // tightens the frequency CEILING to the SKU's PVT envelope max
                     // (ceiling-only; never raises the ceiling, never touches the
@@ -10377,7 +12417,15 @@ impl Daemon {
                     tuner.set_chip_health_watch(autotuner_chip_health_watch);
                     tuner.set_telemetry_watch(autotuner_telemetry_watch);
                     tuner.set_accepted_work_watch(autotuner_share_efficiency_rx);
+                    tuner.set_live_power_watch(autotune_live_power_rx);
                     tuner.set_command_receiver(autotuner_command_rx);
+                    // W4-D4 / C3 fold D4-F3: persist autotuner SafetyEvents
+                    // (power-target V-actuation failsafes, emergency
+                    // throttles, rollbacks, chip masks) to the daemon event
+                    // log (`/data/dcent/events.log`, rotated, fsynced) — the
+                    // V-actuation failsafe latch is durable on real units
+                    // from day one instead of tracing-only.
+                    tuner.set_event_logger(dcentrald_autotuner::EventLogger::new());
 
                     // ---- C3a: first-boot safe-stock start gate (visible park) ----
                     //
@@ -10403,7 +12451,6 @@ impl Daemon {
                     let gate_board_seen_at = board_temp_seen_at_autotune.clone();
                     let gate_time_base = board_temp_time_base_autotune.clone();
                     let gate_xadc_temp = autotune_xadc_temp.clone();
-                    let gate_chain_count = chain_infos_clone.len();
                     let gate_publisher = tokio::spawn(async move {
                         let require_board_temp_gate = matches!(
                             pic_type,
@@ -10421,32 +12468,14 @@ impl Daemon {
                                 _ = gate_tick.tick() => {
                                     let state = gate_state_rx.borrow().clone();
                                     let now_s = gate_time_base.elapsed().as_secs() as u32;
-                                    let fresh_board_temp_count = gate_board_temps
-                                        .iter()
-                                        .zip(gate_board_seen_at.iter())
-                                        .filter(|(temp_atomic, seen_at_atomic)| {
-                                            let bits = temp_atomic.load(Ordering::Acquire);
-                                            let seen_at_s = seen_at_atomic.load(Ordering::Acquire);
-                                            if bits == 0 || seen_at_s == 0 {
-                                                return false;
-                                            }
-                                            let temp_c = f32::from_bits(bits);
-                                            temp_c > 0.0
-                                                && temp_c < 150.0
-                                                && now_s.saturating_sub(seen_at_s)
-                                                    <= dcentrald_autotuner::chip_stats::BOARD_TEMP_STALE_TIMEOUT_S
-                                                        as u32
-                                        })
-                                        .count();
+                                    let fresh_board_temp_count = gate_thermal_chain_topology
+                                        .fresh_board_temp_count(&gate_board_temps, &gate_board_seen_at, now_s);
 
-                                    let die_temp_c = f32::from_bits(gate_xadc_temp.load(Ordering::Acquire));
-                                    let has_valid_die_temp = die_temp_c > 0.0 && die_temp_c < 125.0;
-                                    let temp_in_envelope = if require_board_temp_gate {
-                                        (fresh_board_temp_count >= gate_chain_count && gate_chain_count > 0)
-                                            || has_valid_die_temp
-                                    } else {
-                                        true
-                                    };
+                                    let measured_die_temp = fresh_xadc_proxy(&gate_xadc_temp, Instant::now());
+                                    let temp_in_envelope = gate_thermal_chain_topology
+                                        .first_boot_temperature_in_envelope(
+                                            fresh_board_temp_count, measured_die_temp, require_board_temp_gate,
+                                        );
 
                                     let health_ok = state.hashrate_5s_ghs > 0.0;
                                     if health_ok && temp_in_envelope {
@@ -10456,19 +12485,9 @@ impl Daemon {
                                     }
                                     let health_snapshot_ok = stable_hashrate_ticks >= 2;
 
-                                    // Fans OK: ALL observable per-fan channels
-                                    // show motion (legacy primary-tach fallback
-                                    // when per_fan is empty), or a fanless
-                                    // (external-loop) declared medium — there is
-                                    // no fan actuator to check. C3a fix lane
-                                    // (DCENT_Thermal merge condition): was
-                                    // any-channel-motion; a partially stalled
-                                    // array (3 of 4 fans dead) must park.
-                                    let fans_ok = autotuner_gate_fans_ok(
-                                        autotune_fanless_medium,
-                                        state.fans.rpm,
-                                        &state.fans.per_fan,
-                                    );
+                                    let fans_ok = autotuner_gate_fans_ok(autotune_fanless_medium, || {
+                                        read_fan_tach_evidence(gate_fan.as_deref())
+                                    });
 
                                     let _ = first_boot_gate_tx.send(
                                         dcentrald_autotuner::FirstBootGateSnapshot {
@@ -10508,7 +12527,7 @@ impl Daemon {
 
         // v0.12.0: ZERO devmem AXI IIC register writes. Kernel driver is sole owner.
         //
-        // Root cause (proven by 40+ agents across 3 days): init code used devmem to
+        // Root cause (confirmed by hardware investigation): init code used devmem to
         // write AXI IIC registers (GIE=0, SOFTR, timing). This corrupted the kernel
         // xiic driver's internal state machine. BraiinsOS NEVER touches AXI IIC via
         // devmem — the kernel driver manages everything.
@@ -10577,7 +12596,8 @@ impl Daemon {
             let hb_runtime_execution_commit_port = runtime_execution_commit_port.clone();
             let hb_thermal_emergency_latch = thermal_emergency_latch.clone();
             let hb_work_dispatch_admission = std::sync::Arc::clone(&work_dispatch_admission);
-            let hb_controllers_required = controllers_required_at_admit;
+            let hb_composition = Arc::clone(&self.dispatcher_composition_authority);
+            let hb_lifecycle_shutdown = self.shutdown_token.clone();
             let hb_wdt_feed_stop = self.watchdog_feed_owner.as_ref().map(|o| o.stop_signal());
             let hb_home_pwm = home_pwm_for_revoke;
             let hb_deferred_target_mv = self.config.mining.voltage_mv;
@@ -10698,27 +12718,14 @@ impl Daemon {
                                         (result, reply_tx)
                                         }
                                     }
-                                    VoltageCommand::DisableVoltage { chain_id, chip_id, pic_addr, reply_tx } => {
-                                        let operation_started_at = Instant::now();
+                                    VoltageCommand::DisableVoltage { chip_id, pic_addr, reply_tx, .. } => {
                                         let pic_type = MinerProfile::for_chip(chip_id)
                                             .map(|profile| profile.pic_type)
                                             .unwrap_or(hb_pic_type);
                                         let result = match pic_type {
                                             PicType::Pic16F1704 => {
-                                                hb_i2c_svc
-                                                    .disable_voltage(pic_addr, hb_i2c_fw)
-                                                    .map(|_| {
-                                                        warn!(
-                                                            chain_id = ?chain_id,
-                                                            pic_addr = format_args!("0x{:02X}", pic_addr),
-                                                            "Runtime voltage disable: PIC16 output disabled"
-                                                        );
-                                                        VoltageCommandReply::Disabled {
-                                                            operation_started_at,
-                                                            operation_completed_at: Instant::now(),
-                                                        }
-                                                    })
-                                                    .map_err(|e: dcentrald_hal::HalError| e.to_string())
+                                                write_pic16_shutdown_cut(&hb_i2c_svc, pic_addr, hb_i2c_fw)
+                                                .map_err(|error| error.to_string())
                                             }
                                             _ => Err("Runtime heartbeat service is in PIC16 mode; non-PIC16 voltage disable is unsupported on this path".to_string()),
                                         };
@@ -10758,125 +12765,59 @@ impl Daemon {
                                 break;
                             }
 
-                            let now_secs = hb_thread_start.elapsed().as_secs();
+                            let mut responding = 0;
+                            let mut failed = false;
                             for &addr in &hb_pic_addrs {
                                 if hb_shutdown_flag.is_cancelled() {
                                     break;
                                 }
-                                let backoff = pic_backoff.entry(addr).or_default();
-                                let action = backoff.decide(now_secs);
-                                if action == HbAction::Skip {
-                                    // Backed-off / dead PIC not yet due for a reprobe —
-                                    // do not touch the bus, do not log. This is the
-                                    // fix for the ~33x/s NACK storm.
-                                    continue;
-                                }
-                                let is_reprobe = action == HbAction::Reprobe;
-                                let fails = consecutive_failures.entry(addr).or_insert(0);
-                                let hb_t0 = std::time::Instant::now();
-                                let result = hb_i2c_svc.heartbeat(addr, hb_i2c_fw);
-                                let hb_us = hb_t0.elapsed().as_micros();
-
-                                if result.is_ok() {
-                                    cycle_heartbeat_succeeded = true;
-                                    let recovered = backoff.record_success();
-                                    if recovered || *fails > 0 {
-                                        info!("PIC 0x{:02X} heartbeat recovered after {} failures", addr, fails);
-                                    }
-                                    *fails = 0;
-                                    if tick <= 20 || tick.is_multiple_of(30) {
-                                        info!("DIAG_HB: tick={} PIC=0x{:02X} OK us={}", tick, addr, hb_us);
-                                    }
-                                } else {
-                                    *fails += 1;
-                                    let should_log = backoff.record_failure(now_secs, is_reprobe);
-                                    if should_log {
-                                        warn!(
-                                            "DIAG_HB: tick={} PIC=0x{:02X} FAIL us={} consecutive={} state={:?}",
-                                            tick, addr, hb_us, fails, backoff.state()
-                                        );
-                                    }
-                                    if backoff.state() == PicHbState::BackingOff
-                                        && backoff.consecutive_failures() == PIC_BACKOFF_FAIL_THRESHOLD
-                                    {
+                                match hb_i2c_svc.heartbeat(addr, hb_i2c_fw) {
+                                    Ok(()) => responding += 1,
+                                    Err(error) => {
+                                        failed = true;
                                         error!(
-                                            "PIC 0x{:02X} heartbeat failed {} times — backing off, reprobe every {}s (dead PIC or stuck I2C bus)",
-                                            addr, PIC_BACKOFF_FAIL_THRESHOLD, PIC_BACKOFF_REPROBE_SECS
+                                            addr,
+                                            %error,
+                                            "Unresolved S9 heartbeat. Closing dispatch and cutting all endpoints"
                                         );
+                                        break;
                                     }
                                 }
                             }
-
-                            if hb_shutdown_flag.is_cancelled() {
+                            if !failed && hb_shutdown_flag.is_cancelled() {
                                 hb_i2c_active.store(false, std::sync::atomic::Ordering::Release);
                                 break;
                             }
-
-                            if cycle_heartbeat_succeeded {
-                                if let Some(tx) = runtime_ready_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                            }
-
-                            // Mid-run work-dispatch revoke: when admission required
-                            // controllers and zero remain Active (all BackingOff/Dead
-                            // after PIC_BACKOFF_FAIL_THRESHOLD), terminally refuse
-                            // WORK_TX. Transient consecutive fails while still Active
-                            // must NOT revoke — the backoff machine owns that hysteresis.
-                            let controllers_still_active = hb_pic_addrs
-                                .iter()
-                                .filter(|a| match pic_backoff.get(a) {
-                                    Some(b) => b.state() == PicHbState::Active,
-                                    // No backoff entry yet → treat as still Active.
-                                    None => true,
-                                })
-                                .count();
                             if should_revoke_work_dispatch_for_controller_health(
-                                hb_controllers_required,
-                                controllers_still_active,
-                            ) && hb_work_dispatch_admission.is_admitted()
-                            {
-                                let (action, stop_feed) = dcentrald_common::revoke_work_dispatch(
-                                    DispatchRevocationCause::HeartbeatFailure,
-                                    hb_home_pwm,
+                                hb_pic_addrs.len(),
+                                responding,
+                            ) {
+                                stop_s9_heartbeat_run(
+                                    &hb_work_dispatch_admission,
+                                    &hb_composition,
+                                    &hb_i2c_svc,
+                                    hb_i2c_fw,
+                                    &hb_pic_addrs,
+                                    || {
+                                        let (_, stop_feed) = dcentrald_common::revoke_work_dispatch(
+                                            DispatchRevocationCause::HeartbeatFailure,
+                                            hb_home_pwm,
+                                        );
+                                        if stop_feed {
+                                            if let Some(ref signal) = hb_wdt_feed_stop {
+                                                signal.close_terminal_lock_free();
+                                            }
+                                        }
+                                        hb_lifecycle_shutdown.cancel();
+                                    },
                                 );
-                                hb_work_dispatch_admission.publish_revoked();
-                                error!(
-                                    controllers_required = hb_controllers_required,
-                                    controllers_still_active,
-                                    stop_watchdog_feed = stop_feed,
-                                    steps = action.steps().len(),
-                                    "standard daemon work-dispatch TERMINALLY REVOKED — all required PIC heartbeats lost"
-                                );
-                                if stop_feed {
-                                    if let Some(ref sig) = hb_wdt_feed_stop {
-                                        sig.close_terminal_lock_free();
-                                    }
-                                }
+                                hb_i2c_active.store(false, std::sync::atomic::Ordering::Release);
+                                break;
                             }
-
-                            // Stability gate for deferred voltage: only Active PICs
-                            // must be answering. A PIC the back-off machine has
-                            // declared BackingOff/Dead is excluded (it can never be
-                            // made healthy by waiting) so a single dead chain does
-                            // NOT permanently block the deferred reduction on the
-                            // healthy chains. An Active PIC that is currently failing
-                            // still resets the window.
-                            let tick_all_ok = hb_pic_addrs.iter().all(|a| {
-                                match pic_backoff.get(a) {
-                                    // Active PIC must be healthy (0 consecutive fails).
-                                    Some(b) if b.state() == PicHbState::Active => b.is_healthy(),
-                                    // BackingOff / Dead PIC is excluded from the gate.
-                                    Some(_) => true,
-                                    // No backoff entry yet — fall back to the legacy counter.
-                                    None => *consecutive_failures.get(a).unwrap_or(&0) == 0,
-                                }
-                            });
-                            if tick_all_ok {
-                                stable_heartbeat_ticks += 1;
-                            } else {
-                                stable_heartbeat_ticks = 0;
+                            if let Some(tx) = runtime_ready_tx.take() {
+                                let _ = tx.send(());
                             }
+                            stable_heartbeat_ticks += 1;
 
                             if stable_heartbeat_ticks >= 5
                                 && hb_deferred_target_mv > 0
@@ -11005,14 +12946,13 @@ impl Daemon {
                                     );
                                     let hottest = sweep.hottest_c;
                                     if let Some(temp_c) = hottest {
-                                        if chain_idx < hb_board_temps.len() {
-                                            hb_board_temps[chain_idx]
-                                                .store(temp_c.to_bits(), Ordering::Release);
-                                        }
-                                        if chain_idx < hb_board_temp_seen_at.len() {
-                                            hb_board_temp_seen_at[chain_idx]
-                                                .store(now_s.max(1), Ordering::Release);
-                                        }
+                                        crate::work_dispatcher::publish_board_temperature_sample(
+                                            &hb_board_temps,
+                                            &hb_board_temp_seen_at,
+                                            chain_idx,
+                                            temp_c,
+                                            now_s,
+                                        );
                                     }
                                 }
                             }
@@ -11140,20 +13080,8 @@ impl Daemon {
                                         .unwrap_or(hb_pic_type);
                                     let result = match pic_type {
                                         PicType::Pic16F1704 => {
-                                            hb_i2c_svc
-                                                .disable_voltage(pic_addr, hb_i2c_fw)
-                                                .map(|_| {
-                                                    warn!(
-                                                        chain_id = ?chain_id,
-                                                        pic_addr = format_args!("0x{:02X}", pic_addr),
-                                                        "Runtime voltage disable: PIC16 output disabled"
-                                                    );
-                                                    VoltageCommandReply::Disabled {
-                                                        operation_started_at,
-                                                        operation_completed_at: Instant::now(),
-                                                    }
-                                                })
-                                                .map_err(|e: dcentrald_hal::HalError| e.to_string())
+                                            write_pic16_shutdown_cut(&hb_i2c_svc, pic_addr, hb_i2c_fw)
+                                                .map_err(|error| error.to_string())
                                         }
                                         PicType::DsPic33EP => {
                                             let mut dspic = DspicService::new(hb_i2c_svc.clone(), pic_addr);
@@ -11489,20 +13417,21 @@ impl Daemon {
         // Capture fan limits before thermal_profile is moved into controller
         let cfg_fan_min_pwm = thermal_profile.fan_min_pwm;
         let cfg_fan_max_pwm = thermal_profile.fan_max_pwm;
+        let room_restart_die_ceiling_c = f32::from(thermal_profile.hot_temp_c);
 
         // Share fan controller between thermal loop and shutdown
         let thermal_fan = self.fan.clone();
         let thermal_state_tx = state_tx.clone();
         let thermal_pic_firmware = self.pic_firmware;
-        let thermal_xadc_temp = shared_xadc_temp.clone();
         let thermal_curtailment = curtailment.clone();
-        let thermal_curtailment_sleeping = curtailment_sleeping.clone();
+        let thermal_curtailment_gate = curtailment_gate.clone();
         let thermal_power_tx = power_tx.clone();
         // thermal_voltage_tx was cloned earlier (before dispatcher creation)
 
         // Capture chain IDs and nominal frequency for thermal throttle commands.
         // chain_infos was already collected above with per-chain chip metadata.
         let thermal_chain_ids: Vec<u8> = chain_infos.iter().map(|info| info.chain_id).collect();
+        let thermal_chain_topology = runtime_thermal_chain_topology;
         let thermal_nominal_freq = self.config.mining.frequency_mhz;
         let thermal_board_temps = board_temps_thermal;
         let thermal_board_temp_seen_at = board_temp_seen_at_thermal;
@@ -11524,6 +13453,21 @@ impl Daemon {
             .platform_identity
             .observed_control_board
             .starts_with("AML");
+        // The room loop needs an independent die sensor during PIC sleep.
+        // Advertise it only on the positively identified XADC platform.
+        let room_thermostat_supported = self
+            .platform_identity
+            .observed_control_board
+            .starts_with("Zynq")
+            && matches!(thermal_pic_type, PicType::Pic16F1704 | PicType::DsPic33EP)
+            && thermal_voltage_tx.is_some()
+            && !thermal_pic_addrs.is_empty()
+            && thermal_fan.is_some()
+            && !self.config.thermal.immersion.enabled
+            && !self.config.thermal.hydro.enabled;
+        if room_thermostat_supported {
+            thermal_curtailment.lock().await.enable_room_thermostat();
+        }
         let thermal_platform_marker = self.platform_identity.platform_marker().to_string();
         let thermal_include_die_on_am2 = dcentrald_common::lab_env::var(ENV_THERMAL_INCLUDE_DIE_ON_AM2)
             .map(|v| dcentrald_autotuner::config::env_flag_is_truthy(&v))
@@ -11536,6 +13480,15 @@ impl Daemon {
                 .unwrap_or(self.config.mining.voltage_mv),
         };
 
+        let thermal_restart_expected_mv = match thermal_pic_type {
+            PicType::Pic16F1704 => dcentrald_common::pic16_dac_to_mv(
+                dcentrald_common::pic16_mv_to_dac(thermal_restart_voltage_mv),
+            ),
+            PicType::DsPic33EP => dcentrald_asic::dspic::clamp_dspic_voltage_to_hard_cap(
+                thermal_restart_voltage_mv, dcentrald_asic::dspic::dspic_lab_overvolt_override_enabled(),
+            ).0,
+            PicType::NoPic => thermal_restart_voltage_mv,
+        };
         let thermal_pid_state_tx = pid_state_tx;
         let mut thermal_pid_command_rx = pid_command_rx;
         // Enable the conservative supervisor only for the exact registered
@@ -11574,52 +13527,87 @@ impl Daemon {
         // `acknowledge_air_cooled_override`. The over-temp HASH-CUT safety net
         // (`EmergencyShutdown` / `FanFailure`) is never weakened by immersion.
         let thermal_immersion_cfg = self.config.thermal.immersion.clone();
-        let thermal_platform_looks_air_cooled = true;
+        //  / R1 §4 (H2's one daemon.rs leg, C7-F3 serialization): the
+        // air-cooled look is DERIVED from the effective declared cooling
+        // medium (BoardDesc registry row for this board_target) instead of
+        // hard-coded `true`. Every registered row declares `None` today
+        // (cooling medium is a hashboard facet — board_desc.rs), so
+        // `fan_bypass_permitted(None) == false` and this still evaluates
+        // `true` for every shipping board: byte-identical behavior, made
+        // structural. C8-F9 closure: even on a future Hydro/Immersion row
+        // this only feeds `looks_air_cooled` into `enable_immersion`'s
+        // `decide()` — the fan-bypass GRANT still requires the operator
+        // act (`[thermal.immersion].enabled` [+ ack]), so a registry-default
+        // medium can never boot fans-stripped with no enabled gate. No
+        // operator overlay key exists yet; when one lands it composes here.
+        let thermal_declared_cooling_medium = dcentrald_common::BoardDesc::lookup(
+            self.platform_identity.board_target().trim(),
+        )
+        .and_then(|desc| desc.cooling_medium);
+        let thermal_platform_looks_air_cooled = !dcentrald_common::cooling_medium::fan_bypass_permitted(
+            thermal_declared_cooling_medium,
+        );
 
-        // Wave-I Lane A: live gRPC read-RPC backing. Default-off — only when
-        // `[api.grpc].enabled` do we install the snapshot channel + spawn the
-        // publisher that converts each `MinerState` update (+ restart-static
-        // autotune config) into the lean plain snapshot the gRPC read RPCs
-        // serve. The gRPC server itself is spawned in `main.rs` (also
-        // default-off); this just backs its 4 READ RPCs with honest live
-        // state. No write path; pool passwords are never included.
+        // Round-5 lane L-O wave 3: the hydro owner's config capture
+        // mirrors this immersion block. The full capture (wire-identity
+        // scan + three-key plan + water-permit publication) happens
+        // EARLIER in run_lifecycle, before the work-dispatcher bundle is
+        // constructed, because the dispatcher's §4.1-site-5 join consumes
+        // the same publication — see `thermal_hydro_plan` there. The task
+        // closure below receives `thermal_hydro_cfg` + the plan products.
+
+        //  / R1 tier-2 daemon leg (B10; wave7 phase-c C7-F3
+        // serialization): build the cooling-switch arbiter config from the
+        // VALIDATED autotuner keys. `[autotune].auto_profile_switch` is the
+        // operator gate — `AutoTunerConfig::validate()` refuses it without
+        // `thermal_supervisor_authority` (seeded at tuner spawn below from
+        // `[thermal.supervisor].enabled`, so the composite gate is
+        // auto_profile_switch AND supervisor-enabled: tier 2 rides tier 1's
+        // class input and has no honest feed without the supervisor).
+        // `[autotune].preset` is the operator's nominal slug (the tier-2
+        // step-up bound; `watt_cap` bounds at hashrate_max and
+        // `advanced_manual`/unrecognized declines switching entirely —
+        // exactly `NominalProfilePolicy::resolve`). The autotuner clamps
+        // ([2,12] switches/hour, [300,3600] s dwell) mirror
+        // `CoolingSwitchConfig::validate()`. `None` (default-off —
+        // auto_profile_switch defaults false) ⇒ NO arbiter is constructed,
+        // zero ticks, zero store writes, zero commands: byte-identity pin
+        // (cooling_switch::tests::default_off_emits_nothing_and_derives_
+        // air_managed). The `[thermal.cooling_switch]` serde embedding
+        // (thermal-side nominal_slug/budget surface) is a config-surface
+        // change owned outside this daemon leg; the autotuner surface above
+        // is the live validated gate. None of the tier-2 keys are settable
+        // via signed push (C2-F1/C8-F14 denylist, landed wave 7).
+        let thermal_cooling_switch_cfg = {
+            let autotune = &self.config.autotuner;
+            if autotune.auto_profile_switch && thermal_supervisor_cfg.enabled {
+                Some(dcentrald_thermal::cooling_switch::CoolingSwitchConfig {
+                    auto_profile_switch: true,
+                    nominal_slug: autotune.preset.clone(),
+                    max_switches_per_hour: autotune.auto_profile_switch_max_per_hour,
+                    min_dwell_s: autotune.auto_profile_switch_min_dwell_s,
+                    latch_cooldown_s: 86_400,
+                })
+            } else {
+                None
+            }
+        };
+        let thermal_cooling_switch_store = std::path::PathBuf::from(
+            dcentrald_thermal::cooling_switch::DEFAULT_STORE_PATH,
+        );
+        // §2.4 medium-change choreography channel: the thermal task cannot
+        // reach the REST surface's autotuner command sender, so it gets its
+        // own clone of the same mpsc (CoolingMediumChanged → variant-guard
+        // re-resolve + AtmStep clear + selfcal COLD recal). Fire-and-forget:
+        // the tuner's handler sends the ack with `let _ =`, so a dropped
+        // oneshot receiver is contractually safe.
+        let thermal_cooling_switch_cmd_tx = autotuner_command_tx.clone();
+
+        // WP-37: gRPC listener + read-RPC snapshot publisher are now owned by
+        // `runtime::api::start_runtime_api_stack`. The standard-only, lab-gated
+        // WRITE-control delegate (`DCENT_GRPC_WRITE_CONTROL=1`) stays installed
+        // at this exact standard-daemon admission point.
         if self.config.api.grpc.enabled {
-            let grpc_platform_marker = self
-                .config
-                .mining
-                .model
-                .clone()
-                .unwrap_or_else(detect_control_board);
-            let grpc_chip_family = self
-                .config
-                .mining
-                .serial_chip_type
-                .clone()
-                .unwrap_or_default();
-            let grpc_home_cap_pwm = self.config.thermal.fan_max_pwm as u32;
-            let grpc_tuner = grpc_tuner_snapshot_from_config(&self.config.autotune.mode);
-            let mut grpc_state_rx = state_tx.subscribe();
-            let (grpc_snapshot_tx, grpc_snapshot_rx) = tokio::sync::watch::channel::<
-                Option<dcentrald_api_grpc::GrpcRuntimeSnapshot>,
-            >(None);
-            dcentrald_api_grpc::install_runtime_snapshot_rx(grpc_snapshot_rx);
-
-            // SW-02: install the WRITE-control delegate next to the read-RPC
-            // snapshot. Default-OFF: only when `DCENT_GRPC_WRITE_CONTROL=1` is
-            // ALSO set. With the gate unset (compiled default), NO delegate is
-            // installed → every gRPC write RPC keeps returning UNIMPLEMENTED,
-            // byte-identical to the prior read-only contract (no live default
-            // changes). When on, the delegate bridges all five write RPCs to
-            // the SAME gated runtime channels / REST helpers the dashboard +
-            // cgminer-LuxOS surface use: set_tuner_mode + locate to the gated
-            // runtime channels (all ≤14500 mV / fan-cap / PVT clamps enforced
-            // downstream); set_pools / set_fan_mode / reboot to the narrow
-            // `dcentrald_api::rest::grpc_bridge_*` hooks (same pool validation /
-            // PWM-30 home cap / restart action as the REST handlers).
-            // `grpc_write_app_state` is `Some` exactly when `[api.grpc].enabled`
-            // (this branch). If the gate is on AND we have the state, install;
-            // a missing-state invariant slip is logged and skipped (never kills
-            // mining), leaving the write RPCs at their UNIMPLEMENTED default.
             if grpc_write_control_enabled() {
                 match grpc_write_app_state.as_ref() {
                     Some(delegate_state) => {
@@ -11651,28 +13639,6 @@ impl Daemon {
                      (DCENT_GRPC_WRITE_CONTROL not set — default-OFF)"
                 );
             }
-
-            tokio::spawn(async move {
-                loop {
-                    let snapshot = {
-                        let state = grpc_state_rx.borrow_and_update();
-                        build_grpc_runtime_snapshot(
-                            &state,
-                            &grpc_platform_marker,
-                            &grpc_chip_family,
-                            grpc_home_cap_pwm,
-                            grpc_tuner.clone(),
-                        )
-                    };
-                    if grpc_snapshot_tx.send(Some(snapshot)).is_err() {
-                        break; // gRPC-side receiver dropped
-                    }
-                    if grpc_state_rx.changed().await.is_err() {
-                        break; // state publisher dropped → daemon shutting down
-                    }
-                }
-            });
-            info!("gRPC read-RPC snapshot publisher started ([api.grpc].enabled)");
         }
 
         let thermal_liveness_loop = thermal_liveness.clone();
@@ -11693,6 +13659,30 @@ impl Daemon {
                     .as_ref()
                     .is_some_and(|fan| fan.tach_available()),
             );
+            // Round-5 lane L-O wave 3 (HYDRO-PLATFORM-DESIGN §4.1 site 2):
+            // the hydro owner's construction site — next to
+            // `ThermalController::new`, exactly where the design names it.
+            // This is the FIRST runtime construction site of `LiquidCooling`
+            // and `CoolingSupervisor` (HYDRO_I18N_NOTES' zero-sites verdict
+            // closes here). Default-off `[thermal.hydro]` or any missing
+            // admission key leaves `None` and the loop below is
+            // byte-identical to a pre-hydro build. The acquisition
+            // transport is the honest refuser until the bench pins one
+            // (thermal_hydro module docs): the owner still runs its full
+            // custody FSM, publishes measured-or-None feeds, and fail
+            // closes work through the water-permit join.
+            let thermal_hydro_owner = crate::thermal_hydro::construct_owner(
+                thermal_declared_cooling_medium,
+                &thermal_hydro_board_target,
+                thermal_hydro_wire_identity.as_deref(),
+                &thermal_hydro_cfg,
+                &thermal_chain_ids,
+                crate::thermal_hydro::RefusingHydroBus,
+            )
+            .and_then(|owner| thermal_hydro_water_permit.as_ref()?.bind_owner(owner));
+            let mut hydro_audit_last_latch: Option<
+                dcentrald_thermal::hydro_config::HydroCutoffCauseLabel,
+            > = None;
             // Construct the supervisor when explicitly enabled in config OR when
             // THERMAL-8's per-platform default-enable resolved on (still default-off
             // unless the operator set the per-platform validation gate). When armed
@@ -11703,6 +13693,12 @@ impl Daemon {
                     let mut cfg = thermal_supervisor_cfg;
                     cfg.enabled = true;
                     let mut sup = dcentrald_thermal::supervisor::ThermalSupervisor::new(cfg);
+                    if let Some(binding) = thermal_hydro_owner.as_ref()
+                        .and_then(|owner| owner.lock().ok())
+                        .and_then(|owner| owner.supervisor_flow_binding())
+                    {
+                        sup.bind_hydro_flow_owner(binding);
+                    }
                     sup.enable_immersion(
                         &thermal_immersion_cfg,
                         thermal_platform_looks_air_cooled,
@@ -11711,36 +13707,47 @@ impl Daemon {
                 } else {
                     None
                 };
-            let mut interval =
-                tokio::time::interval(Duration::from_secs_f32(thermal_pid_interval_s));
-
-            // THERMAL-7: consecutive-XADC-failure counter. On a Zynq unit the XADC
-            // die temp is the control-board thermal source; if it keeps failing AND
-            // no valid hashboard board temp is available, the loop has NO thermal
-            // proof at all. Feeding a benign hardcoded 45.0C forever would let the
-            // controller believe the unit is cool indefinitely — a fail-OPEN hole.
-            // We count consecutive failures and, once the threshold is crossed with
-            // no board-temp fallback, force a fail-CLOSED EmergencyShutdown path
-            // (strictly safer: de-energizes boards + caps fans at the home PWM cap).
-            // A single transient XADC glitch (or any tick where board temps ARE
-            // present) resets the counter — this only escalates on a sustained,
-            // total loss of thermal visibility. ~5 ticks of total blindness.
-            const XADC_BLIND_FAIL_LIMIT: u32 = 5;
-            let mut consecutive_xadc_failures: u32 = 0;
-
-            // THERMAL-8 (non-XADC / Amlogic twin of THERMAL-7): on a non-XADC
-            // platform `die_temp` is a hardcoded 45.0C FALLBACK (not a real
-            // readback), so THERMAL-7 — which is `thermal_has_xadc`-gated — can
-            // NEVER fire. The SOLE real thermal source is the per-chain board/chip
-            // temp pipeline; if it goes fully stale the controller would otherwise
-            // believe the unit is a steady 45C forever and mine with ZERO thermal
-            // proof (the non-XADC fail-OPEN twin of THERMAL-7). Count consecutive
-            // ticks of TOTAL board-temp blindness; a single tick with any real
-            // board temp (or any XADC platform) resets it. At the default 5 s PID
-            // cadence with a 30 s board-temp stale window, this is ~50 s of total
-            // blindness before escalation — sustained, not a single empty tick.
-            const BOARD_TEMP_BLIND_FAIL_LIMIT: u32 = 5;
-            let mut consecutive_board_temp_failures: u32 = 0;
+            //  / B10 (R1 §4 daemon leg): the tier-2 cooling-switch
+            // arbiter. Constructed ONLY when the operator composite gate
+            // held at capture time — default-off ⇒ `None` ⇒ no construction
+            // at all (the byte-identity pin). The rehydrated budget carries
+            // ONLY oscillation budget/latch/dwell (C8-F10 binding): the
+            // effective medium is re-derived from (operator gate × declared
+            // medium) on EVERY tick below and can never be restored from the
+            // store. An unparsable/absent store fails closed to a fresh
+            // budget (load_budget_record contract).
+            let mut cooling_switch_arbiter = thermal_cooling_switch_cfg
+                .as_ref()
+                .map(|cfg| {
+                    let rehydrated =
+                        dcentrald_thermal::cooling_switch::load_budget_record(
+                            &thermal_cooling_switch_store,
+                        )
+                        .ok()
+                        .flatten();
+                    dcentrald_thermal::cooling_switch::CoolingSwitchArbiter::new(
+                        cfg.clone(),
+                        rehydrated,
+                    )
+                });
+            if cooling_switch_arbiter
+                .as_ref()
+                .is_some_and(|a| a.is_enabled())
+            {
+                info!(
+                    store = %thermal_cooling_switch_store.display(),
+                    "cooling-switch arbiter armed ([autotune].auto_profile_switch + \
+                     [thermal.supervisor].enabled) — tier-2 profile re-selection live"
+                );
+            }
+            let thermal_pid_period = Duration::from_secs_f32(thermal_pid_interval_s);
+            let thermal_poll_interval = thermal_pid_period.min(MAX_THERMAL_SENSING_INTERVAL);
+            let mut next_pid_update = Instant::now();
+            let mut next_safety_read = next_pid_update;
+            let mut last_supervisor_tick = next_pid_update;
+            let mut thermal_visibility = ThermalVisibility::default();
+            let mut sleep_cut = CurtailmentSleepCut::default();
+            let mut wake = CurtailmentWake::default();
             let mut board_temp_stuck_states =
                 vec![StuckBoardTempState::default(); thermal_board_temps.len()];
 
@@ -11773,15 +13780,18 @@ impl Daemon {
             //   the profile (defense-in-depth on top of the supervisor's own
             //   `atm_post_ramp_grace_secs` emission grace).
             //
-            // `atm_step_ceiling_mhz == None` means "no ATM constraint" (cleared
-            // — at or above nominal). The step granularity is ~8% of nominal,
+            // This is requested policy intent, not a delivered or hardware
+            // ceiling. The outbox separately retains unconfirmed delivery.
+            // `atm_requested_ceiling_mhz == None` requests no ATM constraint
+            // (at or above nominal). The step granularity is ~8% of nominal,
             // floored at `ATM_STEP_FLOOR_MHZ` so a runaway step-down can never
             // drive the ceiling to an unminable frequency.
             const ATM_STEP_FLOOR_MHZ: u16 = 200;
             let atm_step_size_mhz: u16 = (thermal_nominal_freq / 12).max(15);
             let atm_step_min_interval = Duration::from_secs(30);
-            let mut atm_step_ceiling_mhz: Option<u16> = None;
-            let mut atm_last_step_at: Option<Instant> = None;
+            let mut atm_requested_ceiling_mhz: Option<u16> = None;
+            let mut atm_last_step_requested_at: Option<Instant> = None;
+            let mut atm_step_outbox = AtmStepOutbox::default();
 
             // R-11: hardware-safety audit de-dup state. The supervisor RE-EMITS
             // the same protective action every tick while a condition persists
@@ -11802,13 +13812,43 @@ impl Daemon {
             let mut audit_boards_off_latched: std::collections::HashSet<u8> =
                 std::collections::HashSet::new();
 
+            // A hold can arrive between sampling and applying an ordinary command.
+            let set_running_fan = |pwm: u8| {
+                let Some(fan) = thermal_fan.as_ref() else { return pwm; };
+                thermal_curtailment_gate.with_state(|phase| {
+                    let applied = if matches!(phase, CurtailmentState::EnteringSleep | CurtailmentState::Waking) {
+                        if thermal_pic_type == PicType::Pic16F1704
+                            && thermal_voltage_tx.as_ref().is_some_and(|tx| tx.is_terminal_latched())
+                        {
+                            dcentrald_common::FanCommand::emergency_cap(cfg_fan_max_pwm).effective_pwm()
+                        } else {
+                            pending_curtailment_fan_pwm(pwm, fan.get_speed_pwm_channels(), cfg_fan_max_pwm)
+                        }
+                    } else { pwm };
+                    fan.set_speed(applied);
+                    applied
+                })
+            };
+
             loop {
                 tokio::select! {
                     _ = thermal_shutdown.cancelled() => {
                         info!("Thermal controller stopping");
                         break;
                     }
-                    _ = interval.tick() => {
+                    _ = wake.observe_reply() => {}
+                    _ = tokio::time::sleep_until(next_safety_read.min(next_pid_update).into()) => {
+                        let tick_started_at = Instant::now();
+                        // The XADC publication expires one second after its next
+                        // scheduled poll. A missed acquisition breaks the room
+                        // thermostat's continuous cold dwell even if it is cold again.
+                        let missed_room_sample = tick_started_at.saturating_duration_since(next_safety_read)
+                            > Duration::from_secs(1);
+                        next_safety_read = tick_started_at + thermal_poll_interval;
+                        let pid_due = tick_started_at >= next_pid_update;
+                        if pid_due {
+                            next_pid_update = tick_started_at + thermal_pid_period;
+                        }
                         // Thermal-liveness: signal the WDT kicker that the thermal
                         // control loop is alive this tick. If this stops advancing
                         // the kicker withholds the WDT kick and the SoC reboots — a
@@ -11819,47 +13859,52 @@ impl Daemon {
                         // Read temperature from XADC (Zynq SoC die temp)
                         // This is the control board temp, not hash board chip temp.
                         // Future: add TMP75 I2C reads for per-board temps.
-                        // `xadc_failed` records whether THIS tick's XADC read failed;
-                        // the consecutive-failure escalation below only fires when the
-                        // read failed AND no valid board temp covers for it.
-                        let mut xadc_failed = false;
-                        let die_temp = if thermal_has_xadc {
+                        let measured_die_temp = if thermal_has_xadc {
                             match Xadc::read_temp() {
-                                Ok(t) => {
-                                    // Healthy read: clear the blind-failure counter.
-                                    consecutive_xadc_failures = 0;
-                                    t
-                                }
-                                Err(e) => {
-                                    xadc_failed = true;
-                                    consecutive_xadc_failures =
-                                        consecutive_xadc_failures.saturating_add(1);
-                                    error!(error = %e, consecutive = consecutive_xadc_failures, "XADC temp read FAILED — keeping fan command within the home safety cap while board-temp supervision continues");
-                                    if let Some(ref fan) = thermal_fan {
-                                        fan.set_speed(
-                                            dcentrald_common::FanCommand::emergency_cap(
-                                                cfg_fan_max_pwm,
-                                            )
+                                Ok(temp) if temp.is_finite() => Some(temp),
+                                result => {
+                                    error!(?result, "XADC reading unavailable; applying protective fan PWM while monitoring board temperatures");
+                                    set_running_fan(
+                                        dcentrald_common::FanCommand::emergency_cap(cfg_fan_max_pwm)
                                             .effective_pwm(),
-                                        );
-                                    }
-                                    45.0
+                                    );
+                                    None
                                 }
                             }
                         } else {
-                            // Non-XADC platform (Amlogic): XADC isn't the thermal
-                            // source here, so it can't go "blind". Keep the counter
-                            // clear so the escalation below never spuriously fires.
-                            consecutive_xadc_failures = 0;
-                            45.0
+                            None
                         };
+                        let die_temp = measured_die_temp.unwrap_or(45.0);
+                        let observed_at = Instant::now();
+                        let xadc_proxy = measured_die_temp.and_then(|temp| {
+                            XadcProxyMeasurement::new(temp, observed_at, thermal_poll_interval)
+                        });
+                        let xadc_proxy_temp = xadc_proxy.map(|sample| sample.temp_c);
+                        xadc_measurement_tx.send_replace(xadc_proxy);
 
-                        // Gap 2: Share die temp with work dispatcher for autotuner snapshots.
-                        // XADC die temp is a proxy for board temp (same enclosure).
-                        thermal_xadc_temp.store(die_temp.to_bits(), Ordering::Relaxed);
-
+                        let refresh_room_thermostat = |curt: &mut dcentrald_thermal::curtailment::CurtailmentController| {
+                            if room_thermostat_supported && curt.room_thermostat_status().is_some_and(|room| room.target_millicelsius.is_some()) {
+                                let safe_to_heat = measured_die_temp.is_some_and(|temp| {
+                                    (0.0..room_restart_die_ceiling_c).contains(&temp)
+                                        && observed_at.elapsed() < MAX_THERMAL_SENSING_INTERVAL
+                                });
+                                let room = thermal_room_app_state.room_temperature.bridge()
+                                    .filter(|_| safe_to_heat);
+                                curt.update_room_thermostat(
+                                    thermal_room_app_state.mode_rx.borrow().is_home(),
+                                    room.map(|reading| (reading.temp_c * 1_000.0).round() as i32),
+                                    Instant::now(),
+                                );
+                            }
+                        };
                         let (curtailment_state, sleep_fan_pwm) = {
-                            let curt = thermal_curtailment.lock().await;
+                            let mut curt = thermal_curtailment.lock().await;
+                            if room_thermostat_supported && missed_room_sample {
+                                curt.update_room_thermostat(
+                                    thermal_room_app_state.mode_rx.borrow().is_home(), None, observed_at,
+                                );
+                            }
+                            refresh_room_thermostat(&mut curt);
                             // W11 B-1: clamp the curtailment SLEEP fan to the home
                             // PWM-30 cap (FAN_PWM_SAFETY_MAX), not just the IP ceiling
                             // (FAN_PWM_MAX=100). Sleep is the quietest state and must
@@ -11875,6 +13920,25 @@ impl Daemon {
                                 effective_sleep_fan_pwm(curt.sleep_fan_pwm(), cfg_fan_max_pwm),
                             )
                         };
+
+                        if matches!(curtailment_state, CurtailmentState::EnteringSleep | CurtailmentState::Waking) {
+                            // A prior confirmed generation's 25 W estimate cannot describe
+                            // this transition, especially once a partial wake is underway.
+                            thermal_power_tx.send_if_modified(|power| {
+                                if power.source == "curtailment" {
+                                    *power = dcentrald_autotuner::LivePowerEstimate::default();
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            let status = if curtailment_state == CurtailmentState::Waking { "Waking" } else { "Power-down pending" };
+                            thermal_state_tx.send_modify(|state| {
+                                for chain in &mut state.chains {
+                                    chain.status = status.to_owned();
+                                }
+                            });
+                        }
 
                         let publish_sleep_snapshot = |state_tx: &watch::Sender<dcentrald_api::MinerState>,
                                                        power_tx: &watch::Sender<dcentrald_autotuner::LivePowerEstimate>,
@@ -11920,102 +13984,37 @@ impl Daemon {
                             });
                         };
 
+                        let curtailment_step = curtailment_with_sensor_priority(
+                            || thermal_visibility.expired_during_curtailment(
+                                observed_at,
+                                curtailment_state,
+                                thermal_has_xadc,
+                                thermal_pic_type,
+                                measured_die_temp.is_some(),
+                                || {
+                                    let now_s = board_temp_time_base_thermal.elapsed().as_secs() as u32;
+                                    thermal_board_temps.iter().zip(thermal_board_temp_seen_at.iter())
+                                        .any(|(temp, seen)| read_fresh_runtime_board_temperature(
+                                            || seen.load(Ordering::Acquire), || temp.load(Ordering::Acquire), now_s,
+                                        ).is_some())
+                                },
+                            ),
+                            TerminalThermalGenerationContext {
+                                latch: &thermal_emergency_latch,
+                                admission: &thermal_work_dispatch_admission,
+                                feed_stop: thermal_wdt_feed_stop.as_ref(),
+                                lifecycle_shutdown: &thermal_lifecycle_shutdown,
+                                home_pwm: thermal_home_pwm_for_revoke,
+                                profile_max_pwm: cfg_fan_max_pwm,
+                            },
+                            || async {
                         match curtailment_state {
                             dcentrald_thermal::curtailment::CurtailmentState::EnteringSleep => {
-                                thermal_curtailment_sleeping.store(true, Ordering::Release);
-                                for board_temp in &thermal_board_temps {
-                                    board_temp.store(0, Ordering::Release);
-                                }
-                                for seen_at in &thermal_board_temp_seen_at {
-                                    seen_at.store(0, Ordering::Release);
-                                }
-                                if let Some(ref led) = thermal_led_tx {
-                                    let _ = led.try_send(LedCommand::SetPattern(LedPattern::Sleep));
-                                }
-                                if let Some(ref fan) = thermal_fan {
-                                    fan.set_speed(sleep_fan_pwm);
-                                }
-                                let sleep_fan_rpm = thermal_fan
-                                    .as_ref()
-                                    .map(|f| f.get_rpm())
-                                    .unwrap_or(0);
-
-                                let sleep_ok = match thermal_pic_type {
-                                    PicType::NoPic => match dcentrald_hal::platform::amlogic::disable_psu() {
-                                        Ok(()) => true,
-                                        Err(e) => {
-                                            error!(error = %e, "Curtailment sleep: failed to disable NoPic PSU");
-                                            false
-                                        }
-                                    },
-                                    _ => {
-                                        let mut all_ok = true;
-                                        if let Some(ref tx) = thermal_voltage_tx {
-                                            for &addr in &thermal_pic_addrs {
-                                                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                                                if let Err(e) = tx.try_send(VoltageCommand::DisableVoltage {
-                                                    chain_id: None,
-                                                    chip_id: thermal_chip_id,
-                                                    pic_addr: addr,
-                                                    reply_tx: Some(reply_tx),
-                                                }) {
-                                                    match &e {
-                                                        VoltageTrySendError::Full(_) => warn!(pic_addr = format_args!("0x{:02X}", addr), "voltage mailbox full, rejecting DisableVoltage (curtailment sleep)"),
-                                                        VoltageTrySendError::Disconnected => error!(pic_addr = format_args!("0x{:02X}", addr), "voltage worker thread dead — daemon shutdown imminent (curtailment sleep)"),
-                                                        other => warn!(pic_addr = format_args!("0x{:02X}", addr), error = %other, "voltage mailbox rejected DisableVoltage (curtailment sleep)"),
-                                                    }
-                                                    warn!(pic_addr = format_args!("0x{:02X}", addr), error = %e, "Curtailment sleep: failed to queue voltage disable");
-                                                    all_ok = false;
-                                                    continue;
-                                                }
-
-                                                match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
-                                                    Ok(Ok(Ok(VoltageCommandReply::Disabled { .. }))) => {}
-                                                    Ok(Ok(Ok(other))) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), reply = ?other, "Curtailment sleep: unexpected voltage reply");
-                                                        all_ok = false;
-                                                    }
-                                                    Ok(Ok(Err(detail))) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), error = %detail, "Curtailment sleep: voltage disable failed");
-                                                        all_ok = false;
-                                                    }
-                                                    Ok(Err(_)) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), "Curtailment sleep: voltage disable reply dropped");
-                                                        all_ok = false;
-                                                    }
-                                                    Err(_) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), "Curtailment sleep: timed out waiting for voltage disable");
-                                                        all_ok = false;
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            warn!("Curtailment sleep: runtime voltage channel unavailable");
-                                            all_ok = false;
-                                        }
-                                        all_ok
-                                    }
-                                };
-
-                                publish_sleep_snapshot(
-                                    &thermal_state_tx,
-                                    &thermal_power_tx,
-                                    sleep_fan_pwm,
-                                    sleep_fan_rpm,
-                                    if sleep_ok { "Sleeping" } else { "Sleep pending" },
-                                );
-
-                                if sleep_ok {
-                                    let mut curt = thermal_curtailment.lock().await;
-                                    curt.sleep_complete();
-                                    info!(fan_pwm = sleep_fan_pwm, "Curtailment sleep complete — hash boards powered down, low-power standby active");
-                                } else {
-                                    warn!("Curtailment sleep request did not complete cleanly — will retry on next thermal tick");
-                                }
-                                continue;
+                                // The controller fenced work at request_sleep. Evaluate the full
+                                // safety tick before advancing the ordinary cut on this iteration.
+                                ThermalCurtailmentStep::Active
                             }
                             dcentrald_thermal::curtailment::CurtailmentState::Sleeping => {
-                                thermal_curtailment_sleeping.store(true, Ordering::Release);
                                 for board_temp in &thermal_board_temps {
                                     board_temp.store(0, Ordering::Release);
                                 }
@@ -12036,106 +14035,75 @@ impl Daemon {
                                     sleep_fan_rpm,
                                     "Sleeping",
                                 );
-                                continue;
+                                ThermalCurtailmentStep::Continue
                             }
                             dcentrald_thermal::curtailment::CurtailmentState::Waking => {
-                                if let Some(ref fan) = thermal_fan {
-                                    fan.set_speed(cfg_fan_min_pwm);
-                                }
-                                let wake_fan_rpm = thermal_fan
-                                    .as_ref()
-                                    .map(|f| f.get_rpm())
-                                    .unwrap_or(0);
-                                publish_sleep_snapshot(
-                                    &thermal_state_tx,
-                                    &thermal_power_tx,
-                                    cfg_fan_min_pwm,
-                                    wake_fan_rpm,
-                                    "Waking",
-                                );
-
-                                let wake_ok = if thermal_emergency_active(&thermal_emergency_latch) {
-                                    warn!(
-                                        "Curtailment wake: refusing voltage re-enable while thermal emergency is active"
-                                    );
-                                    false
-                                } else {
-                                    match thermal_pic_type {
-                                    PicType::NoPic => {
-                                        error!("Curtailment wake: refusing NoPic re-energization because the standard daemon does not own the retained Amlogic power/thermal service");
-                                        false
-                                    },
-                                    _ => {
-                                        let mut all_ok = true;
-                                        if let Some(ref tx) = thermal_voltage_tx {
-                                            for &addr in &thermal_pic_addrs {
-                                                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                                                if let Err(e) = tx.try_send(VoltageCommand::SetVoltage {
-                                                    chain_id: None,
-                                                    chip_id: thermal_chip_id,
-                                                    pic_addr: addr,
-                                                    target_mv: thermal_restart_voltage_mv,
-                                                    reply_tx: Some(reply_tx),
-                                                }) {
-                                                    match &e {
-                                                        VoltageTrySendError::Full(_) => warn!(pic_addr = format_args!("0x{:02X}", addr), "voltage mailbox full, rejecting SetVoltage (curtailment wake)"),
-                                                        VoltageTrySendError::Disconnected => error!(pic_addr = format_args!("0x{:02X}", addr), "voltage worker thread dead — daemon shutdown imminent (curtailment wake)"),
-                                                        other => warn!(pic_addr = format_args!("0x{:02X}", addr), error = %other, "voltage mailbox rejected SetVoltage (curtailment wake)"),
-                                                    }
-                                                    warn!(pic_addr = format_args!("0x{:02X}", addr), error = %e, "Curtailment wake: failed to queue voltage enable");
-                                                    all_ok = false;
-                                                    continue;
-                                                }
-
-                                                match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
-                                                    Ok(Ok(Ok(VoltageCommandReply::Applied(_)))) => {}
-                                                    Ok(Ok(Ok(other))) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), reply = ?other, "Curtailment wake: unexpected voltage reply");
-                                                        all_ok = false;
-                                                    }
-                                                    Ok(Ok(Err(detail))) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), error = %detail, "Curtailment wake: voltage enable failed");
-                                                        all_ok = false;
-                                                    }
-                                                    Ok(Err(_)) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), "Curtailment wake: voltage enable reply dropped");
-                                                        all_ok = false;
-                                                    }
-                                                    Err(_) => {
-                                                        warn!(pic_addr = format_args!("0x{:02X}", addr), "Curtailment wake: timed out waiting for voltage enable");
-                                                        all_ok = false;
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            warn!("Curtailment wake: runtime voltage channel unavailable");
-                                            all_ok = false;
-                                        }
-                                        all_ok
-                                    }
-                                    }
-                                };
-
-                                if wake_ok {
-                                    if let Some(ref led) = thermal_led_tx {
-                                        let _ = led.try_send(LedCommand::SetPattern(LedPattern::Mining));
-                                    }
-                                    thermal_state_tx.send_modify(|s| {
-                                        for chain in &mut s.chains {
-                                            chain.status = "Mining".to_string();
-                                        }
-                                    });
-                                    let mut curt = thermal_curtailment.lock().await;
-                                    curt.wake_complete();
-                                    thermal_curtailment_sleeping.store(false, Ordering::Release);
-                                    info!(restart_voltage_mv = thermal_restart_voltage_mv, "Curtailment wake complete — voltage restored, dispatcher may resume on next work cycle");
-                                } else {
-                                    warn!("Curtailment wake request did not complete cleanly — will retry on next thermal tick");
-                                }
-                                continue;
+                                ThermalCurtailmentStep::Active
                             }
                             dcentrald_thermal::curtailment::CurtailmentState::Active => {
-                                thermal_curtailment_sleeping.store(false, Ordering::Release);
+                                ThermalCurtailmentStep::Active
+                            }
+                        }
+
+                            },
+                            || {
+                                error!(has_xadc = thermal_has_xadc,
+                                    "THERMAL-7/8: sustained total sensor blindness preempts curtailment; terminal closeout before ordinary sleep/wake I/O");
+                                if let Some(ref led) = thermal_led_tx {
+                                    let _ = led.try_send(LedCommand::SetPattern(LedPattern::Error));
+                                }
+                            },
+                            async {
+                                match thermal_pic_type {
+                                    PicType::NoPic => {
+                                        if let Err(error) = dcentrald_hal::platform::amlogic::disable_psu() {
+                                            error!(error = %error, "Blind curtailment: NoPic cut attempt failed");
+                                        }
+                                    }
+                                    _ => attempt_terminal_emergency_pic_disable(
+                                        thermal_voltage_tx.as_ref(), &thermal_pic_addrs, thermal_chip_id,
+                                    ).await,
+                                }
+                            },
+                            |pwm| {
+                                if let Some(fan) = thermal_fan.as_ref() { fan.set_speed(pwm); }
+                            },
+                            || {
+                                let _ = thermal_alert_tx.try_send(AlertEvent::ThermalSafety {
+                                    temp_c: None, chain_id: 0,
+                                });
+                                let lockout = TerminalThermalLockout {
+                                    observed_unix_s: current_unix_s(),
+                                    source: ThermalLockoutSource::SensorBlind,
+                                    trigger_temp_milli_c: None,
+                                    dangerous_temp_c: thermal_dangerous_temp_c,
+                                    hysteresis_c: thermal_hysteresis_c,
+                                };
+                                (lockout, start_terminal_thermal_persistence(&thermal_lockout_path, lockout))
+                            },
+                        ).await;
+                        match curtailment_step {
+                            ThermalCurtailmentStep::Continue => {
+                                thermal_control_tx.send_replace(None);
+                                continue;
+                            }
+                            ThermalCurtailmentStep::Active => {},
+                            ThermalCurtailmentStep::Terminal(completed) => {
+                                thermal_control_tx.send_replace(None);
+                                let disposition = completed.disposition;
+                                drop(completed.persistence_worker);
+                                match completed.persistence_result {
+                                    Ok(outcome) => info!(bytes_written = outcome.bytes_written,
+                                        "Blind-curtailment lockout published after feed closure and typed closeout"),
+                                    Err(error) => error!(error = %error,
+                                        "Blind-curtailment persistence not proven; typed closeout requested and pre-launch latch remains unresolved"),
+                                }
+                                persist_unresolved_mutation_dispositions_with_reason(
+                                    &terminal_mutation_disposition_path(), MutationSessionReason::SafeOffFailed,
+                                );
+                                warn!(?disposition,
+                                    "Blind curtailment cut attempt finished; terminal generation transferred to typed closeout");
+                                break;
                             }
                         }
 
@@ -12151,14 +14119,11 @@ impl Daemon {
                             .zip(thermal_board_temp_seen_at.iter())
                             .enumerate()
                         {
-                            let bits = board_temp_atomic.load(Ordering::Relaxed);
-                            let seen_at_s = board_temp_seen_at_atomic.load(Ordering::Relaxed);
-                            let board_temp = f32::from_bits(bits);
-                            let fresh = seen_at_s != 0
-                                && now_s.saturating_sub(seen_at_s)
-                                    <= dcentrald_autotuner::chip_stats::BOARD_TEMP_STALE_TIMEOUT_S
-                                        as u32;
-                            if bits != 0 && fresh && board_temp > 0.0 && board_temp < 150.0 {
+                            if let Some((bits, board_temp)) = read_fresh_runtime_board_temperature(
+                                || board_temp_seen_at_atomic.load(Ordering::Acquire),
+                                || board_temp_atomic.load(Ordering::Acquire),
+                                now_s,
+                            ) {
                                 per_chain_board_temps[i] = Some(board_temp);
                                 if max_board_temp.is_none_or(|current| board_temp > current) {
                                     max_board_temp = Some(board_temp);
@@ -12206,8 +14171,8 @@ impl Daemon {
                         // mining S9 (ChainCard/HashBoardStrip treat temp_c==0 as
                         // unpowered). `temp_source` labels the fallback so the UI
                         // can present it honestly as a die-temp proxy, never as a
-                        // per-board sensor reading. die_temp is only used as the
-                        // fallback when it is a valid reading (0 < die < 125) — on
+                        // per-board sensor reading. The proxy comes from a
+                        // measured XADC sample within 0 < die < 125 — on
                         // a platform with no XADC (Amlogic) or a failed read it is
                         // left as 0.0/no-source, which the UI still treats as "no
                         // telemetry" rather than a fabricated number.
@@ -12222,7 +14187,7 @@ impl Daemon {
                                 let (temp_c, source) =
                                     dcentrald_api_types::thermal_model::assemble_chain_published_temp(
                                         per_chain_board_temps[i],
-                                        die_temp,
+                                        xadc_proxy_temp.unwrap_or_default(),
                                     );
                                 chain.temp_c = temp_c;
                                 chain.temp_source = source.map(|s| s.to_string());
@@ -12263,8 +14228,7 @@ impl Daemon {
                         // temps were collected (max is only set in the same branch that produced a
                         // `Some(_)` per-chain temp), so it is the faithful "board temps empty" predicate.
                         let always_include_die = thermal_die_crosscheck_enabled(
-                            thermal_has_xadc,
-                            die_temp,
+                            xadc_proxy_temp,
                             &thermal_platform_marker,
                             thermal_include_die_on_am2,
                         );
@@ -12282,35 +14246,17 @@ impl Daemon {
                             );
                         }
                         if max_board_temp.is_none() {
-                            if thermal_skip_board_temp {
-                                tracing::debug!(
-                                    die_temp_c = format_args!("{:.1}", die_temp),
-                                    "skip_board_temp: using XADC die temp {:.1}C for thermal control",
-                                    die_temp,
-                                );
-                            } else {
-                                tracing::debug!(
-                                    die_temp_c = format_args!("{:.1}", die_temp),
-                                    "Board temp sensors returned no data — using XADC die temp {:.1}C as fallback",
-                                    die_temp,
-                                );
-                            }
-                        } else if thermal_pic_type == PicType::NoPic && thermal_board_temps.len() == 1 {
-                            thermal_board_temps[0]
-                                .store(max_board_temp.unwrap_or(die_temp).to_bits(), Ordering::Release);
-                            if !thermal_board_temp_seen_at.is_empty() {
-                                thermal_board_temp_seen_at[0].store(now_s.max(1), Ordering::Release);
-                            }
+                            tracing::debug!(?measured_die_temp, controller_input_c = die_temp,
+                                "Primary controller is using its fallback temperature input");
                         }
 
+                        // The dispatcher's acquisition timestamp ages even when
+                        // this consumer repeatedly reads a valid cached sample.
                         // THERMAL-7: did this tick have ANY real hashboard board-temp
                         // proof? If so, a failed XADC read is covered and must not
                         // escalate (this is the S9 case — board temps present, XADC is
-                        // just a proxy). Captured BEFORE the shadowing `unwrap_or` below
-                        // collapses the Option.
+                        // just a proxy).
                         let had_board_temp_proof = max_board_temp.is_some();
-
-                        let max_board_temp = max_board_temp.unwrap_or(die_temp);
 
                         // Read fan RPM (per-fan data built after thermal action sets the new PWM).
                         // THERMAL-9: build the FULL per-fan RPM vector once, here, so both
@@ -12321,20 +14267,8 @@ impl Daemon {
                         // if that single value was the slowest fan reading 0 RPM, the
                         // supervisor saw `working_fans=0, total_fans=1` and fired a spurious
                         // FanPanic → EmergencyShutdown even when the other 3 fans were fine.
-                        let (tach_available, per_fan_rpms) = thermal_fan
-                            .as_ref()
-                            .map(|fan| {
-                                collect_fan_tach_evidence(
-                                    || fan.tach_available(),
-                                    || {
-                                        fan.get_per_fan_rpm()
-                                            .into_iter()
-                                            .map(|(_, rpm)| rpm)
-                                            .collect()
-                                    },
-                                )
-                            })
-                            .unwrap_or_else(|| (false, Vec::new()));
+                        let (tach_available, per_fan_rpms) =
+                            read_fan_tach_evidence(thermal_fan.as_deref());
                         controller.set_tach_available(tach_available);
                         // Unavailable, warming, or concurrently lost tach is no
                         // fan-count evidence. The supervisor interprets an
@@ -12359,7 +14293,60 @@ impl Daemon {
                             controller.set_pid_params(kp, ki, kd);
                         }
 
-                        let action = controller.tick(&temps, fan_rpm);
+                        // Round-5 lane L-O wave 3 (§4.1 site 3): one hydro
+                        // owner tick per thermal interval — acquire (honest
+                        // absent until the transport lands), compose the
+                        // laws, and capture the ladder emission for the fold
+                        // below. Dispatch checks the same owner in real time.
+                        // The reset drain sits here so a
+                        // latched gate re-arms only through the operator
+                        // surface (audited, token-gated).
+                        let hydro_ladder_action = thermal_hydro_owner.as_ref().map(|owner| {
+                            match owner.lock() {
+                                Ok(mut owner) => owner.tick(thermal_hydro_epoch.elapsed().as_secs()),
+                                Err(_) => dcentrald_thermal::hydro_owner::HydroOwnerAction::CutHashPower {
+                                    cause: dcentrald_common::hydro_cooling_feedback::CutoffCause::MonitorLost,
+                                },
+                            }
+                        });
+                        while let Ok(reset) = thermal_hydro_reset_rx.try_recv() {
+                            let note = match thermal_hydro_owner.as_ref() {
+                                Some(owner) => owner.lock().map_err(|_| {
+                                    "hydro cooling owner is unavailable".to_string()
+                                }).map(|mut owner| {
+                                    crate::thermal_hydro::operator_reset_after_physical_verification(
+                                        &mut owner, thermal_hydro_epoch.elapsed().as_secs(),
+                                    )
+                                }),
+                                None => Err(
+                                    "no hydro cooling owner on this unit (admission refused or [thermal.hydro] disabled)".to_string(),
+                                ),
+                            };
+                            if note.is_ok() {
+                                dcentrald_api::push_audit_event(
+                                    &thermal_audit_app_state,
+                                    "hydro_operator",
+                                    dcentrald_api_types::audit_log::AuditEvent::Free {
+                                        category: "hydro_operator_reset".to_string(),
+                                        message: "operator reset after acknowledged physical verification: hydro cutoff gates re-armed closed (fresh passing evaluation required)".to_string(),
+                                    },
+                                );
+                            }
+                            let _ = reset.reply.send(note);
+                        }
+
+                        let action = if !had_board_temp_proof && measured_die_temp.is_none() {
+                            controller.tick_with_unmeasured_fallback(&temps, fan_rpm, pid_due)
+                        } else {
+                            controller.tick_with_pid_update(&temps, fan_rpm, pid_due)
+                        };
+                        let mut shutdown_evidence = controller_shutdown_evidence(
+                            &thermal_chain_topology,
+                            &controller,
+                            &action,
+                            max_board_observation,
+                            measured_die_temp.filter(|_| !had_board_temp_proof || always_include_die),
+                        );
                         // Publish the real PID state for honest
                         // /api/debug/pid-state telemetry (no fabrication).
                         let _ = thermal_pid_state_tx.send(Some(controller.pid_state()));
@@ -12382,49 +14369,31 @@ impl Daemon {
                         // below can drive the autotuner's ATM frequency-step
                         // ceiling. `None` = no profile-step advice this tick.
                         let mut atm_step_request: Option<dcentrald_thermal::supervisor::SupervisorAction> = None;
+                        // B10: tier-2 thermal-class + hydro-band summary for
+                        // the cooling-switch arbiter — derived below from the
+                        // SAME supervisor actions the ATM dispatch consumes
+                        // (tier 2 rides tier 1's output; no new sensing).
+                        let mut cooling_switch_class =
+                            dcentrald_thermal::cooling_switch::ThermalSwitchClass::Nominal;
+                        let mut cooling_switch_hydro_band =
+                            dcentrald_thermal::cooling_switch::HydroBand::Healthy;
                         let action = if let Some(ref mut sup) = thermal_supervisor {
-                            let board_sensors: Vec<
-                                dcentrald_thermal::supervisor::BoardSensors,
-                            > = thermal_chain_ids
-                                .iter()
-                                .enumerate()
-                                .map(|(i, &chain_id)| {
-                                    dcentrald_thermal::supervisor::BoardSensors {
-                                        chain_id,
-                                        // Per-chain board temp, with the SAME
-                                        // load-bearing XADC die-temp fallback the
-                                        // controller path uses (assemble_thermal_input
-                                        // above + the S9 2026-04-19 rule at the top of
-                                        // this block): when a chain's board temp is
-                                        // stale/missing, fall back to the real die_temp
-                                        // instead of an EMPTY vec. Empty would trip the
-                                        // supervisor's min_per_board gate →
-                                        // RequestBoardPowerOff{SensorFailure} →
-                                        // whole-unit EmergencyShutdown even when the
-                                        // XADC die temp is safe (~45 C) — the exact
-                                        // spurious-shutdown the controller fallback
-                                        // exists to prevent (S9 board-temp I2C sensors
-                                        // routinely return nothing via BM1387
-                                        // passthrough). die_temp is a REAL reading, so a
-                                        // genuinely hot die still escalates
-                                        // (board_hot/board_panic); only the
-                                        // empty-sensors false alarm is removed.
-                                        // (prod-readiness hunt needs_more_thought #2.)
-                                        pcb_temps_c: per_chain_board_temps
-                                            .get(i)
-                                            .copied()
-                                            .flatten()
-                                            .map(|t| vec![t])
-                                            .unwrap_or_else(|| vec![die_temp]),
-                                        // Per-chip die diodes are not wired
-                                        // into this loop yet; empty is safe
-                                        // (chip_panic simply never triggers
-                                        // here — board thresholds still do).
-                                        chip_temps_c: Vec::new(),
-                                        powered_on: true,
-                                    }
-                                })
-                                .collect();
+                            let board_sensors = thermal_chain_topology
+                                .supervisor_board_sensors(&per_chain_board_temps, measured_die_temp);
+                            let (hydro_snapshot, hydro_observed_at, hydro_owner_flow) = {
+                                let owner = thermal_hydro_owner.as_ref()
+                                    .and_then(|owner| owner.lock().ok());
+                                let hydro_now_s = thermal_hydro_epoch.elapsed().as_secs();
+                                let (snapshot, observed_at) = owner.as_ref()
+                                    .map(|owner| owner.supervisor_report(hydro_now_s))
+                                    .unzip();
+                                (
+                                    snapshot,
+                                    observed_at.flatten(),
+                                    owner.as_ref().and_then(|owner| owner.supervisor_flow_observation(hydro_now_s))
+                                        .map(|observation| (observation, hydro_now_s)),
+                                )
+                            };
                             let tick = dcentrald_thermal::supervisor::ThermalTick {
                                 board_sensors,
                                 // THERMAL-9: pass the FULL per-fan RPM vector, not a single
@@ -12435,14 +14404,61 @@ impl Daemon {
                                 // tach produces an empty vector, meaning no RPM evidence.
                                 fan_tach_rpms: per_fan_rpms.clone(),
                                 current_fan_pwm: controller.current_pwm(),
-                                hydro_inlet_c: None,
-                                hydro_outlet_c: None,
-                                tick_elapsed_secs: thermal_pid_interval_s as u32,
+                                // Hydro feeds: MEASURED-OR-NONE from the wave-3 hydro owner
+                                // lane (round-5 L-O, 2026-11-05). On every air unit — and
+                                // any unit whose three-key admission refused construction —
+                                // the owner is `None` and these stay `None`: byte-identical
+                                // to the pre-hydro path. On a Hydro-admitted unit the
+                                // owner's published snapshot feeds these fields: measured
+                                // °C when the acquisition answered, honest `None` when it
+                                // did not (never an invented or defaulted inlet — the
+                                // HYDRO_I18N law). The supervisor's hydro rungs
+                                // (HydroStartupCold < 15 C / HydroWarm >= 45 C advisory /
+                                // HydroPanic > 50 C / flow-loss + frozen-feed watchdog)
+                                // arm under `hydro_configured` and fail CLOSED on an
+                                // absent feed (HydroFlowLoss emergency cut): a
+                                // declared-hydro unit can never run unobserved.
+                                hydro_inlet_c: hydro_snapshot
+                                    .as_ref()
+                                    .and_then(|snapshot| snapshot.hydro_inlet_c),
+                                hydro_outlet_c: hydro_snapshot
+                                    .as_ref()
+                                    .and_then(|snapshot| snapshot.hydro_outlet_c),
+                                hydro_observed_at,
+                                hydro_owner_flow,
+                                tick_elapsed_secs: 0, // The runtime passes measured elapsed time below.
                             };
-                            let sup_actions = sup.tick(&tick);
-                            // Honest telemetry for /api/thermal/supervisor.
+                            let supervisor_tick_at = Instant::now();
+                            let elapsed = supervisor_tick_at.saturating_duration_since(last_supervisor_tick);
+                            last_supervisor_tick = supervisor_tick_at;
+                            let sup_actions = tick_runtime_thermal_supervisor(
+                                sup, &tick, elapsed, had_board_temp_proof, measured_die_temp,
+                            );
+                            record_supervisor_shutdown_evidence(
+                                &mut shutdown_evidence,
+                                &thermal_chain_topology,
+                                &per_chain_board_temps,
+                                measured_die_temp,
+                                &tick,
+                                &sup_actions,
+                                sup.effective_thresholds(),
+                            );
+                            // Honest telemetry for /api/thermal/supervisor,
+                            // with the hydro owner's published custody
+                            // composed onto the document (§4.2: hydro rides
+                            // the supervisor snapshot — live-tick-backed,
+                            // no new staleness contract; `None`/absent on
+                            // air units). `hydro_configured` DERIVES from
+                            // admission once the owner exists (§4.3); the
+                            // manual supervisor key stays the one-release
+                            // escape hatch upstream.
+                            let mut supervisor_document = sup.snapshot();
+                            if thermal_hydro_owner.is_some() {
+                                supervisor_document.hydro_configured = true;
+                                supervisor_document.hydro = hydro_snapshot;
+                            }
                             let _ = thermal_supervisor_snapshot_tx
-                                .send(Some(sup.snapshot()));
+                                .send(Some(supervisor_document));
 
                             // R-11: record hardware-safety events in the
                             // operator audit log. De-duped (one row per
@@ -12582,6 +14598,11 @@ impl Daemon {
                             {
                                 atm_step_request = Some(SupAct::RequestProfileStepUp);
                             }
+                            // B10: fold the same actions into the tier-2
+                            // inputs (Panic dominates; hydro reasons set the
+                            // coolant band — see cooling_switch_summary).
+                            (cooling_switch_class, cooling_switch_hydro_band) =
+                                cooling_switch_summary(&sup_actions);
                             dcentrald_thermal::controller::reconcile_with_supervisor(
                                 action,
                                 &sup_actions,
@@ -12591,74 +14612,154 @@ impl Daemon {
                             action
                         };
 
-                        // THERMAL-7 fail-closed escalation: if the XADC has been blind for
-                        // `XADC_BLIND_FAIL_LIMIT` consecutive ticks AND there is no hashboard
-                        // board-temp proof to cover for it, we have NO thermal visibility at
-                        // all. Rather than loop forever on the benign 45.0C fallback (which
-                        // would keep the controller in NormalMining and the boards energized
-                        // with zero thermal protection), force an EmergencyShutdown. This is
-                        // strictly safer on failure — it de-energizes the hash boards and the
-                        // emergency arm caps fans at the home PWM cap. A single good XADC read
-                        // or any tick with real board temps resets the counter, so this only
-                        // fires on a sustained, total loss of thermal sensing. We never WEAKEN
-                        // a more-severe action the controller/supervisor already chose, so only
-                        // override when `action` is not already an emergency response.
-                        let action = if thermal7_xadc_blind_escalates(
-                            thermal_has_xadc,
-                            xadc_failed,
-                            had_board_temp_proof,
-                            consecutive_xadc_failures,
-                            XADC_BLIND_FAIL_LIMIT,
-                            matches!(action, ThermalAction::EmergencyShutdown),
-                        ) {
-                            error!(
-                                consecutive = consecutive_xadc_failures,
-                                "THERMAL-7: XADC blind for {} consecutive ticks with no board-temp fallback — \
-                                 no thermal proof; escalating to fail-closed EmergencyShutdown",
-                                consecutive_xadc_failures,
-                            );
+                        // Round-5 lane L-O wave 3 (§4.1 site 3, ladder
+                        // fold): the hydro owner's emitted rung escalates
+                        // the reconciled action to the terminal response
+                        // — the SAME `EmergencyShutdown` custody chain the
+                        // supervisor's emergencies use (cut-hash-then-rail
+                        // through `orchestrate_terminal_thermal_generation`;
+                        // the physical GPIO907 rail-drop ordering proof is
+                        // bench gate C9). `hydro_ladder_escalates` is pure
+                        // and only ever ESCALATES: an advisory `Hold`
+                        // never cuts, and an already-terminal action is
+                        // never weakened. `SafeStop` (reverse flow — the
+                        // G5 stock immediate power-off law — or an external
+                        // leak interlock ingest) and `CutHashPower` both
+                        // land here with their hydro audit label, de-duped
+                        // per latch episode.
+                        if matches!(hydro_ladder_action, Some(
+                            dcentrald_thermal::hydro_owner::HydroOwnerAction::CutHashPower { .. }
+                                | dcentrald_thermal::hydro_owner::HydroOwnerAction::SafeStop { .. },
+                        )) {
+                            ThermalShutdownEvidence::UNKNOWN.record(&mut shutdown_evidence);
+                        }
+                        let action = if let Some(hydro_action) =
+                            crate::thermal_hydro::hydro_ladder_escalates(
+                                hydro_ladder_action,
+                                matches!(action, ThermalAction::EmergencyShutdown),
+                            )
+                        {
+                            use dcentrald_thermal::hydro_owner::HydroOwnerAction;
+                            let (cause_label, safe_stop) = match hydro_action {
+                                HydroOwnerAction::SafeStop { cause } => (cause.into(), true),
+                                HydroOwnerAction::CutHashPower { cause } => (cause.into(), false),
+                                HydroOwnerAction::Hold => unreachable!("Hold never escalates"),
+                            };
+                            if hydro_audit_last_latch != Some(cause_label) {
+                                hydro_audit_last_latch = Some(cause_label);
+                                error!(
+                                    cause = cause_label.label(),
+                                    safe_stop,
+                                    board_target = %thermal_hydro_board_target,
+                                    "HYDRO CUTOFF — cooling-custody ladder rung fired: hash cut                                      then terminal rail custody (never a fan action)"
+                                );
+                                dcentrald_api::push_audit_event(
+                                    &thermal_audit_app_state,
+                                    "hydro_owner",
+                                    dcentrald_api_types::audit_log::AuditEvent::ThermalEmergencyShutdown {
+                                        reason: cause_label.label().to_string(),
+                                    },
+                                );
+                            }
                             ThermalAction::EmergencyShutdown
                         } else {
                             action
                         };
 
-                        // THERMAL-8 fail-closed escalation (non-XADC / Amlogic twin
-                        // of THERMAL-7): on a non-XADC platform the control-board
-                        // die temp is the hardcoded 45.0C fallback, so THERMAL-7
-                        // never fires. If the SOLE real thermal source — the
-                        // per-chain board/chip-temp pipeline — has been fully stale
-                        // for `BOARD_TEMP_BLIND_FAIL_LIMIT` consecutive ticks, the
-                        // loop has NO thermal proof at all and would mine forever on
-                        // the benign 45.0C fallback. Force the same fail-CLOSED
-                        // EmergencyShutdown. Pure decision in `thermal8_board_blind_tick`:
-                        // a single tick with ANY real board temp resets the counter
-                        // (respects "never emergency on empty board temps ALONE" —
-                        // only sustained TOTAL blindness escalates), it is strictly
-                        // gated on `!thermal_has_xadc` (the XADC/Zynq beta path is
-                        // byte-identical), and it never WEAKENs a more-severe action
-                        // already chosen.
-                        let (next_board_temp_failures, thermal8_escalate) =
-                            thermal8_board_blind_tick(
-                                thermal_has_xadc,
-                                had_board_temp_proof,
-                                consecutive_board_temp_failures,
-                                BOARD_TEMP_BLIND_FAIL_LIMIT,
-                                matches!(action, ThermalAction::EmergencyShutdown),
-                            );
-                        consecutive_board_temp_failures = next_board_temp_failures;
-                        let action = if thermal8_escalate {
-                            error!(
-                                consecutive = consecutive_board_temp_failures,
-                                "THERMAL-8: non-XADC board-temp pipeline blind for {} consecutive \
-                                 ticks with no die-temp readback (45.0C is a fallback, not a \
-                                 measurement) — no thermal proof; escalating to fail-closed \
-                                 EmergencyShutdown",
-                                consecutive_board_temp_failures,
-                            );
+                        let visibility_expired = thermal_visibility.blind_limit_reached(
+                            observed_at, thermal_has_xadc, measured_die_temp.is_some(), had_board_temp_proof,
+                            false,
+                        );
+                        if visibility_expired {
+                            ThermalShutdownEvidence::BLIND.record(&mut shutdown_evidence);
+                        }
+                        let action = if visibility_expired
+                            && !matches!(action, ThermalAction::EmergencyShutdown | ThermalAction::FanFailure)
+                        {
+                            error!(has_xadc = thermal_has_xadc, "Thermal visibility deadline expired; cutting hash power");
                             ThermalAction::EmergencyShutdown
                         } else {
                             action
                         };
+
+                        // Ordinary cut attempts never wait on a PIC reply here. Sample all
+                        // thermal inputs and give every terminal safety action priority each tick.
+                        let entering_sleep = curtailment_state == CurtailmentState::EnteringSleep;
+                        if curtailment_state != CurtailmentState::Waking {
+                            wake = CurtailmentWake::default();
+                        }
+                        if curtailment_state == CurtailmentState::Waking
+                            && matches!(action, ThermalAction::SetFanPwm(_) | ThermalAction::ThrottleAndFan { .. })
+                        {
+                            let mut curt = thermal_curtailment.lock().await;
+                            refresh_room_thermostat(&mut curt);
+                            if curt.state() == CurtailmentState::Waking && !thermal_emergency_active(&thermal_emergency_latch) {
+                                if thermal_pic_type == PicType::NoPic {
+                                    error!("Curtailment wake: refusing NoPic re-energization because the standard daemon does not own the retained Amlogic power/thermal service");
+                                } else {
+                                    set_running_fan(cfg_fan_min_pwm);
+                                    match wake.advance(thermal_voltage_tx.as_ref(), &thermal_pic_addrs,
+                                        thermal_chip_id, thermal_restart_voltage_mv, thermal_restart_expected_mv, Instant::now()) {
+                                        Ok(true) => {
+                                            refresh_room_thermostat(&mut curt);
+                                            if curt.state() == CurtailmentState::Waking && !thermal_emergency_active(&thermal_emergency_latch) {
+                                                curt.wake_complete();
+                                                if let Some(ref led) = thermal_led_tx {
+                                                    let _ = led.try_send(LedCommand::SetPattern(LedPattern::Mining));
+                                                }
+                                                thermal_state_tx.send_modify(|s| {
+                                                    for chain in &mut s.chains {
+                                                        chain.status = "Mining".to_string();
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(reason) => {
+                                            warn!(reason, "Curtailment wake incomplete; cutting all boards before retry");
+                                            curt.wake_failed();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut action = action;
+                        if entering_sleep && matches!(action, ThermalAction::SetFanPwm(_) | ThermalAction::ThrottleAndFan { .. }) {
+                            match sleep_cut.advance(thermal_pic_type, thermal_voltage_tx.as_ref(),
+                                &thermal_pic_addrs, thermal_chip_id, Instant::now(),
+                                || dcentrald_hal::platform::amlogic::disable_psu().map_err(|e| e.to_string())) {
+                                SleepCutProgress::Confirmed => {
+                                    if !thermal_has_xadc {
+                                        // The next state may immediately be Waking if the
+                                        // last hold was released while the cut was pending.
+                                        thermal_visibility = ThermalVisibility::default();
+                                    }
+                                    if let Some(ref fan) = thermal_fan {
+                                        fan.set_speed(sleep_fan_pwm);
+                                    }
+                                    for board_temp in &thermal_board_temps {
+                                        board_temp.store(0, Ordering::Release);
+                                    }
+                                    for seen_at in &thermal_board_temp_seen_at {
+                                        seen_at.store(0, Ordering::Release);
+                                    }
+                                    if let Some(ref led) = thermal_led_tx {
+                                        let _ = led.try_send(LedCommand::SetPattern(LedPattern::Sleep));
+                                    }
+                                    let rpm = thermal_fan.as_ref().map_or(0, |fan| fan.get_rpm());
+                                    publish_sleep_snapshot(&thermal_state_tx, &thermal_power_tx, sleep_fan_pwm, rpm, "Sleeping");
+                                    thermal_curtailment.lock().await.sleep_complete();
+                                    thermal_control_tx.send_replace(None);
+                                    continue;
+                                }
+                                SleepCutProgress::Exhausted => {
+                                    error!("Three consecutive curtailment cuts failed; actuator state unresolved, requesting terminal closeout");
+                                    shutdown_evidence = Some(ThermalShutdownEvidence::UNKNOWN);
+                                    action = ThermalAction::EmergencyShutdown;
+                                }
+                                SleepCutProgress::Pending => {}
+                            }
+                        }
 
                         // ATM (Advanced Thermal Management) profile-step
                         // dispatch. Consumes the supervisor's
@@ -12671,89 +14772,241 @@ impl Daemon {
                         // it disabled `atm_step_request` is always `None`, so
                         // this whole block is a no-op and the path is
                         // byte-identical.
-                        if let Some(req) = atm_step_request.take() {
-                            use dcentrald_thermal::supervisor::SupervisorAction as SupAct;
+                        thermal_atm_profile_step_tick(
+                            &mut atm_step_request, &action,
+                            &mut atm_requested_ceiling_mhz, &mut atm_last_step_requested_at,
+                            atm_step_min_interval, &thermal_state_tx,
+                            &thermal_chain_ids, thermal_nominal_freq,
+                            atm_step_size_mhz, ATM_STEP_FLOOR_MHZ, &thermal_freq_tx,
+                            &mut atm_step_outbox,
+                        );
 
-                            let step_dir = match req {
-                                SupAct::RequestProfileStepDown { .. } => AtmStepDir::Down,
-                                _ => AtmStepDir::Up,
-                            };
-
-                            // Thermal safety ALWAYS wins. The reconciled thermal
-                            // action this tick being an emergency / fan-failure /
-                            // throttle / restart response means hash is being cut
-                            // — a step-UP must yield (a hot event wins). Step-DOWN
-                            // is the safe direction and is honored regardless.
-                            let is_cutting_hash = matches!(
-                                action,
-                                ThermalAction::EmergencyShutdown
-                                    | ThermalAction::FanFailure
-                                    | ThermalAction::ThrottleAndFan { .. }
-                                    | ThermalAction::RestartInit
-                            );
-
-                            // Debounce/rate-limit: at most one ATM step per
-                            // `atm_step_min_interval` so a flapping temperature
-                            // cannot thrash the profile.
-                            let debounced = atm_last_step_at
-                                .map(|t| t.elapsed() < atm_step_min_interval)
-                                .unwrap_or(false);
-
-                            let live_operating_mhz = {
-                                let st = thermal_state_tx.borrow();
-                                st.chains
-                                    .iter()
-                                    .filter(|c| {
-                                        thermal_chain_ids.contains(&c.id) && c.frequency_mhz > 0
-                                    })
-                                    .map(|c| c.frequency_mhz)
-                                    .min()
-                            };
-                            let desired_ceiling = atm_step_ceiling_decision(
-                                step_dir,
-                                atm_step_ceiling_mhz,
-                                thermal_nominal_freq,
-                                atm_step_size_mhz,
-                                ATM_STEP_FLOOR_MHZ,
-                                is_cutting_hash,
-                                debounced,
-                                live_operating_mhz,
-                            );
-
-                            if desired_ceiling != atm_step_ceiling_mhz {
-                                atm_step_ceiling_mhz = desired_ceiling;
-                                atm_last_step_at = Some(Instant::now());
-                                let dir = match step_dir {
-                                    AtmStepDir::Down => "down",
-                                    AtmStepDir::Up => "up",
+                        //  / B10 (R1 §4 daemon leg): tier-2
+                        // cooling-switch arbiter tick, beside the ATM
+                        // dispatch above. Default-off ⇒ the arbiter is None
+                        // and this block is a no-op (byte-identity pin). The
+                        // effective medium is re-derived INSIDE the arbiter
+                        // on every tick (C8-F10) from the live operator gate
+                        // — the same `[thermal.immersion]` decision ×
+                        // declared-medium derivation the controller and
+                        // supervisor were armed with above
+                        // (`decide_for_declared_medium` ≡ decide on
+                        // `!fan_bypass_permitted(declared)`).
+                        if let Some(ref mut arbiter) = cooling_switch_arbiter {
+                            use dcentrald_thermal::cooling_switch::CoolingSwitchAction;
+                            let now_unix_s = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let switch_tick =
+                                dcentrald_thermal::cooling_switch::CoolingSwitchTick {
+                                    now_unix_s,
+                                    declared_medium: thermal_declared_cooling_medium,
+                                    immersion_decision: thermal_immersion_cfg
+                                        .decide_for_declared_medium(
+                                            thermal_declared_cooling_medium,
+                                        ),
+                                    thermal_class: cooling_switch_class,
+                                    hydro_band: cooling_switch_hydro_band,
                                 };
-                                info!(
-                                    direction = dir,
-                                    ceiling_mhz = desired_ceiling
-                                        .map(|c| c as i32)
-                                        .unwrap_or(-1),
-                                    nominal_mhz = thermal_nominal_freq,
-                                    step_mhz = atm_step_size_mhz,
-                                    "ATM profile-step: thermal supervisor stepped the active \
-                                     profile {} (AtmStep freq ceiling = {})",
-                                    dir,
-                                    desired_ceiling
-                                        .map(|c| format!("{c} MHz"))
-                                        .unwrap_or_else(|| "cleared (at nominal max)".to_string()),
-                                );
-                                for &chain_id in &thermal_chain_ids {
-                                    let _ = thermal_freq_tx.try_send(
-                                        dcentrald_autotuner::FreqCommand::SetFrequencyLimit {
-                                            chain_id,
-                                            max_freq_mhz: desired_ceiling,
-                                            source:
-                                                dcentrald_autotuner::FrequencyLimitSource::AtmStep,
-                                            ack_tx: None,
-                                        },
+                            let budget_before = arbiter.budget_record();
+                            for action in arbiter.tick(&switch_tick) {
+                                match action {
+                                    CoolingSwitchAction::SwitchProfile {
+                                        from,
+                                        to,
+                                        reason,
+                                        single_action_revert_to,
+                                        reset_atm_step_ceiling,
+                                    } => {
+                                        // C8-F13: "single-action revert" —
+                                        // never "one-click" in any
+                                        // user-facing string.
+                                        info!(
+                                            from = from.label(),
+                                            to = to.label(),
+                                            reason = format!("{reason:?}"),
+                                            revert = single_action_revert_to.label(),
+                                            "cooling-switch: tier-2 profile slug switch \
+                                             {} -> {} (single-action revert to {}) — the \
+                                             tier-1 AtmStep ceiling is reset so no stale \
+                                             ceiling survives the switch; the live preset \
+                                             adoption rides the [autotune].preset \
+                                             resolution on the next tuner cycle",
+                                            from.label(),
+                                            to.label(),
+                                            single_action_revert_to.label(),
+                                        );
+                                        // The tier-2 contract (pinned:
+                                        // switches_reset_atm_step_and_respect_
+                                        // nominal_bound): every switch clears
+                                        // the tier-1 AtmStep ceiling slot.
+                                        if reset_atm_step_ceiling {
+                                            thermal_atm_profile_reset_tick(
+                                                &mut atm_requested_ceiling_mhz, &thermal_chain_ids,
+                                                &thermal_freq_tx, &mut atm_step_outbox,
+                                            );
+                                        }
+                                    }
+                                    CoolingSwitchAction::MediumChanged { from, to } => {
+                                        // Replace this producer's older queued intent as
+                                        // well as the tuner's independent clear request.
+                                        thermal_atm_profile_reset_tick(
+                                            &mut atm_requested_ceiling_mhz, &thermal_chain_ids,
+                                            &thermal_freq_tx, &mut atm_step_outbox,
+                                        );
+                                        // §2.4 operator-act choreography: the
+                                        // controller/supervisor are already
+                                        // armed with the live decision (it is
+                                        // derived from the same static config
+                                        // every construction), so the
+                                        // remaining half is the tuner's
+                                        // medium-change reaction: variant-guard
+                                        // re-resolve + AtmStep clear + selfcal
+                                        // COLD recal (CoolingMediumChanged).
+                                        let medium = match to {
+                                            dcentrald_thermal::cooling_switch::
+                                                EffectiveCooling::ExternalLoop { medium } => {
+                                                medium
+                                            }
+                                            _ => dcentrald_common::cooling_medium::
+                                                CoolingMedium::Air,
+                                        };
+                                        let (ack_tx, _ack_rx) =
+                                            tokio::sync::oneshot::channel();
+                                        info!(
+                                            from = format!("{from:?}"),
+                                            to = format!("{to:?}"),
+                                            "cooling-switch: effective cooling medium \
+                                             changed — dispatching CoolingMediumChanged to \
+                                             the tuner (selfcal cold recal)"
+                                        );
+                                        let _ = thermal_cooling_switch_cmd_tx.try_send(
+                                            thermal_cooling_medium_change_command(medium, ack_tx),
+                                        );
+                                    }
+                                    CoolingSwitchAction::FailSafeFallbackToAirManaged {
+                                        was_medium,
+                                    } => {
+                                        // Replace this producer's older queued intent as
+                                        // well as the tuner's independent clear request.
+                                        thermal_atm_profile_reset_tick(
+                                            &mut atm_requested_ceiling_mhz, &thermal_chain_ids,
+                                            &thermal_freq_tx, &mut atm_step_outbox,
+                                        );
+                                        // The ONLY automatic medium movement:
+                                        // the gate stopped holding while the
+                                        // unit was external-loop. Fans
+                                        // re-manage under the same armed
+                                        // decision the controller/supervisor
+                                        // hold (it now refuses), the slug
+                                        // lands on the conservative floor,
+                                        // and the tuner gets the medium
+                                        // change for the selfcal cold recal.
+                                        let (ack_tx, _ack_rx) =
+                                            tokio::sync::oneshot::channel();
+                                        warn!(
+                                            was_medium = format!("{was_medium:?}"),
+                                            "cooling-switch: FAIL-SAFE external-loop -> \
+                                             air-managed fallback (activation gate stopped \
+                                             holding) — fans re-managed, conservative floor, \
+                                             selfcal cold recal"
+                                        );
+                                        let _ = thermal_cooling_switch_cmd_tx.try_send(
+                                            thermal_cooling_medium_change_command(
+                                                dcentrald_common::cooling_medium::CoolingMedium::Air,
+                                                ack_tx,
+                                            ),
+                                        );
+                                    }
+                                    CoolingSwitchAction::OscillationLatched {
+                                        frozen_at,
+                                        was,
+                                    } => {
+                                        warn!(
+                                            frozen_at = frozen_at.label(),
+                                            was = was.label(),
+                                            "cooling-switch: oscillation latch engaged — \
+                                             automatic switching frozen at the conservative \
+                                             floor until operator reset or the 24h cooldown"
+                                        );
+                                    }
+                                    CoolingSwitchAction::LatchCleared { resumed_at } => {
+                                        info!(
+                                            resumed_at = resumed_at.label(),
+                                            "cooling-switch: oscillation latch cooldown \
+                                             elapsed — switching resumed from the floor"
+                                        );
+                                    }
+                                }
+                            }
+                            // Persist the oscillation budget ONLY when it
+                            // moved (C8-F10: the record carries
+                            // budget/latch/dwell ONLY — never a medium).
+                            // Best-effort: a failed store write is logged
+                            // and retried on the next mutating tick; the
+                            // in-memory budget stays authoritative for this
+                            // boot. Default-off/dormant arbiter ⇒ record
+                            // never moves ⇒ zero store writes (pinned).
+                            let budget_after = arbiter.budget_record();
+                            if budget_after != budget_before {
+                                if let Err(e) =
+                                    dcentrald_thermal::cooling_switch::store_budget_record(
+                                        &thermal_cooling_switch_store,
+                                        &budget_after,
+                                    ) {
+                                    warn!(
+                                        error = %e,
+                                        "cooling-switch: oscillation-budget store write \
+                                         failed (best-effort; retried on the next \
+                                         mutating tick)"
                                     );
                                 }
                             }
                         }
+
+                        // Retain delivery through Full, dispatcher busy rejection
+                        // or a lost reply. This is not hardware readback. Terminal
+                        // actions below issue no new AtmStep frame here.
+                        if atm_step_outbox.flush(&thermal_freq_tx, &action) {
+                            error!(
+                                "ATM frequency command receiver closed; latest intent \
+                                 remains unconfirmed; no physical cut is inferred"
+                            );
+                        }
+
+                        // Publish the same thresholds the active owners evaluated this tick.
+                        // Terminal actions withdraw the readback before cutting power.
+                        if matches!(action, ThermalAction::EmergencyShutdown | ThermalAction::FanFailure) {
+                            thermal_control_tx.send_replace(None);
+                        } else {
+                            use dcentrald_api::ThermalControlCooling;
+                            let (target_c, hot_c, dangerous_c) = controller.effective_thresholds();
+                            let cooling = if controller.immersion_active() || thermal_hydro_owner.is_some() {
+                                ThermalControlCooling::External
+                            } else if thermal_fan.is_some() {
+                                ThermalControlCooling::AutomaticAir
+                            } else {
+                                ThermalControlCooling::Unavailable
+                            };
+                            let supervisor = thermal_supervisor.as_ref().filter(|sup| sup.is_enabled());
+                            thermal_control_tx.send_replace(Some(dcentrald_api::ThermalControlSample {
+                                observed_at: Instant::now(),
+                                valid_for: thermal_poll_interval + Duration::from_secs(1),
+                                cooling,
+                                target_c,
+                                hot_c,
+                                dangerous_c,
+                                supervisor: supervisor.map(|sup| sup.effective_thresholds()),
+                                water_inlet: supervisor
+                                    .filter(|_| thermal_hydro_owner.is_some())
+                                    .and_then(|sup| sup.hydro_inlet_thresholds()),
+                            }));
+                        }
+
+                        let command_ordinary_fan = |pwm: u8| {
+                            if controller.immersion_active() { pwm } else { set_running_fan(pwm) }
+                        };
 
                         // Apply thermal action to hardware
                         match action {
@@ -12865,20 +15118,7 @@ impl Daemon {
                                         Ok::<(), &str>(())
                                     },
                                 );
-                                let pwm = plan_fan_pwm.unwrap_or(pwm);
-                                // W8 immersion: SKIP the HAL fan write on an
-                                // immersion / hydro rig (no chassis fans — the
-                                // controller already returns pwm:0; this gate
-                                // guarantees no fan command reaches hardware).
-                                // Default-OFF: `immersion_active()` is false on
-                                // every air-cooled unit, so this write fires as
-                                // before. State telemetry below still publishes
-                                // the (zero) pwm so the dashboard is honest.
-                                if !controller.immersion_active() {
-                                    if let Some(ref fan) = thermal_fan {
-                                        fan.set_speed(pwm);
-                                    }
-                                }
+                                let pwm = command_ordinary_fan(plan_fan_pwm.unwrap_or(pwm));
                                 // Update fan state with per-fan data using the NEW pwm
                                 let new_pct = fan_pwm_percent(pwm);
                                 let per_fan: Vec<dcentrald_api::PerFanReading> = thermal_fan
@@ -12921,7 +15161,7 @@ impl Daemon {
                                         Ok::<(), &str>(())
                                     },
                                 );
-                                let pwm = plan_fan_pwm.unwrap_or(pwm);
+                                let pwm = command_ordinary_fan(plan_fan_pwm.unwrap_or(pwm));
                                 warn!(
                                     temp_c = format_args!("{:.1}", die_temp),
                                     fan_pwm = pwm,
@@ -12933,17 +15173,6 @@ impl Daemon {
                                 // LED: slow red blink to indicate thermal warning
                                 if let Some(ref led) = thermal_led_tx {
                                     let _ = led.try_send(LedCommand::SetPattern(LedPattern::ThermalWarning));
-                                }
-                                // W8 immersion: SKIP the HAL fan write on an
-                                // immersion / hydro rig. The freq-reduction
-                                // throttle below is UNCHANGED — immersion only
-                                // bypasses the (nonexistent) chassis fans, never
-                                // the hash-side thermal response. Default-OFF:
-                                // false on every air-cooled unit → fires as before.
-                                if !controller.immersion_active() {
-                                    if let Some(ref fan) = thermal_fan {
-                                        fan.set_speed(pwm);
-                                    }
                                 }
                                 let throttle_pct = fan_pwm_percent(pwm);
                                 let throttle_per_fan: Vec<dcentrald_api::PerFanReading> = thermal_fan
@@ -12988,193 +15217,76 @@ impl Daemon {
                                 }
                             }
                             ThermalAction::EmergencyShutdown => {
-                                mark_thermal_emergency_and_revoke_work_dispatch(
-                                    &thermal_emergency_latch,
-                                    &thermal_work_dispatch_admission,
-                                    thermal_home_pwm_for_revoke,
+                                let evidence = shutdown_evidence.unwrap_or(ThermalShutdownEvidence::UNKNOWN);
+                                let (lockout_source, lockout_cutoff_c) = evidence.lockout_policy(
+                                    thermal_dangerous_temp_c, thermal_hysteresis_c,
                                 );
-                                error!(
-                                    temp_c = format_args!("{:.1}", die_temp),
-                                    "EMERGENCY THERMAL SHUTDOWN — disabling all hash boards. Typed lifecycle closeout follows the bounded cut attempt; only a fresh, thermally admitted daemon generation may energize again."
-                                );
-                                if let Some(ref led) = thermal_led_tx {
-                                    let _ = led.try_send(LedCommand::SetPattern(LedPattern::Error));
-                                }
-                                // P1-6: pure SafetyAction plan (cut-hash-before-noise) then execute.
-                                let safety = ThermalAction::EmergencyShutdown
-                                    .as_safety_action(cfg_fan_max_pwm)
-                                    .expect("EmergencyShutdown maps to SafetyAction");
-                                debug_assert!(dcentrald_common::power_precedes_fan_raise(
-                                    &safety.steps()
-                                ));
-                                let mut plan_cut = false;
-                                let mut plan_fan_pwm: Option<u8> = None;
-                                let _plan = dcentrald_common::apply_safety_action(
-                                    safety,
-                                    |_cut| {
-                                        plan_cut = true;
-                                        Ok::<(), ()>(())
+                                let lockout_temp_c = evidence.temp_c;
+                                let completed = orchestrate_terminal_thermal_generation(
+                                    ThermalAction::EmergencyShutdown,
+                                    TerminalThermalGenerationContext {
+                                        latch: &thermal_emergency_latch,
+                                        admission: &thermal_work_dispatch_admission,
+                                        feed_stop: thermal_wdt_feed_stop.as_ref(),
+                                        lifecycle_shutdown: &thermal_lifecycle_shutdown,
+                                        home_pwm: thermal_home_pwm_for_revoke,
+                                        profile_max_pwm: cfg_fan_max_pwm,
+                                    },
+                                    || {
+                                        error!(
+                                            temp_c = lockout_temp_c,
+                                            source = ?lockout_source,
+                                            "EMERGENCY THERMAL SHUTDOWN — disabling all hash boards. Typed lifecycle closeout follows the bounded cut attempt; only a fresh, thermally admitted daemon generation may energize again."
+                                        );
+                                        if let Some(ref led) = thermal_led_tx {
+                                            let _ = led.try_send(LedCommand::SetPattern(LedPattern::Error));
+                                        }
+                                    },
+                                    async {
+                                        match thermal_pic_type {
+                                            PicType::NoPic => {
+                                                match dcentrald_hal::platform::amlogic::disable_psu() {
+                                                    Ok(()) => {
+                                                        warn!("Thermal emergency: NoPic PSU disabled")
+                                                    }
+                                                    Err(e) => error!(error = %e, "Thermal emergency: failed to disable NoPic PSU"),
+                                                }
+                                            }
+                                            _ => {
+                                                attempt_terminal_emergency_pic_disable(
+                                                    thermal_voltage_tx.as_ref(),
+                                                    &thermal_pic_addrs,
+                                                    thermal_chip_id,
+                                                ).await;
+                                            }
+                                        }
                                     },
                                     |pwm| {
-                                        plan_fan_pwm = Some(pwm);
-                                        Ok(())
+                                        if let Some(fan) = thermal_fan.as_ref() {
+                                            fan.set_speed(pwm);
+                                        }
                                     },
-                                );
-                                if plan_cut {
-                                    match thermal_pic_type {
-                                        PicType::NoPic => {
-                                            match dcentrald_hal::platform::amlogic::disable_psu() {
-                                                Ok(()) => {
-                                                    warn!("Thermal emergency: NoPic PSU disabled")
-                                                }
-                                                Err(e) => error!(error = %e, "Thermal emergency: failed to disable NoPic PSU"),
-                                            }
-                                        }
-                                        _ => {
-                                            // Disable all hash board voltages via the runtime voltage thread.
-                                            // Retry up to 3 times — I2C bus may be stuck on first attempt.
-                                            let mut all_disabled = false;
-                                            for retry in 0..3u8 {
-                                                let mut round_ok = true;
-                                                if let Some(ref tx) = thermal_voltage_tx {
-                                                    for &addr in &thermal_pic_addrs {
-                                                        let (reply_tx, reply_rx) =
-                                                            tokio::sync::oneshot::channel();
-                                                        if let Err(e) = tx.try_send(
-                                                            VoltageCommand::DisableVoltage {
-                                                                chain_id: None,
-                                                                chip_id: thermal_chip_id,
-                                                                pic_addr: addr,
-                                                                reply_tx: Some(reply_tx),
-                                                            },
-                                                        ) {
-                                                            match &e {
-                                                                VoltageTrySendError::Full(_) => warn!(addr = format_args!("0x{:02X}", addr), "voltage mailbox full, rejecting DisableVoltage (thermal emergency)"),
-                                                                VoltageTrySendError::Disconnected => error!(addr = format_args!("0x{:02X}", addr), "voltage worker thread dead — daemon shutdown imminent (thermal emergency)"),
-                                                                other => warn!(addr = format_args!("0x{:02X}", addr), error = %other, "voltage mailbox rejected DisableVoltage (thermal emergency)"),
-                                                            }
-                                                            round_ok = false;
-                                                            error!(addr = format_args!("0x{:02X}", addr), error = %e, "Thermal emergency: failed to queue voltage disable");
-                                                            continue;
-                                                        }
-                                                        match tokio::time::timeout(
-                                                            std::time::Duration::from_secs(2),
-                                                            reply_rx,
-                                                        )
-                                                        .await
-                                                        {
-                                                            Ok(Ok(Ok(
-                                                                VoltageCommandReply::Disabled {
-                                                                    ..
-                                                                },
-                                                            ))) => {}
-                                                            Ok(Ok(Ok(other))) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), reply = ?other, "Thermal emergency: unexpected voltage-disable reply");
-                                                            }
-                                                            Ok(Ok(Err(detail))) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), error = %detail, "Thermal emergency: voltage disable failed");
-                                                            }
-                                                            Ok(Err(_)) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), "Thermal emergency: voltage disable acknowledgement dropped");
-                                                            }
-                                                            Err(_) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), "Thermal emergency: voltage disable timed out");
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    // THERM-3 (fail-closed): with no runtime
-                                                    // voltage channel, no DisableVoltage can be
-                                                    // sent — this round did NOT power the boards
-                                                    // down, so it must not count as success.
-                                                    error!("Thermal emergency: runtime voltage channel unavailable — cannot disable hash boards (fail-closed)");
-                                                }
-                                                let round_ok = thermal_disable_round_ok(
-                                                    thermal_voltage_tx.is_some(),
-                                                    round_ok,
-                                                );
-                                                if round_ok {
-                                                    all_disabled = true;
-                                                    break;
-                                                }
-                                                if retry < 2 {
-                                                    tokio::time::sleep(
-                                                        std::time::Duration::from_millis(200),
-                                                    )
-                                                    .await;
-                                                    warn!(
-                                                        retry,
-                                                        "Thermal emergency: retrying voltage disable"
-                                                    );
-                                                }
-                                            }
-                                            if !all_disabled {
-                                                error!("Thermal emergency: one or more controllers may still be energized after retries");
-                                            }
-                                        }
-                                    }
-                                }
-                                // The direct cut attempt is complete. Consume watchdog-feed
-                                // authority and request the one typed closeout owner BEFORE
-                                // fan telemetry, alerts, or any filesystem operation. A
-                                // blocked lockout fsync must never keep this generation alive.
-                                let disposition =
-                                    request_typed_closeout_for_terminal_thermal_generation(
-                                        &thermal_emergency_latch,
-                                        &thermal_work_dispatch_admission,
-                                        thermal_wdt_feed_stop.as_ref(),
-                                        &thermal_lifecycle_shutdown,
-                                    );
-                                // Fan step after cut (home emergency cap from SafetyAction plan).
-                                if let (Some(fan), Some(pwm)) =
-                                    (thermal_fan.as_ref(), plan_fan_pwm)
-                                {
-                                    fan.set_speed(pwm);
-                                }
-                                // Fire webhook alert — non-blocking try_send so thermal loop is never stalled
-                                let _ = thermal_alert_tx.try_send(AlertEvent::ThermalSafety {
-                                    temp_c: max_board_temp,
-                                    chain_id: 0, // all chains affected
-                                });
-                                let (lockout_source, lockout_temp_c) =
-                                    if let Some((board_index, board_temp_c)) =
-                                        max_board_observation
-                                    {
-                                        match thermal_chain_ids.get(board_index).copied() {
-                                            Some(chain_id) => (
-                                                ThermalLockoutSource::BoardSensor { chain_id },
-                                                Some(board_temp_c),
-                                            ),
-                                            None => (
-                                                ThermalLockoutSource::Unknown,
-                                                Some(board_temp_c),
-                                            ),
-                                        }
-                                    } else if xadc_failed {
-                                        (ThermalLockoutSource::SensorBlind, None)
-                                    } else if die_temp.is_finite() {
-                                        (ThermalLockoutSource::SocDie, Some(die_temp))
-                                    } else {
-                                        (ThermalLockoutSource::Unknown, None)
-                                    };
-                                let lockout = TerminalThermalLockout {
-                                    observed_unix_s: current_unix_s(),
-                                    source: lockout_source,
-                                    trigger_temp_milli_c: lockout_temp_c
-                                        .and_then(temperature_milli_c),
-                                    dangerous_temp_c: thermal_dangerous_temp_c,
-                                    hysteresis_c: thermal_hysteresis_c,
-                                };
-                                match persist_terminal_thermal_generation_bounded(
-                                    &thermal_lockout_path,
-                                    lockout,
-                                )
-                                .await
-                                {
+                                    || {
+                                        // Fire webhook alert — non-blocking try_send so thermal loop is never stalled
+                                        let _ = thermal_alert_tx.try_send(AlertEvent::ThermalSafety {
+                                            temp_c: lockout_temp_c,
+                                            chain_id: 0, // all chains affected
+                                        });
+                                        let lockout = TerminalThermalLockout {
+                                            observed_unix_s: current_unix_s(),
+                                            source: lockout_source,
+                                            trigger_temp_milli_c: lockout_temp_c
+                                                .and_then(temperature_milli_c),
+                                            dangerous_temp_c: lockout_cutoff_c,
+                                            hysteresis_c: thermal_hysteresis_c,
+                                        };
+                                        (lockout, start_terminal_thermal_persistence(&thermal_lockout_path, lockout))
+                                    },
+                                ).await;
+                                let disposition = completed.disposition;
+                                let lockout = completed.lockout;
+                                drop(completed.persistence_worker);
+                                match completed.persistence_result {
                                     Ok(outcome) => info!(
                                         ?lockout,
                                         path = %thermal_lockout_path.display(),
@@ -13204,162 +15316,71 @@ impl Daemon {
                                 break;
                             }
                             ThermalAction::FanFailure => {
-                                mark_thermal_emergency_and_revoke_work_dispatch(
-                                    &thermal_emergency_latch,
-                                    &thermal_work_dispatch_admission,
-                                    thermal_home_pwm_for_revoke,
+                                let evidence = shutdown_evidence.unwrap_or(ThermalShutdownEvidence::FAN);
+                                let (lockout_source, lockout_cutoff_c) = evidence.lockout_policy(
+                                    thermal_dangerous_temp_c, thermal_hysteresis_c,
                                 );
-                                error!("FAN FAILURE DETECTED — fan RPM reads zero but PWM is set! Shutting down hash boards. Check: fan connector, fan power, fan blades obstructed.");
-                                if let Some(ref led) = thermal_led_tx {
-                                    let _ = led.try_send(LedCommand::SetPattern(LedPattern::FanFailure));
-                                }
-                                // P1-6: pure SafetyAction plan (cut-hash-before-noise) then execute.
-                                let safety = ThermalAction::FanFailure
-                                    .as_safety_action(cfg_fan_max_pwm)
-                                    .expect("FanFailure maps to SafetyAction");
-                                debug_assert!(dcentrald_common::power_precedes_fan_raise(
-                                    &safety.steps()
-                                ));
-                                let mut plan_cut = false;
-                                let mut plan_fan_pwm: Option<u8> = None;
-                                let _plan = dcentrald_common::apply_safety_action(
-                                    safety,
-                                    |_cut| {
-                                        plan_cut = true;
-                                        Ok::<(), ()>(())
+                                let completed = orchestrate_terminal_thermal_generation(
+                                    ThermalAction::FanFailure,
+                                    TerminalThermalGenerationContext {
+                                        latch: &thermal_emergency_latch,
+                                        admission: &thermal_work_dispatch_admission,
+                                        feed_stop: thermal_wdt_feed_stop.as_ref(),
+                                        lifecycle_shutdown: &thermal_lifecycle_shutdown,
+                                        home_pwm: thermal_home_pwm_for_revoke,
+                                        profile_max_pwm: cfg_fan_max_pwm,
+                                    },
+                                    || {
+                                        error!("FAN FAILURE DETECTED — commanded fan motion is stalled or required tach evidence was lost while hot. Shutting down hash boards.");
+                                        if let Some(ref led) = thermal_led_tx {
+                                            let _ = led.try_send(LedCommand::SetPattern(LedPattern::FanFailure));
+                                        }
+                                    },
+                                    async {
+                                        match thermal_pic_type {
+                                            PicType::NoPic => {
+                                                match dcentrald_hal::platform::amlogic::disable_psu() {
+                                                    Ok(()) => warn!("Fan failure: NoPic PSU disabled"),
+                                                    Err(e) => error!(error = %e, "Fan failure: failed to disable NoPic PSU"),
+                                                }
+                                            }
+                                            _ => {
+                                                attempt_terminal_fan_failure_pic_disable(
+                                                    thermal_voltage_tx.as_ref(),
+                                                    &thermal_pic_addrs,
+                                                    thermal_chip_id,
+                                                ).await;
+                                            }
+                                        }
                                     },
                                     |pwm| {
-                                        plan_fan_pwm = Some(pwm);
-                                        Ok(())
+                                        if let Some(fan) = thermal_fan.as_ref() {
+                                            fan.set_speed(pwm);
+                                        }
                                     },
-                                );
-                                if plan_cut {
-                                    match thermal_pic_type {
-                                        PicType::NoPic => {
-                                            match dcentrald_hal::platform::amlogic::disable_psu() {
-                                                Ok(()) => warn!("Fan failure: NoPic PSU disabled"),
-                                                Err(e) => error!(error = %e, "Fan failure: failed to disable NoPic PSU"),
-                                            }
-                                        }
-                                        _ => {
-                                            // Disable hash board voltages via the runtime voltage thread.
-                                            let mut all_disabled = false;
-                                            for retry in 0..3u8 {
-                                                let mut round_ok = true;
-                                                if let Some(ref tx) = thermal_voltage_tx {
-                                                    for &addr in &thermal_pic_addrs {
-                                                        let (reply_tx, reply_rx) =
-                                                            tokio::sync::oneshot::channel();
-                                                        if let Err(e) = tx.try_send(
-                                                            VoltageCommand::DisableVoltage {
-                                                                chain_id: None,
-                                                                chip_id: thermal_chip_id,
-                                                                pic_addr: addr,
-                                                                reply_tx: Some(reply_tx),
-                                                            },
-                                                        ) {
-                                                            match &e {
-                                                                VoltageTrySendError::Full(_) => warn!(addr = format_args!("0x{:02X}", addr), "voltage mailbox full, rejecting DisableVoltage (fan failure)"),
-                                                                VoltageTrySendError::Disconnected => error!(addr = format_args!("0x{:02X}", addr), "voltage worker thread dead — daemon shutdown imminent (fan failure)"),
-                                                                other => warn!(addr = format_args!("0x{:02X}", addr), error = %other, "voltage mailbox rejected DisableVoltage (fan failure)"),
-                                                            }
-                                                            round_ok = false;
-                                                            error!(addr = format_args!("0x{:02X}", addr), error = %e, "Fan failure: failed to queue voltage disable");
-                                                            continue;
-                                                        }
-                                                        match tokio::time::timeout(
-                                                            std::time::Duration::from_secs(2),
-                                                            reply_rx,
-                                                        )
-                                                        .await
-                                                        {
-                                                            Ok(Ok(Ok(
-                                                                VoltageCommandReply::Disabled {
-                                                                    ..
-                                                                },
-                                                            ))) => {}
-                                                            Ok(Ok(Ok(other))) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), reply = ?other, "Fan failure: unexpected voltage-disable reply");
-                                                            }
-                                                            Ok(Ok(Err(detail))) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), error = %detail, "Fan failure: voltage disable failed");
-                                                            }
-                                                            Ok(Err(_)) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), "Fan failure: voltage disable acknowledgement dropped");
-                                                            }
-                                                            Err(_) => {
-                                                                round_ok = false;
-                                                                error!(addr = format_args!("0x{:02X}", addr), "Fan failure: voltage disable timed out");
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    error!("Fan failure: runtime voltage channel unavailable — cannot disable hash boards (fail-closed)");
-                                                }
-                                                let round_ok = thermal_disable_round_ok(
-                                                    thermal_voltage_tx.is_some(),
-                                                    round_ok,
-                                                );
-                                                if round_ok {
-                                                    all_disabled = true;
-                                                    break;
-                                                }
-                                                if retry < 2 {
-                                                    tokio::time::sleep(
-                                                        std::time::Duration::from_millis(200),
-                                                    )
-                                                    .await;
-                                                    warn!(
-                                                        retry,
-                                                        "Fan failure: retrying voltage disable"
-                                                    );
-                                                }
-                                            }
-                                            if !all_disabled {
-                                                error!("Fan failure: one or more controllers may still be energized after retries");
-                                            }
-                                        }
-                                    }
-                                }
-                                // As in EmergencyShutdown, the bounded direct cut owns the
-                                // last feedable interval. Close feeding and request typed
-                                // closeout before any potentially blocking persistence.
-                                let disposition =
-                                    request_typed_closeout_for_terminal_thermal_generation(
-                                        &thermal_emergency_latch,
-                                        &thermal_work_dispatch_admission,
-                                        thermal_wdt_feed_stop.as_ref(),
-                                        &thermal_lifecycle_shutdown,
-                                    );
-                                if let (Some(fan), Some(pwm)) =
-                                    (thermal_fan.as_ref(), plan_fan_pwm)
-                                {
-                                    fan.set_speed(pwm);
-                                }
-                                // Fire webhook alert — non-blocking try_send
-                                let _ = thermal_alert_tx.try_send(AlertEvent::FanFailure {
-                                    rpm: fan_rpm,
-                                });
-                                let lockout_temp_c = max_board_observation
-                                    .map(|(_, temp_c)| temp_c)
-                                    .or_else(|| die_temp.is_finite().then_some(die_temp));
-                                let lockout = TerminalThermalLockout {
-                                    observed_unix_s: current_unix_s(),
-                                    source: ThermalLockoutSource::FanFailure,
-                                    trigger_temp_milli_c: lockout_temp_c
-                                        .and_then(temperature_milli_c),
-                                    dangerous_temp_c: thermal_dangerous_temp_c,
-                                    hysteresis_c: thermal_hysteresis_c,
-                                };
-                                match persist_terminal_thermal_generation_bounded(
-                                    &thermal_lockout_path,
-                                    lockout,
-                                )
-                                .await
-                                {
+                                    || {
+                                        // Fire webhook alert — non-blocking try_send
+                                        let alert = if tach_available {
+                                            AlertEvent::FanFailure { rpm: fan_rpm }
+                                        } else {
+                                            AlertEvent::ThermalSafety { temp_c: max_board_temp.or(measured_die_temp), chain_id: 0 }
+                                        };
+                                        let _ = thermal_alert_tx.try_send(alert);
+                                        let lockout = TerminalThermalLockout {
+                                            observed_unix_s: current_unix_s(),
+                                            source: lockout_source,
+                                            trigger_temp_milli_c: evidence.temp_c
+                                                .and_then(temperature_milli_c),
+                                            dangerous_temp_c: lockout_cutoff_c,
+                                            hysteresis_c: thermal_hysteresis_c,
+                                        };
+                                        (lockout, start_terminal_thermal_persistence(&thermal_lockout_path, lockout))
+                                    },
+                                ).await;
+                                let disposition = completed.disposition;
+                                let lockout = completed.lockout;
+                                drop(completed.persistence_worker);
+                                match completed.persistence_result {
                                     Ok(outcome) => info!(
                                         ?lockout,
                                         path = %thermal_lockout_path.display(),
@@ -13466,7 +15487,7 @@ impl Daemon {
         let publisher_profile = self.miner_profile;
         // PH-3 auto-recovery ladder inputs (default-OFF; captured into the task).
         let publisher_recovery_config = self.config.mining.recovery_ladder.clone();
-        let publisher_recovery_sleeping = curtailment_sleeping.clone();
+        let publisher_recovery_sleeping = curtailment_gate.clone();
         let publisher_recovery_state_path = crate::runtime_policy::persistence_path(
             std::path::Path::new("/data/dcentrald-recovery-ladder.json"),
             std::path::Path::new("/tmp/dcent/dcentrald-recovery-ladder.json"),
@@ -13637,8 +15658,7 @@ impl Daemon {
                         // and perform the gated side effect.
                         if let Some(ladder) = recovery_ladder.as_mut() {
                             use dcentrald_api_types::hashrate_recovery::{LadderOutcome, LadderTick};
-                            let curtailed_now = publisher_recovery_sleeping
-                                .load(std::sync::atomic::Ordering::Acquire);
+                            let curtailed_now = publisher_recovery_sleeping.work_inhibited();
                             if recovery_was_curtailed && !curtailed_now {
                                 recovery_last_wake_uptime = Some(uptime);
                             }
@@ -14003,7 +16023,39 @@ impl Daemon {
         info!("--- P0: Cooling Readiness Preflight ---");
         let spinup_pwm =
             clamp_fan_pwm(self.config.thermal.fan_max_pwm.max(20)).min(FAN_PWM_SAFETY_MAX);
-        let cooling_readiness = match FanController::open_discovered() {
+
+        // Round-5 lane L-O wave 3 (HYDRO-PLATFORM-DESIGN §4.1 site 4): the
+        // hydro readiness arm. On a three-key-admitted hydro unit the
+        // chassis-fan tach is NOT this unit's cooling-readiness proof: an
+        // external loop has no chassis-fan actuator (the radiator/dry-cooler
+        // fans are the LOOP's — `bitmain-fan-ctrl=false` in every held
+        // hydro factory conf), so demanding fan spinup/tach here would
+        // fail-closed a hydro unit for evidence it cannot produce. The
+        // unit's cooling proof is the hydro owner: its construction +
+        // first acquisition (permit gate state Armed or Latched with cause
+        // published) gates work through the water-permit dispatch join
+        // (fail-closed until the first GRANTED evaluation) and the
+        // supervisor's hydro rungs fail closed on an absent feed. The P0
+        // arm here therefore logs and proceeds; nothing downstream may
+        // treat a hydro unit as fan-proven.
+        let hydro_p0_plan = crate::thermal_hydro::plan_hydro_owner(
+            dcentrald_common::BoardDesc::lookup(identity.board_target().trim())
+                .and_then(|desc| desc.cooling_medium),
+            identity.board_target().trim(),
+            crate::thermal_hydro::scan_wire_identity(identity.board_target().trim()).as_deref(),
+            &self.config.thermal.hydro,
+        );
+        let cooling_readiness = if hydro_p0_plan.is_admitted() {
+            info!(
+                board_target = identity.board_target(),
+                "P0 cooling readiness: HYDRO unit — chassis-fan tach not demanded (external                  loop; the miner never owns the radiator fans); work is gated on the hydro                  owner's water permit instead (fail-closed until granted)"
+            );
+            CoolingReadiness::Ready {
+                commanded_pwm: spinup_pwm,
+                tach_rpm_by_physical_fan: Vec::new(),
+            }
+        } else {
+            match FanController::open_discovered() {
             Ok((discovery, fan)) => {
                 fan.set_speed(spinup_pwm);
                 let mut tach_rpm_by_physical_fan: Vec<Option<u32>> =
@@ -14041,9 +16093,10 @@ impl Daemon {
                 }
                 readiness
             }
-            Err(error) => CoolingReadiness::Unavailable {
-                reason: error.to_string(),
-            },
+                Err(error) => CoolingReadiness::Unavailable {
+                    reason: error.to_string(),
+                },
+            }
         };
 
         if let CoolingReadiness::Unavailable { reason } = &cooling_readiness {
@@ -14094,8 +16147,8 @@ impl Daemon {
         }
 
         let mode_desc = match self.config.mode.active.as_str() {
-            "home" => "Home (low-power heat reuse with bitcoin mining as a bonus)",
-            "hacker" => "Hacker (raw register access, overclock, full control)",
+            "home" => "Heating (low-power heat reuse with bitcoin mining as a bonus)",
+            "hacker" => "Advanced (raw register access, overclock, full control)",
             _ => "Standard (balanced mining with auto-tuning)",
         };
 
@@ -14181,13 +16234,28 @@ impl Daemon {
         }
 
         if let Some(lockout) = persisted_thermal_lockout {
+            let fan_ready = if lockout.source == ThermalLockoutSource::FanFailure {
+                use dcentrald_thermal::supervisor::{supervisor_default_enabled, SupervisorPlatform};
+
+                let platform = SupervisorPlatform::from_board_target(identity.board_target());
+                let supervisor = &self.config.thermal.supervisor;
+                let minimum_fans = if supervisor.enabled && supervisor_default_enabled(platform) {
+                    supervisor.min_fans
+                } else {
+                    1
+                };
+                let (tach_available, rpms) = read_fan_tach_evidence(self.fan.as_deref());
+                fan_recovery_proven(tach_available, &rpms, minimum_fans)
+            } else {
+                false
+            };
             let release = evaluate_thermal_lockout_release(
                 lockout,
                 current_unix_s(),
                 &startup_xadc_samples,
                 self.config.thermal.dangerous_temp_c,
                 self.config.thermal.hysteresis_c,
-                matches!(&cooling_readiness, CoolingReadiness::Ready { .. }),
+                fan_ready,
                 self.experimental_thermal_board_proxy_release,
             );
             if !release.may_remove_lockout() {
@@ -15347,7 +17415,7 @@ impl Daemon {
             // The 2026-03-12 bug (UART breaks after disable+re-enable) only occurs AFTER
             // UART traffic has flowed. On cold boot, there's been no traffic, so
             // disable→re-enable is safe and matches bosminer exactly.
-            // FIX (swarm review #3, 2026-03-26): Do NOT unbind kernel I2C driver.
+            // FIX (engineering review, 2026-03-26): Do NOT unbind kernel I2C driver.
             // The heartbeat thread needs /dev/i2c-0 for kernel I2C (matching BraiinsOS).
             // Devmem cold_boot_init bypasses the kernel anyway — unbinding is unnecessary
             // and kills /dev/i2c-0, forcing heartbeats to fall back to broken devmem path.
@@ -15830,6 +17898,29 @@ impl Daemon {
                                 pic_ok = true;
                             }
                             Err(e) => {
+                                if i2c_svc.terminal_safe_off_is_latched() {
+                                    let peers = initialized_pic_addrs.snapshot(
+                                        "phase 5.3 pass 1 terminal safe-off peer cut",
+                                    );
+                                    let fw = i2c_fw_for(self.pic_firmware);
+                                    for &peer in &peers {
+                                        if let Err(cut_err) =
+                                            write_pic16_shutdown_cut(&i2c_svc, peer, fw)
+                                        {
+                                            warn!(
+                                                peer,
+                                                error = %cut_err,
+                                                "S9 peer DISABLE unresolved after cold-boot terminal safe-off latch",
+                                            );
+                                        }
+                                    }
+                                    anyhow::bail!(
+                                        "PIC16 terminal safe-off latched during cold_boot_init (pass 1) on chain {} (0x{:02X}): {e}; cut {} initialized peer(s) and aborting startup",
+                                        self.chain_id_for_board(idx)?,
+                                        pic_addr,
+                                        peers.len(),
+                                    );
+                                }
                                 warn!(
                                     chain_id = self.chain_id_for_board(idx)?,
                                     i2c_addr = format_args!("0x{:02X}", pic_addr),
@@ -15978,6 +18069,29 @@ impl Daemon {
                                         pic_ok = true;
                                     }
                                     Err(e) => {
+                                        if i2c_svc.terminal_safe_off_is_latched() {
+                                            let peers = initialized_pic_addrs.snapshot(
+                                                "phase 5.3 retry terminal safe-off peer cut",
+                                            );
+                                            let fw = i2c_fw_for(self.pic_firmware);
+                                            for &peer in &peers {
+                                                if let Err(cut_err) =
+                                                    write_pic16_shutdown_cut(&i2c_svc, peer, fw)
+                                                {
+                                                    warn!(
+                                                        peer,
+                                                        error = %cut_err,
+                                                        "S9 peer DISABLE unresolved after cold-boot retry terminal safe-off latch",
+                                                    );
+                                                }
+                                            }
+                                            anyhow::bail!(
+                                                "PIC16 terminal safe-off latched during cold_boot_init (retry {retry_round}/3) on chain {} (0x{:02X}): {e}; cut {} initialized peer(s) and aborting startup",
+                                                self.chain_id_for_board(idx)?,
+                                                pic_addr,
+                                                peers.len(),
+                                            );
+                                        }
                                         if retry_round == 3 {
                                             error!(
                                                 chain_id = self.chain_id_for_board(idx)?,
@@ -17652,61 +19766,58 @@ impl Daemon {
             );
             let mut first_started_at: Option<Instant> = None;
             let mut last_completed_at: Option<Instant> = None;
+            let mut unconfirmed = false;
             for (chain_id, pic_addr) in endpoints {
-                if let Some(service) = census_cutoff_service.as_ref() {
-                    anyhow::ensure!(cutoff_chip_id == 0x1387,
-                        "direct census cutoff is scoped to the admitted S9 PIC owner");
-                    let service = service.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?.clone();
-                    let remaining = cutoff_budget_view.remaining_at(TeardownStage::CutoffComplete, Instant::now())?;
-                    let (started, completed) = tokio::time::timeout(remaining,
-                        tokio::task::spawn_blocking(move || -> Result<(Instant, Instant)> {
-                            let started = Instant::now();
-                            service.disable_voltage(pic_addr, census_cutoff_firmware)?;
-                            Ok((started, Instant::now()))
+                let cut: Result<VoltageCommandReply> = async {
+                    if let Some(service) = census_cutoff_service.as_ref() {
+                        anyhow::ensure!(cutoff_chip_id == 0x1387,
+                            "direct census cutoff is scoped to the admitted S9 PIC owner");
+                        let service = service.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?.clone();
+                        let remaining = cutoff_budget_view.remaining_at(TeardownStage::CutoffComplete, Instant::now())?;
+                        return tokio::time::timeout(remaining, tokio::task::spawn_blocking(move || {
+                            write_pic16_shutdown_cut(&service, pic_addr, census_cutoff_firmware)
                         })).await.context("census first cutoff timed out")?
-                        .context("census first cutoff owner failed")??;
-                    first_started_at = Some(first_started_at.map_or(started, |old| old.min(started)));
-                    last_completed_at = Some(last_completed_at.map_or(completed, |old| old.max(completed)));
-                    continue;
-                }
-                let tx = cutoff_mailbox.as_ref().context(
-                    "standard first-stage voltage cutoff requires the runtime voltage mailbox",
-                )?;
-                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                tx.try_send(VoltageCommand::DisableVoltage {
-                    chain_id: Some(chain_id),
-                    chip_id: cutoff_chip_id,
-                    pic_addr,
-                    reply_tx: Some(reply_tx),
-                })
-                .with_context(|| {
-                    format!(
-                        "standard first-stage voltage cutoff could not queue chain {chain_id}"
-                    )
-                })?;
-                let remaining = cutoff_budget_view
-                    .remaining_at(TeardownStage::CutoffComplete, Instant::now())?;
-                let reply = tokio::time::timeout(remaining, reply_rx)
-                    .await
+                            .context("census first cutoff owner failed")?;
+                    }
+                    let tx = cutoff_mailbox.as_ref().context(
+                        "standard first-stage voltage cutoff requires the runtime voltage mailbox",
+                    )?;
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    tx.try_send(VoltageCommand::DisableVoltage {
+                        chain_id: Some(chain_id),
+                        chip_id: cutoff_chip_id,
+                        pic_addr,
+                        reply_tx: Some(reply_tx),
+                    })
                     .with_context(|| {
                         format!(
-                            "standard first-stage voltage cutoff timed out on chain {chain_id}"
+                            "standard first-stage voltage cutoff could not queue chain {chain_id}"
                         )
-                    })?
-                    .with_context(|| {
-                        format!(
-                            "standard first-stage voltage cutoff worker dropped chain {chain_id} reply"
-                        )
-                    })?
-                    .map_err(anyhow::Error::msg)?;
-                let VoltageCommandReply::Disabled {
-                    operation_started_at,
-                    operation_completed_at,
-                } = reply
-                else {
-                    anyhow::bail!(
-                        "standard first-stage voltage cutoff received an unexpected reply on chain {chain_id}"
-                    );
+                    })?;
+                    let remaining = cutoff_budget_view
+                        .remaining_at(TeardownStage::CutoffComplete, Instant::now())?;
+                    let reply = tokio::time::timeout(remaining, reply_rx)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "standard first-stage voltage cutoff timed out on chain {chain_id}"
+                            )
+                        })?
+                        .with_context(|| {
+                            format!(
+                                "standard first-stage voltage cutoff worker dropped chain {chain_id} reply"
+                            )
+                        })?
+                        .map_err(anyhow::Error::msg)?;
+                    Ok(reply)
+                }.await;
+                let (operation_started_at, operation_completed_at) = match cut.and_then(confirmed_shutdown_cut) {
+                    Ok(times) => times,
+                    Err(error) => {
+                        warn!(chain_id, %error, "First-stage voltage cut unconfirmed");
+                        unconfirmed = true;
+                        continue;
+                    }
                 };
                 first_started_at = Some(
                     first_started_at
@@ -17718,6 +19829,7 @@ impl Daemon {
                     }),
                 );
             }
+            anyhow::ensure!(!unconfirmed, "one or more first-stage rail cuts remain unconfirmed");
             StandardTeardownProgress::after_checked_cut(
                 cutoff_budget_view,
                 first_started_at.context("standard cutoff did not observe an operation start")?,
@@ -17948,7 +20060,7 @@ impl Daemon {
         // completed every software disable command. This is command-delivery
         // evidence, not measured rail-off evidence. Every Step-5a/5b failure
         // branch sets this true so the final log distinguishes a completed write
-        // from exclusive reliance on the ~5-64 s PIC/dsPIC watchdog.
+        // from reliance on an unmeasured controller watchdog cutoff.
         let mut software_disable_failed = self.preflight_hardware_state_unknown
             || mining_quiescence_failed
             || api_mutation_barrier_failed
@@ -18040,6 +20152,10 @@ impl Daemon {
                             chain_id,
                             "Chain {} voltage-disable command completed (physical rail-off is not independently measured)", chain_id,
                         );
+                    }
+                    Ok(Ok(Ok(VoltageCommandReply::Pic16DisableWritten { .. }))) => {
+                        software_disable_failed = true;
+                        warn!(chain_id, "PIC16 DISABLE write completed. Keeping safety cooling and watchdog custody");
                     }
                     Ok(Ok(Ok(other))) => {
                         warn!(
@@ -18157,8 +20273,8 @@ impl Daemon {
                             }
                         }
                         _ => {
+                            i2c_svc.latch_terminal_safe_off();
                             let async_i2c = i2c_svc.async_handle();
-                            let _ = async_i2c.heartbeat(pic_addr, shutdown_i2c_fw).await;
                             if let Err(e) =
                                 async_i2c.disable_voltage(pic_addr, shutdown_i2c_fw).await
                             {
@@ -18166,14 +20282,15 @@ impl Daemon {
                                     chain_id,
                                     pic_addr = format_args!("0x{:02X}", pic_addr),
                                     error = %e,
-                                    "Failed to disable voltage on chain {} — PIC heartbeat will expire in ~5s (stock) / ~10s (BraiinsOS); the intended controller cutoff and physical rail state are unmeasured",
+                                    "Failed to disable voltage on chain {}. PIC watchdog cutoff time and physical rail state are unmeasured",
                                     chain_id,
                                 );
                                 software_disable_failed = true;
                             } else {
-                                info!(
+                                software_disable_failed = true;
+                                warn!(
                                     chain_id,
-                                    "Chain {} voltage-disable command completed (physical rail-off is not independently measured)",
+                                    "Chain {} PIC16 DISABLE write completed. Physical rail-off remains unconfirmed",
                                     chain_id,
                                 );
                             }
@@ -18183,7 +20300,7 @@ impl Daemon {
                     error!(
                         chain_id,
                         pic_addr = format_args!("0x{:02X}", pic_addr),
-                        "I2C service missing during shutdown — PIC watchdog remains armed with an expected ~64s expiry; physical rail state is unmeasured",
+                        "I2C service missing during shutdown. PIC watchdog cutoff time and physical rail state are unmeasured",
                     );
                     software_disable_failed = true;
                     // Continue shutdown — PIC watchdog provides hardware safety net
@@ -18241,8 +20358,11 @@ impl Daemon {
         // Chips were just mining and are still hot. Run at max configured speed
         // (not hardcoded 50%) to evacuate residual heat safely.
         if let Some(fan) = self.fan.clone() {
-            let cooldown_pwm =
-                clamp_fan_pwm(self.config.thermal.fan_max_pwm.max(FAN_PWM_SAFETY_MAX));
+            let cooldown_pwm = if software_disable_failed {
+                dcentrald_common::FanCommand::emergency_cap(self.config.thermal.fan_max_pwm).effective_pwm()
+            } else {
+                clamp_fan_pwm(self.config.thermal.fan_max_pwm.max(FAN_PWM_SAFETY_MAX))
+            };
             let fan_timeout =
                 remaining_standard_cleanup(&teardown_budget_view, Duration::from_secs(2));
             match tokio::time::timeout(
@@ -18275,8 +20395,10 @@ impl Daemon {
         info!("Step 8: Cooling down for 5 seconds before reducing fan speed...");
         sleep_within_standard_cleanup(&teardown_budget_view, Duration::from_secs(5)).await;
 
-        // Step 9: Command fans back to the home idle minimum.
-        if let Some(fan) = self.fan.clone() {
+        // Step 9: Only release cooling to idle after a confirmed cut.
+        if software_disable_failed {
+            warn!("Step 9: Cut unconfirmed. Retaining capped safety cooling");
+        } else if let Some(fan) = self.fan.clone() {
             let fan_timeout =
                 remaining_standard_cleanup(&teardown_budget_view, Duration::from_secs(2));
             match tokio::time::timeout(
@@ -18471,15 +20593,13 @@ impl Daemon {
         info!("=== SHUTDOWN COMPLETE ===");
         // prod-readiness hunt #1: only attest "Safe to unplug or restart" when
         // SOFTWARE completed every disable command. If any disable branch failed
-        // (or the I2C service was missing), only the armed ~5-64 s PIC/dsPIC
-        // watchdog remains as cutoff intent — do NOT prompt a warm restart.
+        // (or the I2C service was missing), watchdog custody alone supplies
+        // no power-down proof or warm-restart admission.
         if software_disable_failed {
             warn!(
-                "Shutdown finished but one or more chains were NOT confirmed \
-                 de-energized by software — the PIC/dsPIC hardware watchdog (~5-64 s) \
-                 remains the independent safety path, but its controller action and the \
-                 physical rail state are unmeasured. Do NOT warm-restart until power is \
-                 confirmed off (wait out the watchdog or AC-cycle)."
+                "Shutdown finished with unconfirmed rail power-down. Controller watchdog \
+                 cutoff time and physical rail state are unmeasured. Warm restart requires \
+                 independent confirmation of power-down."
             );
         } else if magic_close_write_completed {
             info!(
@@ -18577,7 +20697,7 @@ impl Daemon {
 /// gRPC runtime snapshot. Pool passwords are intentionally dropped — the read
 /// RPC never carries them. `mining_state` is derived honestly from observed
 /// hashrate + pool connection state.
-fn build_grpc_runtime_snapshot(
+pub(crate) fn build_grpc_runtime_snapshot(
     state: &dcentrald_api::MinerState,
     platform_marker: &str,
     chip_family: &str,
@@ -18655,7 +20775,7 @@ fn build_grpc_runtime_snapshot(
 
 /// Map the configured `TunerMode` discriminant into the gRPC tuner snapshot.
 /// Config is restart-static, so this is captured once at install time.
-fn grpc_tuner_snapshot_from_config(
+pub(crate) fn grpc_tuner_snapshot_from_config(
     mode: &crate::autotune::TunerMode,
 ) -> dcentrald_api_grpc::GrpcTunerSnapshot {
     use crate::autotune::TunerMode;
@@ -18998,12 +21118,23 @@ mod runtime_hardware_guard_tests {
 
     #[test]
     fn runtime_target_refuses_unknown_or_missing_engine() {
-        for target in ["", "unknown", "am2", "am1-s11", "am2-t19-unknown", "am3-s19kpro"] {
+        for target in ["", "unknown", "am2", "am1-s11", "am2-t19-unknown"] {
             assert!(runtime_hardware_refusal_for_target(target).is_some(), "{target}");
         }
         for target in ["am1-s9", "am2-s17p", "am2-s19j", "am2-s19pro", "am2-s19", "am2-s19a", "am2-s19plus", "am2-t19", "am3-s19xp", "am3-s21"] {
             assert_eq!(runtime_hardware_refusal_for_target(target), None, "{target}");
         }
+        //  registry hook: `am3-s19kpro` native engine is wired in ;
+        // once  promotes `BoardDesc::am3_s19kpro_nopic()` from ManagementOnly
+        // to Beta + SerialWork in `board_desc.rs`, this automatically asserts None.
+        let s19kpro = dcentrald_common::BoardDesc::lookup("am3-s19kpro")
+            .expect("am3-s19kpro BoardDesc must be registered");
+        let s19kpro_admitted = s19kpro.release_channel.is_publishable()
+            && s19kpro.work_engine != dcentrald_common::WorkEngineKind::ManagementOnly;
+        assert_eq!(
+            runtime_hardware_refusal_for_target("am3-s19kpro").is_none(),
+            s19kpro_admitted
+        );
     }
 
     #[test]
@@ -19760,6 +21891,8 @@ mod sw02_perf004_wiring_tests {
             current_fan_pwm: 30,
             hydro_inlet_c: None,
             hydro_outlet_c: None,
+            hydro_observed_at: None,
+            hydro_owner_flow: None,
             tick_elapsed_secs: 5,
         };
         let actions = sup.tick(&tick);
@@ -19878,6 +22011,8 @@ mod sw02_perf004_wiring_tests {
             current_fan_pwm: 30,
             hydro_inlet_c: None,
             hydro_outlet_c: None,
+            hydro_observed_at: None,
+            hydro_owner_flow: None,
             tick_elapsed_secs: 1,
         };
         let actions = sup.tick(&tick);
@@ -19908,6 +22043,12 @@ mod sw02_perf004_wiring_tests {
         assert_eq!(effective_sleep_fan_pwm(100, 100), FAN_PWM_SAFETY_MAX);
         // A sleep request below both caps passes through unchanged.
         assert_eq!(effective_sleep_fan_pwm(10, 30), 10);
+        // Pending and waking boards can still be powered. A shared fan command
+        // must preserve the higher channel even for Advanced profiles above 30.
+        assert_eq!(pending_curtailment_fan_pwm(25, (60, 20), 100), 60);
+        assert_eq!(pending_curtailment_fan_pwm(25, (20, 60), 100), 60);
+        assert_eq!(pending_curtailment_fan_pwm(25, (20, 60), 30), 30);
+        assert_eq!(pending_curtailment_fan_pwm(75, (20, 60), 100), 75);
     }
 
     #[test]
@@ -20099,9 +22240,12 @@ mod sw02_perf004_wiring_tests {
             ("EmergencyShutdown", &source[emergency_start..fan_start]),
             ("FanFailure", &source[fan_start..restart_start]),
         ] {
+            // The shared function now owns cut -> typed handoff -> fan ->
+            // bounded persistence. The executable composition test checks that
+            // ordering; this Source guard retains the branch-exit/cooldown scope.
             let handoff = arm
-                .rfind("request_typed_closeout_for_terminal_thermal_generation")
-                .unwrap_or_else(|| panic!("{name} must transfer directly to typed shutdown"));
+                .rfind("orchestrate_terminal_thermal_generation(")
+                .unwrap_or_else(|| panic!("{name} must use shared terminal orchestration"));
             let post_handoff = &arm[handoff..];
             assert!(
                 post_handoff.contains("break;"),
@@ -20280,6 +22424,28 @@ mod sw02_perf004_wiring_tests {
             "must not double-escalate when already in EmergencyShutdown"
         );
     }
+
+    include!("../tests/thermal_sensing_cadence.rs");
+
+    #[test]
+    fn thermal_blindness_deadline_is_independent_of_pid_cadence_and_missed_ticks() {
+        let origin = Instant::now();
+        for period in [0.5, 1.5, 5.0, 60.0] {
+            let interval = Duration::from_secs_f64(period).min(MAX_THERMAL_SENSING_INTERVAL);
+            let mut visibility = ThermalVisibility::default();
+            assert!(!visibility.expired(origin, false));
+            let mut elapsed = interval;
+            while elapsed < THERMAL_VISIBILITY_GRACE {
+                assert!(!visibility.expired(origin + elapsed, false));
+                elapsed += interval;
+            }
+            assert!(elapsed < THERMAL_VISIBILITY_GRACE + MAX_THERMAL_SENSING_INTERVAL);
+            assert!(visibility.expired(origin + elapsed, false));
+            assert!(!visibility.expired(origin + elapsed, true));
+            assert!(!visibility.expired(origin + elapsed + interval, false));
+            assert!(visibility.expired(origin + elapsed + interval + Duration::from_secs(61), false));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -20442,3 +22608,390 @@ mod pic_backoff_tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod pool_task_closeout_tests {
+    include!("../tests/support/pool_task_closeout.rs");
+}
+
+#[cfg(test)]
+mod terminal_thermal_cut_tests {
+    include!("../tests/support/terminal_thermal_cut.rs");
+}
+
+#[cfg(test)]
+mod thermal_curtailment_priority_tests {
+    include!("../tests/support/thermal_curtailment_priority.rs");
+    include!("../tests/sleep_cut_supervision.rs");
+}
+
+#[cfg(test)]
+mod non_xadc_sleep_priority_tests {
+    include!("../tests/support/non_xadc_sleep_priority.rs");
+}
+
+#[cfg(test)]
+#[path = "atm_real_entry_observer_cases.rs"]
+mod atm_real_entry_observer_cases;
+
+#[cfg(test)]
+#[path = "atm_outbox_adversarial_regression_cases.rs"]
+mod atm_outbox_adversarial_regressions;
+
+#[cfg(test)]
+#[path = "thermal_chain_slot_identity_regression_cases.rs"]
+mod thermal_chain_slot_identity_regression_cases;
+
+/// T1/W4 follow-up 1 (2026-11-01): the REAL die-temp feed consumed at the
+/// `supervisor_board_sensors()` call site. Pins (a) that a fresh, published
+/// HAL die-temp store entry flows into `BoardSensors.chip_temps_c` on the
+/// mining chains that have one, (b) that absent/stale/cleared feeds keep the
+/// historical empty vector (the supervisor's gated estimator stays the only
+/// chip-tier input in that case), and (c) both paths end-to-end through a
+/// real `ThermalSupervisor` tick: measured chip temps arm the chip tier with
+/// the estimator OFF, and the estimator alone arms it when the feed is
+/// absent (THERMAL_FIX_NOTES T1 contract, now with a real feed beside it).
+#[cfg(test)]
+mod chip_temp_supervisor_feed_tests {
+    use super::*;
+    use dcentrald_common::AsicProtocolIdentity;
+
+    /// Unique-per-test chain id so parallel tests cannot see each other's
+    /// store entries; always cleared on the way out.
+    struct StoreEntry(u8);
+    impl StoreEntry {
+        fn new(chain_id: u8, temps: Vec<Option<f32>>) -> Self {
+            let spec = dcentrald_hal::bm13xx_die_temp::die_temp_spec(
+                AsicProtocolIdentity::Bm1362,
+            )
+            .expect("BM1362 die-temp spec is evidence-pinned");
+            let usable = temps.iter().filter(|t| t.is_some()).count();
+            dcentrald_hal::bm13xx_die_temp::publish_chain_die_temps(
+                chain_id,
+                spec,
+                temps,
+                usable,
+                "chip_temp_supervisor_feed_tests",
+            );
+            Self(chain_id)
+        }
+    }
+    impl Drop for StoreEntry {
+        fn drop(&mut self) {
+            dcentrald_hal::bm13xx_die_temp::clear_chain_die_temps(self.0);
+        }
+    }
+
+    #[test]
+    fn supervisor_board_sensors_consumes_a_fresh_published_die_temp_feed() {
+        let topology = RuntimeThermalChainTopology::from_metadata([(0x71, true), (0x72, false), (0x73, true)]);
+        let _store = StoreEntry::new(0x71, vec![Some(48.5), None, Some(52.0)]);
+        let boards = topology.supervisor_board_sensors(&[None, None, Some(60.0)], Some(45.0));
+        assert_eq!(boards.len(), 2, "only mining chains get sensor bundles");
+        let fed = &boards[0];
+        assert_eq!(fed.chain_id, 0x71);
+        // Measured values only, chip order, absent stays absent.
+        assert_eq!(fed.chip_temps_c, vec![48.5, 52.0]);
+        // The PCB channel keeps its own honest semantics (raw slot 0 has no
+        // fresh sample → the die-temp fallback applies there).
+        assert_eq!(fed.pcb_temps_c, vec![45.0]);
+        let unfed = &boards[1];
+        assert_eq!(unfed.chain_id, 0x73);
+        assert!(
+            unfed.chip_temps_c.is_empty(),
+            "a chain with no published feed keeps the historical empty vector"
+        );
+        assert_eq!(unfed.pcb_temps_c, vec![60.0]);
+    }
+
+    #[test]
+    fn supervisor_board_sensors_ignores_stale_and_cleared_feeds() {
+        let topology = RuntimeThermalChainTopology::from_metadata([(0x81, true)]);
+        // Stale beyond the supervisor freshness window: absent.
+        {
+            let _store = StoreEntry::new(0x81, vec![Some(50.0)]);
+            let boards = topology.supervisor_board_sensors(&[Some(61.0)], Some(45.0));
+            assert_eq!(boards[0].chip_temps_c, vec![50.0]);
+            // A zero-max-age read inside supervisor_board_sensors' own
+            // staleness gate is exercised by the HAL store test; here we pin
+            // the cleared case end-to-end through the call site.
+        }
+        // After Drop cleared the entry: the feed reads absent again.
+        let boards = topology.supervisor_board_sensors(&[Some(61.0)], Some(45.0));
+        assert!(
+            boards[0].chip_temps_c.is_empty(),
+            "cleared store entry must read as no feed"
+        );
+    }
+
+    #[test]
+    fn thermal_supervisor_ignores_an_expired_hot_chip_in_a_current_sweep() {
+        use dcentrald_hal::bm13xx_die_temp::{die_temp_spec, publish_chain_die_temp_readings};
+        use dcentrald_thermal::supervisor::{SupervisorAction, ThermalReason, ThermalSupervisor,
+            ThermalSupervisorConfig, ThermalTick};
+
+        let chain_id = 0xA5;
+        let _store = StoreEntry(chain_id);
+        let topology = RuntimeThermalChainTopology::from_metadata([(chain_id, true)]);
+        let spec = die_temp_spec(AsicProtocolIdentity::Bm1362).unwrap();
+        let now = std::time::Instant::now();
+        publish_chain_die_temp_readings(
+            chain_id,
+            spec,
+            &[Some((95.0, now - Duration::from_secs(61))), Some((55.0, now))],
+            Duration::from_secs(75),
+            "chip_temp_supervisor_feed_tests",
+        );
+
+        let boards = topology.supervisor_board_sensors(&[Some(55.0)], None);
+        assert_eq!(boards[0].chip_temps_c, vec![55.0]);
+        let mut supervisor = ThermalSupervisor::new(ThermalSupervisorConfig {
+            enabled: true,
+            atm_startup_grace_secs: 0,
+            atm_post_ramp_grace_secs: 0,
+            ..ThermalSupervisorConfig::default()
+        });
+        let actions = supervisor.tick(&ThermalTick {
+            board_sensors: boards,
+            fan_tach_rpms: vec![1500],
+            current_fan_pwm: 30,
+            hydro_inlet_c: None,
+            hydro_outlet_c: None,
+            hydro_observed_at: None,
+            hydro_owner_flow: None,
+            tick_elapsed_secs: 5,
+        });
+        assert!(!actions.iter().any(|action| matches!(
+            action, SupervisorAction::RequestFansMax { reason: ThermalReason::ChipHot }
+        )));
+    }
+
+    #[test]
+    fn measured_feed_arms_chip_hot_with_estimator_off_and_estimator_arms_alone_when_feed_absent() {
+        use dcentrald_thermal::supervisor::{
+            SupervisorAction, ThermalReason, ThermalSupervisor, ThermalSupervisorConfig,
+            ThermalTick,
+        };
+        let topology = RuntimeThermalChainTopology::from_metadata([(0x91, true)]);
+        // (a) REAL feed present (95 C measured chip), estimator OFF: the
+        // measured value itself arms the chip-hot tier.
+        let boards = {
+            let _store = StoreEntry::new(0x91, vec![Some(95.0)]);
+            topology.supervisor_board_sensors(&[Some(60.0)], Some(45.0))
+        };
+        assert_eq!(boards[0].chip_temps_c, vec![95.0]);
+        let mut sup = ThermalSupervisor::new(ThermalSupervisorConfig {
+            enabled: true,
+            atm_startup_grace_secs: 0,
+            atm_post_ramp_grace_secs: 0,
+            ..ThermalSupervisorConfig::default()
+        });
+        let actions = sup.tick(&ThermalTick {
+            board_sensors: boards,
+            fan_tach_rpms: vec![1500],
+            current_fan_pwm: 30,
+            hydro_inlet_c: None,
+            hydro_outlet_c: None,
+            hydro_observed_at: None,
+            hydro_owner_flow: None,
+            tick_elapsed_secs: 5,
+        });
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestFansMax {
+                    reason: ThermalReason::ChipHot
+                }
+            )),
+            "a measured 95 C chip reading must arm the chip tier with the estimator off: {actions:?}"
+        );
+
+        // (b) Feed ABSENT (the pre-2026-11-01 production shape), estimator
+        // ON (+30): the supervisor's own estimate arms the chip tier — the
+        // fallback is untouched by the new wiring.
+        let boards = topology.supervisor_board_sensors(&[Some(64.0)], Some(45.0));
+        assert!(boards[0].chip_temps_c.is_empty());
+        let mut sup = ThermalSupervisor::new(ThermalSupervisorConfig {
+            enabled: true,
+            chip_temp_offset_estimate_c: 30.0,
+            atm_startup_grace_secs: 0,
+            atm_post_ramp_grace_secs: 0,
+            ..ThermalSupervisorConfig::default()
+        });
+        let actions = sup.tick(&ThermalTick {
+            board_sensors: boards,
+            fan_tach_rpms: vec![1500],
+            current_fan_pwm: 30,
+            hydro_inlet_c: None,
+            hydro_outlet_c: None,
+            hydro_observed_at: None,
+            hydro_owner_flow: None,
+            tick_elapsed_secs: 5,
+        });
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestFansMax {
+                    reason: ThermalReason::ChipHot
+                }
+            )),
+            "estimator fallback must still arm the chip tier when the real feed is absent: {actions:?}"
+        );
+
+        // (c) Feed absent AND estimator off: the chip tier stays silent (the
+        // honest T1 defect shape — no data, no chip-tier verdict).
+        let boards = topology.supervisor_board_sensors(&[Some(64.0)], Some(45.0));
+        let mut sup = ThermalSupervisor::new(ThermalSupervisorConfig {
+            enabled: true,
+            atm_startup_grace_secs: 0,
+            atm_post_ramp_grace_secs: 0,
+            ..ThermalSupervisorConfig::default()
+        });
+        let actions = sup.tick(&ThermalTick {
+            board_sensors: boards,
+            fan_tach_rpms: vec![1500],
+            current_fan_pwm: 30,
+            hydro_inlet_c: None,
+            hydro_outlet_c: None,
+            hydro_observed_at: None,
+            hydro_owner_flow: None,
+            tick_elapsed_secs: 5,
+        });
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestFansMax {
+                    reason: ThermalReason::ChipHot
+                }
+            )),
+            "no feed + no estimator must stay chip-tier silent: {actions:?}"
+        );
+    }
+}
+
+/// Hydro feed honesty (2026-11-01, ROUND2 truth-row-18 residual): the
+/// production thermal tick's hydro fields are `None` because NO daemon hydro
+/// sensor lane exists — the only hydro machinery is the owner-side
+/// `LiquidCooling` monitor (dcentrald-thermal `liquid.rs`), a pure policy
+/// library the daemon never instantiates (it is fed measured `LiquidSnapshot`s
+/// by a hardware-owner integration that has no daemon construction site
+/// today). Pins (a) that the construction site keeps the reason recorded
+/// beside the `None`s (measured-only policy — the residual cannot silently
+/// become a fabricated/default inlet), and (b) the safety semantics of the
+/// exact daemon tick shape: inert on air units (hydro_configured default
+/// false) and FAIL-CLOSED (HydroFlowLoss hash cut, never fan blast) if an
+/// operator declares hydro without the missing feed wiring.
+#[cfg(test)]
+mod hydro_tick_feed_honesty_tests {
+    use dcentrald_thermal::supervisor::{
+        BoardSensors, SupervisorAction, ThermalReason, ThermalSupervisor,
+        ThermalSupervisorConfig, ThermalTick,
+    };
+
+    /// The daemon's exact production tick shape for the hydro fields
+    /// (both `None` — see the construction site in the thermal task).
+    fn daemon_shaped_tick() -> ThermalTick {
+        ThermalTick {
+            board_sensors: vec![BoardSensors {
+                chain_id: 0,
+                pcb_temps_c: vec![55.0],
+                chip_temps_c: vec![60.0],
+                powered_on: true,
+            }],
+            fan_tach_rpms: vec![1500],
+            current_fan_pwm: 30,
+            hydro_inlet_c: None,
+            hydro_outlet_c: None,
+            hydro_observed_at: None,
+            hydro_owner_flow: None,
+            tick_elapsed_secs: 5,
+        }
+    }
+
+    #[test]
+    fn tick_site_keeps_the_owner_lane_reason_recorded() {
+        // Source contract (self-match discipline, fpga_uart_relay.rs pattern):
+        // this file include_str!s ITSELF, so every needle is assembled from
+        // fragments that never appear contiguously anywhere except in the
+        // construction-site comment being pinned.
+        //
+        // Round-5 lane L-O wave 3 amendment: the pinned phrases moved from
+        // the pre-wave-3 "no daemon hydro sensor lane exists" verdict to
+        // the wave-3 owner-lane attribution — the feed site now names the
+        // hydro owner as its source and keeps the measured-or-None law
+        // (HYDRO_I18N) word-for-word load-bearing.
+        let src = include_str!("daemon.rs");
+
+        let owner_lane = ["MEASURED-OR-NONE from the", " wave-3 hydro owner"].concat();
+        assert!(
+            src.contains(&owner_lane),
+            "the hydro owner lane attribution must stay recorded at the hydro feed site"
+        );
+
+        let measured_only = ["never an", " invented or defaulted inlet"].concat();
+        assert!(
+            src.contains(&measured_only),
+            "the measured-only (never invented/defaulted) policy line must stay recorded"
+        );
+
+        let fail_closed = ["a", "\n                                // declared-hydro unit can never run"].concat();
+        assert!(
+            src.contains(&fail_closed),
+            "the fail-closed unobserved-run refusal must stay recorded"
+        );
+    }
+
+    #[test]
+    fn none_feed_is_inert_on_air_units_and_fails_closed_when_hydro_is_declared() {
+        // (a) Default (`hydro_configured` = false — every current platform):
+        //     the None feed produces NO hydro verdict at all.
+        let mut air = ThermalSupervisor::new(ThermalSupervisorConfig::default());
+        let actions = air.tick(&daemon_shaped_tick());
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                SupervisorAction::RequestEmergencyShutdown {
+                    reason: ThermalReason::HydroFlowLoss
+                        | ThermalReason::HydroPanic
+                        | ThermalReason::HydroStartupCold
+                }
+            )),
+            "an air-cooled unit (hydro not configured) must never see a hydro verdict: {actions:?}"
+        );
+        assert!(!air.snapshot().hydro_configured);
+
+        // (b) Operator declares hydro anyway (`[thermal.supervisor]
+        //     hydro_configured = true`) with the feed wiring still missing:
+        //     the same None tick fails CLOSED — hash cut, never fan blast.
+        let mut declared = ThermalSupervisor::new(ThermalSupervisorConfig {
+            hydro_configured: true,
+            ..ThermalSupervisorConfig::default()
+        });
+        let actions = declared.tick(&daemon_shaped_tick());
+        assert!(
+            matches!(
+                actions.first(),
+                Some(SupervisorAction::RequestEmergencyShutdown {
+                    reason: ThermalReason::HydroFlowLoss
+                })
+            ),
+            "hydro declared with no feed (the current daemon shape) must cut hash: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SupervisorAction::RequestFansMax { .. })),
+            "hydro loss cuts hash, never blasts fans"
+        );
+        assert!(declared.snapshot().hydro_configured);
+    }
+}
+
+#[cfg(all(test, feature = "sim-hal"))]
+#[path = "pic16_fault_tests.rs"]
+mod pic16_fault_tests;
+
+#[cfg(all(test, feature = "sim-hal"))]
+#[path = "fault_campaign_tests.rs"]
+mod fault_campaign_tests;

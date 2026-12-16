@@ -139,6 +139,7 @@ pub fn sv2_job_to_mining_work(
     merkle4.copy_from_slice(&merkle_root[28..32]);
 
     MiningWork {
+        v1_work_epoch: None,
         midstates,
         merkle4,
         ntime,

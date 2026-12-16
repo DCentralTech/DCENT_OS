@@ -76,7 +76,7 @@ export function useMinerData() {
           chains: liveChains,
           fans,
           pool: msg.pool ?? prev?.pool,
-        });
+        }, 'ws');
 
         const prevStats = useMinerStore.getState().stats;
         if (prevStats?.power) {
@@ -214,7 +214,10 @@ export function useMinerData() {
           fans: msg.fans ?? previousHeaterStatus?.fans,
           airflow_cfm: msg.airflow_cfm,
           preset: msg.preset,
-          room_temp_c: msg.room_temp_c,
+          // The REST room observation carries its identity and age together.
+          room_temp_c: previousHeaterStatus?.room_temp_source !== undefined
+            ? previousHeaterStatus.room_temp_c
+            : msg.room_temp_c,
           cost_today_usd: msg.cost_today_usd,
           sats_today: msg.sats_today,
           night_mode_active: msg.night_mode_active,
@@ -239,17 +242,7 @@ export function useMinerData() {
       }
     });
 
-    const unsubConnection = wsManager.onConnectionChange((state) => {
-      if (!state.connected) {
-        store.setWsConnected(false);
-        store.refreshTransportState(Date.now());
-      }
-    });
-    wsManager.connect();
-    return () => {
-      unsub();
-      unsubConnection();
-    };
+    return unsub;
   }, []);
 
   useEffect(() => {
@@ -259,8 +252,10 @@ export function useMinerData() {
     return () => clearInterval(id);
   }, []);
 
-  // REST polling fallback for status
+  // WS carries telemetry. Recheck the REST-only operational verdict while WS is live.
   useEffect(() => {
+    let active = true;
+    let inFlightEpoch: number | null = null;
     const poll = async () => {
       const ts = useMinerStore.getState();
       // Only suppress the REST fallback when the WS is live AND telemetry is actually
@@ -268,18 +263,26 @@ export function useMinerData() {
       // keep transport === 'ws-live' forever and freeze the dashboard.
       const telemetryStale =
         ts.lastUpdate === 0 || Date.now() - ts.lastUpdate > STALE_TELEMETRY_MS;
-      if (ts.transport === 'ws-live' && !telemetryStale) return;
-      store.setWsConnected(false);
+      const freshWs = ts.transport === 'ws-live' && !telemetryStale;
+      if (freshWs && ts.lastRestPollAt > 0 && Date.now() - ts.lastRestPollAt < STALE_TELEMETRY_MS) return;
+      const epoch = ts.statusEpoch;
+      if (inFlightEpoch === epoch) return;
+      inFlightEpoch = epoch;
+      const isCurrent = () => active && epoch === useMinerStore.getState().statusEpoch;
+      if (!freshWs) store.setWsConnected(false);
       try {
         const status = await api.getStatus();
+        if (!isCurrent()) return;
         const chains = Array.isArray(status.chains) ? status.chains : [];
         statusPollErrorShown.current = false;
         store.setStatus({ ...status, chains }); // setStatus no longer overwrites mode (fixed in store)
         store.markRestPoll(Date.now());
         api.getAutotunerStatus().then(autotunerStatus => {
+          if (!isCurrent()) return;
           autotunerPollErrorShown.current = false;
           store.setAutotunerStatus(autotunerStatus);
         }).catch(() => {
+          if (!isCurrent()) return;
           if (!autotunerPollErrorShown.current) {
             autotunerPollErrorShown.current = true;
             store.addToast('Autotuner status unavailable; retrying in background', 'warning');
@@ -302,19 +305,46 @@ export function useMinerData() {
           store.pushHistory(status.hashrate_ghs, avgTemp, power);
         }
       } catch {
-        store.setWsConnected(false);
+        if (!isCurrent()) return;
+        if (useMinerStore.getState().status?.mining_operation) store.setStatus(null);
+        if (!freshWs) store.setWsConnected(false);
         store.refreshTransportState(Date.now());
         if (!statusPollErrorShown.current) {
           statusPollErrorShown.current = true;
           store.addToast('Live telemetry unavailable; retrying status poll', 'warning');
         }
+      } finally {
+        if (inFlightEpoch === epoch) inFlightEpoch = null;
       }
     };
 
+    let wasConnected = wsManager.connected;
+    let reconnecting = false;
+    const unsubConnection = wsManager.onConnectionChange(({ connected }) => {
+      if (!connected) {
+        if (wasConnected) {
+          store.setStatus(null);
+          reconnecting = true;
+        }
+        store.setWsConnected(false);
+        store.refreshTransportState(Date.now());
+      } else if (!wasConnected && reconnecting) {
+        store.setStatus(null);
+        reconnecting = false;
+        void poll();
+      }
+      wasConnected = connected;
+    });
+    wsManager.connect();
     pollTimer.current = setInterval(poll, POLL_INTERVAL_MS);
     poll(); // immediate first fetch
 
-    return () => { if (pollTimer.current) clearInterval(pollTimer.current); };
+    return () => {
+      active = false;
+      unsubConnection();
+      if (pollTimer.current) clearInterval(pollTimer.current);
+      store.setStatus(null);
+    };
   }, []);
 
   // Stats polling (power, efficiency, per-chain details)
@@ -381,16 +411,35 @@ export function useMinerData() {
       /* silent — night mode is informational; NightModePill simply hides */
     });
 
-    api.getHeaterStatus().then(status => {
-      if (!cancelled) {
-        useMinerStore.getState().setHeaterStatus(status);
+    let heaterPollPending = false;
+    const pollHeaterStatus = async () => {
+      if (heaterPollPending) return;
+      heaterPollPending = true;
+      try {
+        const status = await api.getHeaterStatus();
+        if (!cancelled) useMinerStore.getState().setHeaterStatus(status);
+      } catch {
+        const store = useMinerStore.getState();
+        const previous = store.heaterStatus;
+        if (!cancelled && previous?.room_temp_source !== undefined) {
+          store.setHeaterStatus({
+            ...previous,
+            room_temp_c: null,
+            room_temp_source: null,
+            room_temp_age_s: null,
+            room_temp_age_ms: null,
+          });
+        }
+      } finally {
+        heaterPollPending = false;
       }
-    }).catch(() => {
-      /* silent — Thermostat / HeaterStatus render their waiting-state shells */
-    });
+    };
+    void pollHeaterStatus();
+    const heaterTimer = setInterval(pollHeaterStatus, POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
+      clearInterval(heaterTimer);
     };
   }, [mode]);
 }

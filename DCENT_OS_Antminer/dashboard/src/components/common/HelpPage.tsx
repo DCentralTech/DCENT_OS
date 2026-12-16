@@ -1,5 +1,6 @@
 import React from 'react';
 import { useMinerStore } from '../../store/miner';
+import { effectiveMode } from '../../utils/platformCapabilities';
 import { getDefaultPageForMode } from '../../utils/router';
 import quickstart from '../../../../docs/BETA_QUICKSTART.md?raw';
 import install from '../../../../docs/INSTALL/README.md?raw';
@@ -48,7 +49,7 @@ export function GuideText({ text }: { text: string }) {
 
 export function HelpPage() {
   const page = useMinerStore(s => s.currentPage);
-  const mode = useMinerStore(s => s.mode);
+  const mode = useMinerStore(effectiveMode);
   const setCurrentPage = useMinerStore(s => s.setCurrentPage);
   const selected = page.split('/')[1] || 'BETA_QUICKSTART.md';
   const guide = guides[selected];

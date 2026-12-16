@@ -103,7 +103,7 @@ describe('First-boot wizard - Quick Start path', () => {
 
     cy.contains('h2', 'Review').should('be.visible');
     cy.contains('Donation').should('be.visible');
-    cy.contains('2.0% voluntary').should('be.visible');
+    cy.contains('none (0 %)').should('be.visible');
     cy.contains('Deferred - finish later:').should('be.visible');
     cy.contains('Donation stays at the miner default').should('be.visible');
 
@@ -114,12 +114,13 @@ describe('First-boot wizard - Quick Start path', () => {
     });
 
     cy.get('.wiz-review-ack input[type="checkbox"]').check({ force: true });
-    cy.contains('button', 'Save idle setup & reboot').click();
+    cy.contains('button', /^Save idle setup$/).click();
 
     cy.wait('@skipSafety');
     cy.wait('@setupMode').its('request.body').should('deep.equal', { mode: 'standard' });
     cy.wait('@skipPassword');
     cy.wait('@complete');
+    cy.get('@reboot.all').should('have.length', 0);
 
     cy.get('@setupSafety.all').should('have.length', 0);
     cy.get('@setupCircuit.all').should('have.length', 0);

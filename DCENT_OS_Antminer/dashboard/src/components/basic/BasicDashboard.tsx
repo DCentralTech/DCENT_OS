@@ -37,7 +37,7 @@ import { FirstShareWatchCard } from '../common/FirstShareWatchCard';
 
 const PAGE_META: Record<string, { title: string; description: string }> = {
   'heater-home': {
-    title: 'Home Heat View',
+    title: 'Heating',
     description: 'BTU output, mining state, and one tap to change how hard it works.',
   },
   'heater-history': {

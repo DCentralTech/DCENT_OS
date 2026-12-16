@@ -15,13 +15,21 @@ const shaPath = `${indexPath}.sha256`;
 // in-chat) to fund the glassmorphism / blur / glow / animated-ASIC / motion
 // redesign while staying firmware-ramdisk-loadable. Prior gate was 2 MiB raw
 // / 500 KiB gzip (warn 1.8 MB). New gate 2.5 MiB raw / 600 KiB gzip (warn
-// 2.35 MB). Agents must still trim dead CSS / token dupes aggressively — the
+// 2.35 MB). Contributors must still trim dead CSS / token dupes aggressively — the
 // ceiling is headroom for richness, not a licence to bloat.
 // Public-beta closeout: final raw build is 2,344,995 B, so this default
 // tightens the warning line without raising the prior 2,350,000 B guard.
+//  (2026-10-08): gzip ceiling 600 -> 615 KiB, orchestrator-adjudicated
+// (campaign  wave7 h5 §6).
+// Feature-driven growth since : WeakChipAdvisoryPanel, fleet-controller
+// panels, HashboardsView (+3.2 KiB). viteSingleFile() inlines dynamic imports,
+// so code-splitting saves zero bytes; all safe trim levers floor at ~605 KiB
+// (102 dead i18n keys = -3.2 KiB remains available as a follow-up reclaim).
+// Raise is minimal (611.1 measured + ~0.6%); the ceiling stays headroom for
+// tested features, not a licence to bloat.
 const rawWarnBytes = Number(process.env.DASHBOARD_SIZE_WARN_BYTES ?? 2_345_500);
 const rawMaxBytes = Number(process.env.DASHBOARD_SIZE_MAX_BYTES ?? Math.round(2.5 * 1024 * 1024));
-const gzipMaxBytes = Number(process.env.DASHBOARD_GZIP_SIZE_MAX_BYTES ?? 600 * 1024);
+const gzipMaxBytes = Number(process.env.DASHBOARD_GZIP_SIZE_MAX_BYTES ?? 615 * 1024);
 const allowExtraFiles = process.env.DASHBOARD_ALLOW_EXTRA_DIST_FILES === '1';
 
 function formatBytes(bytes) {

@@ -13,7 +13,7 @@
 //!
 //! ## Evidence authorities (byte-exact, held binaries only)
 //!
-//! - `S17/single-board-test.dec`:
+//! - `S17/single-board-test.dec` ():
 //!   factory-jig pre-decompilation carrying BOTH controller dialects:
 //!   `set_dsPIC33EP16GS202_voltage@23D40` (G2a SET_VOLTAGE `55 AA 07 10 VV 00
 //!   00 SUM16-BE`), `set_PIC16F1704_voltage@22AB8` (G2b SET_VOLTAGE `55 AA 05
@@ -23,7 +23,7 @@
 //!   (reply `[05 17 FW ck]`, ck = 5+0x17+FW), `enable_PIC16F1704_dc_dc@22E6C`
 //!   (`55 AA 05 15 EN ck`, ACK `[15 01]`, 100 ms pre-read / 500 ms post-OK).
 //! - `2026-09-07_NATIVE_RUNTIME_SOURCE_CORRECTIONS.md`
-//!: the PRODUCTION S17 bmminer
+//!   (): the PRODUCTION S17 bmminer
 //!   (`1404e188...`) runs the same framed law bytewise at bus0 `0x20|slot`
 //!   with 500 ms settle (`0x7354c..0x7374c`), six-byte heartbeat replies
 //!   (`0x7392c`), `[0x15, 0x01]` enable ACK (`0x7386c`), APW9 on bus 1 addr
@@ -46,7 +46,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, anyhow, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 use dcentrald_asic::drivers::{bm1397::Bm1397Driver, ChipDriver};
 use dcentrald_common::VoltageControllerClass;
@@ -573,6 +573,21 @@ pub fn work_queue_has_complete_frame_space(status: u32, threshold: u32) -> bool 
 
 /// Register write via the chain command FIFO (`0x41` addressed / `0x51`
 /// broadcast; the FPGA appends preamble and CRC5).
+/// FIX-M01 (adversarial campaign wave 3): the S17 engine's ticket difficulty.
+///
+/// Engine default 256 (the value the native chain-init broadcasts and the
+/// WorkLedger's ticket gate historically validated against), resolvable by
+/// the adaptive share-difficulty policy (`DCENT_ADAPTIVE_TICKET*` lab env,
+/// default OFF = 256 byte-identical). Both the init wire write and the
+/// software ticket-validation gate resolve through this one function so the
+/// mask on the wire and the gate's target stay equal within a run.
+pub fn s17_ticket_difficulty() -> u32 {
+    dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+        &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+        256,
+    )
+}
+
 pub fn register_write(io: &mut impl ChainIo, address: Option<u8>, register: u8, value: u32) {
     let v = value.to_be_bytes();
     io.command(&[
@@ -658,7 +673,7 @@ pub async fn discover_divisor(io: &mut impl ChainIo, chips: u8) -> Result<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// Work ledger (moved verbatim from s17_native_runtime.rs)
+// Work ledger
 // ---------------------------------------------------------------------------
 
 /// Slot correlation is independent for each physical chain. Every accepted
@@ -668,11 +683,12 @@ pub struct WorkLedger {
     /// state publication and test seeding.
     pub slots: Vec<Option<MiningWork>>,
     pub next: usize,
-    pub seen: HashSet<(usize, u8, u32)>,
+    pub seen: HashSet<(usize, u32, u32)>,
     pub valid_tickets: u64,
     pub ticket_window: VecDeque<Instant>,
     pub first_dispatch: Option<Instant>,
     pub last_ticket: Option<Instant>,
+    ticket_poll_pause: Duration,
 }
 
 impl WorkLedger {
@@ -688,12 +704,57 @@ impl WorkLedger {
             ticket_window: VecDeque::new(),
             first_dispatch: None,
             last_ticket: None,
+            ticket_poll_pause: Duration::ZERO,
         }
     }
 
     pub fn invalidate(&mut self) {
         self.slots.fill(None);
         self.seen.clear();
+    }
+
+    pub fn reset_ticket_liveness(&mut self) {
+        self.first_dispatch = None;
+        self.last_ticket = None;
+        self.ticket_poll_pause = Duration::ZERO;
+    }
+
+    pub fn record_ticket_poll_pause(&mut self, pause: Duration) {
+        if self.first_dispatch.is_some() {
+            self.ticket_poll_pause = self.ticket_poll_pause.saturating_add(pause);
+        }
+    }
+
+    /// Use the time the FIFO was available for polling as the hardware fault clock.
+    pub fn polled_time_since_ticket(&self, now: Instant) -> Option<Duration> {
+        self.last_ticket.or(self.first_dispatch).map(|baseline| {
+            now.saturating_duration_since(baseline)
+                .saturating_sub(self.ticket_poll_pause)
+        })
+    }
+
+    pub fn poll_shares(
+        &mut self,
+        io: &mut impl ChainIo,
+        worker: &str,
+        shares: &tokio::sync::mpsc::Sender<ValidShare>,
+    ) -> Result<Option<ValidShare>> {
+        use tokio::sync::mpsc::error::TrySendError;
+
+        for _ in 0..128 {
+            let Some(raw) = io.nonce() else { break };
+            let Some(share) = self.validate(raw, worker)? else {
+                continue;
+            };
+            match shares.try_send(share) {
+                Ok(()) => {}
+                Err(TrySendError::Full(share)) => return Ok(Some(share)),
+                Err(error @ TrySendError::Closed(_)) => {
+                    return Err(error).context("S17 share queue unavailable");
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn dispatch(&mut self, io: &mut impl ChainIo, work: MiningWork) -> Result<bool> {
@@ -760,21 +821,26 @@ impl WorkLedger {
         );
         let ticket_valid = dcentrald_stratum::work::validate_full_header(
             &header,
-            &dcentrald_stratum::work::difficulty_to_target(256.0),
+            &dcentrald_stratum::work::difficulty_to_target(f64::from(
+                s17_ticket_difficulty(),
+            )),
         );
         let pool_valid = dcentrald_stratum::work::validate_full_header(&header, &work.share_target);
         if !ticket_valid && !pool_valid {
             return Ok(None);
         }
-        if !self.seen.insert((slot, nonce.midstate_idx, nonce.nonce)) {
+        // Several FPGA midstate slots can carry the same header version.
+        if !self.seen.insert((slot, version, nonce.nonce)) {
             return Ok(None);
         }
-        // Hashrate comes from independently validated difficulty-256 tickets,
+        // Hashrate comes from independently validated hardware-difficulty
+        // tickets (engine default 256, adaptive-policy-resolvable per M-01),
         // including tickets below the current pool share difficulty.
         if ticket_valid {
             let now = Instant::now();
             self.valid_tickets += 1;
             self.last_ticket = Some(now);
+            self.ticket_poll_pause = Duration::ZERO;
             self.ticket_window.push_back(now);
         }
         if !pool_valid {
@@ -782,6 +848,7 @@ impl WorkLedger {
         }
         Ok(Some(ValidShare {
             work_generation: work.work_generation,
+            pool_target_difficulty: work.pool_target_difficulty,
             worker_name: worker.into(),
             job_id: work.job_id.clone(),
             extranonce2: work.extranonce2.clone(),
@@ -796,7 +863,7 @@ impl WorkLedger {
         }))
     }
 
-    /// Validated difficulty-256 ticket count (measured hashrate input).
+    /// Validated hardware-difficulty ticket count (measured hashrate input).
     pub fn valid_tickets(&self) -> u64 {
         self.valid_tickets
     }
@@ -866,11 +933,18 @@ pub fn build_bm1397_job_packet(
     Ok(packet)
 }
 
-/// BM1397 nonce decoding: chip address lives in nonce bits `[24:17]`
-/// (`dcentrald-asic` FPGA driver `decode_nonce`; the S17 jig
-/// `BHB07601_check_nonce` divides by `gChain_Asic_Interval`).
+/// BM1397 nonce decoding: chip address lives in nonce bits `[21:14]` — the
+/// S17-era nonce-space division law (stock T17/T17e/S17e cgminer
+/// `get_asic_id@23378.c` and the S17 factory jigs
+/// `BHB07601_check_nonce@20DC4.c` / `single_BM1397_check_nonce@28910.c`,
+/// which divide `(uint8)(nonce >> 14)` by `gChain_Asic_Interval`; corrected
+/// 2026-10-11 from the wrong S19-generation `[24:17]` field — adjudication:
+///  §9
+/// "Adjudication (2026-10-11)").
+/// Delegates to the driver SSOT so the field position exists in exactly one
+/// place.
 pub const fn bm1397_chip_addr_from_nonce(nonce: u32) -> u8 {
-    ((nonce >> 17) & 0xFF) as u8
+    dcentrald_asic::drivers::bm1397::bm1397_chip_addr_from_nonce(nonce)
 }
 
 /// Chip index from a nonce given the chain's address stride.

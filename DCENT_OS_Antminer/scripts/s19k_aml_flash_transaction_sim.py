@@ -72,6 +72,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import pathlib
 import zlib
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -108,6 +109,8 @@ __all__ = [
     "install_fault_sweep",
     "rollback_fault_sweep",
     "restore_fault_sweep",
+    "verify_ambiguous_cut_restore",
+    "sweeps_are_green",
     "classify_flag_byte",
     "proc_mtd_rows",
     "synthetic_root_payload",
@@ -1224,6 +1227,141 @@ def restore_fault_sweep() -> List[dict]:
     return entries
 
 
+def verify_ambiguous_cut_restore(payload: Optional[bytes] = None) -> Dict[str, object]:
+    """Cut the install transaction inside the ONE ambiguous commit window
+    (flag EB erased -> byte0=0xFF, and separately flag written-unverified),
+    then execute leg 5 restore on THAT exact cut bank using its OWN pre-cut
+    backup artifact and prove byte-exact readback + pristine mtd0..mtd4."""
+    if payload is None:
+        payload = synthetic_root_payload(26_000_000)
+    program = install_program(len(payload))
+    flag_erase_pos = next(
+        i for i, op in enumerate(program) if op.leg == "commit" and op.op == "erase"
+    )
+    flag_write_pos = next(
+        i for i, op in enumerate(program) if op.leg == "commit" and op.op == "write"
+    )
+    results: List[Dict[str, object]] = []
+    all_verified = True
+    for label, cut_pos in (
+        ("flag_eb_erased", flag_erase_pos),
+        ("flag_eb_written_unverified", flag_write_pos),
+    ):
+        base = build_pristine_bank()
+        backup = capture_backup(base)
+        cut_bank = base.copy()
+        cut_run, cut_bank = run_install_transaction(
+            payload, cut_after=cut_pos, cut_label=label, bank=cut_bank, artifact=backup
+        )
+        bucket, _, _ = _classify_install_cut(program, cut_pos, cut_bank, payload)
+        restore_run, restored_bank = run_restore_transaction(backup, bank=cut_bank)
+        byte_exact = restored_bank["mtd5"].snapshot() == backup.mtd5_pre_install_bin
+        verified = (
+            cut_run.error is None
+            and bucket == "inside_commit_window_flag_erased"
+            and restore_run.error is None
+            and restore_run.classification == "restore_verified_bank_pristine"
+            and restore_run.all_verifies_green
+            and byte_exact
+            and flag_byte(restored_bank) == FLAG_STOCK_REVERT
+            and restored_bank.stock_chain_pristine()
+            and restored_bank["mtd4"].is_stock()
+        )
+        if not verified:
+            all_verified = False
+        results.append(
+            {
+                "cut_label": label,
+                "cut_pos": cut_pos,
+                "pre_restore_bucket": bucket,
+                "pre_restore_flag_byte": cut_run.flag_byte,
+                "restore_classification": restore_run.classification,
+                "restore_all_verifies_green": restore_run.all_verifies_green,
+                "mtd5_byte_exact": byte_exact,
+                "post_restore_flag_byte": classify_flag_byte(flag_byte(restored_bank)),
+                "stock_chain_pristine_mtd0_3": restored_bank.stock_chain_pristine(),
+                "mtd4_pristine": restored_bank["mtd4"].is_stock(),
+                "backup_mtd5_sha256": backup.dump_sha256[PARTITION_BY_INDEX[5].backup_name],
+                "restored_mtd5_sha256": hashlib.sha256(restored_bank["mtd5"].snapshot()).hexdigest(),
+                "error": restore_run.error or cut_run.error,
+                "verified": verified,
+            }
+        )
+    return {
+        "verified": all_verified and len(results) == 2,
+        "cases": results,
+    }
+
+
+def sweeps_are_green(
+    install_matrix: Sequence[dict],
+    rollback_matrix: Sequence[dict],
+    restore_matrix: Sequence[dict],
+    payload_len: int,
+) -> Tuple[bool, List[str]]:
+    """Fail-closed evaluation of all three fault-sweep matrices."""
+    reasons: List[str] = []
+    program = install_program(payload_len)
+    expected_install_int = set(range(-1, len(program)))
+    erase_pos = next(i for i, op in enumerate(program) if op.leg == "window" and op.op == "erase")
+    write_pos = next(i for i, op in enumerate(program) if op.leg == "window" and op.op == "write")
+    expected_progress = {
+        f"{erase_pos}:erase+80EB",
+        f"{erase_pos}:erase+160EB",
+        f"{erase_pos}:erase+240EB",
+        f"{erase_pos}:erase+319EB",
+        f"{write_pos}:write+25%",
+        f"{write_pos}:write+50%",
+        f"{write_pos}:write+75%",
+    }
+    seen_install_cuts = set()
+    for entry in install_matrix:
+        cut = entry.get("cut")
+        seen_install_cuts.add(cut)
+        if entry.get("bucket") == "rehearsal_failed" or entry.get("error") is not None:
+            reasons.append(f"install sweep cut {cut!r} failed: {entry.get('error') or entry.get('bucket')}")
+        if entry.get("stock_chain_pristine_mtd0_3") is not True:
+            reasons.append(f"install sweep cut {cut!r} disturbed stock chain")
+    missing_install = (expected_install_int | expected_progress) - seen_install_cuts
+    if missing_install:
+        reasons.append(f"install sweep missing required cuts: {sorted(map(str, missing_install))}")
+
+    expected_rollback_cuts = set(range(-1, len(rollback_program())))
+    seen_rollback_cuts = set()
+    for entry in rollback_matrix:
+        cut = entry.get("cut")
+        seen_rollback_cuts.add(cut)
+        if entry.get("bucket") == "rehearsal_failed" or entry.get("error") is not None:
+            reasons.append(f"rollback sweep cut {cut!r} failed: {entry.get('error') or entry.get('bucket')}")
+        if entry.get("stock_chain_pristine_mtd0_3") is not True:
+            reasons.append(f"rollback sweep cut {cut!r} disturbed stock chain")
+    missing_rollback = expected_rollback_cuts - seen_rollback_cuts
+    if missing_rollback:
+        reasons.append(f"rollback sweep missing required cuts: {sorted(missing_rollback)}")
+
+    expected_restore_cuts = set(range(-1, len(restore_program())))
+    seen_restore_cuts = set()
+    for entry in restore_matrix:
+        cut = entry.get("cut")
+        seen_restore_cuts.add(cut)
+        if entry.get("bucket") == "rehearsal_failed" or entry.get("error") is not None:
+            reasons.append(f"restore sweep cut {cut!r} failed: {entry.get('error') or entry.get('bucket')}")
+        if entry.get("stock_chain_pristine_mtd0_3") is not True:
+            reasons.append(f"restore sweep cut {cut!r} disturbed stock chain")
+        if entry.get("mtd5_byte_exact") and entry.get("bucket") != "restore_verified_bank_pristine":
+            reasons.append(f"restore sweep cut {cut!r} has inconsistent bucket")
+    missing_restore = expected_restore_cuts - seen_restore_cuts
+    if missing_restore:
+        reasons.append(f"restore sweep missing required cuts: {sorted(missing_restore)}")
+    if not any(
+        e.get("cut") == len(restore_program()) - 1 and e.get("mtd5_byte_exact") is True
+        for e in restore_matrix
+    ):
+        reasons.append("restore sweep did not verify byte-exact completion on final cut")
+
+    return (len(reasons) == 0), reasons
+
+
 # --- CLI ------------------------------------------------------------------------------------
 
 
@@ -1241,15 +1379,44 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="also run the full fault sweeps (install/rollback/restore)",
     )
+    parser.add_argument(
+        "--payload",
+        type=pathlib.Path,
+        default=None,
+        help="optional bounded candidate rootfs payload file (<= 0x02800000 bytes)",
+    )
+    parser.add_argument(
+        "--route",
+        default="am3-s19kpro-mtd5-window-sim",
+        help="route label recorded in the simulation report",
+    )
     args = parser.parse_args(argv)
 
-    install, _ = run_install_transaction()
-    seed, _ = committed_bank()
+    payload_mode = "synthetic"
+    if args.payload is not None:
+        raw_payload = args.payload.read_bytes()
+        if not raw_payload or len(raw_payload) > WINDOW_BYTES:
+            print(
+                f"ERROR: payload size {len(raw_payload)} out of bounds (1..{WINDOW_BYTES})"
+            )
+            print("S19K_AML_FLASH_TRANSACTION_SIM_FAILED")
+            return 1
+        payload = raw_payload
+        payload_mode = "candidate-file"
+    else:
+        payload = synthetic_root_payload(26_000_000)
+
+    install, _ = run_install_transaction(payload)
+    seed, _ = committed_bank(payload)
     rollback, _ = run_rollback_transaction(seed.copy())
     restore, _ = run_restore_transaction()
     report: Dict[str, object] = {
         "kind": "dcentos.s19k-aml-flash-transaction-sim/v1",
         "transaction": "mtd5_rootfs_window_flag_commit",
+        "route": args.route,
+        "payload_mode": payload_mode,
+        "candidate_payload_size": len(payload),
+        "candidate_payload_sha256": hashlib.sha256(payload).hexdigest(),
         "geometry": {
             "proc_mtd": proc_mtd_rows(),
             "mtd5_base": hex(MTD5_BASE),
@@ -1275,10 +1442,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         "network_contact": "none",
         "authorizes_execution": False,
     }
+    sweeps_ok = True
+    sweep_failures: List[str] = []
     if args.sweeps:
-        report["install_fault_matrix"] = install_fault_sweep()
-        report["rollback_fault_matrix"] = rollback_fault_sweep()
-        report["restore_fault_matrix"] = restore_fault_sweep()
+        install_matrix = install_fault_sweep(payload)
+        rollback_matrix = rollback_fault_sweep(payload)
+        restore_matrix = restore_fault_sweep()
+        ambiguous_restore = verify_ambiguous_cut_restore(payload)
+        sweeps_ok, sweep_failures = sweeps_are_green(
+            install_matrix, rollback_matrix, restore_matrix, len(payload)
+        )
+        if not ambiguous_restore["verified"]:
+            sweeps_ok = False
+            sweep_failures.append("ambiguous commit-window backup restore proof failed")
+        report["install_fault_matrix"] = install_matrix
+        report["rollback_fault_matrix"] = rollback_matrix
+        report["restore_fault_matrix"] = restore_matrix
+        report["ambiguous_cut_restore"] = ambiguous_restore
+        report["sweeps_green"] = sweeps_ok
+        report["sweep_failures"] = sweep_failures
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
@@ -1294,6 +1476,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         and rollback.all_verifies_green
         and restore.all_verifies_green
         and install.clear_for_flash is False
+        and sweeps_ok
     )
     print(
         "S19K_AML_FLASH_TRANSACTION_SIM_OK"

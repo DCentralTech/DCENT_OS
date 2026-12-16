@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "source": {
+    "repo": "https://github.com/bitaxeorg/ESP-Miner",
+    "tag": "v2.15.1",
+    "commit": "78a03e3b5e7600aa8691a7c319ccb4efce72719b",
+    "paths": [
+      "main/nvs_config.c",
+      "main/nvs_config.h",
+      "config-601.cvs"
+    ],
+    "note": "Sanitized logical NVS fixtures with invented owner records and no device dumps."
+  },
+  "nvs_layout": {
+    "namespace": "main",
+    "selector_numbering": "1-based (1..=8); secondary_pool=0 disables failover",
+    "max_slots": 8,
+    "selector_keys": {
+      "primary_pool": "u16_or_u8",
+      "secondary_pool": "u16_or_u8"
+    },
+    "slot_key_pattern": "pool_<1..=8>",
+    "legacy_primary_keys": [
+      "stratumurl",
+      "stratumport",
+      "stratumuser",
+      "stratumpass",
+      "stratumdiff",
+      "stratumtls"
+    ],
+    "legacy_fallback_keys": [
+      "fallbackstratumurl",
+      "fallbackstratumport",
+      "fallbackstratumuser",
+      "fallbackstratumpass",
+      "fallbackstratumdiff",
+      "fallbackstratumtls"
+    ]
+  },
+  "factory_identity": {
+    "double_sha256_lowercase_base": "7dff43650e85d1f2d090bfafee53bb9e27509db94964a9be96ed1a336a5411fb",
+    "sample_factory_worker_with_suffix": "bc1qnp980s5fpp8l94p5cvttmtdqy8rvrq74qly2yr.bitaxe"
+  },
+  "cases": {
+    "modern_primary_and_failover_with_conflicting_legacy": {
+      "wifi_ssid": "OwnerLabWiFi",
+      "wifi_pass": "fixture-wifi-pass",
+      "board_version": "601",
+      "device_model": "gamma",
+      "asic_model": "BM1370",
+      "primary_pool": 1,
+      "secondary_pool": 2,
+      "pool_1": {
+        "url": "primary.owner.invalid",
+        "port": 3333,
+        "user": "bc1qowner0primary0fixture00000000000000001.rig1",
+        "pass": "owner-p1",
+        "diff": 1000,
+        "tls": false
+      },
+      "pool_2": {
+        "url": "failover.owner.invalid",
+        "port": 4444,
+        "user": "bc1qowner0backup0fixture000000000000000002.rig2",
+        "pass": "owner-p2",
+        "diff": 512,
+        "tls": false
+      },
+      "legacy_primary": {
+        "url": "stale-legacy.invalid",
+        "port": 21496,
+        "user": "bc1qnp980s5fpp8l94p5cvttmtdqy8rvrq74qly2yr.bitaxe",
+        "pass": "x",
+        "diff": 250,
+        "tls": false
+      }
+    },
+    "legacy_only_owner": {
+      "wifi_ssid": "LegacyOwnerWiFi",
+      "wifi_pass": "fixture-legacy-pass",
+      "board_version": "401",
+      "device_model": "supra",
+      "asic_model": "BM1368",
+      "legacy_primary": {
+        "url": "legacy-primary.owner.invalid",
+        "port": 3333,
+        "user": "bc1qowner0legacy0fixture000000000000000003.supra",
+        "pass": "legacy-pw",
+        "diff": 500,
+        "tls": false
+      },
+      "legacy_fallback": {
+        "url": "legacy-backup.owner.invalid",
+        "port": 3334,
+        "user": "bc1qowner0legacy0backup0000000000000000004.supra",
+        "pass": "x",
+        "diff": 256,
+        "tls": false
+      }
+    }
+  }
+}

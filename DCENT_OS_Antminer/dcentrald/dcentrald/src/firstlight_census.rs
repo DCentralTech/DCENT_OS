@@ -309,13 +309,7 @@ pub(crate) async fn run(
         supports(&target),
         "this exact runtime has no firstlight census checkpoint"
     );
-    let expected = if target == "am2-s19j" {
-        crate::RuntimeDispatchKind::S19jHybrid
-    } else if target.starts_with("am1-") {
-        crate::RuntimeDispatchKind::StandardDaemon
-    } else {
-        crate::RuntimeDispatchKind::S17Hybrid
-    };
+    let expected = expected_dispatch_kind(&target);
     ensure!(
         selected == expected,
         "census selected an unowned runtime route"
@@ -400,6 +394,16 @@ pub(crate) async fn run(
             ).await?;
             crate::s19j_hybrid_mining::S19jHybridMiner::new(config, owner_shutdown, safety)?
                 .run().await
+        } else if selected == crate::RuntimeDispatchKind::Serial {
+            // The BM1398 family's own checkpoint: exact Serial/BM1398
+            // declaration admission into the native executor, which publishes
+            // the measured census from its certified GetAddress coverage and
+            // the bounded-work receipt at the mining-loop closeout.
+            let serial = bound
+                .require_serial_asic_protocol(dcentrald_common::AsicProtocolIdentity::Bm1398)
+                .map_err(anyhow::Error::msg)?;
+            crate::s19_bm1398_native_mining::run(config, owner_shutdown, None, serial)
+                .await
         } else {
             let route = crate::s17_hybrid_admission::admit_s17_hybrid_route(
                 &identity, selected, configured,
@@ -426,7 +430,46 @@ fn supports(target: &str) -> bool {
     matches!(
         target,
         "am1-s9" | "am1-s9i" | "am1-s9j" | "am2-s17p" | "am2-s17plus" | "am2-t17" | "am2-t17plus" | "am2-s19j"
+    ) || bm1398_family(target)
+}
+
+/// The native BM1398 family (S19/T19 era, Zynq am2): exactly these five
+/// targets dispatch `RuntimeDispatchKind::Serial` into the native
+/// `s19_bm1398_native_mining` executor. The S19j hybrid (BM1362) is NOT a
+/// member. From the census feature's introduction (`c4a32ef30`) through the
+/// Oct-2 release image this family was never in the roster (S19-journey §4.1);
+/// it is admitted only with its Serial checkpoint (drop-2 must-ride).
+fn bm1398_family(target: &str) -> bool {
+    matches!(
+        target,
+        "am2-s19" | "am2-s19pro" | "am2-t19" | "am2-s19a" | "am2-s19plus"
     )
+}
+
+/// The exact runtime route each checkpointed target must have selected. The
+/// BM1398 family dispatches `Serial` (the native BM1398 executor through
+/// SerialMiner's handoff — `Compatible { dispatch: Serial, board_target:
+/// "am2-s19", asic_protocol: Bm1398 }`); mapping it to the S17Hybrid kind
+/// (the historical else-branch) would admit an unowned runtime route.
+fn expected_dispatch_kind(target: &str) -> crate::RuntimeDispatchKind {
+    if target == "am2-s19j" {
+        crate::RuntimeDispatchKind::S19jHybrid
+    } else if bm1398_family(target) {
+        crate::RuntimeDispatchKind::Serial
+    } else if target.starts_with("am1-") {
+        crate::RuntimeDispatchKind::StandardDaemon
+    } else {
+        crate::RuntimeDispatchKind::S17Hybrid
+    }
+}
+
+/// Whether this target's census checkpoint rides the native Serial (BM1398)
+/// dispatch kind. The census CLI is option-exclusive (no route flags), so
+/// main's census branch uses this to select the family's real runtime route
+/// from the exact board target — the S19j/S17 hybrid checkpoints reach their
+/// routes the same way, through their board-target auto-routes.
+pub(crate) fn expects_serial_dispatch(target: &str) -> bool {
+    bm1398_family(target)
 }
 
 #[derive(Debug, Serialize)]
@@ -460,6 +503,8 @@ fn observation(
         );
         let expected = if target == "am2-s19j" {
             0x1362
+        } else if bm1398_family(target) {
+            0x1398
         } else if target.starts_with("am1-") {
             0x1387
         } else {
@@ -536,6 +581,221 @@ pub(crate) fn publish_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bm1398_family_targets_are_checkpointed_on_their_real_serial_route() {
+        // S19-journey §4.1 drop-2 must-ride (s19-census lane, 2026-10-14):
+        // the five BM1398 family targets join the census roster, dispatch
+        // their REAL runtime kind (Serial — the native BM1398 executor), and
+        // observe the exact BM1398 chip id. Direct calls: deleting the
+        // roster entry, reverting the kind, or breaking the chip law each
+        // fail here without any source scanning.
+        for target in [
+            "am2-s19", "am2-s19pro", "am2-t19", "am2-s19a", "am2-s19plus",
+        ] {
+            assert!(supports(target), "{target} is missing from the census roster");
+            assert!(bm1398_family(target), "{target} is not in the BM1398 family");
+            assert!(
+                expects_serial_dispatch(target),
+                "{target} census must ride the Serial dispatch kind"
+            );
+            assert_eq!(
+                expected_dispatch_kind(target),
+                crate::RuntimeDispatchKind::Serial,
+                "{target} must dispatch Serial, never the S17Hybrid else-branch"
+            );
+            let report = observation(
+                "session",
+                target,
+                &[(0, 0x1398, 76), (1, 0x1398, 76), (2, 0x1398, 76)],
+            )
+            .unwrap();
+            assert_eq!(report["chains"].as_array().unwrap().len(), 3);
+            // The sibling chip ids are refused for this family.
+            assert!(observation("session", target, &[(0, 0x1397, 76)]).is_err());
+            assert!(observation("session", target, &[(0, 0x1362, 126)]).is_err());
+            assert!(observation("session", target, &[]).is_err());
+        }
+        // The S19j hybrid stays exactly itself: single chain, BM1362, its own
+        // dispatch kind, never a member of the BM1398 family.
+        assert!(!bm1398_family("am2-s19j"));
+        assert_eq!(
+            expected_dispatch_kind("am2-s19j"),
+            crate::RuntimeDispatchKind::S19jHybrid
+        );
+        // The pre-existing checkpoint kinds are unchanged.
+        assert_eq!(
+            expected_dispatch_kind("am1-s9"),
+            crate::RuntimeDispatchKind::StandardDaemon
+        );
+        assert_eq!(
+            expected_dispatch_kind("am2-s17p"),
+            crate::RuntimeDispatchKind::S17Hybrid
+        );
+        assert_eq!(
+            expected_dispatch_kind("am2-t17plus"),
+            crate::RuntimeDispatchKind::S17Hybrid
+        );
+        // Unrostered siblings stay refused at the gate.
+        for stranger in ["am2-s19jpro", "am2-s19jpro-zynq", "am2-t17e", "am3-s19k"] {
+            assert!(!supports(stranger), "{stranger} must stay out of the roster");
+            assert!(!expects_serial_dispatch(stranger));
+        }
+    }
+
+    #[test]
+    fn bm1398_serial_checkpoint_hands_off_to_the_native_executor() {
+        // Shape pin for the dispatch arm this checkpoint exists to route
+        // through. Needles are concatenated at runtime so this test's own
+        // literals can never satisfy the include_str! scan (the wave-11
+        // self-match law).
+        let source = include_str!("firstlight_census.rs");
+        let native_handoff = ["s19_bm1398_native_mining::", "run("].concat();
+        assert!(
+            source.contains(&native_handoff),
+            "the Serial census arm must dispatch the BM1398 native executor"
+        );
+        let exact_bm1398_admission =
+            ["AsicProtocolIdentity::", "Bm1398"].concat();
+        assert!(
+            source.contains(&exact_bm1398_admission),
+            "the Serial census arm must demand exact BM1398 declaration admission"
+        );
+    }
+
+
+    #[test]
+    fn s17_journey_twin_work_toml_admits_the_bounded_work_law() {
+        // s17-journey lane shape pin: the exact twin /tmp/work.toml the session
+        // driver drops must satisfy the bounded-work config law (saved idle
+        // config with the tester's explicit pool; pool-free once the primary
+        // is cleared). Written while bisecting "bounded work refuses donation,
+        // failover, SV2 and independent work routes" on the twin.
+        let config: crate::config::DcentraldConfig = toml::from_str(
+            "# /tmp/census.toml — s17-journey am2-s17p twin census config (TWIN-SCOPE).
+# The daemon's own law (firstlight_census.rs run()): pool-free
+# (s19k_install_custody_pool_free: mining.enabled=false, NO pool/donation/
+# failover/SV2/JD routes), !passthrough, watchdog.enabled, fan_max_pwm<=30.
+# mining fields mirror the image's own baked default
+# (dcentrald_s17pro_am2_baked_default.toml) so configured_asic_protocol
+# resolves BM1397 for the S17Hybrid admission.
+[general]
+hostname = \"twin-s17\"
+log_level = \"info\"
+
+[mining]
+enabled = false
+voltage_mv = 13700
+frequency_mhz = 100
+am2_pll_ramp = false
+am2_no_nonce_timeout_s = 90
+suggest_difficulty = 256
+passthrough = false
+version_rolling = false
+serial_device = \"/dev/ttyS1\"
+serial_chip_count = 48
+serial_chip_type = \"BM1397\"
+fpga_chain_base = \"0x43C00000\"
+fpga_chain_id = 1
+model = \"s17pro\"
+skip_fifo_reset = false
+skip_board_temp = false
+
+[pool]
+url = \"stratum+tcp://10.0.2.2:17001\"
+worker = \"twin-s17.0\"
+password = \"x\"
+
+[power]
+psu_bypass = false
+max_watts = 1200
+circuit_capacity_watts = 4800
+circuit_voltage_v = 240
+circuit_amperage_a = 20
+
+[power.psu_override]
+enabled = false
+model = \"APW3\"
+voltage_v = 12.8
+
+[thermal]
+target_temp_c = 60
+hot_temp_c = 70
+dangerous_temp_c = 80
+fan_min_pwm = 10
+fan_max_pwm = 30
+pid_interval_s = 2.0
+hysteresis_c = 3
+
+[thermal.supervisor]
+enabled = false
+min_fans = 0
+
+[api]
+cgminer_port = 4028
+http_port = 8080
+websocket = true
+
+[donation]
+enabled = false
+percent = 0.0
+pool_url = \"\"
+worker = \"\"
+password = \"\"
+fallback_enabled = false
+fallback_pool_url = \"\"
+fallback_worker = \"\"
+fallback_password = \"\"
+
+[hash_on_disconnect]
+enabled = false
+
+[job_declaration]
+enabled = false
+
+[watchdog]
+enabled = true
+kick_interval_s = 5
+
+[mode]
+active = \"standard\"
+
+[autotuner]
+enabled = false
+
+[led]
+enabled = false
+",
+        )
+        .unwrap();
+        assert!(!config.mining.enabled);
+        assert!(config.has_configured_pool());
+        let mut no_primary = config.clone();
+        no_primary.pool.url.clear();
+        no_primary.pool.worker.clear();
+        no_primary.pool.password.clear();
+        let ok = no_primary.s19k_install_custody_pool_free();
+        // name the failing leg for fast repair
+        let mut legs = Vec::new();
+        let c = &no_primary;
+        if c.pool.sv2_url.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_some() { legs.push("sv2_url"); }
+        if c.pool.failover1.is_some() { legs.push("failover1"); }
+        if c.pool.failover2.is_some() { legs.push("failover2"); }
+        if c.pool.smart_failover_enabled { legs.push("smart_failover_enabled"); }
+        if c.pool.smart_failover_drive { legs.push("smart_failover_drive"); }
+        if c.donation.enabled { legs.push("donation.enabled"); }
+        if c.donation.percent != 0.0 { legs.push("donation.percent"); }
+        if !c.donation.pool_url.trim().is_empty() { legs.push("donation.pool_url"); }
+        if !c.donation.worker.trim().is_empty() { legs.push("donation.worker"); }
+        if !c.donation.password.trim().is_empty() { legs.push("donation.password"); }
+        if c.donation.fallback_enabled { legs.push("donation.fallback_enabled"); }
+        if !c.donation.fallback_pool_url.trim().is_empty() { legs.push("donation.fallback_pool_url"); }
+        if !c.donation.fallback_worker.trim().is_empty() { legs.push("donation.fallback_worker"); }
+        if !c.donation.fallback_password.trim().is_empty() { legs.push("donation.fallback_password"); }
+        if c.hash_on_disconnect.enabled { legs.push("hash_on_disconnect"); }
+        if c.job_declaration.enabled { legs.push("job_declaration"); }
+        assert!(ok, "twin work toml fails pool-free legs: {:?}", legs);
+    }
 
     #[tokio::test]
     async fn firstlight_retains_and_observes_actual_network_task_cancellation() {

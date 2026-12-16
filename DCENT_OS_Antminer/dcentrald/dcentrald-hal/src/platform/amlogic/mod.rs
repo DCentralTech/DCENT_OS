@@ -72,12 +72,14 @@
 pub mod classic_pic;
 mod s19k_native_discovery;
 pub mod s21_psu;
+pub mod s21_variant_profiles;
 pub mod vnish_cold_boot;
 pub mod vnish_state;
 
 use dcentrald_common::amlogic_gpio437::{self, BootGpio437Policy, Gpio437DriveRecipe};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -195,6 +197,9 @@ pub struct AmlogicPlatform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmlogicNoPicProfile {
     S19k,
+    /// Distinct 7-MTD S19k Pro NoPic profile (`am3-aml-s19kpro` / `am3-s19kpro`,
+    /// BM1366 3x77 BHB5690x, GPIO437 0=ON/1=OFF), kept separate from 6-MTD `S19k`.
+    S19kPro,
     S21,
     /// Production BM1370 profile: A3HB70601/02, 65 chips per board.
     S21Pro,
@@ -208,6 +213,8 @@ pub enum AmlogicNoPicProfile {
     S19jProA,
     /// Exact BHB42612 Plus120 production PSU-controlled profile.
     S19jProPlus,
+    /// Exact BHB68701/03 T21 production BM1368 profile (APW11A@0x10, traced GPIO437 0=ON/1=OFF).
+    T21,
 }
 
 /// Held production formatter0x86452c, physical1/2/3 -> ttyS3/2/1.
@@ -409,6 +416,9 @@ fn amlogic_handoff_identity_matches_profile(
 ) -> bool {
     match expected {
         AmlogicNoPicProfile::S19k => platform == "am3-aml-s19k" && board_target == "am3-s19k",
+        AmlogicNoPicProfile::S19kPro => {
+            platform == "am3-aml-s19kpro" && board_target == "am3-s19kpro"
+        }
         AmlogicNoPicProfile::S21 => platform == "am3-aml-s21" && board_target == "am3-s21",
         AmlogicNoPicProfile::S21Pro => platform == "am3-aml-s21pro" && board_target == "am3-s21pro",
         AmlogicNoPicProfile::S21Xp => platform == "am3-aml-s21xp" && board_target == "am3-s21xp",
@@ -420,12 +430,14 @@ fn amlogic_handoff_identity_matches_profile(
         AmlogicNoPicProfile::S19jProPlus => {
             platform == "am3-aml-s19jproplus" && board_target == "am3-s19jproplus"
         }
+        AmlogicNoPicProfile::T21 => platform == "am3-aml-t21" && board_target == "am3-t21",
     }
 }
 
 fn amlogic_board_target_matches_profile(expected: AmlogicNoPicProfile, board_target: &str) -> bool {
     match expected {
         AmlogicNoPicProfile::S19k => board_target == "am3-s19k",
+        AmlogicNoPicProfile::S19kPro => board_target == "am3-s19kpro",
         AmlogicNoPicProfile::S21 => board_target == "am3-s21",
         AmlogicNoPicProfile::S21Pro => board_target == "am3-s21pro",
         AmlogicNoPicProfile::S21Xp => board_target == "am3-s21xp",
@@ -433,6 +445,7 @@ fn amlogic_board_target_matches_profile(expected: AmlogicNoPicProfile, board_tar
         AmlogicNoPicProfile::S19jXp => board_target == "am3-s19jxp",
         AmlogicNoPicProfile::S19jProA => board_target == "am3-s19jproa",
         AmlogicNoPicProfile::S19jProPlus => board_target == "am3-s19jproplus",
+        AmlogicNoPicProfile::T21 => board_target == "am3-t21",
     }
 }
 
@@ -551,6 +564,7 @@ impl AmlogicNoPicProfile {
     fn label(self) -> &'static str {
         match self {
             Self::S19k => "S19k Amlogic PSU control",
+            Self::S19kPro => "S19k Pro NoPic Amlogic PSU control",
             Self::S21 => "exact S21 Amlogic NoPic",
             Self::S21Pro => "S21 Pro Amlogic NoPic",
             Self::S21Xp => "S21 XP Amlogic NoPic",
@@ -558,12 +572,14 @@ impl AmlogicNoPicProfile {
             Self::S19jXp => "S19j XP Amlogic PSU control",
             Self::S19jProA => "S19j Pro A Amlogic PSU control",
             Self::S19jProPlus => "S19j Pro+ Amlogic PSU control",
+            Self::T21 => "T21 Amlogic APW11A PSU control",
         }
     }
 
     fn board_target(self) -> &'static str {
         match self {
             Self::S19k => "am3-s19k",
+            Self::S19kPro => "am3-s19kpro",
             Self::S21 => "am3-s21",
             Self::S21Pro => "am3-s21pro",
             Self::S21Xp => "am3-s21xp",
@@ -571,6 +587,7 @@ impl AmlogicNoPicProfile {
             Self::S19jXp => "am3-s19jxp",
             Self::S19jProA => "am3-s19jproa",
             Self::S19jProPlus => "am3-s19jproplus",
+            Self::T21 => "am3-t21",
         }
     }
 
@@ -579,26 +596,36 @@ impl AmlogicNoPicProfile {
     pub fn modern_s21_geometry(self) -> Option<(dcentrald_common::AsicProtocolIdentity, u8)> {
         use dcentrald_common::AsicProtocolIdentity;
         match self {
-            Self::S21 => Some((AsicProtocolIdentity::Bm1368, 108)),
+            Self::S21 | Self::T21 => Some((AsicProtocolIdentity::Bm1368, 108)),
             Self::S21Pro => Some((AsicProtocolIdentity::Bm1370, 65)),
             Self::S21Xp => Some((AsicProtocolIdentity::Bm1370, 91)),
             Self::S19Xp | Self::S19jXp => Some((AsicProtocolIdentity::Bm1366, 110)),
-            Self::S19k => None,
+            Self::S19k | Self::S19kPro => None,
             Self::S19jProA => Some((AsicProtocolIdentity::Bm1362, 126)),
             Self::S19jProPlus => Some((AsicProtocolIdentity::Bm1362, 120)),
         }
     }
 
     fn gpio_psu_profile(self, native_session: bool) -> Option<s21_psu::ProductionProfile> {
+        // Retail S21, S21 Pro, S21 XP, S19 XP, S19j XP, S19k / S19k Pro NoPic
+        // (native), and S19j Pro+ units ship with either APW12 (traced 12-15V
+        // keys 0x71/0x72/0x74/0x75..=0x77) or APW17 (0xc1/0xc2); ModernProXpAuto
+        // selects the exact rail law from the live PSU version read at 0x10.
+        // Track-1 S19k passthrough (native_session=false) keeps GPIO PSU unbound.
+        // T21 binds its traced APW11A voltage owner (`T21Apw11aVoltageOwner`).
         match (self, native_session) {
-            (Self::S19k, true) => Some(s21_psu::ProductionProfile::S19kApw121215),
-            (Self::S21 | Self::S19Xp | Self::S19jProA, _) => {
-                Some(s21_psu::ProductionProfile::S21Apw121215)
-            }
-            (Self::S19jXp, _) => Some(s21_psu::ProductionProfile::ModernApw171215),
-            (Self::S21Pro | Self::S21Xp | Self::S19jProPlus, _) => {
-                Some(s21_psu::ProductionProfile::ModernProXpAuto)
-            }
+            (Self::S19k | Self::S19kPro, true)
+            | (
+                Self::S21
+                | Self::S21Pro
+                | Self::S21Xp
+                | Self::S19Xp
+                | Self::S19jXp
+                | Self::S19jProPlus,
+                _,
+            ) => Some(s21_psu::ProductionProfile::ModernProXpAuto),
+            (Self::S19jProA, _) => Some(s21_psu::ProductionProfile::S21Apw121215),
+            (Self::T21, _) => Some(s21_psu::ProductionProfile::T21Apw11a),
             _ => None,
         }
     }
@@ -670,7 +697,10 @@ impl AmlogicNoPicAdmission {
                 expected.label()
             )));
         }
-        if expected == AmlogicNoPicProfile::S19k {
+        if matches!(
+            expected,
+            AmlogicNoPicProfile::S19k | AmlogicNoPicProfile::S19kPro
+        ) {
             return Err(HalError::Platform(
                 "S19k tty-to-physical-slot topology is unbound: held .88 evidence has ttyS1 answering 77 BM1366 chips while physical slot 0 is absent; use logical multi-UART discovery until unique ASIC-side EEPROM identity binds a slot"
                     .to_string(),
@@ -809,8 +839,8 @@ impl AmlogicNoPicAdmission {
     }
 
     /// Cold boot leaves reset454..456 low. Release only present boards after
-    /// same-owner PSU initialization; absent slots remain asserted. This is
-    /// serialized with terminal power cut, not a guessed TAS5782M mutation.
+    /// same-owner APW12/APW17 PSU initialization; absent slots remain asserted.
+    /// This is serialized with terminal power cut (no guessed audio-DAC writes).
     pub fn release_s21_resets(
         &self,
         service: &AmlogicPowerThermalService,
@@ -958,6 +988,7 @@ impl S19kNativeFanObservation {
 /// temperature observation, but it cannot mint a PSU-enable operation.
 #[derive(Debug)]
 pub struct S19kNativeAggregateAdmission {
+    profile: AmlogicNoPicProfile,
     board_target: String,
     populated_slots: [bool; 3],
 }
@@ -1034,7 +1065,20 @@ impl S19kNativeAggregateAdmission {
         // marker to the live boot and the checked GPIO437 rail state before
         // any mutation.
         let observed = s19k_native_discovery::detect_dcent_owned_profile()?;
-        let board_target = validate_amlogic_boot_safe_handoff(AmlogicNoPicProfile::S19k)?;
+        let board_target = match observed {
+            AmlogicNoPicProfile::S19k => {
+                validate_amlogic_boot_safe_handoff(AmlogicNoPicProfile::S19k)?
+            }
+            AmlogicNoPicProfile::S19kPro => {
+                validate_amlogic_boot_safe_handoff(AmlogicNoPicProfile::S19kPro)?
+            }
+            other => {
+                return Err(HalError::Platform(format!(
+                    "native S19k aggregate admission observed incompatible {} identity",
+                    other.label()
+                )));
+            }
+        };
         let populated_slots = read_plug_topology_checked()?;
         Self::from_profile_evidence(observed, &board_target, populated_slots, uart_available)
     }
@@ -1045,13 +1089,16 @@ impl S19kNativeAggregateAdmission {
         populated_slots: [bool; 3],
         uart_available: [bool; 3],
     ) -> Result<Self> {
-        if observed != AmlogicNoPicProfile::S19k {
+        if !matches!(
+            observed,
+            AmlogicNoPicProfile::S19k | AmlogicNoPicProfile::S19kPro
+        ) {
             return Err(HalError::Platform(format!(
                 "native S19k aggregate admission observed incompatible {} identity",
                 observed.label()
             )));
         }
-        if !amlogic_board_target_matches_profile(AmlogicNoPicProfile::S19k, board_target) {
+        if !amlogic_board_target_matches_profile(observed, board_target) {
             return Err(HalError::Platform(format!(
                 "native S19k aggregate admission refuses board target {board_target:?}"
             )));
@@ -1073,9 +1120,14 @@ impl S19kNativeAggregateAdmission {
             )));
         }
         Ok(Self {
+            profile: observed,
             board_target: board_target.to_owned(),
             populated_slots,
         })
+    }
+
+    pub fn profile(&self) -> AmlogicNoPicProfile {
+        self.profile
     }
 
     pub fn board_target(&self) -> &str {
@@ -1100,7 +1152,7 @@ impl S19kNativeAggregateAdmission {
     pub fn spawn_thermal_observation_service(&self) -> Result<AmlogicPowerThermalService> {
         let mut service = AmlogicPowerThermalService::spawn_with_required_slots(
             self.populated_slots,
-            AmlogicNoPicProfile::S19k,
+            self.profile,
         )?;
         service.psu_enable_operation_available = false;
         Ok(service)
@@ -1131,6 +1183,10 @@ impl S19kNativeAggregateAdmission {
 }
 
 impl S19kNativePopulationAdmission {
+    pub fn profile(&self) -> AmlogicNoPicProfile {
+        self.aggregate.profile()
+    }
+
     pub fn board_target(&self) -> &str {
         self.aggregate.board_target()
     }
@@ -1148,7 +1204,7 @@ impl S19kNativePopulationAdmission {
     pub fn spawn_power_thermal_service(&self) -> Result<AmlogicPowerThermalService> {
         let mut service = AmlogicPowerThermalService::spawn_with_required_slots_and_generation(
             self.populated_slots(),
-            AmlogicNoPicProfile::S19k,
+            self.aggregate.profile(),
             Some(Arc::clone(&self.generation)),
         )?;
         service.psu_enable_operation_available = true;
@@ -1316,7 +1372,7 @@ fn amlogic_slot_from_serial_device(
         // `.88`: plug topology [false,true,true], but ttyS1 and ttyS2 each
         // answer 77 BM1366 chips. Therefore ttyS1->slot0 is directly false;
         // no alternative S19k tty-to-slot permutation is proven offline.
-        AmlogicNoPicProfile::S19k => None,
+        AmlogicNoPicProfile::S19k | AmlogicNoPicProfile::S19kPro => None,
         // Exact production formatter0x86452c: physical1/2/3 -> ttyS3/2/1.
         AmlogicNoPicProfile::S21
         | AmlogicNoPicProfile::S21Pro
@@ -1324,7 +1380,8 @@ fn amlogic_slot_from_serial_device(
         | AmlogicNoPicProfile::S19Xp
         | AmlogicNoPicProfile::S19jXp
         | AmlogicNoPicProfile::S19jProA
-        | AmlogicNoPicProfile::S19jProPlus => S21_UARTS
+        | AmlogicNoPicProfile::S19jProPlus
+        | AmlogicNoPicProfile::T21 => S21_UARTS
             .iter()
             .position(|path| *path == serial_device)
             .map(|slot| slot as u8),
@@ -1566,11 +1623,10 @@ impl ChainAccess for AmlogicChainAccess {
 /// Source of falling-edge counts for one fan tach line. Abstracted so
 /// unit tests can mock the edge stream without real GPIO hardware.
 pub(crate) trait FanTachSource: Send + Sync {
-    /// Sample falling edges over the given window and return the count. Any
-    /// kernel/poll/read failure invalidates the complete sample; partial counts
-    /// must never be promoted to cooling evidence.
-    /// Must be a non-blocking-style budget: implementations should bound
-    /// the call to `window` regardless of whether edges arrive.
+    /// Return the count from one complete `window`. Partial counts from a
+    /// failed window must never become cooling evidence. The sysfs source may
+    /// restart after an early malformed read, with at most half a window of
+    /// extra polling time inside the serial fan owner's two-second deadline.
     fn sample_falling_edges(&self, window: Duration) -> std::io::Result<u32>;
 }
 
@@ -1640,7 +1696,7 @@ impl SysfsFallingEdgeCounter {
 
         // Drain any latched event so the first poll() represents the
         // first edge inside the sample window.
-        drain_value_fd(fd.as_raw_fd()).map_err(|e| {
+        prime_fan_tach(|| drain_value_fd(fd.as_raw_fd())).map_err(|e| {
             HalError::Fan(format!(
                 "fan tach gpio{} initial value read failed: {}",
                 gpio, e
@@ -1655,17 +1711,43 @@ impl SysfsFallingEdgeCounter {
 /// in the sense that sysfs latches one event until the value is read; a
 /// fresh read primes the next event.
 fn drain_value_fd(fd: i32) -> std::io::Result<()> {
-    use std::io;
     let mut buf = [0u8; 8];
+    // SAFETY: the owner keeps fd open, and read is bounded by the stack buffer.
+    let bytes_read;
     unsafe {
         if libc::lseek(fd, 0, libc::SEEK_SET) < 0 {
             return Err(io::Error::last_os_error());
         }
-        if libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) < 0 {
+        bytes_read = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        if bytes_read < 0 {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok(())
+    validate_fan_tach_value(&buf[..bytes_read as usize])
+}
+
+fn validate_fan_tach_value(value: &[u8]) -> std::io::Result<()> {
+    if matches!(value, b"0\n" | b"1\n") {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "fan tach GPIO did not return a sysfs logic level",
+        ))
+    }
+}
+
+/// A transient read failure before counting starts may be retried once.
+/// Failures within the measurement window invalidate that entire window.
+fn prime_fan_tach(mut read: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    match read() {
+        Err(error) if matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::Interrupted) => {
+            read()
+        }
+        result => result,
+    }
 }
 
 /// Classify one sysfs GPIO poll result. Linux kernfs reports a valid sysfs
@@ -1673,7 +1755,6 @@ fn drain_value_fd(fd: i32) -> std::io::Result<()> {
 /// authoritative even when `POLLERR` accompanies it. Bare `POLLERR`, hangup,
 /// and invalid-descriptor events are evidence failures.
 fn tach_poll_has_edge(revents: libc::c_short) -> std::io::Result<bool> {
-    use std::io;
     if revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
         return Err(io::Error::other(format!(
             "fan tach poll reported error revents=0x{revents:04X}"
@@ -1690,18 +1771,46 @@ fn tach_poll_has_edge(revents: libc::c_short) -> std::io::Result<bool> {
     Ok(false)
 }
 
+enum TachWindow {
+    Complete(u32),
+    MalformedLevel(io::Error),
+}
+
+fn sample_tach_with_recovery(
+    gpio: u32,
+    retry_until: Instant,
+    mut measure_window: impl FnMut() -> io::Result<TachWindow>,
+) -> io::Result<u32> {
+    let sample = match measure_window()? {
+        TachWindow::MalformedLevel(error) if Instant::now() < retry_until => {
+            tracing::debug!(gpio, %error, "Restarting fan tach window after malformed GPIO value");
+            measure_window()?
+        }
+        sample => sample,
+    };
+    match sample {
+        TachWindow::Complete(edges) => Ok(edges),
+        TachWindow::MalformedLevel(error) => Err(error),
+    }
+}
+
 impl FanTachSource for SysfsFallingEdgeCounter {
-    fn sample_falling_edges(&self, window: Duration) -> std::io::Result<u32> {
+    fn sample_falling_edges(&self, window: Duration) -> io::Result<u32> {
+        let retry_until = Instant::now() + window / 2;
+        sample_tach_with_recovery(self.gpio, retry_until, || self.measure_window(window))
+    }
+}
+
+impl SysfsFallingEdgeCounter {
+    fn measure_window(&self, window: Duration) -> io::Result<TachWindow> {
         let raw_fd = self.fd.as_raw_fd();
+        prime_fan_tach(|| drain_value_fd(raw_fd))?;
         let deadline = Instant::now() + window;
         let mut edges: u32 = 0;
 
         // Hard cap: even if the kernel storms us with bogus events
         // (e.g. floating tach line), don't loop forever.
         const MAX_EDGES_PER_WINDOW: u32 = 100_000;
-
-        // Make sure we start from a known-clean state.
-        drain_value_fd(raw_fd)?;
 
         loop {
             let remaining = match deadline.checked_duration_since(Instant::now()) {
@@ -1740,8 +1849,15 @@ impl FanTachSource for SysfsFallingEdgeCounter {
                         ),
                     ));
                 }
-                // Re-arm the latch so the next falling edge fires POLLPRI again.
-                drain_value_fd(raw_fd)?;
+                // A malformed value invalidates every edge from this window.
+                // A retry re-primes the latch and starts again with zero edges.
+                if let Err(error) = drain_value_fd(raw_fd) {
+                    return if error.kind() == io::ErrorKind::InvalidData {
+                        Ok(TachWindow::MalformedLevel(error))
+                    } else {
+                        Err(error)
+                    };
+                }
             } else {
                 return Err(std::io::Error::other(format!(
                     "fan tach gpio{} poll woke without POLLPRI (revents=0x{:04X})",
@@ -1750,7 +1866,7 @@ impl FanTachSource for SysfsFallingEdgeCounter {
             }
         }
 
-        Ok(edges)
+        Ok(TachWindow::Complete(edges))
     }
 }
 
@@ -1927,9 +2043,8 @@ impl AmlogicFan {
         }
     }
 
-    /// Observe every tach input in one shared wall-clock window. Sampling the
-    /// four one-second counters sequentially used to stall the serial miner for
-    /// roughly four seconds and a later telemetry read repeated the stall.
+    /// Start every tach input in parallel. A slot that restarts its own window
+    /// leaves the completed measurements on peer slots intact.
     fn sample_all_rpm(&self) -> Vec<(u8, u32)> {
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(self.tach_sources.len());
@@ -1980,7 +2095,7 @@ impl FanAccess for AmlogicFan {
         // PWM range), which silently rendered profile PWM 30 as ~24% duty.
         // Bosminer fan-autoconfigure on .78 falls back to 25% as the spinning
         // floor — at /127 we'd never reach that floor for home-mining
-        // configs. Per Phase H.6 expert-agent finding (Thermal+Perf).
+        // configs. Per Phase H hardware review finding (Thermal+Perf).
         let duty_ns = amlogic_pwm_percent_to_duty_ns(pwm, self.period_ns);
         let duty_str = duty_ns.to_string();
         // Set both front and rear fans to the same speed
@@ -2847,9 +2962,38 @@ impl AmlogicThermalPort {
     /// fabric owner. Unpowered/unpopulated endpoints remain explicit evidence
     /// in the returned snapshot rather than causing an adapter reset.
     pub fn read_board_temperatures(&self, deadline: Instant) -> AmlogicTemperatureSnapshot {
+        self.read_board_temperatures_while_active(deadline, || true)
+    }
+
+    /// Check the caller's lifetime before submitting each retained query.
+    /// An issued transaction keeps its absolute deadline and is joined by
+    /// the caller. Endpoints skipped after cancellation remain uncovered.
+    pub fn read_board_temperatures_while_active(
+        &self,
+        deadline: Instant,
+        active: impl Fn() -> bool,
+    ) -> AmlogicTemperatureSnapshot {
+        self.read_board_temperatures_until_limit(deadline, active, f32::INFINITY)
+    }
+
+    /// End a runtime sweep on the first admitted reading at or above the
+    /// cutoff. Keep that reading even if other board endpoints remain unread.
+    pub fn read_board_temperatures_until_limit(
+        &self,
+        deadline: Instant,
+        active: impl Fn() -> bool,
+        cutoff_celsius: f32,
+    ) -> AmlogicTemperatureSnapshot {
         let mut readings = Vec::with_capacity(AMLOGIC_TEMPERATURE_ENDPOINTS.len());
         let mut unavailable = Vec::new();
-        for endpoint in AMLOGIC_TEMPERATURE_ENDPOINTS {
+        // Optional diagnostic reads must not spend the shared deadline
+        // before the inlet and outlet on a populated hashboard are sampled.
+        let mut endpoints = AMLOGIC_TEMPERATURE_ENDPOINTS;
+        endpoints.sort_by_key(|endpoint| !self.required_slots[usize::from(endpoint.slot)]);
+        for endpoint in endpoints {
+            if !active() {
+                break;
+            }
             match self
                 .i2c
                 .read_lm75_temperature_register_at(endpoint.address, deadline)
@@ -2859,6 +3003,9 @@ impl AmlogicThermalPort {
                 // as "unavailable" while a cooler endpoint survives.
                 Ok(register) if register.celsius() >= -40.0 => {
                     readings.push(AmlogicTemperatureReading { endpoint, register });
+                    if register.celsius() >= cutoff_celsius {
+                        break;
+                    }
                 }
                 Ok(register) => unavailable.push(AmlogicTemperatureUnavailable {
                     endpoint,
@@ -2888,11 +3035,15 @@ impl AmlogicThermalPort {
 /// Resolve the PSU enable GPIO. Name-first `PWR_CONTROL`, legacy sysfs 437
 /// only when the DT name is absent.
 ///
-/// gpio437 polarity is **board_target scoped** (not one Amlogic pin):
-///   - S21-class NoPic: 1=ON / SafeOff=0
-///   - S19k / am3-s19k: 0=ON / 1=OFF
-/// Software SafeOff is not VerifiedRailCut. S21/VNish `echo 1` is that
-/// board_target's start pattern, not a universal enable.
+/// gpio437 polarity is **board_target scoped** (not one Amlogic pin), and
+/// since the s21xp reconciliation (commit `da26d87a0`: two independent
+/// vendor traces, Braiins r13 + Vnish 1.2.7 disasm) the software SoT for
+/// the Amlogic family — S19k/am3-s19k AND exact S21/S21 Pro/S21 XP (the
+/// latter via their R14 production model→ASIC-profile→PSU-controller
+/// factory chain) — is **0=ON, 1=OFF active-LOW**. The pre-R13
+/// "S21-class NoPic: 1=ON / SafeOff=0" reading is retired (it misread the
+/// RE2 catalog's Dir/boot-initial column). Software traces are not DMM
+/// rail measurements; Software SafeOff is not VerifiedRailCut.
 pub fn resolve_psu_gpio_global() -> Result<u32> {
     let resolved =
         crate::gpio_name_resolver::resolve_name_or_legacy("PWR_CONTROL", GPIO_PSU_ENABLE)?;
@@ -3034,25 +3185,25 @@ fn drive_psu_checked_at(
             .map_err(|cause| HalError::Platform(format!("{} export: {cause}", operation())))?;
         std::thread::sleep(Duration::from_millis(100));
     }
-    // Inversion changes must happen while input; changing active_low on an
-    // existing output must never generate an unrequested ON edge.
-    let active_low = fs::read_to_string(base.join("active_low"))
-        .map_err(|cause| HalError::Platform(format!("{} active_low: {cause}", operation())))?;
-    if active_low.trim() != "0" {
-        write(&base.join("direction"), "in")
-            .map_err(|cause| HalError::Platform(format!("{} input: {cause}", operation())))?;
-        if fs::read_to_string(base.join("direction"))?.trim() != "in" {
-            return Err(HalError::Platform(
-                "GPIO437 inversion normalization requires input readback".into(),
-            ));
-        }
-        write(&base.join("active_low"), "0")
-            .map_err(|cause| HalError::Platform(format!("{} normalize: {cause}", operation())))?;
-    }
-    read_psu_active_low_disabled_checked_at(gpio_root, n)?;
+    // The pinned A113D Image (d5013ac9...) implements direction_store at
+    // 0x34e110 with gpiod_direction_output_raw. active_low_store at 0x34e8b8
+    // changes the descriptor/edge interpretation without writing the latch.
+    // Hold raw OFF while normalizing the logical value attribute.
     write(&base.join("direction"), recipe.off_direction()).map_err(|cause| {
         HalError::Platform(format!("{} initial OFF direction: {cause}", operation()))
     })?;
+    let active_low = fs::read_to_string(base.join("active_low"))
+        .map_err(|cause| HalError::Platform(format!("{} active_low: {cause}", operation())))?;
+    if active_low.trim() != "0" {
+        write(&base.join("active_low"), "0")
+            .map_err(|cause| HalError::Platform(format!("{} normalize: {cause}", operation())))?;
+    }
+    if read_psu_enabled_on_with_recipe_at(gpio_root, n, recipe)? {
+        return Err(HalError::Platform(format!(
+            "{} initial OFF readback mismatch",
+            operation()
+        )));
+    }
     let raw = if on {
         recipe.on_raw()
     } else {
@@ -3277,7 +3428,7 @@ fn prepare_management_i2c_pinmux() -> std::io::Result<()> {
 /// **Bug fix history**: Pre-2026-04-29 this const declared `(0x73, ...)`
 /// which was the decimal-as-hex confusion (decimal 73 = hex 0x49). The
 /// raw I²C ioctl at line ~488 would NACK on hex 0x73 (no device present),
-/// so temperature reads silently failed. Per Phase H.5 expert-agent
+/// so temperature reads silently failed. Per Phase H hardware review
 /// finding (Thermal+Perf).
 ///
 /// The table below is keyed by physical slot, not a runtime chain count.
@@ -3528,10 +3679,7 @@ fn config_for_dcentos_platform(marker: &str) -> Result<Option<PlatformConfig>> {
         "am3-aml-s21xp" => Ok(Some(PlatformConfig::s21xp_amlogic())),
         "am3-aml-s19jproa" => Ok(Some(PlatformConfig::s19jproa_amlogic())),
         "am3-aml-s19jproplus" => Ok(Some(PlatformConfig::s19jproplus_amlogic())),
-        "am3-aml-t21" => Err(HalError::Platform(
-            "Amlogic T21 controller/PIC/PSU profile is unresolved; refusing S21 NoPic fallback"
-                .to_string(),
-        )),
+        "am3-aml-t21" => Ok(Some(PlatformConfig::t21_amlogic())),
         // These targets use a per-hashboard controller and cannot inherit a
         // NoPic profile merely because the control board is also A113D.
         "am3-aml-s19jpro" => Ok(Some(PlatformConfig::s19jpro_classic_amlogic())),
@@ -3553,6 +3701,7 @@ fn nopic_profile_for_model_value(model: &str) -> Option<AmlogicNoPicProfile> {
         "antminers19jpro+" | "antminers19jproplus" | "s19jpro+" | "s19jproplus" => {
             Some(AmlogicNoPicProfile::S19jProPlus)
         }
+        "antminert21" | "t21" => Some(AmlogicNoPicProfile::T21),
         _ => None,
     }
 }
@@ -3579,17 +3728,12 @@ fn nopic_profile_for_bosminer_toml(source: &str) -> Result<Option<AmlogicNoPicPr
 
 fn config_for_bosminer_model(source: &str) -> Result<Option<PlatformConfig>> {
     let model = bosminer_model_value(source)?;
-    let normalized_model = model.as_deref().map(normalize_model_token);
-    if matches!(normalized_model.as_deref(), Some("antminert21" | "t21")) {
-        return Err(HalError::Platform(
-            "Amlogic T21 controller/PIC/PSU profile is unresolved; refusing lower-priority S21 fallback"
-                .to_string(),
-        ));
-    }
 
     Ok(
         match model.as_deref().and_then(nopic_profile_for_model_value) {
-            Some(AmlogicNoPicProfile::S19k) => Some(PlatformConfig::s19k_amlogic()),
+            Some(AmlogicNoPicProfile::S19k | AmlogicNoPicProfile::S19kPro) => {
+                Some(PlatformConfig::s19k_amlogic())
+            }
             Some(AmlogicNoPicProfile::S21) => Some(PlatformConfig::s21_amlogic()),
             Some(AmlogicNoPicProfile::S21Pro) => Some(PlatformConfig::s21pro_amlogic()),
             Some(AmlogicNoPicProfile::S21Xp) => Some(PlatformConfig::s21xp_amlogic()),
@@ -3597,6 +3741,7 @@ fn config_for_bosminer_model(source: &str) -> Result<Option<PlatformConfig>> {
             Some(AmlogicNoPicProfile::S19jXp) => Some(PlatformConfig::s19jxp_amlogic()),
             Some(AmlogicNoPicProfile::S19jProA) => Some(PlatformConfig::s19jproa_amlogic()),
             Some(AmlogicNoPicProfile::S19jProPlus) => Some(PlatformConfig::s19jproplus_amlogic()),
+            Some(AmlogicNoPicProfile::T21) => Some(PlatformConfig::t21_amlogic()),
             None => None,
         },
     )
@@ -3604,7 +3749,8 @@ fn config_for_bosminer_model(source: &str) -> Result<Option<PlatformConfig>> {
 
 fn nopic_profile_for_dcentos_marker(marker: &str) -> Option<AmlogicNoPicProfile> {
     match marker.trim().to_ascii_lowercase().as_str() {
-        "am3-aml-s19k" | "am3-aml-s19kpro" => Some(AmlogicNoPicProfile::S19k),
+        "am3-aml-s19k" => Some(AmlogicNoPicProfile::S19k),
+        "am3-aml-s19kpro" => Some(AmlogicNoPicProfile::S19kPro),
         "am3-aml-s21" => Some(AmlogicNoPicProfile::S21),
         "am3-aml-s21pro" => Some(AmlogicNoPicProfile::S21Pro),
         "am3-aml-s21xp" => Some(AmlogicNoPicProfile::S21Xp),
@@ -3612,6 +3758,7 @@ fn nopic_profile_for_dcentos_marker(marker: &str) -> Option<AmlogicNoPicProfile>
         "am3-aml-s19jxp" => Some(AmlogicNoPicProfile::S19jXp),
         "am3-aml-s19jproa" => Some(AmlogicNoPicProfile::S19jProA),
         "am3-aml-s19jproplus" => Some(AmlogicNoPicProfile::S19jProPlus),
+        "am3-aml-t21" => Some(AmlogicNoPicProfile::T21),
         _ => None,
     }
 }
@@ -4079,9 +4226,11 @@ mod tests {
             crate::platform::VoltageControllerKind::ClassicAmlFw89
         );
         assert!(nopic_profile_for_dcentos_marker("am3-aml-s19jpro").is_none());
-        let t21_error = config_for_dcentos_platform("am3-aml-t21")
-            .expect_err("T21 must not inherit the S21 NoPic profile");
-        assert!(t21_error.to_string().contains("profile is unresolved"));
+        let t21 = config_for_dcentos_platform("am3-aml-t21")
+            .unwrap()
+            .expect("am3-aml-t21 resolves its own exact T21 profile");
+        assert_eq!(t21.name, PlatformConfig::t21_amlogic().name);
+        assert_ne!(t21.name, PlatformConfig::s21_amlogic().name);
         assert_eq!(
             config_for_dcentos_platform("am3-aml-s21xp")
                 .unwrap()
@@ -4131,9 +4280,11 @@ mod tests {
                 }
             );
         }
-        let t21_error = config_for_bosminer_model("[format]\nmodel = 'Antminer T21'")
-            .expect_err("exact T21 evidence must stop lower-priority profile fallback");
-        assert!(t21_error.to_string().contains("profile is unresolved"));
+        let t21 = config_for_bosminer_model("[format]\nmodel = 'Antminer T21'")
+            .unwrap()
+            .expect("exact T21 evidence resolves its own dedicated profile");
+        assert_eq!(t21.name, PlatformConfig::t21_amlogic().name);
+        assert_ne!(t21.name, PlatformConfig::s21_amlogic().name);
         assert_eq!(
             config_for_bosminer_model("[format]\nmodel = 'Antminer S21 XP'")
                 .unwrap()
@@ -4146,7 +4297,10 @@ mod tests {
             Some(AmlogicNoPicProfile::S21Xp)
         );
         assert_eq!(nopic_profile_for_model_value("s21+"), None);
-        assert_eq!(nopic_profile_for_model_value("t21"), None);
+        assert_eq!(
+            nopic_profile_for_model_value("t21"),
+            Some(AmlogicNoPicProfile::T21)
+        );
         for model in ["Antminer S19 XP", "Antminer S19j XP"] {
             let config = config_for_bosminer_model(&format!("[format]\nmodel = {model:?}"))
                 .unwrap()
@@ -4629,28 +4783,52 @@ mod tests {
         fs::write(gpio.join("value"), "0").unwrap();
         let recipe = amlogic_gpio437::resolve_drive_recipe("am3-s19k").unwrap();
         let mut writes = Vec::new();
-        drive_psu_checked_at(&root, 437, recipe, false, |path, value| {
-            writes.push((
-                path.file_name().unwrap().to_string_lossy().into_owned(),
-                value.to_owned(),
-            ));
-            if path.ends_with("direction") && matches!(value, "high" | "low") {
-                fs::write(path, "out")?;
-                fs::write(
-                    path.with_file_name("value"),
-                    if value == "high" { "1" } else { "0" },
-                )
-            } else {
-                fs::write(path, value)
+        let mut samples = Vec::new();
+        // Inherited logical 0 with active_low=1 is driven raw 1.
+        let mut raw = Some(1u8);
+        let result = drive_psu_checked_at(&root, 437, recipe, false, |path, value| {
+            let attr = path.file_name().unwrap().to_str().unwrap();
+            writes.push((attr.to_owned(), value.to_owned()));
+            fs::write(path, value)?;
+            let inversion = u8::from(fs::read_to_string(gpio.join("active_low"))? == "1");
+            match (attr, value) {
+                ("direction", "in") => raw = None,
+                ("direction", level @ ("high" | "out" | "low")) => {
+                    raw = Some(u8::from(level == "high"));
+                    fs::write(path, "out")?;
+                }
+                ("value", logical @ ("0" | "1")) => {
+                    raw = Some(u8::from(logical == "1") ^ inversion);
+                }
+                ("active_low", _) => {}
+                _ => panic!("unexpected sysfs operation"),
             }
-        })
-        .unwrap();
+            if let Some(level) = raw {
+                fs::write(gpio.join("value"), (level ^ inversion).to_string())?;
+            }
+            samples.push(serde_json::json!({
+                "op": format!("{attr}:{value}"), "ok": true, "raw": raw
+            }));
+            Ok(())
+        });
+        let record = serde_json::json!({
+            "target": "am3-s19k", "gpio": 437, "polarity": "active_low",
+            "inherited": {"direction": "out", "raw": 1, "active_low": 1}, "phase": "runtime-off",
+            "fault": "none", "samples": samples, "success": result.is_ok()
+        });
+        println!("WP15_GPIO_TRACE {record}");
+        if let Some(dir) = std::env::var_os("WP15_GPIO_TRACE_DIR") {
+            let dir = Path::new(&dir);
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("am3-s19k-runtime-off.json"), record.to_string()).unwrap();
+        }
+        assert!(result.is_ok());
+        assert!(samples.iter().all(|sample| sample["raw"].as_u64() == Some(1)));
         assert_eq!(
             writes,
             vec![
-                ("direction".into(), "in".into()),
-                ("active_low".into(), "0".into()),
                 ("direction".into(), "high".into()),
+                ("active_low".into(), "0".into()),
                 ("value".into(), "1".into())
             ]
         );
@@ -4691,6 +4869,19 @@ mod tests {
         for value in ["0", "1"] {
             fs::write(gpio.join("value"), value).unwrap();
             assert!(read_psu_enabled_on_with_recipe_at(&root, 437, recipe).is_err());
+        }
+        // A driver accepting a write without normalizing inversion or
+        // establishing output cannot authorize a subsequent logical ON.
+        for (initial_mode, initial_direction) in [("1", "out"), ("0", "in")] {
+            fs::write(gpio.join("active_low"), initial_mode).unwrap();
+            fs::write(gpio.join("direction"), initial_direction).unwrap();
+            let mut wrote_value = false;
+            let result = drive_psu_checked_at(&root, 437, recipe, true, |path, _| {
+                wrote_value |= path.ends_with("value");
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert!(!wrote_value);
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -4971,6 +5162,242 @@ mod tests {
         assert_eq!(extreme.hottest_celsius(), Some(125.0));
     }
 
+    #[test]
+    fn startup_temperature_sampling_stops_after_the_issued_endpoint_retires() {
+        use crate::i2c::I2cRequest;
+
+        let (i2c, requests) = I2cServiceHandle::for_unit_tests();
+        let port = AmlogicThermalPort {
+            i2c,
+            required_slots: [true, true, true],
+            s21_psu: None,
+        };
+        let active = Arc::new(AtomicBool::new(true));
+        let worker_active = Arc::clone(&active);
+        let worker = std::thread::spawn(move || {
+            match requests.recv_timeout(Duration::from_secs(1)).unwrap() {
+                I2cRequest::ReadLm75TemperatureRegister { addr, reply_tx } => {
+                    assert_eq!(addr, 0x48);
+                    worker_active.store(false, Ordering::Release);
+                    reply_tx.send(Ok(Lm75TemperatureRegister::from_raw_be(48 * 256))).unwrap();
+                }
+                other => panic!("unexpected first thermal request {other:?}"),
+            }
+            requests
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let partial = port.read_board_temperatures_while_active(deadline, || active.load(Ordering::Acquire));
+        let requests = worker.join().unwrap();
+        assert!(requests.try_recv().is_err());
+        assert_eq!(partial.hottest_celsius(), Some(48.0));
+        assert_eq!(partial.readings().len(), 1);
+        assert!(!partial.required_coverage().is_complete());
+
+        let cancelled = port.read_board_temperatures_while_active(deadline, || false);
+        assert!(cancelled.readings().is_empty());
+        let expired = port.read_board_temperatures_while_active(Instant::now(), || true);
+        assert!(expired.readings().is_empty());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn runtime_temperature_sampling_preserves_first_hot_reading_and_stops() {
+        use crate::i2c::I2cRequest;
+
+        let cutoff = 80.0;
+        for (samples, hottest, complete) in [
+            (vec![50 * 256, 80 * 256], 80.0, false),
+            (vec![-42 * 256, 79 * 256 + 128, 80 * 256], 80.0, false),
+            (
+                vec![50 * 256, 56 * 256, 59 * 256, 62 * 256, 75 * 256, 79 * 256 + 128],
+                79.5,
+                true,
+            ),
+        ] {
+            let (i2c, requests) = I2cServiceHandle::for_unit_tests();
+            let port = AmlogicThermalPort {
+                i2c,
+                required_slots: [true, true, true],
+                s21_psu: None,
+            };
+            let worker = std::thread::spawn(move || {
+                for (endpoint, raw) in AMLOGIC_TEMPERATURE_ENDPOINTS.into_iter().zip(samples) {
+                    match requests.recv_timeout(Duration::from_secs(1)).unwrap() {
+                        I2cRequest::ReadLm75TemperatureRegister { addr, reply_tx } => {
+                            assert_eq!(addr, endpoint.address);
+                            reply_tx
+                                .send(Ok(Lm75TemperatureRegister::from_raw_be(raw)))
+                                .unwrap();
+                        }
+                        other => panic!("unexpected thermal request {other:?}"),
+                    }
+                }
+                requests
+            });
+            let snapshot = port.read_board_temperatures_until_limit(
+                Instant::now() + Duration::from_secs(2),
+                || true,
+                cutoff,
+            );
+            let requests = worker.join().unwrap();
+            assert!(requests.try_recv().is_err(), "queried beyond the cutoff");
+            assert_eq!(snapshot.hottest_celsius(), Some(hottest));
+            assert_eq!(snapshot.required_coverage().is_complete(), complete);
+        }
+    }
+
+    #[cfg(feature = "sim-hal")]
+    struct TemperatureSweepBackend {
+        identity: usize,
+        readings: &'static [(u8, i16)],
+        blocked: Option<u8>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        transfers: std::sync::Mutex<Vec<u8>>,
+    }
+
+    #[cfg(feature = "sim-hal")]
+    impl crate::i2c::I2cSimBackend for TemperatureSweepBackend {
+        fn write(&self, _bus: u8, _addr: u8, _bytes: &[u8]) -> Result<usize> {
+            panic!("temperature sweep attempted a standalone write")
+        }
+
+        fn read(&self, _bus: u8, _addr: u8, _buffer: &mut [u8]) -> Result<usize> {
+            panic!("temperature sweep attempted a standalone read")
+        }
+
+        fn write_read(&self, bus: u8, addr: u8, bytes: &[u8], buffer: &mut [u8]) -> Result<()> {
+            assert_eq!(bytes, &[0]);
+            assert_eq!(buffer.len(), 2);
+            self.transfers.lock().unwrap().push(addr);
+            if self.blocked == Some(addr) {
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3));
+            }
+            let raw = self
+                .readings
+                .iter()
+                .find(|(address, _)| *address == addr)
+                .map(|(_, raw)| *raw)
+                .ok_or_else(|| HalError::I2cEndpointNotReady {
+                    bus,
+                    addr,
+                    detail: "modeled absent temperature endpoint".into(),
+                })?;
+            buffer.copy_from_slice(&raw.to_be_bytes());
+            Ok(())
+        }
+
+        fn service_identity(&self) -> Option<usize> {
+            Some(self.identity)
+        }
+    }
+
+    #[cfg(feature = "sim-hal")]
+    fn model_temperature_sweep(
+        populated: [bool; 3],
+        readings: &'static [(u8, i16)],
+        blocked: Option<u8>,
+    ) -> (AmlogicTemperatureSnapshot, Vec<u8>) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let (release, wait) = std::sync::mpsc::channel();
+        let backend = Arc::new(TemperatureSweepBackend {
+            identity: usize::MAX - 20_000 - NEXT.fetch_add(1, Ordering::Relaxed),
+            readings,
+            blocked,
+            release: std::sync::Mutex::new(wait),
+            transfers: std::sync::Mutex::default(),
+        });
+        let mut owner = crate::i2c::spawn_owned_sim_i2c_service(
+            AMLOGIC_MANAGEMENT_I2C_BUS,
+            backend.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        let port = AmlogicThermalPort {
+            i2c: owner.request_handle(),
+            required_slots: populated,
+            s21_psu: None,
+        };
+        let started = Instant::now();
+        let snapshot = port.read_board_temperatures_until_limit(
+            started + Duration::from_millis(750),
+            || true,
+            80.0,
+        );
+        let elapsed = started.elapsed();
+        drop(release);
+        owner
+            .close_and_join_until(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let transfers = backend.transfers.lock().unwrap().clone();
+        eprintln!(
+            "transfers={transfers:x?} elapsed={elapsed:?} hottest={:?} missing={:?}",
+            snapshot.hottest_celsius(),
+            snapshot.required_coverage().missing_slots(),
+        );
+        (snapshot, transfers)
+    }
+
+    #[cfg(feature = "sim-hal")]
+    #[test]
+    fn runtime_temperature_populated_cool_pair_survives_an_empty_slot_stall() {
+        // Retained S21 BHB68606 connector 2 roles and the 42.0/55.5 C pair.
+        let (snapshot, transfers) = model_temperature_sweep(
+            [false, true, false],
+            &[(0x49, 42 * 256), (0x4d, 55 * 256 + 128)],
+            Some(0x48),
+        );
+        assert!(snapshot.required_coverage().is_complete());
+        assert_eq!(snapshot.hottest_celsius(), Some(55.5));
+        assert_eq!(transfers, [0x49, 0x4d, 0x48]);
+    }
+
+    #[cfg(feature = "sim-hal")]
+    #[test]
+    fn runtime_temperature_populated_hot_outlet_precedes_an_empty_slot_stall() {
+        let (snapshot, transfers) = model_temperature_sweep(
+            [false, true, false],
+            &[(0x49, 42 * 256), (0x4d, 80 * 256)],
+            Some(0x48),
+        );
+        assert_eq!(snapshot.hottest_celsius(), Some(80.0));
+        assert_eq!(transfers, [0x49, 0x4d]);
+    }
+
+    #[cfg(feature = "sim-hal")]
+    #[test]
+    fn runtime_temperature_populated_priority_preserves_missing_and_optional_evidence() {
+        let (snapshot, transfers) = model_temperature_sweep(
+            [false, true, true],
+            &[(0x49, 42 * 256), (0x4a, 55 * 256), (0x4e, 81 * 256)],
+            None,
+        );
+        assert_eq!(snapshot.required_coverage().missing_slots(), [1]);
+        assert_eq!(snapshot.hottest_celsius(), Some(81.0));
+        assert_eq!(transfers, [0x49, 0x4d, 0x4a, 0x4e]);
+
+        let (snapshot, transfers) = model_temperature_sweep(
+            [false, true, true],
+            &[(0x49, 42 * 256), (0x4a, 55 * 256), (0x4e, 81 * 256)],
+            Some(0x4d),
+        );
+        assert_eq!(snapshot.required_coverage().missing_slots(), [1, 2]);
+        assert_eq!(snapshot.hottest_celsius(), Some(42.0));
+        assert_eq!(transfers, [0x49, 0x4d]);
+
+        let (snapshot, transfers) = model_temperature_sweep(
+            [false, true, false],
+            &[(0x49, 42 * 256), (0x4d, 55 * 256), (0x48, 80 * 256)],
+            None,
+        );
+        assert!(snapshot.required_coverage().is_complete());
+        assert_eq!(snapshot.hottest_celsius(), Some(80.0));
+        assert_eq!(transfers, [0x49, 0x4d, 0x48]);
+    }
+
     // ---------------------------------------------------------------------
     // W3.1 — am3-aml hashboard EEPROM write-deny parity with am2
     // ---------------------------------------------------------------------
@@ -5005,10 +5432,20 @@ mod tests {
         }
     }
 
-    struct FailingEdgeMock;
+    struct MovingThenStopped(AtomicBool);
+    impl FanTachSource for MovingThenStopped {
+        fn sample_falling_edges(&self, _: Duration) -> std::io::Result<u32> {
+            Ok(if self.0.swap(false, Ordering::SeqCst) { 10 } else { 0 })
+        }
+    }
+
+    struct FailingEdgeMock(std::sync::atomic::AtomicU8);
     impl FanTachSource for FailingEdgeMock {
         fn sample_falling_edges(&self, _window: Duration) -> std::io::Result<u32> {
-            Err(std::io::Error::other("injected tach failure"))
+            if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(std::io::Error::other("injected tach failure"));
+            }
+            Ok(10)
         }
     }
 
@@ -5212,6 +5649,97 @@ mod tests {
     }
 
     #[test]
+    fn fan_tach_baseline_recovers_once_and_rejects_incomplete_gpio_reads() {
+        use std::io::ErrorKind;
+
+        assert!(validate_fan_tach_value(b"0\n").is_ok());
+        assert!(validate_fan_tach_value(b"1\n").is_ok());
+        for value in &[b"".as_slice(), b"0", b"2\n", b"1\n0\n"] {
+            assert_eq!(validate_fan_tach_value(value).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+
+        let mut samples = [b"".as_slice(), b"1\n"].into_iter();
+        prime_fan_tach(|| validate_fan_tach_value(samples.next().unwrap())).unwrap();
+        assert_eq!(samples.next(), None);
+
+        let mut samples = [b"".as_slice(), b"2\n", b"0\n"].into_iter();
+        assert_eq!(
+            prime_fan_tach(|| validate_fan_tach_value(samples.next().unwrap())).unwrap_err().kind(),
+            ErrorKind::InvalidData,
+        );
+        assert_eq!(samples.next(), Some(b"0\n".as_slice()));
+
+        let mut reads = 0;
+        let error = prime_fan_tach(|| {
+            reads += 1;
+            Err(std::io::Error::from(ErrorKind::BrokenPipe))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn fan_tach_recovery_uses_only_the_replacement_window() {
+        let mut windows = [
+            TachWindow::MalformedLevel(validate_fan_tach_value(b"2\n").unwrap_err()),
+            TachWindow::Complete(42),
+        ]
+        .into_iter();
+
+        let edges = sample_tach_with_recovery(447, Instant::now() + Duration::from_secs(1), || {
+            Ok(windows.next().expect("at most two sample windows"))
+        })
+        .unwrap();
+        assert_eq!(edges, 42);
+        assert!(windows.next().is_none());
+    }
+
+    #[test]
+    fn fan_tach_recovery_refuses_repeat_malformed_late_and_terminal_errors() {
+        let elapsed = Instant::now();
+        let expires_later = elapsed + Duration::from_secs(1);
+        for (first, retry_until, expected_count, kind) in [
+            (
+                Ok(TachWindow::MalformedLevel(io::ErrorKind::InvalidData.into())),
+                expires_later,
+                2,
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                Ok(TachWindow::MalformedLevel(io::ErrorKind::InvalidData.into())),
+                elapsed,
+                1,
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                Err(io::ErrorKind::InvalidData.into()), // Edge storm, not a GPIO value.
+                expires_later,
+                1,
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                Err(io::ErrorKind::BrokenPipe.into()),
+                expires_later,
+                1,
+                io::ErrorKind::BrokenPipe,
+            ),
+        ] {
+            let mut first = Some(first);
+            let mut windows = 0;
+            let error = sample_tach_with_recovery(447, retry_until, || {
+                windows += 1;
+                first.take().unwrap_or_else(|| {
+                    Ok(TachWindow::MalformedLevel(io::ErrorKind::InvalidData.into()))
+                })
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(windows, expected_count);
+        }
+    }
+
+    #[test]
     fn amlogic_fan_reports_each_measured_tach_channel() {
         // With sample_window = 10 ms and 2 PPR, N edges produces N * 3000 RPM.
         let sources: [Box<dyn FanTachSource>; GPIO_FAN_TACH_COUNT] = [
@@ -5239,20 +5767,33 @@ mod tests {
         let sources: [Box<dyn FanTachSource>; GPIO_FAN_TACH_COUNT] = [
             Box::new(FixedEdgeMock(20)),
             Box::new(FixedEdgeMock(10)),
-            Box::new(FixedEdgeMock(0)),
+            Box::new(MovingThenStopped(AtomicBool::new(true))),
             Box::new(FixedEdgeMock(5)),
         ];
-        let fan = AmlogicFan::for_test(sources);
+        let mut fan = AmlogicFan::for_test(sources);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("dcent-aml-zero-tach-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fan.rear_duty_path = root.join("rear").to_string_lossy().into_owned();
+        fan.front_duty_path = root.join("front").to_string_lossy().into_owned();
+        let applied = fan.set_speed_checked(30).unwrap();
+        assert_eq!(applied.observed_pwm(), 30);
+        assert_eq!(fan.get_per_fan_rpm()[2], (2, 30_000));
 
         assert_eq!(fan.get_per_fan_rpm()[2], (2, 0));
         assert_eq!(fan.get_rpm(), 0, "a stopped fan must not be filtered out");
+        assert_eq!(fan.get_per_fan_rpm()[2], (2, 0));
+        assert!(fan.tach_available(), "a complete zero-edge window is measured");
+        assert_eq!(fan.get_speed_pwm(), 30);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn amlogic_tach_sample_error_revokes_runtime_availability() {
         let sources: [Box<dyn FanTachSource>; GPIO_FAN_TACH_COUNT] = [
             Box::new(FixedEdgeMock(20)),
-            Box::new(FailingEdgeMock),
+            Box::new(FailingEdgeMock(std::sync::atomic::AtomicU8::new(0))),
             Box::new(FixedEdgeMock(10)),
             Box::new(FixedEdgeMock(5)),
         ];
@@ -5260,11 +5801,14 @@ mod tests {
 
         assert!(fan.tach_available());
         let readings = fan.get_per_fan_rpm();
-        assert_eq!(readings[1], (1, 0));
+        assert_eq!(readings, vec![(0, 60_000), (1, 0), (2, 30_000), (3, 15_000)]);
+        assert_eq!(fan.get_rpm(), 0);
         assert!(
             !fan.tach_available(),
             "an invalid sample must permanently revoke this owner's evidence"
         );
+        assert_eq!(fan.get_per_fan_rpm()[1], (1, 30_000));
+        assert!(!fan.tach_available(), "a later edge cannot restore this owner");
     }
 
     #[cfg(panic = "unwind")]
@@ -5285,6 +5829,8 @@ mod tests {
             !fan.tach_available(),
             "a panicked sampler must permanently revoke this owner's evidence"
         );
+        assert_eq!(fan.get_rpm(), 0);
+        assert!(!fan.tach_available());
     }
 
     #[test]
@@ -5408,14 +5954,18 @@ mod tests {
         assert_eq!(AmlogicNoPicProfile::S19k.gpio_psu_profile(false), None);
         assert_eq!(
             AmlogicNoPicProfile::S19k.gpio_psu_profile(true),
-            Some(s21_psu::ProductionProfile::S19kApw121215)
+            Some(s21_psu::ProductionProfile::ModernProXpAuto)
         );
         assert_eq!(
             AmlogicNoPicProfile::S21.gpio_psu_profile(true),
-            Some(s21_psu::ProductionProfile::S21Apw121215)
+            Some(s21_psu::ProductionProfile::ModernProXpAuto)
         );
         assert_eq!(
             AmlogicNoPicProfile::S21Pro.gpio_psu_profile(true),
+            Some(s21_psu::ProductionProfile::ModernProXpAuto)
+        );
+        assert_eq!(
+            AmlogicNoPicProfile::S21Xp.gpio_psu_profile(true),
             Some(s21_psu::ProductionProfile::ModernProXpAuto)
         );
         assert!(
@@ -5636,13 +6186,15 @@ mod tests {
     }
     #[test]
     fn bm1366_xp_profiles_select_distinct_measured_psu_dialects() {
+        // Both S19 XP and S19j XP auto-select between the traced APW12 12-15V
+        // and APW17 rail laws from the live PSU version query at 0x10.
         assert_eq!(
             AmlogicNoPicProfile::S19Xp.gpio_psu_profile(true),
-            Some(s21_psu::ProductionProfile::S21Apw121215)
+            Some(s21_psu::ProductionProfile::ModernProXpAuto)
         );
         assert_eq!(
             AmlogicNoPicProfile::S19jXp.gpio_psu_profile(true),
-            Some(s21_psu::ProductionProfile::ModernApw171215)
+            Some(s21_psu::ProductionProfile::ModernProXpAuto)
         );
         for profile in [AmlogicNoPicProfile::S19Xp, AmlogicNoPicProfile::S19jXp] {
             assert!(AmlogicPsuCommitAuthority::new(profile, Some(Arc::new(()))).reset_after_cut);
@@ -5651,5 +6203,99 @@ mod tests {
             !AmlogicPsuCommitAuthority::new(AmlogicNoPicProfile::S19k, Some(Arc::new(())))
                 .reset_after_cut
         );
+    }
+
+    #[test]
+    fn s19kpro_nopic_profile_preserves_distinct_identity_gpio437_and_aggregate_admission() {
+        assert_eq!(
+            nopic_profile_for_dcentos_marker("am3-aml-s19kpro"),
+            Some(AmlogicNoPicProfile::S19kPro)
+        );
+        assert_eq!(
+            nopic_profile_for_dcentos_marker("am3-aml-s19k"),
+            Some(AmlogicNoPicProfile::S19k)
+        );
+        assert_eq!(AmlogicNoPicProfile::S19kPro.board_target(), "am3-s19kpro");
+        assert_eq!(AmlogicNoPicProfile::S19kPro.modern_s21_geometry(), None);
+        assert_eq!(AmlogicNoPicProfile::S19kPro.gpio_psu_profile(false), None);
+        assert_eq!(
+            AmlogicNoPicProfile::S19kPro.gpio_psu_profile(true),
+            Some(s21_psu::ProductionProfile::ModernProXpAuto)
+        );
+        assert!(
+            !AmlogicPsuCommitAuthority::new(AmlogicNoPicProfile::S19kPro, Some(Arc::new(())))
+                .reset_after_cut
+        );
+
+        // Exact identity binding: 7-MTD S19kPro never conflates with 6-MTD S19k.
+        assert!(amlogic_handoff_identity_matches_profile(
+            AmlogicNoPicProfile::S19kPro,
+            "am3-aml-s19kpro",
+            "am3-s19kpro"
+        ));
+        assert!(!amlogic_handoff_identity_matches_profile(
+            AmlogicNoPicProfile::S19kPro,
+            "am3-aml-s19k",
+            "am3-s19k"
+        ));
+        assert!(!amlogic_handoff_identity_matches_profile(
+            AmlogicNoPicProfile::S19k,
+            "am3-aml-s19kpro",
+            "am3-s19kpro"
+        ));
+
+        // GPIO437 active-low 0=ON/1=OFF preserved for am3-s19kpro.
+        let recipe = amlogic_gpio437::resolve_drive_recipe(AmlogicNoPicProfile::S19kPro.board_target())
+            .expect("am3-s19kpro GPIO437 recipe");
+        assert_eq!(recipe.on_raw(), 0);
+        assert_eq!(recipe.off_raw(), 1);
+        assert!(parse_psu_gpio_engaged("0", recipe).unwrap());
+        assert!(!parse_psu_gpio_engaged("1", recipe).unwrap());
+
+        let receipt = boot_safe_handoff_fixture()
+            .replace("am3-aml-s21", "am3-aml-s19kpro")
+            .replace("board_target=am3-s21\n", "board_target=am3-s19kpro\n");
+        let parsed = parse_amlogic_boot_safe_handoff(&receipt).unwrap();
+        assert_eq!(parsed.platform, "am3-aml-s19kpro");
+        assert_eq!(parsed.board_target, "am3-s19kpro");
+        assert!(parse_amlogic_boot_safe_handoff(
+            &receipt
+                .replace("commanded_value=1", "commanded_value=0")
+                .replace("readback_value=1", "readback_value=0")
+        )
+        .is_err());
+
+        // Aggregate multi-UART admission admits am3-s19kpro and refuses cross-target mix.
+        for mask in 1u8..8 {
+            let slots = std::array::from_fn(|slot| mask & (1 << slot) != 0);
+            let agg = S19kNativeAggregateAdmission::from_profile_evidence(
+                AmlogicNoPicProfile::S19kPro,
+                "am3-s19kpro",
+                slots,
+                [true, true, true],
+            )
+            .unwrap();
+            assert_eq!(agg.profile(), AmlogicNoPicProfile::S19kPro);
+            assert_eq!(agg.board_target(), "am3-s19kpro");
+            let pop = agg.into_population().unwrap();
+            assert_eq!(pop.profile(), AmlogicNoPicProfile::S19kPro);
+            assert_eq!(pop.board_target(), "am3-s19kpro");
+            assert_eq!(pop.logical_chain_routes().len(), mask.count_ones() as usize);
+        }
+        assert!(S19kNativeAggregateAdmission::from_profile_evidence(
+            AmlogicNoPicProfile::S19kPro,
+            "am3-s19k",
+            [true, true, true],
+            [true, true, true],
+        )
+        .is_err());
+        assert!(S19kNativeAggregateAdmission::from_profile_evidence(
+            AmlogicNoPicProfile::S19k,
+            "am3-s19kpro",
+            [true, true, true],
+            [true, true, true],
+        )
+        .is_err());
+        assert!(amlogic_slot_from_serial_device(AmlogicNoPicProfile::S19kPro, "/dev/ttyS3").is_none());
     }
 }

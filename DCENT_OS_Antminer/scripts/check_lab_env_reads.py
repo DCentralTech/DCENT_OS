@@ -121,10 +121,61 @@ def matching(tokens: list[Token], start: int) -> int:
     raise ValueError(f"unclosed {opening} at source byte {tokens[start].start}")
 
 
-def production_tokens(source: str) -> tuple[list[Token], list[tuple[str, str | None]]]:
+def _external_refs_in_tokens(tokens: list[Token]) -> list[tuple[str | None, str | None]]:
+    """Collect external `mod foo;` (with optional `#[path = "..."]`) and `include!("...")`."""
+    refs: list[tuple[str | None, str | None]] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i].value == "include" and not tokens[i].literal:
+            if (
+                i + 4 < len(tokens)
+                and tokens[i + 1].value == "!"
+                and tokens[i + 2].value in {"(", "[", "{"}
+                and tokens[i + 3].literal
+                and tokens[i + 3].value.startswith('"')
+                and tokens[i + 3].value.endswith('"')
+            ):
+                refs.append((None, tokens[i + 3].value.strip('"')))
+                i += 4
+                continue
+        if tokens[i].value == "#":
+            attrs = []
+            j = i
+            while j < len(tokens) and tokens[j].value == "#":
+                j += 1
+                if j < len(tokens) and tokens[j].value == "!":
+                    j += 1
+                if j >= len(tokens) or tokens[j].value != "[":
+                    break
+                end = matching(tokens, j)
+                attrs.append(tokens[j + 1:end])
+                j = end + 1
+            path_attr = next(
+                (a[2].value.strip('"') for a in attrs if len(a) == 3 and a[0].value == "path"),
+                None,
+            )
+            item = j
+            while item < len(tokens) and tokens[item].value in {"pub", "async", "unsafe"}:
+                item += 1
+                if item < len(tokens) and tokens[item].value == "(":
+                    item = matching(tokens, item) + 1
+            if item + 2 < len(tokens) and tokens[item].value == "mod" and tokens[item + 2].value == ";":
+                refs.append((tokens[item + 1].value, path_attr))
+                i = item + 3
+                continue
+        if tokens[i].value == "mod" and not tokens[i].literal:
+            if i + 2 < len(tokens) and tokens[i + 2].value == ";":
+                refs.append((tokens[i + 1].value, None))
+                i += 3
+                continue
+        i += 1
+    return refs
+
+
+def production_tokens(source: str) -> tuple[list[Token], list[tuple[str | None, str | None]]]:
     tokens = tokenize(source)
     ignored: set[int] = set()
-    external_tests = []
+    external_tests: list[tuple[str | None, str | None]] = []
     i = 0
     while i < len(tokens):
         if tokens[i].value != "#":
@@ -154,7 +205,7 @@ def production_tokens(source: str) -> tuple[list[Token], list[tuple[str, str | N
         if not test_only:
             continue
         if inner:
-            return [], []
+            return [], _external_refs_in_tokens(tokens)
         # Field/variant/expression cfg attributes do not delimit an item body.
         # Leave those in the inventory rather than accidentally swallowing a
         # surrounding production function at the next opening brace.
@@ -178,6 +229,8 @@ def production_tokens(source: str) -> tuple[list[Token], list[tuple[str, str | N
                 path_attr = next((a[2].value.strip('"') for a in attrs
                                   if len(a) == 3 and a[0].value == "path"), None)
                 external_tests.append((name, path_attr))
+        else:
+            external_tests.extend(_external_refs_in_tokens(tokens[body + 1:end]))
         ignored.update(range(first, end + 1))
         i = end + 1
     return [t for i, t in enumerate(tokens) if i not in ignored], external_tests
@@ -297,28 +350,85 @@ allow(_serial, "bm1362_forbidden_post_power_reset_override", ('"DCENT_BM1362_SKI
 # Simulator selection is only compiled with sim-hal, which forwards common/lab;
 # signed runtime admission rejects that binary through feature unification.
 allow("dcentrald/src/sim_runtime.rs", "run", ('"DCENT_SIM_MODEL"',), "simulator model selection")
+# Emulation-twin device-NAME admission (2026-10-07, wave-4 D1, critic C3-approved):
+# truthy only when DCENT_TWIN_SERIAL_TTYPS is exactly "1"; admits only
+# /dev/ttyPS1 as single chain slot 0. Raw (not lab_env) because the twin runs
+# the UNMODIFIED signed capsule, whose builds refuse the lab feature. Inert on
+# real hardware (am2 chain UARTs are PL ttyS*; no /dev/ttyPS1 chain exists);
+# adds no electrical capability — baud/count/topology validation untouched.
+allow("dcentrald-common/src/am2_topology.rs", "twin_serial_ttyps_admitted",
+      ("TWIN_SERIAL_TTYPS_ENV",), "emulation-twin device-name admission; inert on real hardware")
 allow("dcentrald-hal/src/platform/sim/mod.rs", "sim_environment_is_mentioned", ("name",), "explicit simulator session selection")
 allow("dcentrald-hal/src/platform/sim/mod.rs", "from_env",
       ("SIM_ALLOW_ENV", "SIM_ACK_ENV", "SIM_MODEL_ENV", "SCAFFOLD_ALLOW_ENV", "SCAFFOLD_ACK_ENV"),
       "simulator session and scaffold acknowledgments, never physical hardware authority")
+# Sim-platform V-readback FAULT INJECTORS (2026-10-08, wave-6d F3, C6-F3 sign-off
+# matrix): readback lag/lie-mV/stuck knobs driving the T1.5 V-actuation fault
+# scenarios. Sim-platform only (sim-hal feature; signed runtime admission rejects
+# that binary through feature unification — same containment as sim_runtime
+# above); they can only DEGRADE emulated telemetry, never grant authority.
+allow("dcentrald-hal/src/platform/sim/psu_dspic.rs", "from_env",
+      ("SIM_V_READBACK_LAG_ENV", "SIM_V_READBACK_LIE_MV_ENV", "SIM_V_READBACK_STUCK_ENV"),
+      "simulator V-readback fault injectors; telemetry-degrading only, sim-hal builds only")
 
 
 def is_allowed(reader: Reader) -> bool:
     return (reader.path, reader.function, reader.argument) in ALLOW
 
 
+def _resolve_external_ref(path: Path, name: str | None, explicit: str | None) -> list[Path]:
+    if explicit:
+        return [(path.parent / explicit).resolve()]
+    if not name:
+        return []
+    base = path.parent if path.name in {"lib.rs", "main.rs", "mod.rs"} else path.with_suffix("")
+    return [(base / f"{name}.rs").resolve(), (base / name / "mod.rs").resolve()]
+
+
 def scan_tree(workspace: Path) -> list[Reader]:
     paths = sorted(path for crate in CRATES for path in (workspace / crate / "src").rglob("*.rs"))
     sources = {path: path.read_text(encoding="utf-8") for path in paths}
-    excluded = set()
-    for path, source in sources.items():
-        _, modules = production_tokens(source)
+    by_resolved = {path.resolve(): (path, source) for path, source in sources.items()}
+    parsed = {path.resolve(): production_tokens(source) for path, source in sources.items()}
+
+    # Seed excluded with direct #[cfg(test)] external mods / includes, then
+    # propagate transitively through test-only child modules. Never exclude any
+    # file that is also referenced from production tokens of a non-excluded file.
+    excluded: set[Path] = set()
+    for resolved, (path, _) in by_resolved.items():
+        _, modules = parsed[resolved]
         for name, explicit in modules:
-            if explicit:
-                excluded.add((path.parent / explicit).resolve())
-            else:
-                base = path.parent if path.name in {"lib.rs", "main.rs", "mod.rs"} else path.with_suffix("")
-                excluded.update([(base / f"{name}.rs").resolve(), (base / name / "mod.rs").resolve()])
+            excluded.update(_resolve_external_ref(path, name, explicit))
+
+    changed = True
+    while changed:
+        changed = False
+        for resolved in list(excluded):
+            entry = by_resolved.get(resolved)
+            if entry is None:
+                continue
+            path, source = entry
+            for name, explicit in _external_refs_in_tokens(tokenize(source)):
+                for target in _resolve_external_ref(path, name, explicit):
+                    if target not in excluded:
+                        excluded.add(target)
+                        changed = True
+
+    # Fail-closed guard: any file referenced by production code of a non-excluded
+    # file is pulled back out of `excluded` (fixed point).
+    unexcluded = True
+    while unexcluded:
+        unexcluded = False
+        for resolved, (path, _) in by_resolved.items():
+            if resolved in excluded:
+                continue
+            prod_toks, _ = parsed[resolved]
+            for name, explicit in _external_refs_in_tokens(prod_toks):
+                for target in _resolve_external_ref(path, name, explicit):
+                    if target in excluded:
+                        excluded.remove(target)
+                        unexcluded = True
+
     return [reader for path, source in sources.items() if path.resolve() not in excluded
             for reader in readers_in_source(path.relative_to(workspace).as_posix(), source)]
 

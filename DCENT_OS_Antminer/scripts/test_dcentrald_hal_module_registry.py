@@ -72,9 +72,20 @@ EXPECTED_FEATURE_ONLY = {"stock_fpga_axi_ioctl": 6}
 # neither arithmetic nor a query plan establishes a current full-suite result.
 ADDITIVE_PUBLIC_SOURCE_TEST_ATTRIBUTES = {
     "bb_pic_application": 0,
+    "bm13xx_die_temp": 9,
     "bb_pic_heartbeat": 3,
     "bb_pic_rail": 4,
     "bb_management_runtime": 0,
+    # Round-5 lane L-O (hydro platform owner, 2026-11-05): the four §2.3
+    # acquisition source classes + the census-keyed register law.
+    "hydro_sensors": 5,
+    "psu_apw11_hydro": 5,
+    "s19_88_bhb42801_work": 0,  # Exact work replays live in daemon integration targets.
+    "s19_xp_hydro_capture": 0,  # Exact capture tests live in the daemon integration target.
+    "s19_xp_hydro_work": 0,  # Exact codec tests live in the daemon integration target.
+    # S23e U2H FR-1.8 observations, independently qualified as a std-only module.
+    "s23e_u2h_fpga": 9,
+    "s23e_u2h_work": 5,
 }
 
 
@@ -106,7 +117,7 @@ class DcentraldHalModuleRegistryTests(unittest.TestCase):
         self.assertTrue(set(self.historical_modules).isdisjoint(self.additive_modules))
         self.assertEqual(set(self.additive_modules), set(ADDITIVE_PUBLIC_SOURCE_TEST_ATTRIBUTES))
         self.assertEqual(self.registry["current_declared_public_modules"], len(declared))
-        self.assertEqual(self.registry["current_default_enabled_modules"], 45)
+        self.assertEqual(self.registry["current_default_enabled_modules"], 53)
         for name, expected_tests in ADDITIVE_PUBLIC_SOURCE_TEST_ATTRIBUTES.items():
             row = self.additive_modules[name]
             text = (REPO_ROOT / row["source"]).read_text(encoding="utf-8")

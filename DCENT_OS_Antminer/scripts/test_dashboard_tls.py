@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -221,6 +222,53 @@ class DashboardTlsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "private"):
                 module.load_device_tls(directory)
             directory.chmod(0o700)
+
+    def test_zynq_new_certificate_uses_p256_and_clock_appropriate_dates(self):
+        module = self.overlay("zynq")
+        floor = 1735689600
+        for name, wall_clock in (("unset", 0), ("plausible", floor)):
+            with self.subTest(clock=name):
+                directory = self.root / name
+                started = int(time.time())
+                with patch.object(module, "time", types.SimpleNamespace(time=lambda: wall_clock)):
+                    module.load_device_tls(directory)
+                certificate = subprocess.check_output([
+                    "openssl", "x509", "-in", str(directory / "dashboard.pem"),
+                    "-noout", "-startdate", "-enddate", "-text",
+                ], text=True, timeout=5)
+                self.assertIn("Public Key Algorithm: id-ecPublicKey", certificate)
+                self.assertIn("ASN1 OID: prime256v1", certificate)
+                dates = dict(line.split("=", 1) for line in certificate.splitlines()
+                             if line.startswith(("notBefore=", "notAfter=")))
+                before = ssl.cert_time_to_seconds(dates["notBefore"])
+                after = ssl.cert_time_to_seconds(dates["notAfter"])
+                if name == "unset":
+                    self.assertEqual((before, after), (floor, 2051222400))
+                else:
+                    self.assertGreaterEqual(before, started)
+                    self.assertLessEqual(before, int(time.time()))
+                    self.assertEqual(after - before, 3650 * 86400)
+
+    def test_zynq_loads_the_existing_rsa_bundle_without_replacing_it(self):
+        module = self.overlay("zynq")
+        directory = self.root / "retained"
+        directory.mkdir(mode=0o700)
+        key, certificate = directory / "key.pem", directory / "cert.pem"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=dcentos-retained-test", "-keyout", str(key), "-out", str(certificate),
+        ], check=True, capture_output=True, timeout=10)
+        bundle = directory / "dashboard.pem"
+        original = key.read_bytes() + certificate.read_bytes()
+        bundle.write_bytes(original)
+        bundle.chmod(0o600)
+        inode = bundle.stat().st_ino
+        expected = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest()
+        with patch.object(module, "time", types.SimpleNamespace(time=lambda: 0)):
+            _, identity = module.load_device_tls(directory)
+        self.assertEqual(identity["certificate_sha256"], expected)
+        self.assertEqual(bundle.read_bytes(), original)
+        self.assertEqual(bundle.stat().st_ino, inode)
 
     def test_actual_websocket_tls_tunnel_preserves_frames_and_backend_auth(self):
         for family in ("amlogic", "zynq"):

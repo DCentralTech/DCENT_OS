@@ -26,6 +26,7 @@
 // "connecting" ≠ "connected", zero hashrate ⇒ zero lit cells, no fabricated
 // numbers. Look = kit; data = real.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { api } from '../../api/client';
 import { useMinerStore } from '../../store/miner';
 import { formatHashrateShort, formatUptime } from '../../utils/format';
 import { getPrimaryPage, STANDARD_SETTINGS_SUBPAGES } from '../../utils/router';
@@ -41,6 +42,7 @@ import { getHonestModeState, HonestModeCard, useSystemHealth } from '../common/p
 // nothing on every other unit (S9 / .109 / .79 / .135 / .129).
 import { WaveRecipeBanner } from '../common/WaveRecipeBanner';
 import { ChainPresencePanel } from '../common/ChainPresencePanel';
+import { ChainTagLedgerPanel } from '../common/ChainTagLedgerPanel';
 import { useSetupReadiness } from '../../hooks/useSetupReadiness';
 import { useBetaView } from '../../store/miner';
 
@@ -55,6 +57,10 @@ import { SiliconProfilesPanel } from './SiliconProfilesPanel';
 import { PerChipOverridePanel } from './PerChipOverridePanel';
 import { WeakChipAdvisoryPanel } from './WeakChipAdvisoryPanel';
 import { TempFansPage } from './TempFansPage';
+//  H5 (R3 §2.4): per-board hashrate/temp/error/fan HISTORY with time
+// windows, polled from GET /api/metrics/chain-history. Mounted on the
+// Thermals page (standard-mode surface); FleetView needs nothing this wave.
+import { HashboardsView } from './HashboardsView';
 import { LogsPage } from './LogsPage';
 import { SettingsPage } from './SettingsPage';
 import { EarningsPage } from './EarningsPage';
@@ -84,6 +90,7 @@ import {
 import { OffGridPage } from '../features/OffGridPage';
 import { ProfilesPage } from '../profile-import/ProfilesPage';
 import { DangerZonePage } from '../restore-to-stock/DangerZonePage';
+import { FirmwareOtaPage } from '../system/FirmwareOtaPage';
 import { AutoTunerPage } from '../autotuner/AutoTunerPage';
 import { Tooltip } from '../common/Tooltip';
 import { glossaryText, type GlossaryKey } from '../../utils/glossary';
@@ -450,6 +457,21 @@ export function StandardDashboard() {
     open: mobileMenuOpen,
     onClose: () => setMobileMenuOpen(false),
   });
+  const refreshStatus = useCallback(async () => {
+    const { status: previousStatus, statusEpoch, setStatus, markRestPoll, addToast } = useMinerStore.getState();
+    try {
+      const nextStatus = await api.getStatus();
+      if (useMinerStore.getState().statusEpoch !== statusEpoch) return;
+      // A periodic poll or WebSocket frame may have updated the view already.
+      if (useMinerStore.getState().status === previousStatus) {
+        const chains = Array.isArray(nextStatus.chains) ? nextStatus.chains : [];
+        setStatus({ ...nextStatus, chains });
+        markRestPoll(Date.now());
+      }
+    } catch {
+      addToast('Could not refresh miner status', 'warning');
+    }
+  }, []);
   const primaryPage = getPrimaryPage(currentPage);
   const pageMeta = PAGE_META[primaryPage] ?? PAGE_META.dashboard;
   const health = useDashboardHealth();
@@ -497,7 +519,7 @@ export function StandardDashboard() {
       ? 'Reconnecting'
       : honestState === 'proxy_alive'
         ? 'Proxy alive'
-        : hasConnection ? 'Standby' : 'Offline';
+        : health.minerChip.label;
 
   const minerState = health.minerChip;
   const transportState = useTransportState();
@@ -507,6 +529,18 @@ export function StandardDashboard() {
   const poolHost = status?.pool?.url
     ? (status.pool.url.match(/:\/\/([^/]+)/)?.[1] ?? status.pool.url)
     : 'No pool URL reported';
+  // W4C residual (dashboard-readout lane): the mining view renders the LIVE
+  // session difficulty. `status.pool.difficulty` is the pool-assigned share
+  // target the daemon publishes on every 1 Hz websocket stats frame (and on
+  // /api/status) — a MEASURED session value, never an estimate. 0/absent =
+  // the daemon has not reported one yet: say that, never a placeholder number
+  // (same convention as the Shares page's "Pool Target Difficulty" row).
+  const poolSessionDifficulty = status?.pool?.difficulty;
+  const poolDifficultyLabel = `Difficulty ${
+    typeof poolSessionDifficulty === 'number' && poolSessionDifficulty > 0
+      ? poolSessionDifficulty.toLocaleString()
+      : 'not reported'
+  }`;
   const chainCount = status?.chains?.length ?? 0;
   const activeChains = status?.chains?.filter(chain => chain.status?.toLowerCase() === 'active')?.length ?? 0;
   const chainsDisplay = !hasConnection
@@ -684,7 +718,44 @@ export function StandardDashboard() {
         successMessage: dangerous ? undefined : `Opened ${item.label.replace('Glossary / ', '')}`,
       };
     });
-    return [...pageItems, ...settingsItems, ...glossaryItems];
+    const operatorItems: PaletteItem[] = [
+      {
+        id: 'cmd-ota-slots',
+        label: 'Firmware & A/B Slots (OTA / Rollback)',
+        category: 'Sovereign',
+        description: 'Open unified dual-slot partition map, Ed25519 capsule upload, and rollback rail.',
+        keywords: ['ota', 'firmware', 'slot', 'rollback', 'ed25519', 'update'],
+        action: () => setCurrentPage('system/firmware'),
+        successMessage: 'Opened Firmware & A/B Slots',
+      },
+      {
+        id: 'cmd-console-drawer',
+        label: 'Toggle Quake Live Console Drawer (`)',
+        category: 'Control',
+        description: 'Open or close the slide-up live daemon log & command drawer.',
+        keywords: ['console', 'terminal', 'logs', 'quake', 'cli'],
+        action: () => useMinerStore.getState().toggleConsoleDrawer(),
+        successMessage: 'Toggled live console drawer',
+      },
+      {
+        id: 'cmd-locate-led',
+        label: 'Locate Miner (Trigger LED Beacon)',
+        category: 'Control',
+        description: 'Blink the front chassis LED to identify this physical miner on the rack.',
+        keywords: ['locate', 'led', 'blink', 'find'],
+        action: () => { void api.triggerLocate(); },
+        successMessage: 'Locate LED beacon triggered',
+      },
+      {
+        id: 'cmd-shortcuts-hud',
+        label: 'Show Keyboard Shortcuts HUD (?)',
+        category: 'Help',
+        description: 'Display global vim navigation chords (g+d/t/a/p/f/o/l/s) and console keys.',
+        keywords: ['shortcuts', 'keys', 'vim', 'help'],
+        action: () => useMinerStore.getState().setShortcutHudOpen(true),
+      },
+    ];
+    return [...operatorItems, ...pageItems, ...settingsItems, ...glossaryItems];
   }, [setCurrentPage]);
 
   const renderPage = () => {
@@ -698,7 +769,8 @@ export function StandardDashboard() {
             tabs={[
               { label: 'Pools', content: <PoolConfig /> },
               { id: 'shares', label: 'Shares', content: <SharesPage /> },
-              { id: 'sv2', label: 'SV2 Status', content: <Sv2StatusCard /> },
+              ...(status?.pool?.sv2_session || status?.pool?.auto_fallback_active
+                ? [{ id: 'sv2', label: 'SV2 Status', content: <Sv2StatusCard /> }] : []),
               { id: 'own-templates', label: 'Own Templates', content: <JobDeclarationPanel /> },
           ]} />
         );
@@ -712,11 +784,18 @@ export function StandardDashboard() {
                 fan-monitoring UI (gauges, RPM, FanControl), so it was a second
                 complete duplicate fan section on the same page. */}
             <TempFansPage />
+            {/* Wave 7 H5 — per-board history drill-down (R3 §2.4). */}
+            <HashboardsView />
             <div className="temp-page-spacer">
               <HardwareInfoPanel />
               {/* Wave-55a HIGH-2: per-chain chips_responding/expected pill.
                   Self-gates on `a lab unit`-class XIL — returns null elsewhere. */}
               <ChainPresencePanel />
+              {/* Chain-observability lane (wave 12): §9.6 chain-tag ledger
+                  readout. Self-gates — renders nothing until the daemon
+                  publishes a ledger (native-exact multi-UART / AM2
+                  dual-chain runtimes only). */}
+              <ChainTagLedgerPanel />
             </div>
             {/* a5 Design 1 — weak-chip repair advisory (read-only ranking of
                 real /api/chips + /api/autotuner/chip-health evidence; the
@@ -753,8 +832,17 @@ export function StandardDashboard() {
         // W15-B: operator-facing autotuner control panel.
         return <AutoTunerPage />;
       case 'system':
-        // Currently single sub-route: danger-zone.
-        return <DangerZonePage />;
+        return (
+          <TabbedPage
+            pageId="system"
+            currentPage={currentPage}
+            onSelectPage={setCurrentPage}
+            tabs={[
+              { label: 'System & Danger Zone', content: <DangerZonePage /> },
+              { id: 'firmware', label: 'Firmware & Slots', content: <FirmwareOtaPage /> },
+            ]}
+          />
+        );
       case 'settings':
         return (
           <TabbedPage
@@ -848,6 +936,7 @@ export function StandardDashboard() {
           onToggleMobileMenu={() => setMobileMenuOpen(!mobileMenuOpen)}
           onOpenSearch={() => setShowPalette(true)}
           onOpenConfig={() => setCurrentPage('temperature')}
+          onRefreshStatus={refreshStatus}
           sidebarId="standard-sidebar"
         />
         <CommandPalette
@@ -878,6 +967,7 @@ export function StandardDashboard() {
             poolDisplay={poolDisplay}
             poolHost={poolHost}
             poolLive={poolTone === 'success'}
+            poolDifficulty={poolDifficultyLabel}
             sharesValue={
               hasConnection && shareTotal > 0
                 ? `${acceptedCountUp === '—' ? acceptedShares.toLocaleString() : acceptedCountUp}/${rejectedShares.toLocaleString()}`

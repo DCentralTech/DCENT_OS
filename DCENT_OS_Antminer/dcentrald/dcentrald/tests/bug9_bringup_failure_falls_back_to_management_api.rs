@@ -135,8 +135,13 @@ fn bug9_run_api_only_spawns_the_api_server() {
         .map(|i| i + 10)
         .unwrap_or(helper_rest.len());
     assert!(
-        helper_rest[..helper_end].contains("start_api_servers"),
-        "BUG-9 (B): the closed-gate helper must spawn the management API"
+        helper_rest[..helper_end].contains("start_runtime_api_stack"),
+        "BUG-9 (B): the closed-gate helper must spawn the management API via start_runtime_api_stack"
+    );
+    let runtime_api = include_str!("../src/runtime/api.rs");
+    assert!(
+        runtime_api.contains("dcentrald_api::start_api_servers_with_auxiliary("),
+        "BUG-9 (B): start_runtime_api_stack must start the actual management API listeners"
     );
 }
 

@@ -162,7 +162,10 @@ case "$1" in
         echo "Configuring network on $INTERFACE..."
 
         # Bring up interface
-        ip link set "$INTERFACE" up
+        if ! ip link set "$INTERFACE" up; then
+            echo "  [FAIL] Cannot bring up $INTERFACE; network configuration skipped (retry: $0 start)" >&2
+            exit 1
+        fi
 
         if select_static_config; then
             echo "  Using static IP: $IP"
@@ -191,7 +194,7 @@ case "$1" in
             case "$IFACE_MAC" in
                 ??:??:??:??:??:??)
                     # "01" = Ethernet (hardware type 1) per RFC 2132, then the
-                    # 6 MAC octets with the colons stripped: e.g. "0132304127f6ab".
+                    # 6 MAC octets with the colons stripped: e.g. "01020000000025".
                     CLIENTID_HEX="01$(echo "$IFACE_MAC" | tr -d ':' | tr 'A-F' 'a-f')"
                     ;;
             esac
@@ -214,8 +217,8 @@ case "$1" in
             fi
         fi
 
-        # Show assigned IP after brief delay
-        sleep 2
+        # Report the current address without blocking init on asynchronous
+        # DHCP. The client continues acquiring a lease after this script exits.
         ASSIGNED_IP=$(ip addr show "$INTERFACE" 2>/dev/null | grep 'inet ' | awk '{print $2}')
         if [ -n "$ASSIGNED_IP" ]; then
             echo "  [OK] Network: $ASSIGNED_IP"

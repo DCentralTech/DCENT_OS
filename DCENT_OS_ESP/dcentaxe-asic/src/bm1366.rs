@@ -18,63 +18,8 @@ use crate::AsicDriver;
 const CHIP_ID: u16 = 0x1366;
 const CHIP_ID_RESPONSE_LENGTH: usize = 11;
 
-// ── SPEC §6: fail-closed chain enumeration ──────────────────────────────────
-//
-// Partial enumeration used to be a `log::warn!` and mining proceeded. On a
-// multi-chip chain that is a real hazard, not a cosmetic one: a chip that
-// missed enumeration consumes no SETADDRESS frame, never receives its per-chip
-// init, sits at default address 0 — and still receives every GROUP_ALL
-// broadcast (frequency ramp, difficulty mask, jobs). It therefore hashes chip
-// 0's nonce partition, producing duplicate work that the dedup ring quietly
-// absorbs, while drawing full power and full heat. On a 140 W nine-chip board
-// (Lucky LV08) that is an unaccounted thermal load behind a board that reports
-// "7 chips OK". The Lucky vendor fork refuses to mine on a count mismatch; we
-// adopt the same posture.
-
-/// Whether the operator compiled in the explicit unsafe lab safety bypass
-/// (`DCENTAXE_UNSAFE_LAB_SAFETY_BYPASS=1` at build time).
-///
-/// COMPILE-TIME ONLY, mirroring `main.rs::unsafe_lab_safety_bypass_enabled` and
-/// `dcentaxe_hal::safety::lab_safety_bypass_enabled` (XPSAFE-4): there is no
-/// runtime `std::env::var` arm, so every safety layer reads the SAME gate and
-/// a shipped image cannot be talked out of the refusal at runtime.
-fn lab_safety_bypass_enabled() -> bool {
-    option_env!("DCENTAXE_UNSAFE_LAB_SAFETY_BYPASS") == Some("1")
-}
-
-/// Pure enumeration-acceptance policy (SPEC §6).
-///
-/// `true` means the chain may proceed to mining with `detected` chips given the
-/// board's declared `expected` count.
-///
-/// **Scope is deliberately narrow — multi-chip boards only.**
-///
-/// * `expected <= 1` — single-ASIC boards (BitAxe Ultra and any board whose
-///   config declares one BM1366) keep the historical warn-only posture
-///   verbatim. These are the live-proven, in-the-field boards; a detection
-///   quirk there must not newly refuse to mine. Detecting exactly 1 on a
-///   1-chip board is, of course, not a mismatch at all.
-/// * `expected >= 2` — the count must match EXACTLY. Both directions are
-///   refused: fewer detected means unaddressed live chips duplicating chip 0
-///   at full heat; more detected means the board identity is wrong and the
-///   per-chip init / address plan was computed for the wrong chain.
-///
-/// `detected == 0` deliberately returns `true` here: a wholly dark chain is the
-/// caller's pre-existing `NoAsicsFound` refusal (`init` returns it immediately),
-/// and it is still fail-closed. Owning it here too would only replace a precise
-/// "no chips on the bus" diagnostic with a vaguer "count mismatch" one.
-pub fn enumeration_count_is_acceptable(expected: u8, detected: u8) -> bool {
-    if detected == 0 {
-        // Dark chain — `NoAsicsFound` owns this case.
-        return true;
-    }
-    if expected <= 1 {
-        // Historical behaviour, untouched.
-        true
-    } else {
-        detected == expected
-    }
-}
+// ── SPEC §6: fail-closed chain enumeration (shared across BM13xx in common.rs) ─
+pub use crate::common::enumeration_count_is_acceptable;
 
 /// Register map: register address -> RegisterType
 /// Matches the C static const REGISTER_MAP[]
@@ -375,52 +320,7 @@ impl BM1366 {
             chip_counter = chip_counter.saturating_add(1);
         }
 
-        if chip_counter != expected_count {
-            if enumeration_count_is_acceptable(expected_count, chip_counter) {
-                // Single-ASIC boards: historical warn-only posture, unchanged.
-                log::warn!(
-                    "{} chip(s) detected on the chain, expected {}",
-                    chip_counter,
-                    expected_count
-                );
-            } else if lab_safety_bypass_enabled() {
-                log::warn!(
-                    "BM1366 enumeration mismatch: {} of {} chip(s) answered CHIP_ID — \
-                     proceeding ONLY because DCENTAXE_UNSAFE_LAB_SAFETY_BYPASS=1 was \
-                     compiled in. Unaddressed chips will duplicate chip 0's nonce \
-                     range at full power.",
-                    chip_counter,
-                    expected_count
-                );
-            } else {
-                log::error!(
-                    "BM1366 enumeration mismatch: {} of {} chip(s) answered CHIP_ID — \
-                     refusing to mine (SPEC §6 fail-closed)",
-                    chip_counter,
-                    expected_count
-                );
-                let why = if chip_counter < expected_count {
-                    format!(
-                        "the {} unenumerated chip(s) would stay at default address 0, \
-                         duplicate chip 0's nonce range on every broadcast job, and draw \
-                         full power outside the board's accounted thermal envelope",
-                        expected_count - chip_counter
-                    )
-                } else {
-                    format!(
-                        "{} more chip(s) answered than this board declares — the address \
-                         plan and per-chip init were computed for the wrong chain",
-                        chip_counter - expected_count
-                    )
-                };
-                return Err(AsicError::InitFailed(format!(
-                    "BM1366 chain enumeration mismatch: detected {chip_counter}, \
-                     expected {expected_count}. Refusing to mine — {why}."
-                )));
-            }
-        }
-
-        Ok(chip_counter)
+        enforce_enumeration_count("BM1366", expected_count, chip_counter)
     }
 
     // ASIC-7 cleanup: the standalone `receive_work_response` helper (a port of

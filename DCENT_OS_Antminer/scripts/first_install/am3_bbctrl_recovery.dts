@@ -111,7 +111,9 @@
     nand@0,0 {
         compatible = "ti,omap2-nand";
         gpmc,device-nand;
-        reg = <0 0 0>;
+        // Linux5.4 generic OF NAND probe requires a nonzero I/O resource.
+        // Normalize the legacy donor zero length; this is not NAND capacity.
+        reg = <0 0 4>;
         nand-bus-width = <8>;
         gpmc,device-width = <1>;
         gpmc,sync-clk-ps = <0>;

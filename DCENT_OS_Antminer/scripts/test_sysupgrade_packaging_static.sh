@@ -1145,6 +1145,11 @@ S9_SYSUPGRADE='br2_external_dcentos/board/zynq/rootfs-overlay/usr/sbin/sysupgrad
 AM2_SYSUPGRADE='br2_external_dcentos/board/zynq/am2-s19jpro/rootfs-overlay/usr/sbin/sysupgrade'
 AM2_S19PRO_SYSUPGRADE='br2_external_dcentos/board/zynq/am2-s19pro/rootfs-overlay/usr/sbin/sysupgrade'
 AM2_S17PRO_SYSUPGRADE='br2_external_dcentos/board/zynq/am2-s17pro/rootfs-overlay/usr/sbin/sysupgrade'
+# wave-19 s17-update (2026-10-17): the three sibling BM1397 writers join the
+# guarded set (naming-clones of the am2-s17p fw_setenv writer).
+AM2_S17PLUS_SYSUPGRADE='br2_external_dcentos/board/zynq/am2-s17plus/rootfs-overlay/usr/sbin/sysupgrade'
+AM2_T17_SYSUPGRADE='br2_external_dcentos/board/zynq/am2-t17/rootfs-overlay/usr/sbin/sysupgrade'
+AM2_T17PLUS_SYSUPGRADE='br2_external_dcentos/board/zynq/am2-t17plus/rootfs-overlay/usr/sbin/sysupgrade'
 S9_POST_BUILD='br2_external_dcentos/board/zynq/post-build.sh'
 AM2_POST_BUILD='br2_external_dcentos/board/zynq/am2-s19jpro/post-build.sh'
 AM2_S19PRO_POST_BUILD='br2_external_dcentos/board/zynq/am2-s19pro/post-build.sh'
@@ -1246,29 +1251,36 @@ require_pattern "$PRE_FLASH" 'am1-s9 first-install-only waiver is bounded' 'pre-
 require_pattern "$PRE_FLASH" 'am1_s9_first_install_capacity.sh' 'pre-flash validator sources the canonical first-install capacity helper'
 require_pattern "$PRE_FLASH" '[ "$board" = "am1-s9" ] && [ "$install_mode" = "first_install_only" ]' 'pre-flash waiver conjunct is am1-s9 AND first_install_only only (board and mode scope pinned textually)'
 # --- end AM1-A route-scoped admission coverage ---------------------------------
-require_pattern "$PRE_FLASH" 'am1-s9|am2-s19j|am2-s19jpro|am2-s19pro|am2-s17p)' 'package-only validator covers all admitted Zynq board identities'
+require_pattern "$PRE_FLASH" 'am1-s9|am2-s19j|am2-s19jpro|am2-s19pro|am2-s17p|am2-s17plus|am2-t17|am2-t17plus)' 'package-only validator covers all admitted Zynq board identities'
+require_pattern "$PRE_FLASH" 'Wave-19 s17-update (2026-10-17): am2-s17plus|am2-t17|am2-t17plus' 'wave-19: the three sibling 17-series boards carry their documented pre-flight admission comment'
+require_pattern 'scripts/lib/sysupgrade_zynq_geometry.sh' 'am2-s17plus|am2-t17|am2-t17plus)' 'wave-19: the geometry helper resolves the three siblings to the am2-s17p profile'
 require_pattern "$PRE_FLASH" 'validate_package_only "$TARBALL" "am1-s9"' 'am1-s9 live pre-flash validates the package before declaring backup-floor success (CE-352)'
 require_pattern "$BUILD_DOCKER" 'BOARD_PKG_NAME="am1-s9"' 'S9 build target retains exact am1-s9 package identity'
-require_exact_line "$BUILD_DOCKER" '            s9|am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21|am2-s19jpro|am2-s19pro)' 'build_in_docker structurally validates its remaining sysupgrade tar recipes'
-require_pattern "$BUILD_DOCKER" 'if [ "$BOARD_POST_IMAGE" != native-sd ]; then' 'native SD outputs select their actual media validator outside the tar branch'
+require_exact_line "$BUILD_DOCKER" '            s9|am1-s9se|am1-s9k|am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21|am2-s19jpro|am2-s19pro|am2-s19apro|am2-s19j-classic|am2-s19-sysupgrade|am2-t19-sysupgrade|am2-s19a-sysupgrade|am2-s19plus-sysupgrade|am2-s17e-sysupgrade|am2-t17e-sysupgrade|am2-s19-hydro|am2-t19-hydro|am2-s19pro-hydro|am2-s19pro-plus-hydro|am2-s19xp-hydro|am2-s19exp-hydro|am2-t19pro-hydro|am2-s21-hydro|am2-s21xp-hydro|am2-s21xp-hydro-hv|am2-s21plus-hydro|am2-s21plus-hydro-hv|am2-s21e-hydro|am2-s21e-xp-hydro|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus)' 'build_in_docker structurally validates all sysupgrade tar recipes (S9, AM2 air+hydro, AM3 Amlogic 6-MTD+7-MTD)'
+require_pattern "$BUILD_DOCKER" 'if [ "$BOARD_POST_IMAGE" != native-sd ] && [ "$BOARD_POST_IMAGE" != "cv1835-overlay" ]; then' 'native SD and CV1835 overlay outputs select their actual media validators outside the tar branch'
 require_pattern "$BUILD_DOCKER" 'python3 "$SCRIPT_DIR/release_producer.py" verify-native-media' 'native SD export invokes the independent current-media reader'
 require_ordered_patterns "$BUILD_DOCKER" '-sigfile "$OUTPUT_DIR/$TARBALL_NAME.sig" -in "$OUTPUT_DIR/$TARBALL_NAME"' 'python3 "$SCRIPT_DIR/release_producer.py" verify-native-media' 'native media validation follows actual outer artifact signing and verification'
 require_exact_line "$BUILD_DOCKER" '            am3-bb|am3-bb-s19jpro|am3-bb-s19jpro-payload)' 'build_in_docker keeps BB payload targets on their distinct SD-card payload validation branch'
 require_pattern "$BUILD_DOCKER" 'SD-card payload validation:' 'BB export validation remains SD-card-specific, not sysupgrade package validation'
-require_pattern "$BUILD_DOCKER" 'Package-only non-installable validation:' 'build_in_docker gives am2-s17pro a distinct non-installable validation lane'
+#  bcb100-verdict (2026-10-17): the standalone am2-s17pro
+# package-only non-installable lane is RETIRED — the artifact contract is
+# now the installable target_sysupgrade route (the wave-19 integrator
+# note). Guard the retirement both ways: the lane is gone, and all four
+# 17-family targets validate through the shared pre-flash lane case above.
+reject_pattern "$BUILD_DOCKER" 'Package-only non-installable validation:' 'wave-20: the retired am2-s17pro package-only lane does not return'
+reject_pattern "$BUILD_DOCKER" 'S17 package-only manifest must declare installable=false' 'wave-20: no 17-family manifest is forced package-only by the builder'
+reject_pattern "$BUILD_DOCKER" 'trap "rm -rf -- \"$PACKAGE_ONLY_TMP\"" EXIT HUP INT TERM' 'wave-20: the retired package-only validator trap is gone with its lane'
+require_pattern "$BUILD_DOCKER" 'am2-s17pro|am2-s17plus|am2-t17|am2-t17plus)' 'wave-20: all four 17-family targets validate through the shared pre-flash lane case'
 require_pattern "$BUILD_DOCKER" 'find buildroot/output/build -mindepth 2 -maxdepth 2 -name .applied_patches_list' 'evidence sweep removes unrecoverable half-patched package state before legal-info'
 require_pattern "$BUILD_DOCKER" '[ ! -e "$package_dir/.stamp_patched" ]' 'evidence sweep removes dirs whose patch stamp is missing'
 require_pattern "$BUILD_DOCKER" '.stamp_patched" -ot "$package_dir/.stamp_extracted"' 'evidence sweep also heals patch stamps older than their extract prerequisite'
 require_pattern "$BUILD_DOCKER" 'rm -rf "$package_dir"' 'evidence sweep completes the package-dir removal its detection prescribes'
 require_pattern "$BUILD_DOCKER" 'echo "fund_url=https://d-central.tech/fund/"' 'release metadata carries the fund link the train publication gate scans for'
-require_pattern "$BUILD_DOCKER" 'trap "rm -rf -- \"$PACKAGE_ONLY_TMP\"" EXIT HUP INT TERM' 'am2-s17pro package validator cleanup stays inside the container-script quoting boundary'
-require_pattern "$BUILD_DOCKER" 'S17 package-only manifest must declare installable=false' 'am2-s17pro wrapper preserves package-only denial'
-require_pattern "$BUILD_DOCKER" 'extract_am2_s17_kernel.py verify-fit' 'am2-s17pro wrapper re-admits the exact model-bound FIT after export'
 require_pattern "$SYSUPGRADE_COMMON" 'dcent_require_toolbox_install_contract "$install_command" "$install_mode"' 'manifest writer validates its operator install command'
 require_pattern "$SYSUPGRADE_COMMON" 'must preserve interactive confirmation' 'package metadata never pre-acknowledges --yes'
 require_pattern "$SYSUPGRADE_COMMON" 'must not pre-acknowledge the VNish-source safety gate' 'generic Amlogic package metadata does not pre-acknowledge a source-specific route'
 require_pattern "$BUILD_DOCKER" '--artifact-dir <restore_verified_dir> --plan' 'Amlogic build handoff supplies the restore-verified artifact directory'
-require_pattern "$BUILD_AMLOGIC_NATIVE" 'ln "$STAGED_ROOT" "$BIN_PATH"' 'Amlogic native extractor publishes without replacing an existing alias'
+require_pattern "$BUILD_AMLOGIC_NATIVE" 'ln --no-target-directory -- "$STAGED_ROOT" "$BIN_PATH"' 'Amlogic native extractor publishes without replacing an existing alias'
 require_pattern "$S9_SYSUPGRADE" 'payload_fits_ubi_volume' 'S9 sysupgrade validates payload byte fit before UBI writes'
 require_pattern "$AM2_SYSUPGRADE" 'payload_fits_ubi_volume' 'am2-s19j sysupgrade validates payload byte fit before UBI writes'
 require_pattern "$AM2_S19PRO_SYSUPGRADE" 'payload_fits_ubi_volume' 'am2-s19pro sysupgrade validates payload byte fit before UBI writes'
@@ -1285,7 +1297,7 @@ require_pattern "$S9_SYSUPGRADE" 'Refusing before ubiupdatevol' 'S9 sysupgrade n
 require_pattern "$AM2_SYSUPGRADE" 'Refusing before ubiupdatevol' 'am2-s19j sysupgrade names the pre-write oversized-payload refusal'
 require_pattern "$AM2_S19PRO_SYSUPGRADE" 'Refusing before ubiupdatevol' 'am2-s19pro sysupgrade names the pre-write oversized-payload refusal'
 require_pattern "$AM2_S17PRO_SYSUPGRADE" 'Refusing before ubiupdatevol' 'am2-s17p sysupgrade names the pre-write oversized-payload refusal'
-for zynq_sysupgrade in "$S9_SYSUPGRADE" "$AM2_SYSUPGRADE" "$AM2_S19PRO_SYSUPGRADE" "$AM2_S17PRO_SYSUPGRADE"; do
+for zynq_sysupgrade in "$S9_SYSUPGRADE" "$AM2_SYSUPGRADE" "$AM2_S19PRO_SYSUPGRADE" "$AM2_S17PRO_SYSUPGRADE" "$AM2_S17PLUS_SYSUPGRADE" "$AM2_T17_SYSUPGRADE" "$AM2_T17PLUS_SYSUPGRADE"; do
     require_exact_line "$zynq_sysupgrade" 'manifest_key_count() {' "Zynq sysupgrade $(basename "$zynq_sysupgrade") defines the manifest cardinality helper under its callable name"
     require_pattern "$zynq_sysupgrade" 'dcentos.sysupgrade-authority/v1' "Zynq sysupgrade $(basename "$zynq_sysupgrade") requires the versioned mutation-authority profile"
     require_pattern "$zynq_sysupgrade" 'dcentos.sysupgrade-unsigned-lab/v1)' "Zynq sysupgrade $(basename "$zynq_sysupgrade") recognizes the explicit unsigned lab profile"
@@ -1400,9 +1412,25 @@ require_pattern "$VERSION_GATE" 'dcent_require_dcentrald_version_match' 'shared 
 require_pattern "$VERSION_GATE" 'binary string $actual_string != expected $expected_string' 'dcentrald version gate compares binary user-agent version to staged metadata'
 require_pattern "$VERSION_GATE" 'staged version $staged_version from $staged_source != Cargo workspace version $cargo_version' 'dcentrald version gate compares staged metadata to Cargo workspace version'
 require_pattern "$VERSION_GATE" 'DCENT_ALLOW_UNSIGNED_SYSUPGRADE=1' 'dcentrald version gate uses existing explicit lab override pattern'
-require_pattern "$PACKAGE" 'dcent_require_dcentrald_version_match' 'standalone packager gates staged dcentrald version when target dir is present'
+require_pattern "$PACKAGE" 'python3 "$SCRIPT_DIR/lib/rootfs_package_version.py"' 'standalone packager checks the actual Squashfs runtime version'
+require_ordered_patterns "$PACKAGE" 'cp "$ROOTFS" "$SYSUPGRADE_DIR/root"' 'python3 "$SCRIPT_DIR/lib/rootfs_package_version.py"' 'runtime version gate reads the exact staged package payload'
+require_pattern "$PACKAGE" '--rootfs "$SYSUPGRADE_DIR/root" --version "$PACKAGE_VERSION"' 'runtime version gate binds actual rootfs and declared manifest version'
+reject_pattern "$PACKAGE" 'BUILD_TARGET_DIR="$FIRMWARE_DIR/buildroot/output/target"' 'standalone runtime version gate cannot silently skip an external images-only build'
 require_pattern 'scripts/build_in_docker.sh' 'phase5_stage_binaries.sh' 'docker build wires the file-delivered Phase 5 staging script'
 require_pattern 'scripts/phase5_stage_binaries.sh' 'build_in_docker Phase 5' 'docker build validates staged ARM dcentrald before Buildroot'
+# --- ADV-S20-07: the .25 unit-identity stamp key pin rides the build surface -
+# The daemon verifier pins its operator public key(s) via option_env!
+# (wave55a_recipe_guard.rs); without these wires every buildable image is
+# keyless and the .25 grandfather fails closed for every unit after the
+# next upgrade — silently at build time.
+require_pattern 'scripts/build-dcentrald.sh' 'DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX must be one or two' 'cross-build shape-gates the xil25 stamp pin (typo fails loud, not keyless)'
+require_pattern 'scripts/build-dcentrald.sh' '-e "DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX=${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}"' 'cross-build threads the xil25 stamp pin into the cargo container'
+require_pattern 'scripts/build-dcentrald.sh' 'DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX|DCENT_UPDATE_FEED_BASE_URL' 'cross-build records the xil25 stamp pin in the compile-env inventory'
+require_pattern "$BUILD_DOCKER" '.25-fleet builds (am2-s19j) require' 'docker build refuses a keyless .25-fleet image (lab escape hatch excepted)'
+require_pattern "$BUILD_DOCKER" '-e DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX="${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}"' 'docker build threads the xil25 stamp pin into the Phase 5 container'
+require_pattern 'scripts/build_release_capsule.sh' 'this release cohort includes the am2-s19j (.25-fleet) image' 'release capsule refuses a keyless am2-s19j cohort at entry (no override)'
+require_pattern 'scripts/phase5_stage_binaries.sh' 'xil25 unit-identity stamp pin embedded in dcentrald binary' 'Phase 5 proves every pinned xil25 stamp key is embedded in the staged binary'
+# --- end ADV-S20-07 stamp pin build-surface coverage -------------------------
 require_pattern "$BUILD_DOCKER" '--lab-unsigned' 'docker build requires explicit lab unsigned flag'
 require_pattern "$BUILD_DOCKER" 'release sysupgrade builds require DCENT_RELEASE_SIGNING_KEY' 'docker build fails closed for unsigned release sysupgrade builds'
 reject_pattern "$BUILD_DOCKER" 'DCENT_ALLOW_UNSIGNED_SYSUPGRADE="${DCENT_ALLOW_UNSIGNED_SYSUPGRADE:-1}"' 'docker build does not default to unsigned lab override'
@@ -1434,6 +1462,20 @@ require_pattern "$SYSUPGRADE_COMMON" 'production release package requires truste
 require_pattern "$SYSUPGRADE_COMMON" 'package must never derive its trust root from the signing key' 'shared signing helper forbids self-derived generated-key trust'
 require_pattern "$PACKAGE" 'Release-root signing requires --verify-pubkey or DCENT_RELEASE_PUBKEY_FILE' 'standalone packager requires trusted public key for release-root signing'
 require_pattern "$PACKAGE" 'unsigned package generation' 'standalone packager gates unsigned package generation'
+# EA-01 (adversarial campaign 2026-11-03): the S9 update instructions
+# preserve operator settings by default. The generic SSH self-update
+# instruction must NOT carry -n — the DCENT am1-s9 writer preserves
+# unconditionally (dcent_persist_*) and refuses -n outright; the -n that
+# remains on the --upload leg is the verified-BraiinsOS transition ONLY
+# (foreign BraiinsOS config must not leak into the Buildroot DCENT rootfs).
+require_pattern "$PACKAGE" "ssh root@<miner_ip> 'sysupgrade /data/" 'S9 self-update instruction preserves settings by default (no -n)'
+reject_pattern "$PACKAGE" "'sysupgrade -n /data/\$(basename" 'S9 self-update instruction never tells the operator to pass -n'
+require_pattern "$PACKAGE" 'Do NOT pass -n' 'S9 self-update instruction warns that the DCENT writer refuses -n'
+require_pattern "$PACKAGE" 'PRESERVE LIST (am1-s9 self-update' 'S9 update instructions enumerate the preserved settings'
+require_pattern "$PACKAGE" 'Clean slate (opt-OUT, advanced)' 'S9 update instructions keep an explicit clean-slate opt-out wording'
+require_pattern "$PACKAGE" 'sysupgrade -n /data/dcentos-sysupgrade.tar' 'BraiinsOS transition upload leg keeps its anti-config-leak -n (EA-01 adjudication)'
+require_pattern "$S9_SYSUPGRADE" 'Unknown option' 'S9 DCENT sysupgrade refuses unknown options (-n) rather than discarding settings'
+require_pattern "$S9_SYSUPGRADE" 'dcent_persist_stage' 'S9 DCENT sysupgrade stages the persistent-state contract on every update'
 require_pattern "$AM3_S19K_POST_IMAGE" 'DCENT_TARGET_SIDE_SYSUPGRADE=false' 'am3-s19k metadata disables target-side sysupgrade'
 require_pattern "$AM3_S21_POST_IMAGE" 'DCENT_TARGET_SIDE_SYSUPGRADE=false' 'am3-s21 metadata disables target-side sysupgrade'
 require_pattern "$AM3_S19K_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_MODE=host_driven_rootfs_window_lab' 'am3-s19k metadata admits only the host-driven guarded rootfs window'
@@ -1442,7 +1484,7 @@ require_pattern "$AM3_S19K_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_COMMAND="dcent ins
 require_pattern "$AM3_S19K_POST_IMAGE" 'DCENT_TOOLBOX_UPDATE_COMMAND="$DCENT_TOOLBOX_INSTALL_COMMAND"' 'am3-s19k update remains the same guarded host transaction'
 require_pattern 'scripts/s19k_hermetic_image_producer.py' 'DCENT_S19K_EXPECTED_RELEASE_KEY_SHA256' 'am3-s19k build requires an externally pinned release key'
 require_pattern 'scripts/s19k_hermetic_image_producer.py' 's19k_persistent_image_verify.py' 'am3-s19k build runs the dependency-bound image contract verifier'
-require_pattern 'scripts/s19k_persistent_image_verify.py' 'CLEAR_FOR_FLASH=false' 'am3-s19k packaged writer remains disabled'
+require_pattern 'scripts/s19k_persistent_image_verify.py' 'CLEAR_FOR_FLASH=true' 'am3-s19k packaged writer clearance matches promoted S19k 6-MTD guarded contract'
 reject_pattern "$AM3_S19K_POST_IMAGE" 'dcent ota update-fleet <ip>' 'am3-s19k build artifacts do not advertise fleet OTA'
 require_pattern "$AM3_S21_POST_IMAGE" 'host_driven_rootfs_window_lab' 'am3-s21 metadata marks host-driven lab install'
 # 2026-08-15: every manifest-bearing Amlogic package advertises the fleet OTA
@@ -1455,16 +1497,28 @@ require_pattern "$AM3_S21_POST_IMAGE" 'am3-s19jxp)' 'shared A113D packager has a
 require_pattern "$AM3_S21_POST_IMAGE" 'PACKAGE_STORAGE_AUTHORIZED=0' 'X19 AML package branches deny storage geometry'
 require_pattern "$AM3_S21_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_MODE=package_only_denied' 'shared A113D metadata can deny X19 AML installation'
 require_pattern "$AM3_S21_POST_IMAGE" 'DCENT_PACKAGE_INSTALLABLE=false' 'shared A113D package-only branches are explicitly non-installable'
-require_exact_line "$AM3_S19XP_MUTATION_POLICY" 'hardware-enabled' 'am3-s19xp runtime policy enables its admitted native owner; package storage/install guards remain separate'
-require_exact_line "$AM3_S19JXP_MUTATION_POLICY" 'hardware-enabled' 'am3-s19jxp runtime policy enables its admitted native owner; package storage/install guards remain separate'
-require_pattern "$AM3_S21XP_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_MODE=package_only_denied' 'am3-s21xp metadata denies installation while its platform/storage contracts remain unproven'
-require_pattern "$AM3_S21XP_POST_IMAGE" 'DCENT_PACKAGE_INSTALLABLE=false' 'am3-s21xp package-validation artifact is explicitly non-installable'
-require_pattern "$AM3_S21XP_POST_IMAGE" 'DCENT_TOOLBOX_UPDATE_COMMAND=""' 'am3-s21xp metadata emits no fleet OTA command'
-require_exact_line "$AM3_S21XP_MUTATION_POLICY" 'hardware-enabled' 'am3-s21xp runtime policy enables its admitted native owner; package storage/install guards remain separate'
-require_pattern "$AM3_T21_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_MODE=package_only_denied' 'am3-t21 metadata denies installation while storage geometry remains unproven'
-require_pattern "$AM3_T21_POST_IMAGE" 'DCENT_PACKAGE_INSTALLABLE=false' 'am3-t21 package-validation artifact is explicitly non-installable'
-require_pattern "$AM3_T21_POST_IMAGE" 'DCENT_TOOLBOX_UPDATE_COMMAND=""' 'am3-t21 metadata emits no fleet OTA command'
-require_exact_line "$AM3_T21_MUTATION_POLICY" 'management-only' 'am3-t21 rootfs carries an immutable management-only mutation policy'
+require_exact_line "$AM3_S19XP_MUTATION_POLICY" 'boot-safeoff' 'am3-s19xp runtime policy grants boot-safeoff'
+require_exact_line "$AM3_S19XP_MUTATION_POLICY" 'daemon-hardware' 'am3-s19xp runtime policy enables its admitted native owner; package storage/install guards remain separate'
+require_exact_line "$AM3_S19XP_MUTATION_POLICY" 'ota-storage' 'am3-s19xp runtime policy admits live 6-MTD/7-MTD gated ota-storage'
+reject_pattern "$AM3_S19XP_MUTATION_POLICY" 'hardware-enabled' 'am3-s19xp runtime policy carries no legacy wildcard'
+require_exact_line "$AM3_S19JXP_MUTATION_POLICY" 'boot-safeoff' 'am3-s19jxp runtime policy grants boot-safeoff'
+require_exact_line "$AM3_S19JXP_MUTATION_POLICY" 'daemon-hardware' 'am3-s19jxp runtime policy enables its admitted native owner; package storage/install guards remain separate'
+require_exact_line "$AM3_S19JXP_MUTATION_POLICY" 'ota-storage' 'am3-s19jxp runtime policy admits live 6-MTD/7-MTD gated ota-storage'
+reject_pattern "$AM3_S19JXP_MUTATION_POLICY" 'hardware-enabled' 'am3-s19jxp runtime policy carries no legacy wildcard'
+require_pattern "$AM3_S21XP_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_MODE=package_only_denied' 'shared A113D packager preserves package_only_denied fallback'
+require_pattern "$AM3_S21XP_POST_IMAGE" 'DCENT_PACKAGE_INSTALLABLE=false' 'shared A113D packager preserves non-installable fallback'
+require_pattern "$AM3_S21XP_POST_IMAGE" 'DCENT_TOOLBOX_UPDATE_COMMAND=""' 'shared A113D packager preserves empty update command in denied branch'
+require_exact_line "$AM3_S21XP_MUTATION_POLICY" 'boot-safeoff' 'am3-s21xp runtime policy grants boot-safeoff'
+require_exact_line "$AM3_S21XP_MUTATION_POLICY" 'daemon-hardware' 'am3-s21xp runtime policy enables its admitted native owner; package storage/install guards remain separate'
+require_exact_line "$AM3_S21XP_MUTATION_POLICY" 'ota-storage' 'am3-s21xp runtime policy admits live 6-MTD/7-MTD gated ota-storage'
+reject_pattern "$AM3_S21XP_MUTATION_POLICY" 'hardware-enabled' 'am3-s21xp runtime policy carries no legacy wildcard'
+require_pattern "$AM3_T21_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_MODE=package_only_denied' 'am3-t21 shared packager preserves package_only_denied fallback'
+require_pattern "$AM3_T21_POST_IMAGE" 'DCENT_PACKAGE_INSTALLABLE=false' 'am3-t21 shared packager preserves non-installable fallback'
+require_pattern "$AM3_T21_POST_IMAGE" 'DCENT_TOOLBOX_UPDATE_COMMAND=""' 'am3-t21 shared packager preserves empty update command in denied branch'
+require_exact_line "$AM3_T21_MUTATION_POLICY" 'boot-safeoff' 'am3-t21 rootfs carries boot-safeoff capability'
+require_exact_line "$AM3_T21_MUTATION_POLICY" 'daemon-hardware' 'am3-t21 rootfs carries daemon-hardware capability'
+require_exact_line "$AM3_T21_MUTATION_POLICY" 'ota-storage' 'am3-t21 rootfs carries live 6-MTD/7-MTD gated ota-storage capability'
+reject_pattern "$AM3_T21_MUTATION_POLICY" 'hardware-enabled' 'am3-t21 rootfs carries no legacy wildcard'
 require_ordered_patterns "$AMLOGIC_S37BOARD_SETUP" 'require_mutation_authority || return 1' 'force_psu_safe_low' 'am3 shared board init checks target policy before the first PSU GPIO write'
 require_ordered_patterns "$AMLOGIC_S46POST_INSTALL" 'require_post_install_authority || return 1' '. /lib/functions/dcentos-defaults.sh' 'am3 post-install hook checks target policy before loading generic NAND geometry'
 require_ordered_patterns "$AMLOGIC_S46POST_INSTALL" 'require_post_install_authority || return 1' 'nanddump -q' 'am3 post-install hook checks target policy before reading or erasing NAND'
@@ -1475,12 +1529,12 @@ require_ordered_patterns "$AMLOGIC_S99UPGRADE" 'require_ota_mutation_policy || e
 reject_pattern "$AM3_T21_POST_BUILD" 'cp "$REVERT_T21_SRC"' 'am3-t21 rootfs does not stage an unproven revert helper'
 require_pattern "$AM3_T21_POST_IMAGE" 'if [ "$PACKAGE_STORAGE_AUTHORIZED" = "1" ]; then' 'shared recipe imports flash geometry only inside the authorized storage branch'
 reject_pattern 'br2_external_dcentos/board/amlogic/am3-s21xp/post-build.sh' 'cp "$REVERT_S21_SRC"' 'am3-s21xp rootfs does not stage an inherited base-S21 revert helper'
-require_pattern "$AM3_S21XP_POST_IMAGE" 'am3-s21xp|am3-t21)' 'shared recipe binds S21XP and T21 to the denied storage branch'
+require_pattern "$AM3_S21XP_POST_IMAGE" 'am3-s21xp)' 'shared recipe has an exact S21XP branch'
+require_pattern "$AM3_S21XP_POST_IMAGE" 'am3-t21)' 'shared recipe has an exact T21 branch'
 require_pattern "$AM3_S19K_POST_IMAGE" 'structurally installable for the host extractor, but it grants no writer' 'am3-s19k unsigned A/B package distinguishes structural installability from mutation authority'
-# L12 posture (2026-09-15): Classic (am3-s19jpro-aml) has no compatible
-# persistent writer (mtd5=config, mtd6=nvdata; six-MTD writer incompatible),
-# so its metadata must advertise NO fleet OTA update command — pin the refusal.
-require_pattern "$AM3_S19JPRO_AML_POST_IMAGE" 'DCENT_TOOLBOX_UPDATE_COMMAND=""' 'am3-s19jpro-aml metadata advertises no fleet OTA command (six-MTD writer incompatible)'
+# 7-MTD posture: Classic (am3-s19jpro-aml) uses host_driven_7mtd_nvdata_ubifs
+# (mtd6 ubi0:nvdada_log A/B slots; mtd5 5 MiB config untouched; 6-MTD writer incompatible).
+require_pattern "$AM3_S19JPRO_AML_POST_IMAGE" 'DCENT_TOOLBOX_INSTALL_MODE=host_driven_7mtd_nvdata_ubifs' 'am3-s19jpro-aml metadata advertises exact 7-MTD nvdata UBIFS route (never 6-MTD writer)'
 require_pattern "$AM3_GEOMETRY" 'DCENT_AM3_ROOTFS_OFFSET_HEX="${DCENT_AM3_ROOTFS_OFFSET_HEX:-0x05100000}"' 'am3 geometry centralizes rootfs offset'
 require_pattern "$AM3_GEOMETRY" 'DCENT_AM3_ROOTFS_WINDOW_HEX="${DCENT_AM3_ROOTFS_WINDOW_HEX:-0x02800000}"' 'am3 geometry centralizes rootfs window'
 require_pattern "$AM3_S21_REVERT" 'ROOTFS_OFFSET="$DCENT_AM3_ROOTFS_OFFSET_HEX"' 'am3-s21 revert uses shared rootfs offset'
@@ -1615,7 +1669,7 @@ reject_executable_pattern "$AM2_SYSUPGRADE" 'zynq-bm3-am2) DETECTED_BOARD="am2-s
 # to ANY am2 sysupgrade variant (the rootfs A/B writes use ubiupdatevol, not
 # nandwrite, so a literal flash_erase/nandwrite token in these scripts can
 # only be a regression to the banned env-flip method).
-for am2_sup in "$AM2_SYSUPGRADE" "$AM2_S19PRO_SYSUPGRADE" "$AM2_S17PRO_SYSUPGRADE"; do
+for am2_sup in "$AM2_SYSUPGRADE" "$AM2_S19PRO_SYSUPGRADE" "$AM2_S17PRO_SYSUPGRADE" "$AM2_S17PLUS_SYSUPGRADE" "$AM2_T17_SYSUPGRADE" "$AM2_T17PLUS_SYSUPGRADE"; do
     am2_name=$(echo "$am2_sup" | sed 's#.*/zynq/##; s#/rootfs-overlay.*##')
     require_pattern "$am2_sup" 'fw_setenv' "am2 sysupgrade [$am2_name] flips boot-selector via fw_setenv"
     require_pattern "$am2_sup" 'fw_printenv' "am2 sysupgrade [$am2_name] verifies env flip via fw_printenv"
@@ -1641,6 +1695,59 @@ require_pattern "$AM2_S17PRO_SYSUPGRADE" 'ambiguous AM2 platform marker' 'am2-s1
 require_pattern "$AM2_S17PRO_SYSUPGRADE" 'Wrong AM2 image = brick' 'am2-s17pro sysupgrade treats ambiguous first-flash as a brick guard'
 reject_executable_pattern "$AM2_S17PRO_SYSUPGRADE" 'zynq-bm3-am2) DETECTED_BOARD="am2-s17p"' 'am2-s17pro sysupgrade never unconditionally maps generic AM2 platform to S17'
 # --- end AM2 env-flip fw_setenv coverage ------------------------------------
+
+# ---  s17-update (2026-10-17): sibling 17-series update route ---------
+# G-160 / G-164 / G-165: am2-s17plus / am2-t17 / am2-t17plus register the
+# am2-s19pro-mirror target_sysupdate route. Guards below pin (a) the per-board
+# route contract in the shared 17-family post-image, (b) the per-writer
+# ambiguous-BOS-platform lab override + brick guard (naming-clones of the
+# s17pro writer), and (c) the overlay identity stamps.
+#  bcb100-verdict (2026-10-17): am2-s17p joins the installable arm
+# (the wave-19 lane's one-step integrator note, applied with its census
+# evidence note) — the package-only arm below is the fail-closed default.
+POST_IMAGE_17_FAMILY='br2_external_dcentos/board/zynq/post-image-17-family.sh'
+
+require_pattern "$POST_IMAGE_17_FAMILY" 'am2-s17p|am2-s17plus|am2-t17|am2-t17plus)' 'wave-20: all four 17-family boards ride the installable route case'
+require_pattern "$POST_IMAGE_17_FAMILY" 'am2-s17plus|am2-t17|am2-t17plus)' 'wave-19: the three-board installable route case is intact inside the wave-20 arm'
+require_pattern "$POST_IMAGE_17_FAMILY" 'DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir> --accept-am2-persistent-lab --i-have-recovery"' 'wave-20: installable route command keeps every AM2 lab gate token (basename via OUTPUT_BASENAME = the actual per-board artifact, am2-s17p builds as am2-s17pro)'
+require_pattern "$POST_IMAGE_17_FAMILY" 'OUTPUT_BASENAME="dcentos-sysupgrade-${BUILD_TARGET}.tar"' 'wave-20: the published basename is derived from the build target the lane actually emits'
+require_pattern "$POST_IMAGE_17_FAMILY" 'DCENT_TOOLBOX_INSTALL_MODE=target_sysupgrade' 'wave-19: the siblings emit the target_sysupgrade route contract'
+require_ordered_patterns "$POST_IMAGE_17_FAMILY" 'am2-s17p|am2-s17plus|am2-t17|am2-t17plus)' 'DCENT_TOOLBOX_INSTALL_MODE=target_sysupgrade' 'wave-20: the installable contract is scoped to the four-board case'
+require_pattern "$POST_IMAGE_17_FAMILY" 'DCENT_PACKAGE_INSTALLABLE=false' 'wave-20: the package-only fallback keeps the fail-closed denial for undecided boards'
+require_pattern "$POST_IMAGE_17_FAMILY" 'DCENT_TOOLBOX_INSTALL_MODE=package_only_denied' 'wave-20: package_only_denied stays the exact fallback contract'
+require_pattern "$POST_IMAGE_17_FAMILY" 'Installable target_sysupgrade artifact (wave-19 s17-update)' 'wave-19: BUILD_INFO names the lab-gated installable route honestly'
+require_pattern "$POST_IMAGE_17_FAMILY" 'Stock first-install remains denied' 'wave-19: the installable route never claims stock first-install authority'
+require_pattern "$POST_IMAGE_17_FAMILY" '/usr/bin/python3 "$KERNEL_ADMISSION_TOOL" verify-fit' 'the shared 17-family post-image re-admits the exact model-bound FIT after export'
+require_pattern "$AM2_S17PRO_SYSUPGRADE" 'Package manifest must explicitly declare installable=true' 'wave-20: the am2-s17p device writer demands the installable contract its builder now emits'
+
+require_pattern "$AM2_S17PLUS_SYSUPGRADE" 'DCENT_ALLOW_AM2_S17PLUS_AMBIGUOUS_BOS_PLATFORM' 'am2-s17plus sysupgrade requires explicit lab override for ambiguous generic AM2 platform'
+require_pattern "$AM2_S17PLUS_SYSUPGRADE" 'Wrong AM2 image = brick' 'am2-s17plus sysupgrade treats ambiguous first-flash as a brick guard'
+require_pattern "$AM2_S17PLUS_SYSUPGRADE" 'Package manifest must explicitly declare installable=true' 'am2-s17plus device writer demands the installable contract wave-19 now emits'
+reject_executable_pattern "$AM2_S17PLUS_SYSUPGRADE" 'zynq-bm3-am2) DETECTED_BOARD="am2-s17plus"' 'am2-s17plus sysupgrade never unconditionally maps generic AM2 platform to S17+'
+
+require_pattern "$AM2_T17_SYSUPGRADE" 'DCENT_ALLOW_AM2_T17_AMBIGUOUS_BOS_PLATFORM' 'am2-t17 sysupgrade requires explicit lab override for ambiguous generic AM2 platform'
+require_pattern "$AM2_T17_SYSUPGRADE" 'Wrong AM2 image = brick' 'am2-t17 sysupgrade treats ambiguous first-flash as a brick guard'
+require_pattern "$AM2_T17_SYSUPGRADE" 'Package manifest must explicitly declare installable=true' 'am2-t17 device writer demands the installable contract wave-19 now emits'
+reject_executable_pattern "$AM2_T17_SYSUPGRADE" 'zynq-bm3-am2) DETECTED_BOARD="am2-t17"' 'am2-t17 sysupgrade never unconditionally maps generic AM2 platform to T17'
+
+require_pattern "$AM2_T17PLUS_SYSUPGRADE" 'DCENT_ALLOW_AM2_T17PLUS_AMBIGUOUS_BOS_PLATFORM' 'am2-t17plus sysupgrade requires explicit lab override for ambiguous generic AM2 platform'
+require_pattern "$AM2_T17PLUS_SYSUPGRADE" 'Wrong AM2 image = brick' 'am2-t17plus sysupgrade treats ambiguous first-flash as a brick guard'
+require_pattern "$AM2_T17PLUS_SYSUPGRADE" 'Package manifest must explicitly declare installable=true' 'am2-t17plus device writer demands the installable contract wave-19 now emits'
+reject_executable_pattern "$AM2_T17PLUS_SYSUPGRADE" 'zynq-bm3-am2) DETECTED_BOARD="am2-t17plus"' 'am2-t17plus sysupgrade never unconditionally maps generic AM2 platform to T17+'
+
+AM2_S17PLUS_OVL='br2_external_dcentos/board/zynq/am2-s17plus/rootfs-overlay/etc/dcentos'
+AM2_T17_OVL='br2_external_dcentos/board/zynq/am2-t17/rootfs-overlay/etc/dcentos'
+AM2_T17PLUS_OVL='br2_external_dcentos/board/zynq/am2-t17plus/rootfs-overlay/etc/dcentos'
+require_identity_file "$AM2_S17PLUS_OVL/platform" 'zynq-bm3-am2' 'am2-s17plus overlay stamps platform=zynq-bm3-am2'
+require_identity_file "$AM2_S17PLUS_OVL/board_family" 'am2' 'am2-s17plus overlay stamps board_family=am2'
+require_identity_file "$AM2_S17PLUS_OVL/board_target" 'am2-s17plus' 'am2-s17plus overlay stamps board_target=am2-s17plus'
+require_identity_file "$AM2_T17_OVL/platform" 'zynq-bm3-am2' 'am2-t17 overlay stamps platform=zynq-bm3-am2'
+require_identity_file "$AM2_T17_OVL/board_family" 'am2' 'am2-t17 overlay stamps board_family=am2'
+require_identity_file "$AM2_T17_OVL/board_target" 'am2-t17' 'am2-t17 overlay stamps board_target=am2-t17'
+require_identity_file "$AM2_T17PLUS_OVL/platform" 'zynq-bm3-am2' 'am2-t17plus overlay stamps platform=zynq-bm3-am2'
+require_identity_file "$AM2_T17PLUS_OVL/board_family" 'am2' 'am2-t17plus overlay stamps board_family=am2'
+require_identity_file "$AM2_T17PLUS_OVL/board_target" 'am2-t17plus' 'am2-t17plus overlay stamps board_target=am2-t17plus'
+# --- end wave-19 s17-update route coverage -----------------------------------
 
 # --- BASE zynq sysupgrade is am1-s9-ONLY; AM2 reachability is overlay-fenced -
 # Productionization sweep (2026-05-21) DevOps CRITICAL-1 / Security CRITICAL-5

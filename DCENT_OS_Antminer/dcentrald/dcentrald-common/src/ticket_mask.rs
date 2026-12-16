@@ -24,6 +24,16 @@ pub const TICKET_MASK_REG_BM1397PLUS: u8 = 0x14;
 /// BM1387 Ticket Mask register (S9 map — **not** 0x14).
 pub const TICKET_MASK_REG_BM1387: u8 = 0x18;
 
+/// Shared BM1398 default hardware ticket difficulty (WP-22 SSOT).
+///
+/// Matches `MinerProfile` (`0x1398`, `hardware_difficulty: 256`) and encodes via
+/// [`TicketMaskEncoding::BitReversed`] to register `0x14 = 0x0000_00FF`.
+pub const BM1398_DEFAULT_TICKET_DIFFICULTY: u32 = 256;
+
+/// Encoded BM1398 register `0x14` value for [`BM1398_DEFAULT_TICKET_DIFFICULTY`].
+pub const BM1398_DEFAULT_TICKET_MASK_REG_VALUE: u32 =
+    bit_reverse_u32_bytewise(BM1398_DEFAULT_TICKET_DIFFICULTY - 1);
+
 /// Ticket-mask value encoding policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TicketMaskEncoding {

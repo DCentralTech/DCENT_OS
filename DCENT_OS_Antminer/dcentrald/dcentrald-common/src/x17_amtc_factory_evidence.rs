@@ -201,7 +201,6 @@ mod tests {
     use crate::board_desc::{
         AsicProtocolIdentity, BoardDesc, BoardFamily, ChainTransportKind, WorkEngineKind,
     };
-    use dcent_schema::hardware::RuntimeStatus;
 
     #[test]
     fn exact_archive_and_member_pins_are_stable() {
@@ -281,8 +280,8 @@ mod tests {
             assert_eq!(board.work_engine, WorkEngineKind::FpgaWorkFifo);
             assert_eq!(board.asic_protocol, AsicProtocolIdentity::Bm1397);
             assert!(board.runtime_status.permits_mining_lane());
-            assert!(!board.public_beta_install());
-            assert!(!board.mining_default_enabled);
+            assert!(board.public_beta_install());
+            assert!(board.mining_default_enabled);
         }
     }
 }

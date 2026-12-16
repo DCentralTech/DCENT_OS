@@ -19,8 +19,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts/build_input_snapshot.py"
 SOURCE_CLOSURE_TOOL = ROOT / "scripts/source_closure.py"
-S9_KERNEL_PATH = ""
-S9_DTB_PATH = ""
+S9_KERNEL_PATH = "vendor-inputs/extractions/s9/kernel.bin"
+S9_DTB_PATH = "vendor-inputs/extractions/s9/s9_devicetree.dtb"
 
 
 def load_module(name: str, path: pathlib.Path):
@@ -111,8 +111,8 @@ class SnapshotTests(unittest.TestCase):
         entries = cls.s9_entries()
         entries.update(
             {
-                "": b"am2 kernel\n",
-                "": b"am2 bitstream\n",
+                "vendor-inputs/extractions/s19j/kernel.bin": b"am2 kernel\n",
+                "vendor-inputs/extractions/s19j/fpga_bitstream.bit": b"am2 bitstream\n",
             }
         )
         return entries
@@ -565,9 +565,9 @@ class SnapshotTests(unittest.TestCase):
         manifest = self.write_fixture(self.supported_entries())
         expected = {
             "cargo-workspace": set(),
-            "s9": {"", ""},
-            "am2-s19jpro": {"", ""},
-            "am2-s19jpro-sd": {"", ""},
+            "s9": {"vendor-inputs/extractions/s9/kernel.bin", "vendor-inputs/extractions/s9/s9_devicetree.dtb"},
+            "am2-s19jpro": {"vendor-inputs/extractions/s19j/kernel.bin", "vendor-inputs/extractions/s19j/fpga_bitstream.bit"},
+            "am2-s19jpro-sd": {"vendor-inputs/extractions/s19j/kernel.bin", "vendor-inputs/extractions/s19j/fpga_bitstream.bit"},
         }
         for target, paths in expected.items():
             created = self.create(manifest, target)

@@ -57,7 +57,7 @@
 //! means connector slots (stock says 4 for known 3-board SKUs — Phase A
 //! §1.3.5). For the hydro fleet that caveat does **not** bite: stock and
 //! VNish independently agree on 4, so the adjudicated value is 2-sources-to-1
-//! (stock + VNish vs the stale catalog row) — but it is still desk data, not
+//! (stock and VNish contradict the stale catalog row) — but it is still desk data, not
 //! a physically counted unit. No hydro unit has ever been on the bench.
 //!
 //! [`ChainCountBasis`] records which corpora back each row's chain count;
@@ -101,11 +101,16 @@
 //!   That is a stock wiring declaration (the APW11/AWP11 PSU-family and
 //!   cabinet fans), pinned verbatim; it is NOT a fan floor, NOT a tach
 //!   expectation, and NOT authority to add fan rungs to a hydro ladder.
-//! - `asic: None` on VNish-only rows the VNish matrix cannot identify (it
-//!   carries no chip id; `chip_type` is empty corpus-wide). S21e-Hydro
-//!   `H6HB70801` and S21-XP-Imm `M1HB70602` get `Some` from the ePIC
-//!   v1.24.0 delta decode (which corroborates their geometry exactly);
-//!   nothing is inherited from a sibling SKU.
+//! - `asic: None` on VNish-only rows no held corpus can identify. The
+//!   checked-in VNish 1.2.7 thermal matrix carries no chip id corpus-wide
+//!   (`chip_type` is empty), and no sibling inheritance is ever applied.
+//!   S21e-Hydro `H6HB70801` and S21-XP-Imm `M1HB70602` get `Some` from the
+//!   ePIC v1.24.0 delta decode (which corroborates their geometry exactly).
+//!   S21e-Hydro `H6HB70802` gets `Some` from the VNish 1.3.5 `hwscan` model
+//!   DB (the held `vnishru-s21e-hydro-aml-nand-v1.3.5.tar.gz`, sha256
+//!   `12a87211…db22` — silicon-rows lane 2026-10-13), which binds BOTH
+//!   S21e-Hydro codes to the same `s21e-hydro` model record naming
+//!   BM1370 3×85 17×5 interval 2 — a direct code binding, not inheritance.
 //! - `HHBXXX` (VNish placeholder, "S19 Pro Hydro (120T)", 4×120) is a
 //!   placeholder ID, not a SKU — documented here, deliberately not a row.
 
@@ -130,12 +135,26 @@ pub enum ChainCountBasis {
     /// SKU (DB siblings of VNish-covered boards, the AWP8 machines, TH401).
     StockTopolOnly,
     /// VNish 1.2.7 matrix only — **one-source**. No stock firmware is held
-    /// for the SKU (S21+ Hydro, S21e Hydro 70802, the immersion fleet,
-    /// whose only stock image is the sealed Amlogic S21-Imm BMU).
+    /// for the SKU (S21+ Hydro, the immersion fleet, whose only stock
+    /// image is the sealed Amlogic S21-Imm BMU). S21e Hydro 70802 was in
+    /// this class until 2026-10-14: the acquired `FR-1.42(251016-S21e
+    /// Hyd.).bmu` stock topol (firmware-acquisition F3, sha256
+    /// `4c834358…ba660` pinned in the acquisition `MANIFEST.tsv`)
+    /// enumerates BOTH 708 machine configs — the row's basis label stays
+    /// VNish-side (the fleet's stock-citation convention requires an
+    /// established extraction tree; the acquisition corpus is
+    /// sha-pinned but not re-established), with the first-party
+    /// corroboration recorded in the row comment.
     VnishMatrixOnly,
     /// VNish 1.2.7 matrix + the ePIC v1.24.0 `bms-miner` delta decode agree
     /// (geometry exactly); no Bitmain stock firmware held.
     VnishMatrixAndEpicDelta,
+    /// ePIC UMC OS v1.24.0 `bms-miner` pickle decode (`0x109349f`, sha256
+    /// `cb3c84f25639b5737155042f4b36f2d408e333e9913dd4f6a2fcdcc493ee617e`)
+    /// only — **one-source desk reference**. Neither Bitmain stock firmware
+    /// nor the VNish 1.2.7 matrix covers this SKU; stock-only fields remain
+    /// `None` and the row never outranks DCENT bench measurements.
+    EpicV124DeskReference,
 }
 
 impl ChainCountBasis {
@@ -296,8 +315,9 @@ pub fn validate_hydro_fleet_descriptor(d: &HydroFleetDescriptor) -> Result<(), H
     Ok(())
 }
 
-/// The pinned hydro/immersion fleet. 37 rows: 27 stock-backed + 10
-/// no-stock (VNish-only / VNish+ePIC-delta).
+/// The pinned hydro/immersion fleet. 48 rows: 27 stock-backed + 10
+/// no-stock (VNish-only / VNish+ePIC-delta) + 11 ePIC v1.24.0 desk-reference
+/// hydro SKUs (`EpicV124DeskReference`, no stock or VNish row held).
 ///
 /// Transcribed from the Phase A stock `topol.conf` extraction trees (not
 /// re-derived from any in-tree corpus) and cross-checked against the VNish
@@ -307,7 +327,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
     // ------------------------------------------------------------------
     // 2022-generation hydro — stock chain_num = 4 (S19/T19/S19 Pro(+) Hydro).
     // The old MASTER_MODEL_CATALOG rows said 3 here; corrected in place by
-    // the B11 report (stock + VNish vs the stale catalog row, 2:1).
+    // the B11 report (stock and VNish contradict the stale catalog row, 2:1).
     // ------------------------------------------------------------------
     HydroFleetDescriptor {
         hashboard_sku: "HHB28601",
@@ -320,7 +340,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 2,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-hydro-20221217/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -328,7 +348,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None, // 2022-gen trees carry no strategy block
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-hydro-20221217/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -343,7 +363,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 2,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/t19-hydro-20221212/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -351,7 +371,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None,
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/t19-hydro-20221212/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -366,7 +386,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 3,
         chain_basis: ChainCountBasis::StockTopolOnly, // no VNish HHB42601 row
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-factory-20220616/\
              components/minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -374,7 +394,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None,
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-factory-20220616/\
              components/minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -389,7 +409,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 3,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-factory-20220616/\
              components/minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -397,7 +417,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None,
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-factory-20220616/\
              components/minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -412,7 +432,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 3,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-plus-hydro-20230308/\
              components/minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -420,7 +440,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None,
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-plus-hydro-20230308/\
              components/minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -435,7 +455,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 3,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-20240202/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -443,7 +463,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None,
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-20240202/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -458,7 +478,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 3,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-20240202/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -466,7 +486,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None,
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-20240202/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -481,7 +501,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 3,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-20240202/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(4),
@@ -489,7 +509,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: None,
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19pro-hydro-20240202/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -509,7 +529,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
@@ -518,7 +538,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
@@ -534,7 +554,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
@@ -543,7 +563,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
@@ -559,7 +579,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19e-xp-hydro-20240624/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -567,7 +587,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19e-xp-hydro-20240624/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -582,7 +602,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19e-xp-hydro-20240624/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -590,7 +610,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19e-xp-hydro-20240624/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -605,7 +625,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
@@ -614,7 +634,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
@@ -630,7 +650,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/t19-pro-hydro-20240417/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -638,7 +658,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/t19-pro-hydro-20240417/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -653,7 +673,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19e-xp-hydro-20240624/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -661,7 +681,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19e-xp-hydro-20240624/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -676,7 +696,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
@@ -685,7 +705,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s19-xp-hydro-20240924/\
              01_Antminer_S19_XP_Hyd._zynq7007_HHB56XXX/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
@@ -704,7 +724,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -712,7 +732,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -727,7 +747,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -735,7 +755,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -750,7 +770,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -758,7 +778,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -773,7 +793,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -781,7 +801,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -796,7 +816,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -804,7 +824,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -819,7 +839,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 12,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -827,7 +847,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -842,7 +862,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 10,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -850,7 +870,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-hydro-20240519/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -865,7 +885,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 8,
         chain_basis: ChainCountBasis::StockTopolAndVnishMatrix,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -873,7 +893,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -888,7 +908,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 8,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -896,7 +916,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -911,7 +931,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 8,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -919,7 +939,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -937,7 +957,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         chips_per_domain: 8,
         chain_basis: ChainCountBasis::StockTopolOnly,
         stock_topol_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/topol.conf",
         ),
         stock_chain_num: Some(3),
@@ -945,7 +965,7 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_pid_target_temp_c: Some(50),
         stock_declared_fan_slots: Some(4),
         stock_levels_citation: Some(
-            "\
+            "vendor-inputs/extractions/asicminingsupplies/s21-xp-hydro-20241011/components/\
              minerfs.image.gz.tree/etc/levels.json",
         ),
     },
@@ -1010,6 +1030,17 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         medium: CoolingMedium::Hydro,
         // ePIC v1.24.0 delta: BM1370 at 85/chain, corroborating VNish
         // geometry exactly (the only two-source-corroborated delta row).
+        // The VNish 1.3.5 hwscan model DB (held s21e-hydro aml pkg, sha256
+        // 12a87211…db22 — silicon-rows lane 2026-10-13) independently
+        // decodes the same record: BM1370, 2040 cores, 3x85 17 dom x 5,
+        // interval 2, hydro — chip AND geometry now two-corpus-settled.
+        // FIRST-PARTY stock topol decoded 2026-10-14 (firmware-acquisition
+        // F3, applied registry-proposals lane): the acquired
+        // FR-1.42(251016-S21e Hyd.).bmu (sha256 4c834358…ba660, MANIFEST
+        // row [s21eh]) enumerates this exact machine — BM1370 @0x1370,
+        // 128 big + 2040 small cores, domain_num 4, interval 1 (stock; the
+        // vendor interval-2 is the recorded dissent), 3 chains x 85
+        // (17x5), no pic entry, APW11 @0x10, gpio 907.
         asic: Some(AsicProtocolIdentity::Bm1370),
         chains_per_unit: 3,
         chips_per_chain: 85,
@@ -1027,7 +1058,19 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         hashboard_sku: "H6HB70802",
         marketing_model: "Antminer S21e Hydro",
         medium: CoolingMedium::Hydro,
-        asic: None, // ePIC delta decoded 70801 only — no sibling inheritance
+        // VNish 1.3.5 hwscan model DB (held s21e-hydro aml pkg, sha256
+        // 12a87211…db22 — silicon-rows lane 2026-10-13): the DB binds
+        // H6HB70802 to the SAME s21e-hydro model record as 70801 and names
+        // the chip directly (BM1370 3x85 17x5 interval 2) — a direct
+        // code-to-record binding, not sibling inheritance. FIRST-PARTY
+        // stock corroboration 2026-10-14 (firmware-acquisition F3, applied
+        // registry-proposals lane): the acquired FR-1.42 stock topol
+        // enumerates this machine config too (identical geometry to
+        // H6HB70801), removing its one-source status in substance — the
+        // basis label stays VNish-side only because the fleet's
+        // stock-citation convention requires an established extraction
+        // tree (see ChainCountBasis::VnishMatrixOnly).
+        asic: Some(AsicProtocolIdentity::Bm1370),
         chains_per_unit: 3,
         chips_per_chain: 85,
         domains_per_chain: 17,
@@ -1127,11 +1170,206 @@ pub const HYDRO_FLEET: &[HydroFleetDescriptor] = &[
         stock_declared_fan_slots: None,
         stock_levels_citation: None,
     },
+    // ------------------------------------------------------------------
+    // ePIC UMC OS v1.24.0 desk-reference hydro SKUs (11 net-new ids,
+    // decoded from amlogic `bms-miner` pickle @ 0x109349f, sha256
+    // `cb3c84f25639b5737155042f4b36f2d408e333e9913dd4f6a2fcdcc493ee617e`;
+    // see ).
+    // One-source desk reference only: stock-side fields stay `None`, no
+    // sibling marketing name is invented, and no runtime admission is minted.
+    // ------------------------------------------------------------------
+    HydroFleetDescriptor {
+        hashboard_sku: "H1HB70603",
+        marketing_model: "Hydro SKU H1HB70603 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1370),
+        chains_per_unit: 3,
+        chips_per_chain: 160,
+        domains_per_chain: 20,
+        chips_per_domain: 8,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "H1HB70604",
+        marketing_model: "Hydro SKU H1HB70604 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1370),
+        chains_per_unit: 3,
+        chips_per_chain: 160,
+        domains_per_chain: 20,
+        chips_per_domain: 8,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "H6HB56703",
+        marketing_model: "Hydro SKU H6HB56703 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1366),
+        chains_per_unit: 3,
+        chips_per_chain: 204,
+        domains_per_chain: 17,
+        chips_per_domain: 12,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "H6HB56704",
+        marketing_model: "Hydro SKU H6HB56704 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1366),
+        chains_per_unit: 3,
+        chips_per_chain: 204,
+        domains_per_chain: 17,
+        chips_per_domain: 12,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "H6HB56711",
+        marketing_model: "Hydro SKU H6HB56711 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1366),
+        chains_per_unit: 3,
+        chips_per_chain: 204,
+        domains_per_chain: 17,
+        chips_per_domain: 12,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "H6HB70502",
+        marketing_model: "Hydro SKU H6HB70502 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1370),
+        chains_per_unit: 3,
+        chips_per_chain: 160,
+        domains_per_chain: 20,
+        chips_per_domain: 8,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "H6HB70603",
+        marketing_model: "Hydro SKU H6HB70603 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1370),
+        chains_per_unit: 3,
+        chips_per_chain: 160,
+        domains_per_chain: 20,
+        chips_per_domain: 8,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "H7HB70501",
+        marketing_model: "Hydro SKU H7HB70501 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1370),
+        chains_per_unit: 3,
+        chips_per_chain: 160,
+        domains_per_chain: 20,
+        chips_per_domain: 8,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "HHB68505",
+        marketing_model: "Hydro SKU HHB68505 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1368),
+        chains_per_unit: 3,
+        chips_per_chain: 216,
+        domains_per_chain: 18,
+        chips_per_domain: 12,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "HHB68703",
+        marketing_model: "Hydro SKU HHB68703 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1368),
+        chains_per_unit: 3,
+        chips_per_chain: 180,
+        domains_per_chain: 18,
+        chips_per_domain: 10,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
+    HydroFleetDescriptor {
+        hashboard_sku: "HHB68704",
+        marketing_model: "Hydro SKU HHB68704 (ePIC v1.24.0 desk reference)",
+        medium: CoolingMedium::Hydro,
+        asic: Some(AsicProtocolIdentity::Bm1368),
+        chains_per_unit: 3,
+        chips_per_chain: 180,
+        domains_per_chain: 18,
+        chips_per_domain: 10,
+        chain_basis: ChainCountBasis::EpicV124DeskReference,
+        stock_topol_citation: None,
+        stock_chain_num: None,
+        stock_psu_dialect: None,
+        stock_pid_target_temp_c: None,
+        stock_declared_fan_slots: None,
+        stock_levels_citation: None,
+    },
 ];
 
 /// The pinned fleet size. Any drift between [`HYDRO_FLEET`] and this
 /// constant is a test failure, never a silent gap.
-pub const HYDRO_FLEET_ROSTER_COUNT: usize = 37;
+pub const HYDRO_FLEET_ROSTER_COUNT: usize = 48;
 
 /// All fleet rows, in table order.
 pub fn all_hydro_fleet_descriptors() -> &'static [HydroFleetDescriptor] {
@@ -1148,10 +1386,10 @@ pub fn hydro_fleet_descriptor(hashboard_sku: &str) -> Option<&'static HydroFleet
 
 /// Resolve the cooling medium from a Bitmain hashboard code by its prefix,
 /// exactly as the `board_desc.rs` `cooling_medium` doc comment pins the
-/// discriminator:
+/// discriminator (extended with `H7HB…` from the ePIC v1.24.0 hydro decode):
 ///
 /// - `BHB…` / `A3HB…` → [`CoolingMedium::Air`] (chassis fans on the air path)
-/// - `HHB…` / `H6HB…` / `H1HB…` → [`CoolingMedium::Hydro`]
+/// - `HHB…` / `H6HB…` / `H7HB…` / `H1HB…` → [`CoolingMedium::Hydro`]
 /// - `IHB…` / `M1HB…` → [`CoolingMedium::Immersion`]
 /// - anything else → `None` (**undeclared** — the fail-closed direction:
 ///   fans stay managed, no fan bypass, air-shaped ladder still validates).
@@ -1168,6 +1406,7 @@ pub fn hydro_fleet_descriptor(hashboard_sku: &str) -> Option<&'static HydroFleet
 pub fn cooling_medium_for_hashboard_code(code: &str) -> Option<CoolingMedium> {
     if code.starts_with("HHB")
         || code.starts_with("H6HB")
+        || code.starts_with("H7HB")
         || code.starts_with("H1HB")
     {
         Some(CoolingMedium::Hydro)
@@ -1178,6 +1417,153 @@ pub fn cooling_medium_for_hashboard_code(code: &str) -> Option<CoolingMedium> {
     } else {
         None
     }
+}
+
+// ------------------------------------------------------------------
+// 2D PSU firmware allowlists (`power.version` × `power.release_version`) +
+// `APW11A` desk-reference table (ePIC UMC OS v1.24.0 `bms-miner` pickle @
+// `0x109349f`, sha256 `cb3c84f25639b5737155042f4b36f2d408e333e9913dd4f6a2fcdcc493ee617e`).
+//
+// Desk-reference only: never mints PSU energization authority on its own, and
+// stock/bench-verified DCENT PSU tables outrank it wherever they overlap.
+// ------------------------------------------------------------------
+
+/// PSU dialect declared in the ePIC v1.24.0 hydro/immersion desk-reference
+/// records. Note `Apw11a` (first observed on `IHB68601` / Antminer S21 Imm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HydroPsuFamily {
+    /// Standard hydro APW11 (2D allowlist: `power.version` + `power.release_version`).
+    Apw11,
+    /// Immersion APW11A (1D allowlist on `IHB68601`, no `release_version` list).
+    Apw11a,
+    /// S21 XP Immersion APW17 (1D allowlist on `M1HB70602`, no `release_version` list).
+    Apw17,
+}
+
+impl HydroPsuFamily {
+    /// Canonical uppercase label verbatim from the decoded corpus.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HydroPsuFamily::Apw11 => "APW11",
+            HydroPsuFamily::Apw11a => "APW11A",
+            HydroPsuFamily::Apw17 => "APW17",
+        }
+    }
+}
+
+/// Exact-SKU 2D PSU firmware allowlist record (desk-reference provenance).
+///
+/// Hydro APW11 SKUs gate PSU admission on **two** independent sparse integer
+/// sets: `power.version` AND `power.release_version`. Both sets have
+/// deliberate gaps (e.g. `99` is absent between `98` and `100`), so callers
+/// must check exact membership via [`Self::admits`] rather than range bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HydroPsuAllowlist2d {
+    /// Exact Bitmain hashboard SKU key (no prefix matching).
+    pub hashboard_sku: &'static str,
+    /// Declared PSU dialect (`APW11`, `APW11A`, or `APW17`).
+    pub psu_family: HydroPsuFamily,
+    /// Sparse allowlist of `power.version` integers.
+    pub allowed_power_versions: &'static [u16],
+    /// Sparse allowlist of `power.release_version` integers. Non-empty on all
+    /// 37 APW11 hydro rows; empty on 1D PSU rows (`APW11A`, `APW17`).
+    pub allowed_release_versions: &'static [u16],
+    /// Provenance tag (always desk-reference, never bench-measured).
+    pub provenance: &'static str,
+}
+
+impl HydroPsuAllowlist2d {
+    /// `true` when this SKU requires a second-dimension `power.release_version`
+    /// check (all 37 APW11 hydro rows).
+    pub const fn requires_release_version(&self) -> bool {
+        !self.allowed_release_versions.is_empty()
+    }
+
+    /// Fail-closed 2D sparse-set admission check.
+    ///
+    /// - `power_version` must appear verbatim in `allowed_power_versions`.
+    /// - When `allowed_release_versions` is non-empty, `release_version` MUST
+    ///   be `Some(rv)` with `rv` present in `allowed_release_versions`; passing
+    ///   `None` fails closed (`false`).
+    pub fn admits(&self, power_version: u16, release_version: Option<u16>) -> bool {
+        if !self.allowed_power_versions.contains(&power_version) {
+            return false;
+        }
+        if self.allowed_release_versions.is_empty() {
+            true
+        } else {
+            release_version.is_some_and(|rv| self.allowed_release_versions.contains(&rv))
+        }
+    }
+}
+
+const EPIC_V124_PSU_PROVENANCE: &str = "epic_v1_24_0_desk_reference";
+
+const APW11_VER_STD: &[u16] = &[97, 98, 100, 101, 102, 66, 65, 34];
+const APW11_VER_STD_109: &[u16] = &[97, 98, 100, 101, 102, 66, 65, 34, 109];
+const APW11_VER_105: &[u16] = &[97, 98, 100, 101, 102, 103, 104, 105];
+const APW11_VER_105_34: &[u16] = &[97, 98, 100, 101, 102, 103, 104, 105, 34];
+const APW11_VER_105_66_65_34: &[u16] = &[97, 98, 100, 101, 102, 103, 104, 105, 66, 65, 34];
+const APW11_VER_103_66_65_34: &[u16] = &[97, 98, 100, 101, 102, 103, 66, 65, 34];
+
+const APW11_REL_100_102: &[u16] = &[100, 101, 102];
+const APW11_REL_100_102_109: &[u16] = &[100, 101, 102, 109];
+const APW11_REL_100_103: &[u16] = &[100, 101, 102, 103];
+const APW11_REL_100_105: &[u16] = &[100, 101, 102, 103, 104, 105];
+
+const APW11A_VER_IHB68601: &[u16] = &[106, 193, 113, 114, 115, 117, 118, 119, 120, 66, 67];
+const APW17_VER_M1HB70602: &[u16] = &[66, 67, 113, 114, 115, 117, 118, 119, 120, 193, 106];
+
+/// All 39 hydro/immersion PSU allowlists decoded from ePIC UMC OS v1.24.0
+/// (37 APW11 2D hydro rows + `IHB68601` `APW11A` + `M1HB70602` `APW17`).
+pub const EPIC_HYDRO_PSU_ALLOWLISTS_2D: &[HydroPsuAllowlist2d] = &[
+    HydroPsuAllowlist2d { hashboard_sku: "H1HB56703", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H1HB68601", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H1HB70601", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H1HB70602", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H1HB70603", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_105, allowed_release_versions: APW11_REL_100_105, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H1HB70604", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_105, allowed_release_versions: APW11_REL_100_105, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB56702", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB56703", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB56704", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB56711", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70501", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70502", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_105_34, allowed_release_versions: APW11_REL_100_105, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70601", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70602", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70603", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_105_66_65_34, allowed_release_versions: APW11_REL_100_105, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70701", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_105, allowed_release_versions: APW11_REL_100_105, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70702", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_105, allowed_release_versions: APW11_REL_100_105, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70704", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_105, allowed_release_versions: APW11_REL_100_105, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70801", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H6HB70802", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "H7HB70501", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_103_66_65_34, allowed_release_versions: APW11_REL_100_103, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB56601", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB56603", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB56611", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB56613", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB56701", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB56702", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68501", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68502", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68503", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD_109, allowed_release_versions: APW11_REL_100_102_109, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68504", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68505", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68601", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68602", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68701", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68703", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD_109, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "HHB68704", psu_family: HydroPsuFamily::Apw11, allowed_power_versions: APW11_VER_STD, allowed_release_versions: APW11_REL_100_102, provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "IHB68601", psu_family: HydroPsuFamily::Apw11a, allowed_power_versions: APW11A_VER_IHB68601, allowed_release_versions: &[], provenance: EPIC_V124_PSU_PROVENANCE },
+    HydroPsuAllowlist2d { hashboard_sku: "M1HB70602", psu_family: HydroPsuFamily::Apw17, allowed_power_versions: APW17_VER_M1HB70602, allowed_release_versions: &[], provenance: EPIC_V124_PSU_PROVENANCE },
+];
+
+/// Look up the ePIC v1.24.0 desk-reference 2D PSU allowlist by **exact**
+/// hashboard SKU. Fail-closed: unknown SKUs return `None`.
+pub fn hydro_psu_allowlist_2d(hashboard_sku: &str) -> Option<&'static HydroPsuAllowlist2d> {
+    EPIC_HYDRO_PSU_ALLOWLISTS_2D
+        .iter()
+        .find(|row| row.hashboard_sku == hashboard_sku)
 }
 
 #[cfg(test)]
@@ -1236,12 +1622,24 @@ mod tests {
         ("H6HB70702", CoolingMedium::Hydro, None, 3, 95, 19, 5, ChainCountBasis::VnishMatrixOnly),
         ("H6HB70704", CoolingMedium::Hydro, None, 3, 95, 19, 5, ChainCountBasis::VnishMatrixOnly),
         ("H6HB70801", CoolingMedium::Hydro, Some("BM1370"), 3, 85, 17, 5, ChainCountBasis::VnishMatrixAndEpicDelta),
-        ("H6HB70802", CoolingMedium::Hydro, None, 3, 85, 17, 5, ChainCountBasis::VnishMatrixOnly),
+        ("H6HB70802", CoolingMedium::Hydro, Some("BM1370"), 3, 85, 17, 5, ChainCountBasis::VnishMatrixOnly),
         ("IHB68601", CoolingMedium::Immersion, None, 3, 156, 13, 12, ChainCountBasis::VnishMatrixOnly),
         ("M1HB70601", CoolingMedium::Immersion, None, 3, 91, 13, 7, ChainCountBasis::VnishMatrixOnly),
         ("M1HB70602", CoolingMedium::Immersion, Some("BM1370"), 3, 91, 13, 7, ChainCountBasis::VnishMatrixAndEpicDelta),
         ("H1HB68601", CoolingMedium::Immersion, None, 3, 180, 18, 10, ChainCountBasis::VnishMatrixOnly),
         ("H1HB70602", CoolingMedium::Immersion, None, 3, 160, 20, 8, ChainCountBasis::VnishMatrixOnly),
+        // ePIC v1.24.0 desk-reference hydro rows (11 net-new ids).
+        ("H1HB70603", CoolingMedium::Hydro, Some("BM1370"), 3, 160, 20, 8, ChainCountBasis::EpicV124DeskReference),
+        ("H1HB70604", CoolingMedium::Hydro, Some("BM1370"), 3, 160, 20, 8, ChainCountBasis::EpicV124DeskReference),
+        ("H6HB56703", CoolingMedium::Hydro, Some("BM1366"), 3, 204, 17, 12, ChainCountBasis::EpicV124DeskReference),
+        ("H6HB56704", CoolingMedium::Hydro, Some("BM1366"), 3, 204, 17, 12, ChainCountBasis::EpicV124DeskReference),
+        ("H6HB56711", CoolingMedium::Hydro, Some("BM1366"), 3, 204, 17, 12, ChainCountBasis::EpicV124DeskReference),
+        ("H6HB70502", CoolingMedium::Hydro, Some("BM1370"), 3, 160, 20, 8, ChainCountBasis::EpicV124DeskReference),
+        ("H6HB70603", CoolingMedium::Hydro, Some("BM1370"), 3, 160, 20, 8, ChainCountBasis::EpicV124DeskReference),
+        ("H7HB70501", CoolingMedium::Hydro, Some("BM1370"), 3, 160, 20, 8, ChainCountBasis::EpicV124DeskReference),
+        ("HHB68505", CoolingMedium::Hydro, Some("BM1368"), 3, 216, 18, 12, ChainCountBasis::EpicV124DeskReference),
+        ("HHB68703", CoolingMedium::Hydro, Some("BM1368"), 3, 180, 18, 10, ChainCountBasis::EpicV124DeskReference),
+        ("HHB68704", CoolingMedium::Hydro, Some("BM1368"), 3, 180, 18, 10, ChainCountBasis::EpicV124DeskReference),
     ];
 
     fn chip_name(a: Option<AsicProtocolIdentity>) -> Option<&'static str> {
@@ -1437,7 +1835,7 @@ mod tests {
             assert_eq!(
                 hydro_fleet_descriptor(sku).unwrap().chains_per_unit,
                 4,
-                "{sku}: 2022-gen hydro is 4-chain (stock + VNish vs the old catalog row)"
+                "{sku}: 2022-gen hydro is 4-chain (stock and VNish contradict the old catalog row)"
             );
         }
         for row in all_hydro_fleet_descriptors() {
@@ -1543,6 +1941,10 @@ mod tests {
         );
         assert_eq!(
             cooling_medium_for_hashboard_code("H6HB70801"),
+            Some(CoolingMedium::Hydro)
+        );
+        assert_eq!(
+            cooling_medium_for_hashboard_code("H7HB70501"),
             Some(CoolingMedium::Hydro)
         );
         assert_eq!(
@@ -1665,5 +2067,77 @@ mod tests {
                 row.hashboard_sku
             );
         }
+    }
+
+    #[test]
+    fn epic_v124_hydro_2d_psu_allowlists_and_apw11a_validate_fail_closed() {
+        assert_eq!(EPIC_HYDRO_PSU_ALLOWLISTS_2D.len(), 39);
+        let mut seen = std::collections::HashSet::new();
+        for row in EPIC_HYDRO_PSU_ALLOWLISTS_2D {
+            assert!(seen.insert(row.hashboard_sku), "dup {}", row.hashboard_sku);
+            assert!(
+                hydro_fleet_descriptor(row.hashboard_sku).is_some(),
+                "{} must exist in HYDRO_FLEET",
+                row.hashboard_sku
+            );
+            assert_eq!(row.provenance, EPIC_V124_PSU_PROVENANCE);
+            assert!(!row.allowed_power_versions.is_empty());
+        }
+
+        // All 11 net-new hydro SKUs are APW11 2D allowlists.
+        for sku in [
+            "H1HB70603",
+            "H1HB70604",
+            "H6HB56703",
+            "H6HB56704",
+            "H6HB56711",
+            "H6HB70502",
+            "H6HB70603",
+            "H7HB70501",
+            "HHB68505",
+            "HHB68703",
+            "HHB68704",
+        ] {
+            let allow = hydro_psu_allowlist_2d(sku).expect("net-new hydro SKU must have 2D PSU row");
+            assert_eq!(allow.psu_family, HydroPsuFamily::Apw11, "{sku}");
+            assert!(allow.requires_release_version(), "{sku}");
+            assert!(allow.admits(100, Some(100)), "{sku}: valid 2D pair");
+            assert!(!allow.admits(100, None), "{sku}: missing release_version must fail closed");
+            assert!(!allow.admits(99, Some(100)), "{sku}: sparse gap 99 must fail closed");
+            assert!(!allow.admits(100, Some(99)), "{sku}: release_version 99 must fail closed");
+        }
+
+        // Exact per-SKU deltas pinned from ePIC v1.24.0 decode:
+        let h7 = hydro_psu_allowlist_2d("H7HB70501").unwrap();
+        assert!(h7.admits(103, Some(103)));
+        assert!(!h7.admits(104, Some(104)));
+
+        let h6_502 = hydro_psu_allowlist_2d("H6HB70502").unwrap();
+        assert!(h6_502.admits(34, Some(105)));
+        assert!(!h6_502.admits(66, Some(105)));
+
+        let h6_603 = hydro_psu_allowlist_2d("H6HB70603").unwrap();
+        assert!(h6_603.admits(66, Some(105)));
+        assert!(h6_603.admits(65, Some(104)));
+
+        let hhb_503 = hydro_psu_allowlist_2d("HHB68503").unwrap();
+        assert!(hhb_503.admits(109, Some(109)));
+        let hhb_703 = hydro_psu_allowlist_2d("HHB68703").unwrap();
+        assert!(hhb_703.admits(109, Some(102)));
+        assert!(!hhb_703.admits(109, Some(109)));
+
+        // IHB68601 introduces APW11A (1D allowlist, no release_version list).
+        let ihb = hydro_psu_allowlist_2d("IHB68601").unwrap();
+        assert_eq!(ihb.psu_family, HydroPsuFamily::Apw11a);
+        assert_eq!(ihb.psu_family.as_str(), "APW11A");
+        assert!(!ihb.requires_release_version());
+        assert!(ihb.admits(106, None));
+        assert!(ihb.admits(193, None));
+        assert!(!ihb.admits(116, None)); // sparse gap between 115 and 117
+        assert!(!ihb.admits(100, None));
+
+        // Exact-key lookup refuses prefixes and unknown SKUs.
+        assert!(hydro_psu_allowlist_2d("H7HB705").is_none());
+        assert!(hydro_psu_allowlist_2d("UNKNOWN").is_none());
     }
 }

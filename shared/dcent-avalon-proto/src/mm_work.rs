@@ -124,7 +124,11 @@ impl Default for MmWork {
 pub fn stock_vmask_table(base_version: u32, mask: u32) -> [u32; 8] {
     let candidates: Vec<u32> = std::iter::once(0)
         .chain(std::iter::once(mask))
-        .chain((15..=28).map(|bit| 1u32 << bit).filter(|bits| bits & mask != 0))
+        .chain(
+            (15..=28)
+                .map(|bit| 1u32 << bit)
+                .filter(|bits| bits & mask != 0),
+        )
         .take(8)
         .collect();
     let mut table = [0u32; 8];
@@ -164,8 +168,7 @@ impl MmWork {
         buf[off::JOB_ID..off::JOB_ID + 4].copy_from_slice(&self.job_id.to_le_bytes());
         buf[off::COINBASE_LEN..off::COINBASE_LEN + 8]
             .copy_from_slice(&(self.coinbase.len() as u64).to_le_bytes());
-        buf[off::COINBASE..off::COINBASE + self.coinbase.len()]
-            .copy_from_slice(&self.coinbase);
+        buf[off::COINBASE..off::COINBASE + self.coinbase.len()].copy_from_slice(&self.coinbase);
         buf[off::NONCE2..off::NONCE2 + 4].copy_from_slice(&self.nonce2.to_le_bytes());
         buf[off::NONCE2_OFFSET..off::NONCE2_OFFSET + 4]
             .copy_from_slice(&self.nonce2_offset.to_le_bytes());
@@ -173,8 +176,7 @@ impl MmWork {
             .copy_from_slice(&self.nonce2_size.to_le_bytes());
         buf[off::MERKLE_OFFSET..off::MERKLE_OFFSET + 4]
             .copy_from_slice(&self.merkle_offset.to_le_bytes());
-        buf[off::NMERKLES..off::NMERKLES + 4]
-            .copy_from_slice(&self.nmerkles.to_le_bytes());
+        buf[off::NMERKLES..off::NMERKLES + 4].copy_from_slice(&self.nmerkles.to_le_bytes());
         for (index, branch) in self.merkles.iter().enumerate() {
             let at = off::MERKLES + index * 32;
             buf[at..at + 32].copy_from_slice(branch);
@@ -197,14 +199,16 @@ impl MmWork {
     /// Decode a wire buffer back into the logical content. Capacity fields
     /// are taken from the buffer itself; oversizes fail closed.
     pub fn decode(buf: &[u8; MM_WORK_SIZE]) -> Self {
-        let u32_at = |at: usize| {
-            u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
-        };
+        let u32_at =
+            |at: usize| u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
         let i32_at = |at: usize| i32::from_le_bytes(u32_at(at).to_le_bytes());
-        let coinbase_len =
-            usize::try_from(u64::from_le_bytes(buf[off::COINBASE_LEN..off::COINBASE_LEN + 8].try_into().unwrap()))
-                .unwrap_or(usize::MAX)
-                .min(COINBASE_CAPACITY);
+        let coinbase_len = usize::try_from(u64::from_le_bytes(
+            buf[off::COINBASE_LEN..off::COINBASE_LEN + 8]
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap_or(usize::MAX)
+        .min(COINBASE_CAPACITY);
         let nmerkles = i32_at(off::NMERKLES).clamp(0, MERKLES_CAPACITY as i32) as usize;
         let mut merkles = Vec::with_capacity(nmerkles);
         for index in 0..nmerkles {
@@ -263,7 +267,10 @@ mod tests {
     fn layout_matches_the_symbol_verified_size_and_offsets() {
         let buf = sample().encode().unwrap();
         assert_eq!(buf.len(), 7408);
-        assert_eq!(&buf[off::JOB_ID..off::JOB_ID + 4], &0x0102_0304u32.to_le_bytes());
+        assert_eq!(
+            &buf[off::JOB_ID..off::JOB_ID + 4],
+            &0x0102_0304u32.to_le_bytes()
+        );
         // coinbase_len rides as an 8-byte LP64 size_t at offset 8.
         assert_eq!(
             &buf[off::COINBASE_LEN..off::COINBASE_LEN + 8],

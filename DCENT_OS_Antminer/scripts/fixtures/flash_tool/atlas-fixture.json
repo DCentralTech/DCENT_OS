@@ -1,0 +1,47 @@
+{
+  "boards": [
+    {
+      "board_id": "test-zynq-jumper",
+      "board_numbers": ["T1"],
+      "boot_order": [
+        {"medium": "sd-card", "selection": "jumper"},
+        {"medium": "nand", "selection": "board-strap"}
+      ],
+      "evidence": "fixture row",
+      "evidence_tier": "T4-witnessed",
+      "install_rails": ["sd-media", "sysupgrade"],
+      "partitions": "nand-mtd-10-slot-ab-s9",
+      "recovery": [{"kind": "uart-console", "note": "serial"}],
+      "serves": ["am1-s9", "am1-s9i"]
+    },
+    {
+      "board_id": "test-aml-vendor",
+      "board_numbers": [],
+      "boot_order": [
+        {"medium": "nand", "selection": "board-strap"},
+        {"medium": "sd-card", "selection": "vendor-sdc-burn"}
+      ],
+      "evidence": "fixture row",
+      "evidence_tier": "T2-held",
+      "install_rails": ["sysupgrade"],
+      "partitions": "nand-mtd-aml-standard",
+      "recovery": [],
+      "serves": ["am3-s21"]
+    },
+    {
+      "board_id": "test-nosd",
+      "board_numbers": [],
+      "boot_order": [
+        {"medium": "emmc", "selection": "board-strap"}
+      ],
+      "evidence": "fixture row",
+      "evidence_tier": "T2-held",
+      "install_rails": [],
+      "partitions": "emmc-gpt-7-cv",
+      "recovery": [],
+      "serves": ["cv1835-s19jpro"]
+    }
+  ],
+  "schema_version": 1,
+  "source": "test fixture for scripts/test_flash_tool.py"
+}

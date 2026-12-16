@@ -30,7 +30,6 @@ use crate::chip_health::{ChipHealthStatus, ChipHealthTracker};
 use crate::chip_stats::ChipStatsSnapshot;
 use crate::config::{AutoTunerConfig, TuneTarget, TunerMode};
 use crate::dvfs::DvfsOptimizer;
-use crate::efficiency::EfficiencyOptimizer;
 use crate::power_budget::{PowerCalibration, PowerModel};
 use crate::profile::TuningProfile;
 use crate::schedule::PowerSchedule;
@@ -61,6 +60,13 @@ use crate::FreqCommand;
 // - ~/
 // - ~/
 use dcentrald_silicon_profiles::bm1362::Bm1362HashboardSku;
+
+// Private protocol choice; the public command variant selects the owner.
+#[derive(Debug, Clone, Copy)]
+enum CoolingMediumAtmResetOwner {
+    Tuner,
+    ThermalOutbox,
+}
 
 /// AutoTuner state machine states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +172,17 @@ pub struct AutotunerResumeStateStatus {
     pub message: String,
 }
 
+/// Evidence exposed for explicit measured J/TH mode. The aggregate work feed
+/// can diagnose mining health. Comparing applied operating points requires a
+/// qualified wall meter and a separate, attributed work window for each point.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct MeasuredEfficiencyStatus {
+    pub aggregate_work_available: bool,
+    pub power_feedback: Option<crate::PowerAuthorityKind>,
+    pub candidate_windows_available: bool,
+    pub active_optimization: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AutotunerRuntimeStatus {
     pub enabled: bool,
@@ -213,6 +230,13 @@ pub struct AutotunerRuntimeStatus {
     /// ESTIMATE — see `telemetry::ConvergenceSnapshot`'s honesty contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<crate::telemetry::ConvergenceSnapshot>,
+    /// W6d-F2: self-calibration supervisor state, surfaced verbatim with
+    /// the same honesty as `NotTunableReason` (refusal reasons included).
+    /// `None` while self-cal is default-off / never constructed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selfcal: Option<crate::selfcal::SelfCalStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_efficiency: Option<MeasuredEfficiencyStatus>,
 }
 
 impl Default for AutotunerRuntimeStatus {
@@ -248,6 +272,8 @@ impl Default for AutotunerRuntimeStatus {
             not_tunable_reason: None,
             start_gate_park_reason: None,
             convergence: None,
+            selfcal: None,
+            measured_efficiency: None,
         }
     }
 }
@@ -524,9 +550,6 @@ pub struct AutoTuner {
     schedule: PowerSchedule,
     /// Telemetry recorder for tuning run history and export.
     telemetry: TelemetryRecorder,
-    /// Multi-profile cache: profiles indexed by (chain_id, target_watts) for
-    /// instant DPS switching without re-tuning. BraiinsOS+ does this — we must too.
-    profile_cache: HashMap<(u8, u32), TuningProfile>,
     /// Optional broadcast sender for real-time efficiency snapshots.
     /// The dcentrald-api crate subscribes for WebSocket dashboard feeds.
     efficiency_tx: Option<tokio::sync::broadcast::Sender<EfficiencySnapshot>>,
@@ -551,6 +574,7 @@ pub struct AutoTuner {
     /// Post-tune error tracking for automatic rollback.
     /// Counts background monitor windows since tuning completed.
     post_tune_windows: u32,
+    post_tune_rollback_deadline: Option<Instant>,
     /// Latest live per-chip average frequency after runtime ceilings/backoffs.
     live_avg_frequency_mhz: Option<f64>,
     /// Average error rate before the most recent tune (for rollback comparison).
@@ -560,12 +584,19 @@ pub struct AutoTuner {
     consecutive_temp_missing: HashMap<u8, u32>,
     /// Last structured safety override currently active, if any.
     safety_override: Option<String>,
+    /// A2 (2026-10-11): chain-level guard for field-corrupted chips.
+    /// Observes the per-chip attribution view on snapshots (dead chips the
+    /// chain aggregate masks; corrupted nonce fields landing out of range).
+    /// REPORT-ONLY — never actuates frequency/voltage/masking.
+    chain_field_guard: crate::chain_field_guard::ChainFieldGuard,
     /// Last runtime-applied objective after target-mode fallback resolution.
     active_runtime_objective: String,
     /// Last runtime-derived limiting factor from active monitor ceilings.
     active_runtime_limiting_factor: Option<String>,
     /// Chains the current run is responsible for tuning.
     target_chain_ids: BTreeSet<u8>,
+    /// Every chain powered by this tuner session, including untuned chains.
+    powered_chain_infos: Vec<crate::ChainTuneInfo>,
     /// ASIC chip ID per chain for chain-specific PLL/power/hashrate logic.
     chain_chip_ids: HashMap<u8, u16>,
     /// Optional per-chain board/controller identity used to bind resume state
@@ -587,8 +618,8 @@ pub struct AutoTuner {
     resolved_policy: crate::config::ResolvedAutotunerPolicy,
     /// Baseline snapshot used to derive an effective rolling accepted-work window.
     accepted_work_baseline: Option<crate::AcceptedWorkSignal>,
-    /// Reference accepted-difficulty-per-kWh established after tuning.
-    accepted_work_reference_difficulty_per_kwh: Option<f64>,
+    /// Reference accepted-difficulty-per-kWh and source established before tuning.
+    accepted_work_reference: Option<(f64, String, u64)>,
     /// W13-A: operator-selected silicon profile id per
     /// `(miner_model_snake_case, hashboard)` chain. Populated by
     /// `AutoTunerCommand::ApplySiliconProfile`. The autotuner consults
@@ -645,13 +676,77 @@ pub struct AutoTuner {
     /// Closed-loop watt PID for `TuneTarget::Power`. Constructed on first
     /// Power-mode tick. Estimate-only samples HOLD to `allocate_budget_safe`.
     watt_target: Option<crate::WattTargetController>,
+    /// W15-D4 (2026-10-15): watts-anchored controller (default OFF). When
+    /// the `[autotuner.watts_anchor]` opt-in is effective this REPLACES the
+    /// bare `watt_target` allocation in Power mode — same W4-D4 core, plus
+    /// the D4 rails (thermal yield, freshness fallback, deadband/interval
+    /// hysteresis, per-chip frequency slew, state machine + audit trail).
+    /// `None` (default) keeps the Power path byte-identical to today.
+    watts_anchor: Option<crate::WattsAnchorController>,
+    /// Monitor ticks since `last_power_sample` was last refreshed. Drives
+    /// the anchor's telemetry-freshness watchdog (stale ⇒ controlled
+    /// fallback to the frequency-anchored mode).
+    power_sample_age_ticks: u32,
+    /// Aggregate thermal-guard assertion for the current monitor pass:
+    /// `true` when ANY chip monitor carries an active thermal ceiling or the
+    /// thermally-derated flag (the thermal governor's authority — the
+    /// watts-anchor loop yields to it unconditionally).
+    thermal_guard_active: bool,
+    /// W15-D4: watch channel carrying the watts-anchor status snapshot
+    /// (state machine + honest flags) — the crate's established live-state
+    /// telemetry family pattern (see `chip_health_tx`).
+    watts_anchor_tx: Option<tokio::sync::watch::Sender<Option<crate::WattsAnchorStatus>>>,
     /// Latest power sample (PMBus from snapshots when present).
     last_power_sample: Option<crate::PowerAuthoritySample>,
+    /// Production power owner. Its source, domain, and timestamp travel together.
+    live_power_rx: Option<tokio::sync::watch::Receiver<crate::LivePowerEstimate>>,
     /// Last Power-mode setpoint after night + immersion resolution.
     last_resolved_power_target_watts: Option<u32>,
-    /// True only after the latest Power-mode frequency batch and barrier were
-    /// acknowledged by the dispatcher. Policy adoption alone is insufficient.
-    last_power_dispatch_confirmed: bool,
+    /// Latest setpoint whose frequency batch and dispatcher barrier completed.
+    last_confirmed_power_target_watts: Option<u32>,
+    last_confirmed_power_target_at: Option<Instant>,
+    unresolved_runtime_rail: Option<(u8, u16)>,
+    /// W4-D4 (2026-10-06): in-loop power-target V-actuation coordinator
+    /// (default OFF). `None` while the config opt-in / platform capability
+    /// gate refuses (C1-F4) — the Power loop is frequency-only,
+    /// byte-identical to today. Constructed lazily on the first admitted
+    /// Power tick with the hard rail window derived from the variant guard's
+    /// DECLARED chain-rail band (fail-closed: no declared band ⇒ no
+    /// actuation). Single-writer: mutually exclusive with the Phase-3
+    /// standalone voltage search (config `validate()` refuses the
+    /// combination; the Phase-3 gate double-checks defensively).
+    watt_voltage: Option<crate::WattVoltageActuator>,
+    /// W4-D4: persistent safety-event logger installed by the daemon.
+    /// V-actuation failsafes are forwarded here; when absent (default — no
+    /// in-tree constructor exists yet) the typed event falls back to
+    /// `tracing` so the disable is still surfaced.
+    event_logger: Option<crate::EventLogger>,
+    /// W6d-F2: live self-calibration supervisor session (default `None` —
+    /// `selfcal_enabled` false). Constructed at the first-boot-gate exit
+    /// for cold sessions; retained after commissioning for the
+    /// provisional residual watch (background-loop consult).
+    selfcal: Option<crate::selfcal::Session>,
+    /// W6d-F2: the per-UNIT calibration store (warm-start rows). Loaded
+    /// at the gate exit; the commissioned c_eff feeds
+    /// [`Self::power_model_for_chip`] (derate lift ONLY for measured
+    /// tiers in Provisional/Commissioned state — C1-F4).
+    selfcal_store: Option<crate::selfcal::UnitCalibrationStore>,
+    /// W6d-F2: command-epoch counter — every external watt/setpoint/
+    /// night/curtail command bumps it; the self-cal session discards a
+    /// 2-min trailing window after each bump (E2 §2.1/O3).
+    selfcal_command_epoch: u64,
+    ///  / R1 §2.4: the EFFECTIVE runtime cooling medium, set by
+    /// `AutoTunerCommand::CoolingMediumChanged` (operator act / fail-safe
+    /// fallback). `None` = the daemon-installed BoardDesc medium (via
+    /// `set_variant_cooling`) is still authoritative. The selfcal store
+    /// keying consults this FIRST — selfcal must key on the runtime
+    /// medium, not the static BoardDesc facet (a medium change forces a
+    /// full cold recal; warm transfer never happens).
+    runtime_cooling_medium: Option<dcentrald_common::cooling_medium::CoolingMedium>,
+    ///  / R1 §2.4: armed recal cause from a medium change — a full
+    /// COLD self-cal session is due (`RecalCause::CoolingMediumChange`);
+    /// consumed by the next selfcal session construction.
+    selfcal_recal_pending: Option<crate::selfcal::RecalCause>,
     /// C3a: variant envelope + cut-ladder guard. Constructed in [`Self::new`]
     /// from the constructor's (chip, controller) pair and re-resolved in
     /// [`Self::run`] once the chain map, per-chain SKUs, and the
@@ -673,6 +768,23 @@ pub struct AutoTuner {
     /// "gate not wired" reason (fail-closed; production spawn sites MUST
     /// install it).
     first_boot_gate_rx: Option<tokio::sync::watch::Receiver<FirstBootGateSnapshot>>,
+    /// WP-38: cryptographic running firmware identity bound into State v2.
+    firmware_identity: Option<crate::AutotunerFirmwareIdentity>,
+    /// WP-38: unit-level PSU continuous DC rating + AC circuit ceiling.
+    psu_budget: crate::PsuBudgetCeiling,
+    /// WP-38 / D19: when enforced by the production owner (e.g. shipping S9/PIC16),
+    /// strips all voltage-actuation paths regardless of persisted TOML or warm profiles.
+    d19_frequency_only_enforced: bool,
+    /// WP-38 §7: session convergence timestamps & monotonic phase durations.
+    session_converged_at: Option<u64>,
+    session_phase_durations_s: Option<crate::ConvergencePhaseDurations>,
+    session_below_nominal: Option<crate::BelowNominalCoverage>,
+    /// Autotuner v2 (WS-W3-2): exact hardware/PSU/cooling scope for multi-target
+    /// `verified_profile_ladder` runtime recall across target switches and reboots.
+    verified_ladder_scope: Option<crate::verified_profile_ladder::VerifiedProfileScope>,
+    /// Autotuner v2 (WS-W3-2): online per-domain MCR(V) quadratic RLS estimator
+    /// feeding bounded closed-loop measured-efficiency trials when opted in.
+    mcr_online_engine: crate::McrOnlineFitEngine,
     /// C3a: park reason currently holding the tuner in Idle (mirrored into
     /// `AutotunerRuntimeStatus::start_gate_park_reason` for the dashboard).
     start_gate_park_reason: Option<&'static str>,
@@ -731,7 +843,20 @@ impl AutoTuner {
     }
 
     fn power_model_for_chip(&self, chip_id: u16) -> PowerModel {
-        PowerModel::new_for_chip(chip_id).with_power_scale(self.current_power_scale())
+        let model =
+            PowerModel::new_for_chip(chip_id).with_power_scale(self.current_power_scale());
+        // W6d-F2: the per-UNIT commissioned c_eff (measured tiers only,
+        // Provisional/Commissioned state — the `allocate_budget_safe`
+        // family derate lifts ONLY from Provisional onward; refused or
+        // estimate-refused tiers keep the derate, C1-F4).
+        match self
+            .selfcal_store
+            .as_ref()
+            .and_then(|store| store.commissioned_c_eff())
+        {
+            Some(c_eff) => model.with_c_eff(c_eff),
+            None => model,
+        }
     }
 
     fn saved_calibrated_c_eff(&self) -> Option<f64> {
@@ -762,65 +887,131 @@ impl AutoTuner {
             && !self.mixed_chain_chip_ids()
     }
 
+    fn current_accepted_work(&self) -> Option<crate::AcceptedWorkSignal> {
+        let signal = self.accepted_work_rx.as_ref()?.borrow().clone()?;
+        let age = Instant::now().checked_duration_since(signal.last_power_at?)?;
+        if age > Duration::from_secs(15)
+            || !signal.estimated_wall_energy_kwh.is_finite()
+            || !signal.accepted_pool_target_difficulty_sum.is_finite()
+            || !crate::PowerAuthorityKind::from_source(&signal.power_source, signal.calibrated).is_measured()
+        {
+            return None;
+        }
+        Some(signal)
+    }
+
+    fn capture_pre_tune_work_reference(&mut self) {
+        self.accepted_work_reference = self.current_accepted_work().and_then(|signal| {
+            let difficulty = signal.accepted_pool_target_difficulty_sum;
+            let efficiency = difficulty / signal.estimated_wall_energy_kwh;
+            (signal.window_s >= 900 && difficulty >= 1024.0 && efficiency.is_finite() && efficiency > 0.0)
+                .then_some((efficiency, signal.power_source, signal.window_generation))
+        });
+    }
+
     fn evaluate_share_efficiency_validation(&mut self) -> ShareEfficiencyValidation {
         if !self.share_efficiency_supported() {
             return ShareEfficiencyValidation::NotApplicable;
         }
-
-        let Some(rx) = &self.accepted_work_rx else {
+        let Some((reference, source, generation)) = self.accepted_work_reference.as_ref() else {
+            return ShareEfficiencyValidation::NotApplicable;
+        };
+        let Some(current) = self.current_accepted_work() else {
+            self.accepted_work_baseline = None;
             return ShareEfficiencyValidation::Unknown;
         };
-        let Some(current) = rx.borrow().clone() else {
-            return ShareEfficiencyValidation::Unknown;
-        };
-
-        let Some(baseline) = self.accepted_work_baseline.clone() else {
-            self.accepted_work_baseline = Some(current);
-            return ShareEfficiencyValidation::Unknown;
-        };
-
-        let delta_window_s = current.window_s.saturating_sub(baseline.window_s);
-        // This validation uses accepted pool-target difficulty work, not
-        // achieved/lucky share difficulty.
-        let current_target_work = if current.accepted_pool_target_difficulty_sum > 0.0 {
-            current.accepted_pool_target_difficulty_sum
-        } else {
-            current.accepted_difficulty_sum
-        };
-        let baseline_target_work = if baseline.accepted_pool_target_difficulty_sum > 0.0 {
-            baseline.accepted_pool_target_difficulty_sum
-        } else {
-            baseline.accepted_difficulty_sum
-        };
-        let delta_difficulty = current_target_work - baseline_target_work;
-        let delta_energy = current.estimated_wall_energy_kwh - baseline.estimated_wall_energy_kwh;
-
-        if delta_window_s < 900
-            || delta_difficulty < 1024.0
-            || delta_energy <= 0.0
-            || (!current.calibrated && current.power_source != "pmbus")
-        {
+        if current.power_source != *source || current.window_generation != *generation {
+            self.accepted_work_baseline = None;
             return ShareEfficiencyValidation::Unknown;
         }
-
-        let delta_efficiency = delta_difficulty / delta_energy;
-        self.accepted_work_baseline = Some(current);
-
-        let Some(reference) = self.accepted_work_reference_difficulty_per_kwh else {
-            self.accepted_work_reference_difficulty_per_kwh = Some(delta_efficiency);
-            return ShareEfficiencyValidation::Unknown;
+        let baseline = match self.accepted_work_baseline.as_ref() {
+            Some(baseline) if baseline.window_generation == current.window_generation => baseline,
+            _ => {
+                self.accepted_work_baseline = Some(current);
+                return ShareEfficiencyValidation::Unknown;
+            }
         };
-
-        if delta_efficiency < reference * 0.75 {
+        let delta_window_s = current.window_s.saturating_sub(baseline.window_s);
+        let delta_difficulty = current.accepted_pool_target_difficulty_sum
+            - baseline.accepted_pool_target_difficulty_sum;
+        let delta_energy = current.estimated_wall_energy_kwh - baseline.estimated_wall_energy_kwh;
+        if delta_window_s < 900 || delta_difficulty < 1024.0 || delta_energy <= 0.0 {
+            return ShareEfficiencyValidation::Unknown;
+        }
+        if delta_difficulty / delta_energy < *reference * 0.75 {
             ShareEfficiencyValidation::Degraded
         } else {
-            self.accepted_work_reference_difficulty_per_kwh =
-                Some(reference * 0.8 + delta_efficiency * 0.2);
             ShareEfficiencyValidation::Healthy
         }
     }
 
+    async fn back_off_unstable_tune(&mut self, freq_cmd_tx: &mpsc::Sender<FreqCommand>) -> bool {
+        let mut confirmed = true;
+        let min_mhz = self.config.min_freq_mhz;
+        for (&chain_id, profile) in &mut self.profiles {
+            let active_rail = profile.optimal_voltage_mv.unwrap_or(profile.voltage_mv);
+            let backup = TuningProfile::load_backup(&self.config.profile_path, chain_id).filter(|backup| {
+                backup.optimal_voltage_mv.unwrap_or(backup.voltage_mv) == active_rail
+                    && backup.chip_count == profile.chip_count
+                    && backup.chip_type == profile.chip_type
+            });
+            let pll = dcentrald_asic::drivers::MinerProfile::pll_frequencies_for_chip(
+                Self::profile_chip_id(profile),
+            );
+            let mut chain_confirmed = true;
+            for chip in &mut profile.chips {
+                let backed_off = chip.operating_mhz.saturating_sub(self.config.backoff_step_mhz);
+                let backup_frequency = backup.as_ref().and_then(|profile| {
+                    profile.chips.iter().find(|previous| previous.chip_index == chip.chip_index)
+                });
+                let bound = backup_frequency
+                    .map_or(backed_off, |previous| backed_off.min(previous.operating_mhz))
+                    .max(min_mhz);
+                let Some(target) = dcentrald_asic::drivers::MinerProfile::snap_pll_floor(pll, bound) else {
+                    chain_confirmed = false;
+                    continue;
+                };
+                if target < min_mhz {
+                    chain_confirmed = false;
+                    continue;
+                }
+                if target < chip.operating_mhz {
+                    match Self::guarded_set_chip_freq(&self.variant_guard, freq_cmd_tx, chain_id, chip.chip_index, target).await {
+                        Ok(applied) => {
+                            chip.operating_mhz = applied;
+                            if applied > target {
+                                chain_confirmed = false;
+                            }
+                        }
+                        Err(error) => {
+                            chain_confirmed = false;
+                            warn!(chain_id, chip = chip.chip_index, %error, "Post-tune backoff was not acknowledged");
+                        }
+                    }
+                }
+                chip.max_stable_mhz = chip.max_stable_mhz.min(chip.operating_mhz);
+            }
+            profile.stats = TuningProfile::compute_stats(&profile.chips, profile.stats.tuning_duration_s);
+            let work_time = FreqCommand::UpdateWorkTime { chain_id, min_freq_mhz: profile.stats.min_freq_mhz };
+            if Self::send_freq_cmd_checked(freq_cmd_tx, work_time).await.is_err()
+                || Self::wait_for_dispatcher(freq_cmd_tx).await.is_err()
+            {
+                chain_confirmed = false;
+            }
+            if chain_confirmed {
+                if let Err(error) = profile.save(&self.config.profile_path) {
+                    warn!(chain_id, %error, "Post-tune backoff applied but could not persist it");
+                }
+            }
+            confirmed &= chain_confirmed;
+        }
+        confirmed
+    }
+
     fn runtime_chain_infos_from_profiles(&self) -> Vec<crate::ChainTuneInfo> {
+        if !self.powered_chain_infos.is_empty() {
+            return self.powered_chain_infos.clone();
+        }
         let mut chain_ids: Vec<u8> = self.profiles.keys().copied().collect();
         chain_ids.sort_unstable();
 
@@ -867,6 +1058,10 @@ impl AutoTuner {
         freq_cmd_tx: &mpsc::Sender<FreqCommand>,
         monitors: &mut HashMap<(u8, u8), ChipMonitor>,
     ) {
+        // W6d-F2: every external watt/setpoint/schedule command bumps the
+        // epoch — the self-cal session discards a 2-min trailing window
+        // after each bump (E2 §2.1 command-epoch contract / O3).
+        self.selfcal_command_epoch += 1;
         match command {
             crate::AutoTunerCommand::ApplyMode { mode, ack_tx } => {
                 let result = self.apply_runtime_mode(mode, freq_cmd_tx, monitors).await;
@@ -887,6 +1082,16 @@ impl AutoTuner {
                 let result = self.apply_runtime_night_power(policy, freq_cmd_tx).await;
                 let _ = ack_tx.send(result);
             }
+            crate::AutoTunerCommand::CoolingMediumChanged { medium, ack_tx } => {
+                let result = self.apply_runtime_cooling_medium(medium, freq_cmd_tx);
+                let _ = ack_tx.send(result);
+            }
+            crate::AutoTunerCommand::CoolingMediumChangedWithThermalReset { medium, ack_tx } => {
+                let result = self.apply_runtime_cooling_medium_with_reset_owner(
+                    medium, freq_cmd_tx, CoolingMediumAtmResetOwner::ThermalOutbox,
+                );
+                let _ = ack_tx.send(result);
+            }
         }
     }
 
@@ -905,10 +1110,15 @@ impl AutoTuner {
             TunerState::Tuned | TunerState::PartiallyTuned | TunerState::BackgroundAdjust
         );
         self.publish_runtime_status("night power policy updated", None);
-        if runtime_ready && matches!(self.config.target_mode, TuneTarget::Power) {
+        let runtime_applied = if runtime_ready && self.config.target_mode == TuneTarget::Power {
             let chain_infos = self.runtime_chain_infos_from_profiles();
-            self.apply_target_mode(&chain_infos, freq_cmd_tx).await;
-            self.publish_runtime_status("night power policy applied to Power setpoint", None);
+            self.apply_target_mode(&chain_infos, freq_cmd_tx).await
+                && Some(self.policy_power_target_watts()) == self.last_confirmed_power_target_watts
+        } else {
+            false
+        };
+        if runtime_applied {
+            self.publish_runtime_status("night power policy applied to power setpoint", None);
             return crate::AutoTunerNightPowerResult {
                 status: crate::AutoTunerCommandStatus::Applied,
                 applied_runtime: true,
@@ -924,9 +1134,111 @@ impl AutoTuner {
             night_power: policy,
             power_target_watts: self.last_resolved_power_target_watts,
             message:
-                "night policy recorded on the live tuner; Power-mode setpoint applies on the next cycle"
+                "Night policy recorded. Its setpoint applies when the power-target tuner has an acknowledged dispatch."
                     .to_string(),
         }
+    }
+
+    ///  / R1 §2.4: handler for
+    /// `AutoTunerCommand::CoolingMediumChanged` — the medium-change
+    /// choreography. An unchanged medium is acknowledged idempotently with
+    /// NO side effects. A real change: (1) re-resolves the variant guard
+    /// under the new medium (the operator act overrides the BoardDesc
+    /// facet), (2) CLEARS the `AtmStep` frequency ceiling on every chain
+    /// (`max_freq_mhz = None`) so no stale ceiling from the previous
+    /// profile survives, and (3) forces a selfcal **full COLD recal**
+    /// (`RecalCause::CoolingMediumChange`): the in-memory warm store is
+    /// dropped and the recal cause armed; the on-disk store keeps its OLD
+    /// medium label, so a reboot also cold-starts via the label mismatch
+    /// in `load_warm_start_eligible` — warm transfer NEVER happens (F2/E2).
+    fn apply_runtime_cooling_medium(
+        &mut self,
+        medium: dcentrald_common::cooling_medium::CoolingMedium,
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+    ) -> crate::AutoTunerCommandResult {
+        self.apply_runtime_cooling_medium_with_reset_owner(
+            medium, freq_cmd_tx, CoolingMediumAtmResetOwner::Tuner,
+        )
+    }
+
+    fn apply_runtime_cooling_medium_with_reset_owner(
+        &mut self,
+        medium: dcentrald_common::cooling_medium::CoolingMedium,
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+        reset_owner: CoolingMediumAtmResetOwner,
+    ) -> crate::AutoTunerCommandResult {
+        let previous = self.effective_cooling_medium();
+        if previous == medium {
+            return crate::AutoTunerCommandResult {
+                status: crate::AutoTunerCommandStatus::Applied,
+                applied_runtime: false,
+                mode: self
+                    .config
+                    .tuner_mode
+                    .clone()
+                    .unwrap_or_default(),
+                message: "cooling medium unchanged — no re-arm".to_string(),
+            };
+        }
+        info!(
+            from = ?previous,
+            to = ?medium,
+            "CoolingMediumChanged: re-arming under the new cooling medium \
+             (variant guard re-resolved, selfcal \
+             cold recal scheduled — warm transfer never happens)"
+        );
+        // (1) The runtime medium becomes authoritative for BOTH the guard
+        //     resolution and the selfcal keying.
+        self.runtime_cooling_medium = Some(medium);
+        self.variant_cooling_medium = Some(medium);
+        self.reresolve_variant_guard();
+        // (2) Legacy callers retain the tuner's broadcast-clear contract.
+        // Thermal-owned callers already staged a retained reset in their
+        // outbox; a second asynchronous clear could erase a newer intent.
+        if matches!(reset_owner, CoolingMediumAtmResetOwner::Tuner) {
+            let _ = freq_cmd_tx.try_send(FreqCommand::SetFrequencyLimit {
+                chain_id: 0xFF,
+                max_freq_mhz: None,
+                source: crate::FrequencyLimitSource::AtmStep,
+                ack_tx: None,
+            });
+        }
+        // (3) Selfcal: drop the warm store + arm the cold-recal cause. The
+        //     store on disk keeps the old label; the next session (or the
+        //     next boot's `load_warm_start_eligible`) cold-starts on the
+        //     medium mismatch.
+        self.selfcal_store = None;
+        self.selfcal_recal_pending = Some(crate::selfcal::RecalCause::CoolingMediumChange);
+        self.publish_runtime_status(
+            "cooling medium changed — variant guard re-resolved, \
+             selfcal cold recal scheduled",
+            None,
+        );
+        crate::AutoTunerCommandResult {
+            status: crate::AutoTunerCommandStatus::Applied,
+            applied_runtime: true,
+            mode: self
+                .config
+                .tuner_mode
+                .clone()
+                .unwrap_or_default(),
+            message: format!(
+                "cooling medium {:?} → {:?}: guard re-resolved, \
+                 selfcal cold recal scheduled",
+                previous, medium
+            ),
+        }
+    }
+
+    /// The effective runtime cooling medium for selfcal store keying:
+    /// the `CoolingMediumChanged` override first, then the daemon-installed
+    /// BoardDesc medium, then the conservative Air default (R1 §2.4 —
+    /// selfcal must never key on a stale static facet after a runtime
+    /// medium change).
+    fn effective_cooling_medium(&self) -> dcentrald_common::cooling_medium::CoolingMedium {
+        self.runtime_cooling_medium
+            .or(self.variant_cooling_medium)
+            .unwrap_or(dcentrald_common::cooling_medium::CoolingMedium::Air)
     }
 
     /// W13-A: handler for `AutoTunerCommand::ApplySiliconProfile`.
@@ -1610,6 +1922,30 @@ impl AutoTuner {
         self.last_resolved_power_target_watts
     }
 
+    /// W4-D4 test-only setter: inject the live power sample so the watt
+    /// loop (and the V-actuation measured-sample gate) run deterministically
+    /// without a PMBus feed.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_last_power_sample_for_test(&mut self, sample: Option<crate::PowerAuthoritySample>) {
+        self.last_power_sample = sample;
+    }
+
+    /// W4-D4 test-only accessor: whether the in-loop V-actuation coordinator
+    /// exists and is permanently disabled (failsafe latched).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn watt_voltage_disabled_for_test(&self) -> Option<bool> {
+        self.watt_voltage.as_ref().map(|a| a.disabled())
+    }
+
+    /// W4-D4 test-only accessor: last verified rail per chain (None when the
+    /// coordinator was never constructed).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn watt_voltage_verified_rail_for_test(&self, chain_id: u8) -> Option<Option<u16>> {
+        self.watt_voltage
+            .as_ref()
+            .map(|a| a.verified_rail_mv(chain_id))
+    }
+
 
     /// C3a test helper: validate a frequency step against the tuner's
     /// current variant guard instance (post-resolution state).
@@ -1796,6 +2132,12 @@ impl AutoTuner {
         // PowerTarget/Heater commands — matching the preset path, not leaving a
         // residential-cap escape open until the next full re-tune.
         let _ = self.clamp_target_to_total_power_limit();
+        // WP-38: clamp runtime target to the unit PSU continuous DC ceiling.
+        if let Some(psu_cap_w) = self.effective_unit_power_limit_w() {
+            if self.config.target_watts > 0 && self.config.target_watts > psu_cap_w {
+                self.config.target_watts = psu_cap_w;
+            }
+        }
         self.active_runtime_objective =
             Self::target_mode_objective(self.config.target_mode).to_string();
 
@@ -1839,7 +2181,16 @@ impl AutoTuner {
             };
         }
 
-        self.apply_target_mode(&chain_infos, freq_cmd_tx).await;
+        let mut dispatch_confirmed = self.apply_target_mode(&chain_infos, freq_cmd_tx).await;
+        // WP-38: enforce PSU/unit power ceiling across EVERY target mode on
+        // runtime transitions as well (not only Power mode).
+        if let Some(unit_limit_w) = self.effective_unit_power_limit_w() {
+            if !matches!(self.config.target_mode, TuneTarget::Power) {
+                dispatch_confirmed &= self
+                    .enforce_total_power_limit_at(&chain_infos, freq_cmd_tx, unit_limit_w)
+                    .await;
+            }
+        }
         // A batch can apply some chips before a later chip or barrier fails.
         // Publish the acknowledged frequencies even when the whole request
         // cannot report success; subsequent monitoring must use those values.
@@ -1847,13 +2198,20 @@ impl AutoTuner {
         self.active_runtime_limiting_factor =
             Self::compute_active_runtime_limiting_factor(monitors);
         self.live_avg_frequency_mhz = Self::monitor_avg_freq_mhz(monitors);
-        if matches!(self.config.target_mode, TuneTarget::Power) && !self.last_power_dispatch_confirmed {
-            self.publish_runtime_status("Power policy saved; dispatcher application unconfirmed", None);
+        if !dispatch_confirmed {
+            let message = if self.unresolved_runtime_rail.is_some() {
+                Self::power_target_voltage_failsafe_status(self.unresolved_runtime_rail)
+            } else if matches!(self.config.target_mode, TuneTarget::EfficiencyJTH) {
+                "Measured efficiency policy is waiting for qualified energy and work windows".into()
+            } else {
+                "Target policy saved; dispatcher application unconfirmed".into()
+            };
+            self.publish_runtime_status(&message, None);
             return crate::AutoTunerCommandResult {
                 status: crate::AutoTunerCommandStatus::Deferred,
                 applied_runtime: false,
                 mode,
-                message: "power policy adopted but its frequency batch was not confirmed by the dispatcher".into(),
+                message,
             };
         }
         self.publish_runtime_status("Autotuner target mode applied live", None);
@@ -1893,9 +2251,8 @@ impl AutoTuner {
         let effective_config = resolved_policy.effective_config.clone();
         Self {
             requested_config: config,
-            schedule: PowerSchedule::default(),
+            schedule: effective_config.schedule.clone(),
             telemetry: TelemetryRecorder::new(),
-            profile_cache: HashMap::new(),
             efficiency_tx: None,
             progress_tx: None,
             runtime_status_tx: None,
@@ -1906,6 +2263,7 @@ impl AutoTuner {
             command_rx: None,
             resume_state_status: None,
             post_tune_windows: 0,
+            post_tune_rollback_deadline: None,
             live_avg_frequency_mhz: None,
             pre_tune_error_rate: 0.0,
             consecutive_temp_missing: HashMap::new(),
@@ -1914,6 +2272,7 @@ impl AutoTuner {
                 .to_string(),
             active_runtime_limiting_factor: None,
             target_chain_ids: BTreeSet::new(),
+            powered_chain_infos: Vec::new(),
             chain_chip_ids: HashMap::new(),
             chain_hardware_identities: HashMap::new(),
             run_chain_plan: Vec::new(),
@@ -1930,16 +2289,35 @@ impl AutoTuner {
             capabilities,
             resolved_policy,
             accepted_work_baseline: None,
-            accepted_work_reference_difficulty_per_kwh: None,
+            accepted_work_reference: None,
             active_silicon_profile_ids: HashMap::new(),
             active_silicon_profile_presets: HashMap::new(),
             last_applied_silicon_targets: HashMap::new(),
             chain_skus: HashMap::new(),
             step_up_gate_rx: None,
             watt_target: None,
+            // W15-D4: anchor not constructed until the (default-off) opt-in
+            // admits it on a Power tick; freshness clock starts at 0 with no
+            // sample; no thermal guard asserted; no watch consumer yet.
+            watts_anchor: None,
+            power_sample_age_ticks: 0,
+            thermal_guard_active: false,
+            watts_anchor_tx: None,
             last_power_sample: None,
+            live_power_rx: None,
             last_resolved_power_target_watts: None,
-            last_power_dispatch_confirmed: false,
+            last_confirmed_power_target_watts: None,
+            last_confirmed_power_target_at: None,
+            unresolved_runtime_rail: None,
+            watt_voltage: None,
+            event_logger: None,
+            // W6d-F2: no session, no store, epoch 0 — byte-identical
+            // post-gate path while selfcal stays default-off.
+            selfcal: None,
+            selfcal_store: None,
+            selfcal_command_epoch: 0,
+            runtime_cooling_medium: None,
+            selfcal_recal_pending: None,
             // C3a: initial guard from the constructor pair (BM1387+pic16
             // resolves the documented S9 band; BM1362 resolves only after
             // `set_chain_sku`; everything else refuses — re-resolved in
@@ -1958,11 +2336,121 @@ impl AutoTuner {
             )),
             variant_cooling_medium: None,
             variant_cut_ladder: crate::tune_guard::default_variant_ladder(),
+            // A2 (2026-10-11): chain-level field-corruption guard. Observes
+            // the per-chip attribution view carried on snapshots; report-only
+            // (no actuation) — default thresholds.
+            chain_field_guard: crate::chain_field_guard::ChainFieldGuard::default(),
             first_boot_gate_rx: None,
             start_gate_park_reason: None,
+            firmware_identity: None,
+            psu_budget: crate::PsuBudgetCeiling::default(),
+            d19_frequency_only_enforced: false,
+            session_converged_at: None,
+            session_phase_durations_s: None,
+            session_below_nominal: None,
+            verified_ladder_scope: None,
+            mcr_online_engine: crate::McrOnlineFitEngine::new(
+                crate::McrOnlineFitConfig::default(),
+            ),
             #[cfg(any(test, feature = "test-helpers"))]
             night_hour_override: None,
         }
+    }
+
+    /// WP-38: bind the immutable running firmware identity (streamed daemon ELF
+    /// SHA-256, paired with active OS image digest when available) for State v2.
+    pub fn set_firmware_identity(&mut self, identity: crate::AutotunerFirmwareIdentity) {
+        self.firmware_identity = Some(identity);
+    }
+
+    /// WP-38: install the resolved PSU continuous DC rating + AC circuit ceiling.
+    /// Enforced across EVERY target mode (Hashrate, Power, Efficiency,
+    /// HashrateTarget, EfficiencyJTH) and every runtime transition.
+    pub fn set_psu_budget_ceiling(&mut self, ceiling: crate::PsuBudgetCeiling) {
+        self.psu_budget = ceiling;
+        if let Some(cap) = self.effective_unit_power_limit_w() {
+            if self.config.target_watts > cap {
+                self.config.target_watts = cap;
+            }
+        }
+    }
+
+    /// WP-38 / FU-93: enforce the D19 shipping permission boundary at the
+    /// production daemon boundary (strips voltage optimization, DVFS, and
+    /// power-target voltage actuation on shipping S9/PIC16 while leaving
+    /// intrinsic capability unit tests unaffected).
+    pub fn enforce_d19_shipping_permission(&mut self) {
+        let perm = crate::ShippingTuningPermission::for_shipping_target(
+            self.chip_id,
+            &self.capabilities.voltage_control,
+        );
+        if perm.frequency_only {
+            self.d19_frequency_only_enforced = true;
+            perm.apply_to_config(&mut self.config);
+            perm.apply_to_config(&mut self.requested_config);
+        }
+    }
+
+    /// Autotuner v2 (WS-W3-2): bind the exact hardware/firmware/PSU/cooling
+    /// scope used to recall verified multi-target anchors from
+    /// [`crate::verified_profile_ladder::VerifiedProfileLadder`].
+    pub fn set_verified_profile_scope(
+        &mut self,
+        scope: crate::verified_profile_ladder::VerifiedProfileScope,
+    ) {
+        self.verified_ladder_scope = Some(scope);
+    }
+
+    /// Return the lowest active unit DC power limit in watts across the
+    /// resolved PSU continuous ceiling and configured `total_power_limit_w`.
+    pub fn effective_unit_power_limit_w(&self) -> Option<u32> {
+        let psu_cap = self.psu_budget.effective_dc_ceiling_w();
+        let cfg_cap = (self.config.total_power_limit_w > 0)
+            .then_some(self.config.total_power_limit_w);
+        match (psu_cap, cfg_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Autotuner v2 (WS-W3-2): look up the best verified ladder anchor for a
+    /// requested power target (Night / Home / Normal / Curtailment) scoped to
+    /// the current hardware/firmware/PSU/cooling digest.
+    ///
+    /// Returns a verified hint record only when the on-disk ladder exists,
+    /// matches `self.verified_ladder_scope` byte-for-byte, carries a valid
+    /// physical receipt digest, and fits `max_wall_watts` (clamped by PSU ceiling).
+    pub fn recall_verified_ladder_for_target(
+        &self,
+        requested_watts: u32,
+        now_unix_s: u64,
+        max_temp_c: f64,
+    ) -> Option<crate::verified_profile_ladder::VerifiedProfileRecord> {
+        let scope = self.verified_ladder_scope.as_ref()?;
+        let effective_max_w = match self.effective_unit_power_limit_w() {
+            Some(cap) if requested_watts > 0 => requested_watts.min(cap),
+            Some(cap) => cap,
+            None => requested_watts,
+        };
+        if effective_max_w == 0 {
+            return None;
+        }
+        let ladder_path = std::path::Path::new(&self.config.profile_path)
+            .join(crate::verified_profile_ladder::VERIFIED_PROFILE_LADDER_FILE);
+        let ladder = crate::verified_profile_ladder::VerifiedProfileLadder::load(&ladder_path)
+            .ok()??;
+        let limits = crate::verified_profile_ladder::VerifiedProfileLimits {
+            minimum_accepted_ths: 0.1,
+            minimum_interval_s: 60,
+            minimum_accepted_shares: 1,
+            maximum_wall_watts: f64::from(effective_max_w),
+            maximum_temperature_c: max_temp_c,
+            maximum_hardware_error_ppm: 50_000,
+            maximum_age_s: 30 * 86_400,
+        };
+        ladder.select_for_recheck(scope, limits, now_unix_s).cloned()
     }
 
     /// W13.C3 (2026-05-10): register the BM1362 hashboard SKU for a chain.
@@ -2075,6 +2563,15 @@ impl AutoTuner {
     /// snapshot and tests.
     pub fn variant_guard_telemetry(&self) -> crate::tune_guard::GuardTelemetry {
         self.variant_guard.telemetry()
+    }
+
+    /// A2 (2026-10-11): chain-level field-corruption guard statuses (one per
+    /// observed chain with an attribution view). Report-only surface for the
+    /// API/telemetry stack.
+    pub fn chain_field_guard_statuses(
+        &self,
+    ) -> Vec<crate::chain_field_guard::ChainFieldGuardStatus> {
+        self.chain_field_guard.all_statuses()
     }
 
     /// W13.C3: read-only accessor — returns the SKU registered for a
@@ -2250,9 +2747,50 @@ impl AutoTuner {
         self.chip_health_tx = Some(tx);
     }
 
+    /// W15-D4: install the watts-anchor status watch channel (state machine
+    /// + honest telemetry flags, published every anchor tick while the
+    /// opt-in is effective; `None` before the first Power tick).
+    pub fn set_watts_anchor_watch(
+        &mut self,
+        tx: tokio::sync::watch::Sender<Option<crate::WattsAnchorStatus>>,
+    ) {
+        self.watts_anchor_tx = Some(tx);
+    }
+
     pub fn set_telemetry_watch(&mut self, tx: tokio::sync::watch::Sender<TelemetryExportState>) {
         self.telemetry_tx = Some(tx);
         self.publish_telemetry_state();
+    }
+
+    pub fn set_live_power_watch(
+        &mut self,
+        rx: tokio::sync::watch::Receiver<crate::LivePowerEstimate>,
+    ) {
+        self.live_power_rx = Some(rx);
+    }
+
+    fn fresh_power_sample(&self) -> Option<crate::PowerAuthoritySample> {
+        let Some(rx) = self.live_power_rx.as_ref() else {
+            return (self.power_sample_age_ticks <= 1)
+                .then(|| self.last_power_sample.clone()).flatten();
+        };
+        let source = rx.borrow();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+        let age_ms = now_ms.checked_sub(source.timestamp_ms)?;
+        if source.timestamp_ms == 0 || age_ms > 15_000
+            || !source.board_watts.is_finite() || source.board_watts <= 0.0
+            || !source.wall_watts.is_finite() || source.wall_watts <= 0.0
+            || source.wall_watts < source.board_watts
+        {
+            return None;
+        }
+        let mut sample = crate::PowerAuthoritySample::from_live_estimate(&source);
+        if !sample.kind.is_control_authoritative() {
+            return None;
+        }
+        sample.age_ms = Some(age_ms);
+        Some(sample)
     }
 
     pub fn set_accepted_work_watch(
@@ -2274,134 +2812,6 @@ impl AutoTuner {
     /// Get a mutable reference to the telemetry recorder.
     pub fn telemetry_mut(&mut self) -> &mut TelemetryRecorder {
         &mut self.telemetry
-    }
-
-    /// Cache the current profile for a specific power target.
-    ///
-    /// Enables instant DPS switching: when the schedule changes power target,
-    /// we check the cache before re-tuning. If a profile for this target exists,
-    /// we apply it directly (~3 seconds vs ~15 seconds for re-characterization).
-    fn cache_profile_for_target(&mut self, chain_id: u8, target_watts: u32) {
-        if let Some(profile) = self.profiles.get(&chain_id) {
-            self.profile_cache
-                .insert((chain_id, target_watts), profile.clone());
-            tracing::debug!(
-                chain_id,
-                target_watts,
-                "Cached profile for chain {} at {} W target",
-                chain_id,
-                target_watts,
-            );
-        }
-    }
-
-    fn cache_current_profiles_for_target(&mut self, target_watts: u32) {
-        let chain_ids: Vec<u8> = self.profiles.keys().copied().collect();
-        for chain_id in chain_ids {
-            self.cache_profile_for_target(chain_id, target_watts);
-        }
-    }
-
-    /// Try to load a cached profile for a specific power target.
-    fn load_cached_profile(&self, chain_id: u8, target_watts: u32) -> Option<&TuningProfile> {
-        self.profile_cache.get(&(chain_id, target_watts))
-    }
-
-    async fn apply_cached_profiles_for_target(
-        &mut self,
-        target_watts: u32,
-        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
-    ) -> bool {
-        let chain_ids: Vec<u8> = self.profiles.keys().copied().collect();
-        if chain_ids.is_empty() {
-            return false;
-        }
-
-        let cached_profiles: Option<Vec<(u8, TuningProfile)>> = chain_ids
-            .iter()
-            .map(|&chain_id| {
-                self.load_cached_profile(chain_id, target_watts)
-                    .cloned()
-                    .map(|profile| (chain_id, profile))
-            })
-            .collect();
-
-        let Some(cached_profiles) = cached_profiles else {
-            return false;
-        };
-
-        for (chain_id, profile) in cached_profiles {
-            info!(
-                chain_id,
-                target_watts, "DPS: applying cached profile for {} W target", target_watts,
-            );
-            if let Err(apply_err) = self
-                .apply_profile_via_channel(chain_id, &profile, freq_cmd_tx)
-                .await
-            {
-                warn!(
-                    chain_id,
-                    target_watts,
-                    error = %apply_err,
-                    "DPS: failed to apply cached profile"
-                );
-                return false;
-            }
-            self.profiles.insert(chain_id, profile);
-        }
-
-        true
-    }
-
-    fn dps_walker_config(&self) -> crate::dps::DpsWalkerConfig {
-        let max_power_w = if self.config.total_power_limit_w == 0 {
-            crate::config::ABSOLUTE_MAX_WATTS
-        } else {
-            self.config
-                .total_power_limit_w
-                .min(crate::config::ABSOLUTE_MAX_WATTS)
-        };
-
-        crate::dps::DpsWalkerConfig {
-            power_step_w: self.config.power_step_w,
-            hashrate_step_ths: self.config.hashrate_step_ths,
-            min_power_w: 200,
-            max_power_w,
-            min_hashrate_ths: 1.0,
-            max_hashrate_ths: self.config.target_hashrate_ths.max(300.0),
-            high_performance_mode: self.config.dps_high_performance_mode,
-        }
-    }
-
-    fn next_scheduled_power_target(
-        &self,
-        current_target_watts: Option<u32>,
-        desired_target_watts: Option<u32>,
-    ) -> Option<u32> {
-        let desired_target_watts = desired_target_watts.filter(|watts| *watts > 0);
-        match (current_target_watts, desired_target_watts) {
-            (Some(current), Some(desired)) => Some(
-                self.dps_walker_config()
-                    .walk_power_target(current, desired)
-                    .next,
-            ),
-            (None, Some(desired)) => Some(
-                self.dps_walker_config()
-                    .walk_power_target(desired, desired)
-                    .next,
-            ),
-            (_, None) => None,
-        }
-    }
-
-    fn refresh_runtime_after_profile_change(
-        &mut self,
-        monitors: &mut HashMap<(u8, u8), ChipMonitor>,
-    ) {
-        Self::sync_monitors_from_profiles(monitors, &self.profiles);
-        self.active_runtime_limiting_factor =
-            Self::compute_active_runtime_limiting_factor(monitors);
-        self.live_avg_frequency_mhz = Self::monitor_avg_freq_mhz(monitors);
     }
 
     fn resume_state_path(&self) -> std::path::PathBuf {
@@ -2438,13 +2848,13 @@ impl AutoTuner {
 
     fn load_resume_state_gate(&mut self, candidates: &[WarmStartCandidate]) -> ResumeStateGate {
         let path = self.resume_state_path();
-        if candidates.is_empty() || !path.exists() {
+        if !path.exists() {
             self.set_resume_state_status(
                 "legacy_no_state",
                 Some(&path),
                 false,
                 0,
-                "No matching resume-state file was evaluated; using legacy saved-profile warm-start behavior",
+                "No resume-state file exists on disk; using legacy saved-profile warm-start behavior",
             );
             return ResumeStateGate::LegacyNoState;
         }
@@ -2455,50 +2865,62 @@ impl AutoTuner {
             .collect();
         let fingerprint = self.resume_fingerprint_for_profiles(&profiles);
 
-        match crate::AutotunerResumeState::load_if_hardware_matches(&path, &fingerprint) {
-            Ok(Some(state)) => {
+        // WP-38: version-first v2 evaluation. Present v1 state is ALWAYS
+        // classified as `Invalid` (never falls through to LegacyNoState and
+        // never silently reuses stale state across firmware or chain changes).
+        match crate::AutotunerResumeStateV2::inspect_and_evaluate(
+            &path,
+            self.firmware_identity.as_ref(),
+            &fingerprint,
+        ) {
+            crate::ResumeStateEvaluation::MatchedV2(state_v2) => {
+                if candidates.is_empty() {
+                    self.set_resume_state_status(
+                        "invalid",
+                        Some(&path),
+                        false,
+                        0,
+                        "Resume state v2 is present but no compatible chain profiles survived",
+                    );
+                    return ResumeStateGate::Invalid;
+                }
+                let summary = state_v2.to_summary();
                 self.set_resume_state_status(
                     "matched",
                     Some(&path),
                     true,
-                    state.chains.len(),
-                    "Resume state matched current hardware fingerprint",
+                    summary.chains.len(),
+                    "Resume state v2 matched running firmware identity and attached hardware fingerprint",
                 );
                 info!(
                     path = %path.display(),
-                    chains = state.chains.len(),
-                    "Autotuner resume state matched current hardware"
+                    chains = summary.chains.len(),
+                    scope = %state_v2.firmware_identity.scope,
+                    "Autotuner resume state v2 matched running firmware and attached hardware"
                 );
-                ResumeStateGate::Matched(state)
+                ResumeStateGate::Matched(summary)
             }
-            Ok(None) => {
-                self.set_resume_state_status(
-                    "invalid",
-                    Some(&path),
-                    false,
-                    0,
-                    "Resume state did not match current hardware fingerprint; cold-starting saved profiles",
-                );
+            crate::ResumeStateEvaluation::Ineligible {
+                reason: crate::ResumeStateRejectionReason::Corrupt(err),
+                message,
+                ..
+            } => {
+                self.set_resume_state_status("error", Some(&path), false, 0, message);
                 warn!(
                     path = %path.display(),
-                    "Autotuner resume state does not match current hardware; cold-starting saved profiles"
+                    error = %err,
+                    "Autotuner resume state is corrupt; cold-starting saved profiles"
                 );
                 ResumeStateGate::Invalid
             }
-            Err(error) => {
-                self.set_resume_state_status(
-                    "error",
-                    Some(&path),
-                    false,
-                    0,
-                    format!(
-                        "Resume state could not be loaded ({error}); cold-starting saved profiles"
-                    ),
-                );
+            crate::ResumeStateEvaluation::Ineligible {
+                reason, message, ..
+            } => {
+                self.set_resume_state_status("invalid", Some(&path), false, 0, message.clone());
                 warn!(
                     path = %path.display(),
-                    error = %error,
-                    "Autotuner resume state could not be loaded; cold-starting saved profiles"
+                    reason = ?reason,
+                    "Autotuner resume state ineligible ({message}); cold-starting saved profiles"
                 );
                 ResumeStateGate::Invalid
             }
@@ -2522,9 +2944,30 @@ impl AutoTuner {
         }
 
         let fingerprint = self.resume_fingerprint_for_profiles(&self.profiles);
-        let state = crate::AutotunerResumeState::from_profiles(&self.profiles, fingerprint);
         let path = self.resume_state_path();
-        if let Err(e) = state.save_atomic(&path) {
+        let Some(ref firmware_identity) = self.firmware_identity else {
+            warn!(
+                path = %path.display(),
+                "Skipping state v2 save because running firmware identity is not installed"
+            );
+            return;
+        };
+        let mut state_v2 = crate::AutotunerResumeStateV2::from_profiles(
+            &self.profiles,
+            firmware_identity.clone(),
+            fingerprint,
+        );
+        // Attach verified multi-target ladder refs when available for instant recall.
+        let ladder_path = std::path::Path::new(&self.config.profile_path)
+            .join(crate::verified_profile_ladder::VERIFIED_PROFILE_LADDER_FILE);
+        if let (Some(scope), Ok(Some(ladder))) = (
+            self.verified_ladder_scope.as_ref(),
+            crate::verified_profile_ladder::VerifiedProfileLadder::load(&ladder_path),
+        ) {
+            let refs = ladder.target_anchor_refs_for_scope(scope);
+            state_v2 = state_v2.with_verified_targets(refs);
+        }
+        if let Err(e) = state_v2.save_atomic(&path) {
             warn!(
                 error = %e,
                 path = %path.display(),
@@ -2712,15 +3155,15 @@ impl AutoTuner {
             avg_frequency_mhz: self
                 .live_avg_frequency_mhz
                 .or_else(|| self.current_avg_freq_mhz()),
-            efficiency_jth: self.profiles.values().find_map(|p| {
-                (p.estimated_efficiency_jth > 0.0).then_some(p.estimated_efficiency_jth)
-            }),
+            efficiency_jth: self.estimated_unit_efficiency_jth(),
             silicon_grades: self.current_grade_counts(),
             policy: Some(self.build_policy_status()),
             resume_state: self.resume_state_status.clone(),
             last_update_s: now_unix_s(),
             message: message.to_string(),
-            night_power: Some(self.config.night_power.clone()),
+            night_power: (self.config.target_mode == TuneTarget::Power
+                && Some(self.policy_power_target_watts()) == self.last_confirmed_power_target_watts)
+                .then(|| self.config.night_power.clone()),
             not_tunable_reason: self
                 .variant_guard
                 .envelope()
@@ -2728,6 +3171,15 @@ impl AutoTuner {
                 .map(|reason| reason.to_string()),
             start_gate_park_reason: self.start_gate_park_reason.map(str::to_string),
             convergence: Some(self.build_convergence_snapshot()),
+            selfcal: self.selfcal_status_snapshot(),
+            measured_efficiency: (self.config.target_mode == TuneTarget::EfficiencyJTH).then(|| {
+                MeasuredEfficiencyStatus {
+                    aggregate_work_available: self.current_accepted_work().is_some(),
+                    power_feedback: self.fresh_power_sample().map(|sample| sample.kind),
+                    candidate_windows_available: false,
+                    active_optimization: false,
+                }
+            }),
         }
     }
 
@@ -2756,12 +3208,13 @@ impl AutoTuner {
         if let Some(reason) = &guard.last_refusal {
             refusal_reasons.push(reason.clone());
         }
-        let estimated_efficiency_jth = self.profiles.values().find_map(|p| {
-            (p.estimated_efficiency_jth > 0.0).then_some(p.estimated_efficiency_jth)
-        });
+        let estimated_efficiency_jth = self.estimated_unit_efficiency_jth();
         crate::telemetry::ConvergenceSnapshot {
             state: self.state.to_string(),
             started_at: self.telemetry.current_run_started_at().unwrap_or(0),
+            converged_at: self.session_converged_at,
+            phase_durations_s: self.session_phase_durations_s,
+            below_nominal: self.session_below_nominal,
             rung_counts,
             not_tunable_reason: self
                 .variant_guard
@@ -2775,6 +3228,26 @@ impl AutoTuner {
             efficiency_jth_estimated: estimated_efficiency_jth.is_some(),
             estimated_efficiency_jth,
         }
+    }
+
+    fn estimated_unit_efficiency_jth(&self) -> Option<f64> {
+        let mut watts = 0.0;
+        let mut hashrate_ghs = 0.0;
+        for chain_id in &self.target_chain_ids {
+            if self.failed_chain_ids.contains(chain_id) {
+                return None;
+            }
+            let profile = self.profiles.get(chain_id)?;
+            let power = profile.estimated_power_w;
+            let hashrate = profile.stats.estimated_hashrate_ghs;
+            if !power.is_finite() || power <= 0.0 || !hashrate.is_finite() || hashrate <= 0.0 {
+                return None;
+            }
+            watts += power;
+            hashrate_ghs += hashrate;
+        }
+        let efficiency = watts * 1000.0 / hashrate_ghs;
+        (efficiency.is_finite() && efficiency > 0.0).then_some(efficiency)
     }
 
     fn build_policy_status(&self) -> AutotunerPolicyStatus {
@@ -3377,6 +3850,23 @@ impl AutoTuner {
         unreachable!("voltage verification retry loop must return or continue")
     }
 
+    async fn apply_verified_voltage(
+        variant_guard: &TuneGuard,
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+        chain_id: u8,
+        target_mv: u16,
+    ) -> crate::Result<u16> {
+        Self::guarded_set_voltage(variant_guard, freq_cmd_tx, chain_id, target_mv).await?;
+        match Self::verify_voltage_checked(freq_cmd_tx, chain_id, target_mv).await? {
+            Some(actual_mv) if actual_mv.abs_diff(target_mv) <= VOLTAGE_VERIFY_TOLERANCE_MV => {
+                Ok(actual_mv)
+            }
+            actual => Err(crate::AutoTunerError::Config(format!(
+                "chain {chain_id} rail readback {actual:?} did not verify {target_mv} mV"
+            ))),
+        }
+    }
+
     fn is_retryable_voltage_command_error(detail: &str) -> bool {
         let detail = detail.to_ascii_lowercase();
         [
@@ -3496,6 +3986,26 @@ impl AutoTuner {
         true
     }
 
+    fn require_verification_liveness(
+        chain_id: u8,
+        nonces: &[u64],
+        phase: &str,
+    ) -> crate::Result<()> {
+        let active_chips = nonces.iter().filter(|&&count| count > 0).count();
+        if active_chips == 0 {
+            return Err(crate::AutoTunerError::Config(format!(
+                "{phase} verification produced zero nonces on chain {chain_id}"
+            )));
+        }
+        let required_active = (nonces.len() * 9).div_ceil(10);
+        if active_chips < required_active {
+            return Err(crate::AutoTunerError::Config(format!(
+                "{phase} verification only saw {active_chips} active chips on chain {chain_id} (need at least {required_active})"
+            )));
+        }
+        Ok(())
+    }
+
     async fn verify_applied_profile(
         &mut self,
         chain_id: u8,
@@ -3534,28 +4044,13 @@ impl AutoTuner {
             }
         }
 
-        if verification_samples == 0 {
+        if verification_samples == 0 || shutdown.is_cancelled() {
             return Err(crate::AutoTunerError::StatsTimeout {
                 seconds: self.config.verification_window_s,
             });
         }
 
-        let total_nonces: u64 = verify_nonces.iter().sum();
-        if total_nonces == 0 {
-            return Err(crate::AutoTunerError::Config(format!(
-                "warm-start verification produced zero nonces on chain {}",
-                chain_id
-            )));
-        }
-
-        let active_chip_count = verify_nonces.iter().filter(|&&count| count > 0).count();
-        let required_active = ((chip_count as f64) * 0.90).ceil() as usize;
-        if active_chip_count < required_active {
-            return Err(crate::AutoTunerError::Config(format!(
-                "warm-start verification only saw {} active chips on chain {} (need at least {})",
-                active_chip_count, chain_id, required_active
-            )));
-        }
+        Self::require_verification_liveness(chain_id, &verify_nonces, "warm-start")?;
 
         if self.chain_chip_id(chain_id) == 0x1387 && !saw_board_temp {
             return Err(crate::AutoTunerError::Config(format!(
@@ -3648,6 +4143,7 @@ impl AutoTuner {
         );
 
         self.target_chain_ids = chain_infos.iter().map(|info| info.chain_id).collect();
+        self.powered_chain_infos = chain_infos.to_vec();
         self.chain_chip_ids = chain_infos
             .iter()
             .map(|info| (info.chain_id, info.chip_id))
@@ -3779,6 +4275,19 @@ impl AutoTuner {
                 }
             }
         }
+
+        self.capture_pre_tune_work_reference();
+
+        // ---- W6d-F2: bounded first-contact self-calibration supervisor ----
+        //
+        // Runs at the first-boot-gate exit (E2 §1.1 wiring point): loads
+        // the per-UNIT store, warm-starts commissioned truth or runs a
+        // cold session, then hands off to the normal TABS lifecycle.
+        // Default-off: with `selfcal_enabled=false` (and no
+        // `DCENT_SELFCAL_ENABLED` env) this returns immediately and the
+        // path below is byte-identical to the pre-W6d-F2 tuner.
+        self.run_selfcal_supervisor(chain_infos, &mut stats_rx, &freq_cmd_tx, &shutdown)
+            .await;
 
         self.profiles.clear();
         self.failed_chain_ids.clear();
@@ -4030,6 +4539,14 @@ impl AutoTuner {
 
         // Phase 3: Voltage optimization (if enabled)
         if self.config.voltage_optimization {
+            // W4-D4 single-writer (defensive; `validate()` already refuses
+            // the combination at load): when the power-target V actuator owns
+            // the rails, the standalone voltage search must NOT also drive V.
+            if self.watt_voltage.is_some() {
+                warn!(
+                    "W4-D4 single-writer: power-target V actuation is active — skipping the standalone voltage search for this run"
+                );
+            } else {
             self.state = TunerState::Verifying;
             self.publish_runtime_status("Voltage optimization started", None);
             let voltage_chains: Vec<(u8, u16)> = chain_infos
@@ -4141,87 +4658,130 @@ impl AutoTuner {
                             }
                         }
                     }
-                    Err(e) => {
-                        warn!(
-                            chain_id,
-                            error = %e,
-                            "Voltage optimization failed for chain {} — running at initial voltage {} mV",
-                            chain_id, initial_voltage_mv,
-                        );
-
-                        if let Err(restore_err) =
-                            Self::guarded_set_voltage(&self.variant_guard,&freq_cmd_tx, chain_id, initial_voltage_mv)
-                                .await
-                        {
-                            warn!(
-                                chain_id,
-                                error = %restore_err,
-                                "Failed to restore initial voltage after optimization error"
-                            );
-                        }
-
-                        // Rollback on optimization failure
-                        if self.config.enable_rollback {
-                            if let Some(backup) =
-                                TuningProfile::load_backup(&self.config.profile_path, chain_id)
-                            {
-                                info!(
-                                    chain_id,
-                                    "Restoring backup profile after optimization failure"
-                                );
-                                if let Err(apply_err) = self
-                                    .apply_profile_via_channel(chain_id, &backup, &freq_cmd_tx)
-                                    .await
-                                {
-                                    warn!(
-                                        chain_id,
-                                        error = %apply_err,
-                                        "Failed to re-apply backup profile after optimization failure"
-                                    );
+                    Err(error) => {
+                        warn!(chain_id, %error, "Voltage optimization failed; restoring the previous rail");
+                        let restored = Self::apply_verified_voltage(
+                            &self.variant_guard, &freq_cmd_tx, chain_id, initial_voltage_mv,
+                        ).await;
+                        let verified_mv = match restored {
+                            Ok(voltage) => voltage,
+                            Err(restore_error) => {
+                                // FU-94: fence the failed chain permanently, retain protective
+                                // cap enforcement on surviving chains, and answer subsequent
+                                // REST commands with explicit Deferred/fault replies rather
+                                // than silently dropping the command channel.
+                                self.failed_chain_ids.insert(chain_id);
+                                self.profiles.remove(&chain_id);
+                                self.unresolved_runtime_rail = Some((chain_id, initial_voltage_mv));
+                                self.state = TunerState::Failed;
+                                self.session_converged_at = None;
+                                let message = format!("Autotuning stopped: chain {chain_id} rail restore unverified ({restore_error})");
+                                warn!(chain_id, %restore_error, "Fencing chain after an unresolved rail restore; retaining protective cap supervision");
+                                self.publish_runtime_status(&message, None);
+                                if let Some(unit_limit_w) = self.effective_unit_power_limit_w() {
+                                    let _ = self
+                                        .enforce_total_power_limit_at(chain_infos, &freq_cmd_tx, unit_limit_w)
+                                        .await;
                                 }
-                                if let Err(restore_err) = Self::guarded_set_voltage(&self.variant_guard,
-                                    &freq_cmd_tx,
-                                    chain_id,
-                                    initial_voltage_mv,
-                                )
-                                .await
-                                {
-                                    warn!(
-                                        chain_id,
-                                        error = %restore_err,
-                                        "Failed to restore initial voltage after optimization failure"
-                                    );
-                                }
-                                self.profiles.insert(chain_id, backup);
+                                self.serve_fenced_commands_until_shutdown(&shutdown).await;
+                                return;
                             }
-                        }
+                        };
+                        self.apply_verified_rail_to_profile(chain_id, verified_mv);
                     }
                 }
             }
-        }
-
-        // Phase 3.5: Cross-chain voltage domain optimization (Item 13)
-        // Trade voltage between chains: lower V on good-silicon chains, raise V
-        // on poor-silicon chains, maximizing total hashrate within total power budget.
-        if chain_infos.len() > 1 && self.config.voltage_optimization {
-            self.cross_chain_voltage_optimize(chain_infos, &freq_cmd_tx)
-                .await;
+            } // W4-D4 single-writer else: standalone voltage search skipped
         }
 
         // Phase 4: Apply power budget or efficiency mode
+        let target_apply_started = Instant::now();
         self.state = TunerState::Verifying;
         self.publish_runtime_status("Applying target-mode operating point", None);
-        self.apply_target_mode(chain_infos, &freq_cmd_tx).await;
-
-        // Phase 3B: Cross-chain power coordination
-        if self.config.total_power_limit_w > 0 {
-            self.enforce_total_power_limit(chain_infos, &freq_cmd_tx)
-                .await;
+        let target_confirmed = self.apply_target_mode(chain_infos, &freq_cmd_tx).await;
+        if self.unresolved_runtime_rail.is_some() {
+            self.session_converged_at = None;
+            if let Some(unit_limit_w) = self.effective_unit_power_limit_w() {
+                let _ = self
+                    .enforce_total_power_limit_at(chain_infos, &freq_cmd_tx, unit_limit_w)
+                    .await;
+            }
+            self.serve_fenced_commands_until_shutdown(&shutdown).await;
+            return;
         }
+
+        // Phase 3B: Cross-chain PSU & total power ceiling enforcement across EVERY target mode (WP-38)
+        let cap_confirmed = if let Some(unit_limit_w) = self.effective_unit_power_limit_w() {
+            self.enforce_total_power_limit_at(chain_infos, &freq_cmd_tx, unit_limit_w)
+                .await
+        } else {
+            true
+        };
+        let target_apply_s = target_apply_started.elapsed().as_secs_f64();
+
+        // Start the comparison after the final startup actuations.
+        self.accepted_work_baseline = self.current_accepted_work();
 
         // All chains tuned (or using nominal). Enter monitoring mode.
         self.state = self.steady_state();
+        // WP-38 §7: pin UTC converged_at ONLY when the session reaches verified
+        // steady state with confirmed target + cap application.
+        let char_s: f64 = self
+            .profiles
+            .values()
+            .map(|p| p.stats.tuning_duration_s)
+            .sum();
+        let therm_s: f64 = self
+            .profiles
+            .values()
+            .filter_map(|p| p.thermal_refinement_duration_s)
+            .sum();
+        self.session_phase_durations_s = Some(crate::ConvergencePhaseDurations::from_phases(
+            char_s,
+            therm_s,
+            target_apply_s,
+        ));
+        let mut below_chip_s = 0.0;
+        let mut covered_chip_s = 0.0;
+        let mut missing_chip_s = 0.0;
+        let sample_span_s = target_apply_s.max(1.0);
+        for info in chain_infos {
+            if let Some(profile) = self.profiles.get(&info.chain_id) {
+                for chip in &profile.chips {
+                    covered_chip_s += sample_span_s;
+                    if chip.operating_mhz < self.nominal_mhz {
+                        below_chip_s += sample_span_s;
+                    }
+                }
+                let missing_chips = usize::from(info.chip_count).saturating_sub(profile.chips.len());
+                missing_chip_s += (missing_chips as f64) * sample_span_s;
+            } else {
+                missing_chip_s += f64::from(info.chip_count) * sample_span_s;
+            }
+        }
+        self.session_below_nominal = Some(crate::BelowNominalCoverage::new(
+            below_chip_s,
+            covered_chip_s,
+            missing_chip_s,
+        ));
+        self.session_converged_at = if matches!(self.state, TunerState::Tuned)
+            && target_confirmed
+            && cap_confirmed
+        {
+            Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            )
+        } else {
+            None
+        };
         let completion_message = match self.state {
+            TunerState::Tuned | TunerState::PartiallyTuned if !cap_confirmed =>
+                "Characterization complete; modeled unit power cap remains unattained or unconfirmed",
+            TunerState::Tuned | TunerState::PartiallyTuned if !target_confirmed =>
+                "Characterization complete; target-mode application is unconfirmed",
             TunerState::Tuned => "Tuning complete — background monitoring active",
             TunerState::PartiallyTuned => {
                 "Tuning partially complete — monitoring tuned chains while failed chains stay nominal"
@@ -4329,7 +4889,14 @@ impl AutoTuner {
             // Set each chip to its current test frequency via command channel
             let freqs = tuner.current_frequencies(&states);
             for &(chip_idx, freq) in &freqs {
-                Self::guarded_set_chip_freq(&self.variant_guard,freq_cmd_tx, chain_id, chip_idx, freq).await?;
+                let applied = Self::guarded_set_chip_freq(
+                    &self.variant_guard, freq_cmd_tx, chain_id, chip_idx, freq,
+                ).await?;
+                if applied != freq {
+                    return Err(crate::AutoTunerError::Config(format!(
+                        "chain {chain_id} chip {chip_idx} applied {applied} MHz for a {freq} MHz characterization point"
+                    )));
+                }
             }
 
             // Update WORK_TIME based on SLOWEST chip — slow chips need longer to exhaust
@@ -4339,12 +4906,10 @@ impl AutoTuner {
                 .map(|&(_, f)| f)
                 .min()
                 .unwrap_or(self.nominal_mhz);
-            let _ = freq_cmd_tx
-                .send(FreqCommand::UpdateWorkTime {
+            Self::send_freq_cmd_checked(freq_cmd_tx, FreqCommand::UpdateWorkTime {
                     chain_id,
                     min_freq_mhz: min_freq,
-                })
-                .await;
+            }).await?;
             info!(
                 "AUTOTUNE: UpdateWorkTime chain={} min_freq={} MHz",
                 chain_id, min_freq
@@ -4427,12 +4992,27 @@ impl AutoTuner {
                     "Characterization extending measurement window for better low-sample confidence"
                 );
             }
-            while snapshot.window_duration_s + f64::EPSILON < target_window_s {
+            let max_windows = (target_window_s / self.config.measurement_window_s.max(1) as f64)
+                .ceil() as usize + 2;
+            for _ in 1..=max_windows {
+                let reached_target = snapshot.window_duration_s + f64::EPSILON >= target_window_s;
+                if reached_target && !tuner.has_sparse_live_candidates(&states, &snapshot) {
+                    break;
+                }
                 let next_snapshot = self
                     .wait_for_chain_stats(chain_id, Some(measurement_epoch), stats_rx, shutdown)
                     .await?;
                 self.record_telemetry_sample(&next_snapshot);
-                snapshot.accumulate_from(&next_snapshot);
+                if !snapshot.accumulate_from(&next_snapshot) {
+                    return Err(crate::AutoTunerError::Config(format!(
+                        "chain {chain_id} characterization crossed an ASIC difficulty boundary"
+                    )));
+                }
+            }
+            if snapshot.window_duration_s + f64::EPSILON < target_window_s {
+                return Err(crate::AutoTunerError::Config(format!(
+                    "chain {chain_id} did not produce a complete characterization window"
+                )));
             }
 
             // Diagnostic: log per-chip nonce summary for this iteration
@@ -4493,11 +5073,11 @@ impl AutoTuner {
             self.config.verification_window_s,
         );
 
-        let profiles = tuner.finalize(&states);
+        let mut profiles = tuner.finalize(&states);
 
         // Apply operating frequencies for verification via command channel
-        for profile in &profiles {
-            Self::guarded_set_chip_freq(&self.variant_guard,
+        for profile in &mut profiles {
+            profile.operating_mhz = Self::guarded_set_chip_freq(&self.variant_guard,
                 freq_cmd_tx,
                 chain_id,
                 profile.chip_index,
@@ -4556,11 +5136,12 @@ impl AutoTuner {
             }
         }
 
-        if verification_samples == 0 {
+        if verification_samples == 0 || shutdown.is_cancelled() {
             return Err(crate::AutoTunerError::StatsTimeout {
                 seconds: self.config.verification_window_s,
             });
         }
+        Self::require_verification_liveness(chain_id, &verify_nonces, "cold-start")?;
 
         // Check verification results — back off chips that failed
         let mut final_profiles = profiles;
@@ -4585,7 +5166,20 @@ impl AutoTuner {
                         profile.operating_mhz,
                         backed_off,
                     );
-                    profile.operating_mhz = backed_off;
+                    if backed_off == profile.operating_mhz {
+                        return Err(crate::AutoTunerError::Config(format!(
+                            "cold-start verification failed at the minimum frequency on chain {chain_id} chip {}",
+                            profile.chip_index
+                        )));
+                    }
+                    profile.operating_mhz = Self::guarded_set_chip_freq(
+                        &self.variant_guard,
+                        freq_cmd_tx,
+                        chain_id,
+                        profile.chip_index,
+                        backed_off,
+                    )
+                    .await?;
                     profile.error_rate = err_pct / 100.0;
                     failed_count += 1;
                 }
@@ -4640,6 +5234,19 @@ impl AutoTuner {
             hashboard_sku: None,
             hashboard_sku_flags: None,
         };
+
+        if failed_count > 0 {
+            Self::send_freq_cmd_checked(
+                freq_cmd_tx,
+                FreqCommand::UpdateWorkTime {
+                    chain_id,
+                    min_freq_mhz: profile.stats.min_freq_mhz,
+                },
+            )
+            .await?;
+            self.verify_applied_profile(chain_id, chip_count, &profile, freq_cmd_tx, stats_rx, shutdown)
+                .await?;
+        }
 
         info!(
             chain_id,
@@ -5245,22 +5852,17 @@ impl AutoTuner {
         ));
         let mut command_rx = self.command_rx.take();
 
-        // Schedule: track the applied power target so DPS can walk toward slot
-        // changes instead of jumping directly between distant targets. Cache the
-        // startup profile under key 0 for max-hashrate restoration, or under the
-        // active power target if the tuner entered background mode already capped.
-        let mut current_schedule_target: Option<u32> =
-            if self.config.target_mode == TuneTarget::Power && self.config.target_watts > 0 {
-                Some(self.config.target_watts)
-            } else {
-                None
-            };
-        self.cache_current_profiles_for_target(current_schedule_target.unwrap_or(0));
+        // Schedule (FU-96): track the confirmed power setpoint so DPS can walk
+        // upward toward slot increases at the configured ramp interval while
+        // applying downward caps promptly (no removed profile cache is restored).
         // Efficiency dashboard: publish every 5 ticks (~5 minutes at 60s interval)
         let mut dashboard_counter: u32 = 0;
         const DASHBOARD_PUBLISH_INTERVAL: u32 = 5;
 
         loop {
+            if self.unresolved_runtime_rail.is_some() {
+                return;
+            }
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     self.live_avg_frequency_mhz = None;
@@ -5292,187 +5894,40 @@ impl AutoTuner {
                     self.apply_active_silicon_profile_targets(freq_cmd_tx, &mut monitors)
                         .await;
 
-                    // --- Automatic Post-Tune Rollback ---
-                    // Within the first 5 windows after tuning, accumulate actual
-                    // error rates from snapshot data. If the observed error rate
-                    // exceeds 2x the pre-tune baseline, revert to backup profiles.
+                    // Give matched accepted-work evidence a bounded chance
+                    // to resolve a persistent post-tune local error finding.
                     if self.config.auto_rollback_post_tune && self.post_tune_windows < 5 {
                         self.post_tune_windows += 1;
-
-                        // Accumulate ACTUAL nonce/error counts from the latest snapshots
-                        // (not the consecutive_errors counter, which is a small integer proxy)
-                        let mut snapshot_errors = 0u64;
-                        let mut snapshot_nonces = 0u64;
-                        for (_, m) in monitors.iter() {
-                            if !m.masked && m.current_freq_mhz > 0 {
-                                snapshot_nonces += 1; // Count active chips
-                                if m.consecutive_errors > 0 {
-                                    snapshot_errors += 1; // Count chips with ANY error this window
-                                }
-                            }
-                        }
-
-                        if self.post_tune_windows == 5 && snapshot_nonces > 0 {
-                            // What fraction of chips had errors in the last window?
-                            let error_chip_fraction = snapshot_errors as f64 / snapshot_nonces as f64;
-
-                            // Rollback if >10% of chips are erroring AND pre-tune was clean
-                            if error_chip_fraction > 0.10 && self.pre_tune_error_rate < 0.02 {
-                                match self.evaluate_share_efficiency_validation() {
-                                    ShareEfficiencyValidation::Healthy => {
-                                        info!(
-                                            error_fraction = format_args!("{:.1}%", error_chip_fraction * 100.0),
-                                            "Post-tune rollback suppressed — accepted work efficiency remains healthy"
-                                        );
-                                    }
-                                    ShareEfficiencyValidation::Unknown => {
-                                        info!(
-                                            error_fraction = format_args!("{:.1}%", error_chip_fraction * 100.0),
-                                            "Post-tune rollback deferred — accepted work efficiency signal is not yet conclusive"
-                                        );
-                                    }
-                                    ShareEfficiencyValidation::Degraded | ShareEfficiencyValidation::NotApplicable => {
-                                        warn!(
-                                            erroring_chips = snapshot_errors,
-                                            total_chips = snapshot_nonces,
-                                            error_fraction = format_args!("{:.1}%", error_chip_fraction * 100.0),
-                                            pre_tune = format_args!("{:.3}", self.pre_tune_error_rate),
-                                            "POST-TUNE ROLLBACK: {:.1}% of chips erroring ({}/{}) vs {:.1}% pre-tune. \
-                                             Reverting all chains to backup profiles.",
-                                            error_chip_fraction * 100.0, snapshot_errors, snapshot_nonces,
-                                            self.pre_tune_error_rate * 100.0,
-                                        );
-                                        for &chain_id in self.profiles.clone().keys() {
-                                            if let Some(backup) = TuningProfile::load_backup(
-                                                &self.config.profile_path, chain_id,
-                                            ) {
-                                                if let Err(apply_err) =
-                                                    self.apply_profile_via_channel(chain_id, &backup, freq_cmd_tx)
-                                                        .await
-                                                {
-                                                    warn!(
-                                                        chain_id,
-                                                        error = %apply_err,
-                                                        "Failed to apply backup profile during post-tune rollback"
-                                                    );
-                                                } else {
-                                                    self.profiles.insert(chain_id, backup);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                info!(
-                                    error_fraction = format_args!("{:.1}%", error_chip_fraction * 100.0),
-                                    "Post-tune check passed: {:.1}% chips erroring (threshold 10%)",
-                                    error_chip_fraction * 100.0,
-                                );
+                        if self.post_tune_windows == 5 && self.pre_tune_error_rate < 0.02 {
+                            let active = monitors.values().filter(|m| !m.masked && m.current_freq_mhz > 0);
+                            let erroring = active.clone().filter(|m| m.consecutive_errors > 0).count();
+                            if erroring * 10 > active.count() {
+                                self.post_tune_rollback_deadline = Some(Instant::now() + Duration::from_secs(20 * 60));
                             }
                         }
                     }
-
-                    // --- DPS Schedule Check (Item 6) ---
-                    // Every tick, walk one bounded step toward the active schedule target.
-                    if self.schedule.enabled {
-                        let desired_target = self.schedule.current_target_watts();
-                        let new_target =
-                            self.next_scheduled_power_target(current_schedule_target, desired_target);
-                        if new_target != current_schedule_target {
-                            let old = current_schedule_target;
-
-                            match new_target {
-                                Some(watts) if watts > 0 => {
-                                    info!(
-                                        old_target = ?old,
-                                        desired_target = ?desired_target,
-                                        next_target = watts,
-                                        "DPS schedule: walking power target to {} W",
-                                        watts,
-                                    );
-
-                                    self.cache_current_profiles_for_target(old.unwrap_or(0));
-                                    let cache_hit = self
-                                        .apply_cached_profiles_for_target(watts, freq_cmd_tx)
-                                        .await;
-
-                                    if cache_hit {
-                                        self.config.target_watts = watts;
-                                        self.requested_config.target_watts = watts;
-                                        self.config.target_mode = TuneTarget::Power;
-                                        self.requested_config.target_mode = TuneTarget::Power;
-                                        self.config.tuner_mode =
-                                            Some(TunerMode::PowerTarget { watts });
-                                        self.requested_config.tuner_mode =
-                                            Some(TunerMode::PowerTarget { watts });
-                                        // W8.2: clamp scheduled target to circuit cap.
-                                        let _ = self.clamp_target_to_circuit_limit();
-                                        self.active_runtime_objective = "power_cap".to_string();
-                                        self.refresh_runtime_after_profile_change(&mut monitors);
-                                        info!(
-                                            target_watts = watts,
-                                            "DPS: cached schedule target applied"
-                                        );
-                                        self.publish_runtime_status(
-                                            "DPS schedule cached target applied",
-                                            None,
-                                        );
-                                    } else {
-                                        // No cached profile — adjust power target dynamically.
-                                        // Re-allocate through the live power-budget path.
-                                        let mode = TunerMode::PowerTarget { watts };
-                                        let result = self
-                                            .apply_runtime_mode(mode, freq_cmd_tx, &mut monitors)
-                                            .await;
-                                        info!(
-                                            target_watts = watts,
-                                            status = ?result.status,
-                                            applied_runtime = result.applied_runtime,
-                                            "DPS: schedule target applied through runtime power allocator"
-                                        );
-                                    }
-                                    current_schedule_target = Some(watts);
+                    if let Some(deadline) = self.post_tune_rollback_deadline {
+                        match self.evaluate_share_efficiency_validation() {
+                            ShareEfficiencyValidation::Healthy => {
+                                self.post_tune_rollback_deadline = None;
+                                info!("Post-tune work efficiency stayed within the pre-tune reference margin");
+                            }
+                            ShareEfficiencyValidation::Unknown if Instant::now() < deadline => {}
+                            ShareEfficiencyValidation::Unknown | ShareEfficiencyValidation::Degraded | ShareEfficiencyValidation::NotApplicable => {
+                                self.post_tune_rollback_deadline = None;
+                                let confirmed = self.back_off_unstable_tune(freq_cmd_tx).await;
+                                Self::sync_monitors_from_profiles(&mut monitors, &self.profiles);
+                                let status = if confirmed {
+                                    "Post-tune instability: conservative frequency backoff applied"
+                                } else {
+                                    self.state = TunerState::Failed;
+                                    "Post-tune instability: frequency backoff could not be verified"
+                                };
+                                warn!(confirmed, "{status}");
+                                self.publish_runtime_status(status, None);
+                                if !confirmed {
+                                    return;
                                 }
-                                Some(0) | None => {
-                                    info!(
-                                        old_target = ?old,
-                                        "DPS schedule: max hashrate mode (no power limit)",
-                                    );
-                                    self.cache_current_profiles_for_target(old.unwrap_or(0));
-                                    let cache_hit = self
-                                        .apply_cached_profiles_for_target(0, freq_cmd_tx)
-                                        .await;
-                                    if cache_hit {
-                                        self.config.target_watts = 0;
-                                        self.requested_config.target_watts = 0;
-                                        self.config.target_mode = TuneTarget::Hashrate;
-                                        self.requested_config.target_mode = TuneTarget::Hashrate;
-                                        self.config.tuner_mode = Some(TunerMode::Performance);
-                                        self.requested_config.tuner_mode =
-                                            Some(TunerMode::Performance);
-                                        self.active_runtime_objective = "hashrate".to_string();
-                                        self.refresh_runtime_after_profile_change(&mut monitors);
-                                        self.publish_runtime_status(
-                                            "DPS schedule restored cached max-hashrate profile",
-                                            None,
-                                        );
-                                    } else {
-                                        let result = self
-                                            .apply_runtime_mode(
-                                                TunerMode::Performance,
-                                                freq_cmd_tx,
-                                                &mut monitors,
-                                            )
-                                            .await;
-                                        info!(
-                                            status = ?result.status,
-                                            applied_runtime = result.applied_runtime,
-                                            "DPS: schedule returned to max-hashrate mode without a cached profile"
-                                        );
-                                    }
-                                    current_schedule_target = None;
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -5499,12 +5954,23 @@ impl AutoTuner {
                         // BUG FIX: Must collect frequencies from ALL chains, not just
                         // the chain that triggered the snapshot. PSU measures total power
                         // across all 3 chains, so C_eff calibration needs total freq sum.
-                        if let Some(measured_w) = snapshot.psu_power_w {
+                        if let Some(measured_w) = snapshot.psu_power_w.filter(|watts| {
+                            self.live_power_rx.is_none()
+                                && watts.is_finite()
+                                && *watts > 0.0
+                                && Instant::now().checked_duration_since(snapshot.timestamp)
+                                    .is_some_and(|age| age <= Duration::from_secs(15))
+                        }) {
                             self.last_power_sample =
                                 Some(crate::pmbus_power_sample(measured_w));
+                            // W15-D4: a fresh authoritative sample resets the
+                            // anchor's telemetry-freshness clock.
+                            self.power_sample_age_ticks = 0;
                             if dashboard_counter == 0 {
                                 if self.mixed_chain_chip_ids() {
                                     debug!("Skipping PSU calibration during mixed-chip autotune run");
+                                } else if self.profiles.len() != self.powered_chain_infos.len() {
+                                    debug!("Skipping PSU calibration without complete powered-chain coverage");
                                 } else {
                                     let calibration_chip_id = self.chain_chip_id(snapshot.chain_id);
                                     let mut power_model = self.power_model_for_chip(calibration_chip_id);
@@ -5582,6 +6048,67 @@ impl AutoTuner {
                         chip_health_tracker.update(&snapshot);
                         self.publish_chip_health(chip_health_tracker.all_statuses());
 
+                        // A2 (2026-10-11): chain-level field-corruption guard
+                        // — observes the per-chip attribution view. Report-only:
+                        // logs events for the operator; no frequency/voltage/
+                        // masking actuation follows from these events.
+                        for event in self.chain_field_guard.observe(&snapshot) {
+                            match &event {
+                                crate::chain_field_guard::ChainFieldGuardEvent::ZeroNonceChipFlagged {
+                                    chip_index,
+                                    consecutive_windows,
+                                    chain_window_events,
+                                    ..
+                                } => warn!(
+                                    chain_id = snapshot.chain_id,
+                                    chip = chip_index,
+                                    consecutive_windows,
+                                    chain_window_events,
+                                    flagged_total = self.chain_field_guard.total_flagged_chips(),
+                                    "Field-corruption guard: chip {} on chain {} produced zero \
+                                     attributed nonces for {} windows while the chain produced {} \
+                                     events — dead/field-corrupted chip candidate (invisible to \
+                                     the chain-aggregate tuner input)",
+                                    chip_index, snapshot.chain_id, consecutive_windows, chain_window_events,
+                                ),
+                                crate::chain_field_guard::ChainFieldGuardEvent::ZeroNonceChipCleared {
+                                    chip_index,
+                                    ..
+                                } => info!(
+                                    chain_id = snapshot.chain_id,
+                                    chip = chip_index,
+                                    "Field-corruption guard: chip {} resumed producing events",
+                                    chip_index,
+                                ),
+                                crate::chain_field_guard::ChainFieldGuardEvent::OutOfRangeStorm {
+                                    rate_permille,
+                                    consecutive_windows,
+                                    addr_interval,
+                                    chip_count,
+                                    ..
+                                } => warn!(
+                                    chain_id = snapshot.chain_id,
+                                    rate_permille,
+                                    consecutive_windows,
+                                    addr_interval,
+                                    chip_count,
+                                    "Field-corruption guard: out-of-range nonce-field decode rate \
+                                     {}.{}% sustained for {} windows — corrupted nonce fields or a \
+                                     wrong runtime address interval (chain {}, interval {}, {} chips)",
+                                    rate_permille / 10,
+                                    rate_permille % 10,
+                                    consecutive_windows,
+                                    snapshot.chain_id,
+                                    addr_interval,
+                                    chip_count,
+                                ),
+                                crate::chain_field_guard::ChainFieldGuardEvent::OutOfRangeStormCleared { .. } => info!(
+                                    chain_id = snapshot.chain_id,
+                                    "Field-corruption guard: out-of-range decode rate back under threshold",
+                                ),
+                            }
+                        }
+
                         // Phase 5: Aging detection — track long-term degradation trends
                         if let Some(ref mut tracker) = aging_tracker {
                             let newly_flagged = tracker.update(&snapshot);
@@ -5601,16 +6128,39 @@ impl AutoTuner {
                         }
                     }
 
-                    // Close the watt loop on a measured sample. DPS schedule
-                    // keeps exclusive ramp ownership when enabled.
-                    if crate::watt_pid_should_step(
-                        matches!(self.config.target_mode, TuneTarget::Power),
-                        !self.schedule.enabled,
-                        self.last_power_sample.as_ref(),
-                    ) {
+                    // Close the watt loop on each admitted power sample and
+                    // process acknowledged schedule changes on the same path.
+                    // W6d-F2: a retained self-cal session gets its
+                    // provisional-residual consult on the same cadence; an
+                    // active session owns the tick (watt step skipped).
+                    // W15-D4: with the (default-off) watts-anchor opt-in
+                    // effective, the anchor replaces the sample leg of the
+                    // watt-step gate because it also handles lost telemetry.
+                    // The thermal-guard aggregate feeding the anchor's
+                    // yield rail is computed here from the same chip monitors
+                    // the thermal compensator owns; the anchor never fights
+                    // an active guard.
+                    self.power_sample_age_ticks = self.power_sample_age_ticks.saturating_add(1);
+                    self.thermal_guard_active = monitors
+                        .values()
+                        .any(|m| m.thermal_limit_mhz.is_some() || m.thermally_derated);
+                    let power_mode = self.config.target_mode == TuneTarget::Power;
+                    let policy_pending = power_mode
+                        && (self.schedule.enabled
+                            || self.config.night_power.enabled
+                            || self.last_confirmed_power_target_watts.is_some())
+                        && Some(self.policy_power_target_watts()) != self.last_confirmed_power_target_watts;
+                    let watt_step_allowed = policy_pending
+                        || (power_mode && self.watts_anchor_enabled())
+                        || crate::watt_pid_should_step(power_mode, true, self.fresh_power_sample().as_ref());
+                    let selfcal_allows_watt_step = self.selfcal_background_consult();
+                    if selfcal_allows_watt_step && watt_step_allowed {
                         let chain_infos = self.runtime_chain_infos_from_profiles();
                         if !chain_infos.is_empty() {
                             self.apply_target_mode(&chain_infos, freq_cmd_tx).await;
+                            if self.unresolved_runtime_rail.is_some() {
+                                return;
+                            }
                             Self::sync_monitors_from_profiles(&mut monitors, &self.profiles);
                         }
                     }
@@ -6674,22 +7224,25 @@ impl AutoTuner {
                 .wait_for_chain_stats(chain_id, Some(measurement_epoch), stats_rx, shutdown)
                 .await?;
             self.record_telemetry_sample(&snapshot);
-            if snapshot.board_temp_c.is_none() {
-                return Err(crate::AutoTunerError::Config(format!(
-                    "runtime voltage optimization on chain {} requires a fresh board temperature",
-                    chain_id
-                )));
-            }
+            let decision = loop {
+                if snapshot.board_temp_c.is_none() {
+                    return Err(crate::AutoTunerError::Config(format!(
+                        "runtime voltage optimization on chain {} requires a fresh board temperature",
+                        chain_id
+                    )));
+                }
+                let decision = Self::assess_voltage_window(
+                    &snapshot,
+                    chip_count,
+                    self.config.error_threshold_pct,
+                    self.config.measurement_window_s as f64,
+                );
+                if decision != VoltageWindowDecision::LowConfidence
+                    || low_confidence_windows >= VOLTAGE_SEARCH_MAX_LOW_CONFIDENCE_WINDOWS
+                {
+                    break decision;
+                }
 
-            let mut decision = Self::assess_voltage_window(
-                &snapshot,
-                chip_count,
-                self.config.error_threshold_pct,
-                self.config.measurement_window_s as f64,
-            );
-            while decision == VoltageWindowDecision::LowConfidence
-                && low_confidence_windows < VOLTAGE_SEARCH_MAX_LOW_CONFIDENCE_WINDOWS
-            {
                 low_confidence_windows += 1;
                 info!(
                     chain_id,
@@ -6703,14 +7256,12 @@ impl AutoTuner {
                     .wait_for_chain_stats(chain_id, Some(measurement_epoch), stats_rx, shutdown)
                     .await?;
                 self.record_telemetry_sample(&next_snapshot);
-                snapshot.accumulate_from(&next_snapshot);
-                decision = Self::assess_voltage_window(
-                    &snapshot,
-                    chip_count,
-                    self.config.error_threshold_pct,
-                    self.config.measurement_window_s as f64,
-                );
-            }
+                if !snapshot.accumulate_from(&next_snapshot) {
+                    return Err(crate::AutoTunerError::Config(format!(
+                        "chain {chain_id} voltage measurement crossed an ASIC difficulty boundary"
+                    )));
+                }
+            };
 
             if decision == VoltageWindowDecision::RetryCommunicationFault {
                 communication_retries += 1;
@@ -6778,30 +7329,12 @@ impl AutoTuner {
         let result_mv = search.result();
         let duration_s = start.elapsed().as_secs_f64();
 
-        // Set the final optimized voltage and require a controller acknowledgement.
-        Self::guarded_set_voltage(&self.variant_guard,freq_cmd_tx, chain_id, result_mv).await?;
-
-        // Request voltage readback verification from the daemon.
-        // The autotuner has no direct I2C access (HAL crate), so it signals
-        // the daemon to read the actual PIC DAC voltage and verify it matches.
-        if search.readback_requested() {
-            info!(
-                chain_id,
-                target_mv = result_mv,
-                "Voltage search complete — requesting PIC readback verification"
-            );
-            if let Some(actual_mv) =
-                Self::verify_voltage_checked(freq_cmd_tx, chain_id, result_mv).await?
-            {
-                let delta_mv = actual_mv.abs_diff(result_mv);
-                if delta_mv > VOLTAGE_VERIFY_TOLERANCE_MV {
-                    return Err(crate::AutoTunerError::Config(format!(
-                        "voltage verification mismatch on chain {}: target={}mV actual={}mV delta={}mV",
-                        chain_id, result_mv, actual_mv, delta_mv,
-                    )));
-                }
-            }
-        }
+        // The final nonce evidence belongs to the read-back rail, not the
+        // requested DAC value. An unavailable readback cannot certify it.
+        let verified_mv = Self::apply_verified_voltage(
+            &self.variant_guard, freq_cmd_tx, chain_id, result_mv,
+        )
+        .await?;
 
         let confirm_epoch = self
             .begin_measurement_window(
@@ -6818,7 +7351,13 @@ impl AutoTuner {
                 .await?;
             self.record_telemetry_sample(&snapshot);
             match &mut confirm_snapshot {
-                Some(existing) => existing.accumulate_from(&snapshot),
+                Some(existing) => {
+                    if !existing.accumulate_from(&snapshot) {
+                        return Err(crate::AutoTunerError::Config(format!(
+                            "chain {chain_id} voltage verification crossed an ASIC difficulty boundary"
+                        )));
+                    }
+                }
                 None => confirm_snapshot = Some(snapshot),
             }
         }
@@ -6858,7 +7397,7 @@ impl AutoTuner {
         );
 
         Ok(VoltageOptimizationResult {
-            optimal_voltage_mv: result_mv,
+            optimal_voltage_mv: verified_mv,
             stable_voltage_points_mv,
         })
     }
@@ -6917,6 +7456,38 @@ impl AutoTuner {
         )
     }
 
+    fn policy_power_target_watts(&self) -> u32 {
+        let base_target = crate::resolve_power_mode_target_watts(
+            self.config.target_watts,
+            &self.config.night_power,
+            self.power_mode_local_hour(),
+            self.config.immersion_mode,
+        );
+        let scheduled = self.schedule.current_target_watts()
+            .filter(|cap| *cap > 0)
+            .map_or(base_target, |cap| base_target.min(cap));
+        match self.effective_unit_power_limit_w() {
+            Some(unit_cap) if scheduled > 0 => scheduled.min(unit_cap),
+            Some(unit_cap) => unit_cap,
+            None => scheduled,
+        }
+    }
+
+    fn scheduled_power_target_watts(&self, target: u32) -> u32 {
+        let Some(previous) = self.last_confirmed_power_target_watts else {
+            return target;
+        };
+        if !self.schedule.enabled || target <= previous {
+            return target;
+        }
+        let dwell = Duration::from_secs(u64::from(self.schedule.ramp_duration_s));
+        if self.last_confirmed_power_target_at.is_some_and(|last| last.elapsed() < dwell) {
+            previous
+        } else {
+            target.min(previous.saturating_add(self.config.power_step_w))
+        }
+    }
+
     /// Apply the configured target mode (Hashrate/Power/Efficiency) to all tuned chains.
     ///
     /// After characterization and voltage optimization, this adjusts per-chip frequencies
@@ -6924,12 +7495,1093 @@ impl AutoTuner {
     /// - Hashrate: no change (already at max stable with safety margin)
     /// - Power: allocate frequencies within the target_watts budget
     /// - Efficiency: minimize voltage, run at max stable for that voltage
+    /// W4-D4: install the persistent safety-event logger (daemon-side
+    /// wiring). V-actuation failsafes are logged through it; without an
+    /// installed logger the typed event is surfaced via `tracing` only.
+    pub fn set_event_logger(&mut self, logger: crate::EventLogger) {
+        self.event_logger = Some(logger);
+    }
+
+    /// W4-D4: commit a readback-VERIFIED rail to the chain's profile so the
+    /// next power-budget allocation (and the CMOS model's `V²` term) sees
+    /// the rail the hardware is actually on.
+    fn apply_verified_rail_to_profile(&mut self, chain_id: u8, verified_mv: u16) {
+        if let Some(profile) = self.profiles.get_mut(&chain_id) {
+            if profile.optimal_voltage_mv != Some(verified_mv) {
+                profile.optimal_voltage_mv = Some(verified_mv);
+            }
+        }
+    }
+
+    /// Restore and verify the last known rail before resuming frequency-only
+    /// tuning. An unresolved rail fences the tuning session.
+    async fn handle_power_target_voltage_failsafe(
+        &mut self,
+        failsafe: &crate::WattVoltageFailsafe,
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+    ) {
+        warn!(
+            chain_id = failsafe.chain_id,
+            attempted_mv = failsafe.attempted_mv,
+            revert_to_mv = failsafe.revert_to_mv,
+            reason = failsafe.reason,
+            "Power-target voltage actuation disabled for the session"
+        );
+        let mut stranded_rail: Option<(u8, u16)> = None;
+        if let Some(revert_mv) = failsafe.revert_to_mv {
+            match Self::apply_verified_voltage(
+                &self.variant_guard, freq_cmd_tx, failsafe.chain_id, revert_mv,
+            ).await {
+                Ok(actual_mv) => {
+                    if self.profiles.get(&failsafe.chain_id).is_some_and(|profile| {
+                        profile.optimal_voltage_mv.unwrap_or(profile.voltage_mv) != actual_mv
+                    }) {
+                        self.apply_verified_rail_to_profile(failsafe.chain_id, actual_mv);
+                    }
+                }
+                Err(error) => {
+                    warn!(chain_id = failsafe.chain_id, revert_mv, %error,
+                        "Voltage restore could not be verified; operator rail verification required");
+                    stranded_rail = Some((failsafe.chain_id, failsafe.attempted_mv));
+                }
+            }
+        }
+        if let Some(logger) = &self.event_logger {
+            logger.log(failsafe.safety_event.clone());
+        }
+        self.record_power_target_voltage_failsafe(stranded_rail);
+    }
+
+    /// D4-F2 (C3 fold): the terminal runtime-status line for a V-actuation
+    /// failsafe — distinct (chain- and millivolt-naming) when the rail is
+    /// stranded at an unverified commanded value, plain otherwise.
+    fn power_target_voltage_failsafe_status(stranded: Option<(u8, u16)>) -> String {
+        match stranded {
+            Some((chain_id, stranded_mv)) => format!(
+                "STRANDED RAIL: chain {chain_id} actual voltage unknown after a {stranded_mv} mV request; \
+                 autotuning stopped and operator rail verification required"
+            ),
+            None => "Power-target V actuation disabled (failsafe) — frequency-only".to_string(),
+        }
+    }
+
+    fn record_power_target_voltage_failsafe(&mut self, stranded: Option<(u8, u16)>) {
+        if let Some((chain_id, _)) = stranded {
+            self.unresolved_runtime_rail = stranded;
+            self.failed_chain_ids.insert(chain_id);
+            self.profiles.remove(&chain_id);
+            self.live_avg_frequency_mhz = None;
+            self.state = TunerState::Failed;
+        }
+        self.publish_runtime_status(&Self::power_target_voltage_failsafe_status(stranded), None);
+    }
+
+    /// W6d-F2: one self-calibration supervisor session at the
+    /// first-boot-gate exit (E2 §1.1 wiring point). Default-off — with
+    /// `selfcal_enabled=false` (and no `DCENT_SELFCAL_ENABLED` env) this
+    /// returns immediately and the post-gate path is byte-identical to
+    /// the pre-W6d-F2 tuner (pinned by test).
+    ///
+    /// Warm start: a matching fingerprint + cooling medium on a
+    /// commissioned store feeds `power_model_for_chip` (derate lift,
+    /// measured tiers only) and no session runs. Cold start: the bounded
+    /// supervisor FSM (S0..S5) runs to commission/refusal, then the
+    /// normal TABS lifecycle proceeds — a refusal NEVER blocks it (E2
+    /// §3.3; only the safe-stock point is held during the session).
+    async fn run_selfcal_supervisor(
+        &mut self,
+        chain_infos: &[crate::ChainTuneInfo],
+        stats_rx: &mut mpsc::Receiver<ChipStatsSnapshot>,
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+        shutdown: &CancellationToken,
+    ) {
+        if !crate::selfcal::selfcal_enabled_effective(
+            self.config.selfcal_enabled,
+            dcentrald_common::lab_env::var(crate::config::SELFCAL_ENABLED_ENV)
+                .ok()
+                .as_deref(),
+        ) {
+            return; // Default-off: byte-identical path.
+        }
+        info!(
+            profile_path = %self.config.profile_path,
+            "W6d-F2: self-calibration enabled — loading the per-UNIT store"
+        );
+
+        let fingerprint = Self::selfcal_fingerprint_from_chain_infos(chain_infos);
+        // The EFFECTIVE runtime cooling medium: the `CoolingMediumChanged`
+        // override first, then the guard-resolved BoardDesc medium
+        // (undeclared keeps the forced-air conservative default — the same
+        // source the guard uses).  / R1 §2.4: selfcal must key on
+        // the runtime medium, never a stale static facet.
+        let medium = self.effective_cooling_medium();
+        let store_path = self.selfcal_store_path();
+
+        match crate::selfcal::UnitCalibrationStore::load_warm_start_eligible(
+            &store_path,
+            &fingerprint,
+            medium,
+        ) {
+            Ok(crate::selfcal::WarmStartDecision::WarmStart(store)) => {
+                info!(
+                    generation = store.generation,
+                    tier = %store.power.tier,
+                    "W6d-F2: warm start — commissioned per-UNIT calibration applies (derate lifts for measured tiers)"
+                );
+                self.selfcal_store = Some(store);
+                self.publish_runtime_status(
+                    "Self-calibration: warm start from the commissioned unit store",
+                    None,
+                );
+                return;
+            }
+            Ok(crate::selfcal::WarmStartDecision::ColdStart { reason }) => {
+                info!(reason, "W6d-F2: cold self-cal session scheduled");
+                // Board-swap / medium-change evidence path, or no store.
+                // Load (or default) the store for refusal bookkeeping.
+                let store = crate::selfcal::UnitCalibrationStore::load(&store_path)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| crate::selfcal::UnitCalibrationStore {
+                        hardware_fingerprint: fingerprint.clone(),
+                        cooling_medium: crate::selfcal::cooling_medium_label(medium)
+                            .to_string(),
+                        ..crate::selfcal::UnitCalibrationStore::default()
+                    });
+                // Auto-retry once on next boot, then operator-command-only
+                // (E2 §3.3).
+                if store.consecutive_refusals() >= 2 {
+                    warn!(
+                        refusals = store.refusals.len(),
+                        "W6d-F2: self-calibration exhausted its single automatic retry — operator command required"
+                    );
+                    self.selfcal_store = Some(store);
+                    self.publish_runtime_status(
+                        "Self-calibration: retries exhausted — operator command required",
+                        None,
+                    );
+                    return;
+                }
+                self.selfcal_store = Some(store);
+            }
+            Err(e) => {
+                warn!(error = %e, "W6d-F2: selfcal store unreadable — cold session with a fresh store");
+                self.selfcal_store = Some(crate::selfcal::UnitCalibrationStore {
+                    hardware_fingerprint: fingerprint.clone(),
+                    cooling_medium: crate::selfcal::cooling_medium_label(medium).to_string(),
+                    ..crate::selfcal::UnitCalibrationStore::default()
+                });
+            }
+        }
+
+        // C1-F4 tier resolution: V-capable profile (S9/PIC16 today) is
+        // `full`; everything else `measured_freq_only`; a probe of the
+        // live feed downgrades to `estimate_refused` when NO measured
+        // authority exists (estimate feeds are never calibration inputs).
+        let tier = if self.capabilities.power_target_voltage_actuation_supported {
+            crate::selfcal::SelfCalTier::Full
+        } else {
+            crate::selfcal::SelfCalTier::MeasuredFreqOnly
+        };
+        let entry_rails_mv: Vec<(u8, u16)> = chain_infos
+            .iter()
+            .map(|info| (info.chain_id, info.voltage_mv))
+            .collect();
+        let guard_band = self
+            .variant_guard
+            .envelope()
+            .ok()
+            .and_then(|env| env.chain_volt_mv);
+        let init = crate::selfcal::SessionInit {
+            fingerprint: fingerprint.clone(),
+            medium,
+            tier,
+            prior_c_eff: PowerModel::new_for_chip(self.chip_id).c_eff(),
+            static_watts: self.current_power_scale() * 30.0,
+            stock_nominal_mhz: self.nominal_mhz,
+            guard_freq_max_mhz: self
+                .variant_guard
+                .envelope()
+                .map(|env| env.freq_max_mhz)
+                .unwrap_or(self.nominal_mhz),
+            guard_chain_volt_mv: guard_band,
+            entry_rails_mv: entry_rails_mv.clone(),
+            freq_probe_step_mhz: self.config.backoff_step_mhz.max(10),
+            started_at_unix_s: now_unix_s(),
+            is_recal: false,
+            recal_cause: None,
+            sensor_tau_s: crate::selfcal::SELFCAL_SENSOR_TAU_DEFAULT_S,
+        };
+
+        info!(
+            tier = init.tier.as_str(),
+            f_class_mhz = init.f_class_mhz(),
+            "W6d-F2: self-calibration session starting (bounded, widen-only-downward-in-risk)"
+        );
+
+        // The supervisor tick loop (5 s, mirroring the gate park cadence).
+        // S4 probe intents execute through the W4-D4 path: guard FIRST,
+        // guarded SET -> readback VERIFY, one domain per tick.
+        let mut tick_interval =
+            tokio::time::interval(std::time::Duration::from_secs(5));
+        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let session_start = std::time::Instant::now();
+        let mut session = crate::selfcal::Session::new(
+            init,
+            crate::selfcal::SelfCalBounds::from_config(&self.config),
+        );
+        let mut pending_outcome: Option<crate::selfcal::ProbeOutcome> = None;
+        // Live plant point the FSM samples reflect: the dispatcher's live
+        // frequency (probe targets move it) and the VERIFIED rails (V
+        // descents move them). Entry values are the safe-stock truth.
+        let mut live_freq_mhz: u16 = self.nominal_mhz;
+        let mut live_rails_mv: std::collections::HashMap<u8, u16> = chain_infos
+            .iter()
+            .map(|info| (info.chain_id, info.voltage_mv))
+            .collect();
+
+        loop {
+            // A probe executed since the last tick IS a commanded step —
+            // the STUCK/LAG detectors and the thermal step-window
+            // collector key off this signal (E2 §2.4/§2.2).
+            let probe_since_last_tick = pending_outcome.is_some();
+            // Drain stats non-blockingly so the dispatcher never
+            // backpressures during the session (the pre-C3a monitor loop
+            // is not running yet).
+            let mut psu_watts: Option<f64> = None;
+            let mut board_temp: Option<f64> = None;
+            while let Ok(snapshot) = stats_rx.try_recv() {
+                if let Some(w) = snapshot.psu_power_w {
+                    psu_watts = Some(w);
+                }
+                if snapshot.board_temp_c.is_some() {
+                    board_temp = snapshot.board_temp_c.map(f64::from);
+                }
+            }
+
+            let sample = psu_watts.map(crate::pmbus_power_sample);
+            let chain_points: Vec<crate::selfcal::ChainOperatingPoint> = chain_infos
+                .iter()
+                .map(|info| crate::selfcal::ChainOperatingPoint {
+                    chain_id: info.chain_id,
+                    chip_count: info.chip_count as u16,
+                    voltage_v: live_rails_mv
+                        .get(&info.chain_id)
+                        .copied()
+                        .unwrap_or(info.voltage_mv) as f64
+                        / 1000.0,
+                    mean_freq_mhz: live_freq_mhz as f64,
+                })
+                .collect();
+            let epoch = self.selfcal_command_epoch;
+            let gate_open = self
+                .first_boot_gate_rx
+                .as_ref()
+                .map(|rx| rx.borrow().park_reason().is_none())
+                .unwrap_or(true);
+            let tick = crate::selfcal::SelfCalTick {
+                now_unix_s: now_unix_s(),
+                session_elapsed_s: session_start.elapsed().as_secs(),
+                gate_open,
+                sample,
+                // Second measured feed: none exposed on this wiring path
+                // today (psu_power_w is the only measured sample in the
+                // stats stream) — the dual-feed disagreement detector
+                // (E2 §2.4) activates when the daemon surface grows one.
+                sample_alt: None,
+                chain_points: &chain_points,
+                board_temp_c: board_temp,
+                fan_pwm_pct: None,
+                acceptance_pct: None,
+                command_epoch: epoch,
+                commanded_step: probe_since_last_tick,
+                step_up_gate_pass: self
+                    .step_up_gate_rx
+                    .as_ref()
+                    .map(|rx| rx.borrow().passes())
+                    .unwrap_or(true),
+                identity_stable: true, // Fingerprint checked at load; surprises resurface next boot.
+            };
+
+            let action = session.tick(&tick, pending_outcome.take());
+            pending_outcome = None;
+            let terminal = matches!(
+                action,
+                crate::selfcal::SelfCalAction::Refused(_)
+                    | crate::selfcal::SelfCalAction::Commissioned(_)
+            );
+
+            // Track the live plant point across the probe being executed
+            // this tick (dispatch intent first; guard refusal or a
+            // readback lie restores the entry point — no write happened /
+            // the wiring reverted the rail).
+            let mut revert_point: Option<(u16, Option<(u8, u16)>)> = None;
+            if let crate::selfcal::SelfCalAction::WidenProbe(probe) = &action {
+                match probe {
+                    crate::selfcal::WidenProbe::FreqPoint { target_mhz, .. } => {
+                        revert_point = Some((live_freq_mhz, None));
+                        live_freq_mhz = *target_mhz;
+                    }
+                    crate::selfcal::WidenProbe::VoltDescent {
+                        chain_id,
+                        target_mv,
+                    } => {
+                        revert_point = Some((
+                            live_freq_mhz,
+                            Some((
+                                *chain_id,
+                                live_rails_mv.get(chain_id).copied().unwrap_or(*target_mv),
+                            )),
+                        ));
+                        live_rails_mv.insert(*chain_id, *target_mv);
+                    }
+                }
+            }
+
+            match self
+                .execute_selfcal_action(
+                    &action,
+                    &mut session,
+                    chain_infos,
+                    freq_cmd_tx,
+                    &mut pending_outcome,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    warn!(error = %e, "W6d-F2: self-cal probe execution error — treating as a dispatch failure");
+                    pending_outcome = Some(crate::selfcal::ProbeOutcome::DispatchFailed);
+                }
+            }
+
+            if matches!(
+                pending_outcome,
+                Some(crate::selfcal::ProbeOutcome::GuardRefused)
+                    | Some(crate::selfcal::ProbeOutcome::ReadbackLie)
+            ) {
+                if let Some((prev_freq, prev_rail)) = revert_point {
+                    live_freq_mhz = prev_freq;
+                    if let Some((chain_id, prev_mv)) = prev_rail {
+                        live_rails_mv.insert(chain_id, prev_mv);
+                    }
+                }
+            }
+
+            if terminal {
+                break;
+            }
+
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!("Auto-tuner stopping during the self-calibration session (safe-stock holds)");
+                    self.selfcal = Some(session);
+                    return;
+                }
+                _ = tick_interval.tick() => {}
+            }
+        }
+
+        self.selfcal = Some(session);
+        self.publish_runtime_status("Self-calibration session finished", None);
+    }
+
+    /// W6d-F2: execute one supervisor action (persist, event, probe
+    /// execution through the W4-D4 path, safe-stock revert).
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_selfcal_action(
+        &mut self,
+        action: &crate::selfcal::SelfCalAction,
+        session: &mut crate::selfcal::Session,
+        chain_infos: &[crate::ChainTuneInfo],
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+        pending_outcome: &mut Option<crate::selfcal::ProbeOutcome>,
+    ) -> crate::Result<()> {
+        match action {
+            crate::selfcal::SelfCalAction::None
+            | crate::selfcal::SelfCalAction::Park(_)
+            | crate::selfcal::SelfCalAction::ObserveProgress { .. }
+            | crate::selfcal::SelfCalAction::HoldoutProgress { .. } => Ok(()),
+            crate::selfcal::SelfCalAction::WidenProbe(probe) => {
+                let outcome = self.execute_selfcal_probe(probe, chain_infos, freq_cmd_tx).await?;
+                *pending_outcome = Some(outcome);
+                Ok(())
+            }
+            crate::selfcal::SelfCalAction::Commissioned(commission) => {
+                self.persist_selfcal_commission(commission, session);
+                Ok(())
+            }
+            crate::selfcal::SelfCalAction::ProvisionalBreach { residual_pct } => {
+                warn!(
+                    residual_pct,
+                    "W6d-F2: provisional residual breach — dropping the calibrated c_eff from allocation (family derate returns) and scheduling recal"
+                );
+                let store_path = self.selfcal_store_path();
+                if let Some(store) = self.selfcal_store.as_mut() {
+                    store.state = crate::selfcal::StoreState::Refused;
+                    let _ = store.save_atomic(store_path);
+                }
+                if let Some(logger) = self.event_logger.as_ref() {
+                    logger.log(crate::SafetyEventType::SelfCalRecalTriggered {
+                        cause: crate::selfcal::RecalCause::CEffResidualBreach.as_str()
+                            .to_string(),
+                    });
+                }
+                Ok(())
+            }
+            crate::selfcal::SelfCalAction::Refused(reason) => {
+                warn!(reason = reason.as_str(), "W6d-F2: self-calibration refused — board at safe-stock; frequency-only TABS lifecycle continues");
+                if session.needs_revert() {
+                    // Restore the variant safe-stock point on every chain
+                    // (frequencies to nominal, rails to the entry
+                    // verified rails) through the guarded paths.
+                    for info in chain_infos {
+                        if let Err(e) = self
+                            .variant_guard
+                            .check_freq_step(
+                                info.chain_id,
+                                self.nominal_mhz,
+                                crate::tune_guard::FreqStepKind::NominalRestore,
+                            )
+                        {
+                            warn!(error = %e, "W6d-F2: safe-stock frequency restore refused by guard");
+                        } else if let Err(e) = Self::set_chain_freq_checked(
+                            freq_cmd_tx,
+                            info.chain_id,
+                            self.nominal_mhz,
+                        )
+                        .await
+                        {
+                            warn!(error = %e, "W6d-F2: safe-stock frequency restore dispatch failed");
+                        }
+                        let _ = Self::guarded_set_voltage(
+                            &self.variant_guard,
+                            freq_cmd_tx,
+                            info.chain_id,
+                            info.voltage_mv,
+                        )
+                        .await;
+                    }
+                }
+                let store_path = self.selfcal_store_path();
+                if let Some(store) = self.selfcal_store.as_mut() {
+                    store.record_refusal(now_unix_s(), *reason);
+                    let _ = store.save_atomic(store_path);
+                }
+                if let Some(logger) = self.event_logger.as_ref() {
+                    // Feed-caused refusals additionally carry the typed
+                    // suspect-feed event (E2 §2.4 adversarial set).
+                    if matches!(
+                        reason,
+                        crate::selfcal::RefusalReason::FeedStuck
+                            | crate::selfcal::RefusalReason::FeedLag
+                            | crate::selfcal::RefusalReason::FeedLie
+                            | crate::selfcal::RefusalReason::NoAuthoritativeFeed
+                    ) {
+                        logger.log(crate::SafetyEventType::SelfCalFeedSuspect {
+                            verdict: session.feed_verdict().as_str().to_string(),
+                        });
+                    }
+                    logger.log(crate::SafetyEventType::SelfCalRefused {
+                        reason: reason.as_str().to_string(),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// W6d-F2: execute one S4 probe through the W4-D4 actuation substrate
+    /// verbatim: guard FIRST (refusal = normal terminal stop), guarded
+    /// SET -> readback VERIFY for rails, one domain per tick.
+    async fn execute_selfcal_probe(
+        &mut self,
+        probe: &crate::selfcal::WidenProbe,
+        chain_infos: &[crate::ChainTuneInfo],
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+    ) -> crate::Result<crate::selfcal::ProbeOutcome> {
+        match probe {
+            crate::selfcal::WidenProbe::FreqPoint {
+                chain_id,
+                target_mhz,
+            } => {
+                if let Err(refusal) = self.variant_guard.check_freq_step(
+                    *chain_id,
+                    *target_mhz,
+                    crate::tune_guard::FreqStepKind::TuneStep,
+                ) {
+                    info!(%refusal, "W6d-F2: F probe refused by the variant guard (terminal stop for that point)");
+                    return Ok(crate::selfcal::ProbeOutcome::GuardRefused);
+                }
+                match Self::set_chain_freq_checked(freq_cmd_tx, *chain_id, *target_mhz).await {
+                    Ok(()) => Ok(crate::selfcal::ProbeOutcome::FreqApplied {
+                        at_mhz: *target_mhz,
+                    }),
+                    Err(_) => Ok(crate::selfcal::ProbeOutcome::DispatchFailed),
+                }
+            }
+            crate::selfcal::WidenProbe::VoltDescent {
+                chain_id,
+                target_mv,
+            } => {
+                if let Err(refusal) =
+                    self.variant_guard
+                        .check_voltage_step(*chain_id, *target_mv)
+                {
+                    info!(%refusal, "W6d-F2: V descent refused by the variant guard (envelope floor stop)");
+                    return Ok(crate::selfcal::ProbeOutcome::GuardRefused);
+                }
+                let _ = chain_infos; // rails validated by the guard band
+                Self::guarded_set_voltage(&self.variant_guard, freq_cmd_tx, *chain_id, *target_mv)
+                    .await?;
+                match Self::verify_voltage_checked(freq_cmd_tx, *chain_id, *target_mv).await {
+                    // The reading is independently re-checked against the
+                    // commanded rail (W4-D4 tolerance: 50 mV).
+                    Ok(Some(measured_mv))
+                        if (measured_mv as i32 - *target_mv as i32).unsigned_abs()
+                            <= crate::power_pid::WATT_V_READBACK_TOLERANCE_MV.unsigned_abs() =>
+                    {
+                        Ok(crate::selfcal::ProbeOutcome::VoltVerified { at_mv: *target_mv })
+                    }
+                    Ok(_) | Err(_) => {
+                        // Readback LIE — the W4-D4 failsafe class. Revert
+                        // the rail to the last verified (entry) value now;
+                        // the session aborts on the next tick.
+                        warn!(
+                            chain_id,
+                            target_mv,
+                            "W6d-F2: V-descent readback verification failed — guarded revert + session abort (W4-D4 failsafe class)"
+                        );
+                        if let Some((_, entry_mv)) = chain_infos
+                            .iter()
+                            .find(|info| info.chain_id == *chain_id)
+                            .map(|info| (info.chain_id, info.voltage_mv))
+                        {
+                            let _ = Self::guarded_set_voltage(
+                                &self.variant_guard,
+                                freq_cmd_tx,
+                                *chain_id,
+                                entry_mv,
+                            )
+                            .await;
+                        }
+                        if let Some(logger) = self.event_logger.as_ref() {
+                            logger.log(crate::SafetyEventType::PowerTargetVoltageDisabled {
+                                chain_id: *chain_id,
+                                attempted_mv: *target_mv,
+                                last_verified_mv: chain_infos
+                                    .iter()
+                                    .find(|info| info.chain_id == *chain_id)
+                                    .map(|info| info.voltage_mv),
+                                measured_mv: None,
+                                reason: "selfcal S4 V-descent readback verification failed"
+                                    .to_string(),
+                            });
+                        }
+                        Ok(crate::selfcal::ProbeOutcome::ReadbackLie)
+                    }
+                }
+            }
+        }
+    }
+
+    /// W6d-F2: persist a commissioning payload as the next store
+    /// generation (durable_json discipline) + typed event.
+    fn persist_selfcal_commission(
+        &mut self,
+        commission: &crate::selfcal::Commission,
+        _session: &crate::selfcal::Session,
+    ) {
+        let store_path = self.selfcal_store_path();
+        let Some(store) = self.selfcal_store.as_mut() else {
+            return;
+        };
+        store.next_generation();
+        store.state = if commission.tier == crate::selfcal::SelfCalTier::EstimateRefused {
+            crate::selfcal::StoreState::Commissioned
+        } else {
+            crate::selfcal::StoreState::Provisional
+        };
+        store.commissioned_at_unix_s = Some(commission.commissioned_at_unix_s);
+        store.power = crate::selfcal::PowerBlock {
+            tier: commission.tier.as_str().to_string(),
+            per_chain: self
+                .target_chain_ids
+                .iter()
+                .map(|&chain_id| crate::selfcal::ChainPowerRow {
+                    chain_id,
+                    c_eff: commission.c_eff,
+                    prior_ratio: commission.prior_ratio,
+                    r_squared: commission.r_squared,
+                    n_samples: commission.n_samples,
+                    n_freq_points: commission.n_freq_points,
+                    n_volt_points: commission.n_volt_points,
+                    single_rail: commission.single_rail,
+                })
+                .collect(),
+            authority: crate::selfcal::AuthorityBlock {
+                kind: "pmbus".to_string(),
+                source: "psu_power_w".to_string(),
+                verdict: commission.feed_verdict.as_str().to_string(),
+                divergence_pct: commission.divergence_pct,
+            },
+        };
+        if let Some(thermal) = commission.thermal.as_ref() {
+            store.thermal = crate::selfcal::ThermalBlock::from_fit(thermal);
+        }
+        store.provisional = crate::selfcal::ProvisionalBlock {
+            until_unix_s: commission.provisional_until_unix_s,
+            residual_ema: 0.0,
+            breaches: 0,
+        };
+        if let Err(e) = store.save_atomic(store_path) {
+            warn!(error = %e, "W6d-F2: selfcal store persistence FAILED — commission holds in memory only this boot");
+        }
+        info!(
+            generation = commission.generation,
+            tier = commission.tier.as_str(),
+            divergence_pct = format_args!("{:.1}", commission.divergence_pct),
+            "W6d-F2: self-calibration COMMISSIONED (store persisted; TABS lifecycle proceeds warm)"
+        );
+        if let Some(logger) = self.event_logger.as_ref() {
+            logger.log(crate::SafetyEventType::SelfCalCommissioned {
+                generation: commission.generation,
+                tier: commission.tier.as_str().to_string(),
+                c_eff: commission.c_eff,
+                divergence_pct: commission.divergence_pct,
+            });
+        }
+    }
+
+    /// W6d-F2: `<profile_path>/selfcal.json` (default
+    /// `/data/dcent/selfcal.json`).
+    fn selfcal_store_path(&self) -> std::path::PathBuf {
+        crate::selfcal::UnitCalibrationStore::path(std::path::Path::new(
+            &self.config.profile_path,
+        ))
+    }
+
+    /// W6d-F2: build the hardware fingerprint for the self-cal store from
+    /// the run's chain infos (the same datum set
+    /// `AutotunerHardwareFingerprint` carries for resume state).
+    fn selfcal_fingerprint_from_chain_infos(
+        chain_infos: &[crate::ChainTuneInfo],
+    ) -> crate::state_persistence::AutotunerHardwareFingerprint {
+        crate::state_persistence::AutotunerHardwareFingerprint {
+            platform: None,
+            chains: chain_infos
+                .iter()
+                .map(|info| {
+                    crate::state_persistence::ChainHardwareFingerprint {
+                        chain_id: info.chain_id,
+                        chip_id: info.chip_id,
+                        chip_count: info.chip_count,
+                        eeprom_serial: info.hardware_identity.eeprom_serial.clone(),
+                        eeprom_fingerprint: info.hardware_identity.eeprom_fingerprint.clone(),
+                        dspic_fw_byte: info.hardware_identity.dspic_fw_byte,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// W6d-F2: one background-loop consult for a retained self-cal
+    /// session (provisional residual watch; S4-completion idempotence).
+    /// Returns `false` when the session owns the tick (the watt-loop step
+    /// is skipped).
+    fn selfcal_background_consult(&mut self) -> bool {
+        let sample = self.fresh_power_sample();
+        let Some(session) = self.selfcal.as_mut() else {
+            return true;
+        };
+        if session.session_active() {
+            // The supervisor loop finished; an active session here means
+            // shutdown raced — the board is at safe-stock, do not step.
+            return false;
+        }
+        let points: Vec<crate::selfcal::ChainOperatingPoint> = self
+            .profiles
+            .iter()
+            .map(|(chain_id, profile)| {
+                let rail_mv = profile.optimal_voltage_mv.unwrap_or(profile.voltage_mv);
+                crate::selfcal::ChainOperatingPoint {
+                    chain_id: *chain_id,
+                    chip_count: profile.chip_count as u16,
+                    voltage_v: rail_mv as f64 / 1000.0,
+                    mean_freq_mhz: profile.stats.avg_freq_mhz,
+                }
+            })
+            .collect();
+        if points.is_empty() {
+            return true;
+        }
+        let epoch = self.selfcal_command_epoch;
+        let tick = crate::selfcal::SelfCalTick {
+            now_unix_s: now_unix_s(),
+            session_elapsed_s: 0, // Post-commission watch ticks are event-based, not clock-based.
+            gate_open: true,
+            sample,
+            sample_alt: None,
+            chain_points: &points,
+            board_temp_c: None,
+            fan_pwm_pct: None,
+            acceptance_pct: None,
+            command_epoch: epoch,
+            commanded_step: false,
+            step_up_gate_pass: true,
+            identity_stable: true,
+        };
+        let action = session.tick(&tick, None);
+        if matches!(
+            action,
+            crate::selfcal::SelfCalAction::ProvisionalBreach { .. }
+        ) {
+            warn!(
+                "W6d-F2: provisional residual breach (background) — dropping calibrated c_eff from allocation; family derate returns; recal scheduled"
+            );
+            let store_path = self.selfcal_store_path();
+            if let Some(store) = self.selfcal_store.as_mut() {
+                store.state = crate::selfcal::StoreState::Refused;
+                store.provisional.breaches += 1;
+                let _ = store.save_atomic(store_path);
+            }
+            if let Some(logger) = self.event_logger.as_ref() {
+                logger.log(crate::SafetyEventType::SelfCalRecalTriggered {
+                    cause: crate::selfcal::RecalCause::CEffResidualBreach.as_str().to_string(),
+                });
+            }
+        }
+        true
+    }
+
+    /// W6d-F2: structured self-cal status for the runtime surface (live
+    /// session first, then the warm-start store, else `None`).
+    fn selfcal_status_snapshot(&self) -> Option<crate::selfcal::SelfCalStatus> {
+        if let Some(session) = self.selfcal.as_ref() {
+            return Some(session.status());
+        }
+        self.selfcal_store.as_ref().map(|store| {
+            crate::selfcal::SelfCalStatus {
+                state: match store.state {
+                    crate::selfcal::StoreState::Commissioned => "commissioned".to_string(),
+                    crate::selfcal::StoreState::Provisional => "provisional".to_string(),
+                    crate::selfcal::StoreState::Refused => "refused".to_string(),
+                },
+                tier: store.power.tier.clone(),
+                feed_verdict: Some(store.power.authority.verdict.clone()),
+                samples_admitted: 0,
+                samples_needed: 0,
+                holdout_samples: 0,
+                elapsed_s: 0,
+                refusal_reason: store
+                    .refusals
+                    .last()
+                    .map(|r| r.reason.clone()),
+                generation: Some(store.generation),
+                commissioned_c_eff: store.commissioned_c_eff(),
+                prior_ratio: store
+                    .power
+                    .per_chain
+                    .first()
+                    .map(|row| row.prior_ratio),
+                divergence_pct: Some(store.power.authority.divergence_pct),
+                provisional: store.state == crate::selfcal::StoreState::Provisional,
+            }
+        })
+    }
+
+    /// W4-D4: one V-axis coordination tick inside `apply_target_mode`
+    /// (Power branch). Returns `true` when the frequency allocation may
+    /// proceed this tick; `false` when a rail move, its readback
+    /// verification, or a failsafe revert owned the tick (never
+    /// simultaneous V and F moves).
+    ///
+    /// Gates, in order: static config opt-in + platform capability
+    /// ([`crate::power_target_voltage_actuation_effective`], C1-F4), the
+    /// variant guard's declared chain-rail band (rail window source,
+    /// fail-closed), a MEASURED (PMBus/ADC) live power sample, the watt
+    /// loop's divergence watchdog, then the coordinator's single-writer /
+    /// settle alternation. Every executed move runs guard → guarded
+    /// SET_VOLTAGE → readback VERIFY before the next move is possible.
+    async fn coordinate_power_target_voltage(
+        &mut self,
+        chain_chip_ranges: &[(u8, u16, usize, usize)],
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+    ) -> bool {
+        // Static gate: opt-in + capability. Refused ⇒ frequency-only,
+        // byte-identical to the pre-W4-D4 loop.
+        let status = crate::power_target_voltage_actuation_effective(
+            self.config.power_target_voltage_actuation,
+            dcentrald_common::lab_env::var(crate::config::POWER_TARGET_VOLTAGE_ACTUATION_ENV)
+                .ok()
+                .as_deref(),
+            &self.capabilities,
+        );
+        if !status.is_enabled() {
+            if self.watt_voltage.take().is_some() {
+                warn!(
+                    "W4-D4: power-target V actuation no longer admitted mid-session — dropping the coordinator; rails stay at their last verified values (frequency-only)"
+                );
+            }
+            return true;
+        }
+
+        // D4-F1 (C3 fold, 2026-10-06): runtime mirror of validate()'s
+        // single-writer refusals. `validate()` only sees the TOML flag, but a
+        // LAB build can opt in via `DCENT_POWER_TARGET_VOLTAGE_ACTUATION=1`
+        // (re-read EVERY tick; compiled out of signed capsules) on a config
+        // that ALSO carries `voltage_optimization` / `dvfs_enabled` — and the
+        // coordinator constructs lazily at the FIRST Power tick, AFTER Phase
+        // 3's standalone search would already have driven V. Refuse here
+        // (frequency-only; coordinator never constructed / dropped) so no
+        // enable source can ever produce two V writers in one session.
+        if self.config.voltage_optimization || self.config.dvfs_enabled {
+            if self.watt_voltage.take().is_some() {
+                warn!(
+                    "D4-F1: power-target V actuation dropped mid-session — config also enables voltage_optimization/dvfs; two V writers are refused at runtime exactly as validate() refuses them at load"
+                );
+            } else {
+                warn!(
+                    "D4-F1: power-target V actuation refused — config also enables voltage_optimization/dvfs; two V writers are refused at runtime exactly as validate() refuses them at load (frequency-only)"
+                );
+            }
+            return true;
+        }
+
+        // Lazy construction with the guard-declared rail window. No declared
+        // chain-rail band ⇒ refuse actuation entirely (never tune blind).
+        // W6d-F2 (E2 §3.1.3): a live self-cal session is the sole V writer —
+        // while one is active the power-loop coordinator refuses early
+        // (frequency-only), the session-level mirror of D4-F1.
+        if self
+            .selfcal
+            .as_ref()
+            .is_some_and(|session| session.session_active())
+        {
+            if self.watt_voltage.take().is_some() {
+                warn!(
+                    "W6d-F2: power-target V actuation dropped — a self-cal session is active and owns V (single-writer, frequency-only)"
+                );
+            }
+            return true;
+        }
+        if self.watt_voltage.is_none() {
+            let Some((env_lo, env_hi)) = self
+                .variant_guard
+                .envelope()
+                .ok()
+                .and_then(|env| env.chain_volt_mv)
+            else {
+                warn!(
+                    "W4-D4: variant guard declares no chain-rail band — power-target V actuation refused (frequency-only)"
+                );
+                return true;
+            };
+            let rails: Vec<(u8, u16)> = chain_chip_ranges
+                .iter()
+                .map(|&(chain_id, voltage_mv, _, _)| (chain_id, voltage_mv))
+                .collect();
+            if rails.is_empty() {
+                return true;
+            }
+            info!(
+                rail_min_mv = env_lo.max(self.config.min_voltage_mv),
+                rail_max_mv = env_hi,
+                step_mv = self.config.power_target_voltage_step_mv,
+                chains = rails.len(),
+                "W4-D4: power-target V actuation enabled (bounded, readback-verified, single-writer)"
+            );
+            self.watt_voltage = Some(crate::WattVoltageActuator::new(
+                crate::WattVoltageActuationLimits {
+                    step_mv: self.config.power_target_voltage_step_mv,
+                    rail_min_mv: env_lo.max(self.config.min_voltage_mv),
+                    rail_max_mv: env_hi,
+                },
+                &rails,
+            ));
+        }
+
+        // Per-tick dynamic gates: a MEASURED sample (PMBus/ADC — stricter
+        // than `is_control_authoritative`, C1-F4) and the divergence
+        // watchdog (tripped ⇒ permanent frequency-only).
+        let measured_sample = self.fresh_power_sample().is_some_and(|sample| sample.kind.is_measured());
+        let diverged = self
+            .watt_target
+            .as_ref()
+            .and_then(|w| w.watchdog())
+            .map(|wd| wd.tripped())
+            .unwrap_or(false);
+        let Some(decision) = self
+            .watt_voltage
+            .as_mut()
+            .map(|actuator| actuator.decide(measured_sample, diverged))
+        else {
+            return true;
+        };
+
+        match decision {
+            crate::WattVoltageDecision::FrequencyTick => true,
+
+            crate::WattVoltageDecision::Failsafe(failsafe) => {
+                self.handle_power_target_voltage_failsafe(&failsafe, freq_cmd_tx).await;
+                false
+            }
+
+            crate::WattVoltageDecision::VerifyReadback {
+                chain_id,
+                target_mv,
+            } => {
+                // A move is in flight from a previous tick (readback LAG) —
+                // re-verify now. The rail owns the tick either way.
+                let failsafe =
+                    match Self::verify_voltage_checked(freq_cmd_tx, chain_id, target_mv).await {
+                        Ok(readback) => self
+                            .watt_voltage
+                            .as_mut()
+                            .and_then(|actuator| actuator.on_readback(chain_id, readback)),
+                        Err(_) => {
+                            // `verify_voltage_checked` already exhausted its
+                            // transient-retry budget: a persistent error is a
+                            // NON-confirmation of the commanded rail —
+                            // lie-class, not lag.
+                            self.watt_voltage
+                                .as_mut()
+                                .and_then(|actuator| actuator.on_readback_error(chain_id))
+                        }
+                    };
+                match failsafe {
+                    Some(failsafe) => {
+                        self.handle_power_target_voltage_failsafe(&failsafe, freq_cmd_tx).await;
+                    }
+                    None => {
+                        if let Some(verified_mv) = self
+                            .watt_voltage
+                            .as_ref()
+                            .and_then(|actuator| actuator.verified_rail_mv(chain_id))
+                        {
+                            self.apply_verified_rail_to_profile(chain_id, verified_mv);
+                        }
+                    }
+                }
+                false
+            }
+
+            crate::WattVoltageDecision::MoveVoltage {
+                chain_id,
+                from_mv,
+                target_mv,
+            } => {
+                // Guard FIRST (variant envelope + cut-ladder). A refusal is
+                // the envelope floor — a normal terminal stop for the rail,
+                // not a fault; no rail write happened.
+                if let Err(refusal) = self.variant_guard.check_voltage_step(chain_id, target_mv) {
+                    warn!(
+                        chain_id,
+                        target_mv,
+                        refusal = %refusal,
+                        "W4-D4: power-target V move refused by variant guard — rail at envelope floor, marking terminal (not a fault)"
+                    );
+                    if let Some(actuator) = self.watt_voltage.as_mut() {
+                        actuator.on_guard_refusal(chain_id);
+                    }
+                    return false;
+                }
+                info!(
+                    chain_id,
+                    from_mv,
+                    target_mv,
+                    "W4-D4: power-target V move — guarded SET_VOLTAGE then readback VERIFY (frequency allocation holds this tick)"
+                );
+                match Self::guarded_set_voltage(
+                    &self.variant_guard,
+                    freq_cmd_tx,
+                    chain_id,
+                    target_mv,
+                )
+                .await
+                {
+                    Ok(applied_mv) => {
+                        let failsafe =
+                            match Self::verify_voltage_checked(freq_cmd_tx, chain_id, target_mv)
+                                .await
+                            {
+                                Ok(readback) => self
+                                    .watt_voltage
+                                    .as_mut()
+                                    .and_then(|actuator| actuator.on_readback(chain_id, readback)),
+                                Err(_) => self
+                                    .watt_voltage
+                                    .as_mut()
+                                    .and_then(|actuator| actuator.on_readback_error(chain_id)),
+                            };
+                        match failsafe {
+                            Some(failsafe) => {
+                                self.handle_power_target_voltage_failsafe(&failsafe, freq_cmd_tx).await;
+                            }
+                            None => {
+                                if let Some(verified_mv) = self
+                                    .watt_voltage
+                                    .as_ref()
+                                    .and_then(|actuator| actuator.verified_rail_mv(chain_id))
+                                {
+                                    info!(
+                                        chain_id,
+                                        from_mv,
+                                        applied_mv,
+                                        verified_mv,
+                                        "W4-D4: power-target V move readback-verified"
+                                    );
+                                    self.apply_verified_rail_to_profile(chain_id, verified_mv);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            chain_id,
+                            target_mv,
+                            error = %e,
+                            "W4-D4: power-target V move dispatch failed — failsafe (revert + permanent disable)"
+                        );
+                        if let Some(failsafe) = self
+                            .watt_voltage
+                            .as_mut()
+                            .map(|actuator| actuator.on_apply_failed(chain_id, target_mv))
+                        {
+                            self.handle_power_target_voltage_failsafe(&failsafe, freq_cmd_tx).await;
+                        }
+                    }
+                }
+                // The rail move owned this tick — the frequency allocation
+                // resumes next tick against the verified rail.
+                false
+            }
+        }
+    }
+
+    /// W15-D4 (2026-10-15): resolve the effective watts-anchor opt-in —
+    /// the `[autotuner.watts_anchor]` TOML key OR the lab env override
+    /// (`DCENT_WATTS_ANCHOR`, compiled out of signed capsules via
+    /// `dcentrald_common::lab_env`). Default (neither source): OFF — the
+    /// Power path is byte-identical to the pre-W15 loop.
+    fn watts_anchor_enabled(&self) -> bool {
+        crate::watts_anchor::watts_anchor_enabled_effective(
+            &self.config.watts_anchor,
+            dcentrald_common::lab_env::var(crate::watts_anchor::WATTS_ANCHOR_ENV)
+                .ok()
+                .as_deref(),
+        )
+    }
+
     async fn apply_target_mode(
         &mut self,
         chain_infos: &[crate::ChainTuneInfo],
         freq_cmd_tx: &mpsc::Sender<FreqCommand>,
-    ) {
-        self.last_power_dispatch_confirmed = false;
+    ) -> bool {
+        if self.unresolved_runtime_rail.is_some() {
+            return false;
+        }
+        let mut dispatch_confirmed = true;
         match self.config.target_mode {
             TuneTarget::Hashrate => {
                 self.active_runtime_objective = "hashrate".to_string();
@@ -6948,7 +8600,7 @@ impl AutoTuner {
                         "Power target mode is not yet supported across mixed chip families — using per-chain estimate-only fallback"
                     );
                     self.compute_power_estimates(chain_infos);
-                    return;
+                    return false;
                 }
                 let saved_calibrated_c_eff = self.saved_calibrated_c_eff();
                 let mut power_model = self.power_model_for_chip(
@@ -6963,16 +8615,11 @@ impl AutoTuner {
                     self.active_runtime_objective = "hashrate".to_string();
                     warn!("Power mode selected but target_watts=0 — falling back to hashrate mode");
                     self.compute_power_estimates(chain_infos);
-                    return;
+                    return false;
                 }
 
                 let local_hour = self.power_mode_local_hour();
-                let target_watts = crate::resolve_power_mode_target_watts(
-                    raw_target_watts,
-                    &self.config.night_power,
-                    local_hour,
-                    self.config.immersion_mode,
-                );
+                let target_watts = self.scheduled_power_target_watts(self.policy_power_target_watts());
                 self.last_resolved_power_target_watts = Some(target_watts);
                 if target_watts != raw_target_watts {
                     info!(
@@ -7013,59 +8660,194 @@ impl AutoTuner {
                     }
                 }
 
-                if all_chips.is_empty() {
-                    return;
+                if all_chips.is_empty()
+                    || chain_chip_ranges.len() != chain_infos.len()
+                    || chain_chip_ranges.iter().zip(chain_infos).any(
+                        |((_, _, _, count), info)| {
+                            *count == 0 || *count != usize::from(info.chip_count)
+                        },
+                    )
+                {
+                    self.active_runtime_objective = "power_cap_waiting_for_chain_coverage".into();
+                    self.compute_power_estimates(chain_infos);
+                    warn!("Power target deferred because not every powered chain has a complete chip profile");
+                    return false;
                 }
 
-                // Use a chip-count-weighted average voltage for the budget allocation.
-                // Some families still share one board-level voltage, but cross-chain
-                // planning should not silently inherit the first chain's voltage.
-                let voltage_mv = if chain_chip_ranges.is_empty() {
-                    9100
-                } else {
-                    let weighted_mv: usize = chain_chip_ranges
-                        .iter()
-                        .map(|(_, voltage_mv, _, count)| *voltage_mv as usize * *count)
-                        .sum();
-                    let total_weight: usize = chain_chip_ranges
-                        .iter()
-                        .map(|(_, _, _, count)| *count)
-                        .sum();
-                    if total_weight == 0 {
-                        9100
-                    } else {
-                        (weighted_mv / total_weight) as u16
-                    }
-                };
+                // FU-97 / WP-38: an unknown rail (`voltage_mv == 0`) must STILL
+                // dispatch conservative downward frequencies across every chip
+                // while keeping `dispatch_confirmed = false` (unconfirmed, never
+                // claiming `applied_runtime = true` without a known rail).
+                let all_rails_known = chain_chip_ranges
+                    .iter()
+                    .all(|(_, voltage, _, _)| *voltage > 0);
+                let voltage_mv = chain_chip_ranges
+                    .iter()
+                    .zip(chain_infos)
+                    .map(|((_, mv, _, _), info)| {
+                        if *mv > 0 {
+                            *mv
+                        } else {
+                            dcentrald_asic::drivers::MinerProfile::for_chip(info.chip_id)
+                                .map(|profile| profile.default_voltage_mv)
+                                .unwrap_or(self.config.min_voltage_mv)
+                                .max(1)
+                        }
+                    })
+                    .max()
+                    .unwrap_or(self.config.min_voltage_mv.max(1));
                 let voltage_v = voltage_mv as f64 / 1000.0;
+
+                if !all_rails_known {
+                    dispatch_confirmed = false;
+                    warn!(
+                        assumed_voltage_mv = voltage_mv,
+                        target_watts,
+                        "Power target rail voltage unknown (0 mV sentinel): dispatching conservative downward frequencies while leaving cap unconfirmed"
+                    );
+                }
 
                 if self.watt_target.is_none() {
                     self.watt_target = Some(crate::WattTargetController::new(power_model.clone()));
                 }
-                let sample = self.last_power_sample.clone();
-                let budget_freqs = crate::allocate_power_target_step(
-                    self.watt_target
-                        .as_mut()
-                        .expect("watt_target just inserted"),
-                    target_watts as f64,
-                    sample.as_ref(),
-                    voltage_v,
-                    &all_chips,
-                    self.config.min_freq_mhz,
-                    num_chains,
-                    None,
-                )
-                .freqs;
+                let sample = self.fresh_power_sample();
+                let power_sample_age_ticks = if sample.is_some() { 0 } else { self.power_sample_age_ticks };
 
-                let mut dispatch_confirmed = chain_chip_ranges.iter().all(|(_, voltage, _, count)| *voltage > 0 && *count > 0);
+                // W4-D4: V-axis coordination (default OFF; C1-F4
+                // capability-gated). Skip V-moves when D19 frequency-only is
+                // enforced or when any chain rail is unknown (0 mV sentinel).
+                if !self.d19_frequency_only_enforced && all_rails_known {
+                    if !self
+                        .coordinate_power_target_voltage(&chain_chip_ranges, freq_cmd_tx)
+                        .await
+                    {
+                        self.compute_power_estimates(chain_infos);
+                        return false;
+                    }
+                }
+
+                // W15-D4 (2026-10-15): watts-anchored routing (default OFF).
+                // With the opt-in effective, the anchor controller owns the
+                // allocation decision — the W4-D4 core plus the D4 rails
+                // (thermal yield / freshness fallback / deadband + interval
+                // hysteresis / per-chip freq slew) — and may decline to
+                // actuate this tick (anchored in the deadband, rate-limited,
+                // thermal yield, or degraded with the fallback applied). The
+                // application below feeds whatever frequencies the anchor
+                // returns through the SAME guarded per-chip plumbing as the
+                // bare watt PID (guarded_set_chip_freq → FreqCommand).
+                let anchor_enabled = self.watts_anchor_enabled();
+                let (budget_freqs, apply_freqs) = if anchor_enabled {
+                    if self.watts_anchor.is_none() {
+                        self.watts_anchor = Some(crate::WattsAnchorController::new(
+                            self.config.watts_anchor.clone(),
+                            power_model.clone(),
+                        ));
+                    }
+                    // The V-axis coordinator already agreed this is a
+                    // frequency tick (never simultaneous V and F).
+                    let chain_ranges: Vec<(u8, usize, usize)> = chain_chip_ranges
+                        .iter()
+                        .map(|&(chain_id, _v, start, count)| (chain_id, start, count))
+                        .collect();
+                    let anchor_tick = {
+                        let anchor = self
+                            .watts_anchor
+                            .as_mut()
+                            .expect("watts_anchor just inserted");
+                        anchor.tick(
+                            target_watts as f64,
+                            sample.as_ref(),
+                            power_sample_age_ticks,
+                            self.thermal_guard_active,
+                            &chain_ranges,
+                            voltage_v,
+                            &all_chips,
+                            self.config.min_freq_mhz,
+                            num_chains,
+                            None,
+                            self.nominal_mhz,
+                        )
+                    };
+                    if let Some(ref tx) = self.watts_anchor_tx {
+                        if let Some(ref anchor) = self.watts_anchor {
+                            let _ = tx.send(Some(anchor.snapshot()));
+                        }
+                    }
+                    match anchor_tick.action {
+                        crate::WattsAnchorAction::Actuate => {
+                            info!(
+                                state = %anchor_tick.state,
+                                reason = anchor_tick.reason,
+                                measured_w = ?anchor_tick.measured_watts,
+                                target_w = anchor_tick.target_watts,
+                                "WATTS-ANCHOR: PI actuation"
+                            );
+                            (anchor_tick.freqs.clone(), true)
+                        }
+                        crate::WattsAnchorAction::FallbackToFrequencyAnchor => {
+                            warn!(
+                                state = %anchor_tick.state,
+                                reason = anchor_tick.reason,
+                                freq_anchor_mhz = self.nominal_mhz,
+                                "WATTS-ANCHOR: watts feed dead — controlled fallback to the frequency-anchored mode"
+                            );
+                            (anchor_tick.freqs.clone(), true)
+                        }
+                        crate::WattsAnchorAction::Hold => {
+                            info!(
+                                state = %anchor_tick.state,
+                                reason = anchor_tick.reason,
+                                measured_w = ?anchor_tick.measured_watts,
+                                target_w = anchor_tick.target_watts,
+                                "WATTS-ANCHOR: hold (no actuation)"
+                            );
+                            (Vec::new(), false)
+                        }
+                        crate::WattsAnchorAction::Park => {
+                            warn!(
+                                state = %anchor_tick.state,
+                                reason = anchor_tick.reason,
+                                "WATTS-ANCHOR: thermal guard active — loop parked at last-safe point (yield)"
+                            );
+                            (Vec::new(), false)
+                        }
+                    }
+                } else {
+                    (
+                        crate::allocate_power_target_step(
+                            self.watt_target
+                                .as_mut()
+                                .expect("watt_target just inserted"),
+                            target_watts as f64,
+                            sample.as_ref(),
+                            voltage_v,
+                            &all_chips,
+                            self.config.min_freq_mhz,
+                            num_chains,
+                            None,
+                        )
+                        .freqs,
+                        true,
+                    )
+                };
+
+                if apply_freqs {
                 // Apply the budget-allocated frequencies to each chain
-                for &(chain_id, _voltage, start, count) in &chain_chip_ranges {
+                for &(chain_id, chain_voltage_mv, start, count) in &chain_chip_ranges {
                     let chain_freqs = &budget_freqs[start..start + count];
 
                     if let Some(profile) = self.profiles.get_mut(&chain_id) {
-                        for (i, &new_freq) in chain_freqs.iter().enumerate() {
+                        for (i, &allocated_freq) in chain_freqs.iter().enumerate() {
                             if i < profile.chips.len() {
                                 let old_freq = profile.chips[i].operating_mhz;
+                                // FU-97 / WP-38: when a chain's rail is unknown (0 mV),
+                                // only downward-or-equal frequencies may be dispatched.
+                                let new_freq = if chain_voltage_mv == 0 {
+                                    allocated_freq.min(old_freq)
+                                } else {
+                                    allocated_freq
+                                };
                                 match Self::guarded_set_chip_freq(&self.variant_guard,
                                     freq_cmd_tx,
                                     chain_id,
@@ -7076,6 +8858,7 @@ impl AutoTuner {
                                 {
                                     Ok(applied_freq) => {
                                         profile.chips[i].operating_mhz = applied_freq;
+                                        dispatch_confirmed &= applied_freq <= new_freq;
                                     }
                                     Err(e) => {
                                         dispatch_confirmed = false;
@@ -7099,17 +8882,16 @@ impl AutoTuner {
                         }
 
                         // Update WORK_TIME for this chain — use slowest chip
-                        let min_freq = chain_freqs
+                        let min_freq = profile.chips
                             .iter()
-                            .copied()
+                            .map(|chip| chip.operating_mhz)
                             .min()
                             .unwrap_or(self.nominal_mhz);
-                        let _ = freq_cmd_tx
-                            .send(FreqCommand::UpdateWorkTime {
-                                chain_id,
-                                min_freq_mhz: min_freq,
-                            })
-                            .await;
+                        if Self::send_freq_cmd_checked(freq_cmd_tx, FreqCommand::UpdateWorkTime {
+                            chain_id, min_freq_mhz: min_freq,
+                        }).await.is_err() {
+                            dispatch_confirmed = false;
+                        }
                         info!(
                             "AUTOTUNE: UpdateWorkTime chain={} min_freq={} MHz (DVFS apply)",
                             chain_id, min_freq
@@ -7124,8 +8906,20 @@ impl AutoTuner {
                         profile.stats = TuningProfile::compute_stats(&profile.chips, duration_s);
                     }
                 }
+                } else {
+                    // A parked anchor can preserve an existing confirmation.
+                    // A new setpoint needs a fresh hardware receipt.
+                    dispatch_confirmed = self.last_confirmed_power_target_watts == Some(target_watts);
+                    info!(
+                        target_watts,
+                        "WATTS-ANCHOR: no frequency application this tick (anchor decision)"
+                    );
+                }
 
-                self.last_power_dispatch_confirmed = dispatch_confirmed;
+                if dispatch_confirmed && Some(target_watts) != self.last_confirmed_power_target_watts {
+                    self.last_confirmed_power_target_watts = Some(target_watts);
+                    self.last_confirmed_power_target_at = Some(Instant::now());
+                }
                 info!(
                     target_watts,
                     dispatch_confirmed,
@@ -7145,7 +8939,7 @@ impl AutoTuner {
                         "HashrateTarget mode is not yet supported across mixed chip families — using per-chain estimate-only fallback"
                     );
                     self.compute_power_estimates(chain_infos);
-                    return;
+                    return false;
                 }
                 let saved_calibrated_c_eff = self.saved_calibrated_c_eff();
                 let mut power_model = self.power_model_for_chip(
@@ -7162,7 +8956,7 @@ impl AutoTuner {
                         "HashrateTarget mode but target_hashrate_ths=0 — falling back to hashrate mode"
                     );
                     self.compute_power_estimates(chain_infos);
-                    return;
+                    return false;
                 }
 
                 let total_chips: usize = self.profiles.values().map(|p| p.chips.len()).sum();
@@ -7269,28 +9063,29 @@ impl AutoTuner {
                                             profile.chips[i].operating_mhz = applied_freq;
                                         }
                                         Err(e) => {
+                                            dispatch_confirmed = false;
                                             warn!(chain_id, chip = profile.chips[i].chip_index, error = %e, "Hashrate target mode: failed to apply chip frequency");
                                         }
                                     }
                                 }
                             }
 
-                            let min_freq = chain_freqs
+                            let min_freq = profile.chips
                                 .iter()
-                                .copied()
+                                .map(|chip| chip.operating_mhz)
                                 .min()
                                 .unwrap_or(self.nominal_mhz);
-                            let _ = freq_cmd_tx
-                                .send(FreqCommand::UpdateWorkTime {
-                                    chain_id,
-                                    min_freq_mhz: min_freq,
-                                })
-                                .await;
+                            if Self::send_freq_cmd_checked(freq_cmd_tx, FreqCommand::UpdateWorkTime {
+                                chain_id, min_freq_mhz: min_freq,
+                            }).await.is_err() {
+                                dispatch_confirmed = false;
+                            }
                             info!(
                                 "AUTOTUNE: UpdateWorkTime chain={} min_freq={} MHz (power budget)",
                                 chain_id, min_freq
                             );
                             if let Err(e) = Self::wait_for_dispatcher(freq_cmd_tx).await {
+                                dispatch_confirmed = false;
                                 warn!(chain_id, error = %e, "Hashrate target mode: dispatcher sync failed after frequency batch");
                             }
 
@@ -7304,206 +9099,77 @@ impl AutoTuner {
                 self.compute_power_estimates(chain_infos);
             }
 
-            TuneTarget::Efficiency | TuneTarget::EfficiencyJTH => {
-                let is_jth_mode = matches!(self.config.target_mode, TuneTarget::EfficiencyJTH);
-                self.active_runtime_objective = if is_jth_mode {
-                    "efficiency_jth".to_string()
-                } else {
-                    "efficiency".to_string()
-                };
-                if is_jth_mode {
-                    info!(
-                        "Target mode: EfficiencyJTH — minimizing operator-anchored J/TH (wattmeter source-of-truth when available)"
-                    );
-                } else {
-                    info!("Target mode: Efficiency — minimizing J/TH (lower voltage preferred)");
-                }
-
+            TuneTarget::EfficiencyJTH => {
+                // A single operator calibration is descriptive. The measured
+                // objective needs independent energy/work windows for each
+                // candidate before it can issue an operating-point change.
+                self.active_runtime_objective = "efficiency_jth_waiting_for_evidence".to_string();
+                self.compute_power_estimates(chain_infos);
+                return false;
+            }
+            TuneTarget::Efficiency => {
+                self.active_runtime_objective = "efficiency".to_string();
                 for info in chain_infos {
                     let chain_id = info.chain_id;
-                    let voltage_mv = info.voltage_mv;
-                    let chain_chip_id = info.chip_id;
-                    let power_model = self.power_model_for_chip(chain_chip_id);
-                    if let Some(profile) = self.profiles.get_mut(&chain_id) {
-                        let runtime_voltage_supported = self.config.voltage_optimization
-                            && self.capabilities.voltage_optimization_supported
-                            && self.capabilities.profile_key == "bm1387-home-pic16";
-                        // The optimizer derates max_stable toward a LOWER operating
-                        // voltage relative to this reference (efficiency.rs
-                        // contract: "voltage at which chip profiles were
-                        // characterized"), so it must be the profile's own
-                        // characterization voltage — NOT the chip's catalog default
-                        // (BM1387's is 8600 mV, below the ~9100 mV S9 operating
-                        // voltage, which under-derates every downward voltage step).
-                        // The >1.0-ratio overclock this previously also caused is
-                        // independently capped in EfficiencyOptimizer::optimize.
-                        let reference_voltage_mv = if profile.voltage_mv > 0 {
-                            profile.voltage_mv
-                        } else {
-                            dcentrald_asic::drivers::MinerProfile::for_chip(chain_chip_id)
-                                .map(|p| p.default_voltage_mv)
-                                .unwrap_or(9100)
-                        };
-                        let optimizer_min_voltage_mv = if runtime_voltage_supported {
-                            self.config.min_voltage_mv
-                        } else {
-                            voltage_mv
-                        };
-                        let optimizer_reference_voltage_mv = if runtime_voltage_supported {
-                            reference_voltage_mv
-                        } else {
-                            voltage_mv
-                        };
-                        let preferred_voltage_mv = if runtime_voltage_supported {
-                            profile.optimal_voltage_mv
-                        } else {
-                            Some(voltage_mv)
-                        };
-                        let (optimal_voltage_mv, per_chip_freqs) = EfficiencyOptimizer::optimize(
-                            &power_model,
-                            &profile.chips,
-                            optimizer_min_voltage_mv,
-                            self.config.min_freq_mhz,
-                            chain_chip_id,
-                            optimizer_reference_voltage_mv,
-                            preferred_voltage_mv,
-                        );
+                    let Some(profile) = self.profiles.get_mut(&chain_id) else {
+                        dispatch_confirmed = false;
+                        continue;
+                    };
 
-                        let voltage_apply_succeeded = if runtime_voltage_supported {
-                            match Self::guarded_set_voltage(&self.variant_guard,
-                                freq_cmd_tx,
-                                chain_id,
-                                optimal_voltage_mv,
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    match Self::verify_voltage_checked(
-                                        freq_cmd_tx,
-                                        chain_id,
-                                        optimal_voltage_mv,
-                                    )
-                                    .await
-                                    {
-                                        Ok(Some(_)) => true,
-                                        Ok(None) => {
-                                            warn!(
-                                                chain_id,
-                                                target_mv = optimal_voltage_mv,
-                                                "Efficiency mode: voltage verification returned no readback; not persisting voltage truth"
-                                            );
-                                            false
-                                        }
-                                        Err(e) => {
-                                            warn!(chain_id, error = %e, "Efficiency mode: voltage verification failed");
-                                            false
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(chain_id, error = %e, "Efficiency mode: voltage change failed");
-                                    false
-                                }
-                            }
-                        } else {
-                            if optimal_voltage_mv != voltage_mv {
-                                warn!(
-                                    chain_id,
-                                    configured_voltage_optimization = self.config.voltage_optimization,
-                                    capability_profile = %self.capabilities.profile_key,
-                                    "Efficiency mode: runtime undervolt unsupported here; keeping current chain voltage"
-                                );
-                            }
-                            false
-                        };
-
-                        info!(
-                            chain_id,
-                            original_voltage_mv = voltage_mv,
-                            optimal_voltage_mv,
-                            "Efficiency mode: voltage {} → {} mV for chain {}",
-                            voltage_mv,
-                            optimal_voltage_mv,
-                            chain_id,
-                        );
-
-                        // Apply per-chip frequencies
-                        for (i, &new_freq) in per_chip_freqs.iter().enumerate() {
-                            if i < profile.chips.len() {
-                                match Self::guarded_set_chip_freq(&self.variant_guard,
-                                    freq_cmd_tx,
-                                    chain_id,
-                                    profile.chips[i].chip_index,
-                                    new_freq,
-                                )
-                                .await
-                                {
-                                    Ok(applied_freq) => {
-                                        profile.chips[i].operating_mhz = applied_freq;
-                                    }
-                                    Err(e) => {
-                                        warn!(chain_id, chip = profile.chips[i].chip_index, error = %e, "Efficiency mode: failed to apply chip frequency");
-                                    }
-                                }
+                    // Retain the characterized, verified rail and only use
+                    // frequencies qualified there. Voltage movement belongs to
+                    // the measured voltage-search/coordination paths.
+                    let active_voltage = profile.optimal_voltage_mv.unwrap_or(info.voltage_mv);
+                    if active_voltage == 0 || profile.chips.is_empty() {
+                        dispatch_confirmed = false;
+                        continue;
+                    }
+                    for chip in &mut profile.chips {
+                        let safe_frequency = chip
+                            .measured_max_stable_at_or_below_voltage(active_voltage)
+                            .map_or(chip.operating_mhz, |bound| bound.min(chip.operating_mhz));
+                        if safe_frequency == chip.operating_mhz {
+                            continue;
+                        }
+                        match Self::guarded_set_chip_freq(
+                            &self.variant_guard, freq_cmd_tx, chain_id, chip.chip_index, safe_frequency,
+                        )
+                        .await
+                        {
+                            Ok(applied) => chip.operating_mhz = applied,
+                            Err(error) => {
+                                dispatch_confirmed = false;
+                                warn!(chain_id, chip = chip.chip_index, %error, "Efficiency frequency was not acknowledged");
                             }
                         }
-
-                        // Update WORK_TIME — use slowest chip
-                        let min_freq = profile
-                            .chips
-                            .iter()
-                            .map(|chip| chip.operating_mhz)
-                            .min()
-                            .unwrap_or(self.nominal_mhz);
-                        let _ = freq_cmd_tx
-                            .send(FreqCommand::UpdateWorkTime {
-                                chain_id,
-                                min_freq_mhz: min_freq,
-                            })
-                            .await;
-                        info!(
-                            "AUTOTUNE: UpdateWorkTime chain={} min_freq={} MHz (efficiency)",
-                            chain_id, min_freq
-                        );
-                        if let Err(e) = Self::wait_for_dispatcher(freq_cmd_tx).await {
-                            warn!(chain_id, error = %e, "Efficiency mode: dispatcher sync failed after frequency batch");
-                        }
-
-                        // Only persist voltage truth when runtime voltage control actually succeeded.
-                        if voltage_apply_succeeded {
-                            profile.optimal_voltage_mv = Some(optimal_voltage_mv);
-                        }
-
-                        // Recompute stats
-                        let duration_s = profile.stats.tuning_duration_s;
-                        profile.stats = TuningProfile::compute_stats(&profile.chips, duration_s);
+                    }
+                    profile.stats = TuningProfile::compute_stats(
+                        &profile.chips, profile.stats.tuning_duration_s,
+                    );
+                    if Self::send_freq_cmd_checked(freq_cmd_tx, FreqCommand::UpdateWorkTime {
+                        chain_id, min_freq_mhz: profile.stats.min_freq_mhz,
+                    }).await.is_err() || Self::wait_for_dispatcher(freq_cmd_tx).await.is_err() {
+                        dispatch_confirmed = false;
                     }
                 }
-
                 self.compute_power_estimates(chain_infos);
             }
         }
 
-        // Re-save profiles with updated power estimates
-        for (&chain_id, profile) in &self.profiles {
-            if let Err(e) = profile.save(&self.config.profile_path) {
-                warn!(
-                    chain_id,
-                    error = %e,
-                    "Failed to save profile with power estimates"
-                );
+        if dispatch_confirmed {
+            for (&chain_id, profile) in &self.profiles {
+                if let Err(e) = profile.save(&self.config.profile_path) {
+                    warn!(chain_id, error = %e, "Failed to save profile with power estimates");
+                }
             }
+            self.save_resume_state();
         }
-        self.save_resume_state();
+        dispatch_confirmed
     }
 
     /// Compute and populate power/hashrate/efficiency estimates for all tuned profiles.
     fn compute_power_estimates(&mut self, chain_infos: &[crate::ChainTuneInfo]) {
-        let active_chain_count = chain_infos
-            .iter()
-            .filter(|info| self.profiles.contains_key(&info.chain_id))
-            .count()
-            .max(1) as u8;
+        let active_chain_count = chain_infos.len().max(1) as u8;
 
         for info in chain_infos {
             let chain_id = info.chain_id;
@@ -7558,6 +9224,71 @@ impl AutoTuner {
         }
     }
 
+    /// FU-94: keep answering incoming REST commands with explicit Deferred +
+    /// fault status while a rail is fenced so callers never observe a silently
+    /// closed channel or resume tuning on a fenced rail.
+    async fn serve_fenced_commands_until_shutdown(&mut self, shutdown: &CancellationToken) {
+        let Some(mut command_rx) = self.command_rx.take() else {
+            return;
+        };
+        let fault_msg = Self::power_target_voltage_failsafe_status(self.unresolved_runtime_rail);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                cmd = command_rx.recv() => {
+                    let Some(command) = cmd else { return; };
+                    match command {
+                        crate::AutoTunerCommand::ApplyMode { mode, ack_tx } => {
+                            let _ = ack_tx.send(crate::AutoTunerCommandResult {
+                                status: crate::AutoTunerCommandStatus::Deferred,
+                                applied_runtime: false,
+                                mode,
+                                message: fault_msg.clone(),
+                            });
+                        }
+                        crate::AutoTunerCommand::ApplySiliconProfile {
+                            miner_model,
+                            hashboard,
+                            profile_id,
+                            ack_tx,
+                            ..
+                        } => {
+                            let _ = ack_tx.send(crate::AutoTunerSiliconProfileResult {
+                                status: crate::AutoTunerCommandStatus::Deferred,
+                                applied_runtime: false,
+                                profile_id,
+                                miner_model,
+                                hashboard,
+                                message: fault_msg.clone(),
+                            });
+                        }
+                        crate::AutoTunerCommand::ApplyNightPowerPolicy { policy, ack_tx } => {
+                            let _ = ack_tx.send(crate::AutoTunerNightPowerResult {
+                                status: crate::AutoTunerCommandStatus::Deferred,
+                                applied_runtime: false,
+                                night_power: policy,
+                                power_target_watts: self.last_resolved_power_target_watts,
+                                message: fault_msg.clone(),
+                            });
+                        }
+                        crate::AutoTunerCommand::CoolingMediumChanged { ack_tx, .. }
+                        | crate::AutoTunerCommand::CoolingMediumChangedWithThermalReset {
+                            ack_tx,
+                            ..
+                        } => {
+                            let _ = ack_tx.send(crate::AutoTunerCommandResult {
+                                status: crate::AutoTunerCommandStatus::Deferred,
+                                applied_runtime: false,
+                                mode: self.config.tuner_mode.clone().unwrap_or_default(),
+                                message: fault_msg.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Enforce total power limit across all chains.
     ///
     /// If the total estimated power exceeds the configured limit, backs off
@@ -7566,281 +9297,142 @@ impl AutoTuner {
         &mut self,
         chain_infos: &[crate::ChainTuneInfo],
         freq_cmd_tx: &mpsc::Sender<FreqCommand>,
-    ) {
+    ) -> bool {
+        let limit = self
+            .effective_unit_power_limit_w()
+            .unwrap_or(self.config.total_power_limit_w);
+        self.enforce_total_power_limit_at(chain_infos, freq_cmd_tx, limit)
+            .await
+    }
+
+    /// Enforce an explicit unit DC power ceiling across all chains in any mode (WP-38).
+    async fn enforce_total_power_limit_at(
+        &mut self,
+        chain_infos: &[crate::ChainTuneInfo],
+        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
+        limit_watts: u32,
+    ) -> bool {
+        if limit_watts == 0 {
+            return true;
+        }
         if self.mixed_chain_chip_ids() {
             warn!(
                 "Total power limit enforcement is not yet supported across mixed chip families — skipping"
             );
-            return;
+            return false;
         }
         let power_model = self.power_model_for_chip(
             self.chain_chip_id(chain_infos.first().map(|c| c.chain_id).unwrap_or(0)),
         );
-        let limit_w = self.config.total_power_limit_w as f64;
+        let limit_w = f64::from(limit_watts);
 
-        // Compute total power
-        let mut chains_data: Vec<(u16, Vec<u16>)> = Vec::new();
+        // Reserve power for every energized chain, including a chain that
+        // failed characterization and is still running at nominal frequency.
+        // An unknown rail cannot establish that the cap is met.
+        let mut total_power = power_model.control_board_w();
+        let mut all_rails_known = true;
+        let mut chip_list = Vec::new();
         for info in chain_infos {
-            let chain_id = info.chain_id;
-            let voltage_mv = info.voltage_mv;
-            if let Some(profile) = self.profiles.get(&chain_id) {
-                let voltage = profile.optimal_voltage_mv.unwrap_or(voltage_mv);
-                let freqs: Vec<u16> = profile.chips.iter().map(|c| c.operating_mhz).collect();
-                chains_data.push((voltage, freqs));
-            }
-        }
-
-        let chains_ref: Vec<(u16, &[u16])> = chains_data
-            .iter()
-            .map(|(v, f)| (*v, f.as_slice()))
-            .collect();
-        let total_power = power_model.total_power_w(&chains_ref);
-
-        if total_power <= limit_w {
-            info!(
-                total_power_w = format_args!("{:.0}", total_power),
-                limit_w = format_args!("{:.0}", limit_w),
-                "Total power {:.0}W within {:.0}W limit — no adjustment needed",
-                total_power,
-                limit_w,
+            let profile = self.profiles.get(&info.chain_id);
+            let voltage = profile
+                .and_then(|profile| profile.optimal_voltage_mv)
+                .unwrap_or(info.voltage_mv);
+            let assumed_voltage = if voltage == 0 {
+                all_rails_known = false;
+                dcentrald_asic::drivers::MinerProfile::for_chip(info.chip_id)
+                    .map(|profile| profile.default_voltage_mv)
+                    .unwrap_or(self.config.min_voltage_mv)
+            } else {
+                voltage
+            };
+            let voltage_v = f64::from(assumed_voltage) / 1_000.0;
+            total_power += power_model.static_per_chain_w();
+            let unprofiled_chips = usize::from(info.chip_count)
+                .saturating_sub(profile.map_or(0, |profile| profile.chips.len()));
+            total_power += unprofiled_chips as f64 * power_model.chip_power_w(
+                voltage_v,
+                self.nominal_mhz.max(self.config.max_freq_mhz),
             );
-            return;
-        }
-
-        info!(
-            total_power_w = format_args!("{:.0}", total_power),
-            limit_w = format_args!("{:.0}", limit_w),
-            excess_w = format_args!("{:.0}", total_power - limit_w),
-            "Total power {:.0}W exceeds {:.0}W limit — backing off least efficient chips",
-            total_power,
-            limit_w,
-        );
-
-        // Collect all chips with their efficiency (J/TH), sorted worst (highest J/TH) first
-        let mut chip_list: Vec<(u8, u8, f64, u16)> = Vec::new(); // (chain_id, chip_index, jth, freq)
-        for info in chain_infos {
-            let chain_id = info.chain_id;
-            let voltage_mv = info.voltage_mv;
-            if let Some(profile) = self.profiles.get(&chain_id) {
-                let chip_id = Self::profile_chip_id(profile);
-                let power_model = self.power_model_for_chip(chip_id);
-                let voltage = profile.optimal_voltage_mv.unwrap_or(voltage_mv);
-                let voltage_v = voltage as f64 / 1000.0;
+            if let Some(profile) = profile {
                 for chip in &profile.chips {
                     let power = power_model.chip_power_w(voltage_v, chip.operating_mhz);
+                    total_power += power;
                     let hashrate_ths = crate::chip_geometry::chip_hashrate_ghs_for_chip(
-                        chip_id,
+                        info.chip_id,
                         chip.operating_mhz,
                     )
                     .unwrap_or(0.0)
-                        / 1000.0;
-                    let jth = if hashrate_ths > 0.0 {
-                        power / hashrate_ths
-                    } else {
-                        f64::INFINITY
-                    };
-                    chip_list.push((chain_id, chip.chip_index, jth, chip.operating_mhz));
+                        / 1_000.0;
+                    let jth = if hashrate_ths > 0.0 { power / hashrate_ths } else { f64::INFINITY };
+                    chip_list.push((info.chain_id, chip.chip_index, voltage_v, jth));
                 }
             }
         }
+        chip_list.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
 
-        // Sort by J/TH descending (worst efficiency first)
-        chip_list.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Back off chips one by one until power is within budget
-        let mut backed_off = 0u32;
-        for (chain_id, chip_index, _jth, _freq) in &chip_list {
-            // Recompute total power after each step
-            let mut current_chains: Vec<(u16, Vec<u16>)> = Vec::new();
-            for info in chain_infos {
-                let cid = info.chain_id;
-                let voltage_mv = info.voltage_mv;
-                if let Some(profile) = self.profiles.get(&cid) {
-                    let voltage = profile.optimal_voltage_mv.unwrap_or(voltage_mv);
-                    let freqs: Vec<u16> = profile.chips.iter().map(|c| c.operating_mhz).collect();
-                    current_chains.push((voltage, freqs));
-                }
-            }
-            let current_ref: Vec<(u16, &[u16])> = current_chains
-                .iter()
-                .map(|(v, f)| (*v, f.as_slice()))
-                .collect();
-            let current_power = power_model.total_power_w(&current_ref);
-
-            if current_power <= limit_w {
+        let mut updated_chains = BTreeSet::new();
+        let mut dispatch_confirmed = true;
+        for (chain_id, chip_index, voltage_v, _) in chip_list {
+            if total_power <= limit_w {
                 break;
             }
-
-            // Back off this chip — compute step-down freq before mutable borrow
-            let backoff_step = self.config.backoff_step_mhz;
-            let min_freq = self.config.min_freq_mhz;
-            if let Some(profile) = self.profiles.get_mut(chain_id) {
-                let chip_id = Self::profile_chip_id(profile);
-                if let Some(chip) = profile
-                    .chips
-                    .iter_mut()
-                    .find(|c| c.chip_index == *chip_index)
-                {
-                    let old_freq = chip.operating_mhz;
-                    let target = old_freq.saturating_sub(backoff_step);
-                    let pll =
-                        dcentrald_asic::drivers::MinerProfile::pll_frequencies_for_chip(chip_id);
-                    let new_freq =
-                        dcentrald_asic::drivers::MinerProfile::snap_pll_floor(pll, target)
-                            .unwrap_or(min_freq);
-                    if new_freq < old_freq {
-                        chip.operating_mhz = new_freq;
-                        if let Err(e) = Self::guarded_set_chip_freq(&self.variant_guard,
-                            freq_cmd_tx,
-                            *chain_id,
-                            *chip_index,
-                            new_freq,
-                        )
-                        .await
-                        {
-                            warn!(chain_id = *chain_id, chip = *chip_index, error = %e,
-                                "Cross-chain power coordination: failed to apply backoff frequency");
-                        } else {
-                            backed_off += 1;
-                        }
-                    }
+            let Some(profile) = self.profiles.get_mut(&chain_id) else { continue };
+            let chip_id = Self::profile_chip_id(profile);
+            let Some(chip) = profile.chips.iter_mut().find(|chip| chip.chip_index == chip_index) else {
+                continue;
+            };
+            let old_freq = chip.operating_mhz;
+            let floor = self.config.min_freq_mhz;
+            let pll = dcentrald_asic::drivers::MinerProfile::pll_frequencies_for_chip(chip_id);
+            let target = old_freq.saturating_sub(self.config.backoff_step_mhz);
+            let new_freq = dcentrald_asic::drivers::MinerProfile::snap_pll_floor(pll, target)
+                .unwrap_or(floor)
+                .max(floor);
+            if new_freq >= old_freq {
+                continue;
+            }
+            match Self::guarded_set_chip_freq(
+                &self.variant_guard, freq_cmd_tx, chain_id, chip_index, new_freq,
+            )
+            .await
+            {
+                Ok(applied_freq) => {
+                    chip.operating_mhz = applied_freq;
+                    dispatch_confirmed &= applied_freq <= new_freq;
+                    total_power += power_model.chip_power_w(voltage_v, applied_freq)
+                        - power_model.chip_power_w(voltage_v, old_freq);
+                    updated_chains.insert(chain_id);
+                }
+                Err(error) => {
+                    dispatch_confirmed = false;
+                    warn!(chain_id, chip_index, %error, "Power cap backoff was not acknowledged");
                 }
             }
         }
 
-        if backed_off > 0 {
-            info!(
-                backed_off,
-                "Cross-chain power coordination: backed off {} chip(s) to meet {:.0}W limit",
-                backed_off,
-                limit_w,
-            );
-        }
-    }
-
-    /// Cross-chain voltage domain optimization (Item 13).
-    ///
-    /// After per-chain voltage search, trade voltage between chains:
-    /// - Lower voltage on good-silicon chains (they can handle it)
-    /// - Raise voltage on poor-silicon chains (they need headroom)
-    ///   This maximizes total hashrate within the total power budget.
-    ///
-    /// Only adjusts voltage by ±20 mV per chain (conservative).
-    async fn cross_chain_voltage_optimize(
-        &mut self,
-        chain_infos: &[crate::ChainTuneInfo],
-        freq_cmd_tx: &mpsc::Sender<FreqCommand>,
-    ) {
-        if chain_infos.len() < 2 {
-            return;
-        }
-
-        if self.mixed_chain_chip_ids() {
-            warn!(
-                "Cross-chain voltage optimization is not yet supported across mixed chip families — skipping"
-            );
-            return;
-        }
-
-        if self.capabilities.profile_key != "bm1387-home-pic16" {
-            warn!(
-                capability_profile = %self.capabilities.profile_key,
-                "Cross-chain voltage optimization is currently limited to BM1387/PIC16 — skipping on this family"
-            );
-            return;
-        }
-
-        // Rank chains by silicon quality (average grade score)
-        let mut chain_quality: Vec<(u8, f64, u16)> = Vec::new(); // (chain_id, quality, current_voltage)
-        for info in chain_infos {
-            let chain_id = info.chain_id;
-            let initial_voltage_mv = info.voltage_mv;
-            if let Some(profile) = self.profiles.get(&chain_id) {
-                let voltage = profile.optimal_voltage_mv.unwrap_or(initial_voltage_mv);
-                let quality: f64 = profile
-                    .chips
-                    .iter()
-                    .map(|c| match c.grade {
-                        crate::profile::ChipGrade::A => 1.0,
-                        crate::profile::ChipGrade::B => 0.75,
-                        crate::profile::ChipGrade::C => 0.5,
-                        crate::profile::ChipGrade::D => 0.25,
-                    })
-                    .sum::<f64>()
-                    / profile.chips.len().max(1) as f64;
-                chain_quality.push((chain_id, quality, voltage));
+        for chain_id in updated_chains {
+            let Some(profile) = self.profiles.get_mut(&chain_id) else { continue };
+            profile.stats = TuningProfile::compute_stats(&profile.chips, profile.stats.tuning_duration_s);
+            let command = FreqCommand::UpdateWorkTime {
+                chain_id,
+                min_freq_mhz: profile.stats.min_freq_mhz,
+            };
+            if Self::send_freq_cmd_checked(freq_cmd_tx, command).await.is_err() {
+                dispatch_confirmed = false;
             }
         }
-
-        if chain_quality.len() < 2 {
-            return;
+        if Self::wait_for_dispatcher(freq_cmd_tx).await.is_err() {
+            dispatch_confirmed = false;
         }
-
-        // Sort by quality (best first)
-        chain_quality.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let best = chain_quality.first().unwrap();
-        let worst = chain_quality.last().unwrap();
-
-        // Only trade if there's a meaningful quality difference
-        let quality_delta = best.1 - worst.1;
-        if quality_delta < 0.1 {
-            info!(
-                "Cross-chain voltage: all chains similar quality (delta {:.2}) — no trade needed",
-                quality_delta,
-            );
-            return;
+        self.compute_power_estimates(chain_infos);
+        let cap_confirmed = dispatch_confirmed && all_rails_known && total_power <= limit_w;
+        if cap_confirmed {
+            info!(modeled_watts = total_power, limit_w, "Modeled chain and control-board power is within the cap");
+        } else {
+            warn!(modeled_watts = total_power, limit_w, dispatch_confirmed, all_rails_known,
+                "Power cap remains unattained or unconfirmed after bounded backoff");
         }
-
-        // Trade: lower best chain by 10mV, raise worst chain by 10mV
-        const TRADE_MV: u16 = 10;
-        let best_new_voltage = best
-            .2
-            .saturating_sub(TRADE_MV)
-            .max(self.config.min_voltage_mv);
-        let worst_new_voltage = (worst.2 + TRADE_MV).min(9400); // BM1387/PIC16 safe ceiling
-
-        if best_new_voltage < best.2 || worst_new_voltage > worst.2 {
-            info!(
-                best_chain = best.0,
-                worst_chain = worst.0,
-                best_quality = format_args!("{:.2}", best.1),
-                worst_quality = format_args!("{:.2}", worst.1),
-                best_voltage = format_args!("{} → {} mV", best.2, best_new_voltage),
-                worst_voltage = format_args!("{} → {} mV", worst.2, worst_new_voltage),
-                "Cross-chain voltage trade: best chain {} ({:.2}q) {} → {} mV, \
-                 worst chain {} ({:.2}q) {} → {} mV",
-                best.0,
-                best.1,
-                best.2,
-                best_new_voltage,
-                worst.0,
-                worst.1,
-                worst.2,
-                worst_new_voltage,
-            );
-
-            // Apply voltage changes
-            if best_new_voltage < best.2 {
-                if let Err(e) =
-                    Self::guarded_set_voltage(&self.variant_guard,freq_cmd_tx, best.0, best_new_voltage).await
-                {
-                    warn!(chain_id = best.0, error = %e, "Cross-chain voltage optimize: failed to lower voltage on best chain");
-                } else if let Some(profile) = self.profiles.get_mut(&best.0) {
-                    profile.optimal_voltage_mv = Some(best_new_voltage);
-                }
-            }
-
-            if worst_new_voltage > worst.2 {
-                if let Err(e) =
-                    Self::guarded_set_voltage(&self.variant_guard,freq_cmd_tx, worst.0, worst_new_voltage).await
-                {
-                    warn!(chain_id = worst.0, error = %e, "Cross-chain voltage optimize: failed to raise voltage on worst chain");
-                } else if let Some(profile) = self.profiles.get_mut(&worst.0) {
-                    profile.optimal_voltage_mv = Some(worst_new_voltage);
-                }
-            }
-        }
+        cap_confirmed
     }
 
     /// Step down to the next lower PLL frequency.
@@ -8048,9 +9640,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    /// SG-1 rank 24 (2026-08-02): a healthy BM1362 chip hashing at its TRUE
-    /// nonce rate must NOT trip `min_hashrate_ratio` once the corrected
-    /// slot count (514) is in force.
+    /// SG-1 rank 24 (2026-08-02) → GRADUATED 2026-10-12: a healthy BM1362
+    /// chip hashing at its TRUE nonce rate must NOT trip `min_hashrate_ratio`
+    /// — now true in EVERY flag mode, because the corrected slot count (514)
+    /// IS the declared default (first-party stock `topol.conf`
+    /// `asic_small_core_num: 514`, sha256 `61a6404b…`; E15 stock-topol
+    /// crosscheck §3).
     ///
     /// This replicates the exact hashrate-deficit guard computation at
     /// `tuner.rs` (`expected = expected_nps × window; ratio = nonces /
@@ -8067,13 +9662,11 @@ mod tests {
     /// use the same 4.294e9 divisor as production so constants cancel and
     /// the ratio reduces to `ghs_per_mhz × 1000 / slots`:
     ///
-    ///   corrected (514): 550.3 / 514 = 1.070 → healthy, no throttle
-    ///   legacy    (894): 550.3 / 894 = 0.615 → below 0.70 → PERMANENT
-    ///                     step_down_freq on healthy silicon (the SG-1 bug)
-    ///
-    /// MUTATION ANCHOR: reverting the SG-1 correction (514 → 894 in
-    /// `sg1_corrected_nonce_attribution_cores`) makes the first assertion
-    /// fail (0.615 < 0.70) — verified by mutation during W8 rank-24.
+    ///   declared == corrected (514, graduated): 550.3 / 514 = 1.070 →
+    ///     healthy, no throttle, in every flag mode
+    ///   retired legacy (894, borrowed from BM1366): 550.3 / 894 = 0.615 →
+    ///     below 0.70 → PERMANENT step_down_freq on healthy silicon (the
+    ///     SG-1 defect, pre-graduation)
     #[test]
     fn healthy_bm1362_at_true_nonce_rate_does_not_trip_min_hashrate_ratio() {
         let profile = dcentrald_asic::drivers::MinerProfile::for_chip(0x1362)
@@ -8088,9 +9681,16 @@ mod tests {
             (freq_mhz as f64 * profile.ghs_per_mhz * 1e9) / (difficulty as f64 * 4.294e9);
         let nonces = true_nps * window_s;
 
-        // The tuner's prediction with the SG-1 corrected slot count (the
-        // pure form of the production formula; env-independent).
+        // The tuner's prediction — the pure form of the production formula,
+        // env-independent. Since the 2026-10-12 graduation BOTH flag modes
+        // use the declared 514; a mode divergence here would mean the
+        // graduation was undone.
         let corrected_nps = profile.expected_nps_with_correction(freq_mhz, difficulty, true);
+        let declared_nps = profile.expected_nps_with_correction(freq_mhz, difficulty, false);
+        assert!(
+            (corrected_nps - declared_nps).abs() < f64::EPSILON,
+            "graduated: corrected and declared predictions must be identical for BM1362"
+        );
         let corrected_ratio = nonces / (corrected_nps * window_s);
 
         let default_bar = AutoTunerConfig::default().min_hashrate_ratio;
@@ -8101,7 +9701,7 @@ mod tests {
         assert!(
             corrected_ratio >= default_bar,
             "healthy BM1362 at the true nonce rate must clear min_hashrate_ratio \
-             {default_bar} with the SG-1 corrected slot count, got ratio {corrected_ratio:.4}"
+             {default_bar} with the stock-proven 514 slot count, got ratio {corrected_ratio:.4}"
         );
         // Must also clear the strictest profile-raised bar (config.rs raises
         // min_hashrate_ratio to at most 0.75 in quiet/eco profiles).
@@ -8116,19 +9716,21 @@ mod tests {
             "corrected healthy-chip ratio drifted from ~1.070: {corrected_ratio:.4}"
         );
 
-        // Document the defect the correction removes: under the legacy 894
-        // prediction the SAME healthy chip is judged permanently deficient.
-        let legacy_nps = profile.expected_nps_with_correction(freq_mhz, difficulty, false);
-        let legacy_ratio = nonces / (legacy_nps * window_s);
+        // Retired-defect documentation (pure arithmetic, no profile field):
+        // under the PRE-graduation legacy 894-slot prediction the SAME
+        // healthy chip was judged permanently deficient — the defect the
+        // graduation removes. Computed from the ratio identity
+        // (ghs_per_mhz × 1000 / slots), NOT from a live profile field, so
+        // it can never silently resurrect.
+        let retired_legacy_ratio = profile.ghs_per_mhz * 1000.0 / 894.0;
         assert!(
-            legacy_ratio < default_bar,
-            "the legacy 894 prediction should judge a healthy chip deficient \
-             (that IS the SG-1 defect); got {legacy_ratio:.4} — if this now passes, \
-             the declared field changed and this test must be re-derived"
+            retired_legacy_ratio < default_bar,
+            "the retired 894-slot arithmetic should judge a healthy chip deficient \
+             (that WAS the SG-1 defect); got {retired_legacy_ratio:.4}"
         );
         assert!(
-            (legacy_ratio - 0.6155).abs() < 0.005,
-            "legacy healthy-chip ratio drifted from ~0.615: {legacy_ratio:.4}"
+            (retired_legacy_ratio - 0.6155).abs() < 0.005,
+            "retired legacy healthy-chip ratio drifted from ~0.615: {retired_legacy_ratio:.4}"
         );
     }
 
@@ -8159,6 +9761,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         }
     }
 
@@ -8196,6 +9799,239 @@ mod tests {
             hashboard_sku: None,
             hashboard_sku_flags: None,
         }
+    }
+
+    #[test]
+    fn verification_refuses_silent_and_sparse_chains() {
+        let zero = AutoTuner::require_verification_liveness(6, &[0; 10], "cold-start");
+        assert!(zero.unwrap_err().to_string().contains("zero nonces"));
+        assert!(AutoTuner::require_verification_liveness(6, &[1, 0, 0], "cold-start").is_err());
+        assert!(AutoTuner::require_verification_liveness(6, &[1; 10], "cold-start").is_ok());
+    }
+
+    #[tokio::test]
+    async fn cold_search_rejects_zero_nonce_verification_after_valid_characterization() {
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig {
+                min_freq_mhz: 600,
+                max_freq_mhz: 600,
+                measurement_window_s: 1,
+                verification_window_s: 1,
+                ..Default::default()
+            },
+            600,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let (stats_tx, mut stats_rx) = mpsc::channel(8);
+        let shutdown = CancellationToken::new();
+        let dispatch = async {
+            let mut phase = 0;
+            while let Some(command) = rx.recv().await {
+                match command {
+                    FreqCommand::SetChipFreq { freq_mhz, ack_tx, .. } => {
+                        ack_tx.unwrap().send(Ok(freq_mhz)).unwrap();
+                    }
+                    FreqCommand::UpdateWorkTime { .. } => {}
+                    FreqCommand::Barrier { ack_tx } => ack_tx.send(()).unwrap(),
+                    FreqCommand::BeginMeasurement { ack_tx, .. } => {
+                        phase += 1;
+                        ack_tx.send(Some(phase)).unwrap();
+                        let mut snapshot = make_snapshot(6, 3, 0.0, Some(45.0));
+                        snapshot.measurement_epoch = phase;
+                        if phase == 1 {
+                            snapshot.window_duration_s = 10.0;
+                        } else {
+                            assert_eq!(phase, 2);
+                            snapshot.chip_nonces.fill(0);
+                            tokio::time::sleep(Duration::from_millis(1_050)).await;
+                        }
+                        stats_tx.send(snapshot).await.unwrap();
+                    }
+                    command => panic!("unexpected command {command:?}"),
+                }
+            }
+            assert_eq!(phase, 2);
+        };
+        let characterize = async {
+            let result = tuner.characterize_chain(6, 3, 9_100, &tx, &mut stats_rx, &shutdown).await;
+            drop(tx);
+            result
+        };
+        let (result, ()) = tokio::join!(characterize, dispatch);
+        assert!(result.unwrap_err().to_string().contains("cold-start verification produced zero nonces"));
+        assert!(tuner.profiles.is_empty());
+    }
+
+    #[test]
+    fn unit_efficiency_weights_each_chain_by_throughput() {
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig::default(),
+            625,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        tuner.target_chain_ids.extend([6, 7]);
+        let mut six = make_test_profile(6, 3, 625);
+        six.estimated_power_w = 100.0;
+        six.stats.estimated_hashrate_ghs = 10_000.0;
+        let mut seven = make_test_profile(7, 3, 625);
+        seven.estimated_power_w = 300.0;
+        seven.stats.estimated_hashrate_ghs = 20_000.0;
+        tuner.profiles.insert(7, seven);
+        assert_eq!(tuner.estimated_unit_efficiency_jth(), None);
+        tuner.profiles.insert(6, six);
+        assert_eq!(tuner.estimated_unit_efficiency_jth(), Some(400.0 / 30.0));
+        tuner.failed_chain_ids.insert(6);
+        assert_eq!(tuner.estimated_unit_efficiency_jth(), None);
+    }
+
+    #[test]
+    fn live_power_watch_rejects_stale_bootstrap_and_impossible_samples() {
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig::default(),
+            625,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        let (tx, rx) = tokio::sync::watch::channel(crate::LivePowerEstimate::default());
+        tuner.set_live_power_watch(rx);
+        assert!(tuner.fresh_power_sample().is_none());
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let mut sample = crate::LivePowerEstimate {
+            source: "pmbus".into(),
+            board_watts: 800.0,
+            wall_watts: 900.0,
+            timestamp_ms: now_ms,
+            ..Default::default()
+        };
+        tx.send_replace(sample.clone());
+        assert!(tuner.fresh_power_sample().unwrap().kind.is_measured());
+        sample.timestamp_ms -= 30_000;
+        tx.send_replace(sample.clone());
+        assert!(tuner.fresh_power_sample().is_none());
+        sample.timestamp_ms = now_ms;
+        sample.board_watts = 1_000.0;
+        tx.send_replace(sample);
+        assert!(tuner.fresh_power_sample().is_none());
+    }
+
+    #[tokio::test]
+    async fn measured_efficiency_keeps_aggregate_work_separate_from_candidate_evidence() {
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig { target_mode: TuneTarget::EfficiencyJTH, ..Default::default() },
+            625,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        let (_accepted_work, accepted_work) = tokio::sync::watch::channel(Some(
+            crate::AcceptedWorkSignal {
+                window_generation: 1,
+                last_power_at: Some(Instant::now()),
+                window_s: 1_800,
+                accepted_pool_target_difficulty_sum: 500_000.0,
+                estimated_wall_energy_kwh: 0.5,
+                power_source: "pmbus".into(),
+                ..Default::default()
+            },
+        ));
+        tuner.set_accepted_work_watch(accepted_work);
+        let (commands, mut receiver) = mpsc::channel(2);
+        assert!(!tuner.apply_target_mode(&[], &commands).await);
+        assert!(receiver.try_recv().is_err());
+        let status = tuner.runtime_status_for_test().measured_efficiency.unwrap();
+        assert!(status.aggregate_work_available);
+        assert!(!status.candidate_windows_available);
+        assert!(!status.active_optimization);
+    }
+
+    #[test]
+    fn accepted_work_can_resolve_late_only_inside_the_reference_generation() {
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig::default(),
+            625,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        let baseline = crate::AcceptedWorkSignal {
+            window_generation: 7,
+            last_power_at: Some(Instant::now()),
+            window_s: 900,
+            power_source: "pmbus".into(),
+            accepted_pool_target_difficulty_sum: 1_024.0,
+            estimated_wall_energy_kwh: 0.25,
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::watch::channel(Some(baseline.clone()));
+        tuner.set_accepted_work_watch(rx);
+        tuner.capture_pre_tune_work_reference();
+        tuner.accepted_work_baseline = Some(baseline.clone());
+        assert_eq!(tuner.evaluate_share_efficiency_validation(), ShareEfficiencyValidation::Unknown);
+
+        let mut later = baseline;
+        later.window_s += 901;
+        later.accepted_pool_target_difficulty_sum += 1_024.0;
+        later.estimated_wall_energy_kwh += 0.5;
+        tx.send_replace(Some(later.clone()));
+        assert_eq!(tuner.evaluate_share_efficiency_validation(), ShareEfficiencyValidation::Degraded);
+
+        later.window_generation += 1;
+        tx.send_replace(Some(later));
+        assert_eq!(tuner.evaluate_share_efficiency_validation(), ShareEfficiencyValidation::Unknown);
+        assert!(tuner.accepted_work_baseline.is_none());
+    }
+
+    #[tokio::test]
+    async fn total_cap_counts_untuned_rail_and_keeps_rejected_frequency() {
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig { total_power_limit_w: 400, ..Default::default() },
+            625,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 2, 625));
+        let chain_infos = [
+            crate::ChainTuneInfo { chain_id: 6, chip_count: 2, voltage_mv: 8_700, chip_id: 0x1387, hardware_identity: Default::default() },
+            crate::ChainTuneInfo { chain_id: 7, chip_count: 63, voltage_mv: 9_100, chip_id: 0x1387, hardware_identity: Default::default() },
+        ];
+        let (tx, mut rx) = mpsc::channel(8);
+        let dispatch = async {
+            let mut attempts = Vec::new();
+            while let Some(command) = rx.recv().await {
+                match command {
+                    FreqCommand::SetChipFreq { chain_id, chip_index, freq_mhz, ack_tx, .. } => {
+                        assert_eq!(chain_id, 6);
+                        attempts.push(chip_index);
+                        let reply = if chip_index == 0 { Ok(freq_mhz) } else { Err("fixture refusal".into()) };
+                        ack_tx.unwrap().send(reply).unwrap();
+                    }
+                    FreqCommand::UpdateWorkTime { chain_id, min_freq_mhz } => {
+                        assert_eq!(chain_id, 6);
+                        assert!(min_freq_mhz < 625);
+                    }
+                    FreqCommand::Barrier { ack_tx } => ack_tx.send(()).unwrap(),
+                    command => panic!("unexpected command {command:?}"),
+                }
+            }
+            assert_eq!(attempts, [0, 1]);
+        };
+        let enforce = async {
+            let confirmed = tuner.enforce_total_power_limit(&chain_infos, &tx).await;
+            drop(tx);
+            confirmed
+        };
+        let (confirmed, ()) = tokio::join!(enforce, dispatch);
+        assert!(!confirmed);
+        assert!(tuner.profiles[&6].chips[0].operating_mhz < 625);
+        assert_eq!(tuner.profiles[&6].chips[1].operating_mhz, 625);
     }
 
     #[tokio::test]
@@ -8718,6 +10554,65 @@ mod tests {
             AutoTuner::assess_voltage_window(&snapshot, 2, 0.5, 3.0),
             VoltageWindowDecision::LowConfidence
         );
+    }
+
+    #[tokio::test]
+    async fn voltage_search_does_not_step_after_temperature_loss_in_extension() {
+        let config = AutoTunerConfig {
+            measurement_window_s: 3,
+            ..AutoTunerConfig::default()
+        };
+        let mut tuner = AutoTuner::new(
+            config,
+            600,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        let (freq_tx, mut freq_rx) = mpsc::channel(4);
+        let (stats_tx, mut stats_rx) = mpsc::channel(4);
+        let shutdown = CancellationToken::new();
+        let dispatcher = tokio::spawn(async move {
+            let mut voltage_commands = Vec::new();
+            while let Some(command) = freq_rx.recv().await {
+                match command {
+                    FreqCommand::SetVoltage {
+                        voltage_mv, ack_tx, ..
+                    } => {
+                        voltage_commands.push(voltage_mv);
+                        let reply = if voltage_commands.len() == 1 {
+                            Ok(voltage_mv)
+                        } else {
+                            Err("unexpected voltage step after missing sensor data".into())
+                        };
+                        ack_tx.unwrap().send(reply).unwrap();
+                    }
+                    FreqCommand::Barrier { ack_tx } => ack_tx.send(()).unwrap(),
+                    FreqCommand::BeginMeasurement { ack_tx, .. } => {
+                        let mut first = make_snapshot(6, 1, 0.0, Some(45.0));
+                        first.measurement_epoch = 1;
+                        first.chip_nonces[0] = 1;
+                        let mut next = make_snapshot(6, 1, 0.0, None);
+                        next.measurement_epoch = 1;
+                        ack_tx.send(Some(1)).unwrap();
+                        stats_tx.send(first).await.unwrap();
+                        stats_tx.send(next).await.unwrap();
+                    }
+                    _ => panic!("unexpected dispatcher command during voltage search"),
+                }
+            }
+            voltage_commands
+        });
+
+        let result = tuner
+            .optimize_voltage(6, 1, 9100, &freq_tx, &mut stats_rx, &shutdown)
+            .await;
+        drop(freq_tx);
+        assert_eq!(dispatcher.await.unwrap(), [9100]);
+        assert!(matches!(
+            result,
+            Err(crate::AutoTunerError::Config(detail)) if detail.contains("fresh board temperature")
+        ));
     }
 
     #[test]
@@ -9345,35 +11240,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_schedule_target_uses_dps_step_and_restore_marker() {
-        let config = AutoTunerConfig {
-            power_step_w: 300,
-            total_power_limit_w: 1800,
-            ..Default::default()
-        };
-        let tuner = AutoTuner::new(
-            config,
-            650,
-            "BM1387".to_string(),
-            "pic16".to_string(),
-            default_power_calibration(),
-        );
-
-        assert_eq!(
-            tuner.next_scheduled_power_target(Some(900), Some(1500)),
-            Some(1200)
-        );
-        assert_eq!(
-            tuner.next_scheduled_power_target(Some(1200), Some(1500)),
-            Some(1500)
-        );
-        assert_eq!(
-            tuner.next_scheduled_power_target(None, Some(1500)),
-            Some(1500)
-        );
-        assert_eq!(tuner.next_scheduled_power_target(Some(900), None), None);
-    }
 
     #[test]
     fn test_resume_state_gate_invalidates_stale_hardware() {
@@ -10039,6 +11905,670 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------------
+    // W4-D4: in-loop power-target V actuation (default OFF) — wiring tests.
+    // The pure coordinator decision ladder (gates, readback lie/lag,
+    // divergence, single-writer property) lives in power_pid::tests.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn power_target_voltage_actuation_default_off_never_constructs() {
+        // Default config + a measured PMBus sample on the capable platform:
+        // the coordinator is never constructed — the loop is frequency-only,
+        // byte-identical to the pre-W4-D4 path.
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        // No dispatcher: the receiver MUST be dropped, not merely bound — a
+        // bound-but-unserved receiver makes every ack await hang forever (the
+        // W4-D4 prior-attempt stall; these tests are ack-driven).
+        drop(freq_rx);
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+        assert_eq!(
+            tuner.watt_voltage_disabled_for_test(),
+            None,
+            "default-off: no coordinator, no V actuation"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // W15-D4: watts-anchored targeting (default OFF) — wiring tests.
+    // The pure controller law (rails, state machine, audit) lives in
+    // watts_anchor::tests against the simulated plant.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn watts_anchor_default_off_keeps_bare_watt_pid_path() {
+        // Default config + a measured PMBus sample: the anchor is never
+        // constructed — the Power path runs the bare W4-D4 watt PID,
+        // byte-identical to the pre-W15 loop.
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        drop(freq_rx);
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+        assert!(
+            tuner.watts_anchor.is_none(),
+            "default-off must never construct the anchor"
+        );
+        assert!(
+            tuner.watt_target.is_some(),
+            "the bare watt PID still owns the allocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn watts_anchor_opt_in_constructs_and_publishes_status() {
+        // Opt-in + Power mode + a fresh measured sample: the anchor is
+        // constructed on the first Power tick and its status snapshot is
+        // published on the watch channel (converging, telemetry fresh).
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        config.watts_anchor.enabled = true;
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (watch_tx, watch_rx) = tokio::sync::watch::channel(None);
+        tuner.set_watts_anchor_watch(watch_tx);
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        drop(freq_rx);
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+        assert!(
+            tuner.watts_anchor.is_some(),
+            "opt-in must construct the anchor on the first Power tick"
+        );
+        let status = watch_rx
+            .borrow()
+            .clone()
+            .expect("anchor status must publish on the watch channel");
+        assert_eq!(status.state, "converging");
+        assert!(status.telemetry_fresh);
+        assert_eq!(status.telemetry_fallback_episodes, 0);
+    }
+
+    #[tokio::test]
+    async fn power_target_voltage_actuation_refused_without_capability() {
+        // Opt-in on a platform whose capability REFUSES in-loop V actuation
+        // (C1-F4): the flag is set and a measured sample flows, but no
+        // coordinator is ever constructed — the loop stays frequency-only.
+        // (The capability field is force-flipped directly so the run keeps a
+        // uniform BM1387/PIC16 chain set — otherwise the mixed-family
+        // early-return would mask the gate under test.)
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        config.power_target_voltage_actuation = true;
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.capabilities.power_target_voltage_actuation_supported = false;
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        // Dropped receiver (see the default-off test): no dispatcher serves
+        // acks here — the frequency-only allocation runs against a dead
+        // channel and must still terminate.
+        drop(freq_rx);
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+        assert_eq!(
+            tuner.watt_voltage_disabled_for_test(),
+            None,
+            "capability refusal: no coordinator is ever constructed (freq-only stays)"
+        );
+    }
+
+    #[tokio::test]
+    async fn power_target_voltage_dispatch_failure_failsafes_to_freq_only() {
+        // Opt-in + capable platform + measured sample: a V move is proposed
+        // on the first Power tick. With the dispatcher receiver dropped the
+        // guarded SET_VOLTAGE fails → failsafe: revert attempt, PERMANENT
+        // session disable, rails keep their verified (seed) values, and the
+        // next Power tick proceeds frequency-only.
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        config.power_target_voltage_actuation = true;
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        // The dispatcher receiver is DROPPED so the guarded SET_VOLTAGE send
+        // itself fails (channel closed) — the apply-dispatch failure path.
+        // A merely-bound receiver would hang the ack await (prior-attempt
+        // stall).
+        drop(freq_rx);
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+
+        assert_eq!(
+            tuner.watt_voltage_disabled_for_test(),
+            Some(true),
+            "dispatch failure must latch the permanent V-actuation disable"
+        );
+        assert_eq!(
+            tuner.watt_voltage_verified_rail_for_test(6),
+            Some(Some(9100)),
+            "the rail never advanced past its verified seed"
+        );
+
+        // The session stays frequency-only afterwards — even with the
+        // sample still measured, no further V move is attempted.
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+        assert_eq!(tuner.watt_voltage_disabled_for_test(), Some(true));
+        assert_eq!(tuner.watt_voltage_verified_rail_for_test(6), Some(Some(9100)));
+    }
+
+    /// W4-D4 wiring: mock dispatcher for the V-actuation tests. Serves the
+    /// REAL `FreqCommand::SetVoltage` / `FreqCommand::VerifyVoltage` path —
+    /// SET acks with the commanded rail; VERIFY acks with a caller-chosen
+    /// readback plant (truthful / stale / erroring) so the readback
+    /// LIE / LAG / OK outcomes are exercised end-to-end through the tuner's
+    /// own dispatch code, not a stub of it. Voltage-class traffic is
+    /// recorded for assertions; everything else is drained.
+    async fn spawn_mock_voltage_dispatcher(
+        mut freq_rx: mpsc::Receiver<FreqCommand>,
+        readback_plant: impl Fn(u8, u16) -> std::result::Result<Option<u16>, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<(u8, u16)>>>,
+        Arc<std::sync::Mutex<Vec<(u8, u16)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let sets: Arc<std::sync::Mutex<Vec<(u8, u16)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let verifies: Arc<std::sync::Mutex<Vec<(u8, u16)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plant = Arc::new(readback_plant);
+        let sets_handle = sets.clone();
+        let verifies_handle = verifies.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(command) = freq_rx.recv().await {
+                match command {
+                    FreqCommand::SetVoltage {
+                        chain_id,
+                        voltage_mv,
+                        ack_tx,
+                    } => {
+                        if let Some(ack) = ack_tx {
+                            let _ = ack.send(Ok(voltage_mv));
+                        }
+                        sets_handle
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((chain_id, voltage_mv));
+                    }
+                    FreqCommand::VerifyVoltage {
+                        chain_id,
+                        target_mv,
+                        ack_tx,
+                    } => {
+                        let reply = plant(chain_id, target_mv);
+                        if let Some(ack) = ack_tx {
+                            let _ = ack.send(reply);
+                        }
+                        verifies_handle
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((chain_id, target_mv));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (sets, verifies, handle)
+    }
+
+    fn record<T>(log: &Arc<std::sync::Mutex<Vec<T>>>) -> Vec<T>
+    where
+        T: Clone,
+    {
+        log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[tokio::test]
+    async fn power_target_voltage_move_executes_via_dispatcher_and_commits_verified_rail() {
+        // Opt-in + capable platform + measured sample + truthful readback:
+        // the FIRST Power tick proposes one 20 mV descent; the tuner executes
+        // it through the real guarded SET_VOLTAGE dispatch, readback-VERIFYs
+        // it, and commits the VERIFIED rail to the chain profile (so the
+        // power model's V² term sees the rail the hardware is on). The V move
+        // owns the tick — exactly one SET + one VERIFY, no SetChipFreq.
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        config.power_target_voltage_actuation = true;
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        let (sets, verifies, dispatcher) =
+            spawn_mock_voltage_dispatcher(freq_rx, |_, target_mv| Ok(Some(target_mv))).await;
+
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+
+        assert_eq!(
+            tuner.watt_voltage_disabled_for_test(),
+            Some(false),
+            "truthful readback: coordinator live, no failsafe"
+        );
+        assert_eq!(
+            tuner.watt_voltage_verified_rail_for_test(6),
+            Some(Some(9080)),
+            "one bounded 20 mV descent verified"
+        );
+        assert_eq!(record(&sets), vec![(6, 9080)], "exactly one guarded SET_VOLTAGE");
+        assert_eq!(
+            record(&verifies),
+            vec![(6, 9080)],
+            "exactly one readback VERIFY — the V move owned the tick"
+        );
+        assert_eq!(
+            tuner
+                .profiles
+                .get(&6)
+                .and_then(|profile| profile.optimal_voltage_mv),
+            Some(9080),
+            "verified rail committed to the profile (power model sees the real rail)"
+        );
+        dispatcher.abort();
+    }
+
+    #[tokio::test]
+    async fn power_target_voltage_readback_lie_at_dispatcher_reverts_and_latches() {
+        // READBACK-LIE through the real dispatch path: SET acks fine, but the
+        // VERIFY readback reports the PRE-MOVE rail (stale/lying plant).
+        // Failsafe: guarded revert SET back to the last verified rail,
+        // PERMANENT session disable, freq-only afterwards.
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        config.power_target_voltage_actuation = true;
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        let (sets, verifies, dispatcher) =
+            spawn_mock_voltage_dispatcher(freq_rx, |_, _target_mv| Ok(Some(9100))).await;
+
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+
+        assert_eq!(
+            tuner.watt_voltage_disabled_for_test(),
+            Some(true),
+            "readback lie must latch the permanent V-actuation disable"
+        );
+        assert_eq!(
+            tuner.watt_voltage_verified_rail_for_test(6),
+            Some(Some(9100)),
+            "verified rail never advanced past the seed"
+        );
+        assert_eq!(
+            record(&sets),
+            vec![(6, 9080), (6, 9100)],
+            "the move (9080) then the guarded revert (9100)"
+        );
+        assert_eq!(record(&verifies), vec![(6, 9080), (6, 9100)]);
+        assert_eq!(
+            tuner
+                .profiles
+                .get(&6)
+                .and_then(|profile| profile.optimal_voltage_mv),
+            None,
+            "the lying rail was never committed to the profile"
+        );
+        dispatcher.abort();
+    }
+
+    #[tokio::test]
+    async fn voltage_restore_without_readback_fences_runtime_tuning() {
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig {
+                target_mode: TuneTarget::Power,
+                target_watts: 1_000,
+                power_target_voltage_actuation: true,
+                ..Default::default()
+            },
+            500,
+            "BM1387".into(),
+            "pic16".into(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (tx, rx) = mpsc::channel(8);
+        let (sets, verifies, dispatcher) = spawn_mock_voltage_dispatcher(rx, |_, target| {
+            if target == 9_080 { Ok(Some(9_100)) } else { Ok(None) }
+        }).await;
+
+        tuner.apply_target_mode_for_test(&tx).await;
+        assert_eq!(tuner.state, TunerState::Failed);
+        assert_eq!(tuner.unresolved_runtime_rail, Some((6, 9_080)));
+        assert!(!tuner.profiles.contains_key(&6));
+        assert_eq!(record(&verifies), [(6, 9_080), (6, 9_100)]);
+        tuner.apply_target_mode_for_test(&tx).await;
+        assert_eq!(record(&sets), [(6, 9_080), (6, 9_100)]);
+        dispatcher.abort();
+    }
+
+    #[test]
+    fn power_target_voltage_failsafe_status_names_stranded_rail() {
+        // D4-F2 (C3 fold): the terminal status line must name the chain and
+        // the stranded millivolts when the revert was refused, and stay the
+        // plain frequency-only line otherwise.
+        let plain = AutoTuner::power_target_voltage_failsafe_status(None);
+        assert!(plain.contains("frequency-only"));
+        assert!(!plain.contains("STRANDED"));
+        let stranded = AutoTuner::power_target_voltage_failsafe_status(Some((6, 9080)));
+        assert!(stranded.contains("STRANDED RAIL"));
+        assert!(stranded.contains('6'));
+        assert!(stranded.contains("9080"));
+        assert!(stranded.contains("operator"));
+    }
+
+    // ---- W6d-F2: self-calibration wiring ----
+
+    #[test]
+    fn selfcal_default_off_constructs_no_session() {
+        // Default config ⇒ no session ever constructed ⇒ the post-gate
+        // path is byte-identical (E2 §4.2, pinned). The runtime status
+        // carries no selfcal block at all.
+        let config = AutoTunerConfig::default();
+        assert!(!config.selfcal_enabled);
+        assert!(!crate::selfcal::selfcal_enabled_effective(
+            config.selfcal_enabled,
+            None,
+        ));
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        assert!(tuner.selfcal.is_none(), "no session while default-off");
+        assert!(tuner.selfcal_store.is_none());
+        assert_eq!(tuner.selfcal_command_epoch, 0);
+        assert!(
+            tuner.selfcal_status_snapshot().is_none(),
+            "status carries no selfcal block while default-off"
+        );
+        let status = tuner.build_runtime_status("idle", None);
+        assert!(status.selfcal.is_none());
+        // The background consult lets the watt loop run.
+        assert!(tuner.selfcal_background_consult());
+    }
+
+    #[test]
+    fn selfcal_status_snapshot_surfaces_refusal_verbatim() {
+        // A refused session surfaces its reason verbatim in the runtime
+        // status block — the same honesty as `NotTunableReason` (E2 §3.3).
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig::default(),
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        let init = crate::selfcal::SessionInit {
+            fingerprint: AutoTuner::selfcal_fingerprint_from_chain_infos(&[]),
+            medium: dcentrald_common::cooling_medium::CoolingMedium::Air,
+            tier: crate::selfcal::SelfCalTier::MeasuredFreqOnly,
+            prior_c_eff: 0.000116,
+            static_watts: 30.0,
+            stock_nominal_mhz: 600,
+            guard_freq_max_mhz: 650,
+            guard_chain_volt_mv: Some((8400, 9400)),
+            entry_rails_mv: vec![(6, 9000)],
+            freq_probe_step_mhz: 25,
+            started_at_unix_s: 0,
+            is_recal: false,
+            recal_cause: None,
+            sensor_tau_s: crate::selfcal::SELFCAL_SENSOR_TAU_DEFAULT_S,
+        };
+        let mut session = crate::selfcal::Session::new(
+            init,
+            crate::selfcal::SelfCalBounds {
+                timeout_s: 2700,
+                observe_min_samples: 12,
+                provisional_h: 24,
+                allow_estimate_tier: false,
+            },
+        );
+        let points = [crate::selfcal::ChainOperatingPoint {
+            chain_id: 6,
+            chip_count: 63,
+            voltage_v: 8.8,
+            mean_freq_mhz: 600.0,
+        }];
+        // 0.45x consistent lie: out-of-band level ratio -> feed_lie.
+        let x = points[0].v_squared_f();
+        let truth = 0.000116 * x + 30.0;
+        let mut refused = None;
+        for i in 0..8usize {
+            let sample = crate::pmbus_power_sample(0.45 * truth);
+            let tick = crate::selfcal::SelfCalTick {
+                sample: Some(sample),
+                chain_points: &points,
+                ..crate::selfcal::SelfCalTick::bare(i as u64 * 5)
+            };
+            if let crate::selfcal::SelfCalAction::Refused(reason) = session.tick(&tick, None) {
+                refused = Some(reason);
+                break;
+            }
+        }
+        assert_eq!(
+            refused,
+            Some(crate::selfcal::RefusalReason::FeedLie),
+            "0.45x refuses feed_lie"
+        );
+        tuner.selfcal = Some(session);
+        let status = tuner.build_runtime_status("parked", None);
+        let selfcal = status.selfcal.expect("selfcal block surfaces");
+        assert_eq!(selfcal.refusal_reason.as_deref(), Some("feed_lie"));
+        assert_eq!(selfcal.state, "refused");
+        assert_eq!(selfcal.feed_verdict.as_deref(), Some("lie"));
+    }
+
+    #[test]
+    fn selfcal_commissioned_store_feeds_power_model_only_for_measured_tiers() {
+        // The per-UNIT commissioned c_eff lifts the power model ONLY for
+        // measured tiers in Provisional/Commissioned state (C1-F4; the
+        // family derate otherwise stays).
+        let mut tuner = AutoTuner::new(
+            AutoTunerConfig::default(),
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        let prior = PowerModel::new_for_chip(0x1387).c_eff();
+
+        let mut store = crate::selfcal::UnitCalibrationStore::default();
+        store.state = crate::selfcal::StoreState::Provisional;
+        store.power.tier = crate::selfcal::SelfCalTier::MeasuredFreqOnly.as_str().to_string();
+        store.power.per_chain.push(crate::selfcal::ChainPowerRow {
+            chain_id: 6,
+            c_eff: 1.5e-4,
+            prior_ratio: 1.29,
+            r_squared: 0.92,
+            n_samples: 60,
+            n_freq_points: 4,
+            n_volt_points: 1,
+            single_rail: true,
+        });
+        tuner.selfcal_store = Some(store);
+        assert!((tuner.power_model_for_chip(0x1387).c_eff() - 1.5e-4).abs() < 1e-12);
+
+        // Refused store: derate stays (prior untouched).
+        if let Some(store) = tuner.selfcal_store.as_mut() {
+            store.state = crate::selfcal::StoreState::Refused;
+        }
+        assert!((tuner.power_model_for_chip(0x1387).c_eff() - prior).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn power_target_voltage_single_writer_runtime_mirror_refuses() {
+        // D4-F1 (C3 fold): the in-memory state `validate()` refuses at load
+        // (TOML flag + voltage_optimization / dvfs_enabled) is exactly what a
+        // LAB env opt-in produces at runtime — the coordinator must be
+        // refused construction by the runtime mirror in
+        // `coordinate_power_target_voltage`, for EITHER conflicting writer.
+        for variant in ["voltage_optimization", "dvfs_enabled"] {
+            let mut config = AutoTunerConfig::default();
+            config.target_mode = TuneTarget::Power;
+            config.target_watts = 1000;
+            config.power_target_voltage_actuation = true;
+            match variant {
+                "voltage_optimization" => config.voltage_optimization = true,
+                _ => config.dvfs_enabled = true,
+            }
+            let mut tuner = AutoTuner::new(
+                config,
+                500,
+                "BM1387".to_string(),
+                "pic16".to_string(),
+                default_power_calibration(),
+            );
+            tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+            tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+            let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+            drop(freq_rx);
+            tuner.apply_target_mode_for_test(&freq_tx).await;
+            assert_eq!(
+                tuner.watt_voltage_disabled_for_test(),
+                None,
+                "D4-F1 ({variant}): runtime single-writer mirror must refuse construction"
+            );
+        }
+    }
+
+    /// D4-F1: serializes real-process env mutation for
+    /// `DCENT_POWER_TARGET_VOLTAGE_ACTUATION` (same pattern as
+    /// `VOLTAGE_AUTOTUNE_ENV_LOCK` above).
+    static POWER_TARGET_V_ACTUATION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[tokio::test]
+    async fn power_target_voltage_env_optin_single_writer_mirror_refuses() {
+        // D4-F1, the env vector: a LAB build with
+        // `DCENT_POWER_TARGET_VOLTAGE_ACTUATION=1` + TOML
+        // `voltage_optimization = true` loads clean past validate() (the env
+        // is invisible to it) — the runtime mirror must still refuse
+        // construction. The lab-compiled control branch proves the refusal
+        // came from the MIRROR (same env, no conflicting writer ⇒
+        // constructs), not from the env being inert.
+        let _env_guard = POWER_TARGET_V_ACTUATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = crate::config::POWER_TARGET_VOLTAGE_ACTUATION_ENV;
+        let prev = std::env::var(key).ok();
+        std::env::set_var(key, "1");
+
+        let mut config = AutoTunerConfig::default();
+        config.target_mode = TuneTarget::Power;
+        config.target_watts = 1000;
+        config.voltage_optimization = true; // NOT combinable with the TOML flag — the env vector
+        let mut tuner = AutoTuner::new(
+            config,
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+        tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+        let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+        drop(freq_rx);
+        tuner.apply_target_mode_for_test(&freq_tx).await;
+        assert_eq!(
+            tuner.watt_voltage_disabled_for_test(),
+            None,
+            "env opt-in + voltage_optimization: runtime mirror must refuse construction"
+        );
+
+        if dcentrald_common::lab_env::compiled() {
+            // Non-vacuous control (lab only — without the feature the env is
+            // inert and construction is refused by the static gate instead):
+            // same env opt-in WITHOUT the conflicting writer constructs the
+            // coordinator (the dead dispatcher then trips the apply
+            // failsafe, proving a move was proposed).
+            let mut config = AutoTunerConfig::default();
+            config.target_mode = TuneTarget::Power;
+            config.target_watts = 1000;
+            let mut tuner = AutoTuner::new(
+                config,
+                500,
+                "BM1387".to_string(),
+                "pic16".to_string(),
+                default_power_calibration(),
+            );
+            tuner.profiles.insert(6, make_test_profile(6, 3, 650));
+            tuner.last_power_sample = Some(crate::pmbus_power_sample(900.0));
+            let (freq_tx, freq_rx) = mpsc::channel::<FreqCommand>(8);
+            drop(freq_rx);
+            tuner.apply_target_mode_for_test(&freq_tx).await;
+            assert_eq!(
+                tuner.watt_voltage_disabled_for_test(),
+                Some(true),
+                "lab env opt-in without a conflicting writer must construct the coordinator"
+            );
+        }
+
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+
     #[tokio::test]
     async fn apply_night_power_command_adopts_on_running_power_tuner() {
         let mut config = AutoTunerConfig::default();
@@ -10053,7 +12583,21 @@ mod tests {
         );
         tuner.force_state_for_test(TunerState::BackgroundAdjust);
         tuner.set_night_hour_override_for_test(23);
-        let (freq_tx, _freq_rx) = mpsc::channel::<FreqCommand>(8);
+        tuner.profiles.insert(6, make_test_profile(6, 3, 550));
+        let (freq_tx, mut freq_rx) = mpsc::channel::<FreqCommand>(8);
+        let dispatcher = tokio::spawn(async move {
+            while let Some(command) = freq_rx.recv().await {
+                match command {
+                    FreqCommand::SetChipFreq { freq_mhz, ack_tx: Some(ack_tx), .. } => {
+                        let _ = ack_tx.send(Ok(freq_mhz));
+                    }
+                    FreqCommand::Barrier { ack_tx } => {
+                        let _ = ack_tx.send(());
+                    }
+                    _ => {}
+                }
+            }
+        });
         tuner.apply_target_mode_for_test(&freq_tx).await;
         assert_eq!(
             tuner.last_resolved_power_target_watts_for_test(),
@@ -10098,12 +12642,16 @@ mod tests {
         let live = status
             .night_power
             .expect("live status must publish night_power");
-        assert!(live.matches_saved(true, 22, 7, 40));
-        let truth = crate::night_mode_read_truth(true, 22, 7, 40, Some(&live));
+        assert!(live.matches_saved(&crate::config::NightPowerPolicy::from_home_night_mode(
+            true, 22, 7, 40, live.timezone_offset_hours,
+        )));
+        let truth = crate::night_mode_read_truth(&live, Some(&live));
         assert!(
             truth.runtime_adopted,
             "GET truth helper must report adopted after the live command"
         );
+        drop(freq_tx);
+        dispatcher.await.unwrap();
     }
 
     // ===================================================================
@@ -10556,6 +13104,396 @@ mod tests {
         if json.contains("estimated_efficiency_jth") {
             assert!(json.contains("efficiency_jth_estimated"));
         }
+    }
+
+    // --  / R1 §2.4: CoolingMediumChanged choreography ---------------
+
+    use dcentrald_common::cooling_medium::CoolingMedium as TestCoolingMedium;
+
+    fn cooling_medium_tuner() -> AutoTuner {
+        AutoTuner::new(
+            AutoTunerConfig::default(),
+            500,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        )
+    }
+
+    /// A real medium change: variant guard re-resolves under the new medium,
+    /// the AtmStep ceiling is CLEARED on the broadcast chain, the warm
+    /// selfcal store is dropped, and the cold-recal cause
+    /// (`CoolingMediumChange`) is armed. An unchanged medium is idempotent.
+    #[tokio::test]
+    async fn cooling_medium_changed_clears_atm_step_and_reresolves_guard() {
+        use crate::FreqCommand;
+
+        let mut tuner = cooling_medium_tuner();
+        // Daemon-installed BoardDesc facet: undeclared (None) today.
+        assert_eq!(tuner.effective_cooling_medium(), TestCoolingMedium::Air);
+        tuner.set_variant_cooling(
+            None,
+            dcentrald_common::cooling_medium::CANONICAL_FORCED_AIR_LADDER,
+        );
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<crate::AutoTunerCommand>(4);
+        tuner.set_command_receiver(cmd_rx);
+        let (freq_tx, mut freq_rx) = mpsc::channel::<FreqCommand>(8);
+
+        // Idempotent first: announcing the already-effective Air medium
+        // clears nothing.
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(crate::AutoTunerCommand::CoolingMediumChanged {
+                medium: TestCoolingMedium::Air,
+                ack_tx,
+            })
+            .await
+            .expect("send unchanged medium");
+        assert!(tuner.tick_runtime_commands_for_test(&freq_tx).await);
+        let result = ack_rx.await.expect("ack");
+        assert!(!result.applied_runtime);
+        assert!(freq_rx.try_recv().is_err(), "no freq command on a no-op");
+
+        // Real change: Air → Hydro (the operator declares an external loop).
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(crate::AutoTunerCommand::CoolingMediumChanged {
+                medium: TestCoolingMedium::Hydro,
+                ack_tx,
+            })
+            .await
+            .expect("send medium change");
+        assert!(tuner.tick_runtime_commands_for_test(&freq_tx).await);
+        let result = ack_rx.await.expect("ack");
+        assert!(result.applied_runtime);
+        assert!(matches!(
+            result.status,
+            crate::AutoTunerCommandStatus::Applied
+        ));
+
+        // The AtmStep ceiling clear went out on the broadcast chain id.
+        let cmd = freq_rx
+            .try_recv()
+            .expect("the AtmStep clear must be dispatched");
+        match cmd {
+            FreqCommand::SetFrequencyLimit {
+                chain_id,
+                max_freq_mhz,
+                source,
+                ..
+            } => {
+                assert_eq!(chain_id, 0xFF, "broadcast to every active chain");
+                assert_eq!(max_freq_mhz, None, "the ceiling must be CLEARED");
+                assert_eq!(source, crate::FrequencyLimitSource::AtmStep);
+            }
+            other => panic!("expected SetFrequencyLimit, got {other:?}"),
+        }
+        assert!(freq_rx.try_recv().is_err(), "exactly one freq command");
+
+        // The guard + selfcal keying now see the runtime medium.
+        assert_eq!(tuner.effective_cooling_medium(), TestCoolingMedium::Hydro);
+        assert_eq!(
+            tuner.variant_cooling_medium,
+            Some(TestCoolingMedium::Hydro),
+            "the operator act overrides the BoardDesc facet for the guard"
+        );
+        // The cold-recal cause is armed.
+        assert_eq!(
+            tuner.selfcal_recal_pending,
+            Some(crate::selfcal::RecalCause::CoolingMediumChange)
+        );
+        assert!(
+            tuner.selfcal_store.is_none(),
+            "the warm store must be dropped — no warm transfer on a medium change"
+        );
+    }
+
+    /// Class 3 (R1 test 3): a medium label change forces the selfcal
+    /// COLD-START path — the store's commissioned rows are NOT applied and
+    /// the reason names the cooling-medium change; warm transfer is
+    /// impossible (F2 pin). Also pins the RecalCause wire string.
+    #[tokio::test]
+    async fn cooling_medium_changed_forces_selfcal_cold_recal() {
+        use crate::selfcal::{UnitCalibrationStore, WarmStartDecision};
+
+        // (a) Store-level pin: a commissioned store under Air refused for
+        // Hydro AND for the reverse direction (Hydro → Air — the fail-safe
+        // fallback direction).
+        let dir = std::env::temp_dir().join(format!(
+            "dcentos-medium-recal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store = UnitCalibrationStore::default();
+        let fingerprint = store.hardware_fingerprint.clone();
+        store.cooling_medium =
+            crate::selfcal::cooling_medium_label(TestCoolingMedium::Air).to_string();
+        store
+            .save_atomic(&dir.join("air.json"))
+            .expect("save air-keyed store");
+        for medium in [TestCoolingMedium::Hydro, TestCoolingMedium::Immersion] {
+            match UnitCalibrationStore::load_warm_start_eligible(
+                &dir.join("air.json"),
+                &fingerprint,
+                medium,
+            )
+            .expect("load eligible")
+            {
+                WarmStartDecision::ColdStart { reason } => {
+                    assert!(
+                        reason.contains("cooling-medium change"),
+                        "reason must name the cooling-medium change: {reason}"
+                    );
+                }
+                WarmStartDecision::WarmStart(_) => {
+                    panic!("medium change must NEVER warm-transfer (F2 pin)")
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (b) Tuner-level pin: a tuner RUNNING under Hydro (runtime medium
+        // armed) with a warm store loaded has the store dropped by the
+        // CoolingMediumChanged fallback command and the recal cause fires.
+        let mut tuner = cooling_medium_tuner();
+        tuner.runtime_cooling_medium = Some(TestCoolingMedium::Hydro);
+        tuner.variant_cooling_medium = Some(TestCoolingMedium::Hydro);
+        assert_eq!(tuner.effective_cooling_medium(), TestCoolingMedium::Hydro);
+        tuner.selfcal_store = Some({
+            let mut store = UnitCalibrationStore::default();
+            store.cooling_medium = crate::selfcal::cooling_medium_label(
+                TestCoolingMedium::Hydro,
+            )
+            .to_string();
+            store
+        });
+        assert!(tuner.selfcal_store.is_some());
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<crate::AutoTunerCommand>(4);
+        tuner.set_command_receiver(cmd_rx);
+        let (freq_tx, _freq_rx) = mpsc::channel::<FreqCommand>(8);
+        // Fail-safe direction: Hydro → Air (the only automatic movement).
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(crate::AutoTunerCommand::CoolingMediumChanged {
+                medium: TestCoolingMedium::Air,
+                ack_tx,
+            })
+            .await
+            .expect("send fallback medium");
+        assert!(tuner.tick_runtime_commands_for_test(&freq_tx).await);
+        assert!(ack_rx.await.expect("ack").applied_runtime);
+        assert!(tuner.selfcal_store.is_none());
+        assert_eq!(
+            tuner.selfcal_recal_pending,
+            Some(crate::selfcal::RecalCause::CoolingMediumChange)
+        );
+        // The RecalCause wire string (telemetry contract).
+        assert_eq!(
+            crate::selfcal::RecalCause::CoolingMediumChange.as_str(),
+            "cooling_medium_change"
+        );
+    }
+
+    #[test]
+    fn wp38_resume_requires_v2_firmware_and_hardware() {
+        let dir = std::env::temp_dir().join(format!(
+            "dcent_wp38_resume_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut cfg = AutoTunerConfig::default();
+        cfg.profile_path = dir.display().to_string();
+        let fw_a = crate::AutotunerFirmwareIdentity::daemon_elf("a".repeat(64), Some("0.11.0".into()));
+        let fw_b = crate::AutotunerFirmwareIdentity::daemon_elf("b".repeat(64), Some("0.11.0".into()));
+
+        let mut tuner = AutoTuner::new(
+            cfg.clone(),
+            600,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        tuner.set_firmware_identity(fw_a.clone());
+
+        let profile = make_test_profile(6, 3, 625);
+        let candidates = vec![WarmStartCandidate {
+            chain_id: 6,
+            chip_count: 3,
+            chip_id: 0x1387,
+            profile: profile.clone(),
+        }];
+        let mut map = HashMap::new();
+        map.insert(6, profile.clone());
+        let fp = tuner.resume_fingerprint_for_profiles(&map);
+
+        // Missing file => LegacyNoState.
+        assert!(matches!(
+            tuner.load_resume_state_gate(&candidates),
+            ResumeStateGate::LegacyNoState
+        ));
+
+        // Literal v1 state on disk with matching hardware => Invalid (never warm-started).
+        let v1 = crate::AutotunerResumeState {
+            version: crate::AUTOTUNER_STATE_VERSION_V1,
+            saved_at_unix_s: 1_700_000_000,
+            fingerprint: fp.clone(),
+            chains: crate::AutotunerResumeState::from_profiles(&map, fp.clone()).chains,
+        };
+        let state_path = tuner.resume_state_path();
+        std::fs::write(&state_path, toml::to_string_pretty(&v1).unwrap()).unwrap();
+        assert!(matches!(
+            tuner.load_resume_state_gate(&candidates),
+            ResumeStateGate::Invalid
+        ));
+        assert_eq!(
+            tuner.resume_state_status.as_ref().map(|s| s.status.as_str()),
+            Some("invalid")
+        );
+        assert_eq!(
+            tuner.resume_state_status.as_ref().map(|s| s.matched_chains),
+            Some(0)
+        );
+
+        // Save v2 state with fw_a => matching fw_a + hardware returns Matched.
+        tuner.profiles.insert(6, profile.clone());
+        tuner.save_resume_state();
+        assert!(matches!(
+            tuner.load_resume_state_gate(&candidates),
+            ResumeStateGate::Matched(_)
+        ));
+        assert_eq!(
+            tuner.resume_state_status.as_ref().map(|s| s.status.as_str()),
+            Some("matched")
+        );
+
+        // Firmware change (fw_b) with identical hardware => Invalid.
+        tuner.set_firmware_identity(fw_b);
+        assert!(matches!(
+            tuner.load_resume_state_gate(&candidates),
+            ResumeStateGate::Invalid
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wp38_psu_ceiling_covers_all_targets_and_transitions() {
+        let mut cfg = AutoTunerConfig {
+            target_mode: TuneTarget::Hashrate,
+            total_power_limit_w: 0, // unset operator total limit
+            min_freq_mhz: 200,
+            max_freq_mhz: 700,
+            backoff_step_mhz: 25,
+            ..AutoTunerConfig::default()
+        };
+        cfg.target_watts = 1500;
+        let mut tuner = AutoTuner::new(
+            cfg,
+            650,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        // Identified small PSU (500 W DC * 0.90 = 450 W ceiling) with total_power_limit_w == 0.
+        tuner.set_psu_budget_ceiling(crate::PsuBudgetCeiling {
+            psu_model: Some("SmallBenchPSU".into()),
+            psu_continuous_dc_rating_w: Some(500),
+            psu_margin_fraction: 0.90,
+            ac_circuit_limit_w: None,
+            ac_to_dc_efficiency: 0.88,
+            total_power_limit_w: 0,
+        });
+        assert_eq!(tuner.effective_unit_power_limit_w(), Some(450));
+
+        tuner.install_profile_for_test(6, make_test_profile(6, 63, 650));
+        tuner.force_state_for_test(TunerState::BackgroundAdjust);
+        let chain_infos = tuner.runtime_chain_infos_from_profiles();
+
+        let (freq_tx, mut freq_rx) = mpsc::channel(256);
+        let dispatcher = tokio::spawn(async move {
+            let mut downclocks = 0usize;
+            while let Some(cmd) = freq_rx.recv().await {
+                match cmd {
+                    FreqCommand::SetChipFreq { freq_mhz, ack_tx, .. } => {
+                        assert!(freq_mhz < 650, "PSU ceiling must back off chips below 650 MHz");
+                        downclocks += 1;
+                        if let Some(tx) = ack_tx {
+                            let _ = tx.send(Ok(freq_mhz));
+                        }
+                    }
+                    FreqCommand::Barrier { ack_tx } => {
+                        let _ = ack_tx.send(());
+                    }
+                    _ => {}
+                }
+            }
+            downclocks
+        });
+
+        let limit = tuner.effective_unit_power_limit_w().unwrap();
+        let _confirmed = tuner
+            .enforce_total_power_limit_at(&chain_infos, &freq_tx, limit)
+            .await;
+        drop(freq_tx);
+        let downclocks = dispatcher.await.unwrap();
+        assert!(
+            downclocks > 0,
+            "PSU ceiling must dispatch downward frequencies even in Hashrate mode with total_power_limit_w=0"
+        );
+    }
+
+    #[tokio::test]
+    async fn wp38_clamped_characterization_never_certifies_requested_point() {
+        let mut cfg = AutoTunerConfig {
+            min_freq_mhz: 400,
+            max_freq_mhz: 650,
+            measurement_window_s: 1,
+            ..AutoTunerConfig::default()
+        };
+        cfg.enabled = true;
+        let mut tuner = AutoTuner::new(
+            cfg,
+            600,
+            "BM1387".to_string(),
+            "pic16".to_string(),
+            default_power_calibration(),
+        );
+        let (freq_tx, mut freq_rx) = mpsc::channel(32);
+        let (_stats_tx, mut stats_rx) = mpsc::channel(8);
+        let shutdown = CancellationToken::new();
+
+        // Dispatcher clamps applied frequency strictly below requested MHz.
+        let dispatcher = tokio::spawn(async move {
+            while let Some(cmd) = freq_rx.recv().await {
+                if let FreqCommand::SetChipFreq { freq_mhz, ack_tx, .. } = cmd {
+                    if let Some(tx) = ack_tx {
+                        let _ = tx.send(Ok(freq_mhz.saturating_sub(25)));
+                    }
+                }
+            }
+        });
+
+        let result = tuner
+            .characterize_chain(6, 2, 9100, &freq_tx, &mut stats_rx, &shutdown)
+            .await;
+        drop(freq_tx);
+        let _ = dispatcher.await;
+
+        let err = result.expect_err("clamped applied frequency must reject characterization point");
+        assert!(
+            err.to_string().contains("characterization point"),
+            "error must cite clamped characterization point: {err}"
+        );
+        assert!(
+            !tuner.profiles.contains_key(&6),
+            "rejected characterization must not certify or store a profile"
+        );
     }
 
 }

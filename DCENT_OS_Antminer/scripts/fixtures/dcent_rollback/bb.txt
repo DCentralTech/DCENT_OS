@@ -1,0 +1,2 @@
+board:am3-bb-s19jpro
+env:firmware=1

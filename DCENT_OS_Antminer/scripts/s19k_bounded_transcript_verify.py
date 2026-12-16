@@ -357,6 +357,20 @@ class ShareEvidence:
     version: str
 
 
+@dataclass(frozen=True)
+class SubmittedShareKey:
+    """Daemon submission identity, independent of its UART and chip origin."""
+
+    work_generation: str
+    worker_name: str
+    job_id: str
+    extranonce2: str
+    ntime: str
+    nonce: str
+    version_bits: str | None
+    version: str
+
+
 def _share_from_attribution(line: str) -> ShareEvidence:
     if _simple_field(line, "schema") != PROOF_SCHEMA:
         fail("attribution event has the wrong schema")
@@ -377,7 +391,7 @@ def _share_from_attribution(line: str) -> ShareEvidence:
     )
 
 
-def _share_from_pool_result(line: str) -> tuple[ShareEvidence, bool]:
+def _share_from_pool_result(line: str) -> tuple[ShareEvidence, SubmittedShareKey, bool]:
     if _simple_field(line, "schema") != PROOF_SCHEMA:
         fail("pool-result event has the wrong schema")
     if _simple_field(line, "event") != "pool-result":
@@ -385,13 +399,16 @@ def _share_from_pool_result(line: str) -> tuple[ShareEvidence, bool]:
     result = _simple_field(line, "result")
     if result not in ("accepted", "rejected"):
         fail("pool-result event has an invalid result")
-    # These are part of the exact submitted-share sidecar evidence even though
-    # attribution matching uses the common fields below.
-    _safe_token(_simple_field(line, "worker_name"), "worker name")
-    if not re.fullmatch(r"[0-9A-Fa-f]+", _simple_field(line, "extranonce2")):
+    worker_name = _safe_token(_simple_field(line, "worker_name"), "worker name")
+    extranonce2 = _simple_field(line, "extranonce2").lower()
+    if not re.fullmatch(r"[0-9a-f]+", extranonce2):
         fail("pool-result extranonce2 is not hex")
-    if not re.fullmatch(r"[0-9A-Fa-f]{8}", _simple_field(line, "ntime")):
+    ntime = _simple_field(line, "ntime").lower()
+    if not re.fullmatch(r"[0-9a-f]{8}", ntime):
         fail("pool-result ntime is not eight hex digits")
+    version_bits = _simple_field(line, "version_bits")
+    if version_bits != "None" and not re.fullmatch(r"[0-9A-Fa-f]{8}", version_bits):
+        fail("pool-result version_bits is neither None nor eight hex digits")
     share = ShareEvidence(
         path=_simple_field(line, "path"),
         job_id=_safe_token(_simple_field(line, "pool_job_id"), "pool job id"),
@@ -401,7 +418,17 @@ def _share_from_pool_result(line: str) -> tuple[ShareEvidence, bool]:
         physical_chip_core=_span_field(line, "physical_chip_core", "work_generation"),
         version=_version(_simple_field(line, "version")),
     )
-    return share, result == "accepted"
+    key = SubmittedShareKey(
+        work_generation=share.work_generation,
+        worker_name=worker_name,
+        job_id=share.job_id,
+        extranonce2=extranonce2,
+        ntime=ntime,
+        nonce=share.nonce,
+        version_bits=None if version_bits == "None" else version_bits.lower(),
+        version=share.version,
+    )
+    return share, key, result == "accepted"
 
 
 def _verify_plan(fields: dict[str, str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -613,11 +640,12 @@ def _verify_transcript(
         attributed[share].append(index)
 
     accepted_paths: set[str] = set()
+    accepted_keys: set[SubmittedShareKey] = set()
     last_accepted_index = -1
     for index, line in markers[POOL_RESULT]:
         if index <= started_index:
             fail("pool-result evidence preceded STARTED")
-        share, accepted = _share_from_pool_result(line)
+        share, key, accepted = _share_from_pool_result(line)
         if share.path not in active_paths:
             fail("pool result names a non-active logical UART")
         origins = attributed.get(share, [])
@@ -625,6 +653,9 @@ def _verify_transcript(
             fail("pool result has no exact RX attribution origin")
         origins.pop(0)
         if accepted:
+            if key in accepted_keys:
+                fail("pool results contain a duplicate accepted submission")
+            accepted_keys.add(key)
             accepted_paths.add(share.path)
             last_accepted_index = index
 

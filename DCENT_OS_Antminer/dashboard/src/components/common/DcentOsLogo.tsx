@@ -1,43 +1,69 @@
 import React from 'react';
 
 /* ─────────────────────────────────────────────────────────────────────────
-   DCENT_OS logo — the D-Central 3-sphere molecule (its nodes orbit/spin as a
-   rigid group around the centroid) + the DCENT_OS wordmark.
+   DCENT_OS brand mark — industrial cypherpunk 3-node hexagonal lattice +
+   geometric ASIC die core + monospace DCENT_OS_ wordmark.
 
-   Clean/modern: NO chip package or pins (that casing read as busy). The bare
-   spinning molecule is the brand mark; the orange spheres + orange underscore
-   are the only color, the wordmark stays crisp white. Honors
-   prefers-reduced-motion (spin disabled). Shared gradient/keyframe ids are
-   suffixed so the full logo and the icon can coexist on one page.
+   Zero glossy Apple spheres, zero <feGaussianBlur> filter thrashing, zero
+   external fonts. Honors prefers-reduced-motion. Exports DcentOsLogo (340:120)
+   and DcentOsIcon (square) with .dcent-logo-underscore bound to --accent.
    ───────────────────────────────────────────────────────────────────────── */
 
-// Centroid of the three node centres (36,50)/(70,50)/(53,78) ≈ (53, 59).
-const MOL_NODES = [
-  { x: 36, y: 50, r: 14 },
-  { x: 70, y: 50, r: 14 },
-  { x: 53, y: 78, r: 14 },
-];
+const LATTICE_NODES = [
+  { x: 34, y: 46 },
+  { x: 72, y: 46 },
+  { x: 53, y: 79 },
+] as const;
 
-function Molecule({ idp, originX, originY }: { idp: string; originX: number; originY: number }) {
+function LatticeMark({ idp, originX, originY }: { idp: string; originX: number; originY: number }) {
   return (
     <g
-      className={`${idp}-mol`}
+      className={`${idp}-lattice`}
       style={{
         transformBox: 'view-box',
         transformOrigin: `${originX}px ${originY}px`,
       } as React.CSSProperties}
     >
-      {/* bonds (triangle) under the nodes */}
-      <g stroke="#0a0a0f" strokeWidth="3" strokeLinecap="round" opacity="0.5">
-        <line x1={MOL_NODES[0].x} y1={MOL_NODES[0].y} x2={MOL_NODES[1].x} y2={MOL_NODES[1].y} />
-        <line x1={MOL_NODES[0].x} y1={MOL_NODES[0].y} x2={MOL_NODES[2].x} y2={MOL_NODES[2].y} />
-        <line x1={MOL_NODES[1].x} y1={MOL_NODES[1].y} x2={MOL_NODES[2].x} y2={MOL_NODES[2].y} />
+      {/* Outer hexagonal sovereign frame */}
+      <polygon
+        points="53,22 83,39.5 83,74.5 53,92 23,74.5 23,39.5"
+        fill="none"
+        stroke={`url(#${idp}-amber)`}
+        strokeWidth="2.2"
+        strokeLinejoin="miter"
+        opacity="0.88"
+      />
+      {/* Internal triangular ASIC lattice traces */}
+      <polygon
+        points="34,46 72,46 53,79"
+        fill="rgba(250,165,0,0.08)"
+        stroke={`url(#${idp}-amber)`}
+        strokeWidth="2"
+        strokeLinejoin="miter"
+      />
+      {/* Radial bus traces from hex vertices to die nodes */}
+      <g stroke="#FAA500" strokeWidth="1.4" opacity="0.55">
+        <line x1="23" y1="39.5" x2="34" y2="46" />
+        <line x1="83" y1="39.5" x2="72" y2="46" />
+        <line x1="53" y1="92" x2="53" y2="79" />
       </g>
-      {/* nodes — fill + glossy highlight */}
-      {MOL_NODES.map((n, i) => (
-        <g key={i}>
-          <circle cx={n.x} cy={n.y} r={n.r} fill={`url(#${idp}-sphere)`} filter={`url(#${idp}-glow)`} />
-          <circle cx={n.x} cy={n.y} r={n.r} fill={`url(#${idp}-shine)`} />
+      {/* Center geometric ASIC core diamond */}
+      <polygon
+        points="53,51 60,58 53,65 46,58"
+        fill="#070710"
+        stroke="#FFC94D"
+        strokeWidth="1.8"
+      />
+      {/* Three geometric particle nodes (faceted hexes — crisp, zero blur) */}
+      {LATTICE_NODES.map((n, i) => (
+        <g key={i} transform={`translate(${n.x}, ${n.y})`}>
+          <polygon
+            points="0,-9 8,-4.5 8,4.5 0,9 -8,4.5 -8,-4.5"
+            fill={`url(#${idp}-amber)`}
+            stroke="#070710"
+            strokeWidth="1.8"
+          />
+          <rect x="-2" y="-2" width="4" height="4" fill="#070710" />
         </g>
       ))}
     </g>
@@ -45,8 +71,8 @@ function Molecule({ idp, originX, originY }: { idp: string; originX: number; ori
 }
 
 /**
- * DCENT_OS full logo — spinning molecule + wordmark. Pass width to scale
- * (aspect ratio 340:120, unchanged from the prior logo so callers don't shift).
+ * DCENT_OS full logo — geometric 3-node lattice + industrial monospace wordmark.
+ * Aspect ratio 340:120 preserved so callers do not shift.
  */
 export function DcentOsLogo({ width = 170 }: { width?: number }) {
   const height = Math.round(width * (120 / 340));
@@ -60,104 +86,90 @@ export function DcentOsLogo({ width = 170 }: { width?: number }) {
       aria-label="DCENT_OS logo"
     >
       <defs>
-        <radialGradient id="logo-sphere" cx="38%" cy="28%" r="65%">
-          <stop offset="0%" stopColor="#FFD47A" />
-          <stop offset="55%" stopColor="#FAA500" />
+        <linearGradient id="logo-amber" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#FFC94D" />
+          <stop offset="52%" stopColor="#FAA500" />
           <stop offset="100%" stopColor="#FA6700" />
-        </radialGradient>
-        <radialGradient id="logo-shine" cx="36%" cy="26%" r="32%">
-          <stop offset="0%" stopColor="#fff" stopOpacity={0.72} />
-          <stop offset="100%" stopColor="#fff" stopOpacity={0} />
-        </radialGradient>
-        <filter id="logo-glow" x="-40%" y="-40%" width="180%" height="180%">
-          <feGaussianBlur in="SourceAlpha" stdDeviation="3.5" result="blur" />
-          <feFlood floodColor="#FAA500" floodOpacity={0.28} result="color" />
-          <feComposite in="color" in2="blur" operator="in" result="glow" />
-          <feMerge>
-            <feMergeNode in="glow" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-        <filter id="logo-textglow">
-          <feGaussianBlur stdDeviation="1.4" result="b" />
-          <feMerge>
-            <feMergeNode in="b" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
+        </linearGradient>
         <style>{`
-          @keyframes logo-mol-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-          .logo-mol { animation: logo-mol-spin 14s linear infinite; }
-          @media (prefers-reduced-motion: reduce) { .logo-mol { animation: none; } }
+          @keyframes logo-lattice-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+          @keyframes logo-cursor-blink { 0%,49% { opacity: 1; } 50%,100% { opacity: 0.22; } }
+          .logo-lattice { animation: logo-lattice-spin 28s linear infinite; }
+          .logo-cursor { animation: logo-cursor-blink 1.4s steps(2, end) infinite; }
+          @media (prefers-reduced-motion: reduce) { .logo-lattice, .logo-cursor { animation: none; } }
         `}</style>
       </defs>
 
-      {/* Spinning molecule — the three nodes orbit as one rigid group. */}
-      <Molecule idp="logo" originX={53} originY={59} />
+      <LatticeMark idp="logo" originX={53} originY={57} />
 
-      {/* Wordmark — crisp white DCENT + OS with a single orange underscore accent. */}
       <text
-        x="116" y="74"
-        fontFamily="-apple-system, 'SF Pro Display', 'Segoe UI', Helvetica, sans-serif"
-        fontSize="44" fontWeight="800" letterSpacing="-1.5"
-        fill="#f5f5f7" filter="url(#logo-textglow)"
+        x="104"
+        y="73"
+        fontFamily="'JetBrains Mono', ui-monospace, Consolas, monospace"
+        fontSize="38"
+        fontWeight="800"
+        letterSpacing="1.5"
+        fill="#f5f5f7"
       >
         DCENT
       </text>
-      {/* accent underscore — follows the theme accent (see design-system.css) */}
-      <rect x="246" y="68" width="16" height="4" rx="2" fill="#FAA500" className="dcent-logo-underscore" />
+      <rect
+        x="230"
+        y="69"
+        width="16"
+        height="4"
+        fill="#FAA500"
+        className="dcent-logo-underscore"
+      />
       <text
-        x="266" y="74"
-        fontFamily="-apple-system, 'SF Pro Display', 'Segoe UI', Helvetica, sans-serif"
-        fontSize="44" fontWeight="800" letterSpacing="-1"
-        fill="#f5f5f7" filter="url(#logo-textglow)"
+        x="251"
+        y="73"
+        fontFamily="'JetBrains Mono', ui-monospace, Consolas, monospace"
+        fontSize="38"
+        fontWeight="800"
+        letterSpacing="1.5"
+        fill="#f5f5f7"
       >
         OS
       </text>
+      <rect
+        x="306"
+        y="69"
+        width="12"
+        height="4"
+        fill="#FAA500"
+        className="dcent-logo-underscore logo-cursor"
+      />
     </svg>
   );
 }
 
 /**
- * DCENT_OS mark only — the spinning molecule, for sidebars / favicon / small
- * spaces. No chip, no wordmark.
+ * DCENT_OS mark only — geometric 3-node lattice for sidebars and compact chrome.
  */
 export function DcentOsIcon({ size = 32 }: { size?: number }) {
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
-      viewBox="20 26 66 66"
+      viewBox="17 19 72 76"
       width={size}
       height={size}
       role="img"
       aria-label="DCENT_OS"
     >
       <defs>
-        <radialGradient id="icon-sphere" cx="38%" cy="28%" r="65%">
-          <stop offset="0%" stopColor="#FFD47A" />
-          <stop offset="55%" stopColor="#FAA500" />
+        <linearGradient id="icon-amber" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#FFC94D" />
+          <stop offset="52%" stopColor="#FAA500" />
           <stop offset="100%" stopColor="#FA6700" />
-        </radialGradient>
-        <radialGradient id="icon-shine" cx="36%" cy="26%" r="32%">
-          <stop offset="0%" stopColor="#fff" stopOpacity={0.72} />
-          <stop offset="100%" stopColor="#fff" stopOpacity={0} />
-        </radialGradient>
-        <filter id="icon-glow" x="-40%" y="-40%" width="180%" height="180%">
-          <feGaussianBlur in="SourceAlpha" stdDeviation="3.5" result="blur" />
-          <feFlood floodColor="#FAA500" floodOpacity={0.3} result="color" />
-          <feComposite in="color" in2="blur" operator="in" result="glow" />
-          <feMerge>
-            <feMergeNode in="glow" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
+        </linearGradient>
         <style>{`
-          @keyframes icon-mol-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-          .icon-mol { animation: icon-mol-spin 14s linear infinite; }
-          @media (prefers-reduced-motion: reduce) { .icon-mol { animation: none; } }
+          @keyframes icon-lattice-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+          .icon-lattice { animation: icon-lattice-spin 28s linear infinite; }
+          @media (prefers-reduced-motion: reduce) { .icon-lattice { animation: none; } }
         `}</style>
       </defs>
-      <Molecule idp="icon" originX={53} originY={59} />
+      <LatticeMark idp="icon" originX={53} originY={57} />
     </svg>
   );
 }

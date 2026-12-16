@@ -18,7 +18,7 @@ import zlib
 TARGET = 'am3-s19jpro-aml'
 SCHEMA = 'dcentos.classic_aml_private_beta.v1'
 WINDOW_BYTES = 0x02800000
-DONOR_ROOT = ''
+DONOR_ROOT = 'vendor-inputs/extractions/vnish-farm/s19jpro/vnishfarm-1.2.6-rc5-aml-nand-install/'
 DONORS = {
     'kernel': ('vmlinux.bin', 'd5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6'),
     'devicetree.dtb': ('devicetree.dtb', '540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257'),

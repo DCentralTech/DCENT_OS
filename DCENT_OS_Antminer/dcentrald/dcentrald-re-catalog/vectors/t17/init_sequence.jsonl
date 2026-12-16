@@ -1,4 +1,4 @@
-{"schema":"dcent-init-trace-v1","model":"t17","strictness":"exact","provenance":["","","",""]}
+{"schema":"dcent-init-trace-v1","model":"t17","strictness":"exact","provenance":["","","vendor-inputs/repos/bitmain-antminer-binaries/T17/cgminer","vendor-inputs/ARCTesterHashboardCaptures/T17_BasicTest_Cap1.sal"]}
 {"event":"baud_changed","chain_id":0,"baud":114678}
 {"event":"command","chain_id":0,"bytes":[81,9,0,128]}
 {"event":"command","chain_id":0,"bytes":[0,0,0,0]}

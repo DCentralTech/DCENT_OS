@@ -15,7 +15,7 @@
 // belongs in a separate workspace once boot/eFuse/flash evidence selects the
 // exact packaging and recovery route.
 //
-//: all 8 K210
+// Per : all 8 K210
 // industrial firmwares share the same OTP-fused AES key, so install path
 // design will start from the unfused-eFuse / `aes_enable=0x00` plaintext
 // AUP route.

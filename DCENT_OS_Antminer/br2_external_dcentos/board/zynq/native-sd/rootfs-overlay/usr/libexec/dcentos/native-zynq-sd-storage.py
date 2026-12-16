@@ -19,6 +19,7 @@ import uuid
 
 TARGETS = frozenset(
     (
+        "am1-s9",
         "am1-s9i",
         "am1-s9j",
         "am2-s17p",
@@ -30,9 +31,13 @@ TARGETS = frozenset(
         "am2-t19",
         "am2-s19a",
         "am2-s19plus",
+        "am2-s19j",
     )
 )
 PROFILE = Path("/etc/dcentos/native-zynq-sd.json")
+BM1397_COMPACT_TARGETS = frozenset({"am2-s17p", "am2-s17plus", "am2-t17", "am2-t17plus"})
+BM1397_COMPACT_DATA_START = 118784
+BM1397_COMPACT_BOOT_ROOT = ((2048, 67584), (69632, 49152))
 
 
 def unique(pairs):
@@ -44,10 +49,13 @@ def unique(pairs):
     return result
 
 
-def expected_profile(target):
+def expected_profile(target, *, compact_128mb=False):
     if target not in TARGETS:
         raise ValueError("exact native Zynq SD target required")
+    if compact_128mb and target not in BM1397_COMPACT_TARGETS:
+        raise ValueError("exact compact BM1397 target required")
     am1 = target.startswith("am1-")
+    data_start = BM1397_COMPACT_DATA_START if compact_128mb else (198656 if am1 else 296960)
     return {
         "schema": "dcentos.native_zynq_sd_storage.v1",
         "board_target": target,
@@ -56,7 +64,7 @@ def expected_profile(target):
         "root_source": "/dev/ram0" if am1 else "/dev/mmcblk0p2",
         "root_fstype": "squashfs",
         "data_device": "/dev/mmcblk0p2" if am1 else "/dev/mmcblk0p3",
-        "data_start_sector": 198656 if am1 else 296960,
+        "data_start_sector": data_start,
         "data_uuid": str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL, "https://d-cent.local/native-sd/v1/" + target
@@ -73,7 +81,10 @@ def profile_from_bytes(raw):
     value = json.loads(raw, object_pairs_hook=unique)
     if not isinstance(value, dict) or not isinstance(value.get("board_target"), str):
         raise ValueError("storage profile object required")
-    expected = expected_profile(value["board_target"])
+    expected = expected_profile(
+        value["board_target"],
+        compact_128mb=value.get("data_start_sector") == BM1397_COMPACT_DATA_START,
+    )
     if value != expected or any(
         type(value[k]) is not type(v) for k, v in expected.items()
     ):
@@ -118,7 +129,6 @@ def validate_boot(
     cmdline,
     mounts,
     sd_type,
-    removable,
     root_dev,
     data_dev,
     data_node_dev,
@@ -131,8 +141,17 @@ def validate_boot(
         k: profile[k] for k in ("board_target", "board_family", "platform")
     }:
         raise ValueError("immutable board identity differs")
-    if sd_type.strip() != "SD" or removable.strip() != "1":
-        raise ValueError("removable SD controller required")
+    # 2026-10-16 first-boot-journey fix (wave 18): the historical extra demand
+    # `removable == "1"` was unsatisfiable on every Linux that can boot this
+    # card — mainline mmc block deliberately never sets GENHD_FL_REMOVABLE
+    # (drivers/mmc "As discussed on lkml ..." — verified v4.4.92, the pinned
+    # donor kernel, and current mainline), so /sys/class/block/mmcblk0/removable
+    # is always 0 and every native-SD boot failed early-init → ConsoleOnly (no
+    # dashboard, no daemon, no dropbear). The card-class law that matters is
+    # the type read below (SD vs eMMC/MMC); the removable flag carried no
+    # additional signal. The sysfs read itself is dropped with the demand.
+    if sd_type.strip() != "SD":
+        raise ValueError("SD card class required at the boot controller")
     for name, expected in (
         ("root", profile["root_source"]),
         ("rootfstype", "squashfs"),
@@ -180,10 +199,20 @@ def validate_boot(
     if superblock[120:136] != b"DCENT_SD_DATA\0\0\0":
         raise ValueError("foreign data label")
     # Unsupported on-disk features are refused before the kernel sees them.
+    # 2026-10-16 first-boot-journey fix (wave 18): the incompat allowlist adds
+    # bit 0x004 (EXT4_FEATURE_INCOMPAT_MMP). Twin-proven determinism
+    # (firstboot fb2/probe3/probe5): the pinned donor kernel's own rw ext4
+    # mount of the builder's data partition flips incompat 0x242 -> 0x246 on
+    # disk, so the boot-time `--verify` re-read (which runs AFTER this
+    # helper's own mount) refused every first boot with "unsupported ext4
+    # data features" — the same bytes, kernel and sequence occur on real
+    # hardware. MMP is the kernel's own mount-protection feature, not a
+    # foreign on-disk feature; admitting exactly that bit keeps every other
+    # refusal intact.
     compat, incompat, ro_compat = struct.unpack_from("<III", superblock, 92)
     if (
         compat & ~0x3C
-        or incompat & ~0x242
+        or incompat & ~0x246
         or ro_compat & ~0x7B
         or not incompat & 0x40
         or incompat & 0x80
@@ -243,7 +272,6 @@ def prepare(*, verification_only=False):
         return Path(name).read_text(encoding="ascii")
 
     sd_type = read("/sys/class/block/mmcblk0/device/type")
-    removable = read("/sys/class/block/mmcblk0/removable")
     data_dev = read("/sys/class/block/" + data.name + "/dev")
     # Device nodes are created from this same kernel sysfs table by early-init.
     node = data.lstat()
@@ -251,14 +279,22 @@ def prepare(*, verification_only=False):
         raise ValueError("direct SD data block node required")
     node_dev = str(os.major(node.st_rdev)) + ":" + str(os.minor(node.st_rdev))
     # Establish the node's kernel SD identity before the first block read.
-    if (
-        sd_type.strip() != "SD"
-        or removable.strip() != "1"
-        or node_dev != data_dev.strip()
-    ):
+    # (2026-10-16 first-boot-journey fix: the historical `removable == "1"`
+    # disjunct is gone with the same rationale documented in validate_boot —
+    # mainline never sets GENHD_FL_REMOVABLE for mmc block devices, so the
+    # demand bricked every native-SD early-init on real hardware and twin.)
+    if sd_type.strip() != "SD" or node_dev != data_dev.strip():
         raise ValueError(
-            "actual removable SD node required before reading its superblock"
+            "actual SD node identity required before reading its superblock"
         )
+    if profile["data_start_sector"] == BM1397_COMPACT_DATA_START:
+        for number, (start, sectors) in enumerate(BM1397_COMPACT_BOOT_ROOT, 1):
+            partition = f"/sys/class/block/mmcblk0p{number}"
+            if (read(partition + "/start").strip(), read(partition + "/size").strip()) != (
+                str(start),
+                str(sectors),
+            ):
+                raise ValueError("exact compact BM1397 boot and root partition extents required")
     descriptor = os.open(data, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         opened = os.fstat(stream.fileno())
@@ -281,7 +317,6 @@ def prepare(*, verification_only=False):
         cmdline=read("/proc/cmdline"),
         mounts=mounts,
         sd_type=sd_type,
-        removable=removable,
         root_dev=read("/sys/class/block/" + root_name + "/dev"),
         data_dev=data_dev,
         data_node_dev=node_dev,

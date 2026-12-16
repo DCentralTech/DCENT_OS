@@ -1,0 +1,92 @@
+From: D-Central Technologies <dev@d-central.tech>
+Subject: [PATCH] libubootenv: backport bounded UBI volume/sysfs parsing
+
+Backport the upstream buffer-size fix and UBI/sysfs parsing hardening to
+the pinned 0.3.6 source. Adjust declaration context for its retained local st.
+No hardware I/O semantics or environment format changes.
+
+Upstream commits by Stefano Babic and James Hilliard:
+https://github.com/sbabic/libubootenv/commit/94d5ddd665fc40fe2ee401b78486f2bceca4e237
+https://github.com/sbabic/libubootenv/commit/138114e8c1d2fb64f524fc04e0c99d8290f1201b
+
+Upstream-Status: Backport
+Signed-off-by: D-Central Technologies <dev@d-central.tech>
+
+--- a/src/uboot_mtd.c
++++ b/src/uboot_mtd.c
+@@ -107,10 +107,11 @@
+ 			if (fd < 0)
+ 				continue;
+ 
+-			n = read(fd, data, sizeof(data));
++			n = read(fd, data, sizeof(data) - 1);
+ 			close(fd);
+-			if (n < 0)
++			if (n <= 0)
+ 				continue;
++			data[n] = '\0';
+ 
+ 			if (sscanf(data, "%d", &num_mtd) != 1)
+ 				num_mtd = -1;
+@@ -144,9 +145,10 @@
+ 	if (fd < 0)
+ 		return -1;
+ 
+-	n = read(fd, data, sizeof(data));
+-	if (n < 0)
++	n = read(fd, data, sizeof(data) - 1);
++	if (n <= 0)
+ 		goto out;
++	data[n] = '\0';
+ 
+ 	if (sscanf(data, "%d", &num_vol) != 1)
+ 		num_vol = -1;
+@@ -172,9 +174,10 @@
+ 		return -1;
+ 
+ 	memset(data, 0, DEVNAME_MAX_LENGTH);
+-	n = read(fd, data, DEVNAME_MAX_LENGTH);
+-	if (n < 0)
++	n = read(fd, data, DEVNAME_MAX_LENGTH - 1);
++	if (n <= 0)
+ 		goto out;
++	data[n] = '\0';
+ 
+ 	memset(vol_name, 0, DEVNAME_MAX_LENGTH);
+ 	if (sscanf(data, "%s", vol_name) != 1)
+@@ -223,6 +226,7 @@
+ 	char volume[VOLNAME_MAX_LENGTH];
+ 	int dev_id, vol_id, fd, ret = -EBADF;
+ 	struct stat st;
++	size_t vol_len;
+ 	char *sep;
+ 
+ 	if (!strncmp(dev->devname, DEVICE_MTD_NAME, strlen(DEVICE_MTD_NAME)))
+@@ -234,7 +238,11 @@
+ 			memcpy(device, dev->devname, sep - dev->devname);
+ 
+ 			memset(volume, 0, VOLNAME_MAX_LENGTH);
+-			sscanf(sep + 1, "%s", &volume[0]);
++			vol_len = strcspn(sep + 1, " \t\r\n");
++			if (vol_len >= VOLNAME_MAX_LENGTH)
++				return -EBADF;
++			memcpy(volume, sep + 1, vol_len);
++			volume[vol_len] = '\0';
+ 
+ 			ret = ubi_get_dev_id_from_mtd(device);
+ 			if (ret < 0) {
+@@ -280,8 +288,12 @@
+ 		memset(device, 0, DEVNAME_MAX_LENGTH);
+ 		memcpy(device, dev->devname, sep - dev->devname);
+ 
+-		memset(volume, 0, DEVNAME_MAX_LENGTH);
+-		sscanf(sep + 1, "%s", &volume[0]);
++		memset(volume, 0, VOLNAME_MAX_LENGTH);
++		vol_len = strcspn(sep + 1, " \t\r\n");
++		if (vol_len >= VOLNAME_MAX_LENGTH)
++			return -EBADF;
++		memcpy(volume, sep + 1, vol_len);
++		volume[vol_len] = '\0';
+ 
+ 		dev_id = ubi_get_dev_id(device);
+ 		if (dev_id < 0)

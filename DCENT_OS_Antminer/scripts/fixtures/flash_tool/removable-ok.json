@@ -1,0 +1,19 @@
+{
+   "blockdevices": [
+      {
+         "name": "sda", "type": "disk", "size": "476.9G", "model": "Samsung SSD 860",
+         "rm": "0", "ro": "0", "mountpoints": null,
+         "children": [
+            {"name": "sda1", "type": "part", "size": "512M", "model": null, "rm": "0", "ro": "0", "mountpoints": ["/boot"]},
+            {"name": "sda2", "type": "part", "size": "476.4G", "model": null, "rm": "0", "ro": "0", "mountpoints": ["/"]}
+         ]
+      },
+      {
+         "name": "sdb", "type": "disk", "size": "7.5G", "model": "SanDisk Ultra",
+         "rm": "1", "ro": "0", "mountpoints": null,
+         "children": [
+            {"name": "sdb1", "type": "part", "size": "7.5G", "model": null, "rm": "1", "ro": "0", "mountpoints": [null]}
+         ]
+      }
+   ]
+}

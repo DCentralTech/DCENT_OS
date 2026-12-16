@@ -161,7 +161,7 @@ function formatPolicyValue(value?: string | null): string | null {
     case 'watt_cap':
       return 'Watt Cap';
     case 'heat':
-      return 'Heat / Space Heater';
+      return 'Heat target';
     case 'night_quiet':
       return 'Night Quiet';
     case 'offgrid':
@@ -242,7 +242,7 @@ export function AutotunerCard() {
   // P3-7: route the disabled-state CTA to the operator-facing autotuner page.
   const setCurrentPage = useMinerStore(s => s.setCurrentPage);
 
-  //  (Agent W3): flash the completedChips counter when a new
+  //: flash the completedChips counter when a new
   // convergence step lands. Track via last_update_s changes — never
   // fabricate; only flash when the daemon actually advanced.
   const [stepTick, setStepTick] = useState(0);

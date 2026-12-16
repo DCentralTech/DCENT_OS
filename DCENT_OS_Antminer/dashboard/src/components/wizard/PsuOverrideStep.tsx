@@ -1,5 +1,5 @@
-// DCENT_OS Setup Wizard — PSU Override step ( / Agent 1A, 2026-05-22;
-// Agent 1F stock-APW12 enablement, 2026-05-22).
+// DCENT_OS Setup Wizard — PSU Override step (2026-05-22;
+// stock-APW12 enablement, 2026-05-22).
 //
 // Loki-attached vs Bare-APW3 vs Stock-APW12 fleet workflow. SE+DevOps Option
 // B: a single firmware ships, and the operator declares (here at first-boot)
@@ -17,7 +17,7 @@
 // (`enabled=true model="APW3" voltage_v=12.8`). Stock-APW12 sets
 // `enabled=false` (omits model/voltage_v — the smart-APW12 path doesn't read
 // them). The radio choice is recorded as `psu_hardware_variant` for fleet
-// inventory and surfaced in /api/status by 's daemon (Agent 1B extends
+// inventory and surfaced in /api/status by 's daemon (daemon extends
 // the /api/config/psu-override endpoint shape;  daemons that lack the
 // field ignore it harmlessly because it is optional on the request body).
 //

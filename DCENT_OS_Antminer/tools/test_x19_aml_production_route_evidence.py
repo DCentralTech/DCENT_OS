@@ -19,7 +19,7 @@ from x19_aml_production_route_evidence import (
 
 
 _WORKSPACE = Path(__file__).resolve().parents[3]
-_ROOT = _WORKSPACE / ""
+_ROOT = _WORKSPACE / "vendor-inputs/extractions/vnish-farm"
 _ROOTS = {
     "s19xp": _ROOT / "s19xp/awesome-1.2.6-aml-nand-install/rootfs",
     "s19jxp": _ROOT / "s19j-xp/awesome-1.2.6-aml-nand-install/rootfs",

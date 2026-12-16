@@ -1,0 +1,125 @@
+{
+  "capture_sha256": "e8d1bc0bcb56e1875e51de5b95f001a2e542a7bb488e0add6e6f53fe4cc38b37",
+  "subscription": {
+    "extranonce1": "9e05d522",
+    "extranonce2_size": 8,
+    "version_mask": "0x1FFFE000"
+  },
+  "difficulty": 256,
+  "notify": {
+    "job": "25c257a",
+    "prevhash": "18eba5d7b5225f769cc63166566cc33b8ea5437500020a0f0000000000000000",
+    "coinb1": "02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1b03247c0e5075626c69632d506f6f6c",
+    "coinb2": "ffffffff0286d4a712000000001600147d7e2735a246d72c9b52fc18a4baf9ac33591a590000000000000000266a24aa21a9ed6a2d5f213c12105ad048e1b8c473bfe7f872691499704ba99321280eca51987a00000000",
+    "merkle_branch": [
+      "249102f025c2e6104a72883fccf7cb075bf1e6f140899eb279af6ebb70dafcdc",
+      "d1de8a1d7ec86edc20d0c285e66a5484f3622ca153419d8bc59995b879fe0e22",
+      "af4822537c4d96b33c7647cc1ea3128231e0dc8080b94d377030678cb50aa090",
+      "3f1813e38b75dbdbd416c9f86eb6437344038095af06780e432ea881810a14ee",
+      "6f6dfc27de601df776c40e843ac7b44da2d31660b02df78f51bcccc34c987227",
+      "afd32ea67109c6f1b70b059e216739ec92d05172280e5d5118158f55a0efa878",
+      "2f5cd23ce417d0670992422dd79905f8626ae7690e5de053f05754d82125b61c",
+      "8be2dd70ffeab1310e42089fc71fe271ffa5eddc7f5289d8e02dd936c32645ea",
+      "0e4f1b0cecdb595f445f977b9ef0a9522576409e03332e58e1fe123c4bae9975",
+      "7f95ebcb3b897959cd17018964ff589365f40483e78d25c209d9cfb93c16b8d4"
+    ],
+    "version": "20000000",
+    "nbits": "17021ff0",
+    "ntime": "6a05121c",
+    "clean_jobs": false
+  },
+  "shares": [
+    {
+      "job": "25c257a",
+      "id": 11,
+      "extranonce2": "8003000000000000",
+      "ntime": "6a05121c",
+      "nonce": "f7e9014a",
+      "version_bits": "002cc000",
+      "hashed_version": "202cc000",
+      "ack": {
+        "id": 11,
+        "result": true,
+        "error": null
+      },
+      "wire_lines": [
+        908,
+        910,
+        911
+      ],
+      "header": "00c02c20d7a5eb18765f22b56631c69c3bc36c567543a58e0f0a0200000000000000000049bc90e4bdbf5264e0355e3ab48b5ea92397e4439fc3a91c51c26a2a018738e71c12056af01f02174a01e9f7",
+      "sha256d_display": "0000000000c65b610b4bd98ee9357a868f5b7715a25ec008bfb95262c00bfe82",
+      "bitcoin_difficulty_target": "0000000000ffff00000000000000000000000000000000000000000000000000",
+      "pool_target": "0000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "job": "25c257a",
+      "id": 12,
+      "extranonce2": "5004000000000000",
+      "ntime": "6a05121c",
+      "nonce": "71e50064",
+      "version_bits": "02204000",
+      "hashed_version": "22204000",
+      "ack": {
+        "id": 12,
+        "result": true,
+        "error": null
+      },
+      "wire_lines": [
+        999,
+        1001,
+        1002
+      ],
+      "header": "00402022d7a5eb18765f22b56631c69c3bc36c567543a58e0f0a02000000000000000000d155b275e382d66aa9c5e086a665b165fa6c2106f5cb4d841dad199d1592d2f01c12056af01f02176400e571",
+      "sha256d_display": "00000000001318bae064a31977039ed4e50ad38d9d1566f79cb641fef2d752f0",
+      "bitcoin_difficulty_target": "0000000000ffff00000000000000000000000000000000000000000000000000",
+      "pool_target": "0000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "job": "25c257a",
+      "id": 13,
+      "extranonce2": "8004000000000000",
+      "ntime": "6a05121c",
+      "nonce": "1d6b0054",
+      "version_bits": "0c7e0000",
+      "hashed_version": "2c7e0000",
+      "ack": {
+        "id": 13,
+        "result": true,
+        "error": null
+      },
+      "wire_lines": [
+        1028,
+        1036,
+        1037
+      ],
+      "header": "00007e2cd7a5eb18765f22b56631c69c3bc36c567543a58e0f0a02000000000000000000f277a6289fcd2fca7edf746bb961cc5af7f50379e43fdf0c30ea8212cfafbc521c12056af01f021754006b1d",
+      "sha256d_display": "00000000001dbd34aa5d38cf7094c2092f888e800cd95fd6f410fcb9845b2109",
+      "bitcoin_difficulty_target": "0000000000ffff00000000000000000000000000000000000000000000000000",
+      "pool_target": "0000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "job": "25c257a",
+      "id": 14,
+      "extranonce2": "8004000000000000",
+      "ntime": "6a05121c",
+      "nonce": "7d650130",
+      "version_bits": "0ca34000",
+      "hashed_version": "2ca34000",
+      "ack": {
+        "id": 14,
+        "result": true,
+        "error": null
+      },
+      "wire_lines": [
+        1035,
+        1039,
+        1040
+      ],
+      "header": "0040a32cd7a5eb18765f22b56631c69c3bc36c567543a58e0f0a02000000000000000000f277a6289fcd2fca7edf746bb961cc5af7f50379e43fdf0c30ea8212cfafbc521c12056af01f02173001657d",
+      "sha256d_display": "000000000037ce61927b9de4fd2dfd3f88b0f9aca3cc222ecba2c7d9683edde7",
+      "bitcoin_difficulty_target": "0000000000ffff00000000000000000000000000000000000000000000000000",
+      "pool_target": "0000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    }
+  ]
+}

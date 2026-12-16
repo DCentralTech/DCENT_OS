@@ -20,7 +20,10 @@ SIGNING_KEY_PEM=${DCENT_OTA_PRIVATE_KEY_PEM:-}
 SIGNING_KEY_ID=${DCENT_OTA_KEY_ID:-}
 PUBLIC_KEY_HEX=${DCENT_OTA_PUBLIC_KEY_HEX:-}
 ENFORCE_SIGNED_OTA=${DCENT_ENFORCE_SIGNED_OTA:-}
+BOARD_REVISION=${DCENT_BOARD_REVISION:-}
 TARGET_MATRIX_TOOL="$SCRIPT_DIR/target_matrix.py"
+ROLLBACK_INPUTS_TOOL="$SCRIPT_DIR/rollback_build_inputs.py"
+PRODUCER_RECORD=${DCENT_PRODUCER_RECORD:-}
 PROMOTION_CANDIDATE_TOOL="$SCRIPT_DIR/promotion_candidate.py"
 PROMOTION_CANDIDATE_PATH=${DCENTAXE_PROMOTION_CANDIDATE_PATH:-}
 HARDWARE_EVIDENCE_INDEX="$ROOT_DIR/hardware-evidence/index.json"
@@ -39,6 +42,11 @@ candidate_value() {
 }
 
 "$PYTHON" "$TARGET_MATRIX_TOOL" validate >/dev/null
+if [ -n "$BOARD_REVISION" ]; then
+    "$PYTHON" "$TARGET_MATRIX_TOOL" check-package "$BOARD_TARGET" "${ELF_PATH:-$TARGET_DIR/dcentaxe}" --board-revision "$BOARD_REVISION"
+else
+    "$PYTHON" "$TARGET_MATRIX_TOOL" check-package "$BOARD_TARGET" "${ELF_PATH:-$TARGET_DIR/dcentaxe}"
+fi
 PROMOTION_STATE=registry
 PROMOTION_CANDIDATE_ID=""
 PROMOTION_CANDIDATE_DESCRIPTOR_SHA256=""
@@ -90,6 +98,8 @@ else
     PRODUCTION_BLOCKERS=$("$PYTHON" "$TARGET_MATRIX_TOOL" lookup "$BOARD_TARGET" blockers)
     PROMOTION_RECEIPT_ID=$("$PYTHON" "$TARGET_MATRIX_TOOL" lookup "$BOARD_TARGET" promotion_receipt_id)
 fi
+DS4432U_POLICY=$("$PYTHON" "$TARGET_MATRIX_TOOL" lookup "$BOARD_TARGET" ds4432u)
+if [ -n "$DS4432U_POLICY" ]; then DS4432U_POLICY="\"ds4432u\": $DS4432U_POLICY,"; fi
 PROMOTION_RECEIPT_JSON=$("$PYTHON" -c 'import json, sys; print(json.dumps(sys.argv[1] or None))' "$PROMOTION_RECEIPT_ID")
 PROMOTION_CANDIDATE_ID_JSON=$("$PYTHON" -c 'import json, sys; print(json.dumps(sys.argv[1] or None))' "$PROMOTION_CANDIDATE_ID")
 PROMOTION_CANDIDATE_DESCRIPTOR_SHA_JSON=$("$PYTHON" -c 'import json, sys; print(json.dumps(sys.argv[1] or None))' "$PROMOTION_CANDIDATE_DESCRIPTOR_SHA256")
@@ -125,29 +135,21 @@ if [ -z "$ELF_PATH" ]; then
     ELF_PATH="$TARGET_DIR/dcentaxe"
 fi
 
-BOOTLOADER=""
-for candidate in "$TARGET_DIR"/build/esp-idf-sys-*/out/build/bootloader/bootloader.bin; do
-    if [ -f "$candidate" ]; then
-        BOOTLOADER=$candidate
-        break
-    fi
-done
+if [ "$FLASH_LAYOUT" = "n16r8" ]; then
+    FLASH_SIZE_ARG="16MB"
+else
+    FLASH_SIZE_ARG="8MB"
+fi
 
-PARTITION_TABLE=""
-for candidate in "$TARGET_DIR"/build/esp-idf-sys-*/out/build/partition_table/partition-table.bin; do
-    if [ -f "$candidate" ]; then
-        PARTITION_TABLE=$candidate
-        break
-    fi
-done
-
-OTA_DATA=""
-for candidate in "$TARGET_DIR"/build/esp-idf-sys-*/out/build/ota_data_initial.bin; do
-    if [ -f "$candidate" ]; then
-        OTA_DATA=$candidate
-        break
-    fi
-done
+if [ -n "$PRODUCER_RECORD" ]; then
+    ROLLBACK_JSON=$("$PYTHON" "$ROLLBACK_INPUTS_TOOL" "$TARGET_DIR" --elf "$ELF_PATH" --partitions-csv "$PARTITIONS_CSV" --board-target "$BOARD_TARGET" --producer "$PRODUCER_RECORD")
+else
+    ROLLBACK_JSON=$("$PYTHON" "$ROLLBACK_INPUTS_TOOL" "$TARGET_DIR" --elf "$ELF_PATH" --partitions-csv "$PARTITIONS_CSV" --board-target "$BOARD_TARGET")
+fi
+BOOTLOADER=$("$PYTHON" -c 'import json, sys; print(json.loads(sys.argv[1])["bootloader"])' "$ROLLBACK_JSON")
+PARTITION_TABLE=$("$PYTHON" -c 'import json, sys; print(json.loads(sys.argv[1])["partition_table"])' "$ROLLBACK_JSON")
+OTA_DATA=$("$PYTHON" -c 'import json, sys; print(json.loads(sys.argv[1])["ota_data"])' "$ROLLBACK_JSON")
+SDKCONFIG_SHA=$("$PYTHON" -c 'import json, sys; print(json.loads(sys.argv[1])["sdkconfig_sha256"])' "$ROLLBACK_JSON")
 
 require_path() {
     if [ ! -f "$1" ]; then
@@ -221,7 +223,7 @@ sign_ota_metadata() {
     fi
     msg_file=$(mktemp)
     sig_file=$(mktemp)
-    printf '%s' "$message" >"$msg_file"
+    printf '%s\n' "$message" >"$msg_file"
     openssl pkeyutl -sign -rawin -inkey "$SIGNING_KEY_PEM" -in "$msg_file" -out "$sig_file" >/dev/null 2>&1
     xxd -p -c 512 "$sig_file" | tr -d '\n'
     rm -f "$msg_file" "$sig_file"
@@ -282,7 +284,12 @@ MANIFEST_PATH="$OUT_DIR/$PREFIX-manifest.json"
 CHECKSUMS_PATH="$OUT_DIR/$PREFIX-SHA256SUMS.txt"
 
 "$ESPTOOL" -m "$ESPTOOL_MODULE" --chip esp32s3 elf2image --output "$UPDATE_BIN" "$ELF_PATH"
-"$ESPTOOL" -m "$ESPTOOL_MODULE" --chip esp32s3 merge_bin --flash_mode dio --flash_size 16MB --flash_freq 80m \
+if [ -n "$BOARD_REVISION" ]; then
+    "$PYTHON" "$TARGET_MATRIX_TOOL" check-package "$BOARD_TARGET" "$UPDATE_BIN" --board-revision "$BOARD_REVISION"
+else
+    "$PYTHON" "$TARGET_MATRIX_TOOL" check-package "$BOARD_TARGET" "$UPDATE_BIN"
+fi
+"$ESPTOOL" -m "$ESPTOOL_MODULE" --chip esp32s3 merge_bin --flash_mode dio --flash_size "$FLASH_SIZE_ARG" --flash_freq 80m \
     0x0 "$BOOTLOADER" \
     0x8000 "$PARTITION_TABLE" \
     "$OTA_DATA_OFFSET" "$OTA_DATA" \
@@ -291,13 +298,26 @@ CHECKSUMS_PATH="$OUT_DIR/$PREFIX-SHA256SUMS.txt"
 
 UPDATE_SHA=$(sha256_file "$UPDATE_BIN")
 FACTORY_SHA=$(sha256_file "$FACTORY_BIN")
-BOOTLOADER_SHA=$(sha256_file "$BOOTLOADER")
+BOOTLOADER_SIZE=$(wc -c <"$BOOTLOADER" | tr -d ' ')
+# esptool merge_bin --flash_size patches the bootloader flash-size header byte
+# and recomputes its trailing SHA-256 inside factory.bin, so hash the merged
+# factory.bin[0:BOOTLOADER_SIZE] slice rather than the unpatched input file.
+BOOTLOADER_SHA=$("$PYTHON" -c '
+import hashlib
+import pathlib
+import sys
+
+factory = pathlib.Path(sys.argv[1]).read_bytes()
+size = int(sys.argv[2])
+if len(factory) < size:
+    raise SystemExit(f"Factory image ({len(factory)} bytes) smaller than bootloader ({size} bytes)")
+print(hashlib.sha256(factory[:size]).hexdigest())
+' "$FACTORY_BIN" "$BOOTLOADER_SIZE")
 PARTITION_TABLE_SHA=$(sha256_file "$PARTITION_TABLE")
 OTA_DATA_SHA=$(sha256_file "$OTA_DATA")
 CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 UPDATE_SIZE=$(wc -c <"$UPDATE_BIN" | tr -d ' ')
 FACTORY_SIZE=$(wc -c <"$FACTORY_BIN" | tr -d ' ')
-BOOTLOADER_SIZE=$(wc -c <"$BOOTLOADER" | tr -d ' ')
 PARTITION_TABLE_SIZE=$(wc -c <"$PARTITION_TABLE" | tr -d ' ')
 OTA_DATA_SIZE=$(wc -c <"$OTA_DATA" | tr -d ' ')
 OTA_SLOT_SIZE=$(ota_slot_size_bytes)
@@ -339,7 +359,7 @@ cat >"$MANIFEST_PATH" <<EOF
   "evidenceLevel": "$EVIDENCE_LEVEL",
   "runtimeMode": "$RUNTIME_MODE",
   "installPolicy": "$INSTALL_POLICY",
-  "packagePolicy": "$PACKAGE_POLICY",
+  ${DS4432U_POLICY:+$DS4432U_POLICY }"packagePolicy": "$PACKAGE_POLICY",
   "flashLayout": "$FLASH_LAYOUT",
   "productionBlockers": $PRODUCTION_BLOCKERS,
   "promotionReceiptId": $PROMOTION_RECEIPT_JSON,
@@ -353,12 +373,14 @@ cat >"$MANIFEST_PATH" <<EOF
   "ota": {
     "appPartition": "$OTA_APP_PARTITION",
     "slotSize": $OTA_SLOT_SIZE,
-    "updateFitsSlot": $UPDATE_FITS_SLOT
+    "updateFitsSlot": $UPDATE_FITS_SLOT,
+    "bootloaderRollbackEnabled": true,
+    "sdkconfigSha256": "$SDKCONFIG_SHA"
   },
   "signatureAlgorithm": $(if [ -n "$BUNDLE_SIGNATURE" ]; then printf '"ed25519"'; else printf 'null'; fi),
   "keyId": $(if [ -n "$BUNDLE_SIGNATURE" ] && [ -n "$SIGNING_KEY_ID" ]; then printf '"%s"' "$SIGNING_KEY_ID"; else printf 'null'; fi),
   "signature": $(if [ -n "$BUNDLE_SIGNATURE" ]; then printf '"%s"' "$BUNDLE_SIGNATURE"; else printf 'null'; fi),
-  "_signatureNote": "AOTA-5: the top-level 'signature' covers factory_size+factory_sha256 (the full factory image) and is NOT verified by on-device firmware — DCENT_axe only enforces 'otaSignature' over the schema-2 OTA update message (size+sha of the update payload) at the /api/system/OTA handler. The bundle 'signature' is for a serial-flash verifier (DCENT Toolbox) to check factory_sha256 against the compiled key before flashing factory.bin. Do not present a factory install as device-verified on the strength of this field alone.",
+  "_signatureNote": "AOTA-5: the top-level 'signature' covers factory_size+factory_sha256 (the full factory image) and is NOT verified by on-device firmware \u2014 DCENT_axe only enforces 'otaSignature' over the schema-2 OTA update message (size+sha of the update payload) at the /api/system/OTA handler. The bundle 'signature' is for a serial-flash verifier (DCENT Toolbox) to check factory_sha256 against the compiled key before flashing factory.bin. Do not present a factory install as device-verified on the strength of this field alone.",
   "bundleSignatureVerifiedOnDevice": false,
   "deviceEnforcedSignature": "otaSignature",
   "factorySha256": "$FACTORY_SHA",

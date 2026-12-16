@@ -225,7 +225,7 @@ export function useSetupReadiness(mode: 'heater' | 'standard') {
       if (mode === 'standard') {
         setCurrentPage(seed.page);
       } else {
-        void startTaskHandoff('standard', seed.page, { returnLabel: 'Back to Heat view' });
+        void startTaskHandoff('standard', seed.page, { returnLabel: 'Back to Heating view' });
       }
     };
 

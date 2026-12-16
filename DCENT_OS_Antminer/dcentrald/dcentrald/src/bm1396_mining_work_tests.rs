@@ -121,6 +121,7 @@ fn qualified_header_uses_full_pool_target_with_exact_boundary_and_stricter_negat
     // registry publication or forged permission to dispatch a pool template.
     prepared.pool = Some(MiningWork {
         work_generation: WorkGeneration { session: 9, job: 1 },
+        pool_target_difficulty: 1.0,
         midstates: Vec::new(),
         merkle4: prepared.header[64..68].try_into().unwrap(),
         ntime: u32::from_le_bytes(prepared.header[68..72].try_into().unwrap()),

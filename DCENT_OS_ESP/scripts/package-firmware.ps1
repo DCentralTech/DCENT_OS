@@ -13,7 +13,9 @@ param(
     [string]$SigningKeyId = $env:DCENT_OTA_KEY_ID,
     [string]$PublicKeyHex = $env:DCENT_OTA_PUBLIC_KEY_HEX,
     [string]$EnforceSignedOta = $env:DCENT_ENFORCE_SIGNED_OTA,
-    [string]$PromotionCandidatePath = $env:DCENTAXE_PROMOTION_CANDIDATE_PATH
+    [string]$PromotionCandidatePath = $env:DCENTAXE_PROMOTION_CANDIDATE_PATH,
+    [string]$BoardRevision = $env:DCENT_BOARD_REVISION,
+    [string]$ProducerRecord = $env:DCENT_PRODUCER_RECORD
 )
 
 Set-StrictMode -Version Latest
@@ -161,6 +163,16 @@ if ([string]::IsNullOrWhiteSpace($BoardTarget)) {
     throw "-BoardTarget is required"
 }
 
+if ([string]::IsNullOrWhiteSpace($ElfPath)) {
+    $ElfPath = Join-Path $TargetDir "dcentaxe"
+}
+$checkPkgArgs = @((Join-Path $PSScriptRoot "target_matrix.py"), "check-package", $BoardTarget, $ElfPath)
+if (-not [string]::IsNullOrWhiteSpace($BoardRevision)) {
+    $checkPkgArgs += @("--board-revision", $BoardRevision)
+}
+& $Python @checkPkgArgs
+if ($LASTEXITCODE -ne 0) { throw "DS4432U package preflight failed" }
+
 $promotionState = "registry"
 $promotionCandidateId = $null
 $promotionCandidateDescriptorSha = $null
@@ -244,13 +256,21 @@ if ([string]::IsNullOrWhiteSpace($DeviceModel)) {
     $DeviceModel = $defaultDeviceModel
 }
 
-if ([string]::IsNullOrWhiteSpace($ElfPath)) {
-    $ElfPath = Join-Path $TargetDir "dcentaxe"
-}
 
-$bootloader = Get-BuildArtifactPath -Dir $TargetDir -Filter "bootloader.bin"
-$partitionTable = Get-BuildArtifactPath -Dir $TargetDir -Filter "partition-table.bin"
-$otaData = Get-OtaDataPath -Dir $TargetDir
+$flashSizeArg = if ($targetMetadata.flash_layout -eq "n16r8") { "16MB" } else { "8MB" }
+
+$rollbackTool = Join-Path $PSScriptRoot "rollback_build_inputs.py"
+$rollbackArgs = @($rollbackTool, $TargetDir, "--elf", $ElfPath, "--partitions-csv", $PartitionsCsv, "--board-target", $BoardTarget)
+if (-not [string]::IsNullOrWhiteSpace($ProducerRecord)) {
+    $rollbackArgs += @("--producer", $ProducerRecord)
+}
+$rollbackRaw = & $Python @rollbackArgs
+if ($LASTEXITCODE -ne 0) { throw "WP-28 rollback build input verification failed" }
+$rollbackInfo = $rollbackRaw | ConvertFrom-Json
+$bootloader = [string]$rollbackInfo.bootloader
+$partitionTable = [string]$rollbackInfo.partition_table
+$otaData = [string]$rollbackInfo.ota_data
+$sdkconfigSha = [string]$rollbackInfo.sdkconfig_sha256
 
 Require-Path -Path $ElfPath -Label "ELF"
 Require-Path -Path $bootloader -Label "Bootloader"
@@ -285,7 +305,14 @@ $manifestPath = Join-Path $OutDir "$prefix-manifest.json"
 $checksumsPath = Join-Path $OutDir "$prefix-SHA256SUMS.txt"
 
 & $Esptool -m esptool --chip esp32s3 elf2image --output $updateBin $ElfPath
-& $Esptool -m esptool --chip esp32s3 merge_bin --flash_mode dio --flash_size 16MB --flash_freq 80m `
+if ($LASTEXITCODE -ne 0) { throw "ELF conversion failed" }
+$checkUpdateArgs = @((Join-Path $PSScriptRoot "target_matrix.py"), "check-package", $BoardTarget, $updateBin)
+if (-not [string]::IsNullOrWhiteSpace($BoardRevision)) {
+    $checkUpdateArgs += @("--board-revision", $BoardRevision)
+}
+& $Python @checkUpdateArgs
+if ($LASTEXITCODE -ne 0) { throw "DS4432U update payload policy check failed" }
+& $Esptool -m esptool --chip esp32s3 merge_bin --flash_mode dio --flash_size $flashSizeArg --flash_freq 80m `
     0x0 $bootloader `
     0x8000 $partitionTable `
     $otaDataOffset $otaData `
@@ -294,12 +321,25 @@ $checksumsPath = Join-Path $OutDir "$prefix-SHA256SUMS.txt"
 
 $updateSha = (Get-FileHash -LiteralPath $updateBin -Algorithm SHA256).Hash.ToLowerInvariant()
 $factorySha = (Get-FileHash -LiteralPath $factoryBin -Algorithm SHA256).Hash.ToLowerInvariant()
-$bootloaderSha = (Get-FileHash -LiteralPath $bootloader -Algorithm SHA256).Hash.ToLowerInvariant()
+$bootloaderSize = (Get-Item -LiteralPath $bootloader).Length
+# esptool merge_bin --flash_size patches the bootloader flash-size header byte
+# and recomputes its trailing SHA-256 inside factory.bin, so hash the merged
+# factory.bin[0:$bootloaderSize] slice rather than the unpatched input file.
+$factoryBytes = [System.IO.File]::ReadAllBytes($factoryBin)
+if ($factoryBytes.Length -lt $bootloaderSize) {
+    throw "Factory image ($($factoryBytes.Length) bytes) smaller than bootloader ($bootloaderSize bytes)"
+}
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $bootloaderSha = ([System.BitConverter]::ToString($sha256.ComputeHash($factoryBytes, 0, [int]$bootloaderSize))).Replace("-", "").ToLowerInvariant()
+}
+finally {
+    $sha256.Dispose()
+}
 $partitionTableSha = (Get-FileHash -LiteralPath $partitionTable -Algorithm SHA256).Hash.ToLowerInvariant()
 $otaDataSha = (Get-FileHash -LiteralPath $otaData -Algorithm SHA256).Hash.ToLowerInvariant()
 $updateSize = (Get-Item -LiteralPath $updateBin).Length
 $factorySize = (Get-Item -LiteralPath $factoryBin).Length
-$bootloaderSize = (Get-Item -LiteralPath $bootloader).Length
 $partitionTableSize = (Get-Item -LiteralPath $partitionTable).Length
 $otaDataSize = (Get-Item -LiteralPath $otaData).Length
 $otaSlotSize = Get-OtaSlotSizeBytes -Path $PartitionsCsv -PartitionName $OtaAppPartition
@@ -358,6 +398,8 @@ $manifest = [ordered]@{
         appPartition = $OtaAppPartition
         slotSize = $otaSlotSize
         updateFitsSlot = $updateFitsSlot
+        bootloaderRollbackEnabled = $true
+        sdkconfigSha256 = $sdkconfigSha
     }
     signatureAlgorithm = if ($bundleSignature) { "ed25519" } else { $null }
     keyId = if ($bundleSignature -and -not [string]::IsNullOrWhiteSpace($SigningKeyId)) { $SigningKeyId } else { $null }
@@ -425,6 +467,9 @@ $manifest = [ordered]@{
     }
 }
 
+if ($targetMetadata.PSObject.Properties["ds4432u"]) {
+    $manifest["ds4432u"] = $targetMetadata.ds4432u
+}
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $manifestPath -Encoding ASCII
 $manifestSha = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Add-Content -LiteralPath $checksumsPath -Value "$manifestSha  $([System.IO.Path]::GetFileName($manifestPath))" -Encoding ASCII

@@ -1,10 +1,18 @@
 //! S21/BM1368 per-chip temperature readback DTOs.
 //!
-//! This module is intentionally HAL-free. It defines the REST/API contract and
-//! the future live-observation seam, but it does not claim that DCENT_OS has
-//! live-proven BM1368 per-chip temperature reads yet. Today the runtime has
-//! board-level LM75-style temperature telemetry on Amlogic platforms; per-chip
-//! BM1368 diode/register readback remains a separate proof item.
+//! This module is intentionally HAL-free. It defines the REST/API contract
+//! and the live-observation seam. Status 2026-11-01 (T1/T3/W4 follow-up 1,
+//! ): the
+//! die-temp readback machinery — evidence-pinned family register table
+//! (BM1368 ctrl 0xB0 / data 0xB4 from the Bitmain AMTC S21 jig; BM1370 data
+//! 0xFF from the S21pro/S21xp jigs; BM1362 data 0xB4 from the held LuxOS
+//! `luxminer` ELF), this module's decoder, and the gated serial-runtime
+//! poll — is IMPLEMENTED and DESK-TESTED (golden-vector decode + frame
+//! parsing + supervisor-feed tests; see
+//! ).
+//! It is NOT live-proven: no reading from a running miner exists yet, so the
+//! API status is `desk_implemented`, never `live_snapshot`, and the
+//! `live_target_read_proven` flag stays false until a live capture lands.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,11 +35,22 @@ pub const BM1368_S21_ADDRESS_INTERVAL: u8 = 2;
 // generic Synopsys DWC PVT temp-sensor macro for the BM136x/137x family. (Census pointer
 // `CF5DC` was the sensor *enable* function, not the conversion.)
 //
-// STATUS: byte-exact transcription of the factory-jig transfer function. It has NOT been
-// re-verified against a live BM1368 die reading, so this decoder stays UNWIRED from
-// `from_live_observations`; API status remains `NotProven`. The KAT proves transcription
-// stability only, not production temperature accuracy. BM1362 is NOT byte-confirmed (the
-// held jig ELF is stripped) — this decoder is BM1368-specific.
+// STATUS (updated 2026-11-01, T1/W4 follow-up 1): byte-exact transcription
+// of the factory-jig transfer function, multi-vendor-confirmed (Bitmain jig +
+// LuxOS luxminer byte-identical; Braiins ships the same slope with offset
+// −298.829032, i.e. +0.685 °C hotter — recorded, deliberately NOT adopted).
+// The decoder is now WIRED into serial-mining telemetry through
+// `dcentrald-hal::bm13xx_die_temp` (evidence-pinned family register table +
+// frame decode + the gated per-chip poll) — implemented and desk-tested
+// (golden vectors + readback-frame parsing + supervisor-feed tests). It has
+// NOT been re-verified against a live BM1368 die reading, so the API status
+// is `DeskImplemented`, not `LiveSnapshot`: no live-proven claim is made and
+// live validation remains required before any control decision consumes a
+// decoded value. The KAT proves transcription stability, not production
+// temperature accuracy. BM1362 (data reg 0xB4, luxminer-pinned) and BM1370
+// (data reg 0xFF, S21pro/S21xp jigs) are admitted by the same evidence
+// standard in the HAL family table; their enable sequences are NOT pinned
+// (no enable write is issued for them).
 
 /// Synopsys temp-sensor slope (jig IEEE-754 double @ file offset 0x1D718).
 pub const BM1368_SYNOPSYS_TEMP_SLOPE: f64 = 0.171342;
@@ -63,8 +82,15 @@ pub fn bm1368_decode_synopsys_temp_c(reg_value: u32) -> Option<f32> {
 pub enum Bm1368ChipTemperatureStatus {
     /// The current ASIC family is not BM1368/S21/T21.
     Unsupported,
-    /// BM1368 is the right family, but no live target readback path has been
-    /// proven and wired into an API-state publisher.
+    /// Readback machinery is implemented and desk-tested (evidence-pinned
+    /// registers + golden-vector decode + frame parsing), but no live
+    /// target reading has been captured yet. Supersedes `not_proven`
+    /// (2026-11-01): the "wired" claim is now true desk-side; the LIVE
+    /// claim stays explicitly unproven. `NotProven` is retained only for
+    /// serde compatibility with already-serialized older payloads.
+    DeskImplemented,
+    /// Legacy status (pre-2026-11-01 payloads): no readback path existed.
+    /// Not produced by current code; kept so old serialized payloads parse.
     NotProven,
     /// A publisher exists but has not produced a current per-chip snapshot.
     NotWired,
@@ -166,19 +192,24 @@ pub fn bm1368_chip_address_plan(chip_count: u16) -> Vec<Bm1368ChipAddressPlan> {
 }
 
 impl Bm1368ChainTemperatureReadback {
+    /// Static contract row for a chain whose live per-chip snapshot is not
+    /// being served by this response. Status changed `not_proven` →
+    /// `desk_implemented` on 2026-11-01 (T1/W4 follow-up 1): the readback
+    /// machinery now EXISTS and is desk-tested; only the LIVE reading is
+    /// still missing. Constructor name retained for call-site stability.
     pub fn not_proven(input: Bm1368ChainTemperatureInput) -> Self {
         Self {
             chain_id: input.chain_id,
             expected_chip_count: input.chip_count,
             address_interval: bm1368_address_interval(input.chip_count),
-            status: Bm1368ChipTemperatureStatus::NotProven,
+            status: Bm1368ChipTemperatureStatus::DeskImplemented,
             board_temp_c: input.board_temp_c,
             board_temp_source: input
                 .board_temp_c
                 .map(|_| "existing_chain_temperature_snapshot".to_string()),
             per_chip: Vec::new(),
             limitations: vec![
-                "Per-chip BM1368 temperature readback is not live-proven on a target miner yet."
+                "Die-temp readback machinery (Synopsys reg read + decode) is implemented and desk-tested; no live target reading is captured yet."
                     .to_string(),
                 "Board/chain temperature is included only as existing aggregate telemetry, not as per-chip proof."
                     .to_string(),
@@ -244,6 +275,12 @@ impl Bm1368ChipTemperatureResponse {
         }
     }
 
+    /// Static BM1368 contract response (no per-chip rows served here).
+    /// Status changed `not_proven` → `desk_implemented` on 2026-11-01
+    /// (T1/W4 follow-up 1): the evidence-pinned readback machinery is
+    /// implemented and desk-tested behind an operator gate; the live target
+    /// reading is still pending, so `live_target_read_proven` stays false.
+    /// Constructor name retained for call-site stability.
     pub fn not_proven_for_bm1368(
         chip_type: impl Into<String>,
         model: impl Into<String>,
@@ -258,7 +295,7 @@ impl Bm1368ChipTemperatureResponse {
 
         Self {
             schema: BM1368_CHIP_TEMPERATURE_SCHEMA.to_string(),
-            status: Bm1368ChipTemperatureStatus::NotProven,
+            status: Bm1368ChipTemperatureStatus::DeskImplemented,
             generated_at_ms,
             chip_type: chip_type.into(),
             model: model.into(),
@@ -271,11 +308,11 @@ impl Bm1368ChipTemperatureResponse {
             chain_count,
             per_chip_count: 0,
             chains,
-            source: "api_state_without_bm1368_chip_temperature_publisher".to_string(),
+            source: "api_state_with_desk_tested_bm1368_chip_temperature_readback".to_string(),
             limitations: vec![
-                "BM1368/S21 per-chip temperature DTO shape is present, but live target readback is not proven."
+                "BM1368/S21 per-chip die-temp readback (Synopsys reg 0xB0/0xB4, factory-jig transfer function) is implemented and desk-tested in the serial runtime; no live target reading is captured yet."
                     .to_string(),
-                "REST does not poll serial ASICs, issue register reads, or infer per-chip temperatures from board sensors."
+                "REST does not poll serial ASICs, issue register reads, or infer per-chip temperatures from board sensors; it serializes this static contract."
                     .to_string(),
             ],
         }
@@ -351,6 +388,48 @@ mod tests {
         assert_eq!(BM1368_SYNOPSYS_TEMP_VALID_FLAG, 0x8000_0000);
     }
 
+    /// W4 round-2 adjudication (competitor-diff REPORT.md): the offset stays
+    /// the Bitmain-jig + LuxOS pair (byte-identical in two independent held
+    /// binaries); Braiins' −298.829032 variant is the deliberate outlier
+    /// (+0.685368 °C hotter for the same raw word). This test pins the
+    /// DECISION so the offset cannot be silently "fixed" toward Braiins
+    /// without new evidence, and pins the recorded variant in both docs.
+    #[test]
+    fn w4_braiins_offset_variant_is_recorded_and_not_adopted() {
+        // The shipped constants are exactly the multi-vendor-confirmed pair.
+        assert_eq!(BM1368_SYNOPSYS_TEMP_SLOPE, 0.171342);
+        assert_eq!(BM1368_SYNOPSYS_TEMP_OFFSET, 299.5144);
+
+        // Direction check (comment math, not shipped): Braiins' offset
+        // −298.829032 reads (−298.829032) − (−299.5144) = +0.685368 °C HOTTER
+        // than ours for the same raw word — adopting it would loosen every
+        // downstream thermal comparison; refusing it is the conservative side.
+        let braiins_delta_c = 299.5144_f64 - 298.829_032_f64;
+        assert!((braiins_delta_c - 0.685_368).abs() < 1e-6);
+
+        // Source contract: the variant and the NOT-adopted decision stay
+        // recorded here and in the HAL evidence ledger, so a future "align
+        // with Braiins" edit trips a named failure instead of passing silently.
+        let me = include_str!("bm1368_temperature.rs");
+        assert!(
+            me.contains("−298.829032") || me.contains("-298.829032"),
+            "the Braiins offset variant must stay recorded in this module's docs"
+        );
+        assert!(
+            me.contains("deliberately NOT adopted"),
+            "the not-adopted decision (and its reason) must stay recorded"
+        );
+        let hal = include_str!("../../dcentrald-hal/src/bm13xx_die_temp.rs");
+        assert!(
+            hal.contains("298.829032"),
+            "the HAL evidence ledger must keep the Braiins variant record"
+        );
+        assert!(
+            hal.contains("deliberately NOT adopted"),
+            "the HAL ledger must keep the not-adopted decision"
+        );
+    }
+
     #[test]
     fn s21_address_plan_uses_verified_interval_two() {
         assert_eq!(
@@ -367,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn not_proven_bm1368_response_does_not_claim_live_readback() {
+    fn desk_implemented_bm1368_response_is_honest_about_live_status() {
         let response = Bm1368ChipTemperatureResponse::not_proven_for_bm1368(
             "BM1368",
             "Antminer S21",
@@ -380,7 +459,18 @@ mod tests {
         );
 
         assert_eq!(response.schema, BM1368_CHIP_TEMPERATURE_SCHEMA);
-        assert_eq!(response.status, Bm1368ChipTemperatureStatus::NotProven);
+        // Implemented + desk-tested — but explicitly NOT live-proven.
+        assert_eq!(response.status, Bm1368ChipTemperatureStatus::DeskImplemented);
+        assert_eq!(
+            serde_json::to_value(response.status).unwrap(),
+            serde_json::json!("desk_implemented")
+        );
+        // The legacy status still deserializes (older serialized payloads).
+        assert_eq!(
+            serde_json::from_value::<Bm1368ChipTemperatureStatus>(serde_json::json!("not_proven"))
+                .unwrap(),
+            Bm1368ChipTemperatureStatus::NotProven
+        );
         assert!(!response.rest_handler_hardware_reads);
         assert!(!response.rest_handler_hardware_writes);
         assert!(!response.control_actions);
@@ -389,6 +479,10 @@ mod tests {
         assert_eq!(response.per_chip_count, 0);
         assert_eq!(response.chains[0].address_interval, Some(2));
         assert_eq!(response.chains[0].board_temp_c, Some(58.5));
+        assert_eq!(
+            response.chains[0].status,
+            Bm1368ChipTemperatureStatus::DeskImplemented
+        );
         assert!(response.chains[0].per_chip.is_empty());
     }
 

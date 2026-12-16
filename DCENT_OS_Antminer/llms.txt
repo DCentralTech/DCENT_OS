@@ -22,7 +22,6 @@
 ## Documentation
 - [README](README.md): overview, features, quick start, comparison, FAQ
 - [Supported platforms](docs/PLATFORMS.md): per-model status split by mining evidence and public install readiness
-- [How it compares](docs/COMPARISON.md): DCENT_OS vs Braiins OS+, LuxOS, VNish
 - [FAQ](docs/FAQ.md): common questions and answers
 - [Configuration](docs/CONFIGURATION.md): the dcentrald.toml reference
 - [Install guides](docs/INSTALL/): per-platform install procedures

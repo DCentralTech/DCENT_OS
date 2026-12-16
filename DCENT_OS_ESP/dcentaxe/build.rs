@@ -245,6 +245,20 @@ fn emit_registry_metadata(
         .find(|row| row.get("board_target").and_then(Value::as_str) == Some(board_target))
         .unwrap_or_else(|| panic!("board target {board_target} is missing from esp-targets.json"));
 
+    // Distinguish the running-image consent gate from older family builds.
+    // Packaging still requires independent verification of the exact image.
+    let owner = std::env::var_os("CARGO_FEATURE_DS4432U_OWNER_OVERRIDE").is_some();
+    let math = std::env::var_os("CARGO_FEATURE_DS4432U_UPSTREAM_MATH").is_some()
+        || std::env::var_os("CARGO_FEATURE_UPSTREAM_MATH").is_some();
+    let policy = match (owner, math) {
+        (false, false) if registered_row.get("ds4432u").is_some() => "scoped-consent-v1",
+        (false, false) => "default",
+        (true, false) => "owner-override",
+        (false, true) => "upstream-math",
+        (true, true) => "owner-override+upstream-math",
+    };
+    println!("cargo:rustc-env=DCENTAXE_RAIL_STAMP=DCENTAXE-RAIL-V1[{board_target}|{policy}]");
+
     // A qualification build may compile the exact final production row before
     // its live receipt exists. It is deliberately opt-in, source/epoch pinned,
     // and non-publishable. The descriptor is NOT compiled into the payload, so
@@ -270,6 +284,9 @@ fn emit_registry_metadata(
         })
     });
     let row = if let Some(candidate) = candidate.as_ref() {
+        if registered_row.get("ds4432u").is_some() {
+            panic!("DS4432U package ineligible for promotion");
+        }
         let required_string = |key: &str| {
             candidate
                 .get(key)
@@ -331,6 +348,7 @@ fn emit_registry_metadata(
             .and_then(Value::as_object)
             .expect("promotion candidate registry_row must be an object");
         for key in [
+            "ds4432u",
             "feature",
             "board_target",
             "device_model",

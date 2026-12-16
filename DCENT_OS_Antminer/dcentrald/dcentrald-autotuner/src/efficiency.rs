@@ -130,12 +130,9 @@ impl EfficiencyOptimizer {
     /// wattmeter reading as the source of truth, falling back to the modeled
     /// estimate when no wattmeter calibration is on file.
     ///
-    /// This is the canonical cost function for `TuneTarget::EfficiencyJTH`.
-    /// When the operator has confirmed `(measured_wall_watts, hashrate_ths)`
-    /// via `POST /api/perf/calibrate`, the autotuner uses that ratio as the
-    /// source-of-truth J/TH and biases per-chip optimization away from
-    /// frequency/voltage steps that the model says improve efficiency but
-    /// the operator's wattmeter would reject.
+    /// The anchor is descriptive for the calibrated operating point. Comparing
+    /// settings requires the settled energy and accepted-work evidence used by
+    /// [`crate::measured_efficiency`].
     ///
     /// `operator_jth`: the live `PowerCalibration::operator_confirmed_jth()`
     /// snapshot (watts/TH), if any.

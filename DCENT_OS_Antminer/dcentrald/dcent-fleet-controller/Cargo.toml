@@ -1,0 +1,88 @@
+[package]
+name = "dcent-fleet-controller"
+version.workspace = true  # Single source: dcentrald/Cargo.toml [workspace.package]
+edition = "2021"
+description = "DCENT no-cloud fleet controller: discovery intake, JSONL inventory, signed batch config push (dcentos.signed-config-push/v1) with the C2-F1 safety denylist, threshold alerting, and a provable no-egress guard"
+license = "GPL-3.0"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+# Workspace-lock reuse (dcentrald/Cargo.lock, dcentrald-api precedent):
+# verify in src/, sign in src/ (the controller IS the fleet push authority
+# — the operator key holder). No new crates.io dependency; ed25519-dalek
+# 2.2.0 is already locked.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+# Fleet Phase B ( / E4): the HMAC-gated pairing window reuses the
+# bridge UnitSecret precedent (hmac 0.12, already locked for
+# dcentrald-bridge); base64 0.22 is locked transitively (tonic) and is used
+# for PEM bodies only. Still zero new crates.io packages.
+hmac.workspace = true
+base64.workspace = true
+#  / R3 (H3): SO_REUSEADDR for the real mDNS listener (feature
+# `mdns`, default OFF) — binding 5353 without it collides with
+# Bonjour/mDNSResponder on Windows hosts; std UdpSocket has no
+# set_reuse_address. socket2 0.6.5 is ALREADY in the workspace lock
+# (transitive), so this is a dep-list row only: ZERO new crates.io
+# [[package]] entries (C1-F5 law — stop and report if the lock churns
+# beyond this crate's own dependency edge).
+socket2 = { version = "0.6", optional = true }
+# P1 (supremacy plan §8): the 50-node e2e DEMO binary drives the
+# controller against dcent-fleet-sim in-process to RECORD the offline
+# evidence bundle (enrollment transcript, ring rollout journal, A8
+# curtailment drill, denylist walls, no-egress counters). Demo tooling
+# only — behind the `demo` feature so production/default builds of the
+# controller never link the simulator. Same-workspace path dep: zero new
+# crates.io [[package]] entries.
+dcent-fleet-sim = { path = "../dcent-fleet-sim", optional = true }
+
+# W9-D G1: the operator receipts CLI (pull/export/pubkey/anchors). A bin
+# target of this crate only — zero new dependencies; it wraps the lib's
+# TelemetryIntake::pull_device + EvidencePack::export calls (the same
+# calls FleetController::pull_telemetry drives in-process).
+[[bin]]
+name = "dcent-fleet-receipts"
+path = "src/bin/dcent_fleet_receipts.rs"
+
+# P1: the 50-node e2e demo recorder (see the `demo` feature above).
+[[bin]]
+name = "dcent-fleet-demo"
+path = "src/bin/dcent_fleet_demo.rs"
+required-features = ["demo"]
+
+[features]
+# Exposes `pki::test_support` (fixed-seed golden-vector minters + the pinned
+# golden hex constants). Enabled only by this crate's own dev-dependency
+# (integration tests) and by dcentrald-api-grpc's mTLS test suite — never in
+# a production build. Pure test-vector surface; no behavior change.
+pki-test-vectors = []
+# Real mDNS multicast listener (src/mdns_listener.rs, socket2). DEFAULT
+# OFF: the loopback unicast JSON intake stays the default test path (E4
+# §6 gate); enabling adds only the already-locked socket2 dep.
+mdns = ["dep:socket2"]
+# The P1 evidence-bundle recorder (dcent-fleet-demo bin): adds the
+# in-process simulator so the demo can boot a 50-node fleet on loopback.
+# Never enabled in production/controller-service builds.
+demo = ["dep:dcent-fleet-sim"]
+
+[dev-dependencies]
+# Same-workspace path dep: the e2e suite drives the controller against the
+# device simulator (zero live hardware — campaign rule). The sim's mdns
+# feature (real-shape mDNS emitter, std-only) is enabled so the feature-
+# gated mDNS e2e can drive the controller listener with daemon-shaped
+# packets; it opens no sockets unless a test uses it.
+dcent-fleet-sim = { path = "../dcent-fleet-sim", features = ["mdns"] }
+# Self dev-dependency enabling the feature above for tests/e2e.rs (cargo's
+# standard self-dev-dep pattern; the feature gate keeps production builds of
+# the lib free of test-vector surface).
+dcent-fleet-controller = { path = ".", features = ["pki-test-vectors"] }
+
+[lints]
+# Inherit the workspace panic-discipline lints (dcentrald/Cargo.toml
+# [workspace.lints.clippy]). This crate is new code: src/ is unwrap/expect/
+# panic-free (`?` propagation only); unwraps are confined to #[cfg(test)]
+# and tests/.
+workspace = true

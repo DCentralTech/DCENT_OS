@@ -1,9 +1,9 @@
 //!  cgmsg-A — full CGMiner status code map (HAL-free).
 //!
 //! Source RE evidence:
-//!
+//! -
 //!   lines 287-407 (the canonical `MSG_*` constants + severity table).
-//!
+//! -
 //!   for the LuxOS extension codes (202/310/316/318/319/323/324/339/357/401/408).
 //!
 //! Every CGMiner-compatible reply (Bitmain stock S9/S19j, BraiinsOS,
@@ -165,6 +165,10 @@ pub enum CgminerStatusCode {
     LockDis = 124,
 
     // ----- LuxOS extensions (E-rest-api-8080.md + 09-authenticated-api.txt) -----
+    /// Published `tempctrl` temperature-control readback.
+    LuxTempCtrl = 200,
+    /// Published `temps` per-board readings.
+    LuxTemps = 201,
     /// `?command=fans` reply.
     LuxFans = 202,
     /// `?command=tunerstatus` reply.
@@ -225,9 +229,9 @@ impl CgminerStatusCode {
             | AscHelp | AscSetErr | InvalidNeg => Error,
             // ----- LuxOS extensions -----
             // 316/318/319/323/324/339/357 are SUCCESS replies.
-            // 202/310 are SUCCESS (returning fans/tunerstatus blob).
+            // 200/201/202/310 are SUCCESS (returning tempctrl/temps/fans/tunerstatus).
             // 401/408 are ERROR codes (bad param / forbidden field).
-            LuxFans | LuxTunerStatus | LuxSessionCreated | LuxKillSession | LuxSessionInfo
+            LuxTempCtrl | LuxTemps | LuxFans | LuxTunerStatus | LuxSessionCreated | LuxKillSession | LuxSessionInfo
             | LuxProfilesList | LuxGroupsList | LuxAtm | LuxMinerEvents => Success,
             LuxInvalidParamValue | LuxInvalidSessionField => Error,
         }
@@ -342,6 +346,8 @@ pub const ALL_CODES: &[CgminerStatusCode] = &[
     CgminerStatusCode::LockOk,
     CgminerStatusCode::LockDis,
     // LuxOS extensions
+    CgminerStatusCode::LuxTempCtrl,
+    CgminerStatusCode::LuxTemps,
     CgminerStatusCode::LuxFans,
     CgminerStatusCode::LuxTunerStatus,
     CgminerStatusCode::LuxSessionCreated,
@@ -483,8 +489,8 @@ mod tests {
 
     #[test]
     fn full_catalog_size_matches_re_inventory() {
-        // 100 upstream codes + 11 LuxOS extensions = 111 total.
-        assert_eq!(ALL_CODES.len(), 111);
+        // 100 upstream codes + 13 LuxOS extensions = 113 total.
+        assert_eq!(ALL_CODES.len(), 113);
     }
 
     #[test]
@@ -550,10 +556,10 @@ mod tests {
     #[test]
     fn upstream_count_is_100_per_cgminer_312() {
         // cgminer 3.12.0 has exactly 100 MSG_* constants (codes 7-124,
-        // sparse). LuxOS contributed 11 more.
+        // sparse). LuxOS contributed 13 more.
         let upstream = ALL_CODES.iter().filter(|c| c.code() <= 124).count();
         assert_eq!(upstream, 100);
         let lux = ALL_CODES.iter().filter(|c| c.code() >= 200).count();
-        assert_eq!(lux, 11);
+        assert_eq!(lux, 13);
     }
 }

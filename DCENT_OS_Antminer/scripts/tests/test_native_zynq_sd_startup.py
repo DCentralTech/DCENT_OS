@@ -5,25 +5,24 @@ failure propagation and readiness ordering, not mounts or physical hardware.
 """
 
 import os
+import importlib.util
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import pytest
 
+PROJECT = Path(__file__).resolve().parents[2]
+WORKSPACE = PROJECT.parents[1]
+sys.path.insert(0, str(PROJECT / "scripts"))
+from native_zynq_sd import current_release
+
 OVERLAY = (
-    Path(__file__).resolve().parents[2]
+    PROJECT
     / "br2_external_dcentos/board/zynq/native-sd/rootfs-overlay"
 )
-TARGETS = (
-    "am1-s9i",
-    "am1-s9j",
-    "am2-s17p",
-    "am2-s17plus",
-    "am2-t17",
-    "am2-t17plus",
-    "am2-s19pro",
-)
+TARGETS = sorted(current_release.TARGETS)
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="actual POSIX shell namespace fixture"
 )
@@ -82,7 +81,7 @@ def namespace(tmp_path, source):
         'n=0; [ ! -f "$HELPER_COUNT" ] || n=$(cat "$HELPER_COUNT"); n=$((n+1)); echo "$n" > "$HELPER_COUNT"\n'
         '[ "$n" != "$FAIL_HELPER" ] || exit 78\n',
     )
-    original = source.read_text(encoding="utf-8")
+    original = source.read_text(encoding="utf-8") if isinstance(source, Path) else source
     # Rebase every fixed absolute path prefix. The product has no test-root
     # environment option and remains unchanged by this observer.
     rewritten = re.sub(
@@ -108,12 +107,15 @@ def namespace(tmp_path, source):
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_complete_startup_orders_storage_before_readiness(tmp_path, target):
+    # Exercise the actual producer's composed script, rather than a separate
+    # seven-target fixture which missed later BM1398 image compositions.
+    plan = current_release.source_assets(WORKSPACE, target)
     root, script, env, events = namespace(
-        tmp_path, OVERLAY / "etc/dcentos-early-init.sh"
+        tmp_path, plan["etc/dcentos-early-init.sh"].content.decode("utf-8")
     )
     (root / "etc/dcentos/board_target").write_text(target + "\n")
     result = subprocess.run(
-        ["/bin/sh", str(script)], env=env, capture_output=True, text=True
+        ["/bin/sh", str(script)], env=env, capture_output=True, text=True, timeout=5
     )
     assert result.returncode == 0, result.stderr
     rows = events.read_text().splitlines()
@@ -130,6 +132,37 @@ def test_complete_startup_orders_storage_before_readiness(tmp_path, target):
         word in events.read_text()
         for word in ("nand", "ubi", "fw_setenv", "devmem", "fpga load")
     )
+
+
+def test_current_producer_storage_and_ssh_target_sets_agree():
+    for name in ("storage", "ssh"):
+        path = OVERLAY / f"usr/libexec/dcentos/native-zynq-sd-{name}.py"
+        spec = importlib.util.spec_from_file_location("native_sd_startup_" + name, path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        targets = {
+            target.decode().strip() if isinstance(target, bytes) else target
+            for target in helper.TARGETS
+        }
+        assert targets == set(TARGETS), name
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["am1-s9se", "am2-s19xp", "am2-s19apro", "am2-s19plus-hydro"],
+)
+def test_uncomposed_sibling_target_never_reaches_storage(tmp_path, target):
+    assert target not in TARGETS
+    root, script, env, events = namespace(
+        tmp_path, OVERLAY / "etc/dcentos-early-init.sh"
+    )
+    (root / "etc/dcentos/board_target").write_text(target + "\n")
+    result = subprocess.run(
+        ["/bin/sh", str(script)], env=env, capture_output=True, text=True, timeout=5
+    )
+    assert result.returncode == 80
+    assert events.read_text() == ""
+    assert not (root / "run/dcentos/native-zynq-sd-ready").exists()
 
 
 @pytest.mark.parametrize(
@@ -149,12 +182,13 @@ def test_complete_startup_orders_storage_before_readiness(tmp_path, target):
         "mount8",
     ],
 )
-def test_startup_failure_never_publishes_ready(tmp_path, fault):
+@pytest.mark.parametrize("target", ["am2-s17p", *sorted(current_release.BM1398_TARGETS)])
+def test_startup_failure_never_publishes_ready(tmp_path, fault, target):
     root, script, env, events = namespace(
         tmp_path, OVERLAY / "etc/dcentos-early-init.sh"
     )
     (root / "etc/dcentos/board_target").write_text(
-        "am1-s9se\n" if fault == "foreign" else "am2-s17p\n"
+        "am1-s9se\n" if fault == "foreign" else target + "\n"
     )
     marker = root / "etc/dcentos/external-media-ephemeral-root"
     if fault == "ephemeral":
@@ -166,7 +200,7 @@ def test_startup_failure_never_publishes_ready(tmp_path, fault):
     if fault.startswith("mount"):
         env["FAIL_MOUNT"] = fault[-1]
     result = subprocess.run(
-        ["/bin/sh", str(script)], env=env, capture_output=True, text=True
+        ["/bin/sh", str(script)], env=env, capture_output=True, text=True, timeout=5
     )
     assert result.returncode != 0
     assert not (root / "run/dcentos/native-zynq-sd-ready").exists()
@@ -177,7 +211,7 @@ def test_startup_failure_never_publishes_ready(tmp_path, fault):
 @pytest.mark.parametrize(
     "fault", ["none", "missing", "old_boot", "symlink", "verification"]
 )
-def test_persistent_service_requires_current_boot_and_actual_storage(tmp_path, fault):
+def test_persistent_stop_requires_current_boot_and_actual_storage(tmp_path, fault):
     root, script, env, events = namespace(
         tmp_path, OVERLAY / "etc/init.d/S45persistent"
     )
@@ -191,7 +225,7 @@ def test_persistent_service_requires_current_boot_and_actual_storage(tmp_path, f
     if fault == "verification":
         env["FAIL_HELPER"] = "1"
     result = subprocess.run(
-        ["/bin/sh", str(script), "start"], env=env, capture_output=True, text=True
+        ["/bin/sh", str(script), "stop"], env=env, capture_output=True, text=True, timeout=5
     )
     assert (result.returncode == 0) == (fault == "none")
     if fault in {"missing", "old_boot", "symlink"}:

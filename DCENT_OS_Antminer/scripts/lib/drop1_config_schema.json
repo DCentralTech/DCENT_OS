@@ -1,0 +1,881 @@
+{
+  "source_commit": "c0c78663092cb7830fc0e9248c3b452aa4d326dd",
+  "root": "DcentraldConfig",
+  "tables": {
+    "ApiConfig": {
+      "fields": {
+        "cgminer_port": "u16",
+        "http_port": "u16",
+        "http_bind": "String",
+        "websocket": "bool",
+        "websocket_tickets": "bool",
+        "auth_enabled": "bool",
+        "auth_password": "String",
+        "cgminer_bind_lan": "bool",
+        "cgminer_lan_writes": "bool",
+        "grpc": "GrpcApiConfig",
+        "metrics_require_auth": "bool",
+        "cgminer_scrape_url": "String",
+        "expose_boot_timeline": "bool"
+      },
+      "strict": true
+    },
+    "AutoTunerConfig": {
+      "fields": {
+        "enabled": "bool",
+        "preset": "String",
+        "target_mode": "TuneTarget",
+        "tuner_mode": "TunerMode",
+        "measurement_window_s": "u64",
+        "verification_window_s": "u64",
+        "error_threshold_pct": "f64",
+        "safety_margin_pct": "f64",
+        "min_freq_mhz": "u16",
+        "max_freq_mhz": "u16",
+        "background_interval_s": "u64",
+        "profile_path": "String",
+        "max_consecutive_errors": "u32",
+        "backoff_step_mhz": "u16",
+        "thermal_compensation": "bool",
+        "aging_detection": "bool",
+        "thermal_derating_per_c": "f32",
+        "voltage_optimization": "bool",
+        "min_voltage_mv": "u16",
+        "voltage_margin_mv": "u16",
+        "target_watts": "u32",
+        "night_power": "NightPowerPolicy",
+        "power_step_w": "u32",
+        "thermal_hysteresis_c": "f32",
+        "min_hashrate_ratio": "f64",
+        "enable_rollback": "bool",
+        "rollback_error_multiplier": "f64",
+        "dvfs_enabled": "bool",
+        "dvfs_step_mv": "u16",
+        "dvfs_voltage_points": "u8",
+        "total_power_limit_w": "u32",
+        "weak_chip_compensation": "bool",
+        "target_hashrate_ths": "f64",
+        "hashrate_step_ths": "f64",
+        "dps_high_performance_mode": "bool",
+        "immersion_mode": "bool",
+        "immersion_temp_offset_c": "f32",
+        "immersion_confirmed": "bool",
+        "boost_back_threshold": "u32",
+        "max_boost_attempts": "u32",
+        "current_fan_pwm": "u8",
+        "circuit_capacity_watts": "u32",
+        "auto_rollback_post_tune": "bool",
+        "thermal_refinement_enabled": "bool",
+        "thermal_refinement_max_s": "u64",
+        "thermal_refinement_min_s": "u64",
+        "thermal_refinement_window_s": "u64",
+        "thermal_stability_c_per_min": "f32",
+        "warm_start_thermal_check_s": "u64",
+        "thermal_degradation_warn_pct": "f32",
+        "am2_frequency_autotune": "bool",
+        "at3_rail_read": "bool",
+        "at3_rail_read_interval_s": "u64"
+      }
+    },
+    "AutotuneConfig": {
+      "fields": {
+        "power_target": "PowerTargetConfig",
+        "dps": "DpsConfig",
+        "bad_chip": "BadChipConfig",
+        "mode": "AutotuneMode"
+      },
+      "strict": true
+    },
+    "BadChipConfig": {
+      "fields": {
+        "enabled": "bool",
+        "actuate": "bool",
+        "degraded_threshold_pct": "f32",
+        "bad_threshold_pct": "f32",
+        "min_samples": "u32",
+        "bad_sigma_threshold": "f32",
+        "repeated_bad_windows": "u32",
+        "missing_grace_windows": "u32",
+        "per_chip_downclock_mhz": "u16",
+        "board_reset_budget": "u32",
+        "min_operational_chips_per_chain": "u8",
+        "board_profile_step_fraction": "f32"
+      }
+    },
+    "BridgeConfig": {
+      "fields": {
+        "enabled": "bool",
+        "gateway_override": "String",
+        "heartbeat_interval_s": "u64",
+        "telemetry_poll_heating_s": "u64",
+        "telemetry_poll_idle_s": "u64",
+        "feed_thermal": "bool"
+      },
+      "strict": true
+    },
+    "CurtailmentScheduleConfig": {
+      "fields": {
+        "enabled": "bool",
+        "start_hour": "u8",
+        "end_hour": "u8",
+        "poll_interval_s": "u64",
+        "timezone_offset_hours": "i8"
+      },
+      "strict": true
+    },
+    "DcentraldConfig": {
+      "fields": {
+        "general": "GeneralConfig",
+        "logging": "LoggingConfig",
+        "pool": "PoolConfig",
+        "mining": "MiningConfig",
+        "power": "PowerConfig",
+        "thermal": "ThermalConfig",
+        "api": "ApiConfig",
+        "network_block": "NetworkBlockConfig",
+        "donation": "DonationConfig",
+        "mqtt": "MqttConfig",
+        "watchdog": "WatchdogConfig",
+        "hash_on_disconnect": "HashOnDisconnectConfig",
+        "mode": "ModeConfig",
+        "heater": "LegacyHeaterConfig",
+        "autotuner": "AutoTunerConfig",
+        "autotune": "AutotuneConfig",
+        "led": "LedConfig",
+        "sv2": "Sv2Config",
+        "job_declaration": "JobDeclarationConfig",
+        "webhook": "WebhookConfig",
+        "psu": "PsuConfig",
+        "hashboard": "HashboardConfig",
+        "stratum_proxy": "StratumProxyConfig",
+        "bridge": "BridgeConfig",
+        "platform": "PlatformIdentityConfig"
+      },
+      "strict": true
+    },
+    "DieCalibrationConfig": {
+      "fields": {
+        "enabled": "bool",
+        "max_abs_offset_c": "f32",
+        "max_chip_spread_c": "f32",
+        "baseline_max_reference_c": "f32",
+        "apply_epsilon_c": "f32"
+      }
+    },
+    "DonationConfig": {
+      "fields": {
+        "enabled": "bool",
+        "percent": "f32",
+        "pool_url": "String",
+        "worker": "String",
+        "password": "String",
+        "fallback_enabled": "bool",
+        "fallback_pool_url": "String",
+        "fallback_worker": "String",
+        "fallback_password": "String",
+        "cycle_duration_s": "u64"
+      },
+      "strict": true
+    },
+    "DpsConfig": {
+      "fields": {
+        "enabled": "bool",
+        "objective": "DpsObjective",
+        "target_power_w": "u32",
+        "home_mode": "bool",
+        "frequency_band_min_mhz": "u16",
+        "frequency_band_max_mhz": "u16",
+        "tick_s": "u64",
+        "step_mhz": "u16",
+        "convergence_ticks": "u8",
+        "error_rate_ceiling": "f64"
+      },
+      "strict": true
+    },
+    "GeneralConfig": {
+      "fields": {
+        "hostname": "String",
+        "log_level": "String",
+        "schema_version": "i64"
+      },
+      "strict": true
+    },
+    "GrpcApiConfig": {
+      "fields": {
+        "enabled": "bool",
+        "port": "u16",
+        "bind": "String",
+        "reflection": "bool"
+      },
+      "strict": true
+    },
+    "HackerModeConfig": {
+      "fields": {
+        "enable_raw_registers": "bool",
+        "enable_i2c_access": "bool",
+        "enable_asic_commands": "bool",
+        "enable_pid_override": "bool",
+        "max_frequency_mhz": "u16",
+        "max_voltage_pic": "u8",
+        "dangerous_temp_override": "u8"
+      },
+      "strict": true
+    },
+    "HashOnDisconnectConfig": {
+      "fields": {
+        "enabled": "bool",
+        "max_ntime_advance_s": "u32",
+        "policy": "HashOnDisconnectPolicy"
+      },
+      "strict": true
+    },
+    "HashboardConfig": {
+      "fields": {
+        "eeprom_parser": "String",
+        "eeprom_key_file": "String",
+        "decoded_reference_file": "String"
+      },
+      "strict": true
+    },
+    "HashrateRecoveryLadderConfig": {
+      "fields": {
+        "enabled": "bool",
+        "max_attempts": "u32",
+        "cooldown_s": "u64",
+        "startup_grace_s": "u64",
+        "post_wake_grace_s": "u64",
+        "recovered_margin_pct": "u8",
+        "recovered_hold_s": "u64",
+        "give_up_backoff_s": "u64"
+      },
+      "strict": true
+    },
+    "HomeAssistantConfig": {
+      "fields": {
+        "entity_id": "String"
+      },
+      "strict": true
+    },
+    "HomeModeConfig": {
+      "fields": {
+        "preset": "String",
+        "target_watts": "u32",
+        "temp_source": "String",
+        "room_temp_c": "f32",
+        "electricity_rate": "f32",
+        "currency": "String",
+        "electricity_rate_calibrated": "bool",
+        "sensor": "HomeSensorConfig",
+        "homeassistant": "HomeAssistantConfig",
+        "night_mode": "HomeNightModeConfig",
+        "pool": "HomePoolConfig"
+      },
+      "strict": true
+    },
+    "HomeNightModeConfig": {
+      "fields": {
+        "enabled": "bool",
+        "start_hour": "u8",
+        "end_hour": "u8",
+        "max_fan_pwm": "u8",
+        "power_reduction_pct": "u8",
+        "max_frequency_mhz": "u16"
+      },
+      "strict": true
+    },
+    "HomePoolConfig": {
+      "fields": {
+        "url": "String",
+        "worker": "String",
+        "password": "String"
+      },
+      "strict": true
+    },
+    "HomeSensorConfig": {
+      "fields": {
+        "url": "String",
+        "poll_interval_s": "u16"
+      },
+      "strict": true
+    },
+    "ImmersionConfig": {
+      "fields": {
+        "enabled": "bool",
+        "acknowledge_air_cooled_override": "bool",
+        "immersion_temp_offset_c": "u8"
+      }
+    },
+    "JobDeclarationConfig": {
+      "fields": {
+        "enabled": "bool",
+        "mode": "String",
+        "bitcoind_rpc_url": "String",
+        "bitcoind_rpc_user": "String",
+        "bitcoind_rpc_password": "String",
+        "bitcoind_rpc_cookie": "String",
+        "template_provider_url": "String",
+        "job_declarator_url": "String",
+        "coinbase_output_address": "String",
+        "template_refresh_interval_s": "u32",
+        "fallback_to_pool_templates": "bool",
+        "declare_tx_data": "bool",
+        "coinbase_output_max_additional_size": "u32",
+        "coinbase_output_max_additional_sigops": "u16"
+      },
+      "strict": true
+    },
+    "LedConfig": {
+      "fields": {
+        "enabled": "bool",
+        "heartbeat_on_ms": "u16",
+        "heartbeat_off_ms": "u16",
+        "locate_pattern": "String",
+        "locate_duration_s": "u8",
+        "flash_on_accepted_share": "bool",
+        "flash_on_rejected_share": "bool",
+        "night_mode_disable": "bool",
+        "celebration_on_lucky_share": "bool",
+        "chain_status_blink_codes": "bool"
+      },
+      "strict": true
+    },
+    "LegacyHeaterConfig": {
+      "fields": {
+        "target_watts": "u32",
+        "night_mode": "bool",
+        "night_start_hour": "u8",
+        "night_end_hour": "u8",
+        "night_target_watts": "u32"
+      },
+      "strict": true
+    },
+    "LoggingConfig": {
+      "fields": {
+        "mask_logs": "bool"
+      },
+      "strict": true
+    },
+    "MiningConfig": {
+      "fields": {
+        "enabled": "bool",
+        "frequency_mhz": "u16",
+        "voltage_mv": "u16",
+        "suggest_difficulty": "u64",
+        "passthrough": "bool",
+        "am2_boot_origin": "Am2BootOrigin",
+        "version_rolling": "bool",
+        "version_rolling_mask": "u32",
+        "degraded_hashrate_alert_floor_ghs": "f64",
+        "degraded_hashrate_alert_pct": "f64",
+        "pipeline_snapshot": "MiningPipelineSnapshotConfig",
+        "recovery_ladder": "HashrateRecoveryLadderConfig",
+        "serial_device": "String",
+        "serial_devices": "Vec<String>",
+        "serial_chip_count": "u8",
+        "min_chip_fraction": "f32",
+        "enforce_mixed_chip_id_refusal_on_xil25": "bool",
+        "serial_chip_type": "String",
+        "fpga_chain_base": "String",
+        "fpga_chain_id": "u8",
+        "model": "String",
+        "skip_fifo_reset": "bool",
+        "skip_board_temp": "bool",
+        "am2_first_work_timeline": "bool",
+        "am2_force_braiins_glitch_mirror_write": "bool",
+        "am2_reset_hold_ms": "u64",
+        "am2_post_enable_settle_ms": "u64",
+        "am2_pll_ramp": "bool",
+        "am2_no_nonce_timeout_s": "u64",
+        "am2_post_eeprom_dspic_grace_ms": "u64",
+        "am2_dspic_warmup_before_get_version": "bool",
+        "am2_fan_gate_before_pic": "bool",
+        "stale_age_divisor": "u32"
+      },
+      "strict": true,
+      "aliases": {
+        "am2_force_uart_relay_init": "am2_force_braiins_glitch_mirror_write"
+      }
+    },
+    "MiningPipelineSnapshotConfig": {
+      "fields": {
+        "enabled": "bool",
+        "stale_after_ms": "u64"
+      },
+      "strict": true
+    },
+    "ModeConfig": {
+      "fields": {
+        "active": "String",
+        "home": "HomeModeConfig",
+        "hacker": "HackerModeConfig"
+      },
+      "strict": true
+    },
+    "MqttConfig": {
+      "fields": {
+        "enabled": "bool",
+        "broker": "String",
+        "topic_prefix": "String",
+        "discovery": "bool",
+        "username": "String",
+        "password": "String",
+        "publish_interval_s": "u16"
+      },
+      "strict": true
+    },
+    "NetworkBlockConfig": {
+      "fields": {
+        "enabled": "bool",
+        "local_node_rpc_url": "String",
+        "local_node_rpc_user": "String",
+        "local_node_rpc_password": "String",
+        "local_node_rpc_cookie": "String",
+        "request_timeout_ms": "u64",
+        "cache_ttl_ms": "u64",
+        "public_fallback_enabled": "bool"
+      },
+      "strict": true
+    },
+    "NightModeConfig": {
+      "fields": {
+        "enabled": "bool",
+        "start_hour": "u8",
+        "end_hour": "u8",
+        "max_fan_pwm": "u8",
+        "max_frequency_mhz": "u16",
+        "timezone_offset_hours": "i8"
+      },
+      "strict": true
+    },
+    "NightPowerPolicy": {
+      "fields": {
+        "enabled": "bool",
+        "start_hour": "u8",
+        "end_hour": "u8",
+        "power_reduction_pct": "u8",
+        "timezone_offset_hours": "i8"
+      }
+    },
+    "OffGridConfig": {
+      "fields": {
+        "enabled": "bool",
+        "battery_preset": "String",
+        "adc": "AdcBackendConfig",
+        "freq_step_mhz": "u16",
+        "min_frequency_mhz": "u16",
+        "loop_interval_ms": "u64",
+        "custom_critical_v": "f32",
+        "custom_low_v": "f32",
+        "custom_high_v": "f32",
+        "custom_full_v": "f32",
+        "custom_recovery_v": "f32"
+      },
+      "strict": true
+    },
+    "PlatformIdentityConfig": {
+      "fields": {
+        "target": "String",
+        "board_target": "String"
+      },
+      "strict": true
+    },
+    "PoolConfig": {
+      "fields": {
+        "v1_policy": "V1Policy",
+        "url": "String",
+        "worker": "String",
+        "password": "String",
+        "sv2_url": "String",
+        "protocol": "String",
+        "routing_mode": "String",
+        "split_cycle_duration_s": "u64",
+        "split_bps": "u16",
+        "priority": "u8",
+        "failover1": "PoolEndpoint",
+        "failover2": "PoolEndpoint",
+        "smart_failover_enabled": "bool",
+        "smart_failover_drive": "bool",
+        "primary_return_stability_secs": "u64",
+        "no_notify_failover_secs": "u64",
+        "reject_rate_failover_pct": "u8",
+        "reject_rate_failover_min_samples": "u64"
+      },
+      "strict": true
+    },
+    "PoolEndpoint": {
+      "fields": {
+        "url": "String",
+        "worker": "String",
+        "password": "String",
+        "sv2_url": "String",
+        "protocol": "String",
+        "split_bps": "u16",
+        "priority": "u8"
+      },
+      "strict": true,
+      "required": [
+        "url"
+      ]
+    },
+    "PowerCalibration": {
+      "fields": {
+        "enabled": "bool",
+        "multiplier": "f64",
+        "reference_wall_watts": "f64",
+        "estimated_wall_watts": "f64",
+        "estimated_board_watts": "f64",
+        "updated_at_ms": "u64",
+        "operator_confirmed": "bool",
+        "confirmed_hashrate_ths": "f64"
+      }
+    },
+    "PowerConfig": {
+      "fields": {
+        "target_watts": "u32",
+        "psu_bypass": "bool",
+        "mode": "String",
+        "max_watts": "u32",
+        "circuit_capacity_watts": "u32",
+        "circuit_voltage_v": "u16",
+        "circuit_amperage_a": "u16",
+        "source_profile": "String",
+        "psu_override": "PsuOverride",
+        "offgrid": "OffGridConfig",
+        "solar": "SolarConfig",
+        "curtailment": "CurtailmentScheduleConfig",
+        "calibration": "PowerCalibration"
+      },
+      "strict": true
+    },
+    "PowerTargetConfig": {
+      "fields": {
+        "enabled": "bool",
+        "target_watts": "u32",
+        "home_mode": "bool",
+        "frequency_band_min_mhz": "u16",
+        "frequency_band_max_mhz": "u16",
+        "kp": "f64",
+        "ki": "f64",
+        "slew_rate_mhz": "u16",
+        "tick_seconds": "u64"
+      },
+      "strict": true
+    },
+    "PsuConfig": {
+      "fields": {
+        "model": "String",
+        "voltage_mv": "u32",
+        "heartbeat_hz": "u8",
+        "watchdog_enabled": "bool",
+        "i2c_address": "u8",
+        "transport": "String",
+        "pwr_control_gpio": "String",
+        "power_target_w": "u32",
+        "power_step_w": "u32",
+        "hashrate_target_ths": "f64",
+        "hashrate_step_ths": "f64"
+      },
+      "strict": true
+    },
+    "PsuOverride": {
+      "fields": {
+        "enabled": "bool",
+        "model": "String",
+        "voltage_v": "f64",
+        "no_smbus_peer": "bool",
+        "psu_hardware_variant": "String"
+      },
+      "strict": true
+    },
+    "SolarConfig": {
+      "fields": {
+        "enabled": "bool",
+        "inverterBrand": "String",
+        "apiEndpoint": "String",
+        "apiKey": "String",
+        "solarOnlyMode": "bool",
+        "baseLoadWatts": "u32",
+        "batteryThresholdPct": "u8",
+        "batteryWakeHysteresisPct": "u8",
+        "providerMaxSampleAgeMs": "u64",
+        "providerFailureHysteresisSamples": "u8",
+        "hybridImportDeadbandWatts": "u32",
+        "manualProductionWatts": "u32",
+        "manualSiteLoadWatts": "u32",
+        "manualBatterySocPct": "f32"
+      },
+      "strict": true
+    },
+    "StratumProxyConfig": {
+      "fields": {
+        "listen_addr": "String",
+        "upstream_url": "String",
+        "binary_upstream_url": "String"
+      },
+      "strict": true,
+      "required": [
+        "upstream_url"
+      ]
+    },
+    "Sv2Config": {
+      "fields": {
+        "prefer_sv2": "bool",
+        "pool_authority_pubkey": "String",
+        "channel_type": "String"
+      },
+      "strict": true
+    },
+    "ThermalConfig": {
+      "fields": {
+        "target_temp_c": "u8",
+        "hot_temp_c": "u8",
+        "dangerous_temp_c": "u8",
+        "fan_min_pwm": "u8",
+        "fan_max_pwm": "u8",
+        "fan_idle_pwm": "u8",
+        "pid_interval_s": "f32",
+        "hysteresis_c": "u8",
+        "night_mode": "NightModeConfig",
+        "supervisor": "ThermalSupervisorConfig",
+        "immersion": "ImmersionConfig",
+        "die_temp_calibration": "DieCalibrationConfig"
+      },
+      "strict": true
+    },
+    "ThermalSupervisorConfig": {
+      "fields": {
+        "enabled": "bool",
+        "board_target_c": "f32",
+        "board_hot_c": "f32",
+        "board_panic_c": "f32",
+        "chip_hot_c": "f32",
+        "chip_panic_c": "f32",
+        "atm_temp_window_c": "f32",
+        "atm_chip_temp_window_c": "f32",
+        "atm_startup_grace_secs": "u32",
+        "atm_post_ramp_grace_secs": "u32",
+        "fan_max_pwm": "u8",
+        "fan_min_pwm": "u8",
+        "min_fans": "u8",
+        "min_per_board": "u8",
+        "min_chip_per_board": "u8",
+        "bad_average_threshold_c": "f32",
+        "max_bad_readings": "u32",
+        "chip_imbalance_threshold_c": "f32",
+        "hydro_configured": "bool",
+        "hydro_flow_loss_margin_c": "f32",
+        "hydro_inlet_startup_min_c": "f32",
+        "hydro_inlet_panic_c": "f32",
+        "max_reboot": "u32",
+        "overtemp_auto_recovery": "bool"
+      }
+    },
+    "V1Policy": {
+      "fields": {
+        "submit_response_timeout_secs": "u64",
+        "max_invalid_jobs": "u32",
+        "dynamic_difficulty": "bool"
+      },
+      "strict": true
+    },
+    "WatchdogConfig": {
+      "fields": {
+        "enabled": "bool",
+        "timeout_s": "u32",
+        "kick_interval_s": "u32"
+      },
+      "strict": true
+    },
+    "WebhookConfig": {
+      "fields": {
+        "enabled": "bool",
+        "url": "String",
+        "events": "Vec<String>",
+        "format": "WebhookFormat",
+        "telegram_bot_token": "String",
+        "telegram_chat_id": "String"
+      },
+      "strict": true
+    }
+  },
+  "enums": {
+    "TuneTarget": [
+      "hashrate",
+      "power",
+      "efficiency",
+      "hashrate_target",
+      "efficiency_jth"
+    ],
+    "Am2BootOrigin": [
+      "native_cold",
+      "inherited_handoff"
+    ],
+    "WebhookFormat": [
+      "generic",
+      "discord",
+      "slack",
+      "telegram"
+    ],
+    "HashOnDisconnectPolicy": [
+      "keep_last_job",
+      "stop_on_disconnect",
+      "pool_requested"
+    ],
+    "DpsObjective": [
+      "max_hashrate",
+      "min_jth",
+      "target_power"
+    ]
+  },
+  "tagged": {
+    "TunerMode": {
+      "tag": "mode",
+      "variants": {
+        "performance": {
+          "fields": {}
+        },
+        "power_target": {
+          "fields": {
+            "watts": "u32"
+          },
+          "required": [
+            "watts"
+          ]
+        },
+        "hashrate_target": {
+          "fields": {
+            "ths": "f64"
+          },
+          "required": [
+            "ths"
+          ]
+        },
+        "manual": {
+          "fields": {
+            "freq_mhz": "u16",
+            "voltage_mv": "u32"
+          },
+          "required": [
+            "freq_mhz",
+            "voltage_mv"
+          ]
+        },
+        "efficiency": {
+          "fields": {}
+        },
+        "heater": {
+          "fields": {
+            "btu_h": "u32"
+          },
+          "required": [
+            "btu_h"
+          ]
+        }
+      }
+    },
+    "AutotuneMode": {
+      "tag": "mode",
+      "variants": {
+        "performance": {
+          "fields": {
+            "freq_min_mhz": "u16",
+            "freq_max_mhz": "u16",
+            "voltage_mv": "u16"
+          }
+        },
+        "power-target": {
+          "fields": {
+            "target_watts": "u32",
+            "home_mode": "bool"
+          },
+          "required": [
+            "target_watts"
+          ]
+        },
+        "hashrate-target": {
+          "fields": {
+            "target_ths": "f64",
+            "freq_min_mhz": "u16",
+            "freq_max_mhz": "u16",
+            "voltage_mv": "u16"
+          },
+          "required": [
+            "target_ths"
+          ]
+        },
+        "manual": {
+          "fields": {
+            "freq_mhz": "u16",
+            "voltage_mv": "u16",
+            "freq_min_mhz": "u16",
+            "freq_max_mhz": "u16"
+          },
+          "required": [
+            "freq_mhz",
+            "voltage_mv"
+          ]
+        },
+        "efficiency": {
+          "fields": {
+            "freq_min_mhz": "u16",
+            "freq_max_mhz": "u16",
+            "voltage_mv": "u16"
+          }
+        },
+        "heater": {
+          "fields": {
+            "target_watts": "u32",
+            "freq_min_mhz": "u16",
+            "freq_max_mhz": "u16",
+            "voltage_mv": "u16"
+          },
+          "required": [
+            "target_watts"
+          ]
+        },
+        "hashrate-quota": {
+          "fields": {
+            "fraction": "f32",
+            "absolute_ths": "f32",
+            "rated_max_ths": "f32",
+            "rated_max_watts": "u32",
+            "home_mode": "bool"
+          }
+        }
+      }
+    },
+    "AdcBackendConfig": {
+      "tag": "type",
+      "variants": {
+        "ina226": {
+          "fields": {
+            "i2c_bus": "u8",
+            "i2c_addr": "u8",
+            "shunt_mohm": "u16",
+            "voltage_divider": "f32"
+          }
+        },
+        "sysfs": {
+          "fields": {
+            "voltage_path": "String",
+            "vref": "f32",
+            "bits": "u8",
+            "voltage_divider": "f32"
+          },
+          "required": [
+            "voltage_path"
+          ]
+        },
+        "simulated": {
+          "fields": {
+            "voltage_v": "f32",
+            "current_a": "f32"
+          },
+          "required": [
+            "voltage_v"
+          ]
+        }
+      }
+    }
+  }
+}

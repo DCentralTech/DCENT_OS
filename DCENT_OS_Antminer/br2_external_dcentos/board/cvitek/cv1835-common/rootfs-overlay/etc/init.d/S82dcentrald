@@ -1,0 +1,225 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# DCENT_OS Sophgo CV1835 service supervisor init script.
+#
+# Operates strictly over the verified stock 4.9.38 aarch64 kernel ABI
+# (/dev/ttyS1..4, sysfs GPIO/PWM, DT-resolved /dev/i2c-N, /dev/watchdog).
+# Never writes /dev/mem, fip.bin, gpt.img, or RSA-locked /dev/mmcblk0p1.
+# Binds the canonical persistent hardware-session latch and exact child identity.
+
+set -u
+
+NAME="dcentrald"
+DAEMON="/usr/sbin/dcentrald"
+[ -x "$DAEMON" ] || DAEMON="/usr/local/bin/dcentrald"
+PIDFILE="/var/run/${NAME}.pid"
+CHILD_PIDFILE="/var/run/dcentrald-child.pid"
+EXPECTFILE="/var/run/dcentrald.expected_exit.pid"
+LOGFILE="/tmp/dcentrald.log"
+CONFIG="/etc/dcentrald.toml"
+NVDATA_CONFIG="/nvdata/dcentos/service-v1/session-data/dcentrald.toml"
+HANDOFF_DIR="/run/dcentos"
+HANDOFF_FILE="${HANDOFF_DIR}/mining-installed.json"
+SCRIPT="$0"
+SESSION_LATCH_HELPER="/usr/libexec/dcentos/dcentrald-session-latch.sh"
+PROCESS_IDENTITY_HELPER="/usr/libexec/dcentos/dcentrald-process-identity.sh"
+CRASH_LATCH_FILE="/data/dcent/dcentrald-hardware-session.crash-latched"
+START_STOP_DAEMON="start-stop-daemon"
+
+DCENT_PROCESS_IDENTITY_TEST_AUTHORITY=0
+readonly DCENT_PROCESS_IDENTITY_TEST_AUTHORITY
+
+PROCESS_IDENTITY_AVAILABLE=0
+if [ -r "$PROCESS_IDENTITY_HELPER" ] && . "$PROCESS_IDENTITY_HELPER"; then
+    PROCESS_IDENTITY_AVAILABLE=1
+fi
+
+dcent_cv1835_check_abi() {
+    # Require exact held CV1835 DT child identity (stock root is linux,dummy-virt).
+    _dt="/sys/firmware/devicetree/base"
+    if [ ! -r "${_dt}/clock-controller/compatible" ] \
+        && [ ! -r "${_dt}/pinctrl@3001000/compatible" ] \
+        && [ ! -r "${_dt}/cv-emmc@4300000/compatible" ]; then
+        echo "ERROR: CV1835 DT child compatibles absent; refusing to start dcentrald" >&2
+        return 1
+    fi
+    # Never compete with stock uart_trans kernel relay on /dev/ttyS1..4.
+    if [ -e /sys/module/uart_trans ]; then
+        echo "ERROR: stock uart_trans module is loaded; unload before starting kernel-ABI dcentrald" >&2
+        return 1
+    fi
+    return 0
+}
+
+dcent_cv1835_safe_off() {
+    # Request fail-closed safe-off via daemon; never lower fan PWM if power cut is unproven.
+    if [ -x "$DAEMON" ]; then
+        "$DAEMON" --safe-off >> "$LOGFILE" 2>&1 || {
+            echo "WARNING: CV1835 safe-off unconfirmed; fans left unchanged" >&2
+            return 1
+        }
+        return 0
+    fi
+    return 1
+}
+
+dcent_write_mining_installed_handoff() {
+    [ -r /proc/sys/kernel/random/boot_id ] || return 0
+    [ -r /etc/dcentos/board_target ] || return 0
+    _boot_id=$(tr -cd 'A-Za-z0-9._:-' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    _board=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/board_target 2>/dev/null || true)
+    [ -n "$_boot_id" ] && [ -n "$_board" ] || return 0
+
+    if [ -d /data ] && [ ! -L /data ]; then
+        mkdir -p /data/dcentos 2>/dev/null && chmod 0755 /data/dcentos 2>/dev/null || true
+    fi
+    if [ -f "$HANDOFF_FILE" ] && [ ! -L "$HANDOFF_FILE" ] \
+        && grep -Fq "\"boot_id\":\"${_boot_id}\"" "$HANDOFF_FILE" 2>/dev/null; then
+        return 0
+    fi
+
+    _sha=""
+    if [ -r /etc/dcentos/image_sha256 ]; then
+        _sha=$(tr -cd '0-9a-f' < /etc/dcentos/image_sha256 2>/dev/null || true)
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /etc/dcentos/runtime-image.json ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /etc/dcentos/runtime-image.json 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r "$DAEMON" ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum "$DAEMON" 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    [ "${#_sha}" -eq 64 ] || return 0
+
+    _device=""
+    if [ -r /etc/dcentos/device_id ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/device_id 2>/dev/null || true)
+    elif [ -r /sys/class/net/eth0/address ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /sys/class/net/eth0/address 2>/dev/null || true)
+    fi
+    if [ -z "$_device" ] && [ -r /etc/hostname ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/hostname 2>/dev/null || true)
+    fi
+    [ -n "$_device" ] || _device="$_board"
+
+    _rev=""
+    if [ -r /etc/dcentos/revision ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos/revision 2>/dev/null || true)
+    elif [ -r /etc/dcentos-version ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos-version 2>/dev/null || true)
+    fi
+    [ -n "$_rev" ] || _rev="0.11.0"
+
+    _route=""
+    if [ -r /etc/dcentos/install_route ]; then
+        _route=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/install_route 2>/dev/null || true)
+    elif [ -f /nvdata/dcentos/service-v1/.dcentos-service-deployment.json ]; then
+        _route="cv_nvdata_service_v1"
+    else
+        _route="cv_p3_reversible_overlay"
+    fi
+
+    mkdir -p "$HANDOFF_DIR" 2>/dev/null || return 0
+    chmod 0755 "$HANDOFF_DIR" 2>/dev/null || true
+    _tmp="${HANDOFF_DIR}/.mining-installed.json.tmp.$$"
+    printf '{"boot_id":"%s","device":"%s","board_target":"%s","revision":"%s","image_sha256":"%s","install_route":"%s"}\n' \
+        "$_boot_id" "$_device" "$_board" "$_rev" "$_sha" "$_route" > "$_tmp" 2>/dev/null \
+        || { rm -f "$_tmp"; return 0; }
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$HANDOFF_FILE" 2>/dev/null || rm -f "$_tmp"
+}
+
+resolve_config() {
+    if [ -r "$NVDATA_CONFIG" ] && [ ! -L "$NVDATA_CONFIG" ]; then
+        printf '%s' "$NVDATA_CONFIG"
+        return 0
+    fi
+    printf '%s' "$CONFIG"
+}
+
+case "${1:-}" in
+    start)
+        dcent_cv1835_check_abi || exit 1
+        if [ ! -x "$DAEMON" ]; then
+            echo "ERROR: ${DAEMON} not found or not executable" >&2
+            exit 1
+        fi
+        RUNNING_PIDS=$(pidof dcentrald 2>/dev/null || true)
+        if [ -n "$RUNNING_PIDS" ]; then
+            echo "  [FAIL] Refusing a second dcentrald owner (PID(s): $RUNNING_PIDS)" >&2
+            exit 1
+        fi
+        if [ ! -r "$SESSION_LATCH_HELPER" ]; then
+            echo "  [FAIL] Persistent hardware-session latch helper is missing" >&2
+            dcent_cv1835_safe_off || true
+            exit 1
+        fi
+        SESSION_TOKEN=$(/bin/sh "$SESSION_LATCH_HELPER" prepare 2>> "$LOGFILE") || {
+            echo "  [FAIL] Hardware-session admission blocked; see $LOGFILE" >&2
+            dcent_cv1835_safe_off || true
+            exit 1
+        }
+        dcent_write_mining_installed_handoff
+        _cfg=$(resolve_config)
+        echo "Starting ${NAME} (CV1835 kernel-ABI, config=${_cfg})..."
+        if ! "$START_STOP_DAEMON" -S -b -m -p "$PIDFILE" \
+            -x /bin/sh -- "$SESSION_LATCH_HELPER" supervise "$SESSION_TOKEN" \
+            "$SCRIPT" "$LOGFILE" "$CHILD_PIDFILE" "$EXPECTFILE" \
+            "$DAEMON" --config "$_cfg"; then
+            /bin/sh "$SESSION_LATCH_HELPER" abandon "$SESSION_TOKEN" supervisor-launch-failed \
+                >> "$LOGFILE" 2>&1 || true
+            dcent_cv1835_safe_off || true
+            echo "  [FAIL] CV1835 dcentrald supervisor did not start" >&2
+            exit 1
+        fi
+        echo "  [OK] ${NAME} CV1835 supervisor started"
+        ;;
+
+    stop)
+        echo "Stopping ${NAME} (CV1835 safe-off)..."
+        if [ "$PROCESS_IDENTITY_AVAILABLE" -eq 1 ] && [ -r "$CHILD_PIDFILE" ]; then
+            dcent_stop_managed_session "$CHILD_PIDFILE" "$EXPECTFILE" "$DAEMON" \
+                "$PIDFILE" "$CRASH_LATCH_FILE" "$SCRIPT" "$LOGFILE" \
+                35 5 5 "${DCENT_STOP_DEADLINE:-}" || {
+                dcent_cv1835_safe_off || true
+                exit 1
+            }
+        else
+            "$START_STOP_DAEMON" -K -p "$PIDFILE" -s TERM -q 2>/dev/null || true
+            rm -f "$PIDFILE"
+        fi
+        dcent_cv1835_safe_off || exit 1
+        echo "  [OK] ${NAME} CV1835 stopped"
+        ;;
+
+    restart)
+        "$0" stop || exit $?
+        sleep 2
+        exec "$0" start
+        ;;
+
+    safety)
+        if [ "$PROCESS_IDENTITY_AVAILABLE" -eq 1 ] && dcent_dcentrald_may_execute; then
+            echo "$(date): SAFETY-FAIL: refusing competing safety writer while dcentrald may execute" >> "$LOGFILE"
+            exit 1
+        fi
+        dcent_cv1835_safe_off || exit 1
+        ;;
+
+    status)
+        if "$START_STOP_DAEMON" -K -p "$PIDFILE" -t -q 2>/dev/null; then
+            echo "${NAME} is running (pid $(cat "$PIDFILE" 2>/dev/null || printf unknown))"
+            exit 0
+        fi
+        echo "${NAME} is stopped"
+        exit 3
+        ;;
+
+    *)
+        echo "Usage: $0 {start|stop|restart|safety|status}" >&2
+        exit 2
+        ;;
+esac
+
+exit 0

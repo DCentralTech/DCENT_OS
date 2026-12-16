@@ -70,6 +70,22 @@ def root_payload(root: Path, kind: str, directory: Path) -> bytes:
         label = "DCENT_BM1391_RT" if board in ("am1-s15", "am1-t15") else "DCENT_C43_ROOT"
         command("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-L", label,
                 "-O", "none,ext_attr,resize_inode,dir_index,filetype,sparse_super,large_file", "-d", root, output)
+        # mke2fs -d imports the host UID/GID and umask. Specify the fixture's
+        # installed metadata on the ordinary image file independently of both.
+        metadata = directory / "root.ext2.metadata"
+        fields = []
+        for path in [root, *sorted(root.rglob("*"))]:
+            relative = "/" if path == root else "/" + path.relative_to(root).as_posix()
+            mode = path.stat().st_mode
+            if stat.S_ISDIR(mode):
+                installed_mode = stat.S_IFDIR | 0o755
+            else:
+                installed_mode = stat.S_IFREG | (0o755 if mode & 0o111 else 0o644)
+            fields.extend(f"set_inode_field {relative} {field} {value}" for field, value in (
+                ("uid", 0), ("gid", 0), ("mode", f"0{installed_mode:o}"),
+            ))
+        metadata.write_text("\n".join(fields) + "\n", encoding="ascii")
+        command("debugfs", "-w", "-f", metadata, output)
         last = ((root / runtime.DAEMON).stat().st_size - 1) // 4096
         command("debugfs", "-w", "-R", f"fallocate /{runtime.DAEMON} 0 {last}", output)
         command("e2fsck", "-f", "-n", output)

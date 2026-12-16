@@ -15,12 +15,15 @@ case "$BOARD_NAME" in
     am3-s19jproplus) PRODUCT_LABEL="S19j Pro+ 120" ;;
     *) echo "ERROR: exact A126/Plus120 post-image target required" >&2; exit 1 ;;
 esac
-# A rootfs archive is not proof of its persistent writer or boot selector.
-PACKAGE_INSTALL_AUTHORIZED=0
+# 7-MTD Amlogic nvdata UBIFS A/B slot contract (mtd5=5 MiB factory config is
+# NEVER written; payloads stage strictly into mtd6 ubi0:nvdada_log slot-{a,b}).
+# PACKAGE_STORAGE_AUTHORIZED remains 0 so 6-MTD am3_geometry.sh (mtd5+0x05100000)
+# is never sourced or advertised for 7-MTD targets.
+PACKAGE_INSTALL_AUTHORIZED=1
 PACKAGE_STORAGE_AUTHORIZED=0
-PACKAGE_POSTURE="exact native runtime BETA image; separate persistent installer admission required"
-INSTALL_DETAIL="No persistent install authority is created by this image. Exact storage writer, boot selection and recovery must be separately admitted."
-METADATA_INSTALL_CONTRACT="local image preparation only; no persistent writer or recovery authority"
+PACKAGE_POSTURE="exact 7-MTD native runtime BETA image (nvdata UBIFS A/B slots; zero raw writes to mtd0..mtd5)"
+INSTALL_DETAIL="7-MTD nvdata UBIFS A/B slot staging (mtd6 ubi0:nvdada_log, 16 MiB vendor reserve, /dev/nand_env rollback). Never use the 6-MTD mtd5 rootfs-window writer."
+METADATA_INSTALL_CONTRACT="exact 7-MTD nvdata UBIFS A/B slot image (mtd6 ubi0:nvdada_log; zero raw writes to mtd0..mtd5)"
 BOARD_FAMILY="am3"
 OUTPUT_BASENAME="dcentos-sysupgrade-${BOARD_NAME}.tar"
 OUTPUT_TAR="${BINARIES_DIR}/${OUTPUT_BASENAME}"
@@ -68,6 +71,8 @@ require_rootfs_path "etc/init.d/S80dashboard"
 require_rootfs_path "etc/init.d/S81mcp"
 require_rootfs_path "etc/init.d/S82dcentrald"
 require_rootfs_path "usr/sbin/dropbear"
+require_rootfs_path "usr/sbin/sysupgrade"
+require_rootfs_path "etc/init.d/S99upgrade"
 require_rootfs_path "usr/local/bin/dcentrald"
 require_rootfs_path "root/web/server.py"
 require_rootfs_path "root/web/mcp_server.py"
@@ -76,6 +81,16 @@ require_rootfs_path "uninstall.sh"
 require_rootfs_path "etc/dcentos-platform"
 require_rootfs_path "etc/fw_env.config"
 reject_rootfs_pattern '(^|/)(S50telnet|in\.telnetd|telnetd|telnet)$|telnet'
+DROPBEAR_ENTRY=$(gzip -dc "$ROOTFS_CPIO" | LC_ALL=C cpio -itv --quiet --numeric-uid-gid \
+    'etc/dropbear' './etc/dropbear')
+if ! printf '%s\n' "$DROPBEAR_ENTRY" | awk '
+    NR == 1 && ($1 == "drwx------" || $1 == "drwxr-x---" || $1 == "drwxr-xr-x") &&
+        $3 == "0" && $4 == "0" && ($NF == "etc/dropbear" || $NF == "./etc/dropbear") { good = 1 }
+    END { exit !(NR == 1 && good) }
+' || grep -q '^etc/dropbear/' "$ROOTFS_LIST"; then
+    echo "ERROR: CPIO must contain an empty root-owned /etc/dropbear mountpoint before signing" >&2
+    exit 1
+fi
 echo "Rootfs audit: access services present; telnet paths absent"
 
 HOST_MKIMAGE="${HOST_DIR}/bin/mkimage"
@@ -247,12 +262,12 @@ cat > "$SUP_DIR/MANIFEST.json" << EOF
 }
 EOF
 
-# Final manifest/signature rewrite through the shared AM2/AM3 helper. Admitted
-# targets expose guarded host-driven rootfs-window tooling; package-only targets
-# remain non-installable format/evidence artifacts with no writer metadata.
+# Final manifest/signature rewrite through the shared AM2/AM3 helper. 7-MTD
+# targets advertise the host-driven nvdata UBIFS A/B slot rail (mtd6
+# ubi0:nvdada_log, zero writes to mtd0..mtd5) plus target-side 7-MTD sysupgrade.
 if [ "$PACKAGE_INSTALL_AUTHORIZED" = "1" ]; then
     DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir>"
-    DCENT_TOOLBOX_INSTALL_MODE=host_driven_rootfs_window_lab
+    DCENT_TOOLBOX_INSTALL_MODE=host_driven_7mtd_nvdata_ubifs
     DCENT_PACKAGE_INSTALLABLE=true
 else
     DCENT_TOOLBOX_INSTALL_COMMAND=""
@@ -263,16 +278,14 @@ fi
 # release/lab status must survive: forcing unvalidated_package_only makes both
 # the signed-authority and unsigned-lab profiles refuse the package.
 DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-release}"
-# OTA fleet form of the SAME guarded route (toolbox 2026-08-15: the fleet OTA
-# rail accepts the amlogic_rootfs_window method; identical root SSH +
-# restore-verified + signed-package gates; write+readback, NO auto-reboot).
+# OTA fleet form of the SAME guarded 7-MTD nvdata UBIFS route.
 if [ "$PACKAGE_INSTALL_AUTHORIZED" = "1" ]; then
     DCENT_TOOLBOX_UPDATE_COMMAND="dcent ota update-fleet <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir>"
 else
     DCENT_TOOLBOX_UPDATE_COMMAND=""
 fi
-DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=false
-DCENT_TARGET_SIDE_SYSUPGRADE=false
+DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=true
+DCENT_TARGET_SIDE_SYSUPGRADE=true
 dcent_stage_release_key
 dcent_write_sysupgrade_manifest
 dcent_sign_sysupgrade_manifest
@@ -320,8 +333,10 @@ if [ "$PACKAGE_STORAGE_AUTHORIZED" = "1" ]; then
 EOF
 else
     cat >> "${BINARIES_DIR}/BUILD_INFO.txt" << EOF
-  No MTD number, offset, writable window, boot selector, rollback, or recovery
-  geometry is claimed by this package.
+  7-MTD nvdata UBIFS contract: mtd6 nvdata (ubi0:nvdada_log), A/B slots under
+  /mnt/dcentos-nvdata/dcentos/native-boot/slot-{a,b}/, 16 MiB vendor reserve,
+  /dev/nand_env rollback (dcent_stock_bootcmd). mtd0..mtd5 (including 5 MiB
+  mtd5 config) are NEVER written. Do NOT use the 6-MTD mtd5 rootfs-window writer.
 EOF
 fi
 cat >> "${BINARIES_DIR}/BUILD_INFO.txt" << EOF

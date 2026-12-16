@@ -177,21 +177,50 @@ pub struct LuxosFansResponse {
 /// Single TEMPCTRL entry.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LuxosTempCtrlEntry {
-    /// Mode string (typically "Automatic").
-    #[serde(rename = "Mode", default)]
-    pub mode: String,
-    /// Target chip temp (°C).
+    /// Fan control mode where the runtime can establish it.
+    #[serde(rename = "Mode", default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Board control target (°C).
     #[serde(rename = "Target", default)]
     pub target: f64,
     /// Hot threshold (°C).
     #[serde(rename = "Hot", default)]
     pub hot: f64,
-    /// Panic threshold (°C).
-    #[serde(rename = "Panic", default)]
-    pub panic: f64,
-    /// Water inlet (°C, hydro models only — 0 otherwise).
-    #[serde(rename = "WaterInlet", default)]
-    pub water_inlet: f64,
+    /// Board shutdown threshold (°C).
+    #[serde(rename = "Dangerous", alias = "Panic", default)]
+    pub dangerous: f64,
+    #[serde(
+        rename = "ChipTarget",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chip_target: Option<f64>,
+    #[serde(rename = "ChipHot", default, skip_serializing_if = "Option::is_none")]
+    pub chip_hot: Option<f64>,
+    #[serde(
+        rename = "ChipDangerous",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chip_dangerous: Option<f64>,
+    #[serde(
+        rename = "WaterInletStartup",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub water_inlet_startup: Option<f64>,
+    #[serde(
+        rename = "WaterInletHot",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub water_inlet_hot: Option<f64>,
+    #[serde(
+        rename = "WaterInletDangerous",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub water_inlet_dangerous: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -400,20 +429,33 @@ mod tests {
     }
 
     #[test]
-    fn tempctrl_uses_capitalised_mode_target_hot_panic() {
+    fn tempctrl_uses_published_threshold_fields_and_omits_unavailable_values() {
         let t = LuxosTempCtrlEntry {
-            mode: "Automatic".into(),
+            mode: Some("Automatic".into()),
             target: 75.0,
             hot: 85.0,
-            panic: 90.0,
-            water_inlet: 0.0,
+            dangerous: 90.0,
+            chip_hot: Some(93.0),
+            water_inlet_startup: Some(15.0),
+            ..Default::default()
         };
         let json = serde_json::to_value(&t).unwrap();
-        assert!(json.get("Mode").is_some());
-        assert!(json.get("Target").is_some());
-        assert!(json.get("Hot").is_some());
-        assert!(json.get("Panic").is_some());
-        assert!(json.get("WaterInlet").is_some());
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "Mode": "Automatic", "Target": 75.0, "Hot": 85.0, "Dangerous": 90.0,
+                "ChipHot": 93.0, "WaterInletStartup": 15.0,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<LuxosTempCtrlEntry>(json).unwrap(),
+            t
+        );
+        let legacy: LuxosTempCtrlEntry = serde_json::from_value(serde_json::json!({
+            "Panic": 80.0, "WaterInlet": 0.0,
+        }))
+        .unwrap();
+        assert_eq!(legacy.dangerous, 80.0);
     }
 
     #[test]

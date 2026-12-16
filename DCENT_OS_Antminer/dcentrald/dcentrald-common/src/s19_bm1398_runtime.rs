@@ -176,6 +176,9 @@ pub enum Bm1398HybridModel {
     S19a,
     /// S19+ BHB28701: 80 chips, ten domains of eight; exact VNish rc5 profile.
     S19Plus,
+    /// S19a Pro BHB28501: 100 BM1398S chips, ten domains of ten, interval 2
+    /// (official 202212061831 .bmu topol + VNish 1.3.5 + awesome 1.2.6).
+    S19aPro,
 }
 
 /// Exact stock levels.json ladders as (frequency MHz, rail centivolts) pairs.
@@ -278,6 +281,22 @@ pub const BHB28611_STOCK_LEVELS: [(u16, u16); 40] = [
 /// This is vendor software evidence, not measured DCENT performance.
 pub const BHB28701_VENDOR_LEVELS: [(u16, u16); 1] = [(645, 1400)];
 
+/// Conservative 10-domain operating rungs for S19a Pro (`BHB28501`, 100
+/// BM1398S chips, 10 domains × 10, interval 2, AWP12 versions
+/// `[67,113,116,117,118]` from official `Antminer-S19a-Pro-release-202212061831.bmu`,
+/// sha256 `72eef8ea…d7b983f`). Every frequency resolves exactly via
+/// `resolve_bm1398_pll` and stays strictly within the AM2 `<= 14.50 V` EE
+/// rail ceiling (`1.32–1.38 V` per series domain). Software-derived rungs
+/// (NOT a transcribed Bitmain `levels.json` and NOT measured DCENT performance).
+pub const BHB28501_CONSERVATIVE_LEVELS: [(u16, u16); 6] = [
+    (525, 1320),
+    (550, 1320),
+    (575, 1340),
+    (600, 1360),
+    (625, 1380),
+    (650, 1380),
+];
+
 impl Bm1398HybridModel {
     /// The `/etc/dcentos/board_target` image marker this bin's runtime runs as.
     pub const fn board_target(self) -> &'static str {
@@ -287,6 +306,7 @@ impl Bm1398HybridModel {
             Self::T19 => "am2-t19",
             Self::S19a => "am2-s19a",
             Self::S19Plus => "am2-s19plus",
+            Self::S19aPro => "am2-s19apro",
         }
     }
 
@@ -305,32 +325,36 @@ impl Bm1398HybridModel {
             Self::T19 => &["NBT1903"],
             Self::S19a => &["BHB28611"],
             Self::S19Plus => &["BHB28701"],
+            Self::S19aPro => &["BHB28501"],
         }
     }
 
     /// Per-bin stock geometry pins. The counts are the stock topol.conf
     /// `chain.chain_asic_num` rows (NBS1902/NBT1903: 76 at interval 3;
-    /// NBP1901: 114 at interval 2), restated as literals because
-    /// dcentrald-common does not depend on dcentrald-api-types, where the
-    /// same rows are typed as `bm1398_protocol::BM1398_AIR_BOARD_GEOMETRIES`.
+    /// NBP1901: 114 at interval 2; BHB28501: 100 at interval 2), restated as
+    /// literals because dcentrald-common does not depend on dcentrald-api-types,
+    /// where the same rows are typed as `bm1398_protocol::BM1398_AIR_BOARD_GEOMETRIES`.
     pub const fn chips_per_chain(self) -> u16 {
         match self {
             Self::S19Pro => 114,
             Self::S19Classic | Self::T19 => 76,
             Self::S19a => 72,
             Self::S19Plus => 80,
+            Self::S19aPro => 100,
         }
     }
 
     pub const fn address_interval(self) -> u8 {
         match self {
-            Self::S19Pro => 2,
+            Self::S19Pro | Self::S19aPro => 2,
             Self::S19Classic | Self::T19 | Self::S19a | Self::S19Plus => 3,
         }
     }
 
-    /// Exact vendor operating ladder (BHB28701 implements its default only). The requested (frequency, rail) pair
-    /// must be a member; this table is the single source for every caller.
+    /// Exact vendor operating ladder (BHB28701 implements its default only;
+    /// BHB28501 uses bounded conservative 10-domain rungs). The requested
+    /// (frequency, rail) pair must be a member; this table is the single source
+    /// for every caller.
     pub const fn stock_levels(self) -> &'static [(u16, u16)] {
         match self {
             Self::S19Pro => &NBP1901_STOCK_LEVELS,
@@ -338,13 +362,14 @@ impl Bm1398HybridModel {
             Self::T19 => &NBT1903_STOCK_LEVELS,
             Self::S19a => &BHB28611_STOCK_LEVELS,
             Self::S19Plus => &BHB28701_VENDOR_LEVELS,
+            Self::S19aPro => &BHB28501_CONSERVATIVE_LEVELS,
         }
     }
 
     /// Zero-config default operating point. NBP1901 keeps the historical
     /// 500 MHz / 12.80 V selection. The two 76-chip bins default to their
-    /// lowest held stock pair (quiet-home posture); both defaults are real
-    /// levels.json rows of their own ladder.
+    /// lowest held stock pair (quiet-home posture); all defaults are real
+    /// rows of their own ladder.
     pub const fn default_operating_point(self) -> (u16, u16) {
         match self {
             Self::S19Pro => (500, 1280),
@@ -352,6 +377,7 @@ impl Bm1398HybridModel {
             Self::T19 => (550, 1420),
             Self::S19a => (660, 1280),
             Self::S19Plus => (645, 1400),
+            Self::S19aPro => (575, 1340),
         }
     }
 }
@@ -392,6 +418,14 @@ impl Bm1398HybridDeskPlan {
     /// T19 (NBT1903) desk plan: 3 x 76 at address interval 3.
     pub fn t19(enumeration: PacedEnumerationPolicy, midstate_mode: Bm1398FpgaMidstateMode) -> Self {
         Self::for_model(Bm1398HybridModel::T19, enumeration, midstate_mode)
+    }
+
+    /// S19a Pro (BHB28501) desk plan: 3 x 100 BM1398S at address interval 2.
+    pub fn s19a_pro(
+        enumeration: PacedEnumerationPolicy,
+        midstate_mode: Bm1398FpgaMidstateMode,
+    ) -> Self {
+        Self::for_model(Bm1398HybridModel::S19aPro, enumeration, midstate_mode)
     }
 
     pub fn for_model(
@@ -1037,5 +1071,37 @@ mod tests {
             ..receipt("R3")
         };
         assert!(apply_bm1398_no_work_receipts(Bm1398ElectricalEvidence::default(), &[r]).is_ok());
+    }
+
+    #[test]
+    fn bhb28501_s19apro_plan_pins_100_chips_interval_2_and_safe_ladder() {
+        let plan = Bm1398HybridDeskPlan::s19a_pro(policy(), Bm1398FpgaMidstateMode::Four);
+        assert_eq!(plan.model, Bm1398HybridModel::S19aPro);
+        assert_eq!(plan.chips_per_chain, 100);
+        assert_eq!(plan.address_interval, 2);
+        let expected = plan.expected_addresses();
+        assert_eq!(expected.len(), 100);
+        assert_eq!(expected.first(), Some(&0));
+        assert_eq!(expected.last(), Some(&198));
+        assert!(plan.certify_chain(&expected).is_ok());
+        assert!(plan.certify_chain(&expected[..99]).is_err());
+
+        let m = Bm1398HybridModel::S19aPro;
+        assert_eq!(m.board_target(), "am2-s19apro");
+        assert_eq!(m.stock_board_names(), &["BHB28501"]);
+        assert_eq!(m.default_operating_point(), (575, 1340));
+        assert!(m.stock_levels().contains(&m.default_operating_point()));
+        // Every rung stays within the AM2 14.50 V EE rail ceiling and resolves
+        // via the exact BM1398 PLL law.
+        for &(freq, cv) in m.stock_levels() {
+            assert!(cv <= 1450, "BHB28501 rung ({freq},{cv}) exceeds 14.5 V AM2 ceiling");
+            assert!(
+                crate::resolve_bm1398_pll(freq).is_some(),
+                "BHB28501 rung {freq} MHz must resolve via BM1398 PLL"
+            );
+        }
+        // Distinct from S19a (72 chips) and S19 Pro (114 chips).
+        assert_ne!(m.chips_per_chain(), Bm1398HybridModel::S19a.chips_per_chain());
+        assert_ne!(m.chips_per_chain(), Bm1398HybridModel::S19Pro.chips_per_chain());
     }
 }

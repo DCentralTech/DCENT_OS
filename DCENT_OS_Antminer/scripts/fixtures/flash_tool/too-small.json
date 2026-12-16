@@ -1,0 +1,8 @@
+{
+   "blockdevices": [
+      {
+         "name": "sdb", "type": "disk", "size": "128M", "model": "Tiny Card",
+         "rm": "1", "ro": "0", "mountpoints": null
+      }
+   ]
+}

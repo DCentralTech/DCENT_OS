@@ -397,9 +397,11 @@ mod tests {
             S9SE_OFFICIAL_CGMINER_SHA256,
             crate::s9se_identity::OFFICIAL_CGMINER_SHA256
         );
-        let official = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../");
-        let bytes = std::fs::read(&official).expect("held official S9 SE cgminer");
+        let Some(bytes) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/s9se/om-20190918/rootfs/usr/bin/cgminer",
+        ) else {
+            return;
+        };
         assert_eq!(bytes.len(), crate::s9se_identity::OFFICIAL_CGMINER_SIZE);
         for needle in [
             b"sweep config for eco mode" as &[u8],

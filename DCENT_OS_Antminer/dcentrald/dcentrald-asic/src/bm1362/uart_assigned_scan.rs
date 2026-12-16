@@ -64,7 +64,7 @@ pub(super) fn collect(
     let record = output
         .assigned_scan
         .as_mut()
-        .expect("validated expected addresses reserved before query write");
+        .ok_or("validated expected addresses missing before query write")?;
     let result = (|| -> Result<(), String> {
         wait(stop, deadline, SETTLE_MS, &mut output.delays)?;
         let started = Instant::now();

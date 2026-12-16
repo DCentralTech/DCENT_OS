@@ -135,6 +135,16 @@ pub fn parse_s19k_bmu_toc(blob: &[u8]) -> Result<S19kBmuToc, &'static str> {
     if entry_count != S19K_BMU_FR128_ENTRY_COUNT {
         return Err("bmu container entry count is not the FR-1.28 three-variant form");
     }
+    // Bound the whole TOC region BEFORE any per-entry usize arithmetic: on
+    // the 32-bit production targets a `toc_offset` near u32::MAX would wrap
+    // `base + stride` in release and could slice a wrong window instead of
+    // refusing (2026-10-11 fuzz-harnesses lane hardening; pinned by
+    // tests/bmu_container_robustness.rs::toc_absurd_offsets_fail_closed).
+    let toc_region_end =
+        toc_offset as u64 + (entry_count as u64) * S19K_BMU_TOC_ENTRY_STRIDE as u64;
+    if toc_region_end > blob.len() as u64 {
+        return Err("bmu container TOC region lies beyond the container end");
+    }
     let build_id = u32_le(blob, 0x18)?;
     let mut entries = Vec::with_capacity(entry_count);
     for i in 0..entry_count {

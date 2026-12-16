@@ -17,6 +17,8 @@
 // of a blank panel).
 
 import { useMinerStore } from '../../store/miner';
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
+import { effectiveMode } from '../../utils/platformCapabilities';
 import { formatHashrate } from '../../utils/format';
 import {
   getModelProfile,
@@ -62,7 +64,7 @@ interface InfoRow {
 export function PlatformOverviewCard() {
   const systemInfo = useMinerStore(s => s.systemInfo);
   const status = useMinerStore(s => s.status);
-  const mode = useMinerStore(s => s.mode) ?? 'standard';
+  const mode = useMinerStore(effectiveMode);
   // W5.7: kick off the live silicon-profile fetch (`/api/profiles/silicon`)
   // so the chip-id source-of-truth from the daemon is loaded once per
   // session. Rendering still uses the embedded `getModelProfile()` snapshot
@@ -232,13 +234,7 @@ export function PlatformOverviewCard() {
     },
   ];
 
-  // Mode badge label — use the operator-facing names.
-  const modeLabel =
-    modeKey === 'heater'
-      ? 'Space Heater'
-      : modeKey === 'hacker'
-        ? 'Hacker'
-        : 'Mining';
+  const modeLabel = MODE_DESCRIPTIONS[modeKey].title;
 
   // W5.7: surface "live" vs. "snapshot" sourcing so operators know whether
   // the chip-id set came from the daemon or from the embedded fallback.
@@ -391,7 +387,7 @@ export function PlatformOverviewCard() {
               flex: '0 0 auto',
             }}
           >
-            {modeLabel} mode
+            {modeLabel} mode · dashboard targets
           </span>
           <span
             style={{

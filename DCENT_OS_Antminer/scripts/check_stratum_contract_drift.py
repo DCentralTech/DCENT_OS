@@ -117,6 +117,10 @@ def main() -> int:
         "ESP/Avalon StratumJob fields",
         struct_fields(esp_types, "StratumJob"),
         {
+            # WP-27: process-local V1 generation stamped by StratumClient after
+            # authorization and advanced on clean jobs, reseed, or prev_hash
+            # change so stale queued shares with reused job IDs are dropped.
+            "v1_work_epoch",
             "job_id",
             "prev_hash",
             "coinbase1",
@@ -163,6 +167,9 @@ def main() -> int:
         "ESP/Avalon ShareSubmission fields",
         struct_fields(esp_types, "ShareSubmission"),
         {
+            # WP-27: local V1 work generation carried from job -> work -> share
+            # and verified at handle_mining_share before mining.submit (never on wire).
+            "v1_work_epoch",
             "job_id",
             "extranonce2",
             "ntime",
@@ -184,6 +191,7 @@ def main() -> int:
             "version_bits",
             "version",
             "achieved_difficulty",
+            "pool_target_difficulty",
             # Work-domain allocation (acknowledged 2026-08-02): a share carries
             # the generation of the template it was mined against, so a stale
             # generation can be rejected instead of submitted. Same deliberate
@@ -224,7 +232,11 @@ def main() -> int:
     # chain-side, so mirroring would add dead fields there; when an
     # Antminer path ever needs coinbase carriage, mirror the set properly
     # instead of extending this allowance.
+    # WP-27 addition: `v1_work_epoch` carries the local ESP/Avalon V1 work
+    # generation from StratumJob -> MiningWork -> ShareSubmission so queued
+    # shares from superseded epochs are dropped before `mining.submit`.
     esp_only_work_fields = {
+        "v1_work_epoch",
         "algorithm",
         "coinbase",
         "merkle_branches",
@@ -244,7 +256,10 @@ def main() -> int:
     # relaxation. Any field other than these still fails the gate on either
     # side, and each side stays exactly the shared set plus its own listed
     # extension.
-    antminer_only_work_fields = {"work_generation"}
+    # `pool_target_difficulty` (doc-commented in dcentrald-stratum/src/work.rs)
+    # carries the raw pool target for the exact Antminer job alongside
+    # ValidShare.pool_target_difficulty, independent of hash-target clamping.
+    antminer_only_work_fields = {"work_generation", "pool_target_difficulty"}
     require_set(
         "ESP/Avalon MiningWork fields",
         struct_fields(esp_work, "MiningWork"),
@@ -257,13 +272,17 @@ def main() -> int:
     )
 
     wm_cargo = read("DCENT_OS_WhatsMiner/dcentrald/dcentrald/Cargo.toml")
-    require_contains(
-        "Whatsminer Stratum dependency",
-        wm_cargo,
-        'dcentrald-stratum = { path = "../../../dcentos/dcentrald/dcentrald-stratum"',
-    )
     if re.search(r"^\s*dcentaxe-stratum\s*=", wm_cargo, re.MULTILINE):
-        raise SystemExit("Whatsminer must stay on dcentrald-stratum for the first migration slice")
+        raise SystemExit("Whatsminer must not depend on dcentaxe-stratum")
+    if re.search(r"^\s*dcentrald-stratum\s*=", wm_cargo, re.MULTILINE):
+        require_contains(
+            "Whatsminer Stratum dependency",
+            wm_cargo,
+            'dcentrald-stratum = { path = "../../../dcentos/dcentrald/dcentrald-stratum"',
+        )
+        wm_stratum = "dcentrald-stratum"
+    else:
+        wm_stratum = "none"
 
     for label, rel in [
         (
@@ -281,8 +300,9 @@ def main() -> int:
     print(
         "STRATUM_CONTRACT_DRIFT_OK "
         "esp_events=7 esp_mining_events=1 "
-        "shared_work_fields=11 esp_only_work_fields=1 "
-        "whatsminer=dcentrald-stratum avalon=dcentaxe-stratum"
+        f"shared_work_fields={len(shared_work_fields)} "
+        f"esp_only_work_fields={len(esp_only_work_fields)} "
+        f"whatsminer={wm_stratum} avalon=dcentaxe-stratum"
     )
     return 0
 

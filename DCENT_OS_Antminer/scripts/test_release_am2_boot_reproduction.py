@@ -29,7 +29,7 @@ sys.path.insert(0, str(SCRIPTS))
 import prepare_release_am2_boot as boot  # noqa: E402
 import release_stage_boot as staging  # noqa: E402
 
-DONOR = REPO / ""
+DONOR = REPO / "vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img"
 MKIMAGE_REL = Path("u-boot-2026.04-mkimage/mkimage")
 BUILD_IN_DOCKER = SCRIPTS / "build_in_docker.sh"
 BUILD_INPUTS_MANIFEST = SCRIPTS / "build_inputs.manifest"

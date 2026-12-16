@@ -42,7 +42,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::serial::{pl_uart_assert_mcr_out2, pl_uart_diag_registers, DevmemUart, SerialChain};
+use dcentrald_common::s19k_bm1366_uart_rx::esp_asic_crc5 as crc5;
+
+use crate::serial::{
+    pl_uart_assert_mcr_out2, pl_uart_diag_registers, DevmemUart, SerialChain,
+    DEVMEM_POLL_SLICE as DEVMEM_POLL_SLICE_EXPORT,
+};
 use crate::{HalError, Result};
 
 #[path = "serial_chain_tx_observation.rs"]
@@ -80,6 +85,30 @@ impl UartBackend {
         match self {
             UartBackend::File(s) => s.read_bytes(buf),
             UartBackend::Devmem(d) => Ok(d.read_bytes(buf)),
+        }
+    }
+
+    /// HP-02 (2026-11-03): deadline-accurate readiness gate for the
+    /// deadline-bounded read loops below. The kernel-uart backend polls its
+    /// fd for at most `timeout` so the VMIN=0/VTIME=1 read syscall is only
+    /// issued when bytes are already pending — a quiet UART costs at most
+    /// its own bounded slot in a multi-backend round instead of blocking
+    /// ~100 ms past the caller's deadline. The devmem backend is already
+    /// fully polled/nonblocking, so it reports ready immediately and keeps
+    /// its existing deadline+yield loop shape.
+    fn poll_readable(&mut self, timeout: std::time::Duration) -> Result<bool> {
+        match self {
+            UartBackend::File(s) => s.poll_readable(timeout),
+            UartBackend::Devmem(d) => {
+                // RP-01: MMIO UARTs have no fd for poll(2) — readiness is
+                // the LSR data-ready bit. A true bounded sleep per check
+                // means a quiet UART costs one hrtimer wakeup per slice,
+                // not a yield_now() spin burning the core (the HP-02 note
+                // above covered the File backend; this closes the devmem
+                // side the am2 nonce poll rides on).
+                std::thread::sleep(timeout.min(DEVMEM_POLL_SLICE_EXPORT));
+                Ok(d.data_ready())
+            }
         }
     }
 
@@ -203,28 +232,6 @@ const CMD_RESPONSE_TIMEOUT_MS: u64 = 500;
 
 /// Read timeout for nonce polling (ms). Short for tight mining loop.
 const NONCE_POLL_TIMEOUT_MS: u64 = 10;
-
-// ---------------------------------------------------------------------------
-// CRC-5 (must match protocol.rs, duplicated here to avoid circular dep)
-// ---------------------------------------------------------------------------
-
-/// Calculate CRC-5 for command packets.
-/// Polynomial: 0x05, initial value: 0x1F.
-fn crc5(data: &[u8]) -> u8 {
-    let mut crc: u8 = 0x1F;
-    for &byte in data {
-        for i in (0..8).rev() {
-            let bit = (byte >> i) & 1;
-            let crc_bit = (crc >> 4) & 1;
-            crc <<= 1;
-            if bit ^ crc_bit != 0 {
-                crc ^= 0x05;
-            }
-            crc &= 0x1F;
-        }
-    }
-    crc
-}
 
 // ---------------------------------------------------------------------------
 // SerialChainBackend
@@ -1033,11 +1040,23 @@ impl SerialChainBackend {
                 continue;
             }
 
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 break;
             }
 
-            std::thread::yield_now();
+            // RP-01: gate the next read on actual readiness instead of
+            // yield_now() spinning — the File backend parks in poll(2),
+            // the devmem backend takes one bounded true sleep per slice.
+            // Either way a quiet UART costs its own bounded window, not
+            // the core.
+            let ready = {
+                let mut backend = self.serial.lock().unwrap();
+                backend.poll_readable(deadline - now)?
+            };
+            if !ready {
+                break;
+            }
         }
 
         Ok(n_total)
@@ -1164,6 +1183,31 @@ impl SerialChainBackend {
         self.read_response_timeout(NONCE_POLL_TIMEOUT_MS)
     }
 
+    /// Take ONE complete nonce frame that is already buffered in the RX
+    /// frame assembler, without touching the wire (FIX-H / H-01, 2026-11-03).
+    ///
+    /// This is the buffered-only half of `read_nonce_response`: it performs
+    /// the exact same `rx_buf` extraction (including nonce bodies retained
+    /// by an owner register conversation, which `try_extract_frame` serves
+    /// first) but NEVER issues a `read_bytes` call, so it can never block on
+    /// a quiet UART (VTIME=1 blocks up to 100 ms per read call) and can
+    /// never perturb serial scheduling. It exists so the serial mining
+    /// actor can drain a burst of nonce frames that one poll round already
+    /// pulled into the assembler, at µs cost, behind the TX-pacing sleep —
+    /// closing the nonce-read ceiling without adding any wire interaction.
+    pub fn read_buffered_nonce_response(&self) -> Result<Option<Vec<u8>>> {
+        let body_len = self.resp_body_len.load(Ordering::Relaxed);
+        let mut out = vec![0u8; body_len];
+        let mut rx = self.rx_buf.lock().unwrap();
+        let n = rx.try_extract_frame(body_len, &mut out);
+        if n > 0 {
+            self.rx_framed_responses.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(out[..n].to_vec()))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Read a response with a specified timeout.
     fn read_response_timeout(&self, timeout_ms: u64) -> Result<Option<Vec<u8>>> {
         let body_len = self.resp_body_len.load(Ordering::Relaxed);
@@ -1187,6 +1231,17 @@ impl SerialChainBackend {
         while std::time::Instant::now() < deadline {
             let n = {
                 let mut backend = self.serial.lock().unwrap();
+                // HP-02 (2026-11-03): gate the read syscall on readiness for
+                // the REMAINING budget so this loop's deadline is actually
+                // honored. A bare read on a quiet VMIN=0/VTIME=1 port blocks
+                // ~100 ms past any deadline (the deadline was previously
+                // checked only BETWEEN read calls), which inside the
+                // multi-UART nonce round head-of-line-blocked every sibling
+                // chain's pickup.
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !backend.poll_readable(remaining)? {
+                    break;
+                }
                 backend.read_bytes(&mut tmp)?
             };
 
@@ -1271,6 +1326,13 @@ impl SerialChainBackend {
         while std::time::Instant::now() < deadline {
             let n = {
                 let mut backend = self.serial.lock().unwrap();
+                // HP-02: same readiness gate as `read_response_timeout` —
+                // the multi-response enumeration drain must not overshoot
+                // its deadline on a quiet UART.
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !backend.poll_readable(remaining)? {
+                    break;
+                }
                 backend.read_bytes(&mut tmp)?
             };
 
@@ -1630,6 +1692,101 @@ mod tests {
         };
         // SAFETY: live descriptor, integer-only F_GETFL operation.
         unsafe { libc::fcntl(file.raw_fd(), libc::F_GETFL) }
+    }
+
+    #[test]
+    fn hp02_quiet_nonce_poll_is_deadline_bounded_not_vtime_bounded() {
+        // HP-02 (2026-11-03, hash-parity round 2): the port opens VMIN=0/
+        // VTIME=1, so a bare read on a quiet UART blocks ~100 ms regardless
+        // of `read_response_timeout`'s deadline (the deadline used to be
+        // checked only BETWEEN read syscalls). The poll readiness gate must
+        // bound the syscall to the caller's 10 ms nonce budget.
+        use std::time::{Duration, Instant};
+        let (serial, _master, _slave) = bounded_owner_pty();
+        serial.set_response_len(BM1366_UART_RESP_BODY_LEN);
+        let started = Instant::now();
+        let frame = serial.read_nonce_response().unwrap();
+        let elapsed = started.elapsed();
+        assert!(frame.is_none());
+        // The old behavior spent the full VTIME window in the read syscall
+        // (>= ~100 ms) before returning None; anything under 90 ms proves
+        // the deadline — not VTIME — bounds the poll.
+        assert!(
+            elapsed < Duration::from_millis(90),
+            "quiet nonce poll took {elapsed:?} (VTIME-bounded, not deadline-bounded)"
+        );
+    }
+
+    #[test]
+    fn disconnected_uart_is_reported_by_nonce_and_broadcast_polls() {
+        let (serial, master, _slave) = bounded_owner_pty();
+        serial.set_response_len(BM1366_UART_RESP_BODY_LEN);
+        assert!(serial.read_nonce_response().unwrap().is_none());
+
+        drop(master);
+        let nonce = serial.read_nonce_response();
+        let broadcast = serial.read_all_responses(10);
+        eprintln!("disconnected tty: nonce={nonce:?} broadcast={broadcast:?}");
+        for error in [nonce.unwrap_err(), broadcast.unwrap_err()] {
+            let crate::HalError::Io(error) = error else {
+                panic!("UART hangup should remain an I/O error");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+    }
+
+    #[test]
+    fn hp02_silent_sibling_costs_only_its_own_slot_in_a_read_round() {
+        // HP-02: the multi-UART nonce round visits every backend in
+        // rotation. A silent sibling used to impose its ~100 ms VTIME
+        // overshoot on the WHOLE round before later siblings could be
+        // served (head-of-line blocking; degraded pickup ~210 frames/s vs
+        // ~364 frames/s diff-128 demand at stock S21 200 TH/s). With the
+        // readiness gate the silent backend consumes at most its own 10 ms
+        // nonce budget and the healthy siblings are served in the SAME
+        // round, immediately.
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let mut fixtures: Vec<_> = (0..3).map(|_| bounded_owner_pty()).collect();
+        // Middle backend stays silent; the outer two each carry one frame.
+        let frame = [0xaa, 0x55, 1, 2, 3, 4, 5, 6, 7];
+        for (index, (serial, master, _slave)) in fixtures.iter_mut().enumerate() {
+            serial.set_response_len(BM139X_RESP_BODY_LEN);
+            if index != 1 {
+                master.write_all(&frame).unwrap();
+            }
+        }
+        // Let the tty layer queue the bytes before the clock starts.
+        for (index, (_serial, _master, slave)) in fixtures.iter().enumerate() {
+            use std::os::fd::AsRawFd;
+            let mut poll = libc::pollfd {
+                fd: slave.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let expected: i32 = if index != 1 { 1 } else { 0 };
+            // SAFETY: one local initialized pollfd per owned PTY end.
+            assert_eq!(
+                unsafe { libc::poll(&mut poll, 1, 500) },
+                expected,
+                "route {index} readiness mismatch before the timed round"
+            );
+        }
+        let started = Instant::now();
+        let mut picked_up = 0;
+        for (serial, _master, _slave) in fixtures.iter() {
+            if serial.read_nonce_response().unwrap().is_some() {
+                picked_up += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(picked_up, 2, "both healthy frames must be served in the round");
+        // One silent sibling at its own 10 ms budget leaves the whole round
+        // far under the old >= ~100 ms single-read floor.
+        assert!(
+            elapsed < Duration::from_millis(90),
+            "round with one silent sibling took {elapsed:?}"
+        );
     }
 
     #[test]

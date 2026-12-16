@@ -50,6 +50,17 @@ BR2_TARGET_GENERIC_ISSUE="DCENTos for S19j Pro BeagleBone Black (am3-bb)"
 # overlay carries the same cpio.gz + serial-mining init scripts the BB needs),
 # then stamp BB identity on top.
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_DCENTOS_PATH)/board/common/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/beaglebone/am3-bb/rootfs-overlay"
+
+# BusyBox applet fragment — the BB lanes chain the shared common + amlogic
+# overlays, whose fail-closed helpers (mutation-policy.sh, dcentrald-deploy-
+# recovery.sh, firstlight-config, ...) shell out to `stat -c`. Like the
+# amlogic family, BB sets no BR2_PACKAGE_BUSYBOX_CONFIG, so Buildroot's
+# DEFAULT busybox ships `# CONFIG_STAT is not set` — the same dependency gap
+# the drop-1 capsules proved live (wave-8 M1 capsule defect D1). Purely
+# additive fragment; see board/common/busybox-stat.fragment. (ntpd stays OFF
+# here: BB has a real AM335x RTC and the deferred-ntpd decision recorded in
+# busybox-ntpd.fragment is unchanged.)
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_DCENTOS_PATH)/board/common/busybox-stat.fragment"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/beaglebone/am3-bb/post-build.sh $(BR2_EXTERNAL_DCENTOS_PATH)/board/common/prune-runtime-research-tools.sh"
 BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/beaglebone/am3-bb/post-image.sh"
 

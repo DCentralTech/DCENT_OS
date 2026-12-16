@@ -41,13 +41,53 @@ impl StorageTopology {
 pub enum UpdateMechanism {
     #[serde(rename = "zynq_ubi_fw_setenv")]
     ZynqUbiFwSetenv,
+    /// am1-s9 era-A bootstrap vector: the pre-2019-07-31 stock web-UI
+    /// upgrade handler accepts the DCENT container (clean-room RE + twin
+    /// journey, wave 16 stock-upgrade-re / wave 17 eraa-journey). The
+    /// persistent write itself stays the Zynq U-Boot env A/B rail executed
+    /// by the container's caller-supplied stage1 — the SAME writer as
+    /// [`UpdateMechanism::ZynqUbiFwSetenv`], entered through the stock UI
+    /// instead of SSH. CONDITIONAL: only valid where the device's stock
+    /// firmware predates the 2019-07-31 signature wall (gate:
+    /// `DCENT_OS_Antminer/tools/dcent-eraa-precheck`); era-B and all BMU
+    /// generations are walled and use the SD/SSH rails instead.
+    #[serde(rename = "zynq_ubi_fw_setenv+stock_web_ui_era_a")]
+    ZynqUbiFwSetenvStockWebUiEraA,
     #[serde(rename = "host_rootfs_window")]
     HostRootfsWindow,
+    /// 7-MTD Amlogic UBIFS `nvdata` (`mtd6`, `ubi0:nvdada_log`) A/B slot writer
+    /// (`am3-s19jpro-aml`, `am3-s19jproa`, `am3-s19jproplus`, `am3-s19kpro`).
+    /// Strictly mutually exclusive with 6-MTD `HostRootfsWindow` (`mtd5` is
+    /// 5 MiB `config` on 7-MTD units and is NEVER written).
+    #[serde(rename = "host_nvdata_ubifs")]
+    HostNvdataUbifs,
+    /// Sophgo CV1835 reversible Layer A `/nvdata` Ed25519 service bundle and
+    /// Layer B backup-first `p3` (`minerfs`) overlay. Never writes `fip.bin`,
+    /// `gpt.img`, or RSA-locked `mmcblk0p1`.
+    #[serde(rename = "cv1835_nvdata_overlay")]
+    Cv1835NvdataOverlay,
     /// Passive boot evidence exists, but no persistent selector writer does.
     #[serde(rename = "emmc_content_selector_evidence_only")]
     EmmcContentSelectorEvidenceOnly,
     #[serde(rename = "sd_image")]
     SdImage,
+    /// Era-A stock-Zynq ramdisk-replace rail (round-5, 2026-11-06): on
+    /// stock Bitmain X19-class Zynq units the U-Boot `nandboot` reads the
+    /// ramdisk from the raw mtd1 window at 0x2800000 with NO verification
+    /// beyond the legacy uImage CRC32 pair — Tier-1 disassembly across 15
+    /// stock U-Boot vintages 2018-2024 plus the live `a lab unit` unit
+    /// (; the
+    /// earlier SHA-patch claim from the mujina README is REFUTED — no
+    /// SHA-256 exists in any held S19-era U-Boot partition, and mtd3's
+    /// sigImage is read only by Bitmain's userspace updater). The rail:
+    /// wrap OUR gzip'd cpio ramdisk in the self-CRC'd uImage, write mtd1
+    /// ONLY (erase-just-the-written-spans + nandwrite -p + readback),
+    /// never touch mtd0/mtd3, keep a verified mtd1 backup whose restore
+    /// is a complete rollback. Desk tooling:
+    /// `dcent_toolbox/core/stock_zynq_ramdisk_replace.py` (execution
+    /// denied; the operator bench process owns any device write).
+    #[serde(rename = "stock_zynq_ramdisk_replace")]
+    StockZynqRamdiskReplace,
     #[serde(rename = "none")]
     None,
 }
@@ -56,19 +96,44 @@ impl UpdateMechanism {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ZynqUbiFwSetenv => "zynq_ubi_fw_setenv",
+            Self::ZynqUbiFwSetenvStockWebUiEraA => "zynq_ubi_fw_setenv+stock_web_ui_era_a",
             Self::HostRootfsWindow => "host_rootfs_window",
+            Self::HostNvdataUbifs => "host_nvdata_ubifs",
+            Self::Cv1835NvdataOverlay => "cv1835_nvdata_overlay",
             Self::EmmcContentSelectorEvidenceOnly => "emmc_content_selector_evidence_only",
             Self::SdImage => "sd_image",
+            Self::StockZynqRamdiskReplace => "stock_zynq_ramdisk_replace",
             Self::None => "none",
         }
+    }
+
+    /// Whether this mechanism's persistent writer is the Zynq U-Boot env
+    /// A/B rail — entered directly (SSH/sysupgrade) or via the conditional
+    /// era-A stock-web-UI bootstrap container (same writer, different door).
+    pub const fn is_ubi_env_writer(self) -> bool {
+        matches!(
+            self,
+            Self::ZynqUbiFwSetenv | Self::ZynqUbiFwSetenvStockWebUiEraA
+        )
     }
 
     /// Whether this mechanism implements the persistent sysupgrade contract.
     ///
     /// Evidence-only selectors and external-media image creation are useful
     /// capabilities, but neither is authority to mutate an installed rootfs.
+    /// The ramdisk-replace rail IS a persistent writer (it replaces the
+    /// boot-time root filesystem every reset until restored), so it carries
+    /// the same sysupgrade authority burden as the A/B and window writers.
     pub const fn supports_sysupgrade(self) -> bool {
-        matches!(self, Self::ZynqUbiFwSetenv | Self::HostRootfsWindow)
+        matches!(
+            self,
+            Self::ZynqUbiFwSetenv
+                | Self::ZynqUbiFwSetenvStockWebUiEraA
+                | Self::HostRootfsWindow
+                | Self::HostNvdataUbifs
+                | Self::Cv1835NvdataOverlay
+                | Self::StockZynqRamdiskReplace
+        )
     }
 }
 
@@ -350,6 +415,15 @@ pub enum LifecycleLane {
     /// exhaustively on this enum outside its own `as_str`/serde impls.
     #[serde(rename = "s17_hybrid")]
     S17Hybrid,
+    /// AM1 Antminer T9+ BM1387 9-chain + framed dsPIC33EP16GS202 native lifecycle.
+    #[serde(rename = "t9plus_native")]
+    T9PlusNative,
+    /// AM2 Zynq-7007S Hydro FPGA + APW11/HV PSU + 3-key HydroCoolingOwner lifecycle.
+    #[serde(rename = "zynq_hydro")]
+    ZynqHydro,
+    /// Sophgo CV1835 kernel-ABI `/dev/ttyS1..4` + guarded I2C serial lifecycle.
+    #[serde(rename = "cv1835_serial")]
+    Cv1835Serial,
 }
 
 impl LifecycleLane {
@@ -365,6 +439,9 @@ impl LifecycleLane {
             Self::Am3BbSerial => "am3_bb_serial",
             Self::S19jHybrid => "s19j_hybrid",
             Self::S17Hybrid => "s17_hybrid",
+            Self::T9PlusNative => "t9plus_native",
+            Self::ZynqHydro => "zynq_hydro",
+            Self::Cv1835Serial => "cv1835_serial",
         }
     }
 }
@@ -730,5 +807,38 @@ mod tests {
 
         assert!(!policy.external_media_contract_is_consistent());
         assert!(!policy.allows_external_media_write());
+    }
+
+    #[test]
+    fn era_a_ramdisk_replace_variant_law() {
+        // N2-GATE §8.4: the variant is documented with the CORRECTED law —
+        // the CRC32 uImage wrapper is the only boot-time check; no SHA-256
+        // patch exists. Wire name round-trips and the mechanism carries
+        // sysupgrade authority (it persistently replaces the boot rootfs).
+        let wire = r#""stock_zynq_ramdisk_replace""#;
+        let parsed: UpdateMechanism = serde_json::from_str(wire).unwrap();
+        assert_eq!(parsed, UpdateMechanism::StockZynqRamdiskReplace);
+        assert_eq!(parsed.as_str(), "stock_zynq_ramdisk_replace");
+        assert!(parsed.supports_sysupgrade());
+        assert!(!parsed.is_ubi_env_writer(), "the ramdisk rail is NOT the env A/B writer");
+        // Older strict consumers must not silently reinterpret: the deny-law
+        // test in this module pins that unknown strings refuse.
+        assert!(serde_json::from_str::<UpdateMechanism>(r#""sha_patch_refuted""#).is_err());
+    }
+
+    #[test]
+    fn seven_mtd_ubifs_and_cv1835_overlay_variants_round_trip() {
+        for (wire, expected) in [
+            (r#""host_nvdata_ubifs""#, UpdateMechanism::HostNvdataUbifs),
+            (
+                r#""cv1835_nvdata_overlay""#,
+                UpdateMechanism::Cv1835NvdataOverlay,
+            ),
+        ] {
+            let parsed: UpdateMechanism = serde_json::from_str(wire).unwrap();
+            assert_eq!(parsed, expected);
+            assert!(parsed.supports_sysupgrade());
+            assert!(!parsed.is_ubi_env_writer());
+        }
     }
 }

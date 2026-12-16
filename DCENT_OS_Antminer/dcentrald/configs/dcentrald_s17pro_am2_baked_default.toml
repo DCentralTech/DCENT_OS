@@ -2,7 +2,7 @@
 # The SD builder changes model and chip count for S17+ / T17 / T17+.
 # All four use BM1397; S17e / T17e use BM1396 and are separate targets.
 #
-# This image starts idle. Configure a pool and enable mining to start the
+# This image starts idle. Configure a pool and acknowledge any disclosed crash-cut risk to start the
 # exact-target native runtime. Its beta admission policy is baked separately
 # into /etc/dcentrald-experimental.toml; no environment opt-in is required.
 #
@@ -36,7 +36,7 @@ password = "x"
 protocol = "sv1"
 
 [mining]
-enabled = false
+enabled = true
 
 voltage_mv = 13700
 

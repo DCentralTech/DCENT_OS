@@ -150,7 +150,7 @@ describe('PlatformOverviewCard — W31', () => {
       .and('contain.text', '108')
       .and('contain.text', '324')
       .and('contain.text', '3500 W')
-      .and('contain.text', 'Mining mode');
+      .and('contain.text', 'Standard mode');
     cy.get('[data-testid="platform-overview-unregistered-pill"]').should('not.exist');
 
   });
@@ -166,7 +166,8 @@ describe('PlatformOverviewCard — W31', () => {
     cy.get('[data-testid="platform-overview-card"]')
       .should('contain.text', 'Unregistered')
       .and('contain.text', 'bm1499')
-      .and('not.contain.text', 'Mining mode');
+      .and('not.contain.text', 'Mining mode')
+      .and('not.contain.text', 'Standard mode');
     // Mode summary block must NOT appear when the profile didn't resolve
     // (we only have rated specs in the registry).
     cy.get('[data-testid="platform-overview-mode-summary"]').should('not.exist');

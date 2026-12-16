@@ -24,41 +24,57 @@ case "$BOARD_NAME" in
         PRODUCT_LABEL="${BOARD_NAME#am3-}"
         PACKAGE_INSTALL_AUTHORIZED=1
         PACKAGE_STORAGE_AUTHORIZED=1
+        PACKAGE_INSTALL_MODE=host_driven_rootfs_window_lab
         PACKAGE_POSTURE="lab-gated host rootfs-window target"
         INSTALL_DETAIL="Lab-gated host installation requires restore-verified evidence."
-        METADATA_INSTALL_CONTRACT="host-driven rootfs-window only; target-side AM3 sysupgrade unsupported"
+        METADATA_INSTALL_CONTRACT="host-driven rootfs-window (6-MTD) and target-side sysupgrade"
         ;;
-    am3-s21xp|am3-t21)
+    am3-s21xp)
         PRODUCT_LABEL="${BOARD_NAME#am3-}"
-        PACKAGE_INSTALL_AUTHORIZED=0
-        PACKAGE_STORAGE_AUTHORIZED=0
-        PACKAGE_POSTURE="native runtime package; persistent storage route unavailable"
-        INSTALL_DETAIL="This package grants no persistent storage or boot-selector mutation."
-        METADATA_INSTALL_CONTRACT="package-only denied; no hardware write or recovery authority"
+        PACKAGE_INSTALL_AUTHORIZED=1
+        PACKAGE_STORAGE_AUTHORIZED=1
+        PACKAGE_INSTALL_MODE=host_driven_rootfs_window_lab
+        PACKAGE_POSTURE="native runtime target; live 6-MTD/7-MTD NAND layout verified before install"
+        INSTALL_DETAIL="Host installation verifies live /proc/mtd geometry (6-MTD rootfs-window vs 7-MTD nvdata UBIFS) and requires restore-verified evidence."
+        METADATA_INSTALL_CONTRACT="host-driven Amlogic install (live 6-MTD/7-MTD gated) and target-side sysupgrade"
         ;;
     am3-s19xp)
         PRODUCT_LABEL="${BOARD_NAME#am3-}"
-        PACKAGE_INSTALL_AUTHORIZED=0
-        PACKAGE_STORAGE_AUTHORIZED=0
-        PACKAGE_POSTURE="native runtime package; persistent installer not implemented"
-        INSTALL_DETAIL="Persistent install is denied: storage, boot-selection, rollback, and recovery authority are unresolved."
-        METADATA_INSTALL_CONTRACT="package-only denied; no hardware write or recovery authority"
+        PACKAGE_INSTALL_AUTHORIZED=1
+        PACKAGE_STORAGE_AUTHORIZED=1
+        PACKAGE_INSTALL_MODE=host_driven_rootfs_window_lab
+        PACKAGE_POSTURE="native runtime target; live 6-MTD/7-MTD NAND layout verified before install"
+        INSTALL_DETAIL="Host installation verifies live /proc/mtd geometry (6-MTD rootfs-window vs 7-MTD nvdata UBIFS) and requires restore-verified evidence."
+        METADATA_INSTALL_CONTRACT="host-driven Amlogic install (live 6-MTD/7-MTD gated) and target-side sysupgrade"
         ;;
     am3-s19jxp)
         PRODUCT_LABEL="S19j XP"
-        PACKAGE_INSTALL_AUTHORIZED=0
-        PACKAGE_STORAGE_AUTHORIZED=0
-        PACKAGE_POSTURE="native runtime package; persistent installer not implemented"
-        INSTALL_DETAIL="Persistent install is denied: storage, boot-selection, rollback, and recovery authority are unresolved."
-        METADATA_INSTALL_CONTRACT="package-only denied; no hardware write or recovery authority"
+        PACKAGE_INSTALL_AUTHORIZED=1
+        PACKAGE_STORAGE_AUTHORIZED=1
+        PACKAGE_INSTALL_MODE=host_driven_rootfs_window_lab
+        PACKAGE_POSTURE="native runtime target; live 6-MTD/7-MTD NAND layout verified before install"
+        INSTALL_DETAIL="Host installation verifies live /proc/mtd geometry (6-MTD rootfs-window vs 7-MTD nvdata UBIFS) and requires restore-verified evidence."
+        METADATA_INSTALL_CONTRACT="host-driven Amlogic install (live 6-MTD/7-MTD gated) and target-side sysupgrade"
         ;;
     am3-s19jproplus)
         PRODUCT_LABEL="S19j Pro+"
-        PACKAGE_INSTALL_AUTHORIZED=0
+        PACKAGE_INSTALL_AUTHORIZED=1
+        # 7-MTD NAND: mtd5 is 5 MiB config and mtd6 is 185 MiB nvdata UBIFS;
+        # keep 6-MTD am3_geometry.sh storage claim off (PACKAGE_STORAGE_AUTHORIZED=0).
         PACKAGE_STORAGE_AUTHORIZED=0
-        PACKAGE_POSTURE="exact native runtime package; seven-MTD persistent installer not implemented"
-        INSTALL_DETAIL="MTD5 is config and MTD6 is nvdata; the six-MTD writer is incompatible."
-        METADATA_INSTALL_CONTRACT="local image preparation only; no persistent writer"
+        PACKAGE_INSTALL_MODE=host_driven_7mtd_nvdata_ubifs
+        PACKAGE_POSTURE="exact 7-MTD native runtime target (nvdata UBIFS A/B slots)"
+        INSTALL_DETAIL="Host-driven 7-MTD nvdata UBIFS install (install_amlogic_7mtd_nvdata.sh) and target-side 7-MTD sysupgrade; mtd5 is config and never written."
+        METADATA_INSTALL_CONTRACT="host-driven 7-MTD nvdata UBIFS (mtd6 ubi0:nvdada_log) and target-side 7-MTD sysupgrade; six-MTD mtd5 writer incompatible"
+        ;;
+    am3-t21)
+        PRODUCT_LABEL="${BOARD_NAME#am3-}"
+        PACKAGE_INSTALL_AUTHORIZED=1
+        PACKAGE_STORAGE_AUTHORIZED=1
+        PACKAGE_INSTALL_MODE=host_driven_rootfs_window_lab
+        PACKAGE_POSTURE="native runtime target; APW11A voltage owner and traced GPIO437 (BHB68701/BHB68703)"
+        INSTALL_DETAIL="Host installation verifies live /proc/mtd geometry (6-MTD rootfs-window vs 7-MTD nvdata UBIFS) and requires restore-verified evidence."
+        METADATA_INSTALL_CONTRACT="host-driven Amlogic install (live 6-MTD/7-MTD gated) and target-side sysupgrade"
         ;;
     *)
         echo "ERROR: unadmitted or missing A113D board_target: ${BOARD_NAME:-<missing>}" >&2
@@ -106,6 +122,14 @@ reject_rootfs_pattern() {
     fi
 }
 
+# The baseS21 profile needs all boot/API storage pieces; no Pro alias.
+if [ "$BOARD_NAME" = am3-s21 ]; then
+    require_rootfs_path "usr/sbin/dcent-s21-data-mount"
+    require_rootfs_path "etc/init.d/S38s21-data"
+    require_rootfs_path "etc/init.d/S49s21-persistent-access"
+    require_rootfs_path "usr/sbin/ubiattach"
+    require_rootfs_path "usr/bin/dropbearkey"
+fi
 require_rootfs_path "etc/init.d/S50dropbear"
 require_rootfs_path "etc/init.d/S40network"
 require_rootfs_path "etc/network/interfaces"
@@ -152,6 +176,12 @@ echo "  SHA256: ${ROOTFS_SHA256}"
 PROJECT_ROOT="$(cd "${BR2_EXTERNAL_DCENTOS_PATH}/.." && pwd)"
 REPO_ROOT="$(cd "${PROJECT_ROOT}/../.." && pwd)"
 . "${PROJECT_ROOT}/scripts/lib/sysupgrade_package_common.sh"
+
+if [ "$BOARD_NAME" = am3-s21 ]; then
+    python3 "${PROJECT_ROOT}/scripts/lib/s21_mtd_window_receipt.py" \
+        "$TARGET_DIR" --verify-uimage "$ROOTFS_UIMAGE"
+    echo "S21 rootfs helper: exact bytes and receipt read back from uImage"
+fi
 
 if [ "$PACKAGE_STORAGE_AUTHORIZED" = "1" ]; then
     . "${PROJECT_ROOT}/scripts/lib/am3_geometry.sh"
@@ -237,6 +267,12 @@ mkdir -p "$SUP_DIR"
 
 cp "${BINARIES_DIR}/kernel" "$SUP_DIR/kernel"
 cp "$ROOTFS_UIMAGE" "$SUP_DIR/root"
+if [ "$BOARD_NAME" = am3-s21pro ]; then
+    python3 "${BR2_EXTERNAL_DCENTOS_PATH}/board/amlogic/am3-s21pro/verify-early-init.py" "$SUP_DIR/root"
+elif [ "$BOARD_NAME" = am3-t21 ]; then
+    python3 "${BR2_EXTERNAL_DCENTOS_PATH}/board/amlogic/am3-t21/verify-management-root.py" \
+        "$TARGET_DIR" "$SUP_DIR/root"
+fi
 
 cat > "$SUP_DIR/METADATA" << EOF
 DCENT_OS
@@ -299,7 +335,7 @@ EOF
 DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-release}"
 if [ "$PACKAGE_INSTALL_AUTHORIZED" = "1" ]; then
     DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir>"
-    DCENT_TOOLBOX_INSTALL_MODE=host_driven_rootfs_window_lab
+    DCENT_TOOLBOX_INSTALL_MODE="${PACKAGE_INSTALL_MODE}"
     DCENT_PACKAGE_INSTALLABLE=true
 else
     DCENT_TOOLBOX_INSTALL_COMMAND=""
@@ -315,7 +351,11 @@ else
     DCENT_TOOLBOX_UPDATE_COMMAND=""
 fi
 DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=false
-DCENT_TARGET_SIDE_SYSUPGRADE=false
+if [ "$PACKAGE_INSTALL_AUTHORIZED" = "1" ] && grep -qx "usr/sbin/sysupgrade" "$ROOTFS_LIST"; then
+    DCENT_TARGET_SIDE_SYSUPGRADE=true
+else
+    DCENT_TARGET_SIDE_SYSUPGRADE=false
+fi
 dcent_stage_release_key
 dcent_write_sysupgrade_manifest
 dcent_sign_sysupgrade_manifest
@@ -360,6 +400,12 @@ if [ "$PACKAGE_STORAGE_AUTHORIZED" = "1" ]; then
   mtd=${DCENT_AM3_ROOTFS_MTD}
   rootfs_offset=${DCENT_AM3_ROOTFS_OFFSET_HEX}
   rootfs_window=${DCENT_AM3_ROOTFS_WINDOW_HEX}
+EOF
+elif [ "$PACKAGE_INSTALL_MODE" = "host_driven_7mtd_nvdata_ubifs" ]; then
+    cat >> "${BINARIES_DIR}/BUILD_INFO.txt" << EOF
+  storage_topology=7mtd_nvdata_ubifs
+  mtd=mtd6 (nvdata, UBI0 volume ubi0:nvdada_log; mtd5=config untouched)
+  Do not use the 6-MTD mtd5+0x05100000 rootfs-window writer on this target.
 EOF
 else
     cat >> "${BINARIES_DIR}/BUILD_INFO.txt" << EOF

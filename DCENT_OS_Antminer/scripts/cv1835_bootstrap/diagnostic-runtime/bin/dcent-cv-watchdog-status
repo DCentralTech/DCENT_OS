@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Read sysfs only. Never open /dev/watchdog: opening it can arm hardware.
+# An optional sysfs root permits inspecting a mounted snapshot or test fixture.
+sysfs_root=${1:-/sys}
+printf '%s\n' 'dcent-cv-watchdog-status: begin'
+printf '%s\n' 'scope=read-only sysfs; watchdog character device not opened'
+found=0
+for class in watchdog misc; do
+    for node in "$sysfs_root/class/$class"/watchdog*; do
+        [ -d "$node" ] || continue
+        found=1
+        printf '\n[class/%s/%s]\n' "$class" "${node##*/}"
+        for field in dev identity state status bootstatus timeout timeleft nowayout; do
+            [ -r "$node/$field" ] || continue
+            printf '%s=' "$field"
+            cat "$node/$field" || printf '%s\n' 'unavailable'
+            printf '\n'
+        done
+        if [ -r "$node/device/uevent" ]; then
+            printf '%s\n' 'device_uevent:'
+            cat "$node/device/uevent" || :
+        fi
+    done
+done
+[ "$found" = 1 ] || printf '%s\n' 'watchdog_class_nodes=unavailable'
+for module in cv183x_wdt dw_wdt; do
+    parameter="$sysfs_root/module/$module/parameters/nowayout"
+    [ -r "$parameter" ] || continue
+    printf '\n[module/%s/parameters/nowayout]\n' "$module"
+    cat "$parameter" || printf '%s\n' 'unavailable'
+    printf '\n'
+done
+printf '%s\n' 'interpretation=reported attributes do not prove an armed owner, successful reset, or hardware disarm'
+printf '%s\n' 'dcent-cv-watchdog-status: complete'

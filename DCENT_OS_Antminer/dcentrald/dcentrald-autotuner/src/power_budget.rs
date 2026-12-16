@@ -227,6 +227,142 @@ impl PowerAuthorityKind {
     }
 }
 
+/// Conservative default continuous PSU output derating margin (90% of rated
+/// continuous DC output, WP-38 ADR-5 precedence).
+pub const DEFAULT_PSU_CONTINUOUS_MARGIN: f64 = 0.90;
+
+/// Conservative default AC-to-DC efficiency used when converting an AC circuit
+/// cap into the DC board-side allocation basis without a model-specific PSU
+/// curve. Lower efficiency yields a strictly tighter (safer) DC budget.
+pub const DEFAULT_CONSERVATIVE_AC_TO_DC_EFFICIENCY: f64 = 0.85;
+
+/// Unit-level PSU and circuit power ceiling inputs (WP-38).
+///
+/// Keeps continuous DC PSU output rating, AC circuit capacity, configured
+/// `total_power_limit_w`, and board-side `ABSOLUTE_MAX_WATTS` explicitly typed
+/// in their native units so AC watts and DC board watts are never conflated.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PsuBudgetCeiling {
+    /// Identified PSU model label (informational), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psu_model: Option<String>,
+    /// Continuous DC output power rating in watts from the PSU catalog.
+    /// `None` or `Some(0)` means the PSU rating is unknown (never guessed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psu_continuous_dc_rating_w: Option<u32>,
+    /// Approved continuous rating margin in `(0.0, 1.0]`. Defaults to 0.90.
+    #[serde(default = "default_psu_margin")]
+    pub psu_margin_fraction: f64,
+    /// Optional AC-side circuit capacity cap in watts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac_circuit_limit_w: Option<u32>,
+    /// Conservative AC-to-DC conversion factor in `(0.5, 1.0]` used to project
+    /// an AC circuit cap into DC allocation watts.
+    #[serde(default = "default_ac_to_dc_efficiency")]
+    pub ac_to_dc_efficiency: f64,
+    /// Optional configured unit total power limit in watts (`0` = unset).
+    #[serde(default)]
+    pub total_power_limit_w: u32,
+}
+
+fn default_psu_margin() -> f64 {
+    DEFAULT_PSU_CONTINUOUS_MARGIN
+}
+
+fn default_ac_to_dc_efficiency() -> f64 {
+    DEFAULT_CONSERVATIVE_AC_TO_DC_EFFICIENCY
+}
+
+impl Default for PsuBudgetCeiling {
+    fn default() -> Self {
+        Self {
+            psu_model: None,
+            psu_continuous_dc_rating_w: None,
+            psu_margin_fraction: DEFAULT_PSU_CONTINUOUS_MARGIN,
+            ac_circuit_limit_w: None,
+            ac_to_dc_efficiency: DEFAULT_CONSERVATIVE_AC_TO_DC_EFFICIENCY,
+            total_power_limit_w: 0,
+        }
+    }
+}
+
+impl PsuBudgetCeiling {
+    /// True when no trustworthy continuous PSU DC output rating is pinned.
+    /// Under WP-38, an unknown PSU rating prevents unqualified upward tuning
+    /// and surfaces an explicit limitation.
+    pub fn is_psu_rating_unknown(&self) -> bool {
+        self.psu_continuous_dc_rating_w.unwrap_or(0) == 0
+    }
+
+    /// PSU continuous DC rating multiplied by the approved margin, in DC watts.
+    pub fn psu_derated_dc_limit_w(&self) -> Option<u32> {
+        let rating = self.psu_continuous_dc_rating_w.filter(|&w| w > 0)?;
+        let margin = if self.psu_margin_fraction.is_finite() {
+            self.psu_margin_fraction.clamp(0.10, 1.0)
+        } else {
+            DEFAULT_PSU_CONTINUOUS_MARGIN
+        };
+        let derated = (f64::from(rating) * margin).floor() as u32;
+        (derated > 0).then_some(derated)
+    }
+
+    /// AC circuit limit conservatively converted into DC board allocation watts.
+    pub fn circuit_dc_limit_w(&self) -> Option<u32> {
+        let ac_w = self.ac_circuit_limit_w.filter(|&w| w > 0)?;
+        let eff = if self.ac_to_dc_efficiency.is_finite() {
+            self.ac_to_dc_efficiency.clamp(0.50, 1.0)
+        } else {
+            DEFAULT_CONSERVATIVE_AC_TO_DC_EFFICIENCY
+        };
+        let dc_w = (f64::from(ac_w) * eff).floor() as u32;
+        (dc_w > 0).then_some(dc_w)
+    }
+
+    /// Lowest applicable unit DC ceiling across PSU continuous rating × margin,
+    /// conservatively converted AC circuit limit, and configured total limit.
+    /// Returns `(ceiling_w, limiting_source)`.
+    pub fn effective_dc_ceiling_with_source(&self) -> (Option<u32>, Option<&'static str>) {
+        let mut best: Option<(u32, &'static str)> = None;
+        let candidates = [
+            (self.psu_derated_dc_limit_w(), "psu_continuous_ceiling"),
+            (self.circuit_dc_limit_w(), "ac_circuit_ceiling"),
+            (
+                (self.total_power_limit_w > 0).then_some(self.total_power_limit_w),
+                "total_power_limit",
+            ),
+        ];
+        for (limit, source) in candidates {
+            if let Some(w) = limit {
+                if best.is_none_or(|(curr, _)| w < curr) {
+                    best = Some((w, source));
+                }
+            }
+        }
+        match best {
+            Some((w, src)) => (Some(w), Some(src)),
+            None => (None, None),
+        }
+    }
+
+    /// Effective unit DC ceiling in watts (minimum of all active caps).
+    pub fn effective_dc_ceiling_w(&self) -> Option<u32> {
+        self.effective_dc_ceiling_with_source().0
+    }
+
+    /// Combine the unit ceiling with an optional operator/target setpoint.
+    /// Monotonicity invariant: adding or lowering any cap can never increase
+    /// the returned limit.
+    pub fn clamp_requested_target_w(&self, requested_w: Option<u32>) -> (Option<u32>, Option<&'static str>) {
+        let (ceiling, ceiling_src) = self.effective_dc_ceiling_with_source();
+        match (requested_w.filter(|&w| w > 0), ceiling) {
+            (Some(req), Some(cap)) if cap <= req => (Some(cap), ceiling_src),
+            (Some(req), _) => (Some(req), Some("operator_target")),
+            (None, Some(cap)) => (Some(cap), ceiling_src),
+            (None, None) => (None, None),
+        }
+    }
+}
+
 /// Normalized power sample selected from the best available source.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PowerAuthoritySample {
@@ -505,8 +641,8 @@ impl PowerModel {
     /// The returned tuple is `(j_per_th, is_measured, source)` from the most
     /// efficient harvested operating point of the matching model:
     ///   - `j_per_th` — best-efficiency J/TH from the harvest
-    ///   - `is_measured` — `true` only if that point is `Measured` (real
-    ///     hardware), `false` if `Inferred` (vendor/reconstructed)
+    ///   - `is_measured` — true only for a measured power point. Vendor
+    ///     observations, nameplates and reconstructed watts return false.
     ///   - `source` — the citation string for that point
     pub fn harvested_efficiency_anchor(
         &self,
@@ -1491,14 +1627,14 @@ mod tests {
 
     #[test]
     fn harvested_efficiency_anchor_returns_measured_for_s9() {
-        // BM1387/S9 has a measured live anchor; the air-cooled anchor must be
-        // measured and land at the BM1387 sweet-spot J/TH (~91 W/TH at the
-        // 450 MHz step).
+        // WP-38 honesty: BM1387/S9 has no metered wall-watt capture yet, so the
+        // air-cooled anchor lands at the BM1387 sweet-spot J/TH (~91 W/TH at the
+        // 450 MHz step) while honestly reporting measured=false.
         let m = PowerModel::new_for_chip(0x1387);
         let (j, measured, src) = m
             .harvested_efficiency_anchor(Cooling::Air)
             .expect("S9 has a harvested air anchor");
-        assert!(measured, "S9 anchor should be Measured");
+        assert!(!measured, "S9 anchor must not claim Measured without metered watts (WP-38)");
         assert!(!src.is_empty());
         assert!(
             (85.0..=100.0).contains(&j),
@@ -2323,6 +2459,52 @@ mod tests {
         assert!(
             boosts.is_empty(),
             "No chips have headroom — should return empty"
+        );
+    }
+
+    #[test]
+    fn wp38_psu_budget_ceiling_monotonicity_and_unit_conversion() {
+        let unknown = PsuBudgetCeiling::default();
+        assert!(unknown.is_psu_rating_unknown());
+        assert_eq!(unknown.effective_dc_ceiling_w(), None);
+
+        // Identified small PSU (e.g. 1200 W DC rating @ 0.90 margin => 1080 W DC)
+        // overrides looser circuit (1800 W AC * 0.88 = 1584 W DC) and total limit (0 = unset).
+        let small_psu = PsuBudgetCeiling {
+            psu_model: Some("APW11Go".into()),
+            psu_continuous_dc_rating_w: Some(1200),
+            psu_margin_fraction: 0.90,
+            ac_circuit_limit_w: Some(1800),
+            ac_to_dc_efficiency: 0.88,
+            total_power_limit_w: 0,
+        };
+        assert!(!small_psu.is_psu_rating_unknown());
+        assert_eq!(
+            small_psu.effective_dc_ceiling_with_source(),
+            (Some(1080), Some("psu_continuous_ceiling"))
+        );
+        // Tighter requested target wins; looser requested target is clamped to PSU ceiling.
+        assert_eq!(
+            small_psu.clamp_requested_target_w(Some(1500)),
+            (Some(1080), Some("psu_continuous_ceiling"))
+        );
+        assert_eq!(
+            small_psu.clamp_requested_target_w(Some(900)),
+            (Some(900), Some("operator_target"))
+        );
+
+        // Tighter AC circuit limit converts conservatively into DC watts and lowers the ceiling.
+        let tight_circuit = PsuBudgetCeiling {
+            ac_circuit_limit_w: Some(1000),
+            ..small_psu.clone()
+        };
+        assert_eq!(
+            tight_circuit.effective_dc_ceiling_with_source(),
+            (Some(880), Some("ac_circuit_ceiling"))
+        );
+        assert!(
+            tight_circuit.effective_dc_ceiling_w().unwrap()
+                <= small_psu.effective_dc_ceiling_w().unwrap()
         );
     }
 }

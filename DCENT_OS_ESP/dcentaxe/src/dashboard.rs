@@ -284,6 +284,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 <html lang=en><head><meta charset=UTF-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name=application-name content="AxeOS Compatible">
 <title>DCENT_axe | AxeOS-compatible</title>
+<link rel=icon href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='3 2 27 27' fill='%23FAA500' style='background:%23070710'%3E%3Cpath d='M6 14l2-2 9 9-2 2zM14 21l2 2 7-12-2-2z'/%3E%3Ccircle cx='22' cy='10' r='7'/%3E%3Ccircle cx='15' cy='22' r='5'/%3E%3Ccircle cx='7' cy='13' r='3.5'/%3E%3C/svg%3E">
 <!-- Modular dashboard CSS is loaded AFTER the inline <style> below
      (see closing </style> tag) so that componentized Phase 2.A-3.2 rules
      (chip-grid, chip-tile, mining-core, block-tile)
@@ -385,12 +386,12 @@ body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;b
 
 /* Collapsed sidebar */
 body.col .sb{width:var(--sidebar-c)}
-body.col .sb-lockup .sb-prompt,body.col .sb-lockup .sb-word,body.col .sb-tag,body.col .sb-nav .nl,body.col .sb-foot,body.col .sb-hr span,body.col .sb-creature{display:none}
+body.col .sb-lockup .sb-prompt,body.col .sb-lockup .sb-word,body.col .sb-tag,body.col .sb-foot,body.col .sb-hr span,body.col .sb-creature{display:none}
 body.col .sb-lockup{padding:6px;justify-content:center;margin-bottom:0}
 body.col .sb-mark{width:28px;height:28px}
 body.col .sb-head{padding:12px 6px;text-align:center}
 body.col .sb-nav a{justify-content:center;padding:10px 0;gap:0}
-body.col .sb-nav a .nl{display:none}
+body.col .sb-nav .nl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 body.col .main{margin-left:var(--sidebar-c)}
 
 /* ── Main Area ── */
@@ -400,6 +401,7 @@ body.col .main{margin-left:var(--sidebar-c)}
 .topbar-right{display:flex;align-items:center;gap:8px}
 .tb-btn{background:none;border:1px solid var(--border);color:var(--dim);padding:5px 12px;border-radius:var(--radius-sm);font-size:11px;cursor:pointer;font-family:var(--font);transition:all .15s}
 .tb-btn:hover{color:var(--text);border-color:var(--muted);background:rgba(255,255,255,0.03)}
+.tb-btn:disabled{opacity:.55;cursor:default}
 .tb-btn.danger{color:var(--red);border-color:rgba(248,113,113,0.2)}
 .tb-btn.danger:hover{background:rgba(248,113,113,0.08);border-color:var(--red)}
 .tb-btn.tb-pause{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:1px}
@@ -411,12 +413,10 @@ body.col .main{margin-left:var(--sidebar-c)}
 .tb-bell-dot{position:absolute;top:3px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--red);box-shadow:0 0 4px var(--red)}
 .tb-mining-pill{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;padding:4px 10px;border-radius:12px;background:rgba(34,197,94,0.08);color:var(--green);border:1px solid rgba(34,197,94,0.20)}
 .tb-mining-pill .tb-mining-dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 6px var(--green);animation:livePulse 1.6s var(--ease-out) infinite}
-.tb-mining-pill[data-state="enabled"],.tb-mining-pill[data-state="ready"]{background:var(--glow);color:var(--accent);border-color:rgba(250,165,0,0.28)}
-.tb-mining-pill[data-state="enabled"] .tb-mining-dot,.tb-mining-pill[data-state="ready"] .tb-mining-dot{background:var(--accent);box-shadow:0 0 6px var(--accent)}
-.tb-mining-pill[data-state="paused"],.tb-mining-pill[data-state="standby"]{background:rgba(248,113,113,0.08);color:var(--red);border-color:rgba(248,113,113,0.22)}
-.tb-mining-pill[data-state="paused"] .tb-mining-dot,.tb-mining-pill[data-state="standby"] .tb-mining-dot{background:var(--red);box-shadow:0 0 4px var(--red);animation:none}
-.tb-mining-pill[data-state="pending"]{background:rgba(255,255,255,0.04);color:var(--dim);border-color:var(--border)}
-.tb-mining-pill[data-state="pending"] .tb-mining-dot{background:var(--dim);box-shadow:none;animation:none}
+.tb-mining-pill[data-state="ready"]{background:var(--glow);color:var(--accent);border-color:rgba(250,165,0,0.28)}
+.tb-mining-pill[data-state="ready"] .tb-mining-dot{background:var(--accent);box-shadow:0 0 6px var(--accent)}
+.tb-mining-pill[data-state="pending"],.tb-mining-pill[data-state="standby"]{background:rgba(255,255,255,0.04);color:var(--dim);border-color:var(--border)}
+.tb-mining-pill[data-state="pending"] .tb-mining-dot,.tb-mining-pill[data-state="standby"] .tb-mining-dot{background:var(--dim);box-shadow:none;animation:none}
 .tb-alert-panel{position:absolute;top:54px;right:20px;width:300px;max-width:calc(100vw - 40px);background:var(--s-overlay);border:1px solid var(--border-hi);border-radius:var(--radius);box-shadow:var(--shadow-float);z-index:200;font-family:var(--font);animation:fadeIn var(--dur-base) var(--ease-out)}
 .tb-alert-head{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border);font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:var(--text)}
 .tb-alert-close{background:none;border:none;color:var(--dim);font-size:18px;line-height:1;cursor:pointer;padding:0 4px;border-radius:var(--radius-sm)}
@@ -428,6 +428,7 @@ body.col .main{margin-left:var(--sidebar-c)}
 .tb-alert-row .tb-alert-when{font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:0.5px}
 .hamburger{display:none;background:none;border:none;color:var(--text);font-size:20px;cursor:pointer;padding:4px}
 .status-pills{display:flex;gap:8px;flex-wrap:wrap}
+.status-pills .pill{white-space:nowrap}
 .pill{font-size:10px;padding:3px 10px;border-radius:12px;background:rgba(255,255,255,0.04);color:var(--dim);border:1px solid rgba(255,255,255,0.03)}
 
 /* ── Content ── */
@@ -436,6 +437,9 @@ body.col .main{margin-left:var(--sidebar-c)}
 .page.ac{display:block}
 .page-title{font-size:22px;font-weight:700;margin:0 0 20px;letter-spacing:-0.3px}
 .page-title::before{content:'> ';color:var(--accent);font-family:var(--mono);font-weight:400}
+.dashboard-heading{margin-bottom:16px}
+.dashboard-heading .page-title{margin:0}
+.dashboard-model{margin:5px 0 0;color:var(--dim);font-size:13px;overflow-wrap:anywhere}
 .vh{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 
 /* ── Cards ── */
@@ -496,7 +500,6 @@ body.col .main{margin-left:var(--sidebar-c)}
 /* ── Gauges ── */
 .gauge{height:6px;background:rgba(255,255,255,0.05);border-radius:3px;overflow:hidden;margin:6px 0 2px}
 .gauge-fill{height:100%;border-radius:3px;transition:width .55s cubic-bezier(.22,1,.36,1);position:relative}
-.fill-green{background:linear-gradient(90deg,var(--green),#10b981)}.fill-orange{background:linear-gradient(90deg,var(--accent),#fb923c)}.fill-red{background:linear-gradient(90deg,var(--red),#ef4444)}.fill-cyan{background:linear-gradient(90deg,var(--cyan),#06b6d4)}
 .gauge-row{display:flex;align-items:center;gap:10px;margin:6px 0}
 .gauge-label{font-size:10px;color:var(--dim);min-width:50px}
 .gauge-val{font-family:var(--mono);font-size:12px;min-width:60px;text-align:right}
@@ -668,17 +671,31 @@ a,.text-accent{color:var(--accent)}
 .mobile-tabs svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.8}
 .sb{transform:translateX(-100%);transition:transform .25s;width:260px}
 .sb.open{transform:translateX(0)}
+body.col .sb{width:260px}
+body.col .sb-nav a{justify-content:flex-start;padding:10px 16px;gap:11px}
+body.col .sb-nav .nl{position:static;width:auto;height:auto;overflow:visible;clip-path:none}
+body.col .sb-foot{display:block}
 .sb-scrim{position:fixed;inset:0;background:var(--s-void);opacity:.6;z-index:50}
 .main{margin-left:0!important}
 .hamburger{display:block}
-.topbar .crumbs,.status-pills,.tb-icon+.tb-icon,.tb-icon+.tb-icon+.tb-btn{display:none}
+.topbar{padding:0 12px;gap:8px}
+.topbar-left{gap:0}
+.topbar .crumbs,.status-pills .pill,.tb-icon+.tb-icon,.tb-icon+.tb-icon+.tb-btn{display:none}
 .topbar-right{min-width:0;overflow-x:auto}
 .grid4,.grid3{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}
 .offline-banner{left:0}
 .content{padding:14px 14px calc(72px + env(safe-area-inset-bottom))!important;overflow-x:clip}
 [data-tip]:hover::after{display:none}
 }
-@media(max-width:480px){#p0.ac{display:flex;flex-direction:column}.mstrip{order:-2}.grid4{order:-1}.stat-label{font-size:12px}}
+@media(max-width:480px){
+#p0.ac{display:flex;flex-direction:column}
+#p0>.dashboard-heading{order:-3}
+.mstrip{order:-2}
+.grid4{order:-1}
+.stat-label{font-size:12px}
+#psg{display:contents}
+#pss{order:-1}
+}
 
 /* ── Design handoff layer (2026-04-24) — block-card + new modal ── */
 .block-card{background:var(--s-raised);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;width:260px;flex-shrink:0;cursor:pointer;transition:all var(--dur-base) var(--ease-out);display:flex;flex-direction:column;gap:8px;text-align:left;outline:none;font:inherit;color:inherit}
@@ -736,6 +753,11 @@ a,.text-accent{color:var(--accent)}
 .crumb-sep{color:var(--dim)}
 .crumb-cur{color:var(--text);font-weight:600}
 body.col .crumbs .crumb-root,body.col .crumbs .crumb-sep{display:none}
+@media(min-width:769px) and (max-width:1000px){
+.topbar{padding:0 12px;gap:8px}
+.topbar .crumb-root,.topbar .crumb-sep,#tbIp{display:none}
+.topbar .crumbs{margin-right:0}
+}
 
 /* ── Full handoff logo (320×120 scaled to sidebar 180px) ── */
 /* legacy logo classes — superseded by .sb-lockup */
@@ -809,7 +831,7 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
   <div class="sb-tag"><span class="br">[</span>&nbsp;BITCOIN&nbsp;MINING&nbsp;FIRMWARE&nbsp;<span class="br">]</span></div>
   <div class="sb-hr"><span class="sb-dot" id="dot"></span><span id="sbHR">-- GH/s</span></div>
  </div>
- <nav class="sb-nav" id="nav">
+ <nav class="sb-nav" id="nav" aria-label="Primary">
   <a onclick="go(0)" class="ac" id="n0" tabindex=0 role=button aria-current=page><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span class="nl">Dashboard</span></a>
   <a onclick="go(1)" id="n1" tabindex=0 role=button><svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1"/><circle cx="6" cy="18" r="1"/></svg><span class="nl">Pool</span></a>
   <a onclick="go(2)" id="n2" tabindex=0 role=button><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="nl">Logs</span></a>
@@ -832,18 +854,16 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
 <div class="main" id="mainArea">
  <div class="topbar">
   <div class="topbar-left">
-   <button class="hamburger" onclick="toggleSB()" aria-label="Open navigation">&#9776;</button>
+   <button class="hamburger" id="sbToggle" onclick="toggleSB()" aria-label="Navigation" aria-controls="sidebar" aria-expanded="false">&#9776;</button>
    <div class="crumbs"><span class="crumb-root">DCENT_axe</span><span class="crumb-sep">/</span><span class="crumb-cur" id="crumbPage">Dashboard</span></div>
    <div class="status-pills">
-    <span class="pill pill-muted" id="tbMining" style="display:flex;align-items:center;gap:4px"><span class="sb-dot" id="tbMiningDot"></span>CONNECTING</span>
-    <span class="pill" id="tbPool">Pool: --</span>
-    <span class="pill" id="tbIp">IP: --</span>
-    <span class="pill" id="tbWifi">WiFi: --</span>
+    <span class="tb-mining-pill" id="tbMiningPill" data-state="pending" role="status" aria-label="Mining state"><span class="tb-mining-dot" aria-hidden="true"></span><span id="tbMiningLabel">PENDING</span></span>
+    <span class="pill" id="tbPool">Pool: Pending</span>
+    <span class="pill" id="tbIp">Network: --</span>
    </div>
   </div>
   <div class="topbar-right">
-   <span class="tb-mining-pill" id="tbMiningPill" data-state="pending"><span class="tb-mining-dot"></span>PENDING</span>
-   <button class="tb-btn tb-pause" id="tbPauseBtn" onclick="toggleMiningPause()" title="Pause / resume mining" aria-label="Pause mining">
+   <button class="tb-btn tb-pause" id="tbPauseBtn" onclick="toggleMiningPause()" title="Pause / resume mining" aria-label="Pause mining" disabled>
     <svg class="tb-pause-icon" viewBox="0 0 16 16" width="12" height="12"><rect x="3" y="2" width="3.5" height="12" rx="1"/><rect x="9.5" y="2" width="3.5" height="12" rx="1"/></svg>
     <span id="tbPauseLabel">PAUSE</span>
    </button>
@@ -851,10 +871,10 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
     <span class="tb-bell-dot" id="tbBellDot" hidden></span>
    </button>
-   <button class="tb-btn tb-icon" onclick="go(5)" title="Settings &amp; account" aria-label="Account">
+   <button class="tb-btn tb-icon" onclick="go(5)" title="Settings" aria-label="Settings">
     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
    </button>
-   <button class="tb-btn" onclick="toggleCol()" title="Collapse sidebar" aria-label="Collapse sidebar">&#9664;</button>
+   <button class="tb-btn" id="sbCollapse" onclick="toggleCol()" title="Collapse sidebar" aria-label="Collapse sidebar" aria-controls="sidebar" aria-expanded="true">&#9664;</button>
    <button class="tb-btn danger" onclick="doReboot()" title="Reboot (Shift+R)">Reboot</button>
   </div>
  </div>
@@ -864,6 +884,7 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
   <div class="tb-alert-body" id="tbAlertBody"><div class="tb-alert-empty">No new alerts.</div></div>
  </div>
  <div id="alertBox" class="alert"></div>
+ <div id="ds4432uBanner" class="alert" style="display:none"><strong>DS4432U electrical risk · Experimental</strong><p id="dsRiskText"></p><code id="dsScope"></code><button type="button" id="dsDecision">Review mining consent</button></div>
  <div id="safeModeBanner" class="alert" style="display:none;align-items:center;justify-content:space-between;gap:12px">
   <div><b>Safe Mode active.</b> <span id="safeModeDetail">Mining is disabled until you clear the task-watchdog counter.</span></div>
   <button class="btn btn-danger btn-sm" onclick="clearSafeMode()">Clear &amp; Reboot</button>
@@ -883,7 +904,10 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
  <main class="content">
 <!-- ════════════════════ PAGE 0: DASHBOARD ════════════════════ -->
 <div class="page ac" id="p0">
- <h1 class=vh>Dashboard</h1>
+ <header class="dashboard-heading">
+  <h1 class="page-title">Dashboard</h1>
+  <p class="dashboard-model" id="dashboardModel" hidden></p>
+ </header>
  <!-- MERGED HERO (loop 13, 2026-04-28). Mining Core sphere is THE hero;
       the legacy `<div class="hero">` was deleted because it duplicated
       the hashrate readout that core.js renders inside the sphere card.
@@ -892,7 +916,7 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
   <!-- mining-core mount moved up here. The "10M AVERAGE" caption sits inside
        the wrapping div so the mining-core sphere fills the rest. -->
   <div class="hero-core-wrap" style="flex:1 1 480px;min-width:0;display:flex;flex-direction:column;gap:6px">
-   <div class="hero-core-caption">Hashrate &middot; <span class="hero-core-caption-strong">10m Average</span></div>
+   <div class="hero-core-caption">Hashrate &middot; <span class="hero-core-caption-strong" id="heroHashWindow">10m Average</span></div>
    <div data-component="mining-core" class="core glass glow" style="flex:1 1 auto;min-width:0"></div>
   </div>
   <button type="button" class="block-card" id="blockCardHero" onclick="openBlockModal()" aria-label="Open block details" style="flex:0 1 320px;min-width:260px">
@@ -948,7 +972,7 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
   </div>
   <div class="stat" data-accent="cyan">
    <div class="stat-icon" style="background:rgba(34,211,238,0.1);color:var(--cyan)"><svg viewBox="0 0 24 24"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg></div>
-   <div class="stat-label" data-tip="ASIC die temperature. Firmware throttles above 90\u00B0C and cuts power above 105\u00B0C." tabindex=0>Temperature</div><div class="stat-val" id="tempQuick">--</div><div class="stat-sub" id="tempQuickLabel">--</div>
+   <div class="stat-label" data-tip="ASIC die temperature or ambient proxy, as reported by the board." tabindex=0>Temperature</div><div class="stat-val" id="tempQuick">--</div><div class="stat-sub" id="tempQuickLabel">--</div>
   </div>
   <div class="stat" data-accent="orange">
    <div class="stat-icon" style="background:rgba(247,147,26,0.1);color:var(--accent)"><svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></div>
@@ -967,8 +991,8 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
   <div class="chart-wrap"><canvas id="perfChart" role=img aria-labelledby=chartWin></canvas></div>
  </div>
 
- <div class="grid2">
-  <div class="card">
+ <div class="grid2" id=psg>
+  <div class="card" id=pss>
    <div class="card-title">Pool Shares</div>
    <div class="share-bar"><div class="acc" id="accBar" style="width:0"></div><div class="rej" id="rejBar" style="width:0"></div></div>
    <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim);margin-top:6px">
@@ -976,11 +1000,13 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
     <span><span style="color:var(--red)" id="rejN">0</span> pool rejected</span>
     <span class="status-badge" id="accBadge">--</span>
    </div>
+   <div id=rejTop></div>
    <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:11px">
     <span>Session Best: <span style="font-family:var(--mono);color:var(--accent)" id="sessionBestDiff">--</span></span>
     <span style="color:var(--dim)">Rate: <span style="font-family:var(--mono);color:var(--text)" id="sharesPerHr2">--</span>/hr</span>
    </div>
    <div class="share-dots" id="shareDots" data-tip="Recent pool responses — green=accepted, red=rejected" tabindex=0></div>
+   <div class="btn-row"><button class="btn btn-ghost btn-sm" type="button" onclick="openPageSection(1,'poolShareStatus')">View Pool Shares</button></div>
   </div>
   <div class="card">
    <div class="card-head"><div class="card-title">Power &amp; Thermals</div><span class="card-right-meta" id="pwrSummary">-- V · -- A</span></div>
@@ -991,6 +1017,10 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
     <div class="gauge-row"><div class="gauge-head"><span class="gauge-label" data-tip="ASIC die temperature" tabindex=0>ASIC</span><span class="gauge-val"><span id="pw6Asic">--</span><span class="gauge-unit">°C</span></span></div><div class="gauge-track"><div class="gauge-fill g-fill-cyan" id="pw6AsicBar"></div></div></div>
     <div class="gauge-row"><div class="gauge-head"><span class="gauge-label" data-tip="Voltage regulator temperature" tabindex=0>VR</span><span class="gauge-val"><span id="pw6Vreg">--</span><span class="gauge-unit">°C</span></span></div><div class="gauge-track"><div class="gauge-fill g-fill-cyan" id="pw6VregBar"></div></div></div>
     <div class="gauge-row"><div class="gauge-head"><span class="gauge-label" data-tip="Fan duty cycle (RPM in hover)" tabindex=0>Fan</span><span class="gauge-val"><span id="pw6Fan">--</span><span class="gauge-unit">%</span> <span id="pw6FanRpm" style="color:var(--dim);font-size:10px"></span></span></div><div class="gauge-track"><div class="gauge-fill g-fill-orange" id="pw6FanBar"></div></div></div>
+   </div>
+   <div class="btn-row">
+    <button class="btn btn-ghost btn-sm" type="button" onclick="openPageSection(5,'miningProfile')">Mining Settings</button>
+    <button class="btn btn-ghost btn-sm" type="button" onclick="openPageSection(5,'fanControls')">Fan Control</button>
    </div>
   </div>
  </div>
@@ -1181,7 +1211,7 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
   </div>
  </details>
  <div class="card" style="margin-top:12px">
-  <div class="card-title">Pool Status</div>
+  <h2 class="card-title" id="poolShareStatus" tabindex="-1">Pool Shares</h2>
   <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="sb-dot" id="poolConnDot"></span><span id="poolConnStatus">--</span><span class="pill" id="poolProtoPill" style="display:none;font-size:9px;padding:2px 8px">SV2</span><span style="color:var(--dim);font-size:10px;margin-left:auto" id="poolConnDur">--</span></div>
   <div>
    <div class="kv-row"><span class="kv-key">URL</span><span class="kv-val" id="poolUrl">--</span></div>
@@ -1229,7 +1259,7 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
 <div class="page" id="p5">
  <h1 class="page-title">Settings</h1>
  <div class="card">
-  <div class="card-title">Mining Profile</div>
+  <h2 class="card-title" id="miningProfile" tabindex="-1">Mining Profile</h2>
   <div class="field"><label>Preset</label><select id="presetSel" onchange="presetChanged()"><option>Loading...</option></select></div>
   <div style="font-size:10px;color:var(--dim)" id="presetInfo"></div>
   <div class="btn-row"><button class="btn btn-primary btn-sm" onclick="applyPreset()">Apply Preset</button></div>
@@ -1243,8 +1273,9 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
   </details>
  </div>
  <div class="card">
-  <div class="card-title" data-tip="cut hash before noise: hash power is cut before fan noise is raised. Loud airflow is reserved for measured thermal need." tabindex=0>Fan Control</div>
+  <h2 class="card-title" id="fanControls" data-tip="cut hash before noise: hash power is cut before fan noise is raised. Loud airflow is reserved for measured thermal need." tabindex=0>Fan Control</h2>
   <div class="field"><label>Mode</label><select id="fanMode" onchange="fanModeChanged()"><option value="manual">Manual</option><option value="auto">Auto (Target Temp)</option></select></div>
+  <div class="field"><label>Populated Fan Headers (dual-fan boards)</label><select id="fansPopulated" onchange="setFansPopulated()"><option value="both">Both (FAN1 + FAN2)</option><option value="fan1_only">FAN1 only (single fan)</option><option value="fan2_only">FAN2 only</option></select></div>
   <!-- UXFLOW-SAFETY-1: derived PWM ZONE label next to the slider value. axe keeps its
        OWN floor (min=20) — do NOT import OS's 10-30 home clamp; only the zone VOCABULARY
        (Home cap ≤30 / Loud override ≤60 / Thermal override >60) and a11y aria-valuetext
@@ -1534,8 +1565,8 @@ svg text[font-size="8"],svg text[font-size="9"]{font-size:10px}
 
 
  </main>
- <nav class="mobile-tabs" aria-label="Primary">
-  <button onclick="go(0)" class="ac" id="mn0" aria-current=page><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Dash</button>
+ <nav class="mobile-tabs" aria-label="Quick navigation">
+  <button onclick="go(0)" class="ac" id="mn0" aria-current=page aria-label="Dashboard"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Dash</button>
   <button onclick="go(1)" id="mn1"><svg viewBox="0 0 24 24"><path d="M2 3h20v6H2zM2 15h20v6H2z"/></svg>Pool</button>
   <button onclick="go(2)" id="mn2"><svg viewBox="0 0 24 24"><path d="M4 5l6 6-6 6M12 19h8"/></svg>Logs</button>
   <button onclick="go(4)" id="mn4"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3"/></svg>System</button>
@@ -1736,16 +1767,35 @@ function drawSpk(id,data,color){var el=E(id);if(!el||data.length<3)return;var w=
 
 /* ── Navigation ── */
 var PAGE_NAMES=['Dashboard','Pool','Logs','Network','System','Settings','Swarm'];
-function go(n){n=+n;if(!(n>=0&&n<PAGE_NAMES.length)||n===_curPage)return;var o=E('n'+_curPage);if(o){o.classList.remove('ac');o.removeAttribute('aria-current')}E('p'+_curPage).classList.remove('ac');_curPage=n;var t=E('n'+n);if(t){t.classList.add('ac');t.setAttribute('aria-current','page')}E('p'+n).classList.add('ac');var cp=E('crumbPage');if(cp)cp.textContent=PAGE_NAMES[n]||'';if(n===0&&HRH.length>1)drawChart();closeSBMobile();
+function go(n){n=+n;if(!Number.isInteger(n)||n<0||n>=PAGE_NAMES.length)return;if(n===_curPage){closeSBMobile();return}var o=E('n'+_curPage);if(o){o.classList.remove('ac');o.removeAttribute('aria-current')}E('p'+_curPage).classList.remove('ac');_curPage=n;var t=E('n'+n);if(t){t.classList.add('ac');t.setAttribute('aria-current','page')}E('p'+n).classList.add('ac');var cp=E('crumbPage');if(cp)cp.textContent=PAGE_NAMES[n]||'';if(n===0&&HRH.length>1)drawChart();closeSBMobile();
  /* Sync mobile nav */
  document.querySelectorAll('.mobile-tabs button').forEach(function(b){b.classList.remove('ac');b.removeAttribute('aria-current')});
  var mb=E('mn'+n);if(mb){mb.classList.add('ac');mb.setAttribute('aria-current','page')}}
+function openPageSection(page,id){go(page);var section=E(id);section.focus({preventScroll:true});section.scrollIntoView({block:'start'})}
 /* Drawer: scrim + focus trap + focus return. */
-var _sbR=0;
-function toggleSB(){var s=E('sidebar'),o=!s.classList.contains('open');s.classList.toggle('open',o);E('sbScrim').hidden=!o;document.body.style.overflow=o?'hidden':'';if(o){_sbR=document.activeElement;E('n0').focus()}}
-function closeSBMobile(){var s=E('sidebar');if(!s.classList.contains('open'))return;s.classList.remove('open');E('sbScrim').hidden=1;document.body.style.overflow='';if(_sbR){_sbR.focus();_sbR=0}}
-function toggleCol(){document.body.classList.toggle('col');try{localStorage.setItem('sbCol',document.body.classList.contains('col')?'1':'0')}catch(e){}}
-(function(){try{if(localStorage.getItem('sbCol')==='1')document.body.classList.add('col')}catch(e){}})();
+var _sbR=0,_sbMobile=window.matchMedia('(max-width:768px)');
+function toggleSB(){var s=E('sidebar');if(s.classList.contains('open')){closeSBMobile();return}
+ _sbR=document.activeElement;s.classList.add('open');s.inert=false;E('sbScrim').hidden=false;
+ E('sbToggle').setAttribute('aria-expanded','true');E('mainArea').inert=true;
+ document.body.style.overflow='hidden';
+ requestAnimationFrame(function(){if(s.classList.contains('open'))E('n'+_curPage).focus()});
+}
+function closeSBMobile(){var s=E('sidebar');if(!s.classList.contains('open'))return;
+ s.classList.remove('open');s.inert=_sbMobile.matches;E('sbScrim').hidden=true;E('sbToggle').setAttribute('aria-expanded','false');
+ E('mainArea').inert=false;document.body.style.overflow='';if(_sbR){_sbR.focus();_sbR=0}
+}
+E('sidebar').inert=_sbMobile.matches;
+_sbMobile.addEventListener('change',function(e){
+ if(!e.matches)closeSBMobile();var sidebar=E('sidebar');sidebar.inert=e.matches&&!sidebar.classList.contains('open');
+});
+function setSidebarCollapsed(collapsed){
+ document.body.classList.toggle('col',collapsed);var button=E('sbCollapse');
+ button.setAttribute('aria-expanded',String(!collapsed));
+ var label=collapsed?'Expand sidebar':'Collapse sidebar';button.title=label;button.setAttribute('aria-label',label);
+ button.textContent=collapsed?'\u25B6':'\u25C0';
+}
+function toggleCol(){var collapsed=!document.body.classList.contains('col');setSidebarCollapsed(collapsed);try{localStorage.setItem('sbCol',collapsed?'1':'0')}catch(e){}}
+(function(){try{setSidebarCollapsed(localStorage.getItem('sbCol')==='1')}catch(e){}})();
 
 /* ── Utilities ── */
 var _authToken='';
@@ -1997,6 +2047,7 @@ function saveMqtt(){var b={mqttEnabled:E('mqttEnable').checked,mqttBrokerHost:E(
  if(b.mqttEnabled&&!b.mqttBrokerHost){showToast('Broker host required','warning');return}
  post('/api/system',b,function(r){if(r&&r.ok)showToast('MQTT saved — restart to apply enable/disable');else showToast('Save failed','error')})}
 function setFan(){post('/api/system',{fanMode:'manual',autofanspeed:0,fanSpeed:parseInt(E('fanSlider').value)});_fd=0;showToast('Fan updated')}
+function setFansPopulated(){var v=E('fansPopulated')?E('fansPopulated').value:'both';post('/api/system',{fansPopulated:v},function(){showToast('Fan header layout saved — reboot to apply')})}
 // UXFLOW-SAFETY-1: derive the canonical PWM ZONE label (Home cap ≤30 / Loud override ≤60
 // / Thermal override >60) for the manual fan slider, and mirror it into aria-valuetext for
 // a11y parity (component-contract §7). Label/vocabulary only — axe keeps its own floor (20);
@@ -2125,14 +2176,23 @@ function doReboot(){showModal('Reboot?','Mining stops for ~30 seconds.',function
 /* ── Topbar mining pause/resume (loop 2026-04-29 inspiration combine) ─────
    Talks to /api/mining/{stop,start} which require an auth header. Re-uses
    the existing post() helper which already attaches authHeaders(). */
-var _miningEnabledLast=null;
+var _miningEnabledLast=null,_miningActionPending=false;
 function toggleMiningPause(){
- var enabled=_miningEnabledLast!==false;
+ if(_miningEnabledLast===null||_miningActionPending)return;
+ var enabled=_miningEnabledLast;
  var url=enabled?'/api/mining/stop':'/api/mining/start';
  var verb=enabled?'Pause':'Resume';
- fetch(url,{method:'POST',headers:authHeaders({'Content-Type':'application/json'})}).then(handleReadAuthFailure).then(function(r){
-  if(r.ok){showToast((enabled?'Paused':'Resuming')+' mining');poll()}else{showToast(verb+' failed','error')}
- }).catch(function(e){if(e.message!=='auth-required')showToast(verb+' failed','error')})
+ _miningActionPending=true;E('tbPauseBtn').disabled=true;
+ tfetch(url,{method:'POST',headers:authHeaders({'Content-Type':'application/json'})}).then(handleReadAuthFailure).then(function(r){
+  if(r.ok){showToast((enabled?'Paused':'Resuming')+' mining');return poll()}showToast(verb+' failed','error');
+ }).catch(function(e){if(e.message!=='auth-required')showToast(verb+' failed','error')}).finally(function(){
+  _miningActionPending=false;E('tbPauseBtn').disabled=_miningEnabledLast===null;
+ });
+}
+function resetTopbarMining(){
+ _miningEnabledLast=null;E('tbPauseBtn').disabled=true;
+ E('tbMiningPill').dataset.state='pending';S('tbMiningLabel','PENDING');
+ S('tbPool','Pool: Pending');E('tbPool').title='';S('tbIp','Network: --');E('tbIp').title='';
 }
 
 /* ── Notification panel (placeholder; surfaces recent reject / alert state) ── */
@@ -2146,7 +2206,7 @@ function refreshAlertPanel(){
  var rej=+d.sharesRejected||0;if(rej>0)rows.push({when:'session',msg:rej+' rejected share'+(rej>1?'s':'')+'. Open Logs for details.'});
  var stale=+d.staleNonces||0;if(stale>5)rows.push({when:'session',msg:stale+' stale nonces — pool latency or work cycle.'});
  var pc=d.poolConnected;if(pc===false||pc===0)rows.push({when:'now',msg:'Pool connection lost. Failback may be active.'});
- var hr=+d.hashRate||0;var miningOn=d.dcentaxe?d.dcentaxe.miningEnabled!==false:hr>0;if(!miningOn)rows.push({when:'now',msg:'Mining is paused. Hit RESUME to start.'});
+ var hr=+d.hashRate||0;var miningOn=d.dcentaxe?d.dcentaxe.miningEnabled!==false:hr>0;if(!miningOn&&!d.ds4432uAckRequired)rows.push({when:'now',msg:'Mining is paused. Hit RESUME to start.'});
  if(rows.length===0){body.innerHTML='<div class="tb-alert-empty">All clear.</div>';E('tbBellDot').hidden=true;return}
  body.innerHTML=rows.map(function(r){return '<div class="tb-alert-row"><span>'+r.msg+'</span><span class="tb-alert-when">'+r.when+'</span></div>'}).join('');
  E('tbBellDot').hidden=false;
@@ -2272,7 +2332,7 @@ function applyPreset(){var i=parseInt(E('presetSel').value);if(isNaN(i)||!_prese
 var RJK='stale,jobnot|abovetarget,toolow,lowdiff|duplicate|authoriz,subscribed,address,mismatch|versionmask|invalid,params,validation,nonce,ntime,username,jobid|poolrejectedshare'.split('|');
 var RJW='arrived after a new job started|below the pool difficulty target|already submitted once|worker login refused|version-rolling bits refused|pool could not parse it|pool gave no reason'.split('|');
 function rjCat(k){var n=String(k).toLowerCase().replace(/[^a-z0-9]/g,''),i,j,p;for(i=0;i<RJK.length;i++){p=RJK[i].split(',');for(j=0;j<p.length;j++)if(n.indexOf(p[j])>=0)return i}return-1}
-function renderRej(cs,rj){var e=E('rejList');if(!e)return;var na=cs==null;cs=(cs||[]).slice().sort(function(x,y){return(y.count||0)-(x.count||0)});var h='',i,c,sum=0;for(i=0;i<cs.length;i++){c=rjCat(cs[i].key);sum+=cs[i].count||0;h+='<div class="kv-row"><span class="kv-key">'+hEsc(cs[i].key)+'</span><span class="kv-val">'+(cs[i].count||0)+'</span></div>'+(c<0?'':'<span class="help-small">'+RJW[c]+'</span>')}if(h&&rj>sum)h+='<span class="help-small">'+(rj-sum)+' earlier rejects not itemised (8-reason limit)</span>';e.innerHTML=h||'<span class="help-small">'+(na?'Reject reasons unavailable.':rj>0?'The pool sent no reason for '+rj+' rejected share'+(rj===1?'':'s')+'.':'No rejected shares yet.')+'</span>'}
+function renderRej(cs,rj){var e=E('rejList');if(!e)return;var na=cs==null;cs=(cs||[]).slice().sort(function(x,y){return(y.count||0)-(x.count||0)});var h='',i,c,sum=0;for(i=0;i<cs.length;i++){c=rjCat(cs[i].key);sum+=cs[i].count||0;h+='<div class="kv-row"><span class="kv-key">'+hEsc(cs[i].key)+'</span><span class="kv-val">'+(cs[i].count||0)+'</span></div>'+(c<0?'':'<span class="help-small">'+RJW[c]+'</span>')}if(h&&rj>sum)h+='<span class="help-small">'+(rj-sum)+' earlier rejects not itemised (8-reason limit)</span>';e.innerHTML=h||'<span class="help-small">'+(na?'Reject reasons unavailable.':rj>0?'The pool sent no reason for '+rj+' rejected share'+(rj===1?'':'s')+'.':'No rejected shares yet.')+'</span>';return cs[0]}
 
 /* ── Main Update ── */
 function update(d){
@@ -2281,7 +2341,7 @@ function update(d){
  /* Remove loading state on first data */
  if(_firstUpdate){_firstUpdate=0;document.querySelectorAll('.loading').forEach(function(e){e.classList.remove('loading');e.classList.add('loaded')})}
  E('dot').className='sb-dot on';
- var hr=d.hashRate_1m||d.hashRate||0,hr5=d.hashRate_5m||hr;
+ var hr=d.hashRate_1m!=null?d.hashRate_1m:(d.hashRate||0),hr5=d.hashRate_5m!=null?d.hashRate_5m:(d.hashRate||0);
  var ac=getAccentHex();
  // Sidebar hashrate
  S('sbHR',fHR(hr));
@@ -2289,7 +2349,9 @@ function update(d){
  document.title='DCENT_axe '+(d.boardVersion||'')+' - '+fHR(hr);
  // Topbar status
  var _ssid=(d.ssid&&String(d.ssid).trim())||'--';var _ip=(d.ipv4&&String(d.ipv4).trim())||(d.hostname&&String(d.hostname).trim())||'--';
- S('tbPool','Pool: '+(d.poolConnectionInfo||'--'));S('tbIp','IP: '+_ip);S('tbWifi','WiFi: '+_ssid);
+ var poolOk=!!d.poolConnected,poolState=poolOk?'Connected':'Offline';
+ S('tbPool','Pool: '+poolState);E('tbPool').title=d.poolConnectionInfo||'';
+ S('tbIp','Network: '+_ip);E('tbIp').title=_ssid==='--'?'':_ssid;
  var dl=E('donationLive');if(dl){dl.textContent=d.donating?'DONATING':'USER POOL';dl.className='status-badge '+(d.donating?'warn':'ok')}
 
  // ── Dashboard page ──
@@ -2297,14 +2359,16 @@ function update(d){
  /* The hidden #hr span mirrors the hero (core.js), which is captioned
     "10m Average" — prefer hashRate_10m so the hidden value matches the
     visible render. hrGH (1m) is kept below for the mining-state booleans. */
- var heroHr=d.hashRate_10m||d.hashRate_1m||d.hashRate||0;
+ var heroHr=d.hashRate_10m!=null?d.hashRate_10m:hr;
+ S('heroHashWindow',d.hashRate_10m!=null?'10m Average':d.hashRate_1m!=null?'1m Average':d.hashRate!=null?'5m Average':'Pending');
  var hrStr=heroHr>=1000?(heroHr/1000).toFixed(2):heroHr>=1?heroHr.toFixed(1):(heroHr*1000).toFixed(0);
  flashEl('hr',hrStr);
  if(heroHr>=1000){S('hr',hrStr);S('hrUnit','TH/s')}
  else if(heroHr>=1){S('hr',hrStr);S('hrUnit','GH/s')}
  else{S('hr',hrStr);S('hrUnit','MH/s')}
  var bm=d.boardVersion||'';var bmEl=E('heroBoardModel');if(bmEl){bmEl.textContent=bm;bmEl.style.display=bm?'inline':'none'}
- var w=d.power||0,hrTh=hr/1e3,jth=hrTh>0&&w>0?w/hrTh:0;
+ var powerKnown=Number.isFinite(d.power)&&d.power>=0,w=powerKnown?d.power:0;
+ var hrTh=hr/1e3,jth=hrTh>0&&w>0?w/hrTh:0;
  S('heroEffVal',jth>0?jth.toFixed(1)+' J/TH':'--');
  var eb=E('effBadge');if(eb&&jth>0){if(jth<15){eb.textContent='Excellent';eb.className='eff-badge excellent'}else if(jth<25){eb.textContent='Good';eb.className='eff-badge good'}else if(jth<40){eb.textContent='Average';eb.className='eff-badge average'}else{eb.textContent='Poor';eb.className='eff-badge poor'}}else if(eb){eb.textContent=''}
  var miningEnabled=d.dcentaxe?d.dcentaxe.miningEnabled!==false:hrGH>0;
@@ -2312,14 +2376,15 @@ function update(d){
  var mining=miningEnabled&&activeHashrate;
  /* ONE rung word, four surfaces (topbar/hero/Logs pill/Health) - cannot drift */
  var _rung=mining?'Mining':miningEnabled?'Ready':'Standby',_RUNG=mining?'MINING':miningEnabled?'READY':'STANDBY';
- E('tbMiningDot').className='sb-dot'+(mining?' on':'');
- var tbm=E('tbMining');if(tbm){tbm.className='pill '+(mining?'pill-ok':miningEnabled?'pill-muted':'pill-err');tbm.innerHTML='<span class="sb-dot'+(mining?' on':'')+'" id="tbMiningDot"></span>'+_RUNG}
  var ms=E('heroMiningState');if(ms){ms.textContent=_rung;ms.className='status-badge '+(mining?'ok':miningEnabled?'warn':'err');ms.style.fontSize='10px';ms.style.padding='4px 12px'}
  var hpp=E('heroPoolPill');if(hpp){var u=(d.stratumURL||'').trim();if(u){var host=u.replace(/^[a-z]+:\/\//i,'').split(/[\/:]/)[0]||'';var parts=host.split('.');var label=parts.length>=2?(parts[parts.length-2]+' '+parts[parts.length-1]):host;hpp.textContent=label.toUpperCase();hpp.hidden=false}else{hpp.hidden=true}}
  _miningEnabledLast=miningEnabled;
  window._lastInfo=d;
- var tbp=E('tbMiningPill');if(tbp){tbp.dataset.state=_rung.toLowerCase();tbp.innerHTML='<span class="tb-mining-dot"></span>'+_RUNG}
- var tbpb=E('tbPauseBtn');if(tbpb){tbpb.dataset.mode=miningEnabled?'pause':'resume';tbpb.setAttribute('aria-label',miningEnabled?'Pause mining':'Resume mining');var pl=E('tbPauseLabel');if(pl)pl.textContent=miningEnabled?'PAUSE':'RESUME';var ic=tbpb.querySelector('.tb-pause-icon');if(ic){ic.innerHTML=miningEnabled?'<rect x="3" y="2" width="3.5" height="12" rx="1"/><rect x="9.5" y="2" width="3.5" height="12" rx="1"/>':'<polygon points="3,2 13.5,8 3,14"/>'}}
+ var tbp=E('tbMiningPill'),tbl=E('tbMiningLabel');
+ tbp.dataset.state=_rung.toLowerCase();if(tbl.textContent!==_RUNG)tbl.textContent=_RUNG;
+ var tbpb=E('tbPauseBtn');tbpb.disabled=_miningActionPending;
+ tbpb.dataset.mode=miningEnabled?'pause':'resume';tbpb.setAttribute('aria-label',miningEnabled?'Pause mining':'Resume mining');S('tbPauseLabel',miningEnabled?'PAUSE':'RESUME');
+ tbpb.querySelector('.tb-pause-icon').innerHTML=miningEnabled?'<rect x="3" y="2" width="3.5" height="12" rx="1"/><rect x="9.5" y="2" width="3.5" height="12" rx="1"/>':'<polygon points="3,2 13.5,8 3,14"/>';
  setLogMiningState(_RUNG,mining);
  var rt=d.dcentaxe||{},pt=rt.poolTruth||{},dp=rt.dispatcher||{};
  var poolD=d.poolDifficulty||0;var a=pt.sharesAccepted!=null?pt.sharesAccepted:(d.sharesAccepted||0),r=pt.sharesRejected!=null?pt.sharesRejected:(d.sharesRejected||0),submitted=pt.sharesSubmitted!=null?pt.sharesSubmitted:(a+r),confirmed=a+r,t=confirmed||1,upSec2=d.uptimeSeconds||0;
@@ -2327,10 +2392,10 @@ function update(d){
  var acceptedFresh=lastAcceptedMs>0&&(nowMs-lastAcceptedMs)<=600000,responseFresh=lastResponseMs>0&&(nowMs-lastResponseMs)<=600000,rejectedFresh=lastRejectedMs>0&&(nowMs-lastRejectedMs)<=600000;
  var lastAcceptedAge=lastAcceptedMs>0?Math.max(0,Math.floor((nowMs-lastAcceptedMs)/1000)):null;
  var shr=upSec2>60?a/(upSec2/3600):0;S('heroSatsVal',shr>0?shr.toFixed(1)+'/hr':'--');
- var btu=w*3.412142;S('btuVal',btu.toFixed(0));
- var eq=btu<30?'Like a phone charger':btu<60?'Like a laptop':btu<100?'Like a desk lamp':btu<200?'Like a small heater':'Like a room heater';S('btuEquiv',eq);
+ var btu=w*3.412142;S('btuVal',powerKnown?btu.toFixed(0):'--');
+ var eq=!powerKnown?'Power unavailable':btu<30?'Like a phone charger':btu<60?'Like a laptop':btu<100?'Like a desk lamp':btu<200?'Like a small heater':'Like a room heater';S('btuEquiv',eq);
 
- S('hr1m','1m: '+fHR(d.hashRate_1m||hr));S('hr5m','5m: '+fHR(hr5));S('hr15m','15m: '+fHR(d.hashRate_15m||hr));
+ S('hr1m','1m: '+(d.hashRate_1m!=null?fHR(d.hashRate_1m):'--'));S('hr5m','5m: '+(d.hashRate_5m!=null||d.hashRate!=null?fHR(hr5):'--'));S('hr15m','15m: '+(d.hashRate_15m!=null?fHR(d.hashRate_15m):'--'));
 
  if(typeof _lastShares==='undefined')_lastShares=a;
  if(a>_lastShares){for(var si=0;si<Math.min(a-_lastShares,5);si++)addShareDot(true);_lastShares=a}
@@ -2353,7 +2418,6 @@ function update(d){
  var tempKnown=(d.sensorsOk!==false)&&(typeof d.temp==='number')&&isFinite(d.temp);
  var tempProxy=!!(d.dcentaxe&&d.dcentaxe.tempSource==='ambient_proxy');
  /* Mining Health stat card */
-  var poolOk=!!d.poolConnected;
  var health=!mining?_rung:ct>90?'HOT':!poolOk?'Connecting':!acceptedFresh?(confirmed?'Stale':'Pending'):(a/t*100<95)?'Unstable':'Stable';
  var hc=health==='Stable'?'var(--accent)':health==='HOT'?'var(--red)':(health==='Connecting'||health==='Pending'||health==='Stale')?'var(--yellow)':'var(--dim)';
  S('healthQuick',health);E('healthQuick').style.color=hc;
@@ -2371,13 +2435,8 @@ function update(d){
   var tLabel=ct>95?'Danger':ct>80?'Warning':ct>50?'Normal':'Cool';
   S('tempQuickLabel',tLabel+(tempProxy?' \u00B7 ambient proxy':'')+' \u00B7 Fan: '+(d.fanspeed||0)+'%');
  }
- S('powerQuick',w.toFixed(1)+'W');
- var iv0=(d.dcentaxe&&d.dcentaxe.inputVoltage||0)/1000;
- // Power sub: J/TH efficiency when active, fallback to freq \u00B7 V at idle.
- var pwrSub;
- if(hrGH>0&&w>0){var jth=(w/(hrGH/1000)).toFixed(1);pwrSub='\u2022 stable \u00B7 '+jth+' J/TH'}
- else{pwrSub='\u00B7 '+(d.frequency||0).toFixed(0)+' MHz @ '+iv0.toFixed(1)+'V'}
- S('powerQuickLabel',pwrSub);
+ S('powerQuick',powerKnown?w.toFixed(1)+' W':'--');
+ S('powerQuickLabel',!powerKnown?'Power unavailable':jth>0?jth.toFixed(1)+' J/TH':'Input draw');
  // Best Diff: show "\u2191 new best" when a fresh best lands (within 60s of session
  // best diff equalling all-time best). Otherwise show all-time / uptime.
  var bd=+d.bestDiff||0,be=+d.bestEverDiff||0;S('bestDiff',fD(bd));
@@ -2399,13 +2458,13 @@ function update(d){
 
  // Power & Thermals gauges (6-gauge handoff layout)
  var maxW=d.overclockEnabled?50:_maxW;
- var freq=d.frequency||0;var volt=d.voltage||0;
+ var freq=d.frequency||0;var volt=d.coreVoltageActual;
  var ivRaw=d.dcentaxe&&d.dcentaxe.inputVoltage||0;var iv=ivRaw/1000;
  var amps=iv>0?(w/iv):0;
  S('pwrSummary',(iv>0?iv.toFixed(2)+' V':'-- V')+' · '+(amps>0?amps.toFixed(2)+' A':'-- A'));
- S('pw6Draw',w.toFixed(1));E('pw6DrawBar').style.width=pct(w,maxW)+'%';E('pw6DrawBar').className='gauge-fill '+((w/maxW*100)>90?'g-fill-red':(w/maxW*100)>70?'g-fill-orange':'g-fill-green');
+ S('pw6Draw',powerKnown?w.toFixed(1):'--');E('pw6DrawBar').style.width=pct(w,maxW)+'%';E('pw6DrawBar').className='gauge-fill '+((w/maxW*100)>90?'g-fill-red':(w/maxW*100)>70?'g-fill-orange':'g-fill-green');
  S('pw6Freq',freq.toFixed(0));E('pw6FreqBar').style.width=pct(freq,_maxFreq)+'%';
- S('pw6Core',volt.toFixed(0));E('pw6CoreBar').style.width=pct(volt,_maxVolt)+'%';
+ S('pw6Core',Number.isFinite(volt)?volt.toFixed(0):'--');E('pw6CoreBar').style.width=pct(volt,_maxVolt)+'%';
  S('pw6Asic',tempKnown?ct.toFixed(0):'--');E('pw6AsicBar').style.width=pct(tempKnown?ct:0,110)+'%';E('pw6AsicBar').className='gauge-fill '+(!tempKnown?'g-fill-cyan':ct>95?'g-fill-red':ct>80?'g-fill-yellow':ct>50?'g-fill-green':'g-fill-cyan');
  var vrt=(d.vrTemp!=null?d.vrTemp:(d.dcentaxe&&d.dcentaxe.vrTemp)||0);
  S('pw6Vreg',vrt?vrt.toFixed(0):'--');E('pw6VregBar').style.width=pct(vrt||0,110)+'%';E('pw6VregBar').className='gauge-fill '+(vrt>95?'g-fill-red':vrt>80?'g-fill-yellow':'g-fill-cyan');
@@ -2471,10 +2530,9 @@ function update(d){
  // ── Pool page ──
  var pu=d.stratumURL||'--';S('poolUrl',pu);S('poolWorker',d.stratumUser||'--');
  S('poolDiff',poolD>0?fD(poolD):'--');S('poolBestDiff',fD(d.bestDiff||0));
-  var poolOk=!!d.poolConnected;
  E('poolConnDot').className='sb-dot'+(poolOk?' on':'');
- S('poolConnStatus',poolOk?'Connected':'Connecting...');
- var dps=E('dPoolStatusPill');if(dps){dps.textContent=poolOk?'CONNECTED':'OFFLINE';dps.className='pill '+(poolOk?'pill-ok':'pill-muted')}
+ S('poolConnStatus',poolState);
+ var dps=E('dPoolStatusPill');if(dps){dps.textContent=poolState.toUpperCase();dps.className='pill '+(poolOk?'pill-ok':'pill-muted')}
  var proto=((pt.protocol||'').indexOf('v2')>=0||d.stratumProtocol==='v2')?'v2':'v1';
  S('dPoolUrl',pu);S('dPoolPort',d.stratumPort!=null?String(d.stratumPort):'--');S('dPoolWorker',d.stratumUser||'--');
  S('dPoolProto',proto==='v2'?'Stratum V2':'Stratum V1');S('dPoolAcc',a);S('dPoolRejMeta',' / '+r+' pool rejected');S('dPoolTarget',poolD>0?fD(poolD):'--');
@@ -2505,7 +2563,7 @@ function update(d){
  var sysBap=E('sysBapRow');if(sysBap)sysBap.style.display=d.hasBap?'block':'none';
  S('poolConnDur',poolOk?fU(upSec):'--');
  if(upSec>60)S('sharesPerHr',((a/(upSec/3600))||0).toFixed(1));
- S('poolRejN',r+' of '+submitted+' submitted');renderRej(pt.rejectReasonCounts,r);
+ S('poolRejN',r+' of '+submitted+' submitted');var rjb=renderRej(pt.rejectReasonCounts,r);if(r<1)rjb=null;var rjn=rjb?rjCat(rjb.key):-1;E('rejTop').innerHTML=rjb?'<span class="help-small">Top reject: <b>'+hEsc(rjb.key)+'</b> ×'+(rjb.count||0)+(rjn<0?'':' — '+RJW[rjn])+'. <a href="#" onclick="go(1);E(\'rejList\').scrollIntoView();return false">All reasons</a></span>':'';
  if(_curPage===1)loadPoolsRuntime(false);
 
  // ── Network page ──
@@ -2533,7 +2591,8 @@ function update(d){
  // Touch variants get a little glyph so operators can tell at a glance the
  // accessory is expected to be present. The accessory itself remains the
  // primary UI — the dashboard just mirrors the device name.
- var modelLabel=(d.displayName||d.deviceModel||'')+(d.hasBap?' \u25A3':'');
+ var displayModel=d.displayName||d.deviceModel||'';var modelLabel=displayModel+(d.hasBap?' \u25A3':'');
+ S('dashboardModel',displayModel);E('dashboardModel').hidden=!displayModel;
  if(modelLabel){fwStr=modelLabel+' \u00B7 '+fwStr}
  S('sysFw',fwStr);S('otaCurrentVer',fwStr);S('fwVer',fwStr);
  S('idfVer',d.idfVersion||'--');S('partition',d.runningPartition||'--');S('resetReason',d.resetReason||'--');
@@ -2576,7 +2635,7 @@ function update(d){
  var hn=(d.hostname&&String(d.hostname).trim())||'bitaxe';S('logHost',hn);
  if(!_mlogInit){_mlogInit=1;_prevBlockLog=bh;_prevSharesLog=a;_prevRejLog=r;_prevPoolDiff=poolD;
   mlog('system boot \u00b7 DCENT_axe '+(d.version||'')+' \u00b7 '+(d.ASICModel||'BitAxe'),'sys');
-  mlog('chain detected \u00b7 '+(d.asicCount||1)+'\u00d7 '+(d.ASICModel||'?')+' \u00b7 '+(d.frequency||0).toFixed(0)+' MHz \u00b7 '+(d.coreVoltageActual||d.coreVoltage||0)+' mV','asic')}
+  mlog('chain detected \u00b7 '+(d.asicCount||1)+'\u00d7 '+(d.ASICModel||'?')+' \u00b7 '+(d.frequency||0).toFixed(0)+' MHz \u00b7 '+((d.coreVoltageActualValid!==false&&Number.isFinite(d.coreVoltageActual))?d.coreVoltageActual+' mV measured':'VCORE unavailable'),'asic')}
  if(bh>0&&bh!==_prevBlockLog&&_prevBlockLog>0){mlog('NEW BLOCK \u00b7 height '+bh.toLocaleString()+' \u00b7 extranonce reset','blk');}
  _prevBlockLog=bh;
  if(a>_prevSharesLog){var hr=d.hashRate||0;mlog('pool accepted share \u00b7 diff '+fD(d.bestDiff||0)+' \u00b7 '+hr.toFixed(0)+' GH/s','ok');_logCounters.accepted+=(a-_prevSharesLog)}
@@ -2595,9 +2654,23 @@ function update(d){
  // Alert
  if(ct>90){E('alertBox').textContent='THERMAL WARNING: '+ct.toFixed(0)+'\u00B0C';E('alertBox').className='alert show'}else{E('alertBox').className='alert'}
  // Safe-mode + coredump banners — follow the same show/hide pattern as alertBox.
+ E('ds4432uBanner').style.display=d.ds4432uRisk?'block':'none';
+ if(d.ds4432uRisk){
+  E('dsRiskText').textContent=d.ds4432uRisk;
+  E('dsScope').textContent=d.ds4432uScope||'Board identity or regulator unresolved. Rail inhibited.';
+  var action=d.ds4432uAccepted?'--revoke-ds4432u-risk':'--accept-ds4432u-risk';
+  var button=E('dsDecision');button.disabled=!d.ds4432uScope||!d.ds4432uChallenge;button.textContent=action;
+  button.onclick=function(){
+   var decision=d.ds4432uAccepted?'Withdraw mining permission.':'I accept this risk for the displayed device and image.';
+   var rev=prompt(d.ds4432uRisk+'\n'+d.ds4432uScope+'\n'+action+' · '+decision+' Enter the revision printed on this PCB to confirm.');
+   if(!rev)return;
+   ensureWriteAuth().then(function(){return fetch('/api/mining/start',{method:'POST',headers:authHeaders({'X-DCENT-Rail-Action':action,'X-DCENT-Rail-Scope':d.ds4432uScope,'X-DCENT-Rail-Challenge':d.ds4432uChallenge,'X-DCENT-PCB-Revision':rev})})}).then(function(r){if(!r.ok)throw Error('Rail decision refused ('+r.status+')');button.disabled=true;button.textContent='Restarting';}).catch(function(e){alert(e.message)});
+  };
+ }
  var sm=E('safeModeBanner');if(d.safeMode){
-  var n=d.wdtResetCount||0;
-  var detail='Mining disabled after '+n+' task-watchdog reset'+(n===1?'':'s')+' inside a 5-minute window. The firmware is probably wedging on a real bug \u2014 grab the coredump (if present) before clearing.';
+  var n=d.recoveryResetCount||d.wdtResetCount||0;
+  var cause=(d.recoveryReason||d.resetReason||'crash/watchdog');
+  var detail='Mining disabled (ASIC reset held) after '+n+' '+cause+' reset'+(n===1?'':'s')+' inside a 5-minute window. Grab the coredump (if present) before clearing safe mode.';
   if(d.coredumpPresent)detail+=' ';
   E('safeModeDetail').innerHTML=detail.replace(/&/g,'&amp;').replace(/</g,'&lt;')+(d.coredumpPresent?' <a href="#" onclick="event.preventDefault();downloadCoredump()" style="text-decoration:underline">Download coredump first &rarr;</a>':'');
   sm.style.display='flex'
@@ -2624,7 +2697,7 @@ function _telemetryBanner(cause){
  if(cause)return cause;
  return _lastInfo?_glossLbl('telemetry_stale','Telemetry stale'):_glossLbl('telemetry_absent','Offline');
 }
-function goOffline(cause){var msg=_telemetryBanner(cause);if(_offline){if(cause)S('reconnectMsg',msg+' \u2014 retrying...');return}_offline=1;_retryDelay=10;E('dot').className='sb-dot';S('reconnectMsg',msg+' \u2014 retrying...');E('offlineBanner').style.display='block';if(typeof _logCounters!=='undefined'){_logCounters.reconnect++;if(typeof mlog==='function')mlog('connection lost \u00b7 '+(cause||(_lastInfo?'telemetry stale':'offline'))+' \u00b7 reconnecting','net')}schedRetry()}
+function goOffline(cause){var msg=_telemetryBanner(cause);if(_offline){if(cause)S('reconnectMsg',msg+' \u2014 retrying...');return}_offline=1;_retryDelay=10;resetTopbarMining();E('dot').className='sb-dot';S('reconnectMsg',msg+' \u2014 retrying...');E('offlineBanner').style.display='block';if(typeof _logCounters!=='undefined'){_logCounters.reconnect++;if(typeof mlog==='function')mlog('connection lost \u00b7 '+(cause||(_lastInfo?'telemetry stale':'offline'))+' \u00b7 reconnecting','net')}schedRetry()}
 function schedRetry(){var sec=_retryDelay;S('reconnectMsg','Reconnecting in '+sec+'...');_retryT=setInterval(function(){sec--;if(sec<=0){clearInterval(_retryT);S('reconnectMsg','Retrying...');fetch('/api/system/info',{headers:authHeaders({})}).then(handleReadAuthFailure).then(function(r){if(!r.ok)throw 0;return r.json()}).then(update).catch(function(e){if(e&&e.message==='auth-required'){_offline=0;E('offlineBanner').style.display='none';return} _retryDelay=Math.min(_retryDelay*2,60);schedRetry()})}else{S('reconnectMsg','Reconnecting in '+sec+'...')}},1000)}
 
 /* ── Poll ── */
@@ -2632,7 +2705,7 @@ function schedRetry(){var sec=_retryDelay;S('reconnectMsg','Reconnecting in '+se
 // poll interval fires (browser default is effectively infinite on some
 // platforms). Pairs with goOffline() below.
 function tfetch(url,opts,ms){var c=new AbortController();var t=setTimeout(function(){c.abort()},ms||8000);opts=opts||{};opts.signal=c.signal;return fetch(url,opts).finally(function(){clearTimeout(t)})}
-function poll(){tfetch('/api/system/info',{headers:authHeaders({})}).then(handleReadAuthFailure).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){update(d);if(_curPage===6)loadSwarm()}).catch(function(e){if(e.message==='auth-required')return;if(e.name==='AbortError'){goOffline('Timeout');return}goOffline(e.message||'Offline')})}
+function poll(){return tfetch('/api/system/info',{headers:authHeaders({})}).then(handleReadAuthFailure).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){update(d);if(_curPage===6)loadSwarm()}).catch(function(e){if(e.message==='auth-required'){resetTopbarMining();return}if(e.name==='AbortError'){goOffline('Timeout');return}goOffline(e.message||'Offline')})}
 /* Write to a field only when it is NOT the active element. Prevents
    loadCfg()/poll() from overwriting characters a user is actively typing. */
 function setIfIdle(id,v){var el=E(id);if(!el)return;if(document.activeElement===el)return;el.value=v}
@@ -2670,6 +2743,7 @@ function loadCfg(){fetch('/api/system',{headers:authHeaders({})}).then(handleRea
  setCheckedIfIdle('splitEnable',!!d.splitPoolEnabled);setIfIdle('splitProtocol',d.splitPoolProtocol||'v1');setIfIdle('splitUrl',d.splitPoolURL||'');setIfIdle('splitPort',d.splitPoolPort||3333);setIfIdle('splitUser',d.splitPoolUser||'');setIfIdle('splitPct',d.splitPoolPct||20);updateSplitPctLabel();
  setIfIdle('setFreq',d.frequency||'');setIfIdle('setVolt',d.coreVoltage||'');
  setIfIdle('fanMode',(d.autofanspeed||0)?'auto':'manual');setIfIdle('fanTargetTemp',d.temptarget||65);setIfIdle('fanSlider',d.manualFanSpeed||d.fanspeed||100);
+ if(d.fansPopulated)setIfIdle('fansPopulated',d.fansPopulated);
  if(document.activeElement!==E('fanSlider'))S('fanLabel',E('fanSlider').value);
  if(typeof fanZoneLabel==='function')fanZoneLabel(E('fanSlider').value);
  fanModeChanged();

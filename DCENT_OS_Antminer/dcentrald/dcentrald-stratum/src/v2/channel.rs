@@ -19,6 +19,7 @@ use super::framing::{FrameDecoder, Sv2Frame};
 use super::jd::CustomJobCandidate;
 use super::noise::NoiseSession;
 use super::types::*;
+use crate::types::Sv2MiningDialect;
 use tracing::{debug, error, info, warn};
 
 /// Maximum number of message records kept in the history ring buffer.
@@ -63,6 +64,13 @@ fn decode_str(buf: &[u8], offset: usize) -> Result<(String, usize), String> {
 
 fn approximate_difficulty_from_target(target: &[u8; 32]) -> f64 {
     super::difficulty_autotune::target_to_approximate_difficulty(target)
+}
+
+/// Observational pool difficulty from an internal big-endian target.
+/// The exact target travels in TargetChanged; this lossy approximation must
+/// never be converted back into a share-acceptance threshold.
+fn pool_reported_difficulty_from_target(target: &[u8; 32]) -> f64 {
+    crate::v1::difficulty::hash_to_difficulty(target)
 }
 
 fn parse_set_group_channel_payload(data: &[u8]) -> Result<(u32, Vec<u32>), String> {
@@ -130,16 +138,25 @@ pub enum Sv2Event {
         merkle_path: Vec<[u8; 32]>,
         coinbase_tx_prefix: Vec<u8>,
         coinbase_tx_suffix: Vec<u8>,
+        /// Prefix assigned when this modern job arrived. Legacy events retain
+        /// their historical current-channel lookup by carrying None.
+        extranonce_prefix: Option<Vec<u8>>,
         clean_jobs: bool,
     },
-    /// Pool difficulty changed
+    /// Exact pool target, converted from wire U256 to internal big-endian.
+    /// Emitted before the corresponding observational DifficultyChanged.
+    TargetChanged { share_target: [u8; 32] },
+    /// Observational pool difficulty changed; not share-target authority.
     DifficultyChanged(f64),
     /// Shares accepted by pool. SV2 `SubmitSharesSuccess` is a batch ack
-    /// covering every share submitted up through `last_sequence_number`,
-    /// not a per-job acknowledgement. `job_id` is always 0 — SV2 identifies
+    /// identifying its latest correct result and a count of new credits.
+    /// Other batch member identities remain unspecified. `job_id` is always 0 — SV2 identifies
     /// the batch by sequence range, not job id — and is kept as a sentinel
     /// for backwards compatibility with V1-shaped consumers.
     ShareAccepted {
+        channel_id: u32,
+        /// Explicit eight-byte compatibility format, not a full zero-credit batch.
+        legacy_single: bool,
         job_id: u32,
         /// Last share sequence number the pool acknowledges in this batch.
         last_sequence_number: u32,
@@ -151,11 +168,20 @@ pub enum Sv2Event {
         new_shares_sum: u64,
     },
     /// Share rejected by pool
-    ShareRejected { job_id: u32, reason: String },
+    ShareRejected {
+        channel_id: u32,
+        sequence_number: u32,
+        job_id: u32,
+        reason: String,
+    },
     /// Connection established (SetupConnection accepted)
     Connected,
     /// Connection lost
     Disconnected(String),
+    /// A modern activation invalidated prior-tip work but supplied no usable
+    /// previously announced future job. The client must flush its real work
+    /// owner before processing the following disconnection.
+    WorkInvalidated { reason: String },
     /// Pool requested reconnect
     Reconnect { host: String, port: u16 },
     /// Pool accepted a custom mining job introduced by this proxy.
@@ -222,6 +248,95 @@ pub(crate) fn standard_channel_nonce_exhaustion_risk(nominal_hashrate_hs: f64) -
     nominal_hashrate_hs >= STANDARD_CHANNEL_NONCE_EXHAUSTION_HS
 }
 
+#[derive(Clone, Copy)]
+struct PendingChannelOpen {
+    request_id: u32,
+    extended: bool,
+}
+
+#[derive(Clone)]
+struct PendingExtendedJob {
+    message: NewExtendedMiningJob,
+    start: MiningJobStart,
+    extranonce_prefix: Option<Vec<u8>>,
+}
+
+struct SriOpenSuccess {
+    request_id: u32,
+    channel_id: u32,
+    share_target: [u8; 32],
+    extranonce_size: u16,
+    extranonce_prefix: Vec<u8>,
+    group_channel_id: u32,
+}
+
+fn parse_sri_open_success(payload: &[u8], extended: bool) -> Result<SriOpenSuccess, String> {
+    let prefix_offset = if extended { 42 } else { 40 };
+    let minimum = prefix_offset + 1 + 4;
+    if payload.len() < minimum {
+        return Err(format!(
+            "incomplete success: need at least {minimum} bytes, have {}",
+            payload.len()
+        ));
+    }
+    let prefix_len = usize::from(payload[prefix_offset]);
+    if prefix_len > 32 {
+        return Err(format!("extranonce prefix exceeds B0_32: {prefix_len}"));
+    }
+    let prefix_start = prefix_offset + 1;
+    let group_start = prefix_start
+        .checked_add(prefix_len)
+        .ok_or_else(|| "success prefix length overflow".to_string())?;
+    let complete = group_start
+        .checked_add(4)
+        .ok_or_else(|| "success group length overflow".to_string())?;
+    if payload.len() != complete {
+        return Err(format!(
+            "success requires exactly {complete} bytes, have {}",
+            payload.len()
+        ));
+    }
+    let extranonce_size = if extended {
+        u16::from_le_bytes([payload[40], payload[41]])
+    } else {
+        0
+    };
+    // The negotiated rollable bytes must fit SubmitSharesExtended's B0_32.
+    // The assigned prefix has its own independent B0_32 wire bound.
+    if extranonce_size > 32 {
+        return Err(format!(
+            "negotiated extranonce exceeds SubmitSharesExtended B0_32: {extranonce_size}"
+        ));
+    }
+    let mut share_target: [u8; 32] = payload[8..40]
+        .try_into()
+        .map_err(|_| "share_target slice length mismatch".to_string())?;
+    share_target.reverse();
+    let request_id = u32::from_le_bytes(
+        payload[..4]
+            .try_into()
+            .map_err(|_| "request_id slice length mismatch".to_string())?,
+    );
+    let channel_id = u32::from_le_bytes(
+        payload[4..8]
+            .try_into()
+            .map_err(|_| "channel_id slice length mismatch".to_string())?,
+    );
+    let group_channel_id = u32::from_le_bytes(
+        payload[group_start..complete]
+            .try_into()
+            .map_err(|_| "group_channel_id slice length mismatch".to_string())?,
+    );
+    Ok(SriOpenSuccess {
+        request_id,
+        channel_id,
+        share_target,
+        extranonce_size,
+        extranonce_prefix: payload[prefix_start..group_start].to_vec(),
+        group_channel_id,
+    })
+}
+
 pub struct Sv2MiningChannel {
     /// Current protocol state
     pub state: ChannelState,
@@ -231,6 +346,8 @@ pub struct Sv2MiningChannel {
     decoder: FrameDecoder,
     /// Monotonically increasing request ID for correlating responses
     request_counter: u32,
+    /// The exact request and channel kind awaiting a modern success response.
+    pending_open: Option<PendingChannelOpen>,
     /// Share sequence number — incremented on every submission
     sequence_number: u32,
     /// Worker identity string sent in OpenStandardMiningChannel
@@ -238,9 +355,11 @@ pub struct Sv2MiningChannel {
     /// Nominal hashrate in H/s (derived from GH/s at construction)
     nominal_hashrate: f32,
     /// Jobs received with `future_job=true`, waiting for SetNewPrevHash
-    pending_jobs: Vec<(u32, NewMiningJob)>,
+    pending_jobs: Vec<(u32, NewMiningJob, MiningJobStart)>,
     /// Extended-channel future jobs waiting for SetNewPrevHash
-    pending_extended_jobs: Vec<(u32, NewExtendedMiningJob)>,
+    pending_extended_jobs: Vec<PendingExtendedJob>,
+    /// Explicit endpoint-selected wire layout; never inferred from bytes.
+    mining_dialect: Sv2MiningDialect,
     /// The most recently active prev_hash state
     current_prev_hash: Option<SetNewPrevHash>,
     /// Accumulated events from the current `feed_data()` call
@@ -251,8 +370,11 @@ pub struct Sv2MiningChannel {
     endpoint_host: String,
     /// Actual connected pool port (for SetupConnection endpoint_port field).
     endpoint_port: u16,
-    /// Whether this connection negotiates miner-selected work.
-    work_selection_enabled: bool,
+    /// Channel shape and transaction selection are independent negotiations.
+    extended_channel: bool,
+    custom_work_selected: bool,
+    version_rolling_required: bool,
+    validate_setup_success: bool,
     /// Extranonce prefix assigned by an extended-channel upstream.
     channel_extranonce_prefix: Vec<u8>,
     /// Extranonce byte count assigned by an extended-channel upstream.
@@ -270,21 +392,163 @@ impl Sv2MiningChannel {
             noise: NoiseSession::new(),
             decoder: FrameDecoder::new(),
             request_counter: 0,
+            pending_open: None,
             sequence_number: 0,
             worker_identity: worker.to_string(),
             nominal_hashrate: hashrate_ghs * 1e9,
             pending_jobs: Vec::new(),
             pending_extended_jobs: Vec::new(),
+            mining_dialect: Sv2MiningDialect::LegacyBraiins,
             current_prev_hash: None,
             events: Vec::new(),
             message_history: VecDeque::new(),
             endpoint_host: String::new(),
             endpoint_port: 0,
-            work_selection_enabled: false,
+            extended_channel: false,
+            custom_work_selected: false,
+            version_rolling_required: true,
+            validate_setup_success: false,
             channel_extranonce_prefix: Vec::new(),
             channel_extranonce_size: 0,
             group_channel_id: None,
         }
+    }
+
+    /// Select a pool's declared wire dialect before the connection starts.
+    pub fn with_mining_dialect(mut self, dialect: Sv2MiningDialect) -> Self {
+        self.mining_dialect = dialect;
+        self
+    }
+
+    pub fn mining_dialect(&self) -> Sv2MiningDialect {
+        self.mining_dialect
+    }
+
+    fn accept_sri_open_success(&mut self, payload: &[u8], extended: bool) {
+        let parsed = (|| {
+            if self.state != ChannelState::OpeningChannel {
+                return Err("no opening channel request in this state".to_string());
+            }
+            let pending = self
+                .pending_open
+                .ok_or_else(|| "no pending channel request".to_string())?;
+            if pending.extended != extended {
+                return Err("success kind differs from pending channel request".to_string());
+            }
+            let success = parse_sri_open_success(payload, extended)?;
+            if success.request_id != pending.request_id {
+                return Err(format!(
+                    "success request {} does not match pending {}",
+                    success.request_id, pending.request_id
+                ));
+            }
+            Ok(success)
+        })();
+        match parsed {
+            Ok(success) => {
+                // Commit only after the complete response and ownership checks.
+                self.pending_open = None;
+                self.pending_jobs.clear();
+                self.pending_extended_jobs.clear();
+                self.current_prev_hash = None;
+                self.sequence_number = 0;
+                self.extended_channel = extended;
+                self.channel_extranonce_prefix = success.extranonce_prefix;
+                self.channel_extranonce_size = success.extranonce_size;
+                self.group_channel_id = Some(success.group_channel_id);
+                self.state = ChannelState::Mining {
+                    channel_id: success.channel_id,
+                };
+                self.events.push(Sv2Event::TargetChanged {
+                    share_target: success.share_target,
+                });
+                self.events.push(Sv2Event::DifficultyChanged(
+                    pool_reported_difficulty_from_target(&success.share_target),
+                ));
+            }
+            Err(reason) => {
+                let reason = format!("SV2 modern channel-open response rejected: {reason}");
+                self.pending_open = None;
+                self.state = ChannelState::Error(reason.clone());
+                self.events.push(Sv2Event::Disconnected(reason));
+            }
+        }
+    }
+
+    fn immediate_job_ntime(&self, start: MiningJobStart) -> Option<u32> {
+        let previous = self.current_prev_hash.as_ref()?;
+        match start {
+            MiningJobStart::LegacyActive => Some(previous.min_ntime),
+            MiningJobStart::MinNtime(ntime) if ntime >= previous.min_ntime => Some(ntime),
+            MiningJobStart::MinNtime(ntime) => {
+                warn!(
+                    ntime,
+                    floor = previous.min_ntime,
+                    "SV2: ignoring active job below current prevhash time floor"
+                );
+                None
+            }
+            MiningJobStart::Future => None,
+        }
+    }
+
+    fn activate_sri_prev_hash(&mut self, ph: SetNewPrevHash) {
+        // SRI job IDs are opaque, including zero. A new prevhash may only
+        // activate the exact previously supplied future job. All other queued
+        // jobs become invalid at this tip boundary (Mining Protocol §5.3.17).
+        let standard = self
+            .pending_jobs
+            .iter()
+            .find(|(id, _, start)| *id == ph.job_id && *start == MiningJobStart::Future)
+            .map(|(_, job, _)| job.clone());
+        let extended = self
+            .pending_extended_jobs
+            .iter()
+            .find(|pending| {
+                pending.message.job_id == ph.job_id && pending.start == MiningJobStart::Future
+            })
+            .cloned();
+        self.pending_jobs.clear();
+        self.pending_extended_jobs.clear();
+        if let Some(job) = standard {
+            self.events.push(Sv2Event::NewJob {
+                job_id: job.job_id,
+                version: job.version,
+                prev_hash: ph.prev_hash,
+                merkle_root: job.merkle_root,
+                nbits: ph.nbits,
+                ntime: ph.min_ntime,
+                clean_jobs: true,
+            });
+        } else if let Some(pending) = extended {
+            let job = pending.message;
+            self.events.push(Sv2Event::NewExtendedJob {
+                job_id: job.job_id,
+                version: job.version,
+                version_rolling_allowed: job.version_rolling_allowed,
+                prev_hash: ph.prev_hash,
+                nbits: ph.nbits,
+                ntime: ph.min_ntime,
+                merkle_path: job.merkle_path,
+                coinbase_tx_prefix: job.coinbase_tx_prefix,
+                coinbase_tx_suffix: job.coinbase_tx_suffix,
+                extranonce_prefix: pending.extranonce_prefix,
+                clean_jobs: true,
+            });
+        } else {
+            let reason = format!(
+                "SRI prevhash activation has no matching future job {}",
+                ph.job_id
+            );
+            self.current_prev_hash = None;
+            self.state = ChannelState::Error(reason.clone());
+            self.events.push(Sv2Event::WorkInvalidated {
+                reason: reason.clone(),
+            });
+            self.events.push(Sv2Event::Disconnected(reason));
+            return;
+        }
+        self.current_prev_hash = Some(ph);
     }
 
     /// Reset the channel to its initial disconnected state.
@@ -297,6 +561,7 @@ impl Sv2MiningChannel {
         self.noise = NoiseSession::new();
         self.decoder.reset();
         self.request_counter = 0;
+        self.pending_open = None;
         self.sequence_number = 0;
         self.pending_jobs.clear();
         self.pending_extended_jobs.clear();
@@ -314,13 +579,72 @@ impl Sv2MiningChannel {
         self.endpoint_port = port;
     }
 
-    /// Enable Mining Protocol work selection for Job Declaration custom jobs.
-    pub fn enable_work_selection(&mut self) {
-        self.work_selection_enabled = true;
+    /// Select extended mining without enabling Job Declaration work selection.
+    pub fn enable_extended_channel(&mut self) {
+        self.extended_channel = true;
     }
 
+    /// Enable Mining Protocol work selection for Job Declaration custom jobs.
+    pub fn enable_work_selection(&mut self) {
+        self.enable_extended_channel();
+        self.custom_work_selected = true;
+    }
+
+    /// Whether this mining owner requested an extended channel.
     pub fn work_selection_enabled(&self) -> bool {
-        self.work_selection_enabled
+        self.extended_channel
+    }
+
+    pub(crate) fn custom_work_selection_enabled(&self) -> bool {
+        self.custom_work_selected
+    }
+
+    pub(crate) fn configure_mining_setup(&mut self, version_rolling_required: bool) {
+        self.version_rolling_required = version_rolling_required;
+        self.validate_setup_success = true;
+    }
+
+    pub(crate) fn minimum_extranonce_size(&self) -> u16 {
+        if self.validate_setup_success && !self.custom_work_selected {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn legacy_open_matches_request(&self, payload: &[u8], extended: bool) -> bool {
+        if !self.validate_setup_success {
+            return true;
+        }
+        self.state == ChannelState::OpeningChannel
+            && self.pending_open.is_some_and(|pending| {
+                pending.extended == extended
+                    && payload.get(..4) == Some(pending.request_id.to_le_bytes().as_slice())
+            })
+    }
+
+    /// Server Mining Protocol success flags have a different layout from the
+    /// client requirements. See Stratum V2 Mining Protocol section 5.3.1.
+    fn verify_mining_setup(&self, payload: &[u8]) -> Result<(), &'static str> {
+        const REQUIRES_FIXED_VERSION: u32 = 1;
+        const REQUIRES_EXTENDED_CHANNELS: u32 = 1 << 1;
+        if self.state != ChannelState::SettingUp {
+            return Err("unsolicited SetupConnection.Success");
+        }
+        let [lo, hi, flags0, flags1, flags2, flags3] = payload else {
+            return Err("invalid SetupConnection.Success payload size");
+        };
+        if u16::from_le_bytes([*lo, *hi]) != 2 {
+            return Err("pool selected a protocol version outside the offered range");
+        }
+        let flags = u32::from_le_bytes([*flags0, *flags1, *flags2, *flags3]);
+        if self.version_rolling_required && flags & REQUIRES_FIXED_VERSION != 0 {
+            return Err("pool requires a fixed version but the miner requires version rolling");
+        }
+        if !self.extended_channel && flags & REQUIRES_EXTENDED_CHANNELS != 0 {
+            return Err("pool requires extended mining channels but the miner requested standard jobs");
+        }
+        Ok(())
     }
 
     fn targets_current_channel(&self, channel_id: u32) -> bool {
@@ -360,11 +684,13 @@ impl Sv2MiningChannel {
     pub fn make_setup_connection(&mut self) -> Vec<u8> {
         // BUG FIX (2026-04-11): Was hardcoded to "v2.stratum.braiins.com:3336".
         // Now uses the actual connected host/port stored at channel creation.
-        let flags = if self.work_selection_enabled {
-            REQUIRES_WORK_SELECTION | REQUIRES_VERSION_ROLLING
-        } else {
-            REQUIRES_STANDARD_JOBS | REQUIRES_VERSION_ROLLING
-        };
+        let mut flags = if self.extended_channel { 0 } else { REQUIRES_STANDARD_JOBS };
+        if self.custom_work_selected {
+            flags |= REQUIRES_WORK_SELECTION;
+        }
+        if self.version_rolling_required {
+            flags |= REQUIRES_VERSION_ROLLING;
+        }
         let msg = SetupConnection {
             protocol: 0, // 0 = Mining Protocol (SV2 spec §5.1)
             min_version: 2,
@@ -408,13 +734,13 @@ impl Sv2MiningChannel {
             let diff = target_diff.clamp(256.0, 1_000_000.0);
             crate::work::difficulty_to_target(diff)
         };
-        let (msg_type, msg_name, payload) = if self.work_selection_enabled {
+        let (msg_type, msg_name, payload) = if self.extended_channel {
             let msg = OpenExtendedMiningChannel {
                 request_id: self.request_counter,
                 user_identity: self.worker_identity.clone(),
                 nominal_hash_rate: self.nominal_hashrate,
                 max_target,
-                min_extranonce_size: 0,
+                min_extranonce_size: self.minimum_extranonce_size(),
             };
             (
                 mining::OPEN_EXTENDED_MINING_CHANNEL,
@@ -450,8 +776,19 @@ impl Sv2MiningChannel {
         };
         self.record_message("sent", msg_type, msg_name, payload.len());
         let frame = Sv2Frame::new(EXTENSION_TYPE_MINING, msg_type, payload);
+        self.pending_open = Some(PendingChannelOpen {
+            request_id: self.request_counter,
+            extended: msg_type == mining::OPEN_EXTENDED_MINING_CHANNEL,
+        });
         self.state = ChannelState::OpeningChannel;
         frame.to_bytes()
+    }
+
+    /// Preview the next submission without overflow or consuming a sequence.
+    pub fn next_submit_sequence(&self) -> Result<u32, String> {
+        self.sequence_number
+            .checked_add(1)
+            .ok_or_else(|| "SV2 submission sequence exhausted; reconnect required".to_string())
     }
 
     /// Build a SubmitSharesStandard frame for a found nonce.
@@ -469,8 +806,8 @@ impl Sv2MiningChannel {
         nonce: u32,
         ntime: u32,
         version: u32,
-    ) -> Vec<u8> {
-        self.sequence_number += 1;
+    ) -> Result<Vec<u8>, String> {
+        self.sequence_number = self.next_submit_sequence()?;
         let msg = SubmitSharesStandard {
             channel_id,
             sequence_number: self.sequence_number,
@@ -491,7 +828,7 @@ impl Sv2MiningChannel {
             mining::SUBMIT_SHARES_STANDARD,
             payload,
         );
-        frame.to_bytes()
+        Ok(frame.to_bytes())
     }
 
     /// Build a SubmitSharesExtended frame for a custom job on an extended channel.
@@ -503,8 +840,8 @@ impl Sv2MiningChannel {
         ntime: u32,
         version: u32,
         extranonce: &[u8],
-    ) -> Vec<u8> {
-        self.sequence_number += 1;
+    ) -> Result<Vec<u8>, String> {
+        self.sequence_number = self.next_submit_sequence()?;
         let msg = SubmitSharesExtended {
             channel_id,
             sequence_number: self.sequence_number,
@@ -526,7 +863,7 @@ impl Sv2MiningChannel {
             mining::SUBMIT_SHARES_EXTENDED,
             payload,
         );
-        frame.to_bytes()
+        Ok(frame.to_bytes())
     }
 
     /// Build a SetCustomMiningJob frame for the currently open extended channel.
@@ -538,7 +875,7 @@ impl Sv2MiningChannel {
         let channel_id = self
             .channel_id()
             .ok_or_else(|| "SV2: cannot set custom job before channel open".to_string())?;
-        if !self.work_selection_enabled {
+        if !self.custom_work_selected {
             return Err("SV2: custom jobs require work-selection mode".to_string());
         }
         self.request_counter = self.request_counter.saturating_add(1);
@@ -566,12 +903,26 @@ impl Sv2MiningChannel {
     pub fn feed_data(&mut self, data: &[u8]) -> Vec<Sv2Event> {
         self.events.clear();
 
+        if self.mining_dialect == Sv2MiningDialect::SriMinNtime
+            && matches!(self.state, ChannelState::Error(_))
+        {
+            return Vec::new();
+        }
+
         self.decoder.feed(data);
 
         // Drain all complete frames
         loop {
             match self.decoder.next_frame() {
-                Ok(Some(frame)) => self.handle_frame(frame),
+                Ok(Some(frame)) => {
+                    self.handle_frame(frame);
+                    if self.mining_dialect == Sv2MiningDialect::SriMinNtime
+                        && matches!(self.state, ChannelState::Error(_))
+                    {
+                        self.decoder.reset();
+                        break;
+                    }
+                }
                 Ok(None) => break,
                 Err(e) => {
                     let msg = format!("SV2: frame decode error: {}", e);
@@ -588,6 +939,18 @@ impl Sv2MiningChannel {
 
     /// Dispatch a single decoded frame to the appropriate handler.
     fn handle_frame(&mut self, frame: Sv2Frame) {
+        // Qualification reads the peer's mining messages before the adapter
+        // transforms them. Never capture Noise, identities or setup payloads.
+        #[cfg(feature = "mock-pool")]
+        if matches!(frame.header.msg_type,
+            mining::OPEN_STANDARD_MINING_CHANNEL_SUCCESS | mining::NEW_MINING_JOB
+            | mining::SET_NEW_PREV_HASH | mining::SET_TARGET | mining::SUBMIT_SHARES_SUCCESS
+            | mining::SUBMIT_SHARES_ERROR)
+            && frame.payload.len() <= 256
+        {
+            tracing::debug!(target: "sri_qualification", "WP21_RX {:02x} {}",
+                frame.header.msg_type, hex::encode(&frame.payload));
+        }
         match frame.header.msg_type {
             // ------------------------------------------------------------------
             // SetupConnection responses
@@ -599,6 +962,13 @@ impl Sv2MiningChannel {
                     "SetupConnectionSuccess",
                     frame.payload.len(),
                 );
+                if self.validate_setup_success {
+                    if let Err(reason) = self.verify_mining_setup(&frame.payload) {
+                        self.state = ChannelState::Error(reason.to_string());
+                        self.events.push(Sv2Event::Disconnected(reason.to_string()));
+                        return;
+                    }
+                }
                 info!("SV2: SetupConnection accepted (pool ready)");
                 // Emit Connected so the caller knows to send OpenStandardMiningChannel
                 self.events.push(Sv2Event::Connected);
@@ -641,6 +1011,14 @@ impl Sv2MiningChannel {
                     "OpenStandardMiningChannelSuccess",
                     frame.payload.len(),
                 );
+                if self.mining_dialect == Sv2MiningDialect::SriMinNtime {
+                    self.accept_sri_open_success(&frame.payload, false);
+                    return;
+                }
+                if !self.legacy_open_matches_request(&frame.payload, false) {
+                    warn!("SV2: ignoring uncorrelated legacy channel open success");
+                    return;
+                }
                 // Payload: request_id(4) + channel_id(4) + target(32) + extranonce_prefix(var)
                 if frame.payload.len() >= 40 {
                     let _request_id = u32::from_le_bytes([
@@ -659,6 +1037,7 @@ impl Sv2MiningChannel {
                     // Was ignored — current_share_target stayed [0xFF;32] until a later SetTarget.
                     let mut initial_target = [0u8; 32];
                     initial_target.copy_from_slice(&frame.payload[8..40]);
+                    initial_target.reverse(); // U256 LE -> internal numeric BE
                     if frame.payload.len() > 40 {
                         let prefix_len = frame.payload[40] as usize;
                         let prefix_start = 41;
@@ -696,14 +1075,19 @@ impl Sv2MiningChannel {
                         self.channel_extranonce_size = 0;
                         self.group_channel_id = None;
                     }
-                    // Emit DifficultyChanged so client picks up the initial target.
+                    // Preserve all target bits before emitting observational difficulty.
                     let approx_diff = approximate_difficulty_from_target(&initial_target);
                     info!(
                         "SV2: mining channel {} opened, initial target approx_diff≈{}",
                         channel_id, approx_diff
                     );
                     self.state = ChannelState::Mining { channel_id };
-                    self.events.push(Sv2Event::DifficultyChanged(approx_diff));
+                    self.events.push(Sv2Event::TargetChanged {
+                        share_target: initial_target,
+                    });
+                    self.events.push(Sv2Event::DifficultyChanged(
+                        pool_reported_difficulty_from_target(&initial_target),
+                    ));
                 } else if frame.payload.len() >= 8 {
                     // Fallback: payload too short for target, still parse channel_id
                     let channel_id = u32::from_le_bytes([
@@ -735,6 +1119,14 @@ impl Sv2MiningChannel {
                     "OpenExtendedMiningChannelSuccess",
                     frame.payload.len(),
                 );
+                if self.mining_dialect == Sv2MiningDialect::SriMinNtime {
+                    self.accept_sri_open_success(&frame.payload, true);
+                    return;
+                }
+                if !self.legacy_open_matches_request(&frame.payload, true) {
+                    warn!("SV2: ignoring uncorrelated legacy channel open success");
+                    return;
+                }
                 // Payload:
                 // request_id(4) + channel_id(4) + target(32) +
                 // extranonce_size(2) + extranonce_prefix(B0_32) + group_channel_id(4)
@@ -747,6 +1139,7 @@ impl Sv2MiningChannel {
                     ]);
                     let mut initial_target = [0u8; 32];
                     initial_target.copy_from_slice(&frame.payload[8..40]);
+                    initial_target.reverse(); // U256 LE -> internal numeric BE
                     let extranonce_size =
                         u16::from_le_bytes([frame.payload[40], frame.payload[41]]);
                     let prefix_len = frame.payload[42] as usize;
@@ -786,7 +1179,12 @@ impl Sv2MiningChannel {
                         channel_id, extranonce_size, prefix_len, approx_diff
                     );
                     self.state = ChannelState::Mining { channel_id };
-                    self.events.push(Sv2Event::DifficultyChanged(approx_diff));
+                    self.events.push(Sv2Event::TargetChanged {
+                        share_target: initial_target,
+                    });
+                    self.events.push(Sv2Event::DifficultyChanged(
+                        pool_reported_difficulty_from_target(&initial_target),
+                    ));
                 } else if frame.payload.len() >= 8 {
                     let channel_id = u32::from_le_bytes([
                         frame.payload[4],
@@ -944,8 +1342,8 @@ impl Sv2MiningChannel {
                     "NewMiningJob",
                     frame.payload.len(),
                 );
-                match NewMiningJob::from_bytes(&frame.payload) {
-                    Ok(job) => {
+                match NewMiningJob::from_bytes_with_dialect(&frame.payload, self.mining_dialect) {
+                    Ok((job, start)) => {
                         if !self.targets_current_channel(job.channel_id) {
                             warn!(
                                 "SV2: ignoring NewMiningJob for channel {} (current={:?})",
@@ -961,20 +1359,27 @@ impl Sv2MiningChannel {
 
                         if !job.future_job {
                             // Immediately usable — emit if we have a prev_hash
-                            if let Some(ref ph) = self.current_prev_hash {
+                            if let (Some(ph), Some(ntime)) = (
+                                self.current_prev_hash.as_ref(),
+                                self.immediate_job_ntime(start),
+                            ) {
                                 self.events.push(Sv2Event::NewJob {
                                     job_id: job.job_id,
                                     version: job.version,
                                     prev_hash: ph.prev_hash,
                                     merkle_root: job.merkle_root,
                                     nbits: ph.nbits,
-                                    ntime: ph.min_ntime,
-                                    clean_jobs: true,
+                                    ntime,
+                                    clean_jobs: self.mining_dialect
+                                        == Sv2MiningDialect::LegacyBraiins,
                                 });
+                            } else if self.mining_dialect == Sv2MiningDialect::SriMinNtime {
+                                warn!(job_id = job.job_id, "SV2: ignoring active SRI job without an applicable prevhash/time floor");
+                                return;
                             }
                         }
-                        // Always store — SetNewPrevHash may arrive later
-                        self.pending_jobs.push((job.job_id, job));
+                        // Future jobs never activate merely because a previous hash exists.
+                        self.pending_jobs.push((job.job_id, job, start));
                         // Bound memory: keep only the 16 most recent jobs
                         if self.pending_jobs.len() > 16 {
                             self.pending_jobs.remove(0);
@@ -991,9 +1396,15 @@ impl Sv2MiningChannel {
                     "NewExtendedMiningJob",
                     frame.payload.len(),
                 );
-                match NewExtendedMiningJob::from_bytes(&frame.payload) {
-                    Ok(job) => {
-                        if !self.targets_current_channel(job.channel_id) {
+                match NewExtendedMiningJob::from_bytes_with_dialect(
+                    &frame.payload,
+                    self.mining_dialect,
+                ) {
+                    Ok((job, start)) => {
+                        if !(self.targets_current_channel(job.channel_id)
+                            || (self.mining_dialect == Sv2MiningDialect::SriMinNtime
+                                && self.targets_current_channel_or_group(job.channel_id)))
+                        {
                             warn!(
                                 "SV2: ignoring NewExtendedMiningJob for channel {} (current={:?})",
                                 job.channel_id,
@@ -1011,25 +1422,42 @@ impl Sv2MiningChannel {
                             job.coinbase_tx_suffix.len(),
                         );
 
+                        // SetExtranoncePrefix applies only to later jobs. Keep
+                        // the receipt-time value even while a future job waits
+                        // for activation or subsequent frames change the channel.
+                        let extranonce_prefix = (self.mining_dialect
+                            == Sv2MiningDialect::SriMinNtime)
+                            .then(|| self.channel_extranonce_prefix.clone());
                         if !job.future_job {
                             // Immediately usable — emit if we already have a prev_hash
-                            if let Some(ref ph) = self.current_prev_hash {
+                            if let (Some(ph), Some(ntime)) = (
+                                self.current_prev_hash.as_ref(),
+                                self.immediate_job_ntime(start),
+                            ) {
                                 self.events.push(Sv2Event::NewExtendedJob {
                                     job_id: job.job_id,
                                     version: job.version,
                                     version_rolling_allowed: job.version_rolling_allowed,
                                     prev_hash: ph.prev_hash,
                                     nbits: ph.nbits,
-                                    ntime: ph.min_ntime,
+                                    ntime,
                                     merkle_path: job.merkle_path.clone(),
                                     coinbase_tx_prefix: job.coinbase_tx_prefix.clone(),
                                     coinbase_tx_suffix: job.coinbase_tx_suffix.clone(),
-                                    clean_jobs: true,
+                                    extranonce_prefix: extranonce_prefix.clone(),
+                                    clean_jobs: self.mining_dialect
+                                        == Sv2MiningDialect::LegacyBraiins,
                                 });
+                            } else if self.mining_dialect == Sv2MiningDialect::SriMinNtime {
+                                warn!(job_id = job.job_id, "SV2: ignoring active SRI extended job without an applicable prevhash/time floor");
+                                return;
                             }
                         }
-                        // Always store — SetNewPrevHash may arrive later
-                        self.pending_extended_jobs.push((job.job_id, job));
+                        self.pending_extended_jobs.push(PendingExtendedJob {
+                            message: job,
+                            start,
+                            extranonce_prefix,
+                        });
                         // Bound memory: keep only the 16 most recent extended jobs
                         if self.pending_extended_jobs.len() > 16 {
                             self.pending_extended_jobs.remove(0);
@@ -1057,6 +1485,10 @@ impl Sv2MiningChannel {
                             );
                             return;
                         }
+                        if self.mining_dialect == Sv2MiningDialect::SriMinNtime {
+                            self.activate_sri_prev_hash(ph);
+                            return;
+                        }
                         info!(
                             "SV2: SetNewPrevHash for job_id={} nbits=0x{:08x}",
                             ph.job_id, ph.nbits
@@ -1065,24 +1497,26 @@ impl Sv2MiningChannel {
                         // Find the matching job — or use the most recent if job_id=0
                         let matched_job = if ph.job_id == 0 {
                             // job_id=0 means "use the latest job"
-                            self.pending_jobs.last().map(|(_, job)| job.clone())
+                            self.pending_jobs.last().map(|(_, job, _)| job.clone())
                         } else {
                             self.pending_jobs
                                 .iter()
-                                .find(|(id, _)| *id == ph.job_id)
-                                .map(|(_, job)| job.clone())
+                                .find(|(id, _, _)| *id == ph.job_id)
+                                .map(|(_, job, _)| job.clone())
                         };
 
                         // Match against either a standard job or an extended job
                         // — extended channels never receive NewMiningJob (0x15);
                         // standard channels never receive NewExtendedMiningJob (0x1f).
                         let matched_extended = if ph.job_id == 0 {
-                            self.pending_extended_jobs.last().map(|(_, j)| j.clone())
+                            self.pending_extended_jobs
+                                .last()
+                                .map(|pending| pending.message.clone())
                         } else {
                             self.pending_extended_jobs
                                 .iter()
-                                .find(|(id, _)| *id == ph.job_id)
-                                .map(|(_, j)| j.clone())
+                                .find(|pending| pending.message.job_id == ph.job_id)
+                                .map(|pending| pending.message.clone())
                         };
 
                         if let Some(job) = matched_job {
@@ -1106,6 +1540,7 @@ impl Sv2MiningChannel {
                                 merkle_path: job.merkle_path,
                                 coinbase_tx_prefix: job.coinbase_tx_prefix,
                                 coinbase_tx_suffix: job.coinbase_tx_suffix,
+                                extranonce_prefix: None,
                                 clean_jobs: true,
                             });
                         } else {
@@ -1116,9 +1551,9 @@ impl Sv2MiningChannel {
                         }
                         // Drop stale jobs
                         if ph.job_id > 0 {
-                            self.pending_jobs.retain(|(id, _)| *id >= ph.job_id);
+                            self.pending_jobs.retain(|(id, _, _)| *id >= ph.job_id);
                             self.pending_extended_jobs
-                                .retain(|(id, _)| *id >= ph.job_id);
+                                .retain(|pending| pending.message.job_id >= ph.job_id);
                         }
                         self.current_prev_hash = Some(ph);
                     }
@@ -1136,90 +1571,54 @@ impl Sv2MiningChannel {
                     "SubmitSharesSuccess",
                     frame.payload.len(),
                 );
-                // SV2 spec payload (20 bytes total):
-                //   channel_id                 u32  4 B
-                //   last_sequence_number       u32  4 B
-                //   new_submits_accepted_count u32  4 B
-                //   new_shares_sum             u64  8 B
-                if frame.payload.len() >= 20 {
-                    let channel_id = u32::from_le_bytes([
-                        frame.payload[0],
-                        frame.payload[1],
-                        frame.payload[2],
-                        frame.payload[3],
-                    ]);
-                    let last_sequence_number = u32::from_le_bytes([
-                        frame.payload[4],
-                        frame.payload[5],
-                        frame.payload[6],
-                        frame.payload[7],
-                    ]);
-                    let new_submits_accepted_count = u32::from_le_bytes([
-                        frame.payload[8],
-                        frame.payload[9],
-                        frame.payload[10],
-                        frame.payload[11],
-                    ]);
-                    let new_shares_sum = u64::from_le_bytes([
-                        frame.payload[12],
-                        frame.payload[13],
-                        frame.payload[14],
-                        frame.payload[15],
-                        frame.payload[16],
-                        frame.payload[17],
-                        frame.payload[18],
-                        frame.payload[19],
-                    ]);
-                    info!(
-                        channel_id,
-                        last_sequence_number,
-                        new_submits_accepted_count,
-                        new_shares_sum,
-                        "SV2: SubmitSharesSuccess batch"
-                    );
-                    // SV2 acks by sequence range, not job_id — caller correlates
-                    // by tracking submitted sequence numbers.
-                    self.events.push(Sv2Event::ShareAccepted {
-                        job_id: 0,
-                        last_sequence_number,
-                        new_submits_accepted_count,
-                        new_shares_sum,
-                    });
-                } else if frame.payload.len() >= 8 {
-                    // Backwards-compatible fallback: some pool implementations
-                    // shipped only the first two fields. Report what we have
-                    // and zero the rest so downstream rate accounting at least
-                    // sees acceptance.
-                    let channel_id = u32::from_le_bytes([
-                        frame.payload[0],
-                        frame.payload[1],
-                        frame.payload[2],
-                        frame.payload[3],
-                    ]);
-                    let last_sequence_number = u32::from_le_bytes([
-                        frame.payload[4],
-                        frame.payload[5],
-                        frame.payload[6],
-                        frame.payload[7],
-                    ]);
+                let legacy_single = frame.payload.len() == 8;
+                if !legacy_single && frame.payload.len() != 20 {
                     warn!(
-                        channel_id,
-                        last_sequence_number,
                         payload_bytes = frame.payload.len(),
-                        "SV2: SubmitSharesSuccess truncated below spec — reporting last_sequence_number only"
+                        "SV2: invalid success payload length"
                     );
-                    self.events.push(Sv2Event::ShareAccepted {
-                        job_id: 0,
-                        last_sequence_number,
-                        new_submits_accepted_count: 0,
-                        new_shares_sum: 0,
-                    });
-                } else {
-                    warn!(
-                        "SV2: SubmitSharesSuccess payload too short ({})",
-                        frame.payload.len()
-                    );
+                    return;
                 }
+                let Some(channel_id_bytes) =
+                    frame.payload.get(0..4).and_then(|s| s.try_into().ok())
+                else {
+                    return;
+                };
+                let channel_id = u32::from_le_bytes(channel_id_bytes);
+                if !self.targets_current_channel(channel_id) {
+                    warn!(
+                        channel_id,
+                        "SV2: ignoring success for another mining channel"
+                    );
+                    return;
+                }
+                let Some(seq_bytes) = frame.payload.get(4..8).and_then(|s| s.try_into().ok())
+                else {
+                    return;
+                };
+                let last_sequence_number = u32::from_le_bytes(seq_bytes);
+                let (new_submits_accepted_count, new_shares_sum) = if legacy_single {
+                    (0, 0)
+                } else {
+                    let (Some(count_bytes), Some(sum_bytes)) = (
+                        frame.payload.get(8..12).and_then(|s| s.try_into().ok()),
+                        frame.payload.get(12..20).and_then(|s| s.try_into().ok()),
+                    ) else {
+                        return;
+                    };
+                    (
+                        u32::from_le_bytes(count_bytes),
+                        u64::from_le_bytes(sum_bytes),
+                    )
+                };
+                self.events.push(Sv2Event::ShareAccepted {
+                    channel_id,
+                    legacy_single,
+                    job_id: 0,
+                    last_sequence_number,
+                    new_submits_accepted_count,
+                    new_shares_sum,
+                });
             }
 
             mining::SUBMIT_SHARES_ERROR => {
@@ -1229,19 +1628,44 @@ impl Sv2MiningChannel {
                     "SubmitSharesError",
                     frame.payload.len(),
                 );
-                // Payload: channel_id u32 + sequence_number u32 + error STR0_255
-                let reason = if frame.payload.len() > 8 {
-                    if let Ok((msg, _)) = decode_str(&frame.payload, 8) {
-                        msg
-                    } else {
-                        String::from_utf8_lossy(&frame.payload[8..]).to_string()
-                    }
-                } else {
-                    "unknown error".to_string()
+                if frame.payload.len() < 9 {
+                    warn!("SV2: truncated error payload");
+                    return;
+                }
+                let Some(channel_id_bytes) =
+                    frame.payload.get(0..4).and_then(|s| s.try_into().ok())
+                else {
+                    return;
                 };
-                warn!("SV2: share rejected: {}", reason);
+                let channel_id = u32::from_le_bytes(channel_id_bytes);
+                if !self.targets_current_channel(channel_id) {
+                    warn!(channel_id, "SV2: ignoring error for another mining channel");
+                    return;
+                }
+                let Some(seq_bytes) = frame.payload.get(4..8).and_then(|s| s.try_into().ok())
+                else {
+                    return;
+                };
+                let sequence_number = u32::from_le_bytes(seq_bytes);
+                // SubmitSharesError ends with exactly one STR0_255. Do not
+                // turn malformed UTF-8 or an ignored trailing field into a
+                // terminal accounting outcome for an actual submission.
+                let reason_len = usize::from(frame.payload[8]);
+                if frame.payload.len() != 9 + reason_len {
+                    warn!("SV2: invalid submit error string length");
+                    return;
+                }
+                let reason = match std::str::from_utf8(&frame.payload[9..]) {
+                    Ok(reason) => reason.to_owned(),
+                    Err(error) => {
+                        warn!(%error, "SV2: invalid submit error UTF-8");
+                        return;
+                    }
+                };
                 self.events.push(Sv2Event::ShareRejected {
-                    job_id: 0, // SV2 identifies by sequence number, not job_id
+                    channel_id,
+                    sequence_number,
+                    job_id: 0,
                     reason,
                 });
             }
@@ -1412,9 +1836,15 @@ impl Sv2MiningChannel {
                     }
                     let mut target = [0u8; 32];
                     target.copy_from_slice(&frame.payload[4..36]);
+                    target.reverse(); // U256 LE -> internal numeric BE
                     let approx_diff = approximate_difficulty_from_target(&target);
                     info!("SV2: SetTarget approx_diff≈{}", approx_diff);
-                    self.events.push(Sv2Event::DifficultyChanged(approx_diff));
+                    self.events.push(Sv2Event::TargetChanged {
+                        share_target: target,
+                    });
+                    self.events.push(Sv2Event::DifficultyChanged(
+                        pool_reported_difficulty_from_target(&target),
+                    ));
                 }
             }
 
@@ -1614,7 +2044,7 @@ impl Sv2MiningChannel {
     }
 
     pub fn fixed_custom_job_extranonce(&self) -> Option<Vec<u8>> {
-        if !self.work_selection_enabled {
+        if !self.custom_work_selected {
             return None;
         }
         let len = usize::from(self.channel_extranonce_size);
@@ -1641,7 +2071,7 @@ impl Sv2MiningChannel {
     /// time without bookkeeping — and by including `job_seq` we still get
     /// no collisions across work cycles within a channel.
     pub fn derive_custom_job_extranonce(&self, channel_id: u32, job_seq: u64) -> Option<Vec<u8>> {
-        if !self.work_selection_enabled {
+        if !self.custom_work_selected {
             return None;
         }
         let len = usize::from(self.channel_extranonce_size);
@@ -1744,6 +2174,36 @@ mod tests {
     }
 
     #[test]
+    fn setup_enforces_selected_version_and_channel_capabilities() {
+        let cases = [
+            (false, false, false, 2u16, 1u32, REQUIRES_STANDARD_JOBS, true),
+            (false, false, true, 2, 1, REQUIRES_STANDARD_JOBS | REQUIRES_VERSION_ROLLING, false),
+            (false, false, false, 2, 2, REQUIRES_STANDARD_JOBS, false),
+            (true, false, false, 2, 2, 0, true),
+            (true, true, true, 2, 0, REQUIRES_WORK_SELECTION | REQUIRES_VERSION_ROLLING, true),
+            (true, false, false, 3, 0, 0, false),
+        ];
+        for (extended, declares, rolls, version, response_flags, request_flags, accepts) in cases {
+            let mut channel = Sv2MiningChannel::new("test.worker", 500.0);
+            channel.configure_mining_setup(rolls);
+            if extended {
+                channel.enable_extended_channel();
+            }
+            if declares {
+                channel.enable_work_selection();
+            }
+
+            let setup = channel.make_setup_connection();
+            let (frame, _) = Sv2Frame::from_bytes(&setup).unwrap();
+            assert_eq!(frame.payload[5..9], request_flags.to_le_bytes());
+            let mut response = version.to_le_bytes().to_vec();
+            response.extend(response_flags.to_le_bytes());
+            let events = channel.feed_data(&make_raw_frame(mining::SETUP_CONNECTION_SUCCESS, response));
+            assert_eq!(matches!(events.as_slice(), [Sv2Event::Connected]), accepts);
+        }
+    }
+
+    #[test]
     fn test_open_channel_message() {
         let mut channel = Sv2MiningChannel::new("mypool.worker1", 1200.0);
         let msg = channel.make_open_channel();
@@ -1772,7 +2232,9 @@ mod tests {
     #[test]
     fn test_submit_share_message() {
         let mut channel = Sv2MiningChannel::new("test.worker", 500.0);
-        let msg = channel.make_submit_share(1, 42, 0xDEAD_BEEF, 1_234_567_890, 0x2000_0000);
+        let msg = channel
+            .make_submit_share(1, 42, 0xDEAD_BEEF, 1_234_567_890, 0x2000_0000)
+            .unwrap();
 
         let (frame, _) = Sv2Frame::from_bytes(&msg).unwrap();
         assert_eq!(frame.header.msg_type, mining::SUBMIT_SHARES_STANDARD);
@@ -1814,16 +2276,18 @@ mod tests {
     #[test]
     fn test_submit_share_sequence_increments() {
         let mut channel = Sv2MiningChannel::new("test", 100.0);
-        channel.make_submit_share(1, 1, 0, 0, 0);
-        channel.make_submit_share(1, 2, 0, 0, 0);
-        channel.make_submit_share(1, 3, 0, 0, 0);
+        channel.make_submit_share(1, 1, 0, 0, 0).unwrap();
+        channel.make_submit_share(1, 2, 0, 0, 0).unwrap();
+        channel.make_submit_share(1, 3, 0, 0, 0).unwrap();
         assert_eq!(channel.sequence_number(), 3);
     }
 
     #[test]
     fn test_submit_share_extended_message() {
         let mut channel = Sv2MiningChannel::new("test", 100.0);
-        let msg = channel.make_submit_share_extended(1, 2, 3, 4, 5, &[0xaa, 0xbb]);
+        let msg = channel
+            .make_submit_share_extended(1, 2, 3, 4, 5, &[0xaa, 0xbb])
+            .unwrap();
         let (frame, _) = Sv2Frame::from_bytes(&msg).unwrap();
         assert_eq!(frame.header.msg_type, mining::SUBMIT_SHARES_EXTENDED);
         assert_eq!(frame.payload.len(), 27);
@@ -1954,7 +2418,10 @@ mod tests {
         ));
         assert!(matches!(
             events.as_slice(),
-            [Sv2Event::DifficultyChanged(_)]
+            [
+                Sv2Event::TargetChanged { .. },
+                Sv2Event::DifficultyChanged(_)
+            ]
         ));
         assert_eq!(channel.state, ChannelState::Mining { channel_id: 77 });
         assert_eq!(channel.channel_extranonce_size(), 2);
@@ -1967,7 +2434,10 @@ mod tests {
         let events = channel.feed_data(&make_raw_frame(mining::SET_TARGET, target));
         assert!(matches!(
             events.as_slice(),
-            [Sv2Event::DifficultyChanged(_)]
+            [
+                Sv2Event::TargetChanged { .. },
+                Sv2Event::DifficultyChanged(_)
+            ]
         ));
 
         let mut job = Vec::new();
@@ -2009,14 +2479,9 @@ mod tests {
             panic!("expected NewJob from mock SV2 transcript");
         }
 
-        let submit = channel.make_submit_share_extended(
-            77,
-            100,
-            0xdead_beef,
-            1_700_001_010,
-            0x2000_0000,
-            &[0, 0],
-        );
+        let submit = channel
+            .make_submit_share_extended(77, 100, 0xdead_beef, 1_700_001_010, 0x2000_0000, &[0, 0])
+            .unwrap();
         let (submit_frame, _) = Sv2Frame::from_bytes(&submit).unwrap();
         assert_eq!(submit_frame.header.msg_type, mining::SUBMIT_SHARES_EXTENDED);
 
@@ -2033,6 +2498,7 @@ mod tests {
                 last_sequence_number,
                 new_submits_accepted_count,
                 new_shares_sum,
+                ..
             } => {
                 assert_eq!(*job_id, 0);
                 assert_eq!(*last_sequence_number, 1);
@@ -2159,7 +2625,13 @@ mod tests {
         let data = make_raw_frame(mining::OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, payload);
         let events = channel.feed_data(&data);
 
-        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Sv2Event::TargetChanged { .. },
+                Sv2Event::DifficultyChanged(_)
+            ]
+        ));
         assert_eq!(channel.state, ChannelState::Mining { channel_id: 77 });
         assert_eq!(channel.channel_extranonce_size(), 2);
         assert_eq!(channel.channel_extranonce_prefix(), &[0xaa, 0xbb, 0xcc]);
@@ -2173,7 +2645,7 @@ mod tests {
         // must produce DISTINCT extranonces across job sequence numbers
         // for the same channel. Pin against accidental zero-fill regression.
         let mut channel = Sv2MiningChannel::new("worker", 500.0);
-        channel.work_selection_enabled = true;
+        channel.enable_work_selection();
         channel.channel_extranonce_size = 4; // 4 bytes
 
         let extranonces: Vec<Vec<u8>> = (0u64..256)
@@ -2203,7 +2675,7 @@ mod tests {
         // Same (channel_id, job_seq) → same extranonce. Critical so the
         // miner can re-derive at submit time without bookkeeping.
         let mut channel = Sv2MiningChannel::new("worker", 500.0);
-        channel.work_selection_enabled = true;
+        channel.enable_work_selection();
         channel.channel_extranonce_size = 8;
 
         let a = channel.derive_custom_job_extranonce(42, 7);
@@ -2222,7 +2694,7 @@ mod tests {
         // Without work_selection_enabled the helper must return None,
         // matching the existing fixed_custom_job_extranonce contract.
         let mut channel = Sv2MiningChannel::new("worker", 500.0);
-        channel.work_selection_enabled = false;
+        channel.custom_work_selected = false;
         channel.channel_extranonce_size = 4;
         assert_eq!(channel.derive_custom_job_extranonce(1, 1), None);
     }
@@ -2233,7 +2705,7 @@ mod tests {
         // Anything bigger returns None to avoid 1KB+ allocations from a
         // misbehaving pool that advertises an absurd extranonce_size.
         let mut channel = Sv2MiningChannel::new("worker", 500.0);
-        channel.work_selection_enabled = true;
+        channel.enable_work_selection();
         channel.channel_extranonce_size = 33;
         assert_eq!(channel.derive_custom_job_extranonce(1, 1), None);
 
@@ -2257,7 +2729,13 @@ mod tests {
         let data = make_raw_frame(mining::OPEN_STANDARD_MINING_CHANNEL_SUCCESS, payload);
         let events = channel.feed_data(&data);
 
-        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Sv2Event::TargetChanged { .. },
+                Sv2Event::DifficultyChanged(_)
+            ]
+        ));
         assert_eq!(channel.state, ChannelState::Mining { channel_id: 99 });
         assert_eq!(channel.channel_extranonce_size(), 0);
         assert_eq!(channel.channel_extranonce_prefix(), &[0x11, 0x22]);
@@ -2378,7 +2856,10 @@ mod tests {
 
         assert!(matches!(
             events.as_slice(),
-            [Sv2Event::DifficultyChanged(_)]
+            [
+                Sv2Event::TargetChanged { .. },
+                Sv2Event::DifficultyChanged(_)
+            ]
         ));
     }
 
@@ -2560,6 +3041,7 @@ mod tests {
                 last_sequence_number,
                 new_submits_accepted_count,
                 new_shares_sum,
+                ..
             } => {
                 assert_eq!(*job_id, 0);
                 assert_eq!(*last_sequence_number, 12345);
@@ -2942,6 +3424,7 @@ mod tests {
                 merkle_path,
                 coinbase_tx_prefix,
                 coinbase_tx_suffix,
+                extranonce_prefix: None,
                 clean_jobs,
             } => {
                 assert_eq!(*job_id, 55);
@@ -2990,6 +3473,7 @@ mod tests {
                 merkle_path,
                 coinbase_tx_prefix,
                 coinbase_tx_suffix,
+                extranonce_prefix: None,
                 clean_jobs,
             } => {
                 assert_eq!(*job_id, 81);
@@ -3065,7 +3549,10 @@ mod tests {
         ));
         assert!(matches!(
             events.as_slice(),
-            [Sv2Event::DifficultyChanged(_)]
+            [
+                Sv2Event::TargetChanged { .. },
+                Sv2Event::DifficultyChanged(_)
+            ]
         ));
         assert_eq!(channel.channel_extranonce_size(), 4);
         assert_eq!(channel.channel_extranonce_prefix(), &[0xab, 0xcd]);
@@ -3078,7 +3565,10 @@ mod tests {
         let events = channel.feed_data(&make_raw_frame(mining::SET_TARGET, set_target));
         assert!(matches!(
             events.as_slice(),
-            [Sv2Event::DifficultyChanged(_)]
+            [
+                Sv2Event::TargetChanged { .. },
+                Sv2Event::DifficultyChanged(_)
+            ]
         ));
 
         // Step 4: NEW_EXTENDED_MINING_JOB (future_job=true) — must wait for prevhash
@@ -3134,6 +3624,7 @@ mod tests {
                 merkle_path: mp,
                 coinbase_tx_prefix: pfx,
                 coinbase_tx_suffix: sfx,
+                extranonce_prefix: None,
                 clean_jobs,
             } => {
                 assert_eq!(*job_id, 500);
@@ -3481,5 +3972,93 @@ mod tests {
             .map(|r| r.msg_name.as_str())
             .collect();
         assert!(names.contains(&"NewExtendedMiningJob"));
+    }
+    #[test]
+    fn submit_response_channels_and_partial_payloads_are_not_accounting_events() {
+        let mut channel = Sv2MiningChannel::new("worker", 1.0);
+        channel.state = ChannelState::Mining { channel_id: 7 };
+        channel.group_channel_id = Some(8);
+        for target in [8u32, 9] {
+            let mut payload = target.to_le_bytes().to_vec();
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&1u64.to_le_bytes());
+            assert!(channel
+                .feed_data(&make_raw_frame(mining::SUBMIT_SHARES_SUCCESS, payload))
+                .is_empty());
+            let mut error = target.to_le_bytes().to_vec();
+            error.extend_from_slice(&1u32.to_le_bytes());
+            encode_str(&mut error, "rejected");
+            assert!(channel
+                .feed_data(&make_raw_frame(mining::SUBMIT_SHARES_ERROR, error))
+                .is_empty());
+        }
+        for len in 9..20 {
+            let mut payload = vec![0; len];
+            payload[..4].copy_from_slice(&7u32.to_le_bytes());
+            assert!(channel
+                .feed_data(&make_raw_frame(mining::SUBMIT_SHARES_SUCCESS, payload))
+                .is_empty());
+        }
+        let mut error = 7u32.to_le_bytes().to_vec();
+        error.extend_from_slice(&1u32.to_le_bytes());
+        error.extend_from_slice(&[10, b'x']);
+        assert!(channel
+            .feed_data(&make_raw_frame(mining::SUBMIT_SHARES_ERROR, error))
+            .is_empty());
+    }
+
+    #[test]
+    fn checked_submit_sequence_refuses_both_builders_without_wrap() {
+        let mut channel = Sv2MiningChannel::new("worker", 1.0);
+        channel.sequence_number = u32::MAX;
+        assert!(channel.next_submit_sequence().is_err());
+        assert!(channel.make_submit_share(7, 1, 0, 0, 0).is_err());
+        assert!(channel
+            .make_submit_share_extended(7, 1, 0, 0, 0, &[])
+            .is_err());
+        assert_eq!(channel.sequence_number(), u32::MAX);
+    }
+
+    #[test]
+    fn submit_responses_require_exact_utf8_and_fixed_payloads() {
+        let mut channel = Sv2MiningChannel::new("worker", 1.0);
+        channel.state = ChannelState::Mining { channel_id: 7 };
+        let payload = |reason: &[u8]| {
+            let mut bytes = 7u32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(reason);
+            bytes
+        };
+        // Invalid UTF-8 and a declared empty string with a trailing byte must
+        // not produce any event capable of reaching share accounting.
+        for reason in [&[1, 0xff][..], &[0, 0xff][..]] {
+            let events = channel.feed_data(&make_raw_frame(
+                mining::SUBMIT_SHARES_ERROR,
+                payload(reason),
+            ));
+            assert!(events.is_empty());
+        }
+        for trailing in [1, 4] {
+            let mut success = 7u32.to_le_bytes().to_vec();
+            success.extend_from_slice(&1u32.to_le_bytes());
+            success.extend_from_slice(&1u32.to_le_bytes());
+            success.extend_from_slice(&1u64.to_le_bytes());
+            success.resize(success.len() + trailing, 0);
+            assert!(channel
+                .feed_data(&make_raw_frame(mining::SUBMIT_SHARES_SUCCESS, success,))
+                .is_empty());
+        }
+        // Empty and non-ASCII valid UTF-8 remain valid STR0_255 values.
+        for (reason, expected) in [(&[0][..], ""), (&[2, 0xc3, 0xa9][..], "é")] {
+            let events = channel.feed_data(&make_raw_frame(
+                mining::SUBMIT_SHARES_ERROR,
+                payload(reason),
+            ));
+            assert_eq!(events.len(), 1);
+            assert!(matches!(&events[0], Sv2Event::ShareRejected {
+                channel_id: 7, sequence_number: 1, reason, ..
+            } if reason == expected));
+        }
     }
 }

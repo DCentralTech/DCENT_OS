@@ -18,19 +18,19 @@
 #   /etc/dcentos/board_family       = am3
 #   /etc/dcentos/board_target       = am3-t21
 #
-# Status: NO LIVE UNIT yet. Mining is disabled and runtime admission is
+# Status: NO LIVE UNIT yet. The factory pool is blank and runtime admission is
 # management-only. S21 NoPic/TAS5782M behavior is not T21 evidence and must not
 # authorize voltage or rail control for this target.
 #
-# Override order: /data/dcentrald.toml > /etc/dcentrald.toml. Operator
-# customizations belong in /data/ (survives sysupgrade).
+# T21 activation requires qualified durable restart protection for this image.
+# Persistent operator configuration has a separate storage qualification.
 
 [general]
 hostname = "dcentos-t21"
 log_level = "info"
 
 [mining]
-enabled = false
+enabled = true
 # These are schema-valid desk-evidence hints, not release-authoritative
 # geometry. The stock topol (BHB68701/03/05, byte-identical except names)
 # settles 108 chips per chain first-party (t21_stock_topol). Stock levels
@@ -53,6 +53,7 @@ target = "am3-aml-t21"
 board_target = "am3-t21"
 
 [pool]
+protocol = "sv1"
 url = ""
 worker = ""
 password = "d=1"
@@ -143,7 +144,7 @@ enabled = true
 active = "home"
 
 [autotuner]
-# Autotune is ON by default (operator decision 2026-09-01). Safety contract:
+# Autotune ships off by default (D19). Safety contract:
 # the tuner REFUSES to tune blind - every frequency/voltage step validates
 # against the variant BoardDesc cut-ladder + published envelope BEFORE
 # execution; variants with unknown/missing envelope datums surface
@@ -151,7 +152,7 @@ active = "home"
 # profile until health + fans + temp-in-envelope (+ ExperimentalOptIn
 # operator ack) pass. Voltage autotune on am2 stays behind the
 # DCENT_AM2_VOLTAGE_AUTOTUNE live-safety fence.
-enabled = true
+enabled = false
 min_freq_mhz = 200
 max_freq_mhz = 500
 

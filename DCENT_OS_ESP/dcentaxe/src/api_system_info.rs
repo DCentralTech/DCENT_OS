@@ -26,7 +26,7 @@ use serde::Serialize;
 pub struct SystemInfoResponse<'a> {
     // ── Power / Electrical ──
     pub power: f32,
-    pub voltage: f32,
+    pub voltage: Option<f32>,
     pub current: f32,
     pub max_power: f32,
     pub nominal_voltage: u16,
@@ -96,7 +96,22 @@ pub struct SystemInfoResponse<'a> {
 
     // ── Voltage / Frequency ──
     pub core_voltage: u16,
-    pub core_voltage_actual: u16,
+    #[serde(flatten, serialize_with = "crate::vcore_wire::serialize")]
+    pub core_voltage_actual: Option<u16>,
+    pub ds4432u_ack_required: bool,
+    pub ds4432u_risk: Option<&'static str>,
+    pub ds4432u_inhibited: bool,
+    pub ds4432u_accepted: bool,
+    pub work_admitted: bool,
+    pub resume_available: bool,
+    pub owner_pool_saved: bool,
+    pub tps_verified_revision: Option<&'a str>,
+    pub cutoff_attempted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutoff_error: Option<&'a str>,
+    pub work_dispatched: bool,
+    pub ds4432u_scope: Option<&'a str>,
+    pub ds4432u_challenge: Option<&'a str>,
     pub frequency: f32,
 
     // ── WiFi ──
@@ -179,6 +194,10 @@ pub struct SystemInfoResponse<'a> {
     pub reset_reason: &'a str,
     pub safe_mode: bool,
     pub wdt_reset_count: u8,
+    pub recovery_reset_count: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_reason: Option<&'a str>,
+    pub ota_trial_state: &'static str,
     pub coredump_present: bool,
     /// Optional — if `None`, omitted from JSON output to keep wire-format
     /// byte-identical to the legacy json!{} block (which never emitted these).

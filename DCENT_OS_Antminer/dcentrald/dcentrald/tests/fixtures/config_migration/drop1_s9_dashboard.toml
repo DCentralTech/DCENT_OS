@@ -1,0 +1,33 @@
+# Sanitized S9 dashboard save. The empty-credential broker uses anonymous MQTT.
+[general]
+schema_version = 1
+hostname = "drop1-s9"
+
+[pool]
+url = "stratum+tcp://pool.example.invalid:3333"
+worker = "fixture.s9"
+
+[mining]
+enabled = true
+
+[autotuner]
+target_mode = "power"
+target_watts = 900
+
+[mqtt]
+enabled = true
+broker = "mqtt://broker.example.invalid:1883"
+topic_prefix = "dcentrald"
+discovery = true
+publish_interval_s = 30
+
+[autotuner.schedule]
+enabled = true
+timezone_offset_hours = -5
+ramp_duration_s = 60
+
+[[autotuner.schedule.slots]]
+start_hour = 22
+end_hour = 6
+target_watts = 600
+label = "night"

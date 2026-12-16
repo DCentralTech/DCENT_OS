@@ -123,6 +123,18 @@ def measurement_template(gate: str, target: dict[str, Any]) -> dict[str, Any]:
             "recovery_boot_verified": False,
             "candidate_restored_after_test": False,
             "accepted_share_after_recovery": False,
+            "slot_observation_guide": {
+                "previous_slot": None,
+                "previous_image_sha256": None,
+                "trial_slot": None,
+                "trial_image_sha256": None,
+                "restored_slot": None,
+                "restored_image_sha256": None,
+                "bootloader_sha256": None,
+                "factory_image_sha256": None,
+                "rollback_trigger_observed": None,
+                "serial_trace_reference": None,
+            },
         },
         "sustained-soak": {
             "duration_seconds": None,

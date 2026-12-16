@@ -113,7 +113,29 @@ impl Default for ChipData {
 /// Live hardware telemetry (updated by main heartbeat loop).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Telemetry {
-    pub voltage_mv: f32,
+    /// VCORE from this polling interval (fresh calibrated ADC on DS4432U,
+    /// PMBus readback on TPS546/TPS5364x). Never echoed from command.
+    pub voltage_mv: Option<f32>,
+    /// True iff `voltage_mv` is fresh (<10s), calibrated, and matches the active command.
+    pub voltage_mv_valid: bool,
+    /// Last core voltage setpoint commanded to the rail (mV).
+    pub voltage_command_mv: u16,
+    /// Age of the latest valid VCORE sample in milliseconds.
+    pub voltage_sample_age_ms: u64,
+    /// Latched VCORE readback / mismatch fault detail, if any.
+    pub vcore_fault_detail: Option<String>,
+    pub ds4432u_ack_required: bool,
+    pub ds4432u_risk: bool,
+    pub tps_verified_revision: Option<String>,
+    pub ds4432u_inhibited: bool,
+    pub ds4432u_accepted: bool,
+    pub ds4432u_scope: Option<String>,
+    pub ds4432u_challenge: String,
+    pub work_admitted: bool,
+    pub resume_available: bool,
+    pub cutoff_attempted: bool,
+    pub cutoff_error: Option<String>,
+    pub work_dispatched: bool,
     pub current_ma: f32,
     pub power_w: f32,
     pub input_voltage_mv: f32,
@@ -163,6 +185,14 @@ pub struct Telemetry {
     pub safe_mode: bool,
     /// Task-watchdog reset counter within the current 300-second window.
     pub wdt_reset_count: u8,
+    /// Aggregate qualifying recovery reset count (WDT + panic + brownout) in the 300s window.
+    pub recovery_reset_count: u8,
+    /// Observed reset cause that triggered/contributed to recovery safe mode, if any.
+    pub recovery_reason: Option<String>,
+    /// Clock confidence of the persisted crash window ("wall", "unknown").
+    pub recovery_clock_confidence: &'static str,
+    /// Observed ESP-IDF OTA image trial state ("valid", "pending-verify", "new", "invalid", "aborted", "unknown").
+    pub ota_trial_state: &'static str,
     /// HALT-6 / XPSAFE-7: true when the board has NO fan-tach proof available
     /// (`tach_proof_required()==false`), so the FAN STALL kill is heuristic-only
     /// and the thermal ladder is the backstop. Surfaced so the dashboard/self-test
@@ -230,7 +260,23 @@ pub fn unix_time_ms() -> u64 {
 impl Default for Telemetry {
     fn default() -> Self {
         Self {
-            voltage_mv: 0.0,
+            voltage_mv: None,
+            voltage_mv_valid: false,
+            voltage_command_mv: 0,
+            voltage_sample_age_ms: 0,
+            vcore_fault_detail: None,
+            ds4432u_ack_required: false,
+            ds4432u_risk: false,
+            tps_verified_revision: None,
+            ds4432u_inhibited: false,
+            ds4432u_accepted: false,
+            ds4432u_scope: None,
+            ds4432u_challenge: String::new(),
+            work_admitted: false,
+            resume_available: false,
+            cutoff_attempted: false,
+            cutoff_error: None,
+            work_dispatched: false,
             current_ma: 0.0,
             power_w: 0.0,
             input_voltage_mv: 0.0,
@@ -261,6 +307,10 @@ impl Default for Telemetry {
             coredump_present: false,
             safe_mode: false,
             wdt_reset_count: 0,
+            recovery_reset_count: 0,
+            recovery_reason: None,
+            recovery_clock_confidence: "unknown",
+            ota_trial_state: "unknown",
             fan_proof_heuristic_only: true,
             chip_temp_is_ambient_proxy: false,
         }

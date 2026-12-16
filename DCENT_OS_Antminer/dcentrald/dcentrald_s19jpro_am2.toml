@@ -46,9 +46,9 @@
 # Schema: this file only uses keys that exist in dcentrald/src/config.rs
 # Serde structs. Legacy hand-invented sections ([platform] / [chain] / [pic] /
 # [fan] / [safety] / [voltage] / [frequency]) were silently dropped by
-# the TOML parser and have been removed. Agent δ may reintroduce new sections
+# the TOML parser and have been removed. Future revisions may reintroduce new sections
 # after landing the matching config.rs struct additions — see TODO markers.
-# Phase 5B Agent D landed [psu]; other sections still pending.
+# Phase 5B landed [psu]; other sections still pending.
 
 [general]
 hostname = "dcentos-s19jpro-am2"
@@ -214,9 +214,9 @@ heartbeat_off_ms = 900
 flash_on_accepted_share = true
 flash_on_rejected_share = true
 
-# --- Agent δ TODO ---
+# --- Pending schema TODO ---
 # The following sections were in the legacy config but are NOT recognized by
-# the current dcentrald_config Serde schema (Phase 5B Agent D landed [psu]):
+# the current dcentrald_config Serde schema (Phase 5B landed [psu]):
 #   [platform]   — platform / board_family / board_target / model
 #   [chain]      — chain_count / chips_per_chain / cores_per_chip / init_baud /
 #                  mining_baud / cmd_device_chain1 / cmd_device_chain2
@@ -229,6 +229,6 @@ flash_on_rejected_share = true
 #   [voltage]    — min_mv / max_mv
 #   [frequency]  — min_mhz / max_mhz
 #
-# Agent δ owns config.rs — when new Serde structs land, paste the sections
+# config.rs — when new Serde structs land, paste the sections
 # back in with matching key names. Until then, keeping them here would silently
 # no-op (worse: gives a false sense of control over values the daemon ignores).

@@ -1,5 +1,7 @@
 # BitAxe Hex Supra (board 702) — MAC 30:ED:A0:AF:21:A0
 
+[Support DCENT_OS](https://d-central.tech/fund/)
+
 Flashed from stock AxeOS to DCENT_axe v0.3.0 (`bitaxe-hex-supra`) on 2026-09-03.
 
 ## Stock backup (restore path)

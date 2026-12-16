@@ -726,6 +726,59 @@ impl SerialChain {
         }
     }
 
+    /// Deadline-accurate readiness gate for read loops (HP-02, 2026-11-03,
+    /// hash-parity round 2). The port is configured VMIN=0/VTIME=1, so a
+    /// bare `read` on a quiet UART legally blocks ~100 ms regardless of the
+    /// caller's deadline — inside a multi-UART round-robin nonce read
+    /// (S21/BM1368: 3 UART paths, every chain visited per round) that one
+    /// syscall head-of-line-blocks every sibling chain's pickup and the
+    /// actor's TX arm with it (degraded pickup ~210 frames/s against the
+    /// ~364 frames/s diff-128 demand at stock 200 TH/s; see
+    /// `read_response_timeout` in `serial_chain.rs`). `poll(2)` waits at
+    /// most `timeout` for readable status, so loops that gate their
+    /// `read_bytes` on this can never overshoot their deadline: a silent
+    /// sibling costs at most its own bounded slot, never the round.
+    ///
+    /// Returns `true` when the port is readable, or has a pending error the
+    /// immediately following `read_bytes` will surface through its existing
+    /// error path (`POLLERR` is included for exactly that reason); `false`
+    /// when nothing became readable within `timeout`. A hung-up or invalid
+    /// descriptor returns an I/O error even when Linux also reports `POLLIN`.
+    pub fn poll_readable(&self, timeout: std::time::Duration) -> Result<bool> {
+        let mut retries = 3;
+        loop {
+            let mut fds = libc::pollfd {
+                fd: self.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout_ms = timeout
+                .as_millis()
+                .min(i32::MAX as u128) as libc::c_int;
+            // SAFETY: `fds` is one local pollfd bound to this SerialChain's
+            // owned descriptor; poll only writes `revents`.
+            let ret = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
+            if ret < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted && retries > 0 {
+                    retries -= 1;
+                    continue;
+                }
+                return Err(HalError::Io(error));
+            }
+            if fds.revents & libc::POLLNVAL != 0 {
+                return Err(HalError::Io(std::io::Error::from_raw_os_error(libc::EBADF)));
+            }
+            if fds.revents & libc::POLLHUP != 0 {
+                return Err(HalError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    format!("serial port {} hung up", self.path),
+                )));
+            }
+            return Ok(fds.revents & (libc::POLLIN | libc::POLLERR) != 0);
+        }
+    }
+
     /// Set the serial port to non-blocking mode (O_NONBLOCK).
     pub fn set_nonblocking(&mut self) -> Result<()> {
         use std::os::unix::io::AsRawFd;
@@ -896,6 +949,13 @@ const LSR_DR: u32 = 0x01; // Data Ready (RX has data)
 const LSR_THRE: u32 = 0x20; // TX Holding Register Empty
 const LSR_TEMT: u32 = 0x40; // TX shift register empty
 const LSR_TX_IDLE: u32 = LSR_THRE | LSR_TEMT;
+
+/// Bounded true-sleep slice between MMIO LSR readiness checks (RP-01):
+/// an idle devmem UART costs one hrtimer wakeup per slice instead of a
+/// yield_now() spin; 500 µs is finer than stock cgminer's cgsleep_ms(1)
+/// precedent on the same hardware class while costing ~4 wakeups per 2 ms
+/// read window.
+pub(crate) const DEVMEM_POLL_SLICE: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// LCR bit masks.
 const LCR_DLAB: u32 = 0x80; // Divisor Latch Access Bit
@@ -2266,11 +2326,19 @@ impl DevmemUart {
             } else if std::time::Instant::now() >= deadline {
                 break;
             } else {
-                // Brief yield to avoid burning 100% CPU
-                std::thread::yield_now();
+                // RP-01: a true bounded sleep between LSR checks — an idle
+                // UART costs one hrtimer wakeup per slice, not a
+                // yield_now() spin burning the whole core (stock cgminer's
+                // own loop sleeps cgsleep_ms(1) on this hardware class).
+                std::thread::sleep(DEVMEM_POLL_SLICE);
             }
         }
         n
+    }
+
+    /// Whether the RX holding register has data (LSR data-ready bit).
+    pub(crate) fn data_ready(&self) -> bool {
+        self.read_reg(UART_LSR) & LSR_DR != 0
     }
 
     /// Discard a bounded stale RX window without touching TX or UART control.
@@ -3021,3 +3089,8 @@ mod custom_baud_abi_tests;
 
 #[path = "serial_baud_transition.rs"]
 pub(crate) mod baud_transition;
+
+// Supplied-FD metadata observation only; no CV mining route or implicit open.
+#[cfg(target_os = "linux")]
+#[path = "serial_cv_tty_readback.rs"]
+pub mod cv_tty_readback;

@@ -5,7 +5,7 @@ hostname = "dcentos-s19jproa"
 log_level = "info"
 
 [mining]
-enabled = false
+enabled = true
 model = "s19jproa"
 frequency_mhz = 400
 voltage_mv = 12800

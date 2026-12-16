@@ -14,6 +14,7 @@ declare global {
 }
 
 const statusBody = {
+  mining_capable: true, mining_operation: { consent: 'covered', interlock: 'clear', pool_configured: true, hashing: true },
   hashrate_ghs: 12_000,
   hashrate_5s_ghs: 12_000,
   accepted: 12,
@@ -552,6 +553,8 @@ beforeEach(() => {
     statusCode: 200,
     body: thermalPostureBody,
   });
+  cy.intercept("GET", "/api/mining/chain/presence", { statusCode: 404, body: {} });
+  cy.intercept("GET", "/api/chains/info", { statusCode: 404, body: {} });
   cy.intercept("GET", "/api/mining/work/posture", {
     statusCode: 200,
     body: miningWorkPostureBody,
@@ -579,6 +582,19 @@ beforeEach(() => {
   cy.intercept("GET", "/api/history/shares", {
     statusCode: 200,
     body: { events: [] },
+  });
+  cy.intercept("GET", "/api/metrics/chain-history?window=*", {
+    statusCode: 200,
+    body: {
+      profile: "dcentos.chain-history/v1",
+      cadence_s: 10,
+      window_s: 3600,
+      retention_s: 7200,
+      now_ms: 0,
+      sample_count: 0,
+      chains: [],
+      fans: [],
+    },
   });
   cy.intercept("GET", "/api/autotuner/status", {
     statusCode: 200,

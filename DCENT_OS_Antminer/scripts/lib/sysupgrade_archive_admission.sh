@@ -34,19 +34,23 @@ dcent_sysupgrade_archive_admit() (
     dcent_archive_token="dcent-sysupgrade-archive.$$.${PPID:-0}"
     dcent_member_list="$dcent_archive_scratch/$dcent_archive_token.members"
     dcent_member_types="$dcent_archive_scratch/$dcent_archive_token.types"
+    dcent_member_listing="$dcent_archive_scratch/$dcent_archive_token.listing"
     dcent_manifest="$dcent_archive_scratch/$dcent_archive_token.manifest"
     dcent_manifest_status="$dcent_archive_scratch/$dcent_archive_token.manifest-status"
     dcent_manifest_paths="$dcent_archive_scratch/$dcent_archive_token.manifest-paths"
     dcent_payload_paths="$dcent_archive_scratch/$dcent_archive_token.payload-paths"
     dcent_manifest_tar_err="$dcent_archive_scratch/$dcent_archive_token.manifest-tar.err"
     dcent_manifest_dd_err="$dcent_archive_scratch/$dcent_archive_token.manifest-dd.err"
-    trap 'rm -f "$dcent_member_list" "$dcent_member_types" "$dcent_manifest" "$dcent_manifest_status" "$dcent_manifest_paths" "$dcent_payload_paths" "$dcent_manifest_tar_err" "$dcent_manifest_dd_err"' EXIT
+    trap 'rm -f "$dcent_member_list" "$dcent_member_types" "$dcent_member_listing" "$dcent_manifest" "$dcent_manifest_status" "$dcent_manifest_paths" "$dcent_payload_paths" "$dcent_manifest_tar_err" "$dcent_manifest_dd_err"' EXIT
     trap 'exit 1' HUP INT TERM
 
     tar tf "$dcent_archive_path" >"$dcent_member_list" 2>/dev/null ||
         dcent_archive_error "archive cannot be listed"
-    tar tvf "$dcent_archive_path" 2>/dev/null |
-        awk '{
+    # POSIX pipelines report the final command status. Keep tar's verdict
+    # separate so a complete listing followed by an I/O error cannot admit.
+    tar tvf "$dcent_archive_path" >"$dcent_member_listing" 2>/dev/null ||
+        dcent_archive_error "archive member types cannot be listed"
+    awk '{
             type = substr($0, 1, 1)
             # BusyBox tar renders a hardlink with regular-file mode bits and
             # an explicit "name -> target" suffix, while GNU tar uses type
@@ -54,7 +58,7 @@ dcent_sysupgrade_archive_admit() (
             # so this distinction is unambiguous for admitted envelopes.
             if (type == "-" && index($0, " -> ")) type = "h"
             print type
-        }' >"$dcent_member_types" ||
+        }' "$dcent_member_listing" >"$dcent_member_types" ||
         dcent_archive_error "archive member types cannot be listed"
 
     dcent_member_count=$(awk 'END { print NR + 0 }' "$dcent_member_list")
@@ -130,10 +134,14 @@ dcent_sysupgrade_archive_admit() (
                 bad = 1
                 next
             }
+            # Structural inventory admission for stock95 companions grants NO
+            # recovery-write authority: ordinary OTA rejects stock95 artifacts
+            # unless the signed manifest carries storage_profile=am1-s9-stock95-v1.
             if (leaf != "kernel" && leaf != "root" && leaf != "METADATA" &&
                 leaf != "SHA256SUMS" && leaf != "MANIFEST.json" &&
                 leaf != "MANIFEST.sig" && leaf != "release_ed25519.pub" &&
-                leaf != "fpga_bitstream.bit") {
+                leaf != "fpga_bitstream.bit" &&
+                !(prefix == "sysupgrade-am1-s9" && (leaf == "stock95-updater.tar" || leaf == "system.bit.gz" || leaf == "recovery.itb"))) {
                 printf "Error: sysupgrade archive admission: unknown member leaf: %s\n", leaf > "/dev/stderr"
                 bad = 1
             }
@@ -235,6 +243,16 @@ dcent_sysupgrade_archive_admit() (
     [ "$dcent_path_key_count" = "$dcent_parsed_path_count" ] ||
         dcent_archive_error "MANIFEST.json payload paths are not in canonical one-path-per-line form"
 
+    # Signed stock95 artifacts use file/size/sha256 descriptors. This step
+    # only reconciles safe archive leaves; typed profile/signature authority
+    # remains mandatory in each mutation owner before these bytes are used.
+    if [ "$dcent_prefix" = sysupgrade-am1-s9 ]; then
+        sed -n 's/.*"file"[[:space:]]*:[[:space:]]*"\(stock95-updater\.tar\|system\.bit\.gz\|recovery\.itb\)".*/\1/p' \
+            "$dcent_manifest" | while IFS= read -r dcent_artifact_leaf; do
+                printf '%s/%s\n' "$dcent_prefix" "$dcent_artifact_leaf"
+            done >>"$dcent_manifest_paths"
+    fi
+
     awk -v prefix="$dcent_prefix" '
         {
             path = $0
@@ -250,7 +268,8 @@ dcent_sysupgrade_archive_admit() (
             }
             leaf = substr(path, length(prefix) + 2)
             if (leaf != "kernel" && leaf != "root" && leaf != "METADATA" &&
-                leaf != "release_ed25519.pub" && leaf != "fpga_bitstream.bit") {
+                leaf != "release_ed25519.pub" && leaf != "fpga_bitstream.bit" &&
+                !(prefix == "sysupgrade-am1-s9" && (leaf == "stock95-updater.tar" || leaf == "system.bit.gz" || leaf == "recovery.itb"))) {
                 printf "Error: sysupgrade archive admission: unknown manifest payload path: %s\n", path > "/dev/stderr"
                 bad = 1
             }
@@ -261,7 +280,8 @@ dcent_sysupgrade_archive_admit() (
     awk -v prefix="$dcent_prefix" '
         $0 == prefix "/kernel" || $0 == prefix "/root" ||
         $0 == prefix "/METADATA" || $0 == prefix "/release_ed25519.pub" ||
-        $0 == prefix "/fpga_bitstream.bit" { print }
+        $0 == prefix "/fpga_bitstream.bit" ||
+        (prefix == "sysupgrade-am1-s9" && ($0 == prefix "/stock95-updater.tar" || $0 == prefix "/system.bit.gz" || $0 == prefix "/recovery.itb")) { print }
     ' "$dcent_member_list" >"$dcent_payload_paths"
 
     dcent_metadata_member="$dcent_prefix/METADATA"

@@ -5,6 +5,9 @@
 > surface. Fill in dates/firms; hand the auditor exactly the artifact bundle
 > defined in §3.
 
+
+> **Transitional signing key (binding notice).** Current release signatures use the TRANSITIONAL development beta key (published fingerprint — see `KEY_CEREMONY_TEMPLATE.md`); the production multi-custodian ceremony runbook is public. This notice rotates off in one publish when the ceremony completes.
+
 **Fund / support DCENT_:** https://d-central.tech/fund/
 
 ## 1. Proposed scope (three work packages)

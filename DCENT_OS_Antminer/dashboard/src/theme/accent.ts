@@ -22,10 +22,10 @@
      regression on the default theme that ~all users see. Only a non-default
      accent injects derived values.
 
-   - Hacker mode (`.mode-hacker`): the design spec is "affects every mode".
-     Wave 4 honours that WITHOUT regressing Hacker's #00FF41 phosphor-green
+   - Advanced mode (`.mode-hacker`): the design spec is "affects every mode".
+     Wave 4 honours that WITHOUT regressing Advanced's #00FF41 phosphor-green
      identity: the default "D-Central" accent injects NOTHING, so
-     `.mode-hacker { --accent:#00FF41 }` (advanced.css) still wins and Hacker
+     `.mode-hacker { --accent:#00FF41 }` (advanced.css) still wins and Advanced
      stays green out of the box. Only a NON-default accent (a preset or
      custom hex the operator explicitly chose) extends the override to
      `.mode-hacker` and recolors it — exactly what "affects every mode" with

@@ -1,0 +1,414 @@
+Subject: [PATCH] k230-nano3s: carry actual NAND load slots to Linux
+
+Upstream-Status: Inappropriate [DCENT updater handoff]
+
+--- a/arch/riscv/cpu/start.S
++++ b/arch/riscv/cpu/start.S
+@@ -49,6 +49,14 @@
+ 	 */
+ 	mv	tp, a0
+ 	mv	s1, a1
++#if defined(CONFIG_TARGET_K230_NANO3S) && !defined(CONFIG_XPL_BUILD)
++	/* Preserve the SPL load witness through early C calls. */
++	mv	s3, zero
++	not	t0, a2
++	bne	t0, a3, 1f
++	mv	s3, a2
++1:
++#endif
+ 
+ 	/*
+ 	 * Set the global data pointer to a known value in case we get a very
+@@ -170,6 +178,9 @@
+ 	mv      a0, s0
+ 	jal	board_init_f_init_reserve
+ 
++#if defined(CONFIG_TARGET_K230_NANO3S) && !defined(CONFIG_XPL_BUILD)
++	SREG	s3, GD_NANO3S_LOAD_TAG(gp)
++#endif
+ 	SREG	s1, GD_FIRMWARE_FDT_ADDR(gp)
+ 	/* save the boot hart id to global_data */
+ 	SREG	tp, GD_BOOT_HART(gp)
+--- a/arch/riscv/include/asm/global_data.h
++++ b/arch/riscv/include/asm/global_data.h
+@@ -20,6 +20,9 @@
+ struct arch_global_data {
+ 	long boot_hart;		/* boot hart id */
+ 	phys_addr_t firmware_fdt_addr;
++#ifdef CONFIG_TARGET_K230_NANO3S
++	unsigned long nano3s_load_tag;
++#endif
+ #if CONFIG_IS_ENABLED(RISCV_ACLINT)
+ 	void __iomem *aclint;	/* aclint base address */
+ #endif
+--- a/arch/riscv/lib/asm-offsets.c
++++ b/arch/riscv/lib/asm-offsets.c
+@@ -13,6 +13,9 @@
+ 
+ int main(void)
+ {
++#ifdef CONFIG_TARGET_K230_NANO3S
++	DEFINE(GD_NANO3S_LOAD_TAG, offsetof(gd_t, arch.nano3s_load_tag));
++#endif
+ 	DEFINE(GD_BOOT_HART, offsetof(gd_t, arch.boot_hart));
+ 	DEFINE(GD_FIRMWARE_FDT_ADDR, offsetof(gd_t, arch.firmware_fdt_addr));
+ #if !CONFIG_IS_ENABLED(XIP)
+--- /dev/null
++++ b/board/canaan/common/nano3s_loaded_slots.h
+@@ -0,0 +1,112 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef NANO3S_LOADED_SLOTS_H
++#define NANO3S_LOADED_SLOTS_H
++
++/* RISC-V a2 carries a tag, a3 its complement. a0 and a1 retain their
++ * hart/FDT meanings. A legacy entry or direct non-NAND load gives no slot. */
++#define NANO3S_UBOOT_TAG_A 0x4443454e54335341UL
++#define NANO3S_UBOOT_TAG_B 0x4443454e54335342UL
++
++/* One-attempt trial boot policy for redundant-env A/B OTA rollback. */
++#define DCENT_TRIAL_MAX_ATTEMPTS 1UL
++
++enum nano3s_trial_decision {
++    NANO3S_TRIAL_NONE = 0,
++    NANO3S_TRIAL_BOOT_CANDIDATE = 1,
++    NANO3S_TRIAL_ROLLBACK = 2,
++};
++
++static inline int nano3s_valid_slot(const char *slot)
++{
++    return slot && (slot[0] == 'A' || slot[0] == 'B') && slot[1] == '\0';
++}
++
++static inline enum nano3s_trial_decision nano3s_evaluate_trial(
++    const char *pending,
++    const char *attempts_str,
++    const char *prev_linux,
++    const char *prev_rootfs,
++    const char *prev_app,
++    unsigned long *next_attempts)
++{
++    if (next_attempts)
++        *next_attempts = 0;
++    if (!pending || pending[0] != '1' || pending[1] != '\0')
++        return NANO3S_TRIAL_NONE;
++    int have_prev = nano3s_valid_slot(prev_linux) &&
++                    nano3s_valid_slot(prev_rootfs) &&
++                    nano3s_valid_slot(prev_app);
++    unsigned long attempts = 0;
++    int valid_num = attempts_str && attempts_str[0] != '\0';
++    if (valid_num) {
++        for (const char *p = attempts_str; *p; ++p) {
++            if (*p < '0' || *p > '9') {
++                valid_num = 0;
++                break;
++            }
++            if (attempts > 1000000UL) {
++                valid_num = 0;
++                break;
++            }
++            attempts = attempts * 10UL + (unsigned long)(*p - '0');
++        }
++    }
++    if (valid_num && attempts < DCENT_TRIAL_MAX_ATTEMPTS) {
++        if (next_attempts)
++            *next_attempts = attempts + 1UL;
++        return NANO3S_TRIAL_BOOT_CANDIDATE;
++    }
++    return have_prev ? NANO3S_TRIAL_ROLLBACK : NANO3S_TRIAL_NONE;
++}
++
++static inline unsigned long nano3s_slot_tag(char slot)
++{
++    return slot == 'A' ? NANO3S_UBOOT_TAG_A : slot == 'B' ? NANO3S_UBOOT_TAG_B : 0;
++}
++
++static inline char nano3s_slot_from_tag(unsigned long tag)
++{
++    return tag == NANO3S_UBOOT_TAG_A ? 'A' : tag == NANO3S_UBOOT_TAG_B ? 'B' : 0;
++}
++
++static inline char nano3s_slot_from_offset(unsigned long actual, unsigned long a,
++                                           unsigned long b)
++{
++    return actual == a ? 'A' : actual == b ? 'B' : 0;
++}
++
++static inline void nano3s_publish_slots(void *dtb, unsigned long tag, char loaded_slot)
++{
++    int chosen = fdt_path_offset(dtb, "/chosen");
++    if (chosen < 0)
++        return;
++    const char *uboot_field = "dcent,loaded-uboot-slot";
++    const char *linux_field = "dcent,loaded-linux-slot";
++    char uboot[] = {nano3s_slot_from_tag(tag), 0}, linux_slot[] = {loaded_slot, 0};
++    /* A DTB from a prior boot cannot supply either observation. */
++    fdt_delprop(dtb, chosen, uboot_field);
++    fdt_delprop(dtb, chosen, linux_field);
++    if (!uboot[0] || (loaded_slot != 'A' && loaded_slot != 'B'))
++        return;
++    if (fdt_setprop(dtb, chosen, uboot_field, uboot, sizeof uboot) < 0 ||
++        fdt_setprop(dtb, chosen, linux_field, linux_slot, sizeof linux_slot) < 0) {
++        fdt_delprop(dtb, chosen, uboot_field);
++        fdt_delprop(dtb, chosen, linux_field);
++    }
++}
++
++static inline void nano3s_publish_trial_state(void *dtb, int trial_pending, int spl_trial_aware)
++{
++    int chosen = fdt_path_offset(dtb, "/chosen");
++    if (chosen < 0)
++        return;
++    const char *trial_field = "dcent,trial-pending";
++    const char *spl_field = "dcent,spl-trial-aware";
++    char trial_val[] = {trial_pending ? '1' : '0', 0};
++    char spl_val[] = {spl_trial_aware ? '1' : '0', 0};
++    fdt_delprop(dtb, chosen, trial_field);
++    fdt_delprop(dtb, chosen, spl_field);
++    (void)fdt_setprop(dtb, chosen, trial_field, trial_val, sizeof trial_val);
++    (void)fdt_setprop(dtb, chosen, spl_field, spl_val, sizeof spl_val);
++}
++#endif
+--- a/board/canaan/common/k230_img.c
++++ b/board/canaan/common/k230_img.c
+@@ -29,6 +29,77 @@
+ #include <asm/global_data.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
++
++#include "nano3s_loaded_slots.h"
++#if defined(CONFIG_TARGET_K230_NANO3S) && !defined(CONFIG_XPL_BUILD)
++#include <env.h>
++
++static int nano3s_trial_evaluated;
++static int nano3s_trial_active;
++
++/* Redundant-env trial-boot state machine:
++ * - On first boot with dcent_trial_pending=1 and dcent_trial_attempts=0,
++ *   persists dcent_trial_attempts=1 before booting the candidate Linux slot.
++ * - On subsequent boot without userspace health confirmation (or if saving
++ *   the attempt counter fails), rolls back linux/rootfs/app to dcent_prev_*
++ *   and clears dcent_trial_pending=0 / dcent_trial_attempts=0. */
++static void nano3s_apply_trial_policy(void)
++{
++	if (nano3s_trial_evaluated)
++		return;
++	nano3s_trial_evaluated = 1;
++	const char *pending = env_get("dcent_trial_pending");
++	const char *attempts = env_get("dcent_trial_attempts");
++	const char *prev_linux = env_get("dcent_prev_linux_partition");
++	const char *prev_rootfs = env_get("dcent_prev_rootfs_partition");
++	const char *prev_app = env_get("dcent_prev_app_partition");
++	/* Copy slot strings out of U-Boot's live env hash table before any
++	 * env_set()/env_save() call can relocate or free the table entries. */
++	char saved_linux[2] = {0, 0};
++	char saved_rootfs[2] = {0, 0};
++	char saved_app[2] = {0, 0};
++	int have_prev = nano3s_valid_slot(prev_linux) &&
++			nano3s_valid_slot(prev_rootfs) &&
++			nano3s_valid_slot(prev_app);
++	if (have_prev) {
++		saved_linux[0] = prev_linux[0];
++		saved_rootfs[0] = prev_rootfs[0];
++		saved_app[0] = prev_app[0];
++	}
++	unsigned long next_attempts = 0;
++	enum nano3s_trial_decision decision = nano3s_evaluate_trial(
++		pending, attempts,
++		have_prev ? saved_linux : NULL,
++		have_prev ? saved_rootfs : NULL,
++		have_prev ? saved_app : NULL,
++		&next_attempts);
++	if (decision == NANO3S_TRIAL_BOOT_CANDIDATE) {
++		char buf[16];
++		snprintf(buf, sizeof(buf), "%lu", next_attempts);
++		env_set("dcent_trial_attempts", buf);
++		if (env_save() != 0)
++			decision = NANO3S_TRIAL_ROLLBACK;
++		else
++			nano3s_trial_active = 1;
++	}
++	if (decision == NANO3S_TRIAL_ROLLBACK && have_prev) {
++		printf("dcent: Nano 3S OTA trial rollback -> linux=%s rootfs=%s app=%s\n",
++		       saved_linux, saved_rootfs, saved_app);
++		env_set("linux_partition", saved_linux);
++		env_set("rootfs_partition", saved_rootfs);
++		env_set("app_partition", saved_app);
++		env_set("dcent_trial_pending", "0");
++		env_set("dcent_trial_attempts", "0");
++		(void)env_save();
++		nano3s_trial_active = 0;
++	}
++}
++#endif
++
++/* Only the NAND read path can set one of these per-call observations. */
++struct loaded_slots {
++	char uboot, linux_slot;
++};
+ 
+ #define PUFRT_OTP_ADDR			(PUFIOT_ADDR_START + RT_ADDR_OFFSET + 0x400)
+ #define OTP_BLOCK_PRODUCT_MISC_ADDR	12
+@@ -198,7 +269,7 @@
+ 	return 0;
+ }
+ 
+-static int k230_boot_linux_uimage(image_header_t *pUh)
++static int k230_boot_linux_uimage(image_header_t *pUh, char loaded_slot)
+ {
+ 	int ret = 0;
+ 
+@@ -225,6 +296,13 @@
+ #ifdef USE_UBOOT_BOOTARGS
+ 		len = fdt_shrink_to_minimum((void *)dtb, 0x100);
+ 		ret = fdt_chosen((void *)dtb);
++#ifdef CONFIG_TARGET_K230_NANO3S
++		/* Slot disclosure is optional for boot. OTA requires both witnesses. */
++		nano3s_publish_slots((void *)dtb, ret ? 0 : gd->arch.nano3s_load_tag, loaded_slot);
++#ifndef CONFIG_XPL_BUILD
++		nano3s_publish_trial_state((void *)dtb, ret ? 0 : nano3s_trial_active, 0);
++#endif
++#endif
+ #endif
+ 		memmove((void *)OPENSBI_DTB_ADDR, (void *)dtb, len);
+ 
+@@ -262,7 +340,7 @@
+ 	return ret;
+ }
+ 
+-static int k230_boot_uboot_uimage(image_header_t *pUh)
++static int k230_boot_uboot_uimage(image_header_t *pUh, char loaded_slot)
+ {
+ 	int ret = 0;
+ 	void (*uboot)(ulong hart, void *dtb);
+@@ -284,12 +362,18 @@
+ 			asm volatile("wfi");
+ 
+ #endif
++#ifdef CONFIG_TARGET_K230_NANO3S
++		void (*enter)(ulong, void *, ulong, ulong) = (void *)uboot;
++		ulong tag = nano3s_slot_tag(loaded_slot);
++		enter(0, (void *)OPENSBI_DTB_ADDR, tag, ~tag);
++#else
+ 		uboot(0, (void *)OPENSBI_DTB_ADDR);
++#endif
+ 	}
+ 	return 0;
+ }
+ 
+-int k230_img_boot_sys_bin(firmware_head_s *fhBUff)
++static int k230_boot_loaded_bin(firmware_head_s *fhBUff, struct loaded_slots slots)
+ {
+ 	int ret = 0;
+ 	image_header_t *pUh = NULL;
+@@ -309,16 +393,21 @@
+ 	//decompress, boot;
+ 	if ((0 == strcmp(image_get_name(pUh), "linux")) ||
+ 	    (0 == strcmp(image_get_name(pUh), "Linux"))) {
+-		ret = k230_boot_linux_uimage(pUh);
++		ret = k230_boot_linux_uimage(pUh, slots.linux_slot);
+ 	} else if (0 == strcmp(image_get_name(pUh), "rtt")) {
+ 		ret = k230_boot_rtt_uimage(pUh);
+ 	} else if (0 == strcmp(image_get_name(pUh), "uboot")) {
+-		ret = k230_boot_uboot_uimage(pUh);
++		ret = k230_boot_uboot_uimage(pUh, slots.uboot);
+ 	} else {
+ 		k230_boot_paramter_uimage(pUh);
+ 		return 0;
+ 	}
+ 	return 0;
++}
++
++int k230_img_boot_sys_bin(firmware_head_s *fhBUff)
++{
++	return k230_boot_loaded_bin(fhBUff, (struct loaded_slots){0});
+ }
+ 
+ static int k230_img_check_len(firmware_head_s *pfh)
+@@ -585,12 +674,19 @@
+ 	return mtd;
+ }
+ 
+-static int k230_load_sys_from_spi_nand(en_boot_sys_t sys, ulong buff)
++static int k230_load_sys_from_spi_nand(en_boot_sys_t sys, ulong buff, struct loaded_slots *slots)
+ {
+ 	int ret = 0;
+ 	u_char *buf = (u_char *)buff;
+ 	firmware_head_s *pfh = (firmware_head_s *)buff;
++#if defined(CONFIG_TARGET_K230_NANO3S) && !defined(CONFIG_XPL_BUILD)
++	if (sys == BOOT_SYS_LINUX)
++		nano3s_apply_trial_policy();
++#endif
+ 	ulong off = get_nand_start_by_boot_firmre_type(sys);
++#ifdef CONFIG_TARGET_K230_NANO3S
++	const ulong part_start = off;
++#endif
+ 	size_t end = 0;
+ 	size_t len = sizeof(*pfh);
+ 
+@@ -659,16 +755,25 @@
+ 	}
+ 
+ out_put_mtd:
++#ifdef CONFIG_TARGET_K230_NANO3S
++	if (!ret && (sys == BOOT_SYS_UBOOT_A || sys == BOOT_SYS_UBOOT_B || sys == BOOT_SYS_UBOOT))
++		slots->uboot = nano3s_slot_from_offset(part_start, CONFIG_SPI_NAND_UBOOT_BASE,
++						      CONFIG_SPI_NAND_BAK_UBOOT_BASE);
++	if (!ret && sys == BOOT_SYS_LINUX)
++		/* Slot B from the Nano 3S board's get_nand_start_by_boot_firmre_type(). */
++		slots->linux_slot = nano3s_slot_from_offset(part_start, CONFIG_SPI_NAND_LINUX_BASE,
++						   0x1600000);
++#endif
+ 	put_mtd_device(mtd);
+ 	return ret;
+ }
+ #else
+-static int k230_load_sys_from_spi_nand(en_boot_sys_t sys, ulong buff)
++static int k230_load_sys_from_spi_nand(en_boot_sys_t sys, ulong buff, struct loaded_slots *slots)
+ {
+ 	return IMG_PART_NOT_EXIT;
+ }
+ #endif
+-int k230_img_load_sys_from_dev(en_boot_sys_t sys, ulong buff)
++static int k230_load_with_slots(en_boot_sys_t sys, ulong buff, struct loaded_slots *slots)
+ {
+ 	int ret = 0;
+ 
+@@ -676,11 +781,17 @@
+ 	    (g_bootmod == SYSCTL_BOOT_SDIO0)) {
+ 		ret = k230_load_sys_from_mmc_or_sd(sys, buff);
+ 	} else if (g_bootmod == SYSCTL_BOOT_NANDFLASH) {
+-		ret = k230_load_sys_from_spi_nand(sys, buff);
++		ret = k230_load_sys_from_spi_nand(sys, buff, slots);
+ 	} else if (g_bootmod == SYSCTL_BOOT_NORFLASH) {
+ 		ret = k230_load_sys_from_spi_nor(sys, buff);
+ 	}
+ 	return ret;
++}
++
++int k230_img_load_sys_from_dev(en_boot_sys_t sys, ulong buff)
++{
++	struct loaded_slots unused = {0};
++	return k230_load_with_slots(sys, buff, &unused);
+ }
+ 
+ __weak int k230_img_load_boot_sys_auot_boot(en_boot_sys_t sys)
+@@ -750,13 +861,14 @@
+ 	if (sys == BOOT_SYS_AUTO) {
+ 		ret = k230_img_load_boot_sys_auot_boot(sys);
+ 	} else {
+-		ret = k230_img_load_sys_from_dev(sys, CONFIG_CIPHER_ADDR);
++		struct loaded_slots slots = {0};
++		ret = k230_load_with_slots(sys, CONFIG_CIPHER_ADDR, &slots);
+ 		if (ret) {
+ 			if (ret != IMG_PART_NOT_EXIT)
+ 				printf("sys %x  load error ret=%x\n", sys, ret);
+ 			return ret;
+ 		}
+-		ret = k230_img_boot_sys_bin((firmware_head_s *)CONFIG_CIPHER_ADDR);
+-	}
+-	return ret;
+-}
++		ret = k230_boot_loaded_bin((firmware_head_s *)CONFIG_CIPHER_ADDR, slots);
++	}
++	return ret;
++}

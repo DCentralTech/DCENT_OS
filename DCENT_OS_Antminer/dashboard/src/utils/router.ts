@@ -27,6 +27,12 @@ export const STANDARD_PRIMARY_PAGES = new Set([
   'autotuner',
 ]);
 
+export const FIRMWARE_OTA_ROUTE = 'system/firmware';
+
+export const STANDARD_SYSTEM_SUBPAGES = [
+  { id: 'system/firmware', label: 'System / Firmware & OTA', keywords: ['firmware', 'ota', 'upgrade', 'rollback', 'slots', 'ed25519'] },
+] as const;
+
 export const STANDARD_SETTINGS_SUBPAGES = [
   { id: 'settings/general', label: 'Settings / General', keywords: ['general', 'identity', 'donation', 'profit'] },
   { id: 'settings/security', label: 'Settings / Security', keywords: ['security', 'password', 'circuit', 'safety'] },
@@ -39,7 +45,7 @@ export const HACKER_PRIMARY_PAGES = new Set([
   'dashboard',
   'console',
   'chipmap',
-  'sv2',
+  'templates',
   'beatlab',
   'fpga',
   'i2c',
@@ -91,8 +97,11 @@ export function normalizePageForMode(mode: OperatingMode, page: string): string 
     return HEATER_PAGES.has(page) ? page : MODE_DEFAULT_PAGE.heater;
   }
   if (mode === 'hacker') {
+    if (page === 'sv2/templates') return 'templates';
+    if (page === FIRMWARE_OTA_ROUTE) return FIRMWARE_OTA_ROUTE;
     return HACKER_PRIMARY_PAGES.has(primary) ? page : MODE_DEFAULT_PAGE.hacker;
   }
+  if (page === FIRMWARE_OTA_ROUTE) return FIRMWARE_OTA_ROUTE;
   return STANDARD_PRIMARY_PAGES.has(primary) ? page : MODE_DEFAULT_PAGE.standard;
 }
 

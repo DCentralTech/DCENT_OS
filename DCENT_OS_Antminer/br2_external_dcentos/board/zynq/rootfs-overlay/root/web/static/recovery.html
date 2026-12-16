@@ -132,6 +132,18 @@
   is reachable. If they stay blank, use the SSH commands below instead.</div>
 </div>
 
+<div class="panel" aria-labelledby="boot-heading">
+  <h2 id="boot-heading">First-boot observations</h2>
+  <p id="boot-summary" role="status">Local boot observations are not yet available.</p>
+  <table id="boot-observations" hidden>
+    <caption id="boot-target">Miner model</caption>
+    <tbody id="boot-observation-rows"></tbody>
+  </table>
+  <div class="note">Missing FPGA setup or startup power-off records can prevent
+  mining from starting. Restarting alone cannot replace these records.
+  Configuration becomes available when the mining service is running.</div>
+</div>
+
 <div class="panel">
   <h2>Recover now</h2>
   <div class="row">
@@ -218,6 +230,7 @@ fw_printenv upgrade_stage</pre>
 <div id="notif"></div>
 
 <div class="footer">
+  <a href="https://d-central.tech/fund/">Support DCENT_OS</a> ·
   DCENT_OS by D-Central Technologies —
   <a href="/diagnostic">Diagnostic Mode</a> ·
   <a href="/">Main dashboard</a>
@@ -268,6 +281,47 @@ fw_printenv upgrade_stage</pre>
       .catch(function () { /* health endpoint unreachable — keep static guidance */ });
   }
 
+  function fillBootObservations() {
+    fetch("/api/dashboard/boot-observations", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        $("boot-observations").hidden = true;
+        $("boot-observation-rows").textContent = "";
+        if (!d || d.schema !== "dcentos.dashboard.boot-observations/v1" ||
+            d.hardware_admission !== "not_evaluated") {
+          $("boot-summary").textContent = "Local boot observations are unavailable.";
+          return;
+        }
+        if (d.applicability !== "applicable") {
+          $("boot-summary").textContent = d.applicability === "not_applicable"
+            ? "Additional boot observations are not available for this miner model."
+            : "The miner model could not be read safely.";
+          return;
+        }
+        var models = {"am1-s9se": "S9 SE", "am1-s9k": "S9k", "am1-s15": "S15", "am1-t15": "T15"};
+        $("boot-target").textContent = "Miner model: " + (models[d.declared_target] || "Unavailable");
+        var labels = {current_boot: "Current boot", data_identity: "Storage identity",
+          cutoff_marker: "Startup power-off marker", image_bitstream_pin: "Expected FPGA image",
+          fabric_record: "FPGA setup record", cutoff_record: "Startup power-off record"};
+        var values = {observed: "Observed", matches: "Matches", current_boot_record: "Bound to this boot",
+          missing: "Missing", unavailable: "Unavailable", malformed: "Malformed", mismatch: "Does not match",
+          pin_mismatch: "Does not match firmware", stale_boot: "From another boot"};
+        Object.keys(labels).forEach(function (key) {
+          var row = document.createElement("tr");
+          var label = document.createElement("th"); label.textContent = labels[key];
+          var value = document.createElement("td");
+          value.textContent = values[(d.observations || {})[key]] || "Unavailable";
+          row.appendChild(label); row.appendChild(value); $("boot-observation-rows").appendChild(row);
+        });
+        $("boot-observations").hidden = false;
+        $("boot-summary").textContent = "Dashboard available. The observations below can help explain why mining has not started. Mining setup must still pass its normal checks.";
+      })
+      .catch(function () {
+        $("boot-observations").hidden = true;
+        $("boot-summary").textContent = "Local boot observations are unavailable.";
+      });
+  }
+
   window.restartDaemon = function () {
     if (!confirm("Run guarded dcentrald restart? It may refuse until hardware disposition is verified.")) return;
     fetch("/api/dashboard/restart-dcentrald", { method: "POST" })
@@ -283,7 +337,9 @@ fw_printenv upgrade_stage</pre>
   };
 
   fillIdentity();
+  fillBootObservations();
   setInterval(fillIdentity, 5000);
+  setInterval(fillBootObservations, 5000);
 })();
 </script>
 </body>

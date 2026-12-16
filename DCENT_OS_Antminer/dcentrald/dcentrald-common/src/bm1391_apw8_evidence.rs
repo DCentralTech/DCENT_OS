@@ -469,11 +469,11 @@ mod tests {
                 }
             ));
             assert!(board.release_channel.is_publishable());
-            assert!(!board.public_beta_install());
-            assert!(!board.mining_default_enabled);
+            assert!(board.public_beta_install());
+            assert!(board.mining_default_enabled);
             assert_eq!(
                 board.enablement.install_authorization,
-                dcent_schema::hardware::InstallAuthorization::Denied
+                dcent_schema::hardware::InstallAuthorization::PublicBeta
             );
             // The generic protocol+transport+work admit must still refuse:
             // BM1391 is pure-only and the stock-FPGA fabric takes no

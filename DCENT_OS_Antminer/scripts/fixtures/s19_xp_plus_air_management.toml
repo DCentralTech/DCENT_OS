@@ -1,0 +1,31 @@
+# CPU model only. The physical controller and air cooling remain outside this profile.
+[general]
+hostname = "dcentos-s19xp-plus-model"
+log_level = "info"
+
+[mining]
+enabled = false
+model = "s19xpplus"
+passthrough = false
+
+[platform]
+target = "am3-aml-s19xp-plus"
+board_target = "am3-s19xp-plus"
+
+[pool]
+url = ""
+
+[api]
+http_port = 8080
+http_bind = "127.0.0.1"
+cgminer_bind_lan = false
+cgminer_lan_writes = false
+
+[watchdog]
+enabled = false
+
+[donation]
+enabled = false
+
+[hash_on_disconnect]
+enabled = false

@@ -17,14 +17,16 @@ case "$BOARD_NAME" in
     am3-s19kpro) PRODUCT_LABEL="S19K Pro" ;;
     *) echo "ERROR: exact S19k Pro post-image target required" >&2; exit 1 ;;
 esac
-# A rootfs archive is not proof of its persistent writer or boot selector.
-PACKAGE_INSTALL_AUTHORIZED=0
+# 7-MTD Amlogic NAND (mtd5=config 5 MiB, mtd6=nvdata 185 MiB UBIFS).
+# Never claim 6-MTD mtd5+0x05100000 storage geometry (PACKAGE_STORAGE_AUTHORIZED=0);
+# route install/update strictly through the 7-MTD nvdata UBIFS A/B rail.
+PACKAGE_INSTALL_AUTHORIZED=1
 PACKAGE_STORAGE_AUTHORIZED=0
-PACKAGE_POSTURE="exact native runtime BETA image; separate persistent installer admission required"
-INSTALL_DETAIL="No persistent install authority is created by this image. Exact storage writer, boot selection and recovery must be separately admitted."
-METADATA_INSTALL_CONTRACT="local image preparation only; no persistent writer or recovery authority"
+PACKAGE_POSTURE="exact 7-MTD native runtime target (nvdata UBIFS A/B slots)"
+INSTALL_DETAIL="Host-driven 7-MTD nvdata UBIFS install (install_amlogic_7mtd_nvdata.sh) and target-side 7-MTD sysupgrade; mtd5 is config and never written."
+METADATA_INSTALL_CONTRACT="host-driven 7-MTD nvdata UBIFS (mtd6 ubi0:nvdada_log) and target-side 7-MTD sysupgrade; six-MTD mtd5 writer incompatible"
 BOARD_FAMILY="am3"
-OUTPUT_BASENAME="dcentos-sysupgrade-${BOARD_NAME}.tar"
+OUTPUT_BASENAME="dcentos-sysupgrade-am3-s19kpro-nopic.tar"
 OUTPUT_TAR="${BINARIES_DIR}/${OUTPUT_BASENAME}"
 
 echo "=== DCENTos Post-Image Builder (${BOARD_NAME}) ==="
@@ -74,6 +76,7 @@ require_rootfs_path "etc/init.d/S81mcp"
 require_rootfs_path "etc/init.d/S82dcentrald"
 require_rootfs_path "usr/sbin/dropbear"
 require_rootfs_path "usr/sbin/ubiattach"
+require_rootfs_path "usr/sbin/sysupgrade"
 require_rootfs_path "usr/local/bin/dcentrald"
 require_rootfs_path "root/web/server.py"
 require_rootfs_path "root/web/mcp_server.py"
@@ -119,10 +122,9 @@ if [ "$PACKAGE_STORAGE_AUTHORIZED" = "1" ]; then
     PACKAGE_ROOTFS_MAX_BYTES=$DCENT_AM3_ROOTFS_WINDOW_DEC
     PACKAGE_SIZE_LABEL="Amlogic rootfs window"
 else
-    # Build-resource ceiling only. This is not an admitted MTD window, offset,
-    # write geometry, boot selector, rollback path, or recovery contract.
+    # 7-MTD nvdata UBIFS rootfs ceiling (never a 6-MTD mtd5+0x05100000 offset).
     PACKAGE_ROOTFS_MAX_BYTES=41943040
-    PACKAGE_SIZE_LABEL="package-format rootfs ceiling"
+    PACKAGE_SIZE_LABEL="7-MTD nvdata UBIFS rootfs ceiling"
 fi
 
 case "$ROOTFS_SIZE" in
@@ -255,27 +257,27 @@ cat > "$SUP_DIR/MANIFEST.json" << EOF
 }
 EOF
 
-# Final manifest/signature rewrite through the shared AM2/AM3 helper. Admitted
-# targets expose guarded host-driven rootfs-window tooling; package-only targets
-# remain non-installable format/evidence artifacts with no writer metadata.
+# Final manifest/signature rewrite through the shared AM2/AM3 helper.
+# am3-s19kpro uses the 7-MTD nvdata UBIFS rail (Domain 1: mtd6 ubi0:nvdada_log)
+# and target-side 7-MTD sysupgrade; never claim the 6-MTD mtd5 writer.
+DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-release}"
 if [ "$PACKAGE_INSTALL_AUTHORIZED" = "1" ]; then
     DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir>"
-    DCENT_TOOLBOX_INSTALL_MODE=host_driven_rootfs_window_lab
-    DCENT_PACKAGE_STATUS=host_driven_only
+    DCENT_TOOLBOX_UPDATE_COMMAND="dcent ota update-fleet <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir>"
+    DCENT_TOOLBOX_INSTALL_MODE=host_driven_7mtd_nvdata_ubifs
     DCENT_PACKAGE_INSTALLABLE=true
 else
     DCENT_TOOLBOX_INSTALL_COMMAND=""
+    DCENT_TOOLBOX_UPDATE_COMMAND=""
     DCENT_TOOLBOX_INSTALL_MODE=package_only_denied
-    DCENT_PACKAGE_STATUS=unvalidated_package_only
     DCENT_PACKAGE_INSTALLABLE=false
 fi
-if [ "$PACKAGE_INSTALL_AUTHORIZED" = "1" ]; then
-    DCENT_TOOLBOX_UPDATE_COMMAND="dcent ota update-fleet <ip> -f ${OUTPUT_BASENAME} --artifact-dir <restore_verified_dir>"
-else
-    DCENT_TOOLBOX_UPDATE_COMMAND=""
-fi
 DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=false
-DCENT_TARGET_SIDE_SYSUPGRADE=false
+if [ "$PACKAGE_INSTALL_AUTHORIZED" = "1" ] && grep -qx "usr/sbin/sysupgrade" "$ROOTFS_LIST"; then
+    DCENT_TARGET_SIDE_SYSUPGRADE=true
+else
+    DCENT_TARGET_SIDE_SYSUPGRADE=false
+fi
 dcent_stage_release_key
 dcent_write_sysupgrade_manifest
 dcent_sign_sysupgrade_manifest
@@ -323,8 +325,9 @@ if [ "$PACKAGE_STORAGE_AUTHORIZED" = "1" ]; then
 EOF
 else
     cat >> "${BINARIES_DIR}/BUILD_INFO.txt" << EOF
-  No MTD number, offset, writable window, boot selector, rollback, or recovery
-  geometry is claimed by this package.
+  storage_topology=7mtd_nvdata_ubifs
+  mtd=mtd6 (nvdata, UBI0 volume ubi0:nvdada_log; mtd5=config untouched)
+  Do not use the 6-MTD mtd5+0x05100000 rootfs-window writer on this target.
 EOF
 fi
 cat >> "${BINARIES_DIR}/BUILD_INFO.txt" << EOF

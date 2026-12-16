@@ -225,14 +225,36 @@ impl Tps5364x {
 
     /// Read back the live output voltage in volts.
     ///
-    /// Note this uses `MFR_SPECIFIC_04` with a ULINEAR16 `2^-9` encoding — a
-    /// *different* encoding from the VID ladder used to command voltage.
+    /// Reads `MFR_VOUT_MEASURED` (`0xD4`, Q7.9 ULINEAR16 `raw * 2^-9`) first
+    /// and falls back to decoding `VOUT_COMMAND` (`0x21`, VR12 VID) if `0xD4`
+    /// is unavailable or reads zero.
     pub fn get_vout(&self, i2c: &mut I2cBus) -> Result<f32, Tps5364xError> {
         if !self.initialized {
             return Ok(0.0);
         }
-        let raw = i2c.read_reg_u16_le(self.addr, reg::MFR_SPECIFIC_04)?;
-        Ok(conv::decode_vout_readback(raw))
+        let mfr_res = i2c.read_reg_u16_le(self.addr, reg::MFR_VOUT_MEASURED);
+        if let Ok(raw) = mfr_res {
+            if raw > 0 {
+                return Ok(conv::decode_vout_readback(raw));
+            }
+        }
+        match i2c.read_reg_u16_le(self.addr, reg::VOUT_COMMAND) {
+            Ok(cmd_raw) => {
+                let vid = (cmd_raw & 0xFF) as u8;
+                Ok(conv::decode_vout_with_vid_fallback(mfr_res.ok(), Some(vid)).unwrap_or(0.0))
+            }
+            Err(cmd_err) => {
+                if let Err(mfr_err) = mfr_res {
+                    Err(mfr_err.into())
+                } else {
+                    warn!(
+                        "{}: VOUT_COMMAND fallback read failed ({cmd_err}); returning 0.0V",
+                        self.variant.name()
+                    );
+                    Ok(0.0)
+                }
+            }
+        }
     }
 
     /// Per-ASIC voltage implied by the live rail readback.

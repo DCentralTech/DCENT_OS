@@ -4053,7 +4053,7 @@ const IOC_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 /// Bytes after a needle match needed to be confident the match is
 /// stable across a chunk boundary. Computed at compile time as the
 /// length of the longest fixed needle minus 1; bumped to a constant
-/// so future agents can't accidentally drop the overlap.
+/// so future maintainers can't accidentally drop the overlap.
 const IOC_SCAN_MAX_NEEDLE_OVERLAP: usize = 64;
 
 /// Result struct returned by [`scan_file_for_needles_streaming`].
@@ -4676,7 +4676,7 @@ async fn scan_file_for_needles_streaming(
     }
 
     let max_needle_len = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-    // Belt-and-suspenders — if a future agent adds an absurd needle
+    // Belt-and-suspenders — if a future maintainer adds an absurd needle
     // we want the build to fail loudly, not silently read more state
     // than `IOC_SCAN_MAX_NEEDLE_OVERLAP` allows.
     debug_assert!(

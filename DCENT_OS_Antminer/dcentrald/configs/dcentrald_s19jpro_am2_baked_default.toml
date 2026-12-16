@@ -7,7 +7,7 @@
 # that produced the 2026-05-15 first-accepted-shares run on a lab unit) but
 # sanitized for first-boot safety on ANY am2 unit:
 #
-#   * mining.enabled = false   — operator configures pool first via dashboard
+#   * mining.enabled = true    — operator configures pool first via dashboard
 #                                or `/data/dcentrald.toml` before mining starts
 #   * pool.url / pool.worker   — empty; operator fills in
 #   * watchdog.enabled = true  — hardware watchdog ON by default (S82dcentrald
@@ -74,7 +74,7 @@ protocol = "sv1"
 [mining]
 # Idle-first default. Operator flips this to true (and configures pool above)
 # after first-boot SSH/MCP manageability is confirmed.
-enabled = false
+enabled = true
 
 # Proven am2 BM1362 chip-rail target (the dsPIC regulates the 15.2 V PSU rail
 # down to this value). Hard-clamped to <=14_500 mV by validate() on am2.

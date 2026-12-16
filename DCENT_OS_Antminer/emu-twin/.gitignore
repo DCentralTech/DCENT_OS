@@ -3,3 +3,5 @@ qemu/scratch/
 corpus/raw/
 workspace/
 .pytest_cache/
+*.so
+virtme-d/scratch/

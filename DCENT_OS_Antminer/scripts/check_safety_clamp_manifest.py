@@ -103,8 +103,25 @@ from pathlib import Path
 # DAC preimage to fixed ordered bounds 0.0..255.0 (the driver-level mirror of
 # the already-pinned `bm1391_mining_profile.rs` DAC law; V01-confirmed lane).
 # All 107 prior fingerprints remain byte-identical; no classifier exemption.
-EXPECTED_SAFETY_CLAMP_COUNT = 108
-EXPECTED_SAFETY_CLAMP_DIGEST = "16bfe6dec78a37d594b8e17bdec92e00e59b901aeb9e3ab47a4352d7ce8e82d2"
+# G53 (2026-10-13 wave-9 union pre-cert): 110 -> 111, one added thermal-class
+# site — 765bd1f9b (a23 lane) `forgetting_factor.clamp(0.90, 1.0)` bounds the
+# MCR(V) online-fit exponential forgetting factor; a pure numeric range guard,
+# NOT a live hardware clamp (the fit runs default-off). Crossed the pin
+# unannounced because this offline gate sits outside the pre-commit battery;
+# found by the first wave-9 run_all_gates sweep. All prior fingerprints remain;
+# no classifier exemption. (The 2026-10-12 sv2-tier0 `target_diff.clamp` and
+# donation-parity `don_frac.clamp` sites classify as SKIP per their context
+# tokens and were already covered by the pin.)
+# WP-17: six chip-temperature polling bounds (three routes), four tuner
+# slew/envelope bounds, the S21 PSU DAC and the silicon-profile mV bound
+# account for the twelve additions since G53. Bridge actuation now rejects
+# out-of-range input; its former saturating projection remains a test oracle.
+# P1-8 thermal superiority: one added fixed-bound proportional boost fraction
+# clamp `(current_temp_c - cap_temp_c) / PROPORTIONAL_BOOST_BAND_C` in
+# `dcentrald-thermal/src/controller.rs` (`0.0..=1.0`); all PWM clamps route
+# through `safe_pwm_clamp`.
+EXPECTED_SAFETY_CLAMP_COUNT = 124
+EXPECTED_SAFETY_CLAMP_DIGEST = "704b2bad228b327630e9f0c65fdb06d82d3b38fe150cb11e2b327b92023b766b"
 
 CLAMP_RE = re.compile(r"\.clamp\s*\(")
 COMMENT_PREFIXES = ("//", "///", "//!","/*", "*")

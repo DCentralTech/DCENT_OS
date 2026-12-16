@@ -35,6 +35,7 @@ class UpdateObserverTests(unittest.TestCase):
         self.receipts.mkdir(mode=0o700)
         self.fixture = fixtures.PreparedJobBindingTests()
         self.receipt, self.environment, self.cmdline = self.fixture.prepared()
+        self.running_mtd = "8"
         self.job = self.jobs / self.fixture.JOB
         self.job.mkdir(mode=0o700)
         self.status = self.job / "status.json"
@@ -63,6 +64,7 @@ class UpdateObserverTests(unittest.TestCase):
             self.environment,
             self.cmdline,
             self.fixture.AFTER,
+            running_mtd=self.running_mtd,
             journal_root=self.jobs,
             receipt_root=self.receipts,
         )
@@ -88,6 +90,57 @@ class UpdateObserverTests(unittest.TestCase):
         self.assertEqual(self.observe(), [])
         self.assertFalse((self.job / "boot-observation.json").exists())
 
+    def test_exact_fallback_resolves_the_worker_on_both_source_slots(self):
+        before = self.status.read_bytes()
+        for previous in (1, 2):
+            with self.subTest(previous=previous):
+                self.receipt, self.environment, self.cmdline = self.fixture.prepared(previous)
+                self.write(self.receipt_dir / "receipt.json", self.receipt)
+                self.environment["firmware"] = str(previous)
+                self.running_mtd = str(6 + previous)
+                self.cmdline = self.cmdline.replace(
+                    f"ubi.mtd={9 - previous}", f"ubi.mtd={6 + previous}"
+                )
+                results = self.observe()
+                self.assertEqual(len(results), 1)
+                self.assertEqual(
+                    results[0]["schema"], "dcentos.am2-native-boot-fallback-observation.v1"
+                )
+                self.assertFalse(results[0]["boot_environment_committed"])
+                self.assertFalse(results[0]["physical_hashing_verified"])
+                self.assertEqual(results[0]["firmware"], previous)
+                self.assertEqual(results[0]["destination_firmware"], 3 - previous)
+                with self.assertRaisesRegex(ValueError, "returned to the previous slot"):
+                    ota.verify_committed(
+                        self.receipt, self.environment, self.cmdline, self.fixture.AFTER
+                    )
+                path = self.job / "boot-observation.json"
+                self.assertEqual(json.loads(path.read_text()), results[0])
+                self.assertEqual(self.status.read_bytes(), before)
+
+    def test_fallback_requires_the_live_source_slot_and_exact_reverted_environment(self):
+        self.environment["firmware"] = "1"
+        self.cmdline = self.cmdline.replace("ubi.mtd=8", "ubi.mtd=7")
+        expected = self.environment.copy()
+        self.assertEqual(self.observe(), [])  # Real UBI0 still points at destination.
+        self.running_mtd = "7"
+        for change in (
+            {"dcent_native_transaction": "e" * 64},
+            {"upgrade_stage": "1"},
+            {"first_boot": ""},
+            {"dcent_native_previous": "2"},
+            {"bootdelay": "9"},
+        ):
+            with self.subTest(change=change):
+                self.environment = {**expected, **change}
+                self.assertEqual(self.observe(), [])
+        self.environment = fixtures.full(self.receipt, "before")
+        self.assertEqual(self.observe(), [])  # Reboot before the selector was armed.
+        self.environment = expected
+        self.cmdline += " ubi.mtd="
+        self.assertEqual(self.observe(), [])
+        self.assertFalse((self.job / "boot-observation.json").exists())
+
     def test_duplicate_receipt_custody_is_ambiguous(self):
         duplicate = self.receipts / "duplicate"
         duplicate.mkdir(mode=0o700)
@@ -110,6 +163,7 @@ class UpdateObserverTests(unittest.TestCase):
                 {},
                 "",
                 self.fixture.AFTER,
+                running_mtd="7",
                 journal_root=self.root / "absent",
                 receipt_root=self.receipts,
             ),

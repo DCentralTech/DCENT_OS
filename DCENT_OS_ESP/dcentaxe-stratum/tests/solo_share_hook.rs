@@ -23,6 +23,7 @@ fn hook(share: &ShareSubmission) {
 
 fn solo_share(job: &str, en2: &str) -> ShareSubmission {
     ShareSubmission {
+        v1_work_epoch: None,
         job_id: job.into(),
         extranonce2: en2.into(),
         ntime: "65a7e340".into(),

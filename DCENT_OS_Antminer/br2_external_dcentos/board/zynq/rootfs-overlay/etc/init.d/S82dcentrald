@@ -52,6 +52,7 @@ SESSION_LATCH_HELPER="/usr/libexec/dcentos/dcentrald-session-latch.sh"
 FIRSTLIGHT_CONFIG_HELPER="/usr/libexec/dcentos/dcentrald-firstlight-config.sh"
 PROCESS_IDENTITY_HELPER="/usr/libexec/dcentos/dcentrald-process-identity.sh"
 FAN_CUSTODY_HELPER="/usr/libexec/dcentos/dcentrald-fan-custody.sh"
+AM2_POWER_CUT_HELPER="/usr/libexec/dcentos/dcentrald-am2-power-cut.sh"
 DEPLOY_RECOVERY_HELPER="/usr/libexec/dcentos/dcentrald-deploy-recovery.sh"
 DEPLOY_RECOVERY_BASE="/data/.dcent-deploy-recovery"
 DEPLOY_LOCK_HELPER="/usr/libexec/dcentos/dcentos-deploy-lock"
@@ -63,6 +64,14 @@ readonly DCENT_PROCESS_IDENTITY_TEST_AUTHORITY
 PROCESS_IDENTITY_AVAILABLE=0
 if [ -r "$PROCESS_IDENTITY_HELPER" ] && . "$PROCESS_IDENTITY_HELPER"; then
     PROCESS_IDENTITY_AVAILABLE=1
+fi
+
+DCENT_FAN_STOP_BUDGET=0
+if [ "${1:-}" = stop ] && [ "$PROCESS_IDENTITY_AVAILABLE" -eq 1 ]; then
+    dcent_stop_budget_begin || exit 1
+elif [ "${1:-}" = safety ] && [ -n "${DCENTOS_SAFETY_DEADLINE_CS:-}" ]; then
+    dcent_stop_budget_begin "$DCENTOS_SAFETY_DEADLINE_CS" || exit 1
+    DCENT_FAN_STOP_BUDGET=1
 fi
 FAN_CUSTODY_AVAILABLE=0
 if [ "$PROCESS_IDENTITY_AVAILABLE" -eq 1 ] \
@@ -162,8 +171,73 @@ case "$PLATFORM" in
     zynq-bm3-am2) IS_AM2=1 ;;
 esac
 case "$BOARD_TARGET" in
-    am2-s17|am2-s17p|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-s19|am2-s19j|am2-s19jpro|am2-s19jpro-zynq|am2-s19pro|am2-t19) IS_AM2=1 ;;
+    am2-s17|am2-s17p|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-s19|am2-s19a|am2-s19plus|am2-s19j|am2-s19jpro|am2-s19jpro-zynq|am2-s19pro|am2-t19) IS_AM2=1 ;;
 esac
+
+dcent_write_mining_installed_handoff() {
+    [ -r /proc/sys/kernel/random/boot_id ] || return 0
+    [ -r /etc/dcentos/board_target ] || return 0
+    _boot_id=$(tr -cd 'A-Za-z0-9._:-' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    _board=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/board_target 2>/dev/null || true)
+    [ -n "$_boot_id" ] && [ -n "$_board" ] || return 0
+    if [ -d /data ] && [ ! -L /data ]; then
+        mkdir -p /data/dcentos 2>/dev/null && chmod 0755 /data/dcentos 2>/dev/null || true
+    fi
+    if [ -f /run/dcentos/mining-installed.json ] && [ ! -L /run/dcentos/mining-installed.json ] \
+        && grep -Fq "\"boot_id\":\"${_boot_id}\"" /run/dcentos/mining-installed.json 2>/dev/null; then
+        return 0
+    fi
+    _sha=""
+    if [ -r /etc/dcentos/image_sha256 ]; then
+        _sha=$(tr -cd '0-9a-f' < /etc/dcentos/image_sha256 2>/dev/null || true)
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /etc/dcentos/runtime-image.json ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /etc/dcentos/runtime-image.json 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r "$DAEMON" ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum "$DAEMON" 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    [ "${#_sha}" -eq 64 ] || return 0
+    _device=""
+    if [ -r /etc/dcentos/device_id ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/device_id 2>/dev/null || true)
+    elif [ -r /sys/class/net/eth0/address ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /sys/class/net/eth0/address 2>/dev/null || true)
+    fi
+    if [ -z "$_device" ] && [ -r /etc/hostname ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/hostname 2>/dev/null || true)
+    fi
+    [ -n "$_device" ] || _device="$_board"
+    _rev=""
+    if [ -r /etc/dcentos/revision ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos/revision 2>/dev/null || true)
+    elif [ -r /etc/dcentos-version ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos-version 2>/dev/null || true)
+    fi
+    [ -n "$_rev" ] || _rev="0.11.0"
+    _route=""
+    if [ -r /etc/dcentos/install_route ]; then
+        _route=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/install_route 2>/dev/null || true)
+    elif [ -f /etc/dcentos/native-sd-profile.json ] || [ -f /etc/dcentos/c43-root-uuid ] \
+        || [ -f /etc/dcentos/bm1396-root-uuid ] || [ -f /etc/dcentos/bm1391-root-uuid ]; then
+        _route="sd_trial_boot_only"
+    else
+        case "$_board" in
+            am1-s9) _route="first_install_and_self_update" ;;
+            am2-s19j) _route="self_update_only" ;;
+            *) _route="operator_staged" ;;
+        esac
+    fi
+    mkdir -p /run/dcentos 2>/dev/null || return 0
+    chmod 0755 /run/dcentos 2>/dev/null || true
+    _tmp="/run/dcentos/.mining-installed.json.tmp.$$"
+    printf '{"boot_id":"%s","device":"%s","board_target":"%s","revision":"%s","image_sha256":"%s","install_route":"%s"}\n' \
+        "$_boot_id" "$_device" "$_board" "$_rev" "$_sha" "$_route" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" /run/dcentos/mining-installed.json 2>/dev/null || rm -f "$_tmp"
+}
 
 migrate_legacy_api_port() {
     # A transaction-bound config is immutable admission evidence. Migration is
@@ -240,10 +314,6 @@ compat_bootstrap_model_allowed() {
 # Safety: command fans to the home cap. Tach/RPM is the physical noise proof.
 # PIC watchdog cuts voltage within 10-60s if dcentrald is dead.
 # NEVER PWM 127 — home mining, noise is unacceptable.
-am2_power_cut_proven() {
-    [ -r /sys/class/gpio/gpio907/value ] && [ "$(cat /sys/class/gpio/gpio907/value 2>/dev/null)" = "0" ]
-}
-
 # AUDIT FIX (2026-05-29, am2 never leave unit without fan manager rule):
 # On AM2 (XIL Zynq) the fan PWM is held only while a process owns the uio16 mmap
 # AND keeps re-commanding it. The old `$DAEMON --set-fan N` wrote the PWM once
@@ -289,11 +359,13 @@ fan_safety_override() {
     if [ "$IS_AM2" = "1" ]; then
         if [ -x "$DAEMON" ]; then
             FAN_PWM=30
-            if am2_power_cut_proven; then
+            if [ -n "${1:-}" ] &&
+                [ "$(dcent_am2_raw_output /sys/class/gpio/gpio907)" = "$1" ]; then
                 FAN_PWM=10
             fi
             # Persistent custodian, NOT the exit-immediately --set-fan one-shot.
-            am2_start_fan_custodian "$FAN_PWM"
+            am2_start_fan_custodian "$FAN_PWM" || return 1
+            [ "$FAN_PWM" -eq 10 ]
             return $?
         else
             echo "$(date): WARN: am2 dcentrald binary absent at $DAEMON; fan cap not applied" >> $LOGFILE
@@ -532,11 +604,14 @@ case "$1" in
             fan_safety_override
             exit 1
         fi
+        . /usr/libexec/dcentos/dcentrald-start-interruption.sh || exit 1
+        dcent_start_phase preparing
         SESSION_TOKEN=$(/bin/sh "$SESSION_LATCH_HELPER" prepare 2>> "$LOGFILE") || {
             echo "  [FAIL] Hardware-session admission is blocked; see $LOGFILE"
             fan_safety_override
             exit 1
         }
+        dcent_start_phase prepared
 
         # W1.5 (2026-05-07): re-assert tight perms on /data/dcent/ + auth.json
         # before launching the daemon. dcentrald will also auto-correct via
@@ -549,6 +624,7 @@ case "$1" in
         if [ -f /data/dcent/auth.json ]; then
             chmod 0600 /data/dcent/auth.json 2>/dev/null
         fi
+        dcent_write_mining_installed_handoff
 
         # Legacy compatibility mode only. Native DCENT_OS cold boot is the
         # default product path, so only wait for S15pic_boot when the explicit
@@ -570,7 +646,16 @@ case "$1" in
         fi
 
         echo "Starting dcentrald mining daemon..."
-        migrate_legacy_api_port
+        if [ "${DCENT_DEPLOY_CONFIG_BINDING_ACTIVE:-0}" = 0 ]; then
+            if [ "$CONFIG" = /data/dcentrald.toml ]; then
+                # Preserve the original before the port writer changes it.
+                if [ "$DAEMON" = /usr/local/bin/dcentrald ] && "$DAEMON" --prepare-drop1-primary; then
+                    migrate_legacy_api_port
+                fi
+            else
+                migrate_legacy_api_port
+            fi
+        fi
         echo "  Config: $CONFIG"
         echo "  API: REST/WebSocket :$API_PORT"
         echo "  Dashboard: HTTP :80 via S80dashboard"
@@ -616,6 +701,7 @@ case "$1" in
         fi
         rm -f "$PIDFILE"
         set -- "$DAEMON" --config "$CONFIG"
+        dcent_start_phase launching
         if [ -n "$FIRSTLIGHT_CENSUS_TOKEN" ]; then
             # Firstlight census/work extends the common supervisor with
             # dedicated latch modes; the ordinary path below keeps the
@@ -648,6 +734,7 @@ case "$1" in
                 exit 1
                 ;;
         esac
+        dcent_start_phase transferred
         if ! kill -0 "$SUPERVISOR_PID" 2>/dev/null; then
             /bin/sh "$SESSION_LATCH_HELPER" abandon "$SESSION_TOKEN" supervisor-launch-failed \
                 >> "$LOGFILE" 2>&1 || true
@@ -734,7 +821,7 @@ case "$1" in
         fi
         dcent_stop_managed_session "$CHILD_PIDFILE" "$EXPECTFILE" "$DAEMON" \
             "$PIDFILE" "$CRASH_LATCH_FILE" "$SCRIPT" "$LOGFILE" \
-            30 5 30 || exit $?
+            35 5 5 "$DCENT_STOP_DEADLINE" || exit $?
         echo "  [OK] dcentrald stopped after exact owner-death and terminal-custody evidence"
         ;;
 
@@ -760,11 +847,23 @@ case "$1" in
             echo "$(date): SAFETY-FAIL: $DAEMON absent; power cut unavailable" >> "$LOGFILE"
             exit 1
         fi
-        "$DAEMON" --safe-off >> "$LOGFILE" 2>&1 || {
+        AM2_OFF_LEVEL=
+        if [ "$IS_AM2" = 1 ]; then
+            unset DCENT_AM2_PWR_CONTROL_ACTIVE_LOW DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH
+            if [ -r "$AM2_POWER_CUT_HELPER" ] && . "$AM2_POWER_CUT_HELPER"; then
+                dcent_am2_prepare_cut "$DAEMON" 2>> "$LOGFILE" || AM2_OFF_LEVEL=
+            fi
+        fi
+        cut_rc=0
+        "$DAEMON" --safe-off >> "$LOGFILE" 2>&1 || cut_rc=$?
+        if [ "$IS_AM2" = 1 ]; then
+            unset DCENT_AM2_PWR_CONTROL_ACTIVE_LOW DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH
+        fi
+        if [ "$cut_rc" -ne 0 ]; then
             fan_safety_override || true
             exit 1
-        }
-        fan_safety_override || exit 1
+        fi
+        fan_safety_override "$AM2_OFF_LEVEL" || exit 1
         ;;
 
     status)
@@ -773,6 +872,7 @@ case "$1" in
             echo "dcentrald is running (PID $PID)"
         else
             echo "dcentrald is not running"
+            exit 3
         fi
         ;;
 

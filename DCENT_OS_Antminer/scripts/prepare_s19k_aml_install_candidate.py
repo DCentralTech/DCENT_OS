@@ -86,7 +86,7 @@ BOSPLUS_DTB_LEN = 45433
 BOSPLUS_DTB_SHA = "06add73e3dead56d3bb249ed645331fcdd497814d61a70f0e32c31ea796359a8"
 
 # Donor kit (vnish 1.2.7 S19k Pro AML NAND install) for the member diff.
-DONOR_DIR = (WORKSPACE / ""
+DONOR_DIR = (WORKSPACE / "vendor-inputs/extractions/re-armada/"
              "vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install")
 
 ARTIFACTS = {

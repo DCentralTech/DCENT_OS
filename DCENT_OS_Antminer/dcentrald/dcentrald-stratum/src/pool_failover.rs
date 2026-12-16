@@ -178,6 +178,14 @@ pub struct PoolStateEntry {
     pub disabled: bool,
     /// True if pool was removed from list (state == Dead permanently).
     pub removed: bool,
+    /// Pre-auth failback guard (#7 P2-13): true once the pool has accepted
+    /// `mining.authorize` (or SV2 channel open).
+    #[serde(default)]
+    pub authorized: bool,
+    /// Pre-auth failback guard (#7 P2-13): true once the pool has delivered
+    /// at least one fresh valid job after authorization.
+    #[serde(default)]
+    pub fresh_job_delivered: bool,
 }
 
 impl PoolStateEntry {
@@ -189,12 +197,23 @@ impl PoolStateEntry {
             reconnect_attempt: 0,
             disabled: false,
             removed: false,
+            authorized: false,
+            fresh_job_delivered: false,
         }
     }
 
     /// True iff this pool is eligible to be tried (not disabled, not removed).
     pub fn is_eligible(&self) -> bool {
         !self.disabled && !self.removed
+    }
+
+    /// True iff this pool is safe for SmartSwitch failback without dropping
+    /// backup hashing (ePIC v1.28.4 pre-auth failback gate).
+    pub fn is_failback_ready(&self) -> bool {
+        self.is_eligible()
+            && self.state == LuxosPoolState::Alive
+            && self.authorized
+            && self.fresh_job_delivered
     }
 }
 
@@ -278,26 +297,102 @@ impl PoolFailoverFsm {
                 entry.state = LuxosPoolState::Connecting;
                 entry.consecutive_errors = 0;
                 entry.reconnect_attempt = 0;
+                entry.authorized = false;
+                entry.fresh_job_delivered = false;
                 self.active_index = Some(pool_index);
                 self.smart_switch_probe_cursor = 0;
             }
         }
     }
 
-    /// Mark a pool's state as Subscribed (mid-handshake).
+    /// Mark a pool's state as Subscribed (mid-handshake; NOT yet failback-ready).
     pub fn mark_subscribed(&mut self, pool_index: usize) {
         if let Some(entry) = self.pools.get_mut(pool_index) {
             entry.state = LuxosPoolState::Subscribed;
+            entry.authorized = false;
+            entry.fresh_job_delivered = false;
         }
     }
 
-    /// Mark a pool's state as Alive (mining-ready). Resets error counters.
+    /// Begin a SmartSwitch failback probe on a higher-priority pool. Resets
+    /// `authorized` and `fresh_job_delivered` so backup hashing is NEVER
+    /// dropped until both `authorize` AND a fresh valid job succeed (#7 P2-13).
+    pub fn begin_failback_probe(&mut self, pool_index: usize) {
+        if let Some(entry) = self.pools.get_mut(pool_index) {
+            if entry.is_eligible() {
+                entry.state = LuxosPoolState::Subscribed;
+                entry.authorized = false;
+                entry.fresh_job_delivered = false;
+            }
+        }
+    }
+
+    /// Record that `mining.authorize` (or SV2 channel open) succeeded on a
+    /// pool. Does NOT yet promote to failback-ready until a fresh valid job is
+    /// also delivered via [`Self::mark_fresh_job_delivered`].
+    pub fn mark_authorized(&mut self, pool_index: usize) {
+        if let Some(entry) = self.pools.get_mut(pool_index) {
+            entry.authorized = true;
+            if entry.fresh_job_delivered {
+                entry.state = LuxosPoolState::Alive;
+                entry.consecutive_errors = 0;
+                entry.reconnect_attempt = 0;
+            }
+        }
+    }
+
+    /// Record that a fresh valid job arrived on a pool. Once both
+    /// `authorized` and `fresh_job_delivered` are true, promotes the pool to
+    /// `Alive` and unblocks SmartSwitch failback.
+    pub fn mark_fresh_job_delivered(&mut self, pool_index: usize) {
+        if let Some(entry) = self.pools.get_mut(pool_index) {
+            entry.fresh_job_delivered = true;
+            if entry.authorized {
+                entry.state = LuxosPoolState::Alive;
+                entry.consecutive_errors = 0;
+                entry.reconnect_attempt = 0;
+            }
+        }
+    }
+
+    /// True iff `pool_index` has completed both `authorize` and fresh job
+    /// delivery and is safe to fail back to without losing hash time.
+    pub fn is_failback_ready(&self, pool_index: usize) -> bool {
+        self.pools
+            .get(pool_index)
+            .is_some_and(PoolStateEntry::is_failback_ready)
+    }
+
+    /// Mark a pool's state as Alive (fully authorized and delivering work).
+    /// Resets error counters.
     pub fn mark_alive(&mut self, pool_index: usize) {
         if let Some(entry) = self.pools.get_mut(pool_index) {
             entry.state = LuxosPoolState::Alive;
+            entry.authorized = true;
+            entry.fresh_job_delivered = true;
             entry.consecutive_errors = 0;
             entry.reconnect_attempt = 0;
         }
+    }
+
+    /// Wire `smart_failover_enabled` cleanly into live pool selection: when
+    /// enabled, advances SmartSwitch by `elapsed_secs` and returns the
+    /// failback-guarded target pool index if a higher-priority pool is both
+    /// authorized and delivering fresh work; otherwise keeps `active_pool()`.
+    pub fn select_live_pool(
+        &mut self,
+        smart_failover_enabled: bool,
+        elapsed_secs: u32,
+    ) -> Option<usize> {
+        if !smart_failover_enabled {
+            return self.active_index;
+        }
+        if let Some(action) = self.tick(elapsed_secs) {
+            if let Some(recommended) = action.recommended_active_index() {
+                return Some(recommended);
+            }
+        }
+        self.active_index
     }
 
     /// Observe a failover trigger on a specific pool. Returns the action the
@@ -316,6 +411,8 @@ impl PoolFailoverFsm {
             LuxosFailoverTrigger::PoolRemovedByOperator => {
                 entry.state = LuxosPoolState::Dead;
                 entry.removed = true;
+                entry.authorized = false;
+                entry.fresh_job_delivered = false;
                 if self.active_index == Some(pool_index) {
                     return self
                         .advance_to_next(pool_index, FailoverAction::DropFromList { pool_index });
@@ -325,6 +422,8 @@ impl PoolFailoverFsm {
             LuxosFailoverTrigger::PoolDisabledByOperator => {
                 entry.state = LuxosPoolState::Dead;
                 entry.disabled = true;
+                entry.authorized = false;
+                entry.fresh_job_delivered = false;
                 if self.active_index == Some(pool_index) {
                     return self.advance_to_next(
                         pool_index,
@@ -347,6 +446,8 @@ impl PoolFailoverFsm {
 
             if entry.consecutive_errors >= self.config.max_errors {
                 entry.state = LuxosPoolState::Dead;
+                entry.authorized = false;
+                entry.fresh_job_delivered = false;
                 if self.active_index == Some(pool_index) {
                     return self.advance_to_next(
                         pool_index,
@@ -362,6 +463,8 @@ impl PoolFailoverFsm {
 
             // Still under threshold: reconnect same pool with backoff.
             entry.state = LuxosPoolState::Connecting;
+            entry.authorized = false;
+            entry.fresh_job_delivered = false;
             let backoff = if self.config.backoff_on_error {
                 linear_backoff_seconds(entry.reconnect_attempt)
             } else {
@@ -380,6 +483,8 @@ impl PoolFailoverFsm {
         // reconnect same pool".
         if trigger.reconnects_same_pool() {
             entry.state = LuxosPoolState::Connecting;
+            entry.authorized = false;
+            entry.fresh_job_delivered = false;
             entry.reconnect_attempt = entry.reconnect_attempt.saturating_add(1);
             let backoff = if self.config.backoff_on_error {
                 linear_backoff_seconds(entry.reconnect_attempt)
@@ -473,7 +578,7 @@ impl PoolFailoverFsm {
         self.smart_switch_state = LuxosSmartSwitchState::ProbeChecking;
 
         if let Some(entry) = self.pools.get(probe_index) {
-            if entry.is_eligible() && entry.state == LuxosPoolState::Alive {
+            if entry.is_failback_ready() {
                 self.smart_switch_state = LuxosSmartSwitchState::ProbeOnline;
                 self.active_index = Some(probe_index);
                 // bug-hunt LOW #7 (2026-05-28): reset the round-robin probe cursor
@@ -501,6 +606,8 @@ impl PoolFailoverFsm {
                 entry.state = LuxosPoolState::Idle;
                 entry.consecutive_errors = 0;
                 entry.reconnect_attempt = 0;
+                entry.authorized = false;
+                entry.fresh_job_delivered = false;
             }
         }
     }
@@ -780,5 +887,30 @@ mod tests {
         assert_eq!(cfg.max_errors, 5);
         assert_eq!(cfg.smart_switch_secs, 60);
         assert!(cfg.backoff_on_error);
+    }
+
+    #[test]
+    fn pre_auth_failback_guard_blocks_switch_until_authorize_and_fresh_job() {
+        let mut fsm = fsm_3_pools();
+        fsm.set_active(1);
+        fsm.mark_alive(1);
+
+        // Start probing primary pool 0: TCP/subscribe alone must NOT drop backup.
+        fsm.begin_failback_probe(0);
+        assert!(!fsm.is_failback_ready(0));
+        assert_eq!(fsm.select_live_pool(true, 60), Some(1));
+
+        // Authorize without a fresh valid job MUST STILL keep backup hashing.
+        fsm.mark_authorized(0);
+        assert!(!fsm.is_failback_ready(0));
+        assert_eq!(fsm.select_live_pool(true, 60), Some(1));
+
+        // Once primary delivers a fresh valid job, SmartSwitch fails back ONLY
+        // when smart_failover_enabled is true.
+        fsm.mark_fresh_job_delivered(0);
+        assert!(fsm.is_failback_ready(0));
+        assert_eq!(fsm.select_live_pool(false, 60), Some(1));
+        assert_eq!(fsm.select_live_pool(true, 60), Some(0));
+        assert_eq!(fsm.active_pool(), Some(0));
     }
 }

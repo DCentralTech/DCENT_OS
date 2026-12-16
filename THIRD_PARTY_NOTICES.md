@@ -23,8 +23,14 @@ own Buildroot root filesystem and the `dcentrald` daemon.
 **Important:** these boot components are **NOT vendored in this repository.** They are extracted at
 build time from a licensed BraiinsOS image on the builder's machine and are **absent from this source
 tree** (see [`DEVELOPMENT.md`](DEVELOPMENT.md) → "What builds from this repo, and what needs vendor
-artifacts"). The corresponding source is available from the upstream projects below, satisfying the
-GPL source-availability obligation for those components:
+artifacts"). Under GPL-2.0 / GPL-3.0 and DCENT_OS release gate **RG-26** (decision D8), upstream links
+alone do **not** satisfy the corresponding-source obligation for distributed firmware binaries: every
+published release asset that distributes GPL boot or kernel components is accompanied by its reviewed
+per-family corresponding source archive (`SOURCES-<family>.tar.gz`) and retained Buildroot legal-info
+archive (`legal-info-<family>.tar.gz`), or — only where independently approved by legal review with a
+retained fulfillable source bundle — a release-specific `WRITTEN-OFFER.txt`, bound to the final
+artifact SHA-256 via `<artifact>.source-lineage.json` and `<artifact>.sbom.spdx.json`. Any artifact
+whose corresponding source cannot be produced is withheld from publication.
 
 | Component | Upstream | License |
 |---|---|---|
@@ -33,8 +39,13 @@ GPL source-availability obligation for those components:
 | FPGA bitstream / HDL (Zynq mining IP) | [braiins/zynq-io](https://github.com/braiins/zynq-io) | Apache-2.0 (HDL); see upstream |
 | Zynq First-Stage Boot Loader (FSBL) | Xilinx, redistributed via BraiinsOS | BSD-3-Clause / Xilinx (per upstream headers) |
 
-D-Central does not relicense these components; each remains under its upstream license. Amlogic and
-AM335x targets do not use the BraiinsOS Zynq boot chain (different SoC boot model).
+D-Central does not relicense these components; each remains under its upstream license. Other control-board
+families use distinct, separately tracked boot lineages and are **not** conflated with the BraiinsOS Zynq
+boot chain:
+
+- **S15 / T15 (Zynq BM1391 SD donor lineage):** lab preparation references held MSK 1.2.2 boot files (`BOOT.bin` and `uImage`); any public redistribution requires independently verified corresponding source or a legal-approved written offer under RG-26 / D8, otherwise the artifact is withheld.
+- **Amlogic (`am3-aml`, S19j Pro Aml / S19k Pro / S19 XP / S21 / T21):** uses Amlogic SoC vendor kernels (`Image` / `vmlinux.bin`) and vendor boot partitions; corresponding kernel source provenance is tracked per lineage under F12 / RG-26 before public release.
+- **BeagleBone (`am3-bb`):** uses AM335x SoC boot/kernel lineages tracked separately from Zynq.
 
 ## 2. Patched packages (Buildroot)
 
@@ -53,7 +64,8 @@ DCENT_OS is informed by public reverse-engineering and reference implementations
 | Project | Upstream | License | Use |
 |---|---|---|---|
 | ESP-Miner | [bitaxeorg/ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) | GPL-3.0 | BM1366/1368/1370/1397 ASIC-driver and API-contract reference |
-| Mujina | [256foundation/mujina](https://github.com/256foundation/mujina) | Apache-2.0 | Rust mining-firmware architecture reference |
+| Mujina | [256foundation/mujina](https://github.com/256foundation/mujina) | GPL-3.0-or-later (held revision `16a4549b`, workspace `Cargo.toml` and `LICENSE`) | Rust mining-firmware architecture reference |
+| amlogic-cb-tools | [skot/amlogic-cb-tools](https://github.com/skot/amlogic-cb-tools) | GPL-3.0 (Toolbox attribution; Dirty OS reference revision `2439d6061c20d0294da66875f2fa6390c25b0ffb` tracked under WP-35) | Read-only Antminer hashboard EEPROM XXTEA framing and key-table protocol reference (`deployed_eeprom.rs`) |
 | BM1397 register maps | [skot/BM1397](https://github.com/skot/BM1397) | (see upstream) | Reverse-engineered register/protocol reference |
 | pyasic | [UpstreamData/pyasic](https://github.com/UpstreamData/pyasic) | Apache-2.0 | API-compatibility contract reference |
 | BraiinsOS / BCB100 | [braiins/braiins-os](https://github.com/braiins/braiins-os) · [braiins/BCB100](https://github.com/braiins/BCB100) | GPL | Boot-chain and S9 control-board reference |
@@ -99,8 +111,11 @@ dashboard is built locally — no fonts, CDNs, or remote assets are bundled.
 ## 6. License summary
 
 - **DCENT_OS original code:** GPL-3.0 (`LICENSE`).
-- **Reused BraiinsOS boot components:** their upstream GPL-2.0 / Apache-2.0 / BSD licenses (extracted at
-  build time, not vendored here — source available upstream).
+- **Reused boot/kernel components (Zynq BraiinsOS, Amlogic, MSK S15/T15, AM335x):** remain under their
+  respective upstream GPL-2.0 / Apache-2.0 / BSD licenses (extracted at build time, not vendored here).
+  Published release binaries distribute corresponding source via per-family `SOURCES-<family>.tar.gz` and
+  `legal-info-<family>.tar.gz` release assets (or a legal-approved `WRITTEN-OFFER.txt`), verified with
+  signed per-artifact SPDX 2.3 / CycloneDX 1.6 SBOMs under RG-26.
 - **Bundled patch:** Dropbear under its MIT-style license.
 - **Crate / npm dependencies:** their own MIT / Apache-2.0 / permissive licenses.
 

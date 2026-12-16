@@ -17,7 +17,11 @@ import subprocess
 import sys
 import tempfile
 
-from binary_build_receipt import ReceiptError, assert_no_symlink_components, read_regular_snapshot
+SCRIPT_DIRECTORY = Path(__file__).resolve().parent
+if os.fspath(SCRIPT_DIRECTORY) not in sys.path:
+    sys.path.insert(0, os.fspath(SCRIPT_DIRECTORY))
+
+from binary_build_receipt import ReceiptError, assert_no_symlink_components, read_regular_snapshot  # noqa: E402
 
 PROFILE = "dcentos-release-dashboard/v2"
 LEGACY_PROFILES = ("dcentos-release-dashboard/v1",)
@@ -100,6 +104,39 @@ def verify(source: Path, output: Path) -> dict:
     if receipt["source"] != inventory(source, source=True) or receipt["assets"] != verify_assets(output):
         raise ValueError("dashboard source/output differs from its build observation")
     return receipt
+
+
+def verify_dist(source: Path) -> dict:
+    """Verify an authenticated dashboard source tree and its committed dist/ seal.
+
+    Unlike ``verify(source, output)`` (which verifies a capsule build receipt in
+    an explicit ``--output`` directory), ``verify_dist`` checks the source tree,
+    its external ``?raw`` imports, and the committed ``<source>/dist`` assets
+    (HTML, gzip stream, SHA-256 sidecar, diagnostic banner, and symlink/size
+    guards) without mutating any files. If a ``dashboard-build.json`` receipt is
+    present inside ``<source>/dist``, it is also verified via ``verify()``.
+    """
+    source = assert_no_symlink_components(source, "authenticated dashboard source")
+    inputs = inventory(source, source=True)
+    if not {"package.json", "package-lock.json"}.issubset({row["path"] for row in inputs}):
+        raise ValueError("authenticated npm package and lockfile are required")
+    externals = external_raw_imports(inputs, source)
+    dist = assert_no_symlink_components(source / "dist", "dashboard dist")
+    assets = verify_assets(dist)
+    receipt_path = dist / RECEIPT
+    if receipt_path.exists() or receipt_path.is_symlink():
+        receipt = verify(source, dist)
+        if "external_inputs" in receipt and receipt["external_inputs"] != externals:
+            raise ValueError("dashboard external inputs differ from its build observation")
+        return {
+            **receipt,
+            "external_inputs": externals,
+        }
+    return {
+        "source": inputs,
+        "external_inputs": externals,
+        "assets": assets,
+    }
 
 
 def toolchain() -> tuple[list[str], dict[str, str]]:
@@ -295,7 +332,7 @@ def host_path(value: str) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preflight", "build", "verify", "stage"))
+    parser.add_argument("action", choices=("preflight", "build", "verify", "verify-dist", "stage"))
     parser.add_argument("--source", type=host_path, required=True)
     parser.add_argument("--output", type=host_path)
     parser.add_argument("--destination", type=host_path)
@@ -303,6 +340,15 @@ def main() -> int:
     try:
         if args.action == "preflight":
             print(f"dashboard preflight: {len(preflight(args.source))} source files")
+            return 0
+        if args.action == "verify-dist":
+            if args.output is not None or args.destination is not None:
+                parser.error("--output and --destination are not valid for verify-dist")
+            result = verify_dist(args.source)
+            print(
+                f"verified dashboard dist: {len(result['assets'])} assets "
+                f"({len(result['source'])} source files, {len(result['external_inputs'])} external inputs)"
+            )
             return 0
         if args.output is None:
             parser.error("--output is required for build and verify")

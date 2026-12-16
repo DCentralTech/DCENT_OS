@@ -37,6 +37,17 @@ pub(crate) trait I2cSimBackend: Send + Sync {
 
     fn bus_recovery(&self, _bus: u8) {}
 
+    fn pic16_controller_generation(&self, _bus: u8, _address: u8) -> Option<u64> {
+        None
+    }
+
+    /// Sample this simulated endpoint after its DISABLE write. A backend
+    /// without both an independent rail probe and a stopped dispatcher has
+    /// no authority to confirm a cut.
+    fn pic16_cut_confirmed(&self, _bus: u8, _address: u8, _generation: u64) -> bool {
+        false
+    }
+
     /// Deterministic service clock used by scheduled worker jobs. `None`
     /// preserves the host monotonic clock for simple third-party test seams.
     fn service_time(&self, _bus: u8) -> Option<Duration> {
@@ -1673,7 +1684,7 @@ pub(crate) fn bus_recovery_devmem() -> Result<()> {
 // AXI IIC stuck-state detection + escalating recovery (WAVE-0 STABILIZE)
 // ---------------------------------------------------------------------------
 //
-// ROOT CAUSE (CLAUDE "AXI IIC Controller Stuck State", live S9 audit N7/B2):
+// ROOT CAUSE ("AXI IIC Controller Stuck State", live S9 audit N7/B2):
 // the Xilinx axi_iic controller (PG090) can wedge such that SOFTR alone does
 // NOT recover it, after which EVERY transaction NACKs/times out (the live S9
 // shows all 8 addresses NACKing with 12V present). The pre-WAVE-0 devmem retry
@@ -2235,7 +2246,9 @@ pub(crate) fn devmem_i2c_write(addr: u8, data: &[u8]) -> Result<()> {
     };
     let _guard = DEVMEM_IIC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let result = unsafe { devmem_i2c_write_inner(base, addr, data) };
-    if result.is_err() {
+    // The Zynq bus-0 S9 PIC16 endpoints retain a partially accepted frame.
+    // Return the first ambiguous result to the worker's parser fence.
+    if result.is_err() && !(0x55..=0x57).contains(&addr) {
         drop(_guard);
         bus_recovery_devmem()?;
         let _guard2 = DEVMEM_IIC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3142,6 +3155,14 @@ struct I2cSafetyAuthority {
     /// PIC16 cleanup could not prove the physical rails safe. This is
     /// deliberately separate from the generic terminal lifecycle barrier.
     pic16_shutdown_unresolved: AtomicBool,
+    /// Endpoints whose last attempted PIC16 frame has unknown byte acceptance.
+    /// Keep this on the serialized worker's authority across transport reopen.
+    pic16_parser_uncertain: AtomicU8,
+    pic16_cut_unconfirmed: AtomicU8,
+    /// Board-scoped write-denied mask over bus-0 `0x55..=0x57` (e.g. AM2
+    /// EEPROMs). Write-denied addresses are not S9 PIC16 owners and must never
+    /// latch PIC16 custody or parser-uncertainty quarantine.
+    pic16_write_denied_mask: AtomicU8,
     /// A classic AML transaction failed after parser mutation. Normal close
     /// cannot prove that an attempted cleanup restored this parser.
     classic_aml_pic_unresolved: AtomicBool,
@@ -3168,6 +3189,9 @@ impl Default for I2cSafetyAuthority {
             pic16_service_state: Mutex::new(Pic16ServiceAuthorityState::default()),
             observations: Mutex::new(I2cObservationState::default()),
             pic16_shutdown_unresolved: AtomicBool::new(false),
+            pic16_parser_uncertain: AtomicU8::new(0),
+            pic16_cut_unconfirmed: AtomicU8::new(0),
+            pic16_write_denied_mask: AtomicU8::new(0),
             classic_aml_pic_unresolved: AtomicBool::new(false),
             classic_aml_pic_active: AtomicU8::new(0),
         }
@@ -3363,6 +3387,48 @@ impl I2cSafetyAuthority {
     fn mark_pic16_shutdown_unresolved(&self) {
         self.pic16_shutdown_unresolved.store(true, Ordering::SeqCst);
         let _ = self.latch_terminal_safe_off();
+    }
+
+    fn record_write_denylist(&self, bus: u8, write_denylist: &[u8]) {
+        let mut denied = 0u8;
+        for &addr in write_denylist {
+            denied |= Self::pic16_parser_mask(bus, addr);
+        }
+        self.pic16_write_denied_mask.store(denied, Ordering::SeqCst);
+    }
+
+    fn pic16_parser_mask(bus: u8, address: u8) -> u8 {
+        if bus == 0 && (0x55..=0x57).contains(&address) {
+            1 << (address - 0x55)
+        } else {
+            0
+        }
+    }
+
+    fn pic16_owned_mask(&self, bus: u8, address: u8) -> u8 {
+        Self::pic16_parser_mask(bus, address)
+            & !self.pic16_write_denied_mask.load(Ordering::SeqCst)
+    }
+
+    fn is_pic16_parser_uncertain(&self, bus: u8, address: u8) -> bool {
+        let mask = self.pic16_owned_mask(bus, address);
+        mask != 0 && (self.pic16_parser_uncertain.load(Ordering::SeqCst) & mask) != 0
+    }
+
+    fn mark_pic16_cut_unconfirmed(&self, bus: u8, address: u8) {
+        let mask = self.pic16_owned_mask(bus, address);
+        if mask != 0 {
+            self.pic16_cut_unconfirmed.fetch_or(mask, Ordering::SeqCst);
+            self.mark_pic16_shutdown_unresolved();
+        }
+    }
+
+    fn mark_pic16_parser_uncertain(&self, bus: u8, address: u8) {
+        let mask = self.pic16_owned_mask(bus, address);
+        if mask != 0 {
+            self.pic16_parser_uncertain.fetch_or(mask, Ordering::SeqCst);
+            self.mark_pic16_shutdown_unresolved();
+        }
     }
 }
 
@@ -3981,6 +4047,8 @@ impl I2cServiceRegistryLease {
 
     fn finish_worker(&mut self, authority: &I2cSafetyAuthority) {
         let unresolved = authority.pic16_shutdown_unresolved.load(Ordering::SeqCst)
+            || authority.pic16_cut_unconfirmed.load(Ordering::SeqCst) != 0
+            || authority.pic16_parser_uncertain.load(Ordering::SeqCst) != 0
             || authority.pic16_admission_owner.load(Ordering::SeqCst) != PIC16_ADMISSION_IDLE
             || authority.pic16_active_batch_epoch.load(Ordering::SeqCst) != 0;
         let mut registry = i2c_fabric_registry()
@@ -4198,7 +4266,18 @@ impl I2cSafetyPermit {
     }
 
     fn address_authorization_error(&self, bus: u8, address: u8) -> Option<HalError> {
-        if self.scope_authorizes_address(address) {
+        // Even the reserved SafeOff write is unsafe if its first byte may
+        // become a pending SET or ENABLE argument. A host-controller reset
+        // cannot prove the application parser recovered. Stop keepalives and
+        // let the independent cutoff expire while retaining unknown custody.
+        let parser_uncertain = self.authority.is_pic16_parser_uncertain(bus, address);
+        if parser_uncertain && self.intent.touches_controller_state() {
+            Some(HalError::I2cSafetySuperseded {
+                bus,
+                addr: address,
+                detail: "PIC16 parser byte acceptance is unknown; write refused and watchdog cutoff remains required".into(),
+            })
+        } else if self.scope_authorizes_address(address) {
             None
         } else if self.authority.pic16_address_is_managed(address)
             && matches!(&self.scope, I2cPermitScope::Generic)
@@ -4505,6 +4584,13 @@ pub(crate) enum I2cRequest {
         firmware: I2cPicFirmware,
         reply_tx: mpsc::SyncSender<Result<()>>,
     },
+    /// Disable voltage output on a PIC16 and preserve whether physical OFF was
+    /// confirmed (`Disabled`) or only the wire write succeeded (`WriteCompleted`).
+    DisablePic16WithStatus {
+        addr: u8,
+        firmware: I2cPicFirmware,
+        reply_tx: mpsc::SyncSender<Result<Pic16CompensationStatus>>,
+    },
     /// Set voltage in millivolts on a dsPIC33EP (S19 Pro / S17 style).
     SetVoltageMv {
         addr: u8,
@@ -4648,7 +4734,9 @@ fn observable_operation(request: &I2cRequest) -> Option<I2cObservedOperation> {
         I2cRequest::SetVoltage { .. } | I2cRequest::Pic16SetVoltageOnly { .. } => {
             Some(I2cObservedOperation::PicVoltageCommand)
         }
-        I2cRequest::DisableVoltage { .. } => Some(I2cObservedOperation::PicSafeOff),
+        I2cRequest::DisableVoltage { .. } | I2cRequest::DisablePic16WithStatus { .. } => {
+            Some(I2cObservedOperation::PicSafeOff)
+        }
         I2cRequest::SetVoltageMv { .. } => Some(I2cObservedOperation::DspicVoltageCommand),
         I2cRequest::Pic16JumpIfBootloader { .. } => {
             Some(I2cObservedOperation::PicBootloaderStateRead)
@@ -4969,6 +5057,7 @@ enum I2cSafeOffOperation {
 
 enum I2cSafeOffWaiter {
     Unit(mpsc::SyncSender<Result<()>>),
+    Pic16SingleCut(mpsc::SyncSender<Result<Pic16CompensationStatus>>),
     Conditional(mpsc::SyncSender<Result<I2cConditionalSafeOffOutcome>>),
     Pic16Batch(mpsc::SyncSender<Result<Pic16BatchSafeOffOutcome>>),
 }
@@ -4976,6 +5065,7 @@ enum I2cSafeOffWaiter {
 enum I2cSafeOffExecution {
     BbPicDisable(Result<()>),
     Unit(Result<()>),
+    Pic16SingleCut(Result<Pic16CompensationStatus>),
     Conditional {
         outcome: I2cConditionalSafeOffOutcome,
         transport_fault: bool,
@@ -4990,6 +5080,7 @@ impl I2cSafeOffExecution {
     fn requires_transport_recovery(&self) -> bool {
         match self {
             Self::Unit(result) => i2c_result_requires_transport_recovery(result),
+            Self::Pic16SingleCut(result) => i2c_result_requires_transport_recovery(result),
             // Retain the fixed BB attempt and deadline; never recover or replay.
             Self::BbPicDisable(_) => false,
             Self::Conditional {
@@ -5002,6 +5093,10 @@ impl I2cSafeOffExecution {
     }
 
     fn merge_after_recovery(self, retry: Self) -> Self {
+        // Always retain current post-recovery endpoint evidence. An earlier
+        // Disabled observation must never mask a later WriteCompleted or
+        // OutcomeUnknown observed on retry (e.g., lost OFF evidence or resumed
+        // dispatch while a sibling triggered recovery).
         match (self, retry) {
             (
                 Self::Pic16Batch { outcome: first, .. },
@@ -5009,29 +5104,10 @@ impl I2cSafeOffExecution {
                     outcome: second,
                     transport_fault,
                 },
-            ) if first.batch_epoch() == second.batch_epoch() => {
-                let endpoints = first
-                    .endpoints()
-                    .iter()
-                    .zip(second.endpoints())
-                    .map(|(earlier, later)| {
-                        if matches!(earlier.status(), Pic16CompensationStatus::Disabled)
-                            || matches!(later.status(), Pic16CompensationStatus::Disabled)
-                        {
-                            Pic16CompensationOutcome::new(
-                                earlier.address(),
-                                Pic16CompensationStatus::Disabled,
-                            )
-                        } else {
-                            later.clone()
-                        }
-                    })
-                    .collect();
-                Self::Pic16Batch {
-                    outcome: Pic16BatchSafeOffOutcome::disabled(second.batch_epoch(), endpoints),
-                    transport_fault,
-                }
-            }
+            ) if first.batch_epoch() == second.batch_epoch() => Self::Pic16Batch {
+                outcome: second,
+                transport_fault,
+            },
             (_, retry) => retry,
         }
     }
@@ -5125,6 +5201,30 @@ fn wait_for_reserved_safe_off_receipt_with_budget(
     }
 }
 
+fn wait_for_reserved_pic16_cut_receipt(
+    bus: u8,
+    addr: u8,
+    reply_rx: mpsc::Receiver<Result<Pic16CompensationStatus>>,
+    operation: &'static str,
+) -> Result<Pic16CompensationStatus> {
+    match reply_rx.recv_timeout(I2C_SAFE_OFF_RECEIPT_BUDGET) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(HalError::I2cSafeOffOutcomeUnknown {
+            bus,
+            addr,
+            detail: format!(
+                "{operation} did not complete within {}ms; it remains queued independently of this caller and physical rail state is unknown",
+                I2C_SAFE_OFF_RECEIPT_BUDGET.as_millis()
+            ),
+        }),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(HalError::I2cSafeOffOutcomeUnknown {
+            bus,
+            addr,
+            detail: format!("{operation} receipt was dropped; hardware outcome is unknown"),
+        }),
+    }
+}
+
 fn wait_for_pic16_batch_safe_off_receipt(
     bus: u8,
     addr: u8,
@@ -5178,6 +5278,24 @@ impl I2cSafeOffMailbox {
             I2cSafeOffOperation::PicDisable { firmware },
             permit,
             I2cSafeOffWaiter::Unit(reply_tx),
+        )
+    }
+
+    fn enqueue_disable_with_status(
+        &self,
+        bus: u8,
+        addr: u8,
+        firmware: I2cPicFirmware,
+        permit: I2cSafetyPermit,
+        reply_tx: mpsc::SyncSender<Result<Pic16CompensationStatus>>,
+    ) -> Result<()> {
+        self.enqueue(
+            bus,
+            addr,
+            I2cSafeOffKey::PicDisable { addr, firmware },
+            I2cSafeOffOperation::PicDisable { firmware },
+            permit,
+            I2cSafeOffWaiter::Pic16SingleCut(reply_tx),
         )
     }
 
@@ -5515,7 +5633,15 @@ fn execute_pending_safe_off_with_unwind_boundary(
 ) {
     match catch_pending_safe_off_execution(&pending, i2c) {
         Ok(first) => {
-            let execution = if first.requires_transport_recovery() {
+            let single_pic16_parser_uncertain = !matches!(
+                pending.operation,
+                I2cSafeOffOperation::Pic16BatchDisable { .. }
+            ) && pending
+                .permit
+                .authority
+                .is_pic16_parser_uncertain(bus, pending.addr);
+            let execution = if first.requires_transport_recovery() && !single_pic16_parser_uncertain
+            {
                 let _ = i2c.bus_recovery();
                 match catch_pending_safe_off_execution(&pending, i2c) {
                     Ok(second) => first.merge_after_recovery(second),
@@ -5583,7 +5709,14 @@ fn execute_pending_safe_off_with_recovery(
         }
     };
 
-    if !first.requires_transport_recovery() {
+    let single_pic16_parser_uncertain = !matches!(
+        pending.operation,
+        I2cSafeOffOperation::Pic16BatchDisable { .. }
+    ) && pending
+        .permit
+        .authority
+        .is_pic16_parser_uncertain(bus, pending.addr);
+    if !first.requires_transport_recovery() || single_pic16_parser_uncertain {
         pending.complete(bus, first);
         return;
     }
@@ -5664,15 +5797,22 @@ impl PendingI2cSafeOff {
                     .iter()
                     .copied()
                     .map(|address| {
-                        let status = match execute_disable_voltage(
+                        let status = match execute_pic16_cut(
                             i2c,
                             address,
                             I2cPicFirmware::Unknown,
                             &self.permit,
                         ) {
-                            Ok(()) => Pic16CompensationStatus::Disabled,
+                            Ok(status) => status,
                             Err(error) => {
-                                transport_fault |= matches!(&error, HalError::I2c { .. });
+                                if matches!(&error, HalError::I2c { .. })
+                                    && !self
+                                        .permit
+                                        .authority
+                                        .is_pic16_parser_uncertain(i2c.bus, address)
+                                {
+                                    transport_fault = true;
+                                }
                                 Pic16CompensationStatus::OutcomeUnknown {
                                     detail: error.to_string(),
                                 }
@@ -5686,8 +5826,8 @@ impl PendingI2cSafeOff {
                     transport_fault,
                 }
             }
-            I2cSafeOffOperation::PicDisable { firmware } => I2cSafeOffExecution::Unit(
-                execute_disable_voltage(i2c, self.addr, *firmware, &self.permit),
+            I2cSafeOffOperation::PicDisable { firmware } => I2cSafeOffExecution::Pic16SingleCut(
+                execute_pic16_cut(i2c, self.addr, *firmware, &self.permit),
             ),
             I2cSafeOffOperation::WriteBytes { data } => {
                 let result = self
@@ -5695,7 +5835,9 @@ impl PendingI2cSafeOff {
                     .begin_stage(i2c.bus, self.addr, "reserved safe-off write")
                     .and_then(|_stage| {
                         i2c.set_slave(self.addr)?;
-                        i2c.write_exact(data, "reserved safe-off write")
+                        execute_parser_sensitive_write(i2c, self.addr, &self.permit, data, |i2c| {
+                            i2c.write_exact(data, "reserved safe-off write")
+                        })
                     });
                 I2cSafeOffExecution::Unit(result)
             }
@@ -5705,7 +5847,9 @@ impl PendingI2cSafeOff {
                     .begin_stage(i2c.bus, self.addr, "reserved bytewise safe-off write")
                     .and_then(|_stage| {
                         i2c.set_slave(self.addr)?;
-                        i2c.write_byte_by_byte(data)
+                        execute_parser_sensitive_write(i2c, self.addr, &self.permit, data, |i2c| {
+                            i2c.write_byte_by_byte(data)
+                        })
                     });
                 I2cSafeOffExecution::Unit(result)
             }
@@ -5755,6 +5899,42 @@ impl PendingI2cSafeOff {
                         Err(error) => Err(clone_safe_off_completion_error(error, bus, self.addr)),
                     };
                     let _ = waiter.send(reply);
+                }
+            }
+            I2cSafeOffExecution::Pic16SingleCut(result) => {
+                if result.is_err() {
+                    self.permit
+                        .authority
+                        .mark_pic16_cut_unconfirmed(bus, self.addr);
+                }
+                for waiter in self.waiters {
+                    match waiter {
+                        I2cSafeOffWaiter::Pic16SingleCut(waiter) => {
+                            let reply = match &result {
+                                Ok(status) => Ok(status.clone()),
+                                Err(error) => {
+                                    Err(clone_safe_off_completion_error(error, bus, self.addr))
+                                }
+                            };
+                            let _ = waiter.send(reply);
+                        }
+                        I2cSafeOffWaiter::Unit(waiter) => {
+                            let reply = match &result {
+                                Ok(_) => Ok(()),
+                                Err(error) => {
+                                    Err(clone_safe_off_completion_error(error, bus, self.addr))
+                                }
+                            };
+                            let _ = waiter.send(reply);
+                        }
+                        _ => {
+                            tracing::error!(
+                                bus,
+                                addr = self.addr,
+                                "PIC16 single-cut SafeOff waiter type mismatch"
+                            );
+                        }
+                    }
                 }
             }
             I2cSafeOffExecution::Conditional { outcome, .. } => {
@@ -5834,14 +6014,41 @@ impl PendingI2cSafeOff {
         }
     }
 
+    fn latch_unresolved_pic16_custody(&self, bus: u8) {
+        match &self.operation {
+            I2cSafeOffOperation::PicDisable { .. } => {
+                self.permit
+                    .authority
+                    .mark_pic16_cut_unconfirmed(bus, self.addr);
+            }
+            I2cSafeOffOperation::Pic16BatchDisable { addresses, .. } => {
+                for &address in addresses {
+                    self.permit
+                        .authority
+                        .mark_pic16_cut_unconfirmed(bus, address);
+                }
+                self.permit.authority.mark_pic16_shutdown_unresolved();
+            }
+            _ => {}
+        }
+    }
+
     fn bus_unavailable_execution(&self, bus: u8) -> I2cSafeOffExecution {
         if let Some(reconciled) = self.reconciled_pic16_batch_release() {
             return reconciled;
         }
+        self.latch_unresolved_pic16_custody(bus);
         let detail = "bus reopen failed while executing reserved safe-off";
         match &self.operation {
             I2cSafeOffOperation::BbPicDisable { .. } => {
                 I2cSafeOffExecution::BbPicDisable(Err(HalError::I2cSafeOffOutcomeUnknown {
+                    bus,
+                    addr: self.addr,
+                    detail: detail.into(),
+                }))
+            }
+            I2cSafeOffOperation::PicDisable { .. } => {
+                I2cSafeOffExecution::Pic16SingleCut(Err(HalError::I2c {
                     bus,
                     addr: self.addr,
                     detail: detail.into(),
@@ -5874,9 +6081,17 @@ impl PendingI2cSafeOff {
         if let Some(reconciled) = self.reconciled_pic16_batch_release() {
             return reconciled;
         }
+        self.latch_unresolved_pic16_custody(bus);
         match &self.operation {
             I2cSafeOffOperation::BbPicDisable { .. } => {
                 I2cSafeOffExecution::BbPicDisable(Err(HalError::I2cSafeOffOutcomeUnknown {
+                    bus,
+                    addr: self.addr,
+                    detail: detail.into(),
+                }))
+            }
+            I2cSafeOffOperation::PicDisable { .. } => {
+                I2cSafeOffExecution::Pic16SingleCut(Err(HalError::I2c {
                     bus,
                     addr: self.addr,
                     detail: detail.into(),
@@ -6147,15 +6362,15 @@ fn request_execution_budget(request: &I2cRequest) -> Duration {
             let (operations, waits) = operation.kernel_operations_and_waits();
             duration_mul(byte_op, operations).saturating_add(waits)
         }
-        // These PIC operations may flush 16 bytes after a NACK. Account for
-        // every byte-level transaction, not just the successful command path.
+        // Keep the conservative dispatch budgets for fixed PIC operations.
         I2cRequest::Heartbeat { .. } => duration_mul(byte_op, 19),
         I2cRequest::SetVoltage { .. } => duration_mul(byte_op, 24),
         I2cRequest::Pic16SetVoltageOnly { .. } => duration_mul(byte_op, 20),
-        I2cRequest::DisableVoltage { .. } => duration_mul(byte_op, 20),
+        I2cRequest::DisableVoltage { .. } | I2cRequest::DisablePic16WithStatus { .. } => {
+            duration_mul(byte_op, 20)
+        }
         I2cRequest::SetVoltageMv { .. } => duration_mul(byte_op, 21),
-        // One exact raw read, a three-byte JUMP, and the mandatory 16-byte
-        // parser flush if the transition write fails.
+        // Two exact raw reads and a fixed three-byte JUMP with a settle gap.
         I2cRequest::Pic16JumpIfBootloader { .. } => {
             duration_mul(byte_op, 20).saturating_add(Duration::from_millis(500))
         }
@@ -6229,6 +6444,7 @@ fn request_addr(request: &I2cRequest) -> u8 {
         | I2cRequest::SetVoltage { addr, .. }
         | I2cRequest::Pic16SetVoltageOnly { addr, .. }
         | I2cRequest::DisableVoltage { addr, .. }
+        | I2cRequest::DisablePic16WithStatus { addr, .. }
         | I2cRequest::SetVoltageMv { addr, .. }
         | I2cRequest::Pic16JumpIfBootloader { addr, .. }
         | I2cRequest::WriteBytes { addr, .. }
@@ -6304,6 +6520,7 @@ fn reply_i2c_request_error(request: I2cRequest, bus: u8, detail: &str) {
         | I2cRequest::SetVoltage { reply_tx, addr, .. }
         | I2cRequest::Pic16SetVoltageOnly { reply_tx, addr, .. }
         | I2cRequest::DisableVoltage { reply_tx, addr, .. } => reply!(reply_tx, addr),
+        I2cRequest::DisablePic16WithStatus { reply_tx, addr, .. } => reply!(reply_tx, addr),
         I2cRequest::SetVoltageMv { reply_tx, addr, .. }
         | I2cRequest::WriteBytes { reply_tx, addr, .. }
         | I2cRequest::WriteByteByte { reply_tx, addr, .. } => reply!(reply_tx, addr),
@@ -6369,8 +6586,9 @@ fn reply_i2c_request_failure(request: I2cRequest, error: HalError) {
         I2cRequest::Heartbeat { reply_tx, .. }
         | I2cRequest::SetVoltage { reply_tx, .. }
         | I2cRequest::Pic16SetVoltageOnly { reply_tx, .. }
-        | I2cRequest::DisableVoltage { reply_tx, .. }
-        | I2cRequest::SetVoltageMv { reply_tx, .. }
+        | I2cRequest::DisableVoltage { reply_tx, .. } => reply!(reply_tx),
+        I2cRequest::DisablePic16WithStatus { reply_tx, .. } => reply!(reply_tx),
+        I2cRequest::SetVoltageMv { reply_tx, .. }
         | I2cRequest::WriteBytes { reply_tx, .. }
         | I2cRequest::WriteByteByte { reply_tx, .. }
         | I2cRequest::SetTimeout { reply_tx, .. }
@@ -6449,6 +6667,7 @@ fn reply_i2c_request_busy(request: I2cRequest, bus: u8) {
         | I2cRequest::SetVoltage { reply_tx, addr, .. }
         | I2cRequest::Pic16SetVoltageOnly { reply_tx, addr, .. }
         | I2cRequest::DisableVoltage { reply_tx, addr, .. } => busy!(reply_tx, addr),
+        I2cRequest::DisablePic16WithStatus { reply_tx, addr, .. } => busy!(reply_tx, addr),
         I2cRequest::SetVoltageMv { reply_tx, addr, .. }
         | I2cRequest::WriteBytes { reply_tx, addr, .. }
         | I2cRequest::WriteByteByte { reply_tx, addr, .. } => busy!(reply_tx, addr),
@@ -7137,6 +7356,32 @@ impl I2cServiceHandle {
         self.submit(addr, I2cOperationIntent::SafeOff, req, reply_rx)
     }
 
+    /// Disable voltage output on a PIC16 and return whether physical rail
+    /// power-down was confirmed (`Disabled`) or only the wire write succeeded
+    /// (`WriteCompleted`, keeping unresolved custody latched).
+    pub fn disable_pic16_with_status(
+        &self,
+        addr: u8,
+        firmware: I2cPicFirmware,
+    ) -> Result<Pic16CompensationStatus> {
+        if let Some(reply_rx) = self.enqueue_reserved_disable_with_status(addr, firmware)? {
+            return wait_for_reserved_pic16_cut_receipt(
+                self.bus,
+                addr,
+                reply_rx,
+                "reserved PIC16 cut",
+            );
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let req = I2cRequest::DisablePic16WithStatus {
+            addr,
+            firmware,
+            reply_tx,
+        };
+        self.submit(addr, I2cOperationIntent::SafeOff, req, reply_rx)
+    }
+
     /// Linearize a raw SafeOff before managed PIC16 publication.
     ///
     /// The authority-state lock is deliberately held from the unmanaged check
@@ -7190,6 +7435,22 @@ impl I2cServiceHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.commit_pre_management_safe_off(addr, |permit| {
             mailbox.enqueue_disable(self.bus, addr, firmware, permit, reply_tx)
+        })?;
+        Ok(Some(reply_rx))
+    }
+
+    fn enqueue_reserved_disable_with_status(
+        &self,
+        addr: u8,
+        firmware: I2cPicFirmware,
+    ) -> Result<Option<mpsc::Receiver<Result<Pic16CompensationStatus>>>> {
+        validate_pic16_safe_off_address(self.bus, addr)?;
+        let Some(mailbox) = self.safe_off_mailbox.as_ref() else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.commit_pre_management_safe_off(addr, |permit| {
+            mailbox.enqueue_disable_with_status(self.bus, addr, firmware, permit, reply_tx)
         })?;
         Ok(Some(reply_rx))
     }
@@ -8793,6 +9054,59 @@ impl AsyncI2cServiceHandle {
         .await
     }
 
+    /// Async counterpart to [`I2cServiceHandle::disable_pic16_with_status`].
+    pub async fn disable_pic16_with_status(
+        &self,
+        addr: u8,
+        firmware: I2cPicFirmware,
+    ) -> Result<Pic16CompensationStatus> {
+        if let Some(reply_rx) = self
+            .inner
+            .enqueue_reserved_disable_with_status(addr, firmware)?
+        {
+            let bus = self.inner.bus;
+            let receipt = tokio::task::spawn_blocking(move || {
+                wait_for_reserved_pic16_cut_receipt(
+                    bus,
+                    addr,
+                    reply_rx,
+                    "reserved async PIC16 cut",
+                )
+            });
+            return match tokio::time::timeout(
+                I2C_SAFE_OFF_RECEIPT_BUDGET + Duration::from_millis(100),
+                receipt,
+            )
+            .await
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => Err(HalError::I2cSafeOffOutcomeUnknown {
+                    bus,
+                    addr,
+                    detail: format!(
+                        "reserved async PIC16 cut receipt task failed ({error}); hardware outcome is unknown"
+                    ),
+                }),
+                Err(_) => Err(HalError::I2cSafeOffOutcomeUnknown {
+                    bus,
+                    addr,
+                    detail: format!(
+                        "reserved async PIC16 cut receipt was not observed within {}ms; the command was already accepted independently of this caller and physical rail state is unknown",
+                        (I2C_SAFE_OFF_RECEIPT_BUDGET + Duration::from_millis(100)).as_millis()
+                    ),
+                }),
+            };
+        }
+
+        self.offload(
+            addr,
+            "disable_pic16_with_status",
+            I2C_ASYNC_DISPATCH_BUDGET,
+            move |service| service.disable_pic16_with_status(addr, firmware),
+        )
+        .await
+    }
+
     pub async fn set_voltage_mv(&self, addr: u8, voltage_mv: u16) -> Result<()> {
         validate_dspic_voltage_controller_address(self.inner.bus, addr, "dsPIC set-voltage")?;
         self.offload(
@@ -9620,13 +9934,23 @@ mod i2c_service_deadline_tests {
     #[cfg(feature = "sim-hal")]
     #[test]
     fn pic16_generation_primitives_reject_stale_token_without_bus_io() {
-        use crate::platform::sim::{SimModel, SimPlatform};
+        use crate::platform::sim::{SimModel, SimPic16CutProbe, SimPlatform};
 
         let platform = SimPlatform::new(SimModel::S9);
         let handle = platform.open_i2c_service(0).unwrap();
         let endpoint = platform.pic16_endpoint(0, 0x55).unwrap();
         let stale = handle.capture_generation_token().unwrap();
 
+        platform
+            .configure_pic16_cut_probe(
+                0,
+                0x55,
+                Some(SimPic16CutProbe {
+                    dispatch_stopped: true,
+                    rail_powered: false,
+                }),
+            )
+            .unwrap();
         handle
             .disable_voltage(0x55, I2cPicFirmware::Unknown)
             .unwrap();
@@ -9803,7 +10127,7 @@ mod i2c_service_deadline_tests {
     #[cfg(feature = "sim-hal")]
     #[test]
     fn lost_heartbeat_reply_receiver_triggers_worker_owned_batch_safe_off() {
-        use crate::platform::sim::{SimControllerKind, SimI2cBackend};
+        use crate::platform::sim::{SimControllerKind, SimI2cBackend, SimPic16CutProbe};
 
         let backend = SimI2cBackend::with_controller(SimControllerKind::Pic16);
         let handle = spawn_sim_i2c_service(0, Arc::new(backend.clone()), Vec::new()).unwrap();
@@ -9812,6 +10136,16 @@ mod i2c_service_deadline_tests {
             .unwrap();
         assert!(backend.pic16_snapshot(0, 0x55).unwrap().voltage_enabled());
 
+        backend
+            .configure_pic16_cut_probe(
+                0,
+                0x55,
+                Some(SimPic16CutProbe {
+                    dispatch_stopped: true,
+                    rail_powered: false,
+                }),
+            )
+            .unwrap();
         let batch = handle.safety.publish_pic16_batch(0, vec![0x55]).unwrap();
         batch.install_runtime_liveness(Vec::new()).unwrap();
         let generation = handle.safety.generation.load(Ordering::SeqCst);
@@ -10628,16 +10962,46 @@ mod i2c_service_deadline_tests {
 
     #[cfg(feature = "sim-hal")]
     #[test]
-    fn failed_pic16_jump_flushes_parser_and_never_reports_success() {
+    fn failed_pic16_jump_fences_the_parser_without_a_write_flush() {
         let backend = Arc::new(Pic16BootTransitionBackend::with_raw_state(0xCC));
         backend.fail_write_ordinal.store(2, Ordering::SeqCst);
         let mut bus = I2cBus::open_sim(0, backend.clone());
         let permit = test_permit(I2cOperationIntent::Recovery);
 
         assert!(execute_pic16_jump_if_bootloader(&mut bus, 0x55, &permit).is_err());
-        let writes = backend.writes();
-        assert_eq!(&writes[..2], &[vec![0x55], vec![0xAA]]);
-        assert_eq!(writes[2..], vec![vec![0_u8]; 16]);
+        assert_eq!(backend.writes(), [vec![0x55], vec![0xAA]]);
+        assert!(permit.authority.pic16_shutdown_unresolved.load(Ordering::SeqCst));
+        assert!(execute_pic16_jump_if_bootloader(&mut bus, 0x55, &permit).is_err());
+        assert_eq!(backend.writes().len(), 2);
+    }
+
+    #[cfg(feature = "sim-hal")]
+    #[test]
+    fn ambiguous_pic16_voltage_frame_refuses_safe_off_after_transport_reopen() {
+        for ordinal in 1..=4 {
+            let backend = Arc::new(Pic16BootTransitionBackend::with_raw_state(0x60));
+            backend.fail_write_ordinal.store(ordinal, Ordering::SeqCst);
+            let permit = test_permit(I2cOperationIntent::Energize);
+            {
+                let mut bus = I2cBus::open_sim(0, backend.clone());
+                assert!(execute_pic16_set_voltage_only(&mut bus, 0x55, 0, &permit).is_err());
+            }
+            let frames = [vec![0x55], vec![0xAA], vec![0x10], vec![MIN_SAFE_PIC_DAC_VALUE]];
+            assert_eq!(backend.writes(), frames[..ordinal]);
+
+            let mut reopened = I2cBus::open_sim(0, backend.clone());
+            let safe_off = I2cSafetyPermit {
+                authority: Arc::clone(&permit.authority),
+                intent: I2cOperationIntent::SafeOff,
+                generation: permit.authority.capture(I2cOperationIntent::SafeOff).unwrap(),
+                scope: I2cPermitScope::Generic,
+            };
+            let result = execute_disable_voltage(&mut reopened, 0x55, I2cPicFirmware::Unknown, &safe_off);
+            assert!(matches!(result, Err(HalError::I2cSafetySuperseded { .. })));
+            assert_eq!(backend.writes(), frames[..ordinal]);
+            execute_disable_voltage(&mut reopened, 0x56, I2cPicFirmware::Unknown, &safe_off).unwrap();
+            assert_eq!(&backend.writes()[ordinal..], &[vec![0x55], vec![0xAA], vec![0x15], vec![0]]);
+        }
     }
 
     #[cfg(feature = "sim-hal")]
@@ -11535,9 +11899,19 @@ mod i2c_service_deadline_tests {
     #[cfg(feature = "sim-hal")]
     #[test]
     fn timed_out_pic16_batch_safe_off_cannot_enqueue_a_duplicate_epoch_attempt() {
-        use crate::platform::sim::{SimControllerKind, SimI2cBackend};
+        use crate::platform::sim::{SimControllerKind, SimI2cBackend, SimPic16CutProbe};
 
         let backend = SimI2cBackend::with_controller(SimControllerKind::Pic16);
+        backend
+            .configure_pic16_cut_probe(
+                0,
+                0x55,
+                Some(SimPic16CutProbe {
+                    dispatch_stopped: true,
+                    rail_powered: false,
+                }),
+            )
+            .unwrap();
         let service = spawn_sim_i2c_service(0, Arc::new(backend.clone()), Vec::new()).unwrap();
         let batch = service
             .safety
@@ -11586,9 +11960,19 @@ mod i2c_service_deadline_tests {
     #[cfg(feature = "sim-hal")]
     #[test]
     fn stalled_pre_handoff_pic16_claim_latches_terminal_until_recovered() {
-        use crate::platform::sim::{SimControllerKind, SimI2cBackend};
+        use crate::platform::sim::{SimControllerKind, SimI2cBackend, SimPic16CutProbe};
 
         let backend = SimI2cBackend::with_controller(SimControllerKind::Pic16);
+        backend
+            .configure_pic16_cut_probe(
+                0,
+                0x55,
+                Some(SimPic16CutProbe {
+                    dispatch_stopped: true,
+                    rail_powered: false,
+                }),
+            )
+            .unwrap();
         let service = spawn_sim_i2c_service(0, Arc::new(backend), Vec::new()).unwrap();
         let batch = service
             .safety
@@ -12336,6 +12720,222 @@ mod i2c_service_deadline_tests {
         drop(reservation);
         assert_eq!(registry_state(key), None);
     }
+
+    #[cfg(feature = "sim-hal")]
+    #[test]
+    fn single_endpoint_pic16_unavailable_bus_and_exit_latch_custody_with_eeprom_control() {
+        // S9 board (empty write denylist): bus unavailable on accepted single-endpoint
+        // PicDisable must latch unresolved custody, refuse re-energization, and
+        // quarantine replacement upon worker exit.
+        let s9_key = isolated_registry_test_key(27);
+        let s9_authority = Arc::new(I2cSafetyAuthority::default());
+        s9_authority.record_write_denylist(0, &[]);
+        let s9_reservation = I2cServiceRegistryLease::reserve(s9_key, &s9_authority).unwrap();
+        let s9_lifetime =
+            I2cServiceWorkerLifetime::new(Arc::clone(&s9_authority), s9_reservation).unwrap();
+        let s9_mailbox = I2cSafeOffMailbox::default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let permit = I2cSafetyPermit {
+            authority: Arc::clone(&s9_authority),
+            intent: I2cOperationIntent::SafeOff,
+            generation: s9_authority.advance_safe_off_generation(),
+            scope: I2cPermitScope::Pic16PreManagementSafeOff { address: 0x55 },
+        };
+        s9_mailbox
+            .enqueue_disable_with_status(0, 0x55, I2cPicFirmware::Unknown, permit, reply_tx)
+            .unwrap();
+        let pending = s9_mailbox.take_next().unwrap();
+        let execution = pending.bus_unavailable_execution(0);
+        pending.complete(0, execution);
+        assert!(reply_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+        assert!(s9_authority.pic16_shutdown_unresolved.load(Ordering::SeqCst));
+        assert_ne!(s9_authority.pic16_cut_unconfirmed.load(Ordering::SeqCst), 0);
+        assert!(s9_authority.terminal_safe_off.load(Ordering::SeqCst));
+        assert!(s9_authority.capture(I2cOperationIntent::Energize).is_err());
+        drop(s9_lifetime);
+        assert_eq!(
+            registry_state(s9_key),
+            Some(I2cServiceRegistryState::Quarantined(
+                I2cServiceQuarantineReason::UnresolvedPic16State
+            ))
+        );
+        let replacement = Arc::new(I2cSafetyAuthority::default());
+        assert!(I2cServiceRegistryLease::reserve(s9_key, &replacement).is_err());
+
+        // AM2 EEPROM write-denied control ([0x50..=0x57]): 0x55 is NOT an S9 PIC16
+        // owner on this board, so a failed PicDisable must not latch S9 custody and
+        // EEPROM writes remain denied.
+        let am2_key = isolated_registry_test_key(28);
+        let am2_authority = Arc::new(I2cSafetyAuthority::default());
+        let eeprom_denylist: Vec<u8> = (0x50..=0x57).collect();
+        am2_authority.record_write_denylist(0, &eeprom_denylist);
+        let am2_reservation = I2cServiceRegistryLease::reserve(am2_key, &am2_authority).unwrap();
+        let am2_lifetime =
+            I2cServiceWorkerLifetime::new(Arc::clone(&am2_authority), am2_reservation).unwrap();
+        let am2_mailbox = I2cSafeOffMailbox::default();
+        let (am2_tx, am2_rx) = mpsc::sync_channel(1);
+        let am2_permit = I2cSafetyPermit {
+            authority: Arc::clone(&am2_authority),
+            intent: I2cOperationIntent::SafeOff,
+            generation: am2_authority.advance_safe_off_generation(),
+            scope: I2cPermitScope::Pic16PreManagementSafeOff { address: 0x55 },
+        };
+        am2_mailbox
+            .enqueue_disable_with_status(0, 0x55, I2cPicFirmware::Unknown, am2_permit, am2_tx)
+            .unwrap();
+        let am2_pending = am2_mailbox.take_next().unwrap();
+        let am2_exec = am2_pending.not_executed_on_worker_exit(0, "worker exit on AM2 control");
+        am2_pending.complete(0, am2_exec);
+        assert!(am2_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+        assert!(!am2_authority.pic16_shutdown_unresolved.load(Ordering::SeqCst));
+        assert_eq!(am2_authority.pic16_cut_unconfirmed.load(Ordering::SeqCst), 0);
+        drop(am2_lifetime);
+        assert_eq!(registry_state(am2_key), None);
+    }
+
+    #[cfg(feature = "sim-hal")]
+    #[test]
+    fn pic16_fragmented_generic_compound_and_reserved_writes_fence_parser_without_retry() {
+        let backend = Arc::new(Pic16BootTransitionBackend::with_raw_state(0x60));
+        let mut bus = I2cBus::open_sim(0, backend.clone());
+        let permit = test_permit(I2cMutationLabel::QueryPrelude.internal_intent());
+
+        // Fragmented generic write rejected before touching wire.
+        let frag_err = execute_parser_sensitive_write(
+            &mut bus,
+            0x55,
+            &permit,
+            &[0x55, 0xAA, 0x10],
+            |b| b.write_exact(&[0x55, 0xAA, 0x10], "truncated SET"),
+        )
+        .unwrap_err();
+        assert!(matches!(frag_err, HalError::I2cEndpointRefused { .. }));
+        assert!(backend.writes().is_empty());
+
+        // Multi-fragment compound transaction rejected before touching wire.
+        let compound_err = execute_transaction(
+            &mut bus,
+            0x55,
+            vec![
+                I2cTransactionStep::Write(vec![0x55, 0xAA, 0x10]),
+                I2cTransactionStep::Write(vec![0x40]),
+            ],
+            &permit,
+        )
+        .unwrap_err();
+        assert!(matches!(compound_err, HalError::I2cEndpointRefused { .. }));
+        assert!(backend.writes().is_empty());
+
+        // Reserved bytewise SafeOff write that fails mid-frame marks parser uncertain
+        // and must NOT be retried after ambiguous acceptance.
+        backend.fail_write_ordinal.store(2, Ordering::SeqCst);
+        let safe_off_authority = Arc::new(I2cSafetyAuthority::default());
+        let safe_off_mailbox = I2cSafeOffMailbox::default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let safe_off_permit = I2cSafetyPermit {
+            authority: Arc::clone(&safe_off_authority),
+            intent: I2cOperationIntent::SafeOff,
+            generation: safe_off_authority.advance_safe_off_generation(),
+            scope: I2cPermitScope::Generic,
+        };
+        safe_off_mailbox
+            .enqueue_bytewise_write(
+                0,
+                0x55,
+                vec![0x55, 0xAA, 0x15, 0x00],
+                safe_off_permit,
+                reply_tx,
+            )
+            .unwrap();
+        let pending = safe_off_mailbox.take_next().unwrap();
+        execute_pending_safe_off_with_unwind_boundary(pending, 0, &mut bus);
+        assert!(reply_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+        assert!(safe_off_authority.is_pic16_parser_uncertain(0, 0x55));
+        assert!(safe_off_authority
+            .pic16_shutdown_unresolved
+            .load(Ordering::SeqCst));
+        // Exactly the 2 attempted bytes before failure — zero retry bytes.
+        assert_eq!(backend.writes(), [vec![0x55], vec![0xAA]]);
+    }
+
+    #[cfg(feature = "sim-hal")]
+    #[test]
+    fn disable_pic16_with_status_preserves_write_completed_vs_confirmed_disabled() {
+        use crate::platform::sim::{SimModel, SimPlatform};
+
+        // Without an independent cut probe, wire write reports WriteCompleted (never Disabled).
+        let unprobed = SimPlatform::new(SimModel::S9);
+        let service = unprobed.open_i2c_service(0).unwrap();
+        let status = service
+            .disable_pic16_with_status(0x55, I2cPicFirmware::Unknown)
+            .unwrap();
+        assert_eq!(status, Pic16CompensationStatus::WriteCompleted);
+        assert!(service.terminal_safe_off_is_latched());
+
+        // With confirmed cut probe + rail_powered=false + dispatch_stopped=true, reports Disabled.
+        let probed = SimPlatform::new(SimModel::S9);
+        probed
+            .configure_pic16_cut_probe(
+                0,
+                0x55,
+                Some(crate::platform::sim::SimPic16CutProbe {
+                    dispatch_stopped: true,
+                    rail_powered: false,
+                }),
+            )
+            .unwrap();
+        let probed_service = probed.open_i2c_service(0).unwrap();
+        let probed_status = probed_service
+            .disable_pic16_with_status(0x55, I2cPicFirmware::Unknown)
+            .unwrap();
+        assert_eq!(probed_status, Pic16CompensationStatus::Disabled);
+    }
+
+    #[test]
+    fn pic16_batch_merge_after_recovery_uses_current_evidence_not_superseded_disabled() {
+        let first = I2cSafeOffExecution::Pic16Batch {
+            outcome: Pic16BatchSafeOffOutcome::disabled(
+                7,
+                vec![
+                    Pic16CompensationOutcome::new(0x55, Pic16CompensationStatus::Disabled),
+                    Pic16CompensationOutcome::new(
+                        0x56,
+                        Pic16CompensationStatus::OutcomeUnknown {
+                            detail: "sibling NACK".into(),
+                        },
+                    ),
+                ],
+            ),
+            transport_fault: true,
+        };
+        let second = I2cSafeOffExecution::Pic16Batch {
+            outcome: Pic16BatchSafeOffOutcome::disabled(
+                7,
+                vec![
+                    // On retry, 0x55 lost confirmed OFF evidence (e.g. dispatch resumed).
+                    Pic16CompensationOutcome::new(0x55, Pic16CompensationStatus::WriteCompleted),
+                    Pic16CompensationOutcome::new(0x56, Pic16CompensationStatus::Disabled),
+                ],
+            ),
+            transport_fault: false,
+        };
+        let merged = first.merge_after_recovery(second);
+        let I2cSafeOffExecution::Pic16Batch { outcome, .. } = merged else {
+            panic!("expected Pic16Batch outcome");
+        };
+        assert!(!outcome.all_disabled());
+        assert_eq!(
+            outcome.endpoints()[0].status(),
+            &Pic16CompensationStatus::WriteCompleted
+        );
+        assert_eq!(
+            outcome.endpoints()[1].status(),
+            &Pic16CompensationStatus::Disabled
+        );
+    }
+
+    #[cfg(feature = "sim-hal")]
+    include!("b2_hydro_linux_eeprom_tests.rs");
 }
 
 /// Reserve and prepare the AM1/S9 AXI-IIC fabric, then spawn its sole service.
@@ -12411,6 +13011,7 @@ where
 {
     let (tx, rx) = mpsc::sync_channel::<I2cServiceEnvelope>(64);
     let safety = Arc::new(I2cSafetyAuthority::default());
+    safety.record_write_denylist(bus, &write_denylist);
     let mut registry =
         I2cServiceRegistryLease::reserve(I2cFabricRegistryKey::linux_adapter(bus), &safety)?;
     run_reserved_i2c_preparation(&mut registry, prepare)?;
@@ -12439,6 +13040,7 @@ where
 {
     let (tx, rx) = mpsc::sync_channel::<I2cServiceEnvelope>(64);
     let safety = Arc::new(I2cSafetyAuthority::default());
+    safety.record_write_denylist(bus, &write_denylist);
     let mut registry =
         I2cServiceRegistryLease::reserve(I2cFabricRegistryKey::linux_adapter(bus), &safety)?;
     run_reserved_i2c_preparation(&mut registry, prepare)?;
@@ -12479,6 +13081,7 @@ pub(crate) fn spawn_owned_sim_i2c_service(
 ) -> std::io::Result<I2cServiceOwner> {
     let (tx, rx) = mpsc::sync_channel::<I2cServiceEnvelope>(64);
     let safety = Arc::new(I2cSafetyAuthority::default());
+    safety.record_write_denylist(bus, &write_denylist);
     let backend_identity = backend.service_identity().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -12761,6 +13364,13 @@ fn process_sim_i2c_request(i2c: &mut I2cBus, req: I2cRequest, permit: &I2cSafety
         } => {
             let _ = reply_tx.send(execute_disable_voltage(i2c, addr, firmware, permit));
         }
+        I2cRequest::DisablePic16WithStatus {
+            addr,
+            firmware,
+            reply_tx,
+        } => {
+            let _ = reply_tx.send(execute_pic16_cut(i2c, addr, firmware, permit));
+        }
         I2cRequest::SetVoltageMv {
             addr,
             voltage_mv,
@@ -12793,8 +13403,8 @@ fn process_sim_i2c_request(i2c: &mut I2cBus, req: I2cRequest, permit: &I2cSafety
             let result = permit
                 .begin_stage(i2c.bus, addr, "generic write")
                 .and_then(|_stage| {
-                    i2c.set_slave(addr)
-                        .and_then(|_| i2c.write_exact(&data, "generic write"))
+                    i2c.set_slave(addr)?;
+                    execute_parser_sensitive_write(i2c, addr, permit, &data, |i2c| i2c.write_exact(&data, "generic write"))
                 });
             let _ = reply_tx.send(result);
         }
@@ -12803,12 +13413,7 @@ fn process_sim_i2c_request(i2c: &mut I2cBus, req: I2cRequest, permit: &I2cSafety
             data,
             reply_tx,
         } => {
-            let result = permit
-                .begin_stage(i2c.bus, addr, "generic bytewise write")
-                .and_then(|_stage| {
-                    i2c.set_slave(addr)
-                        .and_then(|_| i2c.write_byte_by_byte(&data))
-                });
+            let result = write_worker_bytewise_frame(i2c, addr, permit, "generic bytewise write", &data);
             let _ = reply_tx.send(result);
         }
         I2cRequest::ReadBytes {
@@ -12868,7 +13473,9 @@ fn process_sim_i2c_request(i2c: &mut I2cBus, req: I2cRequest, permit: &I2cSafety
                 .and_then(|_stage| {
                     i2c.set_slave(addr).and_then(|_| {
                         let mut buf = vec![0_u8; read_len];
-                        i2c.write_read(&write_data, &mut buf).map(|_| buf)
+                        execute_parser_sensitive_write(i2c, addr, permit, &write_data, |i2c| {
+                            i2c.write_read(&write_data, &mut buf)
+                        }).map(|_| buf)
                     })
                 });
             let _ = reply_tx.send(result);
@@ -12949,6 +13556,7 @@ fn spawn_i2c_service_with_policy(
     // Bounded channel: 64 slots avoids unbounded growth if callers outpace the bus.
     let (tx, rx) = mpsc::sync_channel::<I2cServiceEnvelope>(64);
     let safety = Arc::new(I2cSafetyAuthority::default());
+    safety.record_write_denylist(bus, &write_denylist);
     let registry =
         I2cServiceRegistryLease::reserve(I2cFabricRegistryKey::linux_adapter(bus), &safety)?;
     spawn_reserved_i2c_service_with_policy(
@@ -12998,6 +13606,7 @@ fn spawn_reserved_i2c_service_with_policy_owned(
     safety: Arc<I2cSafetyAuthority>,
     registry: I2cServiceRegistryLease,
 ) -> std::io::Result<I2cServiceOwner> {
+    safety.record_write_denylist(bus, &write_denylist);
     let worker_safety = Arc::clone(&safety);
     let safe_off_mailbox = Arc::new(I2cSafeOffMailbox::default());
     let worker_safe_off_mailbox = Arc::clone(&safe_off_mailbox);
@@ -13600,6 +14209,14 @@ fn i2c_service_loop(
                 let result = execute_disable_voltage(i2c, addr, firmware, &permit);
                 let _ = reply_tx.send(result);
             }
+            I2cRequest::DisablePic16WithStatus {
+                addr,
+                firmware,
+                reply_tx,
+            } => {
+                let result = execute_pic16_cut(i2c, addr, firmware, &permit);
+                let _ = reply_tx.send(result);
+            }
             I2cRequest::SetVoltageMv {
                 addr,
                 voltage_mv,
@@ -13648,7 +14265,7 @@ fn i2c_service_loop(
                     .begin_stage(bus, addr, "generic write")
                     .and_then(|_stage| {
                         i2c.set_slave(addr)?;
-                        i2c.write_exact(&data, "generic write")
+                        execute_parser_sensitive_write(i2c, addr, &permit, &data, |i2c| i2c.write_exact(&data, "generic write"))
                     });
                 if i2c_result_requires_transport_recovery(&result) {
                     recover_i2c_backend(
@@ -13670,12 +14287,7 @@ fn i2c_service_loop(
                 data,
                 reply_tx,
             } => {
-                let result = permit
-                    .begin_stage(bus, addr, "generic bytewise write")
-                    .and_then(|_stage| {
-                        i2c.set_slave(addr)?;
-                        i2c.write_byte_by_byte(&data)
-                    });
+                let result = write_worker_bytewise_frame(i2c, addr, &permit, "generic bytewise write", &data);
                 if i2c_result_requires_transport_recovery(&result) {
                     recover_i2c_backend(
                         bus,
@@ -13786,7 +14398,9 @@ fn i2c_service_loop(
                     .and_then(|_stage| {
                         i2c.set_slave(addr)?;
                         let mut buf = vec![0u8; read_len];
-                        i2c.write_read(&write_data, &mut buf).map(|_| buf)
+                        execute_parser_sensitive_write(i2c, addr, &permit, &write_data, |i2c| {
+                            i2c.write_read(&write_data, &mut buf)
+                        }).map(|_| buf)
                     });
                 if i2c_result_requires_transport_recovery(&result) {
                     recover_i2c_backend(
@@ -13971,19 +14585,9 @@ fn execute_pic16_jump_if_bootloader(
 /// admission scheduler owns the post-JUMP settle deadline.
 fn execute_pic16_jump_only(i2c: &mut I2cBus, addr: u8, permit: &I2cSafetyPermit) -> Result<()> {
     validate_pic16_boot_transition_endpoint(i2c.bus, addr)?;
-    let _jump_stage = permit.begin_stage(i2c.bus, addr, "PIC16 fixed JUMP frame")?;
-    i2c.set_slave(addr)?;
-    if let Err(error) = i2c.write_byte_by_byte(&[
-        pic_cmd::PREAMBLE[0],
-        pic_cmd::PREAMBLE[1],
-        pic_cmd::JUMP_FROM_LOADER,
-    ]) {
-        let _ = i2c.set_slave(addr);
-        let _ = i2c.write_byte_by_byte(&[0_u8; 16]);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        return Err(error);
-    }
-    Ok(())
+    write_worker_bytewise_frame(i2c, addr, permit, "PIC16 fixed JUMP frame", &[
+        pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], pic_cmd::JUMP_FROM_LOADER,
+    ])
 }
 
 fn read_pic16_raw_exact_worker(
@@ -14008,6 +14612,84 @@ fn read_pic16_raw_exact_worker(
     Ok(raw[0])
 }
 
+fn write_worker_bytewise_frame(
+    i2c: &mut I2cBus,
+    addr: u8,
+    permit: &I2cSafetyPermit,
+    stage: &'static str,
+    frame: &[u8],
+) -> Result<()> {
+    let _stage = permit.begin_stage(i2c.bus, addr, stage)?;
+    i2c.set_slave(addr)?;
+    execute_parser_sensitive_write(i2c, addr, permit, frame, |i2c| i2c.write_byte_by_byte(frame))
+}
+
+fn validate_pic16_wire_frame(bus: u8, addr: u8, frame: &[u8]) -> Result<()> {
+    if frame.len() < 3 || frame[0] != pic_cmd::PREAMBLE[0] || frame[1] != pic_cmd::PREAMBLE[1] {
+        return Err(HalError::I2cEndpointRefused {
+            bus,
+            addr,
+            detail: format!(
+                "refused fragmented or unframed PIC16 write ({} byte(s)); parser state would become unknown",
+                frame.len()
+            ),
+        });
+    }
+    let valid_len = match frame[2] {
+        0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x16 | 0x17 | 0x18 => frame.len() == 3,
+        0x10 => frame.len() == 4,
+        0x15 => frame.len() == 4 && frame[3] <= 1,
+        0x01 => frame.len() == 5,
+        0x02 => frame.len() == 19,
+        0x22 => frame.len() >= 4,
+        _ => false,
+    };
+    if !valid_len {
+        return Err(HalError::I2cEndpointRefused {
+            bus,
+            addr,
+            detail: format!(
+                "refused malformed PIC16 frame cmd=0x{:02X} len={}; parser state would become unknown",
+                frame[2],
+                frame.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn is_pic16_parser_sensitive_target(
+    i2c: &I2cBus,
+    addr: u8,
+    permit: &I2cSafetyPermit,
+    frame: &[u8],
+) -> bool {
+    !frame.is_empty()
+        && !i2c.is_write_denied(addr)
+        && permit.authority.pic16_owned_mask(i2c.bus, addr) != 0
+}
+
+fn execute_parser_sensitive_write<T>(
+    i2c: &mut I2cBus,
+    addr: u8,
+    permit: &I2cSafetyPermit,
+    frame: &[u8],
+    write: impl FnOnce(&mut I2cBus) -> Result<T>,
+) -> Result<T> {
+    let pic16_target = is_pic16_parser_sensitive_target(i2c, addr, permit, frame);
+    if pic16_target {
+        validate_pic16_wire_frame(i2c.bus, addr, frame)?;
+    }
+    write(i2c).inspect_err(|_| {
+        // The adapter does not report which bytes the PIC parsed. Any failed
+        // write leaves PIC16 parser state unknown; any zero flush or later
+        // preamble can be consumed as a pending DAC argument.
+        if pic16_target {
+            permit.authority.mark_pic16_parser_uncertain(i2c.bus, addr);
+        }
+    })
+}
+
 /// Execute a heartbeat command via the I2C bus.
 ///
 /// v0.15.0: Simple service-fd write. The root cause of heartbeat failures was
@@ -14021,17 +14703,8 @@ fn execute_heartbeat(
     _firmware: I2cPicFirmware,
     permit: &I2cSafetyPermit,
 ) -> Result<()> {
-    let _stage = permit.begin_stage(i2c.bus, addr, "heartbeat frame")?;
     let cmd: [u8; 3] = [pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], 0x16];
-    i2c.set_slave(addr)?;
-    if let Err(e) = i2c.write_byte_by_byte(&cmd) {
-        // Flush PIC MSSP parser — 16 zero bytes push past any partial command state.
-        let _ = i2c.set_slave(addr);
-        let _ = i2c.write_byte_by_byte(&[0u8; 16]);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        return Err(e);
-    }
-    Ok(())
+    write_worker_bytewise_frame(i2c, addr, permit, "heartbeat frame", &cmd)
 }
 
 /// Execute a set_voltage command via the I2C bus.
@@ -14082,35 +14755,16 @@ fn execute_pic16_set_voltage_only(
             clamped,
         );
     }
-    {
-        let _set_stage = permit.begin_stage(i2c.bus, addr, "PIC SET_VOLTAGE frame")?;
-        i2c.set_slave(addr)?;
-        if let Err(e) =
-            i2c.write_byte_by_byte(&[pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], 0x10, clamped])
-        {
-            // Flush PIC MSSP parser — 16 zero bytes push past any partial command state.
-            let _ = i2c.set_slave(addr);
-            let _ = i2c.write_byte_by_byte(&[0u8; 16]);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            return Err(e);
-        }
-    }
-    Ok(())
+    write_worker_bytewise_frame(i2c, addr, permit, "PIC SET_VOLTAGE frame", &[
+        pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], 0x10, clamped,
+    ])
 }
 
 /// Execute exactly one bounded fixed ENABLE_VOLTAGE wire action.
 fn execute_pic16_enable_only(i2c: &mut I2cBus, addr: u8, permit: &I2cSafetyPermit) -> Result<()> {
-    let _enable_stage = permit.begin_stage(i2c.bus, addr, "PIC ENABLE frame")?;
-    i2c.set_slave(addr)?;
-    if let Err(e) =
-        i2c.write_byte_by_byte(&[pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], 0x15, 0x01])
-    {
-        let _ = i2c.set_slave(addr);
-        let _ = i2c.write_byte_by_byte(&[0u8; 16]);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        return Err(e);
-    }
-    Ok(())
+    write_worker_bytewise_frame(i2c, addr, permit, "PIC ENABLE frame", &[
+        pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], 0x15, 0x01,
+    ])
 }
 
 /// Execute a disable_voltage command via the I2C bus.
@@ -14120,22 +14774,36 @@ fn execute_disable_voltage(
     _firmware: I2cPicFirmware,
     permit: &I2cSafetyPermit,
 ) -> Result<()> {
-    let _stage = permit.begin_stage(i2c.bus, addr, "PIC DISABLE frame")?;
-    i2c.set_slave(addr)?;
-    if let Err(e) =
-        i2c.write_byte_by_byte(&[pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], 0x15, 0x00])
-    {
-        // Flush PIC MSSP parser — 16 zero bytes push past any partial command
-        // state after a NACK (mandatory parser-flush rule; parity with
-        // execute_heartbeat / execute_set_voltage). A NACK on the disable frame
-        // otherwise leaves the parser corrupted and a subsequent in-session
-        // heartbeat/re-enable can NACK in turn.
-        let _ = i2c.set_slave(addr);
-        let _ = i2c.write_byte_by_byte(&[0u8; 16]);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        return Err(e);
+    execute_pic16_cut(i2c, addr, _firmware, permit).map(|_| ())
+}
+
+fn execute_pic16_cut(
+    i2c: &mut I2cBus,
+    addr: u8,
+    _firmware: I2cPicFirmware,
+    permit: &I2cSafetyPermit,
+) -> Result<Pic16CompensationStatus> {
+    #[cfg(feature = "sim-hal")]
+    let controller_generation = i2c.sim_backend.as_ref()
+        .and_then(|backend| backend.pic16_controller_generation(i2c.bus, addr));
+    let result = write_worker_bytewise_frame(i2c, addr, permit, "PIC DISABLE frame", &[
+        pic_cmd::PREAMBLE[0], pic_cmd::PREAMBLE[1], 0x15, 0x00,
+    ]);
+    let mask = permit.authority.pic16_owned_mask(i2c.bus, addr);
+    // Some boards use these addresses for write-protected EEPROMs.
+    if mask != 0 && !i2c.is_write_denied(addr) {
+        #[cfg(feature = "sim-hal")]
+        if result.is_ok() && i2c.sim_backend.as_ref().zip(controller_generation)
+            .is_some_and(|(backend, generation)| backend.pic16_cut_confirmed(i2c.bus, addr, generation))
+        {
+            permit.authority.pic16_cut_unconfirmed.fetch_and(!mask, Ordering::SeqCst);
+            return Ok(Pic16CompensationStatus::Disabled);
+        }
+        // No production rail observation or dispatch-drain receipt is
+        // qualified. Keep SafeOff available to siblings, and retain custody.
+        permit.authority.mark_pic16_cut_unconfirmed(i2c.bus, addr);
     }
-    Ok(())
+    result.map(|_| Pic16CompensationStatus::WriteCompleted)
 }
 
 /// dsPIC chain-rail voltage hard cap (mV) — the load-bearing <=14500 mV safety
@@ -14266,12 +14934,39 @@ fn execute_transaction_steps(
     steps: Vec<I2cTransactionStep>,
     permit: &I2cSafetyPermit,
 ) -> Result<Vec<Vec<u8>>> {
+    let pic16_owned =
+        !i2c.is_write_denied(addr) && permit.authority.pic16_owned_mask(bus, addr) != 0;
+    if pic16_owned {
+        let mut write_steps = 0usize;
+        for step in &steps {
+            let frame = match step {
+                I2cTransactionStep::Write(data)
+                | I2cTransactionStep::WriteByteByByte(data)
+                | I2cTransactionStep::WriteRead {
+                    write_data: data, ..
+                } => Some(data.as_slice()),
+                _ => None,
+            };
+            if let Some(frame) = frame {
+                write_steps += 1;
+                if write_steps > 1 {
+                    return Err(HalError::I2cEndpointRefused {
+                        bus,
+                        addr,
+                        detail: "refused multi-fragment compound transaction to PIC16 endpoint; parser state would become unknown".into(),
+                    });
+                }
+                validate_pic16_wire_frame(bus, addr, frame)?;
+            }
+        }
+    }
     {
         let _select_stage =
             permit.begin_stage(bus, addr, "compound transaction slave selection")?;
         i2c.set_slave(addr)?;
     }
     let mut reads = Vec::new();
+    let mut pic16_write_started = false;
 
     for step in steps {
         // A sleep deliberately carries no authorization into the following
@@ -14280,27 +14975,49 @@ fn execute_transaction_steps(
         let _stage = if matches!(step, I2cTransactionStep::SleepMs(_)) {
             None
         } else {
-            Some(permit.begin_stage(bus, addr, "compound transaction step")?)
+            match permit.begin_stage(bus, addr, "compound transaction step") {
+                Ok(stage) => Some(stage),
+                Err(error) => {
+                    if pic16_write_started {
+                        permit.authority.mark_pic16_parser_uncertain(bus, addr);
+                    }
+                    return Err(error);
+                }
+            }
         };
-        match step {
+        let step_result: Result<()> = match step {
             I2cTransactionStep::Write(data) => {
-                i2c.write_exact(&data, "compound transaction write")?;
+                if pic16_owned && !data.is_empty() {
+                    pic16_write_started = true;
+                }
+                execute_parser_sensitive_write(i2c, addr, permit, &data, |i2c| {
+                    i2c.write_exact(&data, "compound transaction write")
+                })
             }
-            I2cTransactionStep::WriteByteByByte(data) => {
-                i2c.write_byte_by_byte(&data)?;
-            }
+            I2cTransactionStep::WriteByteByByte(data) => (|| -> Result<()> {
+                if pic16_owned && !data.is_empty() {
+                    pic16_write_started = true;
+                }
+                execute_parser_sensitive_write(i2c, addr, permit, &data, |i2c| i2c.write_byte_by_byte(&data))?;
+                Ok(())
+            })(),
             I2cTransactionStep::Read(len) => {
                 let mut buf = vec![0u8; len];
-                let n = i2c.read(&mut buf)?;
-                buf.truncate(n);
-                reads.push(buf);
+                match i2c.read(&mut buf) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        reads.push(buf);
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
             }
             I2cTransactionStep::ReadFrame {
                 header_len,
                 len_index,
                 remaining_adjust,
                 max_len,
-            } => {
+            } => (|| -> Result<()> {
                 if header_len == 0 || len_index >= header_len {
                     return Err(HalError::I2c {
                         bus,
@@ -14317,7 +15034,7 @@ fn execute_transaction_steps(
                 // the protocol parser can classify it rather than hiding it.
                 if header.len() < header_len {
                     reads.push(header);
-                    continue;
+                    return Ok(());
                 }
 
                 let remaining_i = i16::from(header[len_index]).saturating_add(remaining_adjust);
@@ -14349,21 +15066,34 @@ fn execute_transaction_steps(
                     full.truncate(start + n_tail);
                 }
                 reads.push(full);
-            }
+                Ok(())
+            })(),
             I2cTransactionStep::WriteRead {
                 write_data,
                 read_len,
             } => {
+                if pic16_owned && !write_data.is_empty() {
+                    pic16_write_started = true;
+                }
                 let mut buf = vec![0u8; read_len];
-                i2c.write_read(&write_data, &mut buf)?;
-                reads.push(buf);
+                execute_parser_sensitive_write(i2c, addr, permit, &write_data, |i2c| {
+                    i2c.write_read(&write_data, &mut buf)
+                })
+                .map(|_| {
+                    reads.push(buf);
+                })
             }
             I2cTransactionStep::SleepMs(ms) => {
                 std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(())
             }
-            I2cTransactionStep::SetTimeout(timeout_jiffies) => {
-                i2c.set_timeout(timeout_jiffies)?;
+            I2cTransactionStep::SetTimeout(timeout_jiffies) => i2c.set_timeout(timeout_jiffies),
+        };
+        if let Err(error) = step_result {
+            if pic16_write_started {
+                permit.authority.mark_pic16_parser_uncertain(bus, addr);
             }
+            return Err(error);
         }
     }
 

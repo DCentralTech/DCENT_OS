@@ -42,6 +42,24 @@ chown 0:0 "${TARGET_DIR}/data/dcent" 2>/dev/null || true
 
 chmod +x "${TARGET_DIR}"/etc/init.d/* 2>/dev/null || true
 
+# BaseS21 only: the release owner and pre-enrollment namespace are complete.
+# Shared sibling users of this post-build do not acquire this storage profile.
+if [ "$BOARD_NAME" = am3-s21 ]; then
+    for access_component in \
+        usr/sbin/dcent-s21-data-mount \
+        etc/init.d/S38s21-data \
+        etc/init.d/S49s21-persistent-access \
+        etc/init.d/S50dropbear
+    do
+        access_path="${TARGET_DIR}/${access_component}"
+        [ -f "$access_path" ] && [ ! -L "$access_path" ] || {
+            echo "${LOG_PREFIX}: ERROR: exact S21 persistent component missing or indirect: $access_component" >&2
+            exit 1
+        }
+        chmod 0755 "$access_path"
+    done
+fi
+
 # SSH/dashboard/MCP only. Do not ship BusyBox telnet on am3 images.
 rm -f "${TARGET_DIR}/etc/init.d/S50telnet" "${TARGET_DIR}/usr/sbin/telnetd"
 rm -f "${TARGET_DIR}/usr/sbin/in.telnetd" "${TARGET_DIR}/usr/bin/telnet"
@@ -158,8 +176,9 @@ case "$BOARD_NAME" in
         ;;
 esac
 
-if grep -Fx ota-storage "${TARGET_DIR}/etc/dcentos/mutation_policy" >/dev/null; then
+if grep -Fx ota-storage "${TARGET_DIR}/etc/dcentos/mutation_policy" >/dev/null || [ "$BOARD_NAME" = "am3-s21" ]; then
     # The AM3 revert helpers source lib/am3_geometry.sh beside /usr/sbin.
+    # Always install am3_geometry.sh alongside revert_to_stock_am3_aml_s21.sh.
     AM3_GEOMETRY_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/am3_geometry.sh"
     if [ -f "$AM3_GEOMETRY_SRC" ]; then
         mkdir -p "${TARGET_DIR}/usr/sbin/lib"
@@ -187,7 +206,7 @@ fi
 
 #  W12-B: also ship the stock-Bitmain manifest (parity with
 # zynq board post-build). The daemon probes /etc/dcentos/ first.
-MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../knowledge-base/firmware-archive/stock-bitmain-manifest.json"
+MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
 if [ -f "$MANIFEST_SRC" ]; then
     cp "$MANIFEST_SRC" "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json"
     chmod 644 "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json" 2>/dev/null || true
@@ -199,7 +218,13 @@ if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
         echo "${LOG_PREFIX}: ERROR: release public key not found at ${DCENT_RELEASE_PUBKEY_FILE}" >&2
         exit 1
     fi
+    # A2 (round-5 v2 revision): the anchor prefers the registry-derived
+# multi-block PEM (all listed keys, current first) when composed.
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "${DCENT_RELEASE_ANCHOR_FILE}" ]; then
+    cp "${DCENT_RELEASE_ANCHOR_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+else
     cp "${DCENT_RELEASE_PUBKEY_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+fi
     chmod 644 "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
 elif [ "${DCENT_REQUIRE_RELEASE_KEY:-0}" = "1" ]; then
     echo "${LOG_PREFIX}: ERROR: DCENT_REQUIRE_RELEASE_KEY=1 but DCENT_RELEASE_PUBKEY_FILE is not set" >&2
@@ -216,3 +241,10 @@ echo "${LOG_PREFIX}: directories, permissions, and board identity set."
 # NO-OP on an explicit DEV/LAB opt-out (DCENT_DEV_IMAGE=1).
 . "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/release_image_provision.sh"
 dcent_provision_release_image "$TARGET_DIR" "$BOARD_NAME"
+
+if [ "$BOARD_NAME" = am3-s21 ]; then
+    marker="$TARGET_DIR/etc/dcentos/board_target"
+    [ -f "$marker" ] && [ ! -L "$marker" ] || exit 1
+    chmod 0644 "$marker"
+    python3 "${BR2_EXTERNAL_DCENTOS_PATH}/../scripts/lib/s21_mtd_window_receipt.py" "$TARGET_DIR"
+fi

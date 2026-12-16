@@ -9,6 +9,7 @@ use dcentrald_hal::platform::stock_bm1396::{
 use dcentrald_stratum::{
     types::{JobTemplate, StratumState, StratumStatus, ValidShare},
     work::WorkBuilder,
+    work_domain::{WorkBuildError, WorkGeneration},
 };
 use std::{
     sync::Arc,
@@ -27,7 +28,7 @@ pub(super) enum DispatchPhase {
 
 /// Read-only progress for logging/API state. Never accepted by HAL admission,
 /// watchdog entry, the registry or any work-publication producer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct DispatchProgress {
     pub(super) phase: DispatchPhase,
     pub(super) retained_jobs: usize,
@@ -55,6 +56,10 @@ impl Default for DispatchProgress {
             last_accepted_at: None,
         }
     }
+}
+
+fn superseded_in_same_session(requested: WorkGeneration, active: WorkGeneration) -> bool {
+    requested.session == active.session && requested.job < active.job
 }
 
 struct Inputs {
@@ -111,7 +116,20 @@ impl Inputs {
             } else if registry.probes_complete() {
                 if let Some(job) = self.latest.take() {
                     let id = registry.next_id()?;
-                    let prepared = PreparedJob::pool_job(builder, &job, id)?;
+                    let prepared = match PreparedJob::pool_job(builder, &job, id) {
+                        Ok(prepared) => prepared,
+                        Err(error) => match error.downcast_ref::<WorkBuildError>() {
+                            Some(WorkBuildError::SupersededV1WorkGeneration { requested, active })
+                                if superseded_in_same_session(*requested, *active) =>
+                            {
+                                // The session rotated its allocator before the new
+                                // notify reached this consumer. Wait for that notify.
+                                registry.set_active_generation(None);
+                                return Ok(());
+                            }
+                            _ => return Err(error),
+                        },
+                    };
                     self.pool_issued = true;
                     issue(registry, control, self, prepared).await?;
                 } else if !self.pool_issued {
@@ -264,9 +282,17 @@ impl Inputs {
             .v1_work_domain
             .as_ref()
             .context("BM1396 notify lacks actual V1 namespace")?;
+        let active = domain.generation();
+        if superseded_in_same_session(job.work_generation, active) {
+            // The queue can still contain an older clone of the same domain.
+            // Clean work was handled above before inspecting the shared cursor.
+            registry.set_active_generation(None);
+            self.latest = None;
+            return Ok(());
+        }
         ensure!(
-            domain.generation() == job.work_generation,
-            "BM1396 notify namespace generation already superseded"
+            active == job.work_generation,
+            "BM1396 notify namespace does not match its work generation"
         );
         registry.set_active_generation(Some(job.work_generation));
         // The bounded Stratum owner retains its generation domain; only the
@@ -319,7 +345,13 @@ impl Inputs {
         self.progress.retained_jobs = registry.lifetime_jobs();
         self.progress.retained_returns = registry.retained_returns().len();
         self.progress.charged_job_bytes = registry.charged_bytes();
-        progress.send_replace(self.progress.clone());
+        progress.send_if_modified(|published| {
+            if *published == self.progress {
+                return false;
+            }
+            *published = self.progress.clone();
+            true
+        });
     }
 }
 

@@ -274,7 +274,7 @@ fn matrix_agrees_with_the_live_measured_catalog_where_they_meet() {
         overlapping += 1;
         assert_eq!(
             d.chips_per_chain, cat.chips_per_chain as u16,
-            "{}: VNish chips/chain vs live catalog",
+            "{}: VNish chips/chain and live catalog disagree",
             cat.sku
         );
     }

@@ -1,0 +1,9 @@
+config BR2_PACKAGE_DCENT_AXG_TACH
+	bool "dcent-axg-tach (optional Amlogic A113D IRQ fan tachometer module)"
+	depends on BR2_aarch64 && BR2_LINUX_KERNEL
+	help
+	  Optional Linux kernel IRQ-driven fan tachometer driver for Amlogic
+	  AXG (A113D) Antminer control boards (4 fan tach GPIOs: 447..450).
+	  Captures falling-edge pulse intervals via ktime_get_ns() and exposes
+	  a 4-fan RPM snapshot at /sys/class/misc/dcent_axg_tach/rpm without
+	  userspace sysfs polling jitter.

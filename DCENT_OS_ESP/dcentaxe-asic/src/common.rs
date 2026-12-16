@@ -998,6 +998,99 @@ pub fn get_difficulty_mask(difficulty: f64) -> [u8; 6] {
     out
 }
 
+// ── SPEC §6: fail-closed multi-chip chain enumeration ───────────────────────
+
+/// Whether the operator compiled in the explicit unsafe lab safety bypass
+/// (`DCENTAXE_UNSAFE_LAB_SAFETY_BYPASS=1` at build time).
+///
+/// COMPILE-TIME ONLY, mirroring `main.rs::unsafe_lab_safety_bypass_enabled` and
+/// `dcentaxe_hal::safety::lab_safety_bypass_enabled` (XPSAFE-4): there is no
+/// runtime `std::env::var` arm, so every safety layer reads the SAME gate and
+/// a shipped image cannot be talked out of the refusal at runtime.
+pub fn lab_safety_bypass_enabled() -> bool {
+    option_env!("DCENTAXE_UNSAFE_LAB_SAFETY_BYPASS") == Some("1")
+}
+
+/// Pure enumeration-acceptance policy (SPEC §6), shared by all BM13xx drivers.
+///
+/// `true` means the chain may proceed to mining with `detected` chips given the
+/// board's declared `expected` count.
+///
+/// * `detected == 0` returns `true` so the caller's distinct `NoAsicsFound`
+///   refusal owns the wholly-dark-chain diagnostic.
+/// * `expected <= 1` keeps the historical single-ASIC warn-only posture.
+/// * `expected >= 2` demands an exact match (`detected == expected`): fewer
+///   detected leaves unaddressed chips at address 0 duplicating chip 0's nonce
+///   partition at full heat; more detected means the board identity and
+///   address plan do not match the physical chain.
+pub fn enumeration_count_is_acceptable(expected: u8, detected: u8) -> bool {
+    if detected == 0 {
+        // Dark chain — `NoAsicsFound` owns this case.
+        return true;
+    }
+    if expected <= 1 {
+        true
+    } else {
+        detected == expected
+    }
+}
+
+/// Enforce the SPEC §6 fail-closed chain-enumeration contract after counting
+/// CHIP_ID responses on any BM13xx driver (`BM1366`, `BM1368`, `BM1370`,
+/// `BM1397`).
+pub fn enforce_enumeration_count(
+    chip_name: &str,
+    expected_count: u8,
+    chip_counter: u8,
+) -> Result<u8, AsicError> {
+    if chip_counter != expected_count {
+        if enumeration_count_is_acceptable(expected_count, chip_counter) {
+            log::warn!(
+                "{} chip(s) detected on the chain, expected {}",
+                chip_counter,
+                expected_count
+            );
+        } else if lab_safety_bypass_enabled() {
+            log::warn!(
+                "{} enumeration mismatch: {} of {} chip(s) answered CHIP_ID — \
+                 proceeding ONLY because DCENTAXE_UNSAFE_LAB_SAFETY_BYPASS=1 was \
+                 compiled in. Unaddressed chips will duplicate chip 0's nonce \
+                 range at full power.",
+                chip_name,
+                chip_counter,
+                expected_count
+            );
+        } else {
+            log::error!(
+                "{} enumeration mismatch: {} of {} chip(s) answered CHIP_ID — \
+                 refusing to mine (SPEC §6 fail-closed)",
+                chip_name,
+                chip_counter,
+                expected_count
+            );
+            let why = if chip_counter < expected_count {
+                format!(
+                    "the {} unenumerated chip(s) would stay at default address 0, \
+                     duplicate chip 0's nonce range on every broadcast job, and draw \
+                     full power outside the board's accounted thermal envelope",
+                    expected_count - chip_counter
+                )
+            } else {
+                format!(
+                    "{} more chip(s) answered than this board declares — the address \
+                     plan and per-chip init were computed for the wrong chain",
+                    chip_counter - expected_count
+                )
+            };
+            return Err(AsicError::InitFailed(format!(
+                "{chip_name} chain enumeration mismatch: detected {chip_counter}, \
+                 expected {expected_count}. Refusing to mine — {why}."
+            )));
+        }
+    }
+    Ok(chip_counter)
+}
+
 #[cfg(test)]
 mod difficulty_tests {
     use super::*;

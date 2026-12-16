@@ -21,7 +21,7 @@ POLICY = Path(__file__).with_name("s19k_hermetic_dependencies.json")
 PROJECT = SCRIPT.parent.parent
 REPO_ROOT = PROJECT.parent.parent
 SELECTION_SCHEMA = "dcentos.s19k-hermetic-dependency-selection/v1"
-POLICY_SHA256 = "f7101ab4eff6fe2eb59a4080f0d3aef96d9e6ef525e0071c861298c4d4378fa1"
+POLICY_SHA256 = "d922fecdfec6873969ad75240f892be0fa70b9890935afc01827112957d652ab"
 BUILDROOT_COMMIT = "7c8edc1b402efcd7bba2dabfe0b3be877adaed7a"
 BUILDROOT_ARCHIVE_SHA256 = "b9dc4163c397c67ad7cbe71499cfba7363413b021e8c49cca96892adb90acd19"
 BUILDROOT_ARCHIVE_BYTES = 35_901_440
@@ -104,8 +104,10 @@ class HermeticMaterializerPolicyTests(unittest.TestCase):
             self.assertEqual(len(raw), lock["bytes"], section)
             self.assertEqual(digest(raw), lock["sha256"], section)
         self.assertEqual(
+            # Re-pinned 2026-10-08: Cargo.lock grew 83094 -> 83721 bytes through
+            # the committed wave-7/8 fleet/update landings (200a19a58 -> 53cc9e035).
             self.policy["cargo"]["lock"]["sha256"],
-            "1b0f9ccade4f175dee81c38851607f1378734faef98b7d518e6551624b764663",
+            "c330b0c8dd207025440dbc18eabf71a90147e74e478a52f306be3e2ce3634a43",
         )
         self.assertEqual(
             self.policy["dashboard"]["lock"]["sha256"],

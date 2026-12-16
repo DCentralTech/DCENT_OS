@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DCENT <dev@d-central.tech>
+Date: 2026-12-14
+Subject: [PATCH] dcent: add k230-avalonq skeleton board (Canaan Avalon Q)
+
+Adds an honest donor-pending device tree skeleton for Canaan Avalon Q
+(K230 industrial, 160x A3197S across 4 chains on UART1..UART4, TCA9546A
+mux + PSU4100-G3 + 4-fan aux-MCU on I2C0, PWM/ADC/timer5/wdt0).
+SPI-NAND fixed partitions are intentionally omitted until a real stock
+Avalon Q donor image / 512 MiB NAND partition map is captured.
+
+Signed-off-by: DCENT <dev@d-central.tech>
+---
+ arch/riscv/boot/dts/canaan/Makefile         |  1 +
+ arch/riscv/boot/dts/canaan/k230-avalonq.dts | 95 ++++++++++++++++++++++++++
+ 2 files changed, 96 insertions(+)
+ create mode 100644 arch/riscv/boot/dts/canaan/k230-avalonq.dts
+
+--- a/arch/riscv/boot/dts/canaan/Makefile
++++ b/arch/riscv/boot/dts/canaan/Makefile
+@@ -4,6 +4,7 @@
+ dtb-$(CONFIG_ARCH_CANAAN) += k230-canmv.dtb
+ dtb-$(CONFIG_ARCH_CANAAN) += k230d-canmv.dtb
+ dtb-$(CONFIG_ARCH_CANAAN) += k230-evb.dtb
++dtb-$(CONFIG_ARCH_CANAAN) += k230-avalonq.dtb
+ dtb-$(CONFIG_ARCH_CANAAN) += k230-nano3.dtb
+ dtb-$(CONFIG_ARCH_CANAAN) += k230-nano3s.dtb
+ dtb-$(CONFIG_ARCH_CANAAN) += sipeed_maix_bit.dtb
+
+--- /dev/null
++++ b/arch/riscv/boot/dts/canaan/k230-avalonq.dts
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-2.0 OR MIT
++/*
++ * DCENT board skeleton for the Canaan Avalon Q (K230 industrial).
++ *
++ * Hardware (derived from AVALON_MM_K230_INDUSTRIAL_RE.md — bench B14/B15/B16
++ * capture and stock donor / 512 MiB SPI-NAND map are PENDING):
++ *   - K230 dual-core controller SoC
++ *   - 160x A3197S ASICs across 4 chains (4x 40 chips on UART1..UART4)
++ *   - TCA9546A 4-channel I2C mux at 0x70 (hashboard MCUs at 0x10)
++ *   - PSU4100-G3 over I2C at 0x2C (B15 bench-gated)
++ *   - 4-fan aux-MCU over I2C (B16 bench-gated)
++ *
++ * HONESTY CONTRACT:
++ *   Fixed SPI-NAND partitions and DRAM size are intentionally NOT fabricated
++ *   here until a real Avalon Q stock donor image / DTB is captured.
++ */
++
++/dts-v1/;
++
++#include "k230.dtsi"
++
++/ {
++	model = "Canaan Avalon Q (DCENT skeleton - donor pending)";
++	compatible = "canaan,k230-avalonq", "canaan,kendryte-k230";
++
++	aliases {
++		serial0 = &uart0;
++		serial1 = &uart1;
++		serial2 = &uart2;
++		serial3 = &uart3;
++		serial4 = &uart4;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++};
++
++/* Console UART */
++&uart0 {
++	status = "okay";
++};
++
++/* 4-chain A3197S UARTs (/dev/ttyS1..ttyS4) */
++&uart1 {
++	status = "okay";
++};
++
++&uart2 {
++	status = "okay";
++};
++
++&uart3 {
++	status = "okay";
++};
++
++&uart4 {
++	status = "okay";
++};
++
++/* Industrial control I2C bus: TCA9546A @0x70, PSU4100-G3 @0x2c, aux-MCU (B15/B16 pending) */
++&i2c0 {
++	status = "okay";
++};
++
++&pwm {
++	status = "okay";
++};
++
++&adc {
++	status = "okay";
++};
++
++&timer5 {
++	status = "okay";
++};
++
++&wdt0 {
++	status = "okay";
++};
++
++&spi0 {
++	status = "okay";
++	rx-sample-delay-ns = <5>;
++
++	spi-nand@0 {
++		compatible = "spi-nand";
++		reg = <0>;
++		spi-max-frequency = <50000000>;
++		spi-tx-bus-width = <8>;
++		spi-rx-bus-width = <8>;
++		status = "okay";
++		/* 512 MiB SPI-NAND fixed-partitions intentionally omitted until stock donor capture. */
++	};
++};
+--
+2.43.0

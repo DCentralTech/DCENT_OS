@@ -196,3 +196,5 @@ before shipment when this pin is absent.
 - `release_ed25519.pub.hex.example` — example pubkey-hex shape, **NOT** a real key.
 - `release_ed25519.priv*.pem` — gitignored. Real private keys never live here in tree.
 - `release_ed25519.pub.hex` — the operator's chosen committed pubkey (optional). Tracking it in-tree makes auditing the build pin trivial; keeping it out keeps the pin operator-private. Either is fine — the `.gitignore` only excludes private files.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

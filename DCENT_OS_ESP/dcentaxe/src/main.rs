@@ -13,6 +13,16 @@ compile_error!(
 compile_error!(
     "Hammer SKUs cannot enable the BAP W5500 add-on: GPIO39/40/41/42 are ST7789 data lines"
 );
+#[cfg(all(feature = "display-st7789", feature = "lora"))]
+compile_error!(
+    "display-st7789 cannot be combined with lora: Lilygo T-Display S3 ST7789V LCD \
+     claims GPIO6/7/8/9/15, colliding with SX1262 LoRa pins"
+);
+#[cfg(all(feature = "display-st7789", any(feature = "eth-w5500", feature = "bap")))]
+compile_error!(
+    "display-st7789 cannot be combined with eth-w5500 or bap: Lilygo T-Display S3 \
+     ST7789V LCD claims GPIO39/40/41/42 as i80 data lines D0..D3"
+);
 // The BitForge Nano's status LED is GPIO9, which is also the LoRa SX1262 RXEN.
 // Unlike the two guards above — which describe boards that merely SHOULD NOT
 // enable a radio — this one is what makes the `cfg(not(lora))` on the
@@ -80,6 +90,15 @@ compile_error!(
     "nerdqx and nerdoctaxe-gamma cannot share an image: TMP451 mux A1 is \
      GPIO3 vs GPIO12 (and both arms would move GPIO2)"
 );
+// DS4432U VCORE ADC readback uses ADC1_CH1 on GPIO2, which collides with LoRa
+// TXEN (GPIO2) and Nerd TMP451 mux A0 (GPIO2). Refuse the combination at compile time.
+#[cfg(all(
+    any(feature = "upstream-math", feature = "ds4432u-upstream-math"),
+    any(feature = "lora", feature = "temp-tmp451")
+))]
+compile_error!(
+    "DS4432U VCORE ADC readback (GPIO2/ADC1_CH1) cannot be combined with lora or temp-tmp451"
+);
 // DCENT_axe — Clean-room BitAxe mining firmware
 // Copyright (C) 2026 D-Central Technologies
 // License: GPL-3.0
@@ -94,11 +113,15 @@ mod api;
 mod api_system_info;
 mod auth;
 mod autotuner;
+#[cfg(all(feature = "bap", not(feature = "eth-w5500")))]
+mod bap_server;
+mod boot_recovery;
 mod bridge;
 mod capabilities;
 mod cgminer_tcp;
 mod chip_profiles_bitaxe;
 mod config;
+mod rail_consent;
 mod dashboard;
 mod derived_metrics;
 // W5500 SPI-Ethernet "DCENT LAN Mod" (PLAN-E Phase 1). DEFAULT-OFF — compiled
@@ -130,6 +153,9 @@ mod self_test;
 mod shared;
 mod swarm;
 mod thermal_safety;
+#[cfg(not(any(feature = "lora", feature = "temp-tmp451")))]
+mod vcore_adc;
+mod vcore_wire;
 mod wifi;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
@@ -153,15 +179,15 @@ use dcentaxe_hal::display::Ssd1306Display;
 // the four boot/init screens on every board. Both `use` lines below are
 // pinned VERBATIM by `oled_truth_ladder_guards` / `oled_truth_ladder_r2_guards`,
 // so the headless-unused half is silenced here rather than split out.
-#[cfg_attr(feature = "display-none", allow(unused_imports))]
+#[cfg_attr(not(feature = "display-panel"), allow(unused_imports))]
 use dcentaxe_hal::display_convert::{fit_line, resolve_rung, MiningRung, TEXT_COLUMNS};
 // P1-O2 round 2: a SECOND use line on purpose. The dcentaxe-core source
 // contract pins the line above verbatim (it is how the host gate proves this
 // espidf-only file imports the shared resolver at all), so round 2's two
 // bounded composers arrive beside it rather than inside it.
-#[cfg_attr(feature = "display-none", allow(unused_imports))]
+#[cfg_attr(not(feature = "display-panel"), allow(unused_imports))]
 use dcentaxe_hal::display_convert::{rung_decoration, rung_status_line};
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 use dcentaxe_hal::display_convert::halving_progress;
 // P1-O1: the fail-closed reason CODES and the bounded rows that carry
 // them. Same host-pure split, and pinned by a dcentaxe-core source
@@ -177,12 +203,13 @@ use dcentaxe_hal::power::{PowerError, PowerManager};
 // (power.rs get_telemetry now returns f32::NAN per failed field) HOLDS the
 // last-good value instead of poisoning mean_power_w in the autotuner window.
 use dcentaxe_hal::safety::{
-    ina260_oc_over_envelope, ina260_oc_should_cut, ina260_oc_strike_next, power_field_available,
+    fuse_interlock_exceeded, fuse_power_budget_w, ina260_oc_over_envelope, ina260_oc_should_cut,
+    ina260_oc_strike_next, power_field_available,
 };
 use dcentaxe_hal::temp::{Emc2101, Tmp1075};
 use dcentaxe_mining::dispatcher::{DispatcherConfig, MiningDispatcher, PoolSlot};
 use dcentaxe_stratum::client::StratumClient;
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 use dcentaxe_stratum::solo::ChainId;
 use dcentaxe_stratum::types::{MiningEvent, StratumEvent, StratumProtocol};
 
@@ -197,7 +224,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// puts the wattage at x = 90, so (90 - 22) / 6 = 11 characters. The
 /// full-pet layout starts at x = 36 and has 15, but one budget for both
 /// slots means the word cannot change width when the layout flips.
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const PET_ACTIVITY_COLUMNS: usize = 11;
 
 const EMERGENCY_TEMP_C: f32 = 105.0;
@@ -649,17 +676,31 @@ fn fail_closed_power_off(
     gpio_ctrl: &mut GpioController<'_>,
 ) {
     error!("FAIL-CLOSED POWER OFF: {}", reason);
+    let ds_cut = dcentaxe_hal::ds4432u_guard::DS_RAIL.start_fault_cut();
+    let ds_reset_held = ds_cut && match gpio_ctrl.inhibit_rail() {
+        Ok(()) => true,
+        Err(e) => {
+            error!("DS4432U reset hold failed: {e}");
+            false
+        }
+    };
     if let Some(kill) = mining_kill {
         kill.store(true, Ordering::Relaxed);
     }
-    {
-        let mut telem = state
-            .telemetry
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        telem.mining_enabled = false;
-        telem.pool_connected = false;
+    // M-11 thermal hygiene: assert full-scale fan cooling BEFORE removing rail
+    // power so hot ASICs receive immediate airflow while the core rail collapses.
+    let fan_addr = PANIC_FAN_ADDR.load(Ordering::Acquire);
+    if fan_addr != 0 {
+        let fan_val = PANIC_FAN_VAL.load(Ordering::Acquire);
+        let reg_count = PANIC_FAN_REG_COUNT.load(Ordering::Acquire);
+        if reg_count >= 1 {
+            let _ = i2c.write_reg_u8(fan_addr, PANIC_FAN_REG0.load(Ordering::Acquire), fan_val);
+        }
+        if reg_count >= 2 {
+            let _ = i2c.write_reg_u8(fan_addr, PANIC_FAN_REG1.load(Ordering::Acquire), fan_val);
+        }
     }
+    let mut cutoff_err: Option<String> = None;
     if let Some(power_mgr) = power_mgr {
         match power_mgr.disable(i2c) {
             Ok(()) => {}
@@ -671,6 +712,7 @@ fn fail_closed_power_off(
                     "Regulator disable failed during fail-closed shutdown: {}",
                     e
                 );
+                cutoff_err = Some(format!("regulator disable: {e}"));
             }
         }
     }
@@ -679,6 +721,9 @@ fn fail_closed_power_off(
             "Buck GPIO disable failed during fail-closed shutdown: {}",
             e
         );
+        if cutoff_err.is_none() {
+            cutoff_err = Some(format!("buck disable: {e}"));
+        }
     }
     // XPSAFE-5d: cut an EXPANDER rail. Without this a Q-series board would
     // survive a POWER FAULT with its rail up: `enable_buck(false)` errors (no
@@ -735,6 +780,28 @@ fn fail_closed_power_off(
             error!("ASIC LDO disable failed during fail-closed shutdown: {}", e);
         }
     }
+    // Telemetry readers may be waiting on flash or HTTP. Finish the physical
+    // OFF attempts first, including when an owner revocation is being persisted.
+    {
+        let mut telem = state
+            .telemetry
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        telem.mining_enabled = false;
+        telem.pool_connected = false;
+        telem.cutoff_attempted = true;
+        if cutoff_err.is_some() {
+            telem.cutoff_error = cutoff_err;
+        }
+    }
+    if ds_cut {
+        dcentaxe_hal::ds4432u_guard::DS_RAIL.finish_cut(ds_reset_held);
+        if !ds_reset_held {
+            // Keep dispatch and DAC closed. The supervisor retries the cut on
+            // its next iteration. Rate-limit retries against a failed GPIO.
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -760,7 +827,7 @@ fn fail_closed_power_off(
 // The urgent safety notifications (`display.notify_urgent`) in the power /
 // thermal / fan handlers are NOT routed through this macro: they sit inside
 // safety code and are out of this lane's footprint.
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 macro_rules! oled_notify {
     ($display:expr, $($arg:expr),+ $(,)?) => {
         $display.notify($($arg),+)
@@ -779,42 +846,42 @@ macro_rules! oled_notify {
 // ══════════════════════════════════════════════════════════════════════════
 
 /// Pickaxe swinging frame 1 (mining)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_PICKAXE_1: [u8; 8] = [
     0b00000001, 0b00000010, 0b00000100, 0b00001000, 0b00111000, 0b01001000, 0b10001000, 0b00001000,
 ];
 /// Pickaxe swinging frame 2
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_PICKAXE_2: [u8; 8] = [
     0b00000000, 0b00000001, 0b00000010, 0b00000100, 0b00011100, 0b00100100, 0b01000100, 0b00000100,
 ];
 /// Bitcoin coin frame 1 (front)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_COIN_1: [u8; 8] = [
     0b00111100, 0b01000010, 0b10011001, 0b10100101, 0b10100101, 0b10011001, 0b01000010, 0b00111100,
 ];
 /// Bitcoin coin frame 2 (turning)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_COIN_2: [u8; 8] = [
     0b00011000, 0b00100100, 0b01001001, 0b01010101, 0b01010101, 0b01001001, 0b00100100, 0b00011000,
 ];
 /// Bitcoin coin frame 3 (edge)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_COIN_3: [u8; 8] = [
     0b00001000, 0b00010100, 0b00100010, 0b00101010, 0b00101010, 0b00100010, 0b00010100, 0b00001000,
 ];
 /// Lightning bolt (share accepted flash)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_LIGHTNING: [u8; 8] = [
     0b00000000, 0b00001100, 0b00010100, 0b00111100, 0b00011110, 0b00010100, 0b00011000, 0b00000000,
 ];
 /// Campfire (space heater vibes)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_CAMPFIRE: [u8; 8] = [
     0b00000000, 0b00010000, 0b00101000, 0b00010000, 0b01111110, 0b11111111, 0b01111110, 0b00111100,
 ];
 /// Rocket (milestone/achievement)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const SPRITE_ROCKET: [u8; 8] = [
     0b00010000, 0b00111000, 0b01111100, 0b01111100, 0b01111100, 0b00111000, 0b01000100, 0b10000010,
 ];
@@ -825,7 +892,7 @@ const SPRITE_ROCKET: [u8; 8] = [
 // ══════════════════════════════════════════════════════════════════════════
 
 /// Happy miner creature — wide eyes, smile, pickaxe hat (16x16, eyes open)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const CREATURE_HAPPY: [u8; 32] = [
     0x00, 0x00, 0x1C, 0x22, 0x49, 0x45, 0x41, 0x45, 0x49, 0x22, 0x1C, 0x00, 0x00, 0x00, 0x00,
     0x00, // top 8 rows
@@ -834,21 +901,21 @@ const CREATURE_HAPPY: [u8; 32] = [
 ];
 
 /// Happy miner blink frame — eyes closed (16x16)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const CREATURE_BLINK: [u8; 32] = [
     0x00, 0x00, 0x1C, 0x22, 0x41, 0x4D, 0x41, 0x4D, 0x41, 0x22, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x3C, 0x42, 0x81, 0xA5, 0x81, 0x81, 0x42, 0x3C, 0x18, 0x24, 0x24, 0x18, 0x00, 0x00, 0x00,
 ];
 
 /// Sad creature — droopy eyes, frown (16x16)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const CREATURE_SAD: [u8; 32] = [
     0x00, 0x00, 0x1C, 0x22, 0x41, 0x49, 0x41, 0x49, 0x41, 0x22, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x3C, 0x42, 0x81, 0x99, 0x81, 0xA5, 0x42, 0x3C, 0x18, 0x24, 0x24, 0x18, 0x00, 0x00, 0x00,
 ];
 
 /// Sleeping creature — closed eyes, Zzz (16x16)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const CREATURE_SLEEP: [u8; 32] = [
     0x00, 0x00, 0x1C, 0x22, 0x41, 0x4D, 0x41, 0x4D, 0x41, 0x22, 0x1C, 0x0E, 0x04, 0x0E, 0x02,
     0x06, // Zzz pattern top-right
@@ -857,20 +924,20 @@ const CREATURE_SLEEP: [u8; 32] = [
 ];
 
 /// Heart filled (5x7 column-major)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const HEART_FILLED: [u8; 5] = [0x0C, 0x1E, 0x3C, 0x1E, 0x0C];
 /// Heart empty (5x7 column-major)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const HEART_EMPTY: [u8; 5] = [0x0C, 0x12, 0x24, 0x12, 0x0C];
 
 /// Brightness breathing LUT (6 steps, hardware contrast register)
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const BREATH_LUT: [u8; 6] = [0x60, 0x90, 0xCF, 0xFF, 0xCF, 0x90];
 
 // ══════════════════════════════════════════════════════════════════════════
 // HASHRATE FUN COMPARISONS
 // ══════════════════════════════════════════════════════════════════════════
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const HASHRATE_COMPARISONS: &[&str] = &[
     "Game Boys mining!",
     "x Satoshi's 2009 HR",
@@ -885,7 +952,7 @@ const HASHRATE_COMPARISONS: &[&str] = &[
 // ══════════════════════════════════════════════════════════════════════════
 // MINING FORTUNE COOKIES
 // ══════════════════════════════════════════════════════════════════════════
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 const FORTUNE_COOKIES: &[&str] = &[
     "A golden nonce awaits",
     "Trust the math. Mine.",
@@ -898,7 +965,7 @@ const FORTUNE_COOKIES: &[&str] = &[
 ];
 
 /// Check if a block height is "special" (palindrome, round, repeating, sequential).
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 fn is_special_block(h: u32) -> Option<&'static str> {
     if h == 0 {
         return None;
@@ -1140,7 +1207,25 @@ fn run_sv2_client_thread(
     let mut failed_over = false;
     let mut backoff_secs = 1u64;
     loop {
-        let host = config.endpoint_host();
+        let host = match dcentaxe_stratum::parse_pool_endpoint(&config.url, config.port) {
+            Ok(parsed) => parsed.host,
+            Err(e) => {
+                warn!("SV2: invalid/unsupported pool endpoint: {}", e);
+                if let Ok(mut s) = status.lock() {
+                    s.connected = false;
+                    s.authorized = false;
+                    s.last_disconnect_cause = e.to_string();
+                }
+                push_stratum_status_event(
+                    &status,
+                    dcentaxe_stratum::StratumEventKind::Disconnect,
+                    e.to_string(),
+                );
+                std::thread::sleep(Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs * 2).min(60);
+                continue;
+            }
+        };
         if let Ok(mut s) = status.lock() {
             s.configured_url = config.url.clone();
             s.configured_port = config.port;
@@ -1541,7 +1626,7 @@ fn spawn_stratum_thread(
 }
 
 /// Format a large number with K/M/G suffix to fit on 21-char OLED lines.
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 fn fmt_num(n: u64) -> String {
     if n >= 1_000_000_000 {
         format!("{}G", n / 1_000_000_000)
@@ -1555,7 +1640,7 @@ fn fmt_num(n: u64) -> String {
 }
 
 /// Compact GH/s display for 21-character OLED rows.
-#[cfg(feature = "display-ssd1306")]
+#[cfg(feature = "display-panel")]
 fn fmt_hashrate(hr_ghs: f64) -> String {
     if hr_ghs >= 1000.0 {
         format!("{:.2}T", hr_ghs / 1000.0)
@@ -1568,12 +1653,64 @@ fn fmt_hashrate(hr_ghs: f64) -> String {
     }
 }
 
+fn boot_display(i2c: &mut I2cBus) -> Ssd1306Display {
+    // Display init (SSD1306 OLED for BitAxe, no-op stub for headless boards)
+    let mut display = Ssd1306Display::new();
+    if let Err(e) = display.init(i2c) {
+        warn!("OLED display not available: {} — continuing without it", e);
+    } else {
+        // ── Startup Animation: Mining creature wakes up! ──
+        let boot_frames = [
+            ("(-.-)zzZ", "Waking up..."),
+            ("(o_o)", "Hmm?"),
+            ("(^_^)", "Time to mine!"),
+            ("[>_]#", "Let's hash!"),
+        ];
+        for (face, msg) in &boot_frames {
+            display.show_status(
+                i2c,
+                &format!("DCENT_axe v{}", VERSION),
+                face,
+                msg,
+                "D-Central Tech.",
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        // Brief flash effect on boot
+        display.invert_display(i2c, true);
+        std::thread::sleep(Duration::from_millis(80));
+        display.invert_display(i2c, false);
+
+        display.show_status(
+            i2c,
+            &format!("DCENT_axe v{}", VERSION),
+            "D-Central Tech.",
+            // P1-O2: the panel speaks the dashboard's truth ladder from its
+            // very first frame. The web pill first-paints PENDING for the same
+            // reason: no telemetry yet is UNKNOWN, not "off".
+            //
+            // Round 2 (critic finding 1): RUNG first, detail second, like the
+            // other three init screens. The first word on the very first frame
+            // an operator ever sees is now the state, not the label "Mining:".
+            // 21 of 21 columns exactly - rung_status_line degrades to a bare
+            // PENDING if that ever stops fitting, it never clips.
+            &rung_status_line(MiningRung::TelemetryPending.panel_word(), "no telemetry"),
+            "Booting...",
+        );
+    }
+
+    display
+}
+
 fn main() {
     // ======================================================================
     // Step 1: ESP-IDF init
     // ======================================================================
     sys::link_patches();
     EspLogger::initialize_default();
+    // Keep the policy string in loadable data even if informational logging is compiled out.
+    let rail_stamp = core::hint::black_box(env!("DCENTAXE_RAIL_STAMP"));
+    info!("{rail_stamp}");
 
     // XPSAFE-1: register the fail-closed panic hook BEFORE any rail is enabled.
     // Until the HAL arms it (buck GPIO + fan controller, in Step 6), the hook is
@@ -1623,66 +1760,113 @@ fn main() {
     let nvs_partition =
         esp_idf_svc::nvs::EspDefaultNvsPartition::take().expect("Failed to initialize NVS flash");
 
-    // Task-WDT safe-mode recovery.
-    // If the device has rebooted ≥3 times from `ESP_RST_TASK_WDT` inside a
-    // 300 s window, we refuse to start mining on the next boot and surface
-    // the device in "safe mode" so the user can reach the dashboard / API
-    // without the wedged code path tripping the WDT again. Cleared by
-    // `POST /api/system/clear-safe-mode` or by any successful mining loop.
-    const WDT_WINDOW_MS: u64 = 300_000;
-    const WDT_SAFE_MODE_THRESHOLD: u8 = 3;
+    // WP-28: Query ESP-IDF OTA image verification state on entry so we know
+    // whether this boot is a `PENDING_VERIFY` trial image that requires 120s
+    // of monotonic healthy local proof before confirming (and must roll back
+    // automatically on hard safety fault / fatal bring-up failure).
+    let ota_img_state = {
+        let running = unsafe { sys::esp_ota_get_running_partition() };
+        if running.is_null() {
+            boot_recovery::OtaImgState::Undefined
+        } else {
+            let mut raw_state: sys::esp_ota_img_states_t = 0;
+            let rc = unsafe { sys::esp_ota_get_state_partition(running, &mut raw_state) };
+            if rc != sys::ESP_OK {
+                boot_recovery::OtaImgState::Undefined
+            } else if raw_state == sys::esp_ota_img_states_t_ESP_OTA_IMG_NEW {
+                boot_recovery::OtaImgState::New
+            } else if raw_state == sys::esp_ota_img_states_t_ESP_OTA_IMG_PENDING_VERIFY {
+                boot_recovery::OtaImgState::PendingVerify
+            } else if raw_state == sys::esp_ota_img_states_t_ESP_OTA_IMG_VALID {
+                boot_recovery::OtaImgState::Valid
+            } else if raw_state == sys::esp_ota_img_states_t_ESP_OTA_IMG_INVALID {
+                boot_recovery::OtaImgState::Invalid
+            } else if raw_state == sys::esp_ota_img_states_t_ESP_OTA_IMG_ABORTED {
+                boot_recovery::OtaImgState::Aborted
+            } else {
+                boot_recovery::OtaImgState::Undefined
+            }
+        }
+    };
+    let ota_pending_verify = ota_img_state.requires_confirmation();
+    let mut ota_confirmed_this_boot = !ota_pending_verify;
+    let mut ota_trial_health = boot_recovery::TrialHealth::default();
+    if ota_pending_verify {
+        warn!(
+            "WP-28: running OTA image is PENDING_VERIFY — requires {}s healthy local boot before cancelling rollback",
+            boot_recovery::TRIAL_CONFIRM_HEALTHY_SECS
+        );
+    }
+
+    // WP-28 safe-mode recovery: count qualifying crash resets
+    // (`TASK_WDT | INT_WDT | PANIC | BROWNOUT`) in a 300 s rolling window via
+    // a single versioned CRC-checked NVS record (`crash_rec1` + `fault_window1`).
+    // Unknown wall clock can add a fault but never expire one. When latched
+    // (>= 3), hold ASIC reset asserted and keep the dashboard/API up until
+    // durable `POST /api/system/clear-safe-mode` succeeds.
+    let reset_cause = boot_recovery::classify_reset_cause(reset_reason as u32);
     let (mut wdt_count, mut wdt_since_ms) = (0u8, 0u64);
+    let mut recovery_reset_count = 0u8;
+    let mut recovery_reason: Option<String> = None;
+    let mut recovery_clock_confidence: &'static str = "unknown";
     let mut safe_mode = false;
     {
         let p = nvs_partition.clone();
-        if let Ok(mut nvs) =
+        if let Ok(nvs) =
             esp_idf_svc::nvs::EspNvs::<esp_idf_svc::nvs::NvsDefault>::new(p, "dcentaxe", true)
         {
-            let (count, since) = nvs_config::load_wdt_counters(&nvs);
-            let now_ms = shared::unix_time_ms();
-            if reset_reason == sys::esp_reset_reason_t_ESP_RST_TASK_WDT
-                || reset_reason == sys::esp_reset_reason_t_ESP_RST_INT_WDT
-            {
-                if since == 0 || now_ms.saturating_sub(since) > WDT_WINDOW_MS {
-                    // New window.
-                    wdt_count = 1;
-                    wdt_since_ms = now_ms;
-                } else {
-                    wdt_count = count.saturating_add(1);
-                    wdt_since_ms = since;
-                }
-                warn!(
-                    "Task-WDT reset detected: count={} in {} ms window",
-                    wdt_count,
-                    now_ms.saturating_sub(wdt_since_ms)
-                );
-                nvs_config::save_wdt_counters(&mut nvs, wdt_count, wdt_since_ms);
-                if wdt_count >= WDT_SAFE_MODE_THRESHOLD {
-                    safe_mode = true;
-                    warn!(
-                        "SAFE MODE: {} WDT resets in {} ms — mining suppressed. \
-                         POST /api/system/clear-safe-mode to recover.",
-                        wdt_count,
-                        now_ms.saturating_sub(wdt_since_ms)
+            let mut rec = match nvs_config::load_crash_record(&nvs) {
+                Ok(r) => r,
+                Err(e) => {
+                    error!("WP-28: corrupt crash record ({}) — failing closed into safe mode", e);
+                    let mut latched = boot_recovery::VersionedCrashRecord::from_legacy(
+                        boot_recovery::SAFE_MODE_THRESHOLD,
                     );
+                    latched.last_cause = Some(reset_cause);
+                    latched
                 }
-            } else if reset_reason == sys::esp_reset_reason_t_ESP_RST_POWERON
-                || reset_reason == sys::esp_reset_reason_t_ESP_RST_SW
-            {
-                // Clean boot — reset the window if it's stale.
-                if since != 0 && now_ms.saturating_sub(since) > WDT_WINDOW_MS {
-                    nvs_config::save_wdt_counters(&mut nvs, 0, 0);
-                    wdt_count = 0;
-                    wdt_since_ms = 0;
-                } else {
-                    wdt_count = count;
-                    wdt_since_ms = since;
+            };
+            let now_ms = shared::unix_time_ms();
+            // Treat timestamps below 2020-01-01 as unknown wall clock so an
+            // unsynced RTC can never spuriously expire recent crashes.
+            let known_now = (now_ms >= 1_577_836_800_000).then_some(now_ms);
+            if reset_cause.qualifies_for_safe_mode() {
+                rec.record_reset(reset_cause, known_now);
+                warn!(
+                    "WP-28: qualifying crash reset ({}) — rolling count={} (clock={})",
+                    reset_cause.label(),
+                    rec.window.count,
+                    if known_now.is_some() { "wall" } else { "unknown" }
+                );
+                if let Err(e) = nvs_config::save_crash_record(&nvs, &rec) {
+                    error!("WP-28: failed to persist crash record: {}", e);
                 }
+            }
+            wdt_count = rec.window.count;
+            recovery_reset_count = rec.window.count;
+            wdt_since_ms = known_now.unwrap_or(0);
+            recovery_reason = rec.last_cause.map(|c| c.label().to_string());
+            recovery_clock_confidence = if rec.clock_known { "wall" } else { "unknown" };
+            if rec.is_safe_mode() {
+                safe_mode = true;
+                warn!(
+                    "SAFE MODE: {} qualifying crash resets (last={}) — ASIC reset held & mining suppressed. POST /api/system/clear-safe-mode to recover.",
+                    recovery_reset_count,
+                    recovery_reason.as_deref().unwrap_or(reset_cause.label())
+                );
             }
         }
     }
 
     let peripherals = Peripherals::take().expect("Failed to take peripherals");
+    let build_model = crate::config::default_model_for_build();
+    let reset = dcentaxe_hal::board::BoardConfig::for_model(build_model).asic_reset_pin;
+    // SAFETY: the build owns this registered reset GPIO, before any PinDriver
+    // exists. Preload its latch before switching to output, then keep it LOW.
+    unsafe {
+        assert_eq!(sys::gpio_set_level(reset, 0), sys::ESP_OK);
+        assert_eq!(sys::gpio_set_direction(reset, sys::gpio_mode_t_GPIO_MODE_OUTPUT), sys::ESP_OK);
+    }
     let sysloop = EspSystemEventLoop::take().expect("Failed to take event loop");
 
     // On-board SX1262 LoRa radio bus (DEFAULT-OFF `lora` feature). Acquire the
@@ -1739,60 +1923,19 @@ fn main() {
     )
     .expect("I2C init failed");
 
-    // Display init (SSD1306 OLED for BitAxe, no-op stub for headless boards)
-    let mut display = Ssd1306Display::new();
-    if let Err(e) = display.init(&mut i2c) {
-        warn!("OLED display not available: {} — continuing without it", e);
-    } else {
-        // ── Startup Animation: Mining creature wakes up! ──
-        let boot_frames = [
-            ("(-.-)zzZ", "Waking up..."),
-            ("(o_o)", "Hmm?"),
-            ("(^_^)", "Time to mine!"),
-            ("[>_]#", "Let's hash!"),
-        ];
-        for (face, msg) in &boot_frames {
-            display.show_status(
-                &mut i2c,
-                &format!("DCENT_axe v{}", VERSION),
-                face,
-                msg,
-                "D-Central Tech.",
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        // Brief flash effect on boot
-        display.invert_display(&mut i2c, true);
-        std::thread::sleep(Duration::from_millis(80));
-        display.invert_display(&mut i2c, false);
-
-        display.show_status(
-            &mut i2c,
-            &format!("DCENT_axe v{}", VERSION),
-            "D-Central Tech.",
-            // P1-O2: the panel speaks the dashboard's truth ladder from its
-            // very first frame. The web pill first-paints PENDING for the same
-            // reason: no telemetry yet is UNKNOWN, not "off".
-            //
-            // Round 2 (critic finding 1): RUNG first, detail second, like the
-            // other three init screens. The first word on the very first frame
-            // an operator ever sees is now the state, not the label "Mining:".
-            // 21 of 21 columns exactly - rung_status_line degrades to a bare
-            // PENDING if that ever stops fitting, it never clips.
-            &rung_status_line(MiningRung::TelemetryPending.panel_word(), "no telemetry"),
-            "Booting...",
-        );
-    }
-
     // ======================================================================
     // Step 4: Load config from NVS — or enter provisioning
     // ======================================================================
     let nvs_for_prov = nvs_partition.clone();
     let (saved_config, mut nvs_handle) = nvs_config::load_config(nvs_partition.clone());
+    let ds_build_family = dcentaxe_hal::board::BoardConfig::family_has_ds4432u(build_model);
     let saved_configured = saved_config
         .as_ref()
-        .map(|cfg| cfg.is_configured())
+        .map(|cfg| cfg.is_ready_for_configured_boot())
         .unwrap_or(false);
+    let migration_setup_reason = saved_config
+        .as_ref()
+        .and_then(|cfg| cfg.migration_setup_reason.clone());
     let force_setup_mode = nvs_handle.get_u8("force_setup").ok().flatten().unwrap_or(0) != 0;
     // Owner claim is a first-run gate — it forces a just-powered-on miner with
     // an empty NVS into captive-portal mode so a random passerby can't hit
@@ -1819,7 +1962,9 @@ fn main() {
         && !owner_claim_skipped;
 
     let (mut config, mut nvs_handle): (DcentAxeConfig, _) = match saved_config {
-        Some(cfg) if cfg.is_configured() && !force_setup_mode && !owner_claim_required => {
+        Some(cfg)
+            if cfg.is_ready_for_configured_boot() && !force_setup_mode && !owner_claim_required =>
+        {
             info!(
                 "NVS config loaded: SSID='{}', pool={}:{}",
                 cfg.wifi_ssid,
@@ -1829,8 +1974,49 @@ fn main() {
             (cfg, nvs_handle)
         }
         _ => {
+            rail_consent::invalidate(&nvs_handle).expect("invalidate rail consent on reprovision");
+            // Keep reset asserted for the entire captive portal. A mixed-family
+            // default may identify neither the physical EN nor its polarity.
+            let factory_pcb = rail_consent::factory_revision(&nvs_partition);
+            let setup_board = saved_config
+                .as_ref()
+                .map(DcentAxeConfig::board_config)
+                .or_else(|| {
+                    let profile = dcentaxe_hal::board::BoardVersionProfile::find(factory_pcb.as_deref()?)?;
+                    (profile.model == build_model).then(|| dcentaxe_hal::board::BoardConfig::for_profile(profile))
+                })
+                .unwrap_or_else(|| DcentAxeConfig::default().board_config());
+            let _setup_reset;
+            let _setup_buck;
+            if reset == 1 && (ds_build_family
+                || PowerManager::requires_ds4432u_ack(&mut i2c, &setup_board))
+            {
+                _setup_reset = dcentaxe_hal::gpio::output_at_level(peripherals.pins.gpio1, false)
+                    .expect("hold ASIC reset during provisioning");
+                if setup_board.confirmed_ds_off_pin(build_model,
+                    factory_pcb.as_deref(),
+                    i2c.probe(dcentaxe_hal::power::DS4432U_ADDR) && !i2c.probe(dcentaxe_hal::power::TPS546_ADDR))
+                    && setup_board.ds4432u_declared()
+                    && setup_board.buck_enable_pin == 10
+                {
+                    _setup_buck = dcentaxe_hal::gpio::output_at_level(
+                        peripherals.pins.gpio10,
+                        setup_board.buck_enable_active_low,
+                    )
+                    .expect("hold buck off during provisioning");
+                    PANIC_BUCK_ACTIVE_LOW.store(setup_board.buck_enable_active_low, Ordering::Release);
+                    PANIC_BUCK_GPIO.store(setup_board.buck_enable_pin, Ordering::Release);
+                }
+            }
+            let mut display = boot_display(&mut i2c);
+            provisioning::set_pending_setup_notice(migration_setup_reason.clone());
             if force_setup_mode {
                 info!("Forced setup mode requested — entering WiFi setup mode (AP captive portal)");
+            } else if let Some(ref reason) = migration_setup_reason {
+                warn!(
+                    "AxeOS migration requires owner pool setup before mining: {}",
+                    reason
+                );
             } else if owner_claim_required && saved_configured {
                 warn!("Saved config found without owner claim — entering setup mode to secure the miner");
             } else {
@@ -1841,6 +2027,8 @@ fn main() {
                 &format!("DCENT_axe v{}", VERSION),
                 if force_setup_mode {
                     "Setup mode requested"
+                } else if migration_setup_reason.is_some() {
+                    "Pool setup required"
                 } else if owner_claim_required && saved_configured {
                     "Owner claim required"
                 } else {
@@ -1927,13 +2115,39 @@ fn main() {
         }
     }
 
+    // Early hardware identity probes BEFORE `qualify_operating_point()` and
+    // `SharedState::new()` so NerdQX (#10) and NerdQAxe++ Rev 7 (#20) receive
+    // their full qualified envelopes instead of being clamped to fallbacks.
+    if config.exact_model() == dcentaxe_hal::board::BitAxeModel::NerdQX {
+        // NerdQX TMP451 diode mux answers at 0x4C; full per-channel bring-up
+        // still runs below and fails closed if any sensor cannot initialize.
+        if i2c.probe(0x4C) {
+            info!("NerdQX: TMP451 diode mux detected at 0x4C prior to operating-point qualification — unlocking QX envelope");
+            config.nerdqx_tmp451_verified = true;
+        } else {
+            warn!("NerdQX: TMP451 mux absent at 0x4C — keeping clamped 495 MHz / 1150 mV envelope");
+        }
+    }
+    if config.exact_model() == dcentaxe_hal::board::BitAxeModel::NerdQaxePP {
+        let pre_board = config.board_config();
+        if PowerManager::probe_nerdqaxe_pp_rev7_buck(&mut i2c, &pre_board) {
+            info!("NerdQAxe++ Rev 7 dual-TPS546 detected at 0x24 — applying 2-domain / 120W Rev 7 envelope");
+            config.nerdqaxe_pp_rev7 = true;
+        }
+    }
+
     let unsafe_lab_safety_bypass = unsafe_lab_safety_bypass_enabled();
     if unsafe_lab_safety_bypass {
         warn!("UNSAFE LAB SAFETY BYPASS ENABLED: thermal/custom-board safety gates may be relaxed");
     }
     let mut config_safety_error = config.validate_safety(unsafe_lab_safety_bypass).err();
-    if let Err(e) = nvs_config::update_ota_floor_if_newer(&mut nvs_handle, VERSION) {
-        warn!("Failed to seed OTA rollback floor: {}", e);
+    // WP-28: only advance the anti-rollback floor at boot when the running
+    // image is ALREADY confirmed valid. A `PENDING_VERIFY` trial advances the
+    // floor strictly AFTER `esp_ota_mark_app_valid_cancel_rollback()` succeeds.
+    if !ota_pending_verify {
+        if let Err(e) = nvs_config::update_ota_floor_if_newer(&nvs_handle, VERSION) {
+            warn!("Failed to seed OTA rollback floor: {}", e);
+        }
     }
     let qualified_boot_point = config.qualify_operating_point(
         config.target_frequency,
@@ -1969,6 +2183,189 @@ fn main() {
     }
 
     let mut board_config = config.board_config();
+    let conflicting_model = build_model != board_config.model && (ds_build_family
+        || dcentaxe_hal::board::BoardConfig::family_has_ds4432u(board_config.model));
+    let mut rail_inhibited = PowerManager::requires_ds4432u_ack(&mut i2c, &board_config)
+        || conflicting_model;
+    let ds_risk = rail_inhibited;
+    let owner_pool_ready = crate::config::owner_pool_ready(
+        &config.stratum.url,
+        config.stratum.port,
+        &config.stratum.worker_name,
+    );
+    let ds_scope = if ds_risk && !conflicting_model
+        && i2c.probe(dcentaxe_hal::power::DS4432U_ADDR)
+        && !i2c.probe(dcentaxe_hal::power::TPS546_ADDR)
+    {
+        rail_consent::boot_scope(&config, &nvs_partition)
+    } else {
+        None
+    };
+    let ds_accepted = rail_consent::restore(&nvs_handle, ds_scope.as_deref());
+    let factory_pcb = rail_consent::factory_revision(&nvs_partition);
+    let confirmed_pcb = if ds_accepted {
+        Some(config.board_version.as_str())
+    } else {
+        factory_pcb.as_deref()
+    };
+    let ds_pin_resolved = board_config.confirmed_ds_off_pin(build_model, confirmed_pcb, ds_scope.is_some());
+    let mut ds_manager = None;
+    if ds_accepted && !safe_mode && owner_pool_ready && ds_pin_resolved && config_safety_error.is_none()
+        && crate::config::validate_pool_endpoint(&config.stratum.url, config.stratum.port).is_ok()
+    {
+        let ds_network = confirmed_pcb.and_then(|rev| {
+            dcentaxe_hal::ds4432u_rail::Network::for_board(board_config.model.board_target(), rev)
+        });
+        #[cfg(not(any(feature = "lora", feature = "temp-tmp451")))]
+        let vcore_reader = match ds_network {
+            Some(net) => match vcore_adc::open(peripherals.adc1, peripherals.pins.gpio2) {
+                Ok(reader) => Some((net, reader)),
+                Err(e) => {
+                    error!("DS4432U VCORE ADC1_CH1/GPIO2 init failed with reset held: {e}");
+                    None
+                }
+            },
+            None => {
+                error!(
+                    "DS4432U revision {:?} on {} has no traced schematic network — refusing rail admission",
+                    confirmed_pcb,
+                    board_config.model.board_target()
+                );
+                None
+            }
+        };
+        #[cfg(any(feature = "lora", feature = "temp-tmp451"))]
+        let vcore_reader: Option<(
+            dcentaxe_hal::ds4432u_rail::Network,
+            Box<dyn FnMut() -> Option<u32>>,
+        )> = {
+            let _ = ds_network;
+            error!("DS4432U VCORE ADC1_CH1/GPIO2 unavailable when lora or temp-tmp451 owns GPIO2");
+            None
+        };
+        if let Some((network, reader)) = vcore_reader {
+            ds_manager = match PowerManager::acknowledged_ds4432u(
+                &mut i2c,
+                &board_config,
+                network,
+                reader,
+                &dcentaxe_hal::ds4432u_guard::DS_RAIL,
+            ) {
+                Ok(manager) => Some(manager),
+                Err(e) => {
+                    error!("DS4432U rail admission failed with reset held: {e}");
+                    None
+                }
+            };
+        }
+        rail_inhibited = ds_manager.is_none();
+    }
+    if conflicting_model {
+        // A stale NVS model must not redirect reset or bind a foreign enable pin.
+        board_config = dcentaxe_hal::board::BoardConfig::for_model(build_model);
+    }
+    if ds_risk && !ds_pin_resolved {
+        // Hold the build's reset line. A guessed OFF level can physically turn
+        // the opposite-polarity board ON. Leave every unproven rail pin unbound.
+        board_config.asic_reset_pin = dcentaxe_hal::board::BoardConfig::for_model(build_model).asic_reset_pin;
+        board_config.buck_enable_pin = -1;
+        board_config.ldo_enable_pin = -1;
+    }
+    // GPIO — buck enable pin depends on board model.
+    //
+    // The LDO enable is part of the KEY, not an afterthought applied to a
+    // matched controller. A board that declares one and reaches an arm that
+    // does not bind it would boot with a perfectly configured core rail and a
+    // chain that never answers — the exact silent failure `LdoEnable` was
+    // written to make impossible. Keeping it in the tuple means such a board
+    // hits the `pins` fallback instead.
+    let mut gpio_ctrl = match (
+        board_config.asic_reset_pin,
+        board_config.buck_enable_pin,
+        board_config.led_pin,
+        board_config.ldo_enable_pin,
+    ) {
+        // The multi-phase Nerd line: TPS5364x EN on GPIO10 plus the LDO bank on
+        // GPIO13. Both rails feed the dies; see `board::LdoEnable`.
+        (1, 10, 4, 13) => GpioController::new_with_ldo(
+            peripherals.pins.gpio1,
+            peripherals.pins.gpio10,
+            peripherals.pins.gpio4,
+            peripherals.pins.gpio13,
+            board_config.buck_enable_active_low,
+            rail_inhibited || safe_mode || ds_risk || !owner_pool_ready,
+        ),
+        (1, 10, 4, -1) => GpioController::new(
+            peripherals.pins.gpio1,
+            peripherals.pins.gpio10,
+            peripherals.pins.gpio4,
+            board_config.buck_enable_active_low,
+            rail_inhibited || safe_mode || ds_risk || !owner_pool_ready,
+        ),
+        (1, 46, 4, -1) => GpioController::new(
+            peripherals.pins.gpio1,
+            peripherals.pins.gpio46,
+            peripherals.pins.gpio4,
+            board_config.buck_enable_active_low,
+            rail_inhibited || safe_mode || ds_risk || !owner_pool_ready,
+        ),
+        // Hammer BC01/BC01-Pro/BC02/BC04 + DC04/DC06. GPIO46 is ST7789 D5,
+        // so these models deliberately bind no discrete buck-enable output.
+        (1, -1, 4, -1) => GpioController::new_without_buck(
+            peripherals.pins.gpio1,
+            peripherals.pins.gpio4,
+            rail_inhibited || safe_mode || ds_risk || !owner_pool_ready,
+        ),
+        // Hammer DC02: reset is GPIO3 and no discrete buck-enable is verified.
+        // GPIO 1 is its fan TACH input; GPIO46 is ST7789 panel D5.
+        //
+        // Gated off `temp-tmp451` images: that feature binds GPIO3 as NerdQX
+        // TMP451 mux A1, and a runtime match cannot make the two moves exclusive.
+        // The compile_error above refuses `pins-hammer-dc` + `temp-tmp451`.
+        #[cfg(not(feature = "temp-tmp451"))]
+        (3, -1, 4, -1) => GpioController::new_without_buck(
+            peripherals.pins.gpio3,
+            peripherals.pins.gpio4,
+            rail_inhibited || safe_mode || ds_risk || !owner_pool_ready,
+        ),
+        // BitForge Nano: the LED is GPIO9, NOT the stock BitAxe GPIO4 — GPIO4
+        // on this board is `/TMP_10K_A2`, the ASIC-2 NTC divider node, so
+        // binding it as an LED output would drive a thermistor divider. Both
+        // the netlist and forge-os (`self_test.c:49` `BLINK_GPIO_1 9`) agree.
+        // No discrete buck-enable: `GPIO_ASIC_ENABLE` is defined in three
+        // vendor files and never driven; the rail is TPS546A24 PMBus only.
+        //
+        // ⚠ `cfg(not(lora))` is LOAD-BEARING, and not because this board has an
+        // opinion about LoRa. This `match` is on RUNTIME values, so every arm is
+        // compiled into every image — a runtime match cannot make two pin moves
+        // mutually exclusive the way `#[cfg]` can. The LoRa bus takes
+        // `gpio9` (RXEN) unconditionally near the top of `main`, so leaving this
+        // arm ungated made `peripherals.pins.gpio9` move twice and broke the
+        // build of EVERY `--features lora` image, on every board, not just this
+        // one. The paired `compile_error!` at the top of this file is what keeps
+        // gating the arm honest: it forbids `bitforge-nano` + `lora` outright, so
+        // the arm can never be missing in a build that would actually need it
+        // (a missing arm falls to the `panic!` below = panic=abort = boot loop).
+        #[cfg(not(feature = "lora"))]
+        (1, -1, 9, -1) => GpioController::new_without_buck(
+            peripherals.pins.gpio1,
+            peripherals.pins.gpio9,
+            rail_inhibited || safe_mode || ds_risk || !owner_pool_ready,
+        ),
+        pins => panic!("Unsupported board GPIO mapping: {:?}", pins),
+    }
+    .expect("GPIO init failed");
+    if board_config.board_version == "204" && ds_risk {
+        gpio_ctrl.preserve_off_only();
+    }
+
+    // XPSAFE-1: arm the panic hook's buck-cut now that the enable GPIO is a
+    // configured output. Publish the polarity first. An unbound pin stays
+    // disarmed, and a confirmed 204 can request only the OFF level.
+    PANIC_BUCK_ACTIVE_LOW.store(board_config.buck_enable_active_low, Ordering::Release);
+    PANIC_BUCK_GPIO.store(board_config.buck_enable_pin, Ordering::Release);
+
+    let mut display = boot_display(&mut i2c);
     let asic_model = config.asic_model();
     let asic_count = if config.asic_count > 0 {
         config.asic_count
@@ -2056,6 +2453,17 @@ fn main() {
         }
         Err(e) => {
             error!("WiFi failed: {}", e);
+            // WP-28: if a `PENDING_VERIFY` OTA trial cannot reach the saved
+            // Wi-Fi network, roll back immediately without writing
+            // `force_setup=1` so the previous known-good slot recovers cleanly.
+            if ota_pending_verify {
+                error!("WP-28: PENDING_VERIFY trial failed Wi-Fi bring-up — rolling back immediately");
+                let _ = gpio_ctrl.inhibit_rail();
+                let _ = gpio_ctrl.enable_buck(false);
+                unsafe {
+                    sys::esp_ota_mark_app_invalid_rollback_and_reboot();
+                }
+            }
 
             // Show failure reason on OLED before switching to recovery setup mode.
             let reason = if format!("{}", e).contains("timeout") {
@@ -2307,6 +2715,10 @@ fn main() {
         .to_string();
         telem.safe_mode = safe_mode;
         telem.wdt_reset_count = wdt_count;
+        telem.recovery_reset_count = recovery_reset_count;
+        telem.recovery_reason = recovery_reason.clone();
+        telem.recovery_clock_confidence = recovery_clock_confidence;
+        telem.ota_trial_state = ota_img_state.as_str();
         let mut out_addr: usize = 0;
         let mut out_size: usize = 0;
         let rc = unsafe { sys::esp_core_dump_image_get(&mut out_addr, &mut out_size) };
@@ -2318,91 +2730,19 @@ fn main() {
     // Step 6: HAL init
     // ======================================================================
 
-    // GPIO — buck enable pin depends on board model.
-    //
-    // The LDO enable is part of the KEY, not an afterthought applied to a
-    // matched controller. A board that declares one and reaches an arm that
-    // does not bind it would boot with a perfectly configured core rail and a
-    // chain that never answers — the exact silent failure `LdoEnable` was
-    // written to make impossible. Keeping it in the tuple means such a board
-    // hits the `pins` fallback instead.
-    let mut gpio_ctrl = match (
-        board_config.asic_reset_pin,
-        board_config.buck_enable_pin,
-        board_config.led_pin,
-        board_config.ldo_enable_pin,
-    ) {
-        // The multi-phase Nerd line: TPS5364x EN on GPIO10 plus the LDO bank on
-        // GPIO13. Both rails feed the dies; see `board::LdoEnable`.
-        (1, 10, 4, 13) => GpioController::new_with_ldo(
-            peripherals.pins.gpio1,
-            peripherals.pins.gpio10,
-            peripherals.pins.gpio4,
-            peripherals.pins.gpio13,
-            board_config.buck_enable_active_low,
-        ),
-        (1, 10, 4, -1) => GpioController::new(
-            peripherals.pins.gpio1,
-            peripherals.pins.gpio10,
-            peripherals.pins.gpio4,
-            board_config.buck_enable_active_low,
-        ),
-        (1, 46, 4, -1) => GpioController::new(
-            peripherals.pins.gpio1,
-            peripherals.pins.gpio46,
-            peripherals.pins.gpio4,
-            board_config.buck_enable_active_low,
-        ),
-        // Hammer BC01/BC01-Pro/BC02/BC04 + DC04/DC06. GPIO46 is ST7789 D5,
-        // so these models deliberately bind no discrete buck-enable output.
-        (1, -1, 4, -1) => {
-            GpioController::new_without_buck(peripherals.pins.gpio1, peripherals.pins.gpio4)
-        }
-        // Hammer DC02: reset is GPIO3 and no discrete buck-enable is verified.
-        // GPIO 1 is its fan TACH input; GPIO46 is ST7789 panel D5.
-        //
-        // Gated off `temp-tmp451` images: that feature binds GPIO3 as NerdQX
-        // TMP451 mux A1, and a runtime match cannot make the two moves exclusive.
-        // The compile_error above refuses `pins-hammer-dc` + `temp-tmp451`.
-        #[cfg(not(feature = "temp-tmp451"))]
-        (3, -1, 4, -1) => {
-            GpioController::new_without_buck(peripherals.pins.gpio3, peripherals.pins.gpio4)
-        }
-        // BitForge Nano: the LED is GPIO9, NOT the stock BitAxe GPIO4 — GPIO4
-        // on this board is `/TMP_10K_A2`, the ASIC-2 NTC divider node, so
-        // binding it as an LED output would drive a thermistor divider. Both
-        // the netlist and forge-os (`self_test.c:49` `BLINK_GPIO_1 9`) agree.
-        // No discrete buck-enable: `GPIO_ASIC_ENABLE` is defined in three
-        // vendor files and never driven; the rail is TPS546A24 PMBus only.
-        //
-        // ⚠ `cfg(not(lora))` is LOAD-BEARING, and not because this board has an
-        // opinion about LoRa. This `match` is on RUNTIME values, so every arm is
-        // compiled into every image — a runtime match cannot make two pin moves
-        // mutually exclusive the way `#[cfg]` can. The LoRa bus takes
-        // `gpio9` (RXEN) unconditionally near the top of `main`, so leaving this
-        // arm ungated made `peripherals.pins.gpio9` move twice and broke the
-        // build of EVERY `--features lora` image, on every board, not just this
-        // one. The paired `compile_error!` at the top of this file is what keeps
-        // gating the arm honest: it forbids `bitforge-nano` + `lora` outright, so
-        // the arm can never be missing in a build that would actually need it
-        // (a missing arm falls to the `panic!` below = panic=abort = boot loop).
-        #[cfg(not(feature = "lora"))]
-        (1, -1, 9, -1) => {
-            GpioController::new_without_buck(peripherals.pins.gpio1, peripherals.pins.gpio9)
-        }
-        pins => panic!("Unsupported board GPIO mapping: {:?}", pins),
-    }
-    .expect("GPIO init failed");
-
-    // XPSAFE-1: arm the panic hook's buck-cut now that the enable GPIO is a
-    // configured output. Buck is still OFF here, so a hook firing before
-    // `enable_buck(true)` is a harmless no-op; from this point on, ANY panic
-    // drives the rail OFF before the abort / coredump / reboot.
-    PANIC_BUCK_GPIO.store(board_config.buck_enable_pin, Ordering::Release);
-    PANIC_BUCK_ACTIVE_LOW.store(board_config.buck_enable_active_low, Ordering::Release);
-
     let mut mining_permitted = true;
     let mut mining_block_reason: Option<BlockReason> = None;
+
+    if !owner_pool_ready {
+        mining_permitted = false;
+        mining_block_reason = Some(BlockReason::AwaitOwnerPool);
+    }
+
+    if rail_inhibited {
+        mining_permitted = false;
+        mining_block_reason = Some(BlockReason::RailDs4432u);
+        error!("DS4432U rail inhibited: owner consent accepted={ds_accepted}; check the PCB revision, pool and regulator");
+    }
 
     if let Some(_e) = config_safety_error.clone() {
         mining_permitted = false;
@@ -2930,8 +3270,10 @@ fn main() {
 
     fn apply_automatic_operating_point(
         state: &SharedState,
+        mining_kill: &Arc<AtomicBool>,
         power_mgr: &mut PowerManager,
         i2c: &mut I2cBus,
+        gpio_ctrl: &mut GpioController<'_>,
         freq_cmd_tx: &mpsc::Sender<f32>,
         last_applied_voltage: &mut u16,
         last_applied_freq: &mut f32,
@@ -2966,6 +3308,21 @@ fn main() {
                 Err(e) => {
                     voltage_apply_ok = false;
                     error!("{} voltage apply failed: {}", reason, e);
+                    if matches!(
+                        e,
+                        PowerError::VcoreReadbackFault { .. }
+                            | PowerError::Ds4432uAcknowledgementRequired
+                    ) {
+                        fail_closed_power_off(
+                            &format!("{reason} VCORE fault: {e}"),
+                            state,
+                            Some(mining_kill),
+                            Some(power_mgr),
+                            i2c,
+                            gpio_ctrl,
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -2994,6 +3351,25 @@ fn main() {
     // NerdAxe-gamma, the BitForge Nano and the BitAxe Naja booting, identifying,
     // serving the dashboard, and permanently unable to mine. `RailBringup` was
     // written to name that distinction; this is the consumer it never had.
+    if mining_permitted && ds_manager.is_some() {
+        dcentaxe_hal::ds4432u_guard::DS_RAIL.admit_at_boot();
+        gpio_ctrl.permit_acknowledged_rail();
+        if let Some(ref mut mgr) = ds_manager {
+            if let Err(e) = mgr.preload_ds4432u(&mut i2c, config.target_voltage_mv) {
+                mining_permitted = false;
+                mining_block_reason = Some(BlockReason::PowerSetVoltage);
+                error!("DS4432U OUT0 preload failed before buck enable: {} — mining disabled", e);
+                fail_closed_power_off(
+                    "DS4432U OUT0 preload failed before buck enable",
+                    &state,
+                    None,
+                    Some(mgr),
+                    &mut i2c,
+                    &mut gpio_ctrl,
+                );
+            }
+        }
+    }
     // XPSAFE-5e — bring up the I2C port expander, for boards whose rail lives
     // on one. This must happen BEFORE the LDO step below, because on these
     // boards the LDO enable is an expander pin too.
@@ -3152,6 +3528,9 @@ fn main() {
                     board_config.model.name()
                 );
             }
+            dcentaxe_hal::board::RailBringup::EnableGpio if ds_accepted && board_config.board_version == "204" => {
+                info!("Ultra 204: external rail may be live; preserving the unverified EN at OFF");
+            }
             dcentaxe_hal::board::RailBringup::EnableGpio => {
                 if let Err(e) = gpio_ctrl.enable_buck(true) {
                     mining_permitted = false;
@@ -3217,12 +3596,31 @@ fn main() {
 
     // Power — boards with fixed voltage (NerdNOS) skip regulator init
     // Retry up to 3 times with I2C recovery delay (rapid reboots can leave bus in bad state)
-    let mut power_mgr = if mining_permitted {
+    let mut power_mgr = if let Some(manager) = ds_manager.take().filter(|_| mining_permitted) {
+        manager
+    } else if mining_permitted {
         let mut result = None;
         for attempt in 1..=3 {
             match PowerManager::new(&mut i2c, &board_config) {
                 Ok(mgr) => {
                     result = Some(mgr);
+                    break;
+                }
+                Err(PowerError::Ds4432uAcknowledgementRequired) => {
+                    rail_inhibited = true;
+                    mining_permitted = false;
+                    mining_block_reason = Some(BlockReason::RailDs4432u);
+                    let held_reset = gpio_ctrl.inhibit_rail();
+                    fail_closed_power_off(
+                        "Unexpected DS4432U during regulator discovery",
+                        &state,
+                        None,
+                        None,
+                        &mut i2c,
+                        &mut gpio_ctrl,
+                    );
+                    held_reset.expect("hold ASIC reset after DS4432U discovery");
+                    result = Some(PowerManager::ds4432u_monitor_only(&mut i2c, &board_config));
                     break;
                 }
                 Err(e) => {
@@ -3271,6 +3669,8 @@ fn main() {
             }
         }
         result.unwrap_or_else(PowerManager::null)
+    } else if rail_inhibited {
+        PowerManager::ds4432u_monitor_only(&mut i2c, &board_config)
     } else {
         PowerManager::null()
     };
@@ -3581,7 +3981,11 @@ fn main() {
 
     if mining_permitted {
         gpio_ctrl.reset_asic().expect("ASIC reset failed");
-        std::thread::sleep(Duration::from_millis(200));
+        // M-11 thermal hygiene: 500ms post-reset diode settle window before
+        // accepting live thermal diode samples.
+        std::thread::sleep(Duration::from_millis(
+            thermal_safety::M11_POST_RESET_DIODE_SETTLE_MS,
+        ));
     }
 
     // ======================================================================
@@ -3730,6 +4134,14 @@ fn main() {
             &device_ip,
         );
         display.show_status(&mut i2c, &blocked[0], &blocked[1], &blocked[2], &blocked[3]);
+        if reason == BlockReason::SafeModeWdt {
+            if let Some(ref cause) = recovery_reason {
+                let cause_row = dcentaxe_hal::block_reason::safe_mode_code_row(cause, wdt_count);
+                if cause_row != blocked[1] {
+                    display.show_status(&mut i2c, &blocked[0], &cause_row, &blocked[2], &blocked[3]);
+                }
+            }
+        }
         // The full sentence is not lost, it is just not on the glass: the
         // log keeps it, beside the exact code the panel is showing.
         warn!(
@@ -3744,6 +4156,17 @@ fn main() {
     {
         let mut telem = state.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         telem.mining_enabled = mining_enabled;
+        telem.work_admitted = mining_enabled;
+        telem.resume_available = mining_permitted && !safe_mode && !rail_inhibited;
+        telem.tps_verified_revision = if ds_build_family && !ds_risk && !rail_inhibited
+            && board_config.model == build_model && board_config.power_controller == dcentaxe_hal::board::PowerControllerKind::Tps546
+        { Some(board_config.board_version.clone()) } else { None };
+        telem.ds4432u_risk = ds_risk || rail_inhibited;
+        telem.ds4432u_inhibited = rail_inhibited;
+        telem.ds4432u_ack_required = telem.ds4432u_risk && !ds_accepted;
+        telem.ds4432u_accepted = ds_accepted;
+        telem.ds4432u_scope = ds_scope;
+        telem.ds4432u_challenge = format!("{:08x}{:08x}", unsafe { sys::esp_random() }, unsafe { sys::esp_random() });
     }
 
     // ======================================================================
@@ -3979,10 +4402,11 @@ fn main() {
                 let mut send_work_fn =
                     |work: &dcentaxe_stratum::MiningWork, job_id: u8| -> Result<(), String> {
                         let job = bridge::mining_work_to_job(work, job_id, asic_model_copy);
-                        driver_cell
-                            .borrow_mut()
-                            .send_work(&job)
-                            .map_err(|e| format!("{}", e))
+                        let write = || driver_cell.borrow_mut().send_work(&job);
+                        if ds_risk {
+                            dcentaxe_hal::ds4432u_guard::DS_RAIL.while_permitted(write)
+                                .ok_or_else(|| "DS4432U work permission withdrawn".to_owned())?
+                        } else { write() }.map_err(|e| format!("{}", e))
                     };
 
                 let mut process_work_fn = || -> Vec<(u8, u32, u32, u32, u8)> {
@@ -4091,14 +4515,14 @@ fn main() {
     // supervisor ticks measured over the rated PowerLimits envelope × margin.
     let mut ina_oc_strikes: u8 = 0;
     let mut fan1_ever_seen: bool = false; // Track if fan1 ever reported RPM > 0
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut display_page: u8 = 0;
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut notification_cooldown: u8 = 0; // Force carousel pages between notifications
     let mut identify_notification_cooldown: u8 = 0; // Avoid swarm-locate OLED storms
                                                     // B-ESP-10: the OLED is a read surface — strip any user:pass@ creds from the
                                                     // pool URL (host stays visible for at-the-miner diagnostics).
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let pool_display = format!(
         "{}:{}",
         crate::shared::sanitize_pool_url(&config.stratum.url),
@@ -4107,36 +4531,36 @@ fn main() {
 
     // Gamification: track previous values to detect events for OLED notifications
     let mut prev_accepted: u64 = 0;
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut prev_rejected: u64 = 0;
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut prev_best_diff: f64 = 0.0;
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut prev_clean_jobs: u64 = 0;
     let mut prev_streak: u32 = 0;
     let mut last_notified_share_milestone: u64 = 0;
     let mut previous_failover_active = false;
     let mut thermal_notification_active = false;
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut diary_tick: u32 = 0; // counts up for mining diary rotation
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut last_transition_flash: bool = false; // alternate to trigger flash on page change
 
     // v3 state variables
     let mut led_heartbeat_phase: u8 = 0; // 0-3 for heartbeat pattern
     let mut prev_heartbeat_speed: u8 = 2; // track speed changes for phase reset
     let mut prev_block_height: u32 = 0; // for special block detection
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut comparison_idx: usize = 0; // hashrate comparison rotation
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut fortune_idx: usize = 0; // fortune cookie rotation
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut pixel_art_frame: u8 = 0; // animation frame counter
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut companion_visit: u8 = 0; // rotates companion room/full-screen variants
     // Display-only strobe state: on headless boards there is nothing to strobe, so the whole
     // machine (declaration, consumer, both producers) lives behind the panel feature (P1-O4 fix).
-    #[cfg(feature = "display-ssd1306")]
+    #[cfg(feature = "display-panel")]
     let mut pending_flash: u8 = 0; // non-blocking flash state machine (decrements each tick)
     let mut share_flash_tick: u8 = 0; // lightning sprite after share accepted
     let mut achievement_flash_tick: u8 = 0; // rocket sprite after achievement
@@ -4182,32 +4606,138 @@ fn main() {
         lora_task::spawn(state.clone(), bus);
     }
 
+    // BitAxe Accessory Protocol (BAP) UART2 server (#12) on Touch / DCENT_axe
+    // boards (GPIO39 TX / GPIO40 RX). Mutually exclusive with W5500 LAN.
+    #[cfg(all(feature = "bap", not(feature = "eth-w5500")))]
+    bap_server::spawn(
+        state.clone(),
+        peripherals.uart2,
+        peripherals.pins.gpio39,
+        peripherals.pins.gpio40,
+    );
+
+    // WP-28: if a `PENDING_VERIFY` OTA trial failed safety/ASIC bring-up on a
+    // mining-capable board (and was not intentionally in safe mode or awaiting
+    // owner pool setup), roll back immediately instead of staying broken.
+    if ota_pending_verify
+        && !mining_enabled
+        && !safe_mode
+        && owner_pool_ready
+        && !rail_inhibited
+        && board_config.mining_capable()
+    {
+        error!("WP-28: PENDING_VERIFY OTA trial failed local ASIC/safety bring-up — cutting rail and rolling back");
+        fail_closed_power_off(
+            "PENDING_VERIFY OTA trial failed bring-up",
+            &state,
+            Some(&mining_kill),
+            Some(&mut power_mgr),
+            &mut i2c,
+            &mut gpio_ctrl,
+        );
+        unsafe {
+            sys::esp_ota_mark_app_invalid_rollback_and_reboot();
+        }
+    }
+
     loop {
         // Feed the WDT. Happens every iteration; 5 s loop is well under the
         // 15 s CONFIG_ESP_TASK_WDT_TIMEOUT_S budget.
         unsafe {
             let _ = sys::esp_task_wdt_reset();
         }
-        std::thread::sleep(Duration::from_secs(5));
+        if dcentaxe_hal::ds4432u_guard::DS_RAIL.wait_for_request(Duration::from_secs(5)) {
+            fail_closed_power_off("DS4432U permission withdrawn", &state, Some(&mining_kill),
+                Some(&mut power_mgr), &mut i2c, &mut gpio_ctrl);
+        }
+        rail_consent::retry_pending_denial(&state);
         let uptime = start_time.elapsed().as_secs();
 
-        // After 5 minutes of stable uptime, clear the WDT reset counter so
-        // future transient wedges don't accumulate into a false safe-mode trip.
-        if !wdt_cleared_this_run && uptime >= 300 && (wdt_count > 0 || wdt_since_ms > 0) {
+        // After 5 minutes of stable uptime (when NOT latched in safe mode),
+        // clear any non-latched crash window so transient one-offs do not accumulate.
+        if !wdt_cleared_this_run && !safe_mode && uptime >= 300 && (wdt_count > 0 || wdt_since_ms > 0) {
             let p = nvs_partition.clone();
-            if let Ok(mut nvs) =
+            if let Ok(nvs) =
                 esp_idf_svc::nvs::EspNvs::<esp_idf_svc::nvs::NvsDefault>::new(p, "dcentaxe", true)
             {
-                nvs_config::save_wdt_counters(&mut nvs, 0, 0);
-                info!("WDT window cleared after 5 min stable uptime");
+                if let Err(e) = nvs_config::clear_safe_mode_durable(&nvs) {
+                    warn!("WP-28: failed to clear recovery window after 5 min stable uptime: {}", e);
+                } else {
+                    info!("WP-28: crash window cleared after 5 min stable uptime");
+                    wdt_count = 0;
+                    wdt_since_ms = 0;
+                    wdt_cleared_this_run = true;
+                }
             }
-            wdt_count = 0;
-            wdt_since_ms = 0;
-            wdt_cleared_this_run = true;
+        }
+
+        // WP-28: Bootloader OTA rollback confirmation / immediate fault rollback.
+        if ota_pending_verify && !ota_confirmed_this_boot {
+            let wifi_healthy = state
+                .wifi
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|w| w.is_connected().unwrap_or(false)))
+                .unwrap_or(false);
+            #[cfg(feature = "eth-w5500")]
+            let eth_healthy = eth_link.as_ref().is_some_and(|e| e.ip().is_some());
+            #[cfg(not(feature = "eth-w5500"))]
+            let eth_healthy = false;
+            let net_healthy = wifi_healthy || eth_healthy;
+            let hard_fault = mining_kill.load(Ordering::Relaxed);
+            let local_healthy =
+                net_healthy && !hard_fault && (chips > 0 || !board_config.mining_capable());
+            match boot_recovery::evaluate_boot_trial(
+                ota_img_state,
+                ota_confirmed_this_boot,
+                &mut ota_trial_health,
+                uptime,
+                local_healthy,
+                hard_fault,
+            ) {
+                boot_recovery::BootTrialDecision::ConfirmValid => {
+                    let rc = unsafe { sys::esp_ota_mark_app_valid_cancel_rollback() };
+                    if rc == sys::ESP_OK {
+                        ota_confirmed_this_boot = true;
+                        info!(
+                            "WP-28: OTA trial confirmed valid after {}s healthy boot — rollback cancelled",
+                            uptime
+                        );
+                        if let Ok(mut guard) = state.nvs.lock() {
+                            if let Some(nvs) = guard.as_mut() {
+                                if let Err(e) = nvs_config::update_ota_floor_if_newer(nvs, VERSION) {
+                                    warn!("WP-28: post-confirm anti-rollback floor bump failed: {}", e);
+                                }
+                            }
+                        }
+                        if let Ok(mut telem) = state.telemetry.lock() {
+                            telem.ota_trial_state = boot_recovery::OtaImgState::Valid.as_str();
+                        }
+                    } else {
+                        error!("WP-28: esp_ota_mark_app_valid_cancel_rollback failed: {}", rc);
+                    }
+                }
+                boot_recovery::BootTrialDecision::RollbackImmediate => {
+                    error!("WP-28: hard safety fault during PENDING_VERIFY trial — cutting rail and rolling back");
+                    fail_closed_power_off(
+                        "WP-28 PENDING_VERIFY hard safety fault rollback",
+                        &state,
+                        Some(&mining_kill),
+                        Some(&mut power_mgr),
+                        &mut i2c,
+                        &mut gpio_ctrl,
+                    );
+                    unsafe {
+                        sys::esp_ota_mark_app_invalid_rollback_and_reboot();
+                    }
+                }
+                boot_recovery::BootTrialDecision::ContinueTrial
+                | boot_recovery::BootTrialDecision::AlreadyConfirmed => {}
+            }
         }
 
         // ── Non-blocking flash state machine (evolution/special block effects) ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if pending_flash > 0 {
             display.invert_display(&mut i2c, true);
             std::thread::sleep(Duration::from_millis(30));
@@ -4383,15 +4913,23 @@ fn main() {
         // sighted board — the eighth shares the rail and the fan and could be
         // anywhere. (Upstream folds the same sweep with a bare `max` and reports
         // it as healthy; see `MuxedDieFold`.)
+        // M-11 thermal hygiene: discard implausible diode spikes outside
+        // 0..=120 C before folding so glitches never poison PID; persistent
+        // discards escalate through the fail-closed THERMAL-BLIND cut.
+        let chip_temp = thermal_safety::m11_plausible_temp(chip_temp);
+        let gt_temp2 = thermal_safety::m11_plausible_temp(gt_temp2);
         let thermal = match die_fold {
-            Some(fold) => thermal_safety::evaluate_thermal_muxed(
-                fold,
-                board_temp,
-                inlet_temp,
-                outlet_temp,
-                vreg_temp,
-                chip_die_expected,
-            ),
+            Some(mut fold) => {
+                fold.hottest = thermal_safety::m11_plausible_temp(fold.hottest);
+                thermal_safety::evaluate_thermal_muxed(
+                    fold,
+                    board_temp,
+                    inlet_temp,
+                    outlet_temp,
+                    vreg_temp,
+                    chip_die_expected,
+                )
+            }
             None => thermal_safety::evaluate_thermal(
                 chip_temp,
                 gt_temp2,
@@ -4469,10 +5007,7 @@ fn main() {
                 let measured = power.as_ref();
                 let meas_w = measured.map(|p| p.power_w).unwrap_or(f32::NAN);
                 let meas_a = measured.map(|p| p.current_ma / 1000.0).unwrap_or(f32::NAN);
-                // NaN (no snapshot / a failed per-field sub-read) is benign:
-                // `ina260_oc_over_envelope` rejects non-finite fields, byte-matching
-                // the prior `.unwrap_or(false)` + per-field `power_field_available`
-                // guards (`power_over || current_over`).
+                // A missing sample on an admitted DS rail is a separate cut condition.
                 let over = ina260_oc_over_envelope(
                     meas_w,
                     meas_a,
@@ -4480,6 +5015,11 @@ fn main() {
                     max_current_a,
                     INA260_OC_MARGIN,
                 );
+                if ds_risk && (!meas_w.is_finite() || !meas_a.is_finite()) {
+                    // A failed monitor during mining is a loss of the independent cut.
+                    fail_closed_power_off("DS4432U INA260 sample unavailable", &state, Some(&mining_kill),
+                        Some(&mut power_mgr), &mut i2c, &mut gpio_ctrl);
+                }
                 if over {
                     ina_oc_strikes = ina260_oc_strike_next(true, ina_oc_strikes);
                     warn!(
@@ -4528,6 +5068,40 @@ fn main() {
                     ina_oc_strikes = ina260_oc_strike_next(false, ina_oc_strikes);
                 }
             }
+
+            // NerdQX / TPS5364x dynamic input-fuse interlock (#5: derived from
+            // board profile & operator config rather than hardcoded Standard15A)
+            // with un-metered AiO pump headroom accounting.
+            if power_mgr.has_tps5364x() {
+                if let Some(ref measured) = power {
+                    let vin_v = measured.input_voltage_mv / 1000.0;
+                    let (fuse, aio_headroom_w) = {
+                        let live_cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            live_cfg.effective_fuse_rating(&board_config),
+                            live_cfg.aio_headroom_w,
+                        )
+                    };
+                    if fuse_interlock_exceeded(fuse, vin_v, measured.power_w, aio_headroom_w) {
+                        let budget_w = fuse_power_budget_w(fuse, vin_v, aio_headroom_w);
+                        error!(
+                            "FUSE INTERLOCK: {:.1}W exceeds dynamic {:?} budget {:.1}W at {:.2}V (headroom {:.1}W) — cutting ASIC power",
+                            measured.power_w, fuse, budget_w, vin_v, aio_headroom_w
+                        );
+                        fail_closed_power_off(
+                            &format!(
+                                "Fuse interlock exceeded: {:.1}W > {:.1}W at {:.2}V",
+                                measured.power_w, budget_w, vin_v
+                            ),
+                            &state,
+                            Some(&mining_kill),
+                            Some(&mut power_mgr),
+                            &mut i2c,
+                            &mut gpio_ctrl,
+                        );
+                    }
+                }
+            }
         }
 
         if !any_temp_valid {
@@ -4550,20 +5124,17 @@ fn main() {
                 &mut gpio_ctrl,
                 "THERMAL BLIND fan pin",
             );
-            // Sustained temp sensor loss while mining → kill mining (especially critical on Hex)
+            // Sustained temp sensor loss while mining → unified fail-closed cut (#7)
             if runtime_mining_active && !unsafe_lab_safety_bypass {
                 error!("THERMAL BLIND: {} consecutive temp sensor failures — killing mining for safety", consecutive_temp_failures);
-                mining_kill.store(true, Ordering::Relaxed);
-                {
-                    let mut telem = state
-                        .telemetry
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
-                    telem.mining_enabled = false;
-                    telem.pool_connected = false;
-                }
-                power_mgr.disable(&mut i2c).ok();
-                gpio_ctrl.enable_buck(false).ok();
+                fail_closed_power_off(
+                    "THERMAL BLIND: all temperature sensors offline",
+                    &state,
+                    Some(&mining_kill),
+                    Some(&mut power_mgr),
+                    &mut i2c,
+                    &mut gpio_ctrl,
+                );
                 display.notify_urgent(
                     "THERMAL BLIND",
                     "Sensors offline",
@@ -4616,17 +5187,14 @@ fn main() {
                      killing mining for safety (proxy max_temp {:.0}C cannot protect the die)",
                     consecutive_die_blind, max_temp
                 );
-                mining_kill.store(true, Ordering::Relaxed);
-                {
-                    let mut telem = state
-                        .telemetry
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
-                    telem.mining_enabled = false;
-                    telem.pool_connected = false;
-                }
-                power_mgr.disable(&mut i2c).ok();
-                gpio_ctrl.enable_buck(false).ok();
+                fail_closed_power_off(
+                    "DIE SENSOR BLIND: ASIC die sensors lost",
+                    &state,
+                    Some(&mining_kill),
+                    Some(&mut power_mgr),
+                    &mut i2c,
+                    &mut gpio_ctrl,
+                );
                 display.notify_urgent(
                     "DIE SENSOR BLIND",
                     "ASIC temp lost",
@@ -4639,23 +5207,20 @@ fn main() {
         }
 
         // ── I2C health watchdog (only relevant when mining) ────────────
+        // #7: `get_telemetry()` always returns `Ok(PowerTelemetry)` with NaN
+        // fields on read failure, so `power.is_none()` was dead code; check
+        // `!power.as_ref().is_some_and(PowerTelemetry::power_valid)` instead.
         if runtime_mining_active {
-            if power.is_none() && !any_temp_valid {
+            let power_ok = power
+                .as_ref()
+                .is_some_and(dcentaxe_hal::power::PowerTelemetry::power_valid);
+            if !power_ok && !any_temp_valid {
                 consecutive_i2c_failures += 1;
                 if consecutive_i2c_failures >= 3 {
                     error!(
                         "I2C bus dead — killing mining thread ({} consecutive failures)",
                         consecutive_i2c_failures
                     );
-                    mining_kill.store(true, Ordering::Relaxed);
-                    {
-                        let mut telem = state
-                            .telemetry
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner());
-                        telem.mining_enabled = false;
-                        telem.pool_connected = false;
-                    }
                     fan_ctrl.set_speed(100).ok();
                     apply_fan_speed_or_fail_closed(
                         &mut i2c,
@@ -4670,8 +5235,14 @@ fn main() {
                         &mut gpio_ctrl,
                         "I2C BUS DEAD fan pin",
                     );
-                    power_mgr.disable(&mut i2c).ok();
-                    gpio_ctrl.enable_buck(false).ok();
+                    fail_closed_power_off(
+                        "I2C BUS DEAD: all power and thermal telemetry lost",
+                        &state,
+                        Some(&mining_kill),
+                        Some(&mut power_mgr),
+                        &mut i2c,
+                        &mut gpio_ctrl,
+                    );
                     display.notify_urgent(
                         "I2C BUS DEAD",
                         "ASIC disabled",
@@ -4740,22 +5311,19 @@ fn main() {
         if runtime_mining_active && fan_speed > 0 && any_fan_dead {
             consecutive_fan_stall += 1;
             if consecutive_fan_stall >= 3 {
-                // 15 seconds of fan stall while commanded on — stall confirmed
+                // 15 seconds of fan stall while commanded on — unified fail-closed cut (#7)
                 error!(
                     "FAN STALL DETECTED — no RPM for 15s while fan at {}%",
                     fan_speed
                 );
-                mining_kill.store(true, Ordering::Relaxed);
-                {
-                    let mut telem = state
-                        .telemetry
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
-                    telem.mining_enabled = false;
-                    telem.pool_connected = false;
-                }
-                power_mgr.disable(&mut i2c).ok();
-                gpio_ctrl.enable_buck(false).ok();
+                fail_closed_power_off(
+                    "FAN STALL DETECTED: RPM=0 for 15s",
+                    &state,
+                    Some(&mining_kill),
+                    Some(&mut power_mgr),
+                    &mut i2c,
+                    &mut gpio_ctrl,
+                );
                 display.notify_urgent(
                     "!! FAN STALL !!",
                     "RPM = 0",
@@ -4809,6 +5377,18 @@ fn main() {
                         .unwrap_or((false, 0.0))
                 });
             let mut telem = state.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            telem.voltage_mv = power
+                .as_ref()
+                .and_then(|p| power_field_available(p.voltage_mv).then_some(p.voltage_mv));
+            telem.voltage_mv = vcore_wire::fresh(
+                telem.voltage_mv,
+                last_applied_voltage,
+                last_applied_voltage,
+                Duration::ZERO,
+            );
+            telem.voltage_mv_valid = telem.voltage_mv.is_some();
+            telem.voltage_command_mv = last_applied_voltage;
+            telem.voltage_sample_age_ms = if telem.voltage_mv_valid { 0 } else { 10_000 };
             if let Some(ref p) = power {
                 // HALPWR-2 / COMP-6: per-field NaN guard. power.rs get_telemetry now
                 // returns f32::NAN for a failed sub-read (e.g. a transient INA260 /
@@ -4817,9 +5397,6 @@ fn main() {
                 // heartbeat/history log. Guard each field independently so a single
                 // blanked field HOLDS its last-good telem value rather than
                 // overwriting it, and one blanked field never blanks the others.
-                if power_field_available(p.voltage_mv) {
-                    telem.voltage_mv = p.voltage_mv;
-                }
                 if power_field_available(p.current_ma) {
                     telem.current_ma = p.current_ma;
                 }
@@ -5058,15 +5635,6 @@ fn main() {
         // ── Thermal protection (only when mining — bogus readings when ASIC off) ──
         if runtime_mining_active && max_temp > EMERGENCY_TEMP_C {
             error!("THERMAL EMERGENCY {:.0}C — ASIC OFF", max_temp);
-            mining_kill.store(true, Ordering::Relaxed);
-            {
-                let mut telem = state
-                    .telemetry
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner());
-                telem.mining_enabled = false;
-                telem.pool_connected = false;
-            }
             fan_ctrl.set_speed(100).ok();
             apply_fan_speed_or_fail_closed(
                 &mut i2c,
@@ -5081,8 +5649,15 @@ fn main() {
                 &mut gpio_ctrl,
                 "THERMAL EMERGENCY fan pin",
             );
-            power_mgr.disable(&mut i2c).ok();
-            gpio_ctrl.enable_buck(false).ok();
+            // #7: unified fail-closed cut (also drops Nerd LDO + DS4432U + expander rail).
+            fail_closed_power_off(
+                &format!("THERMAL EMERGENCY {:.0}C", max_temp),
+                &state,
+                Some(&mining_kill),
+                Some(&mut power_mgr),
+                &mut i2c,
+                &mut gpio_ctrl,
+            );
             display.show_status(
                 &mut i2c,
                 "THERMAL EMERGENCY!",
@@ -5313,6 +5888,7 @@ fn main() {
                 );
             }
             // Voltage changes (compare against last applied, not immutable boot config)
+            let mut vcore_fault_cut: Option<String> = None;
             if !thermal_clamp_active && cfg.target_voltage_mv != last_applied_voltage {
                 match power_mgr.set_voltage(&mut i2c, cfg.target_voltage_mv) {
                     Ok(()) => last_applied_voltage = cfg.target_voltage_mv,
@@ -5322,6 +5898,13 @@ fn main() {
                             "Config voltage apply failed: {} mV: {}",
                             cfg.target_voltage_mv, e
                         );
+                        if matches!(
+                            e,
+                            PowerError::VcoreReadbackFault { .. }
+                                | PowerError::Ds4432uAcknowledgementRequired
+                        ) {
+                            vcore_fault_cut = Some(format!("Config VCORE fault: {e}"));
+                        }
                     }
                 }
             }
@@ -5330,7 +5913,10 @@ fn main() {
                 let _ = display.set_flip(&mut i2c, cfg.display_inverted);
             }
             // Frequency changes (compare against last applied, not immutable boot config)
-            if !thermal_clamp_active && cfg.target_frequency != last_applied_freq {
+            if vcore_fault_cut.is_none()
+                && !thermal_clamp_active
+                && cfg.target_frequency != last_applied_freq
+            {
                 let raises_frequency = cfg.target_frequency > last_applied_freq;
                 if raises_frequency && !voltage_apply_ok {
                     warn!(
@@ -5341,6 +5927,17 @@ fn main() {
                     let _ = freq_cmd_tx.send(cfg.target_frequency);
                     last_applied_freq = cfg.target_frequency;
                 }
+            }
+            drop(cfg);
+            if let Some(reason) = vcore_fault_cut {
+                fail_closed_power_off(
+                    &reason,
+                    &state,
+                    Some(&mining_kill),
+                    Some(&mut power_mgr),
+                    &mut i2c,
+                    &mut gpio_ctrl,
+                );
             }
         }
 
@@ -5449,8 +6046,10 @@ fn main() {
                 );
                 apply_automatic_operating_point(
                     &state,
+                    &mining_kill,
                     &mut power_mgr,
                     &mut i2c,
+                    &mut gpio_ctrl,
                     &freq_cmd_tx,
                     &mut last_applied_voltage,
                     &mut last_applied_freq,
@@ -5469,8 +6068,10 @@ fn main() {
                 );
                 apply_automatic_operating_point(
                     &state,
+                    &mining_kill,
                     &mut power_mgr,
                     &mut i2c,
+                    &mut gpio_ctrl,
                     &freq_cmd_tx,
                     &mut last_applied_voltage,
                     &mut last_applied_freq,
@@ -5488,8 +6089,10 @@ fn main() {
             if let Some((new_freq, new_voltage)) = autotuner.tick(&state) {
                 apply_automatic_operating_point(
                     &state,
+                    &mining_kill,
                     &mut power_mgr,
                     &mut i2c,
+                    &mut gpio_ctrl,
                     &freq_cmd_tx,
                     &mut last_applied_voltage,
                     &mut last_applied_freq,
@@ -5756,7 +6359,7 @@ fn main() {
         // and tells its own story on the OLED.
         // ══════════════════════════════════════════════════════════════
 
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         {
             diary_tick += 1;
         }
@@ -5781,7 +6384,7 @@ fn main() {
         }
 
         // ── Streak break detection ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if rejected > prev_rejected && prev_rejected > 0 && prev_streak > 5 {
             oled_notify!(display,
                 "(T_T) STREAK BROKEN!",
@@ -5790,7 +6393,7 @@ fn main() {
                 "Build it back up!",
             );
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         {
             prev_rejected = rejected;
         }
@@ -6209,7 +6812,7 @@ fn main() {
         // ── Daily Mining Summary (once after 24h) ──
         if uptime >= 86400 && !daily_summary_shown && accepted > 0 {
             daily_summary_shown = true;
-            #[cfg(feature = "display-ssd1306")]
+            #[cfg(feature = "display-panel")]
             let eff_grade = if efficiency < 20.0 {
                 "S+"
             } else if efficiency < 30.0 {
@@ -6230,7 +6833,7 @@ fn main() {
         }
 
         // ── Mining Diary: rare companion flavor (every ~144 ticks = ~12 min) ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if diary_tick % 144 == 0 && uptime > 60 && accepted > 0 {
             let energy_wh = watts as f64 * (uptime as f64 / 3600.0);
             let cups_of_coffee = (energy_wh / 100.0) as u64; // ~100 Wh per cup
@@ -6445,7 +7048,7 @@ fn main() {
                     &format!("{} lifetime!", fmt_num(lifetime_shares as u64)),
                 );
                 // Non-blocking double flash for evolution (compound if already flashing)
-                #[cfg(feature = "display-ssd1306")]
+                #[cfg(feature = "display-panel")]
                 {
                     pending_flash = pending_flash.saturating_add(4);
                 }
@@ -6459,7 +7062,7 @@ fn main() {
 
         // ── Special block easter eggs ──
         if block_height > 0 && block_height != prev_block_height {
-            #[cfg(feature = "display-ssd1306")]
+            #[cfg(feature = "display-panel")]
             if let Some(special_msg) = is_special_block(block_height) {
                 oled_notify!(display,
                     &format!("** {} **", special_msg),
@@ -6474,7 +7077,7 @@ fn main() {
         }
 
         // ── New best difficulty: creature is ECSTATIC! ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if best_diff > prev_best_diff && prev_best_diff > 0.0 && best_diff > 1000.0 {
             match (best_diff as u64) % 3 {
                 0 => oled_notify!(display,
@@ -6497,13 +7100,13 @@ fn main() {
                 ),
             };
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         {
             prev_best_diff = best_diff;
         }
 
         // ── Milestone celebrations ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if accepted > 0 && accepted % 100 == 0 && accepted > prev_accepted {
             match (accepted / 100) % 4 {
                 0 => oled_notify!(display,
@@ -6577,7 +7180,7 @@ fn main() {
         }
 
         // ── New block on the network! ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if clean_jobs > prev_clean_jobs && prev_clean_jobs > 0 {
             let blk = if block_height > 1 {
                 format!("Block #{}", block_height - 1)
@@ -6591,15 +7194,15 @@ fn main() {
                 &format!("HR {}", fmt_hashrate(hr)),
             );
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         {
             prev_clean_jobs = clean_jobs;
         }
 
         // ── Uptime milestones — you're part of something bigger! ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let uptime_mins = uptime / 60;
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if uptime_mins > 0 && uptime_mins % 60 == 0 && uptime % 60 < 5 {
             // Every hour celebration
             let hours = uptime_mins / 60;
@@ -6620,7 +7223,7 @@ fn main() {
         }
 
         // ── Random Bitcoin wisdom (rare: about every 10 minutes) ──
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if uptime > 120 && (uptime * 7 + accepted) % 120 == 0 {
             match (uptime / 5) % 10 {
                 0 => oled_notify!(display,
@@ -6689,13 +7292,13 @@ fn main() {
         // ── OLED display carousel (notifications interleaved, not blocking) ──
         // Urgent safety notifications preempt immediately. Normal notifications are
         // sparse so hashrate/IP/block/companion pages remain the main OLED experience.
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if notification_cooldown > 0 {
             notification_cooldown -= 1;
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let urgent_notification = display.has_urgent_notification();
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if (urgent_notification || notification_cooldown == 0)
             && display.show_notification_if_pending(&mut i2c)
         {
@@ -6708,21 +7311,21 @@ fn main() {
             notification_cooldown = if urgent_notification { 2 } else { 5 };
             continue;
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let autotuner_enabled = state.autotuner.lock().map(|at| at.enabled).unwrap_or(false);
         // Carousel uses an anchor pattern: hashrate, IP, block, and companion repeat
         // frequently. Trivia/education pages are demoted so the OLED stays useful.
         // Logical pages: 0=mining, 1=device/IP, 2=weather, 3=halving, 4=autotuner,
         //                5=sats, 6=hall of fame, 7=companion (full-screen)
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let carousel: &[u8] = if autotuner_enabled {
             &[0, 7, 1, 0, 4, 7, 0, 2, 1, 7, 0, 2]
         } else {
             &[0, 7, 1, 0, 2, 7, 0, 1, 7, 5, 2, 6]
         };
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let page_count = carousel.len() as u8;
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let logical_page = carousel[display_page as usize % carousel.len()];
         // Standard Stratum jobs do not carry a network id; Bitcoin mainnet and
         // testnet share the same 210,000-block subsidy interval, so the height
@@ -6732,7 +7335,7 @@ fn main() {
         // blocks) the interval is therefore unknowable and no bar is drawn
         // (blind critic P1-O5, finding 2). The chain is read from the LIVE
         // config like its two sibling readers, not the boot snapshot (finding 3).
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let halving_interval: Option<u32> = {
             #[cfg(feature = "lora")]
             let chain = {
@@ -6762,7 +7365,7 @@ fn main() {
                 Some(chain.subsidy_halving_interval())
             }
         };
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let halving = halving_interval.and_then(|interval| halving_progress(block_height, interval));
 
         // ── Mining Creature: the evolution stage name (companion page) ──
@@ -6773,11 +7376,11 @@ fn main() {
         // on the BOOT-TIME `mining_enabled` while the word beside it gated on
         // the runtime state, so a board killed at runtime rendered a live face
         // next to `OFF`. The sprites keep the companion; the word is now true.
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let (evo_stage_name, _evo_face) = nvs_config::evolution_stage(lifetime_shares);
 
         // Select pixel art sprite based on mining state (lightning/rocket override)
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let active_sprite = if share_flash_tick > 0 {
             &SPRITE_LIGHTNING // flash after share accepted
         } else if achievement_flash_tick > 0 {
@@ -6806,7 +7409,7 @@ fn main() {
                 &SPRITE_COIN_3
             }
         };
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         {
             pixel_art_frame = pixel_art_frame.wrapping_add(1);
         }
@@ -6820,19 +7423,19 @@ fn main() {
         };
 
         // Screen transition flash effect (only on actual page change)
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if last_transition_flash {
             display.invert_display(&mut i2c, true);
             std::thread::sleep(Duration::from_millis(30));
             display.invert_display(&mut i2c, false);
             last_transition_flash = false;
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if logical_page != 7 {
             display.set_contrast(&mut i2c, 0xCF);
         }
 
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         match logical_page {
             0 => {
                 // Page 0: Mining HUD. Keep this dense enough to be useful, but not noisy.
@@ -7180,14 +7783,14 @@ fn main() {
             // so a dead page cannot come back unnoticed.
             _ => {}
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         let next_page = (display_page + 1) % page_count;
         // Only flash on full-rotation wrap (return to page 0), not every page change
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         if next_page == 0 && display_page != 0 {
             last_transition_flash = true;
         }
-        #[cfg(feature = "display-ssd1306")]
+        #[cfg(feature = "display-panel")]
         {
             display_page = next_page;
         }

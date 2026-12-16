@@ -15,8 +15,11 @@ miner or touches the mining/voltage/NAND path.
 |---|---|
 | `dcentos-overview.json` | Fleet/single-miner overview: hashrate, power, efficiency, HW-error rate, share rate, temps, fans, BTU/h, uptime. `$instance` is multi-select for fleet view. |
 | `dcentos-per-chip-thermal.json` | Per-board (per-chain) deep dive: per-chain temp (graph + bar gauge), responding-chip-count health proxy, per-chain hashrate / HW-error rate / frequency / chip-rail voltage. `$instance` single-select. |
+| `dcentos-fleet.json` | **Fleet-controller operations** (Phase B): known/enrolled devices, fleet hashrate + wall power, per-device hashrate/temp/watts, devices-up by `board_target`, staged-rollout ring state timeline (0=pending 1=running 2=green 3=HALTED), halted-rings stat, egress-refused must-stay-0 panel. `$fleet` multi-select from the scrape-job `fleet` label. |
 | `provisioning/datasource.yml` | Example Grafana provisioned Prometheus data source. |
 | `provisioning/dashboards.yml` | Example Grafana dashboard provider pointing at this directory. |
+| `provisioning/alerting/fleet.yml` | Grafana unified-alerting rule provisioning (apiVersion 1): hashrate-drop (>20% vs 1h baseline), watt-anomaly (>20% above 1h baseline), temp-threshold (>80 °C), device-offline (`dcent_fleet_device_up == 0`), rollout-halted (phase 3). Semantics mirror the dcent-fleet-controller AlertEngine + halt criteria — the same policy in two enforced places. |
+| `provisioning/alerting/fleet-notifications.yml` | Contact point (`dcent-fleet-webhook`, plain-HTTP `http://host:port/path` with explicit port — the controller `WebhookSink` convention) + notification policy routing the `DCENT_OS` folder to it. |
 
 ## 1. Scrape config (Prometheus)
 
@@ -82,6 +85,44 @@ provisioning at it:
 Restart Grafana; both dashboards appear under the **DCENT_OS** folder and
 auto-update when the JSON changes.
 
+### 2b. Provision the fleet dashboard + alert rules (controller host)
+
+The fleet-controller (Phase B) serves its own `/metrics` on loopback (bind a
+LAN port or run Prometheus on the same host). Add a second scrape job —
+the `fleet` label is the per-fleet grouping key used by `dcentos-fleet.json`
+and the alert rules:
+
+```yaml
+scrape_configs:
+  - job_name: dcentos-fleet-controller
+    metrics_path: /metrics
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - 192.0.2.5:8085   # dcent-fleet-controller host
+        labels:
+          fleet: main
+```
+
+Provisioning layout:
+
+```
+/etc/grafana/provisioning/alerting/fleet.yml                 <- provisioning/alerting/fleet.yml
+/etc/grafana/provisioning/alerting/fleet-notifications.yml   <- provisioning/alerting/fleet-notifications.yml
+/var/lib/grafana/dashboards/dcentos/dcentos-fleet.json       <- dcentos-fleet.json
+```
+
+Edit the `dcent-fleet-webhook` contact-point URL in
+`fleet-notifications.yml` to your operator alert sink — it must stay
+`http://host:port/path` with an explicit port (the controller `WebhookSink`
+convention; the controller itself serves no inbound webhook — its HTTP
+surface is read-only by law).
+
+> **Honest-empty note.** The controller publishes
+> `dcent_fleet_rollout_state` series only while a rollout campaign is
+> tracked. No series = no active rollout: the ring panels show "No data"
+> and no rollout alert fires. That is the honest state, not a breakage.
+
 ## 3. Metric reference
 
 All series are emitted by `dcentrald_api_types::prometheus_metrics`
@@ -124,6 +165,30 @@ updating both dashboards.
 > rolling window** — they are never fabricated, so a panel may legitimately
 > show "No data" for them on a fresh boot.
 
+### 3b. Fleet-controller metrics (`dcent_fleet_*`)
+
+Emitted by `dcent-fleet-controller` `src/httpd.rs` (`FleetMetrics::render` +
+per-device gauges). Metric names are stable — do not rename without updating
+`dcentos-fleet.json` and `provisioning/alerting/fleet.yml`.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `dcent_fleet_device_up` | gauge | `device_id`,`board_target` | 1 = status collected |
+| `dcent_fleet_hashrate_ths` | gauge | `device_id` | DeviceStatus hashrate TH/s |
+| `dcent_fleet_watts` | gauge | `device_id` | DeviceStatus wall watts |
+| `dcent_fleet_max_temp_c` | gauge | `device_id` | max of temps_c |
+| `dcent_fleet_push_total` | counter | `board_target`,`result` | Signed-config pushes (`accepted`/`refused`) |
+| `dcent_fleet_rollout_state` | gauge | `campaign`,`ring` | 0=pending 1=running 2=green 3=halted |
+| `dcent_fleet_enrolled_devices` | gauge | — | Devices holding enrollment certs |
+| `dcent_fleet_known_devices` | gauge | — | Inventory size |
+| `dcent_fleet_egress_refused_total` | counter | — | EgressGuard refusals (must stay 0) |
+
+> **Truth contract.** `dcent_fleet_device_up == 0` means "no collected
+> status snapshot", not "device answered dead" — dark devices drop the
+> connection at transport level. Share counters do not exist in this
+> family at all (DeviceStatus v1 carries no share telemetry) — the fleet
+> dashboards never fabricate them.
+
 ## 4. Relationship to the CSV ring
 
 dcentrald also writes a LuxOS-style 3-tier CSV history to
@@ -131,3 +196,5 @@ dcentrald also writes a LuxOS-style 3-tier CSV history to
 **separate, additive** surface (local file history / offline analysis) —
 the Prometheus exporter here is for live scrape/alerting. Neither
 replaces the other; both read the same daemon watch-channel state.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

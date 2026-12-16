@@ -6,7 +6,7 @@
 //! cited in
 //! SOURCE_NOTE.md` to either:
 //!   - the held exact S15/T15 stock roots
-//!     (-om-20191213/
+//!     (
 //!     fw/uramdisk.image.gz.tree/usr/bin/cgminer`, SHA-256-pinned per release
 //!     in `dcentrald-common::bm1391_carrier_profile`), or
 //!   - the prior R04 single-source helpers (`dcentrald-common::bm1391_*`

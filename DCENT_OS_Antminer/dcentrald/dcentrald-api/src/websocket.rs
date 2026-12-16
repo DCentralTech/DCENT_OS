@@ -230,6 +230,12 @@ pub struct WsPoolStatus {
     /// W5.5: 0 = primary D-Central donation, 1 = visible Braiins fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub donation_pool_index: Option<usize>,
+    /// Donation-observability lane (wave 11): cumulative donation metrics
+    /// (phase gauge, counters with reasons, donated time, share counts,
+    /// fallback state). `None` until the first `DonationMetricsUpdated`
+    /// event — omitted, never zero-fabricated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub donation_metrics: Option<dcentrald_stratum::types::DonationMetrics>,
     /// Rolling accepted-share efficiency window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_efficiency: Option<crate::ShareEfficiencyWindow>,
@@ -323,6 +329,12 @@ pub enum WsMiningSyncEventKind {
     ShareAccepted,
     ShareRejected,
     LuckyShare,
+    /// JD block found (jd-blockfound lane, 2026-10-13): a share on a
+    /// JD-declared custom job provably met the network target. Rides the
+    /// same `mining_sync` websocket stream as share events; the message's
+    /// `job_id` field carries the pool custom-job id, `difficulty` the
+    /// achieved difficulty of the winning hash.
+    BlockFound,
 }
 
 /// Event-driven mining sync message for Hacker Mode instruments.
@@ -359,6 +371,10 @@ pub struct WsMiningSyncMessage {
     /// Human-readable pool error for rejected shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_msg: Option<String>,
+    /// Block hash hex (display order) — `block_found` events only
+    /// (jd-blockfound lane).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_hash: Option<String>,
 }
 
 /// Handle WebSocket upgrade request.
@@ -773,6 +789,13 @@ pub fn build_stats_message(
             } else {
                 None
             },
+            // Donation-observability lane: verbatim nested metrics snapshot.
+            // Sanitized at the source (StratumStats carries no passwords and
+            // the donation worker there is already masked); URLs inside the
+            // metrics descriptor are config-echo fields, so re-sanitize the
+            // descriptor never applies here — the snapshot carries no URLs
+            // (only enabled/percent/cycle echo + counters + reasons).
+            donation_metrics: state.pool.donation_metrics.clone(),
             share_efficiency: state.pool.share_efficiency.clone(),
             auto_fallback_active: Some(state.pool.auto_fallback_active),
             auto_retry_sv2_after_s: state.pool.auto_retry_sv2_after_s,
@@ -1086,6 +1109,68 @@ mod tests {
             v["pool"]["donation_active_url"],
             serde_json::json!(dcentrald_stratum::pool_api::sanitize_pool_url(donation_url))
         );
+    }
+
+    // Donation-observability lane (wave 11): the live WS stats frame carries
+    // the client-owned donation metrics snapshot VERBATIM (phase gauge,
+    // counters, last transition + reason) and OMITS it entirely before the
+    // first event — never a zero-fabricated snapshot.
+    #[test]
+    fn ws_stats_frame_carries_donation_metrics_verbatim_or_omits() {
+        // No metrics yet: the field is absent from the wire.
+        let state = miner_state_donating("", "");
+        let power = dcentrald_autotuner::LivePowerEstimate::default();
+        let frame = build_stats_message(&state, &power, 0.0);
+        let v: serde_json::Value = serde_json::from_str(&frame).expect("parse WS stats frame");
+        assert!(
+            v["pool"].get("donation_metrics").is_none(),
+            "no donation event yet — the metrics object must be omitted: {frame}"
+        );
+
+        // With metrics: the nested object rides the pool section verbatim.
+        let mut state_with_metrics = miner_state_donating("", "");
+        state_with_metrics.pool.donation_metrics = Some(dcentrald_stratum::types::DonationMetrics {
+            enabled: true,
+            percent: 2.0,
+            cycle_duration_s: 3600,
+            phase: "donation".to_string(),
+            windows: 4,
+            donated_time_s: 288,
+            shares_submitted: 9,
+            shares_accepted: 8,
+            shares_rejected: 1,
+            user_to_donation_switches: 4,
+            donation_to_user_switches: 3,
+            transitions_total: 7,
+            fallback_switches: 1,
+            on_fallback: true,
+            last_fallback_reason: Some("donation_connect_error".to_string()),
+            last_transition_from: Some("user".to_string()),
+            last_transition_to: Some("donation".to_string()),
+            last_transition_reason: Some("cycle_boundary".to_string()),
+            telemetry_source: "stratum_v1_client".to_string(),
+        });
+        let frame = build_stats_message(&state_with_metrics, &power, 0.0);
+        let v: serde_json::Value = serde_json::from_str(&frame).expect("parse WS stats frame");
+        let m = &v["pool"]["donation_metrics"];
+        assert_eq!(m["phase"], serde_json::json!("donation"));
+        assert_eq!(m["windows"], serde_json::json!(4));
+        assert_eq!(m["donated_time_s"], serde_json::json!(288));
+        assert_eq!(m["shares_accepted"], serde_json::json!(8));
+        assert_eq!(m["shares_rejected"], serde_json::json!(1));
+        assert_eq!(m["on_fallback"], serde_json::json!(true));
+        assert_eq!(
+            m["last_fallback_reason"],
+            serde_json::json!("donation_connect_error")
+        );
+        assert_eq!(
+            m["last_transition_reason"],
+            serde_json::json!("cycle_boundary")
+        );
+        // The snapshot carries no URLs/workers (config-echo percent + counts
+        // + reasons only) — nothing to mask, nothing to leak.
+        assert!(m.get("donation_active_url").is_none());
+        assert!(m.get("donation_active_worker").is_none());
     }
 
     #[test]

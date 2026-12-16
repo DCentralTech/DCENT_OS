@@ -13,19 +13,22 @@
 # wrapper and therefore requires the literal local-only acknowledgement below.
 # Neither locally generated artifact is redistributable without legal review.
 #
-# Run inside dcent/k230-sdk with:
-#   STOCK_MASTER=/firmware/heater_nano3_master_image.img \
-#   ADMIN_AUTHORIZED_KEY=/release-input/admin_ed25519.pub \
-#   OUT_DIR=/dcent/build/image \
-#   /dcent/scripts/build_nano3_stock_chain_firstlight.sh
+# Run on Linux using fakeroot to preserve the filesystem's numeric owners:
+#   PROFILE=coexistence STOCK_MASTER=/path/to/heater_nano3_master_image.img \
+#   ADMIN_AUTHORIZED_KEY=/path/to/admin_ed25519.pub OUT_DIR=/path/to/output \
+#   fakeroot -- bash scripts/build_nano3_stock_chain_firstlight.sh
 
 set -euo pipefail
 
-DCENT_DIR="${DCENT_DIR:-/dcent}"
-TOOLBOX_DIR="${TOOLBOX_DIR:-/toolbox}"
+DCENT_DIR="${DCENT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+if [ "$DCENT_DIR" = /dcent ]; then
+    TOOLBOX_DIR="${TOOLBOX_DIR:-/toolbox}"
+else
+    TOOLBOX_DIR="${TOOLBOX_DIR:-$DCENT_DIR/../dcent-toolbox}"
+fi
 STOCK_MASTER="${STOCK_MASTER:-/firmware/heater_nano3_master_image.img}"
 OUT_DIR="${OUT_DIR:-$DCENT_DIR/build/image}"
-WORK_DIR="${WORK_DIR:-/work/dcent-nano3-stock-chain}"
+WORK_DIR="${WORK_DIR:-}"
 PROFILE="${PROFILE:-ssh}"
 OUTPUT_SCOPE="${OUTPUT_SCOPE:-rootfs-only}"
 ACKNOWLEDGE_LOCAL_FACTORY_BYTES="${ACKNOWLEDGE_LOCAL_FACTORY_BYTES:-}"
@@ -127,11 +130,6 @@ if [ "$OUTPUT_SCOPE" = both ]; then
     refuse_existing_output "$OUT_DIR/$DESCRIPTION_OUTPUT"
 fi
 
-case "$WORK_DIR" in
-    /work/dcent-nano3-stock-chain|/work/dcent-nano3-stock-chain/*) ;;
-    *) echo "refusing unsafe WORK_DIR: $WORK_DIR" >&2; exit 1 ;;
-esac
-
 [ -f "$STOCK_MASTER" ] || {
     echo "stock master not found: $STOCK_MASTER" >&2
     exit 1
@@ -145,8 +143,31 @@ esac
     exit 1
 }
 
-rm -rf -- "$WORK_DIR"
-mkdir -p "$WORK_DIR" "$KEY_DIR"
+if [ "$(id -u)" -ne 0 ]; then
+    echo "use fakeroot to preserve Nano 3 rootfs owners and device nodes" >&2
+    exit 1
+fi
+# Keep owner updates in fakeroot's metadata store. Ubuntu 26.04 returns
+# EINVAL when fakeroot also forwards ubi_reader's no-follow chown.
+export FAKEROOTDONTTRYCHOWN=1
+for tool in mkfs.ubifs ubinize ubireader_extract_files; do
+    command -v "$tool" >/dev/null || {
+        echo "required Nano 3 build tool is missing: $tool" >&2
+        exit 1
+    }
+done
+if [ -n "$WORK_DIR" ]; then
+    mkdir -m 0700 -- "$WORK_DIR" || {
+        echo "WORK_DIR must name a new directory: $WORK_DIR" >&2
+        exit 1
+    }
+    WORK_DIR="$(cd -- "$WORK_DIR" && pwd -P)"
+else
+    WORK_DIR="$(mktemp -d)"
+    trap 'rm -rf -- "$WORK_DIR"' EXIT
+fi
+mkdir -p -- "$OUT_DIR"
+mkdir -m 0700 -- "$KEY_DIR"
 
 if [ "$PROFILE" = coexistence ]; then
     [ "$(awk 'NF { count++ } END { print count + 0 }' \
@@ -185,7 +206,12 @@ build_slot() {
     dd if="$STOCK_MASTER" of="$raw" bs="$PEB_SIZE" \
         skip="$skip_blocks" count=192 status=none
     mkdir -p "$extract"
-    ubireader_extract_files -k -o "$extract" "$raw"
+    if ! ubireader_extract_files -k -o "$extract" "$raw" > "$extract.log" 2>&1 ||
+       grep -Eq '(^| )(Error|Warn):' "$extract.log"; then
+        cat "$extract.log" >&2
+        echo "$slot_name factory extraction failed" >&2
+        exit 1
+    fi
     root="$(find "$extract" -type d -name "$volume_name" -print -quit)"
     [ -n "$root" ] && [ -d "$root" ] || {
         echo "could not extract $volume_name from factory slot" >&2
@@ -221,12 +247,16 @@ build_slot() {
                    "$root/etc/dcentos/runtime-mode" \
                    "$root/etc/dcentos/nano3-priority-guard.enabled" \
                    "$root/README.md"
-        bash -n "$root/etc/user_permission_chg.sh" \
+        for script in "$root/etc/user_permission_chg.sh" \
             "$root/etc/init.d/S98dcent-data" \
             "$root/etc/dcentos/dcent-data-migrate.sh" \
             "$root/etc/dcentos/nano3-health-snapshot.sh" \
             "$root/etc/dcentos/nano3-persistence-snapshot.sh" \
-            "$root/etc/init.d/S99dcent-priority-guard"
+            "$root/etc/init.d/S99dcent-observer" \
+            "$root/etc/init.d/S99dcent-priority-guard" \
+            "$root/etc/init.d/dcentrald"; do
+            bash -n "$script"
+        done
         # The priority guard must fail closed on exact held binary/thread/nice
         # state and remain inert unless the deliberate enable flag is present.
         grep -Fq '[ -f "$enable_flag" ] || exit 0' \

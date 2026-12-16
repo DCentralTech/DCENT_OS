@@ -23,7 +23,7 @@ from test_runtime_image_manifest import fixture as identity_fixture
 PROJECT = Path(__file__).resolve().parents[1]
 BOARD = PROJECT / "br2_external_dcentos/board/amlogic/am3-s19kpro"
 HOOK = BOARD / "post-image.sh"
-HELD = Path(os.environ.get("DCENT_HELD_ASSETS", PROJECT.parents[1] / "knowledge-base"))
+HELD = Path(os.environ.get("DCENT_HELD_ASSETS", PROJECT.parents[1] / "vendor-inputs"))
 DONOR = HELD / "extractions/vnish-farm/s19kpro/vnishfarm-1.2.6-rc5-aml-nand-install"
 
 

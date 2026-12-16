@@ -10,11 +10,11 @@
 # It does NOT imply a safe public NAND install path for any miner variant.
 # Uses BraiinsOS boot chain (FSBL, U-Boot, FPGA, kernel) + DCENT_OS rootfs.
 #
-# SD-TRIAL CONTRACT (17 family): zero NAND writes. On a stock unit the stock
-# NAND u-boot chain-loads the SD payload (uenvcmd, see the uEnv notes); the
-# `boot_stock` flag file on the FAT is the documented escape back to the
-# stock chain. Held boot assets are referenced by exact path + SHA256 below
-# and are NEVER regenerated.
+# SD-TRIAL CONTRACT: the card writes no NAND. Card-SPL entry runs sd_uenvcmd;
+# stock-NAND entry depends on the resident loader's existing SD gate/vintage.
+# boot_stock requests the held S17 legacy stock recovery only on S17-family
+# images; other layouts stop with a remove-card instruction. Held executable
+# boot assets are referenced by exact path + SHA256 and are never regenerated.
 #
 # *** 2026-06-10 SD BOOT DEFECT FIX (squashfs-root model) ***
 # The previous revision booted the squashfs as a U-Boot ramdisk
@@ -98,12 +98,12 @@ case "$VARIANT" in
         CONFIG_NAME="dcentrald_s17pro_am2_baked_default.toml"
         IMAGE_NAME="dcentos-s17pro-sd.img"
         ;;
-    # 2026-08-27 Antminer 17-Series Complete Unlock Armada (agent B2): the
+    # 2026-08-27 Antminer 17-Series Complete Unlock Armada: the
     # remaining BM1397 17-family SKUs get SD-first TRIAL media on the SAME
     # held Braiins am2-s17 boot components (A2 section 3: one image serves
-    # S17/S17 Pro/S17+/T17/T17+). Zero NAND writes: the stock NAND u-boot
-    # chain-loads the SD payload via uenvcmd (see the uEnv.txt notes), and a
-    # `boot_stock` flag file on the FAT escapes back to the stock NAND chain.
+    # S17/S17 Pro/S17+/T17/T17+). The image performs no NAND writes; resident
+    # stock-loader SD entry is vintage/gate dependent. boot_stock requests
+    # only the donor's S17 legacy stock layout, never an inferred S19 layout.
     # Config: the am2-s17pro baked default (mining disabled, am2 safety
     # envelope) patched with the per-model geometry below.
     s17plus|s17+)
@@ -147,7 +147,7 @@ esac
 PROJ="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # sudo only when NOT already root (Docker-as-root has no sudo and needs none).
 SUDO="sudo"; [ "$(id -u)" = "0" ] && SUDO=""
-BRAIINS_IMG="${BRAIINS_IMG:-$PROJ/knowledge-base/firmware-archive/braiins-os_am2-s17_sd.img}"
+BRAIINS_IMG="${BRAIINS_IMG:-$PROJ/vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img}"
 BRAIINS_IMG_SIZE=112197632
 BRAIINS_IMG_SHA256=b0444ad2a5e9b9e2b021ec756a40cb1448128545a42c77bdabb4363617d03579
 DCENTOS_ROOTFS="${ROOTFS_INPUT:-$PROJ/DCENT_OS_Antminer/dcentos_rootfs.squashfs}"
@@ -289,13 +289,20 @@ if [ -n "${CONFIG_CHIP_COUNT:-}" ]; then
     # Patch ONLY the per-model geometry (3x65 / 3x30 / 3x44 chips, model
     # token) into the am2-s17pro baked default. Same mining-disabled,
     # am2-safety-envelope config otherwise.
+    # SD-VALIDATE fix (2026-11-03): the patched file must be created by the
+    # privileged writer. The historical `awk ... > file.patched` redirect ran
+    # in the CALLING (non-root) shell, so a non-root operator with
+    # passwordless sudo always got "Permission denied" creating the file
+    # inside the root-owned unsquashfs tree — the chip-patched variants
+    # (s17plus/t17/t17plus) could only ever be built from a root shell. Route
+    # the bytes through `$SUDO tee` like the platform-stamp writes below.
     $SUDO awk -v chips="$CONFIG_CHIP_COUNT" -v model="$CONFIG_MODEL" '
         BEGIN { in_mining = 0 }
         /^\[/ { in_mining = ($0 ~ /^\[mining\]$/) ? 1 : 0; print; next }
         in_mining && /^[[:space:]]*serial_chip_count[[:space:]]*=/ { print "serial_chip_count = " chips; next }
         in_mining && /^[[:space:]]*model[[:space:]]*=/ { print "model = \"" model "\""; next }
         { print }
-    ' "$WORKDIR/rootfs_new/etc/dcentrald.toml" > "$WORKDIR/rootfs_new/etc/dcentrald.toml.patched"
+    ' "$WORKDIR/rootfs_new/etc/dcentrald.toml" | $SUDO tee "$WORKDIR/rootfs_new/etc/dcentrald.toml.patched" >/dev/null
     $SUDO mv "$WORKDIR/rootfs_new/etc/dcentrald.toml.patched" "$WORKDIR/rootfs_new/etc/dcentrald.toml"
     echo "  Patched per-model geometry: serial_chip_count=$CONFIG_CHIP_COUNT model=$CONFIG_MODEL"
 fi
@@ -426,27 +433,16 @@ bootargs=mem=228M console=ttyPS0,115200 root=/dev/mmcblk0p2 rootfstype=squashfs 
 bm_kernel_addr=0x2000000
 bm_devicetree_addr=0x3000000
 
-# STOCK-UNIT ENTRY (2026-08-27 armada, A2 section 3 boot model 2): on a STOCK
-# unit (stock NAND u-boot intact, eFuse state irrelevant) the stock ROM u-boot
-# scans the SD in its recovery path and EXECUTES a top-level `uenvcmd` — the
-# documented Braiins stock-chain-load: `load mmc 0 0x3FFFFC0 u-boot.img; go
-# 0x4000000` (BOS u-boot.img loaded 64-byte-header-aligned, jump to the
-# binary). That is what makes SD trial boot a ZERO-NAND-WRITE path on an
-# otherwise untouched stock unit. On the BOS-SPL path (this card's own
-# BOOT.BIN) the resident BraiinsOS 2016.03 u-boot runs `sd_uenvcmd` and NEVER
-# imports `uenvcmd`, so the line below is inert there — the pass-2 M-2
-# boot-loop concern applied to re-entering an ALREADY-RUNNING BOS u-boot,
-# which the sdboot path cannot do. After `go 0x4000000` the freshly entered
-# BOS u-boot runs its own sdboot -> sd_uenvcmd below: both entries converge on
-# the DCENT kernel.
-uenvcmd=load mmc 0 0x3FFFFC0 u-boot.img && go 0x4000000
+# STOCK-UNIT ENTRY: some older stock loaders execute uenvcmd. The held
+# .139/2016.03 law imports this key but executes only sd_uenvcmd behind its
+# existing sd_boot gate. No universal stock-NAND or zero-env-flip entry is
+# claimed. This older-loader bridge retains the donor's cache hygiene.
+uenvcmd=load mmc 0 0x3FFFFC0 u-boot.img && dcache flush && icache flush && go 0x4000000
 
-# ESCAPE HATCH (`boot_stock` flag file): create an empty file named
-# `boot_stock` in this FAT partition to flip the BOS u-boot to the STOCK NAND
-# boot chain (system_bm.bit stock-compat bitstream + stock mtd0 offsets) —
-# the Braiins dual-boot contract (A2 section 3 boot model 3). Removing the
-# file restores DCENT SD boot. Documented escape for ending an SD trial with
-# zero NAND mutation: power off, add boot_stock (or pull the card), power on.
+# prepare_am2_fabric_boot.py renders the current, target-scoped boot_stock
+# dispatcher and truthful recovery instructions from this seed environment.
+# The flag is persistent and may be empty; a failed stock request never
+# falls through into DCENT. Pulling the card remains the primary revert.
 
 # FPGA bitstream load (explicit addresses, unzip before fpga loadb)
 bm_bitstream_load_addr=0x1000000
@@ -463,7 +459,7 @@ UENV
 
 python3 "$PROJ/DCENT_OS_Antminer/scripts/prepare_am2_fabric_boot.py" \
     --bitstream-gzip "$WORKDIR/boot/system.bit.gz" \
-    --output-dir "$WORKDIR" --uenv "$WORKDIR/uEnv.txt"
+    --output-dir "$WORKDIR" --uenv "$WORKDIR/uEnv.txt" --board-target "$BOARD_TARGET"
 mcopy -i "$BOOTPART" -o "$WORKDIR/am2-fabric.itb" "::am2-fabric.itb"
 
 # Copy the boot chain + DCENT_OS kernel/DTB/uEnv into the FAT (mcopy, no mount).
@@ -515,7 +511,7 @@ echo "    balenaEtcher: select $IMAGE_NAME"
 echo "    Or: dd if=$IMAGE_NAME of=/dev/sdX bs=4M"
 echo ""
 echo "  Boot: Insert SD + power on $MODEL_LABEL (JP4 jumper to SD position)"
-echo "  Configure a pool and Start mining to run the exact-target native beta."
+echo "  Configure your pool and worker. Review any crash-cut warning before mining."
 echo "  This SD image grants no NAND install or firmware-write capability."
 echo "  Setup: open http://<IP>/; use the provisioned key for SSH access."
 echo "============================================"

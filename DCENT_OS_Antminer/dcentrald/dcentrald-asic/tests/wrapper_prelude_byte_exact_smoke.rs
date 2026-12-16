@@ -9,7 +9,7 @@
 //!   - 3-byte JUMP frame  `[0x55, 0xAA, 0x06]` + 100 ms dwell
 //!
 //! These are the canonical bytes per `braiins_power.rs:479-505`. A future
-//! agent that strips the flush or reorders the chain would corrupt the
+//! change that strips the flush or reorders the chain would corrupt the
 //! dsPIC parser state on cold boot (matches the `a lab unit` 2026-04-24
 //! corruption pattern); this test fails closed.
 //!

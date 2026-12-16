@@ -1,9 +1,9 @@
 /* ────────────────────────────────────────────────────────────────────────────
- * DCENT_OS — InfoBanner primitive   ( / Agent F1, 2026-05-17)  · D-02
+ * DCENT_OS — InfoBanner primitive (2026-05-17)  · D-02
  *
  * A shared, presentational, store-DECOUPLED banner. `common/AlertBanner.tsx`
  * is a store-driven GLOBAL banner — InfoBanner is the reusable local one that
- * Phase-3 agents drop in to replace the ≥6 inline-styled ad-hoc banner
+ * Phase-engineering review drop in to replace the ≥6 inline-styled ad-hoc banner
  * duplications (AdvancedDashboard phone notice, SetupWizard skip, NandBackup
  * status, AdvancedOverview phone notice, and similar dashboard banners).
  *
@@ -22,7 +22,7 @@
  *   <InfoBanner tone="info" title="Heads up">Body text.</InfoBanner>
  *   <InfoBanner tone="warn" title="Staged, not written"
  *               action={<button className="ds-btn sm">Review</button>}
- *               dismissible onDismiss={() => setHidden(true)}>
+ *               dismissible onDismiss={ => setHidden(true)}>
  *     Firmware staged · NAND backup has NOT been written yet.
  *   </InfoBanner>
  * ──────────────────────────────────────────────────────────────────────────── */

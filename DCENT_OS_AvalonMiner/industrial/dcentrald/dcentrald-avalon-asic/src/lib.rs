@@ -25,7 +25,7 @@
 //
 // Support D-Central's open-source mining work: https://d-central.tech/fund/
 
-include!("../../../../dcent-avalon-proto/shared/avalon_shim_driver.rs");
+include!("../../../../../shared/dcent-avalon-proto/shared/avalon_shim_driver.rs");
 
 // Wave 3.2 (2026-08-05): the industrial-only multi-hashboard TCA9546A I2C mux —
 // the deferred item this crate's header describes — landed BESIDE the `include!`,
@@ -50,13 +50,17 @@ pub mod psu;
 // per-hashboard MCU temperature registers; this covers everything else.
 pub mod thermal;
 
+// Avalon Q K230 multi-chain (4-UART), TCA9546A mux, PSU4100-G3, and 4-fan
+// aux-MCU traits/scaffolds (strictly fail-closed on BenchConfirm B14..B16).
+pub mod avalon_q;
+
 #[cfg(test)]
 mod shared_source_provenance {
     /// The exact bytes this crate compiled its driver body from. Read through
     /// the SAME relative path as the `include!` above, so the two cannot point
     /// at different files.
     const SHARED_SRC: &str =
-        include_str!("../../../../dcent-avalon-proto/shared/avalon_shim_driver.rs");
+        include_str!("../../../../../shared/dcent-avalon-proto/shared/avalon_shim_driver.rs");
 
     /// ANTI-REFORK GATE. If a future session copies the shim back into this
     /// crate's `src/`, the `include!` above stops being the source of the body

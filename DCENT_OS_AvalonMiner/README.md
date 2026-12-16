@@ -12,7 +12,7 @@ inspectable, not because it is installable. Read the honest status below before 
 |---|---|
 | `industrial/` | Canaan industrial line — K230 and K210 controllers (A12xx/A14xx-class, Avalon Q), Nano 3 board support, Buildroot integration, recovery images, K210 BSP firmware, and the qualification gauntlets. |
 | `home/` | Canaan home line — Nano 3S HAL/ASIC/daemon crates. |
-| `../../shared/dcent-avalon-proto/` | The shared Avalon protocol crate both lines depend on: the `mm_pkg` packet codec, the AUP firmware-container parser, the CGMiner `ascset` vocabulary, and the Nano 3 UART envelope/nonce decoding. |
+| `../shared/dcent-avalon-proto/` | The shared Avalon protocol crate both lines depend on: the `mm_pkg` packet codec, the AUP firmware-container parser, the CGMiner `ascset` vocabulary, and the Nano 3 UART envelope/nonce decoding. |
 
 ## Honest status
 
@@ -42,8 +42,8 @@ use — upload ≠ mined, connected ≠ mining, partial ≠ proven.
 
 ## Building
 
-Both lines cross-compile to RISC-V and path-depend on `../../shared/dcent-avalon-proto` and on the
-ESP-family crates in `../../DCENT_OS_ESP/`, so build them from a full checkout of this repo rather
+Both lines cross-compile to RISC-V and path-depend on `../shared/dcent-avalon-proto` and on the
+ESP-family crates in `../DCENT_OS_ESP/`, so build them from a full checkout of this repo rather
 than from a copy of this directory alone.
 
 ```bash
@@ -54,6 +54,6 @@ cd home              && cargo build --release
 ## Get involved
 
 Avalon hardware, protocol captures, and contributors are welcome — see the repo root
-[`CONTRIBUTING.md`](../../CONTRIBUTING.md). If this work is useful to you, you can support it at
+[`CONTRIBUTING.md`](../CONTRIBUTING.md). If this work is useful to you, you can support it at
 [d-central.tech/fund](https://d-central.tech/fund/). Built by the Mining Hackers at
 [D-Central Technologies](https://d-central.tech/).

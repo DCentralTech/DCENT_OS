@@ -15,7 +15,13 @@ if [ ! -f "$S99" ]; then
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/dcent-s99-failed-health.XXXXXX")
-cleanup() { rm -rf "$WORK"; }
+sleep 60 &
+DAEMON_PID=$!
+cleanup() {
+    kill "$DAEMON_PID" 2>/dev/null || true
+    wait "$DAEMON_PID" 2>/dev/null || true
+    rm -rf "$WORK"
+}
 trap cleanup EXIT INT TERM
 
 SHIM="$WORK/shims"
@@ -24,6 +30,8 @@ mkdir -p "$SHIM"
 : > "$WORK/fw_env.config"
 : > "$WORK/dcentrald"
 printf '%s\n' dcent-s99upgrade-offline-test-v1 >"$WORK/offline.marker"
+printf '%s\n' 'ubi.mtd=7 root=/dev/ubiblock0_1' > "$WORK/cmdline"
+printf '%s\n' 7 > "$WORK/ubi0-mtd-num"
 cat >"$WORK/uboot-env-admission.sh" <<'EOF'
 dcent_zynq_uboot_env_admit() { [ "$#" -eq 4 ]; }
 EOF
@@ -73,7 +81,7 @@ EOF
 cat >"$SHIM/pidof" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "dcentrald" ]; then
-    echo "123"
+    echo "$S99_TEST_DAEMON_PID"
     exit 0
 fi
 exit 1
@@ -108,10 +116,13 @@ OUT="$WORK/s99.out"
 set +e
 PATH="$SHIM:$PATH" \
 S99_TEST_WORK="$WORK" \
+S99_TEST_DAEMON_PID="$DAEMON_PID" \
 DCENTOS_MTD4_NODE="$WORK/mtd4" \
 DCENTOS_FW_ENV_CONFIG="$WORK/fw_env.config" \
 DCENTOS_S99_OFFLINE_TEST=1 \
 DCENTOS_S99_OFFLINE_MARKER="$WORK/offline.marker" \
+DCENTOS_S99_PROC_CMDLINE="$WORK/cmdline" \
+DCENTOS_S99_UBI0_MTD_NUM="$WORK/ubi0-mtd-num" \
 DCENTOS_UBOOT_ENV_ADMISSION_HELPER="$WORK/uboot-env-admission.sh" \
 DCENTOS_UBOOT_ENV_PROC_MTD="$WORK/proc-mtd" \
 DCENTOS_UBOOT_ENV_SYSFS_MTD_ROOT="$WORK/sys-class-mtd" \

@@ -1,0 +1,568 @@
+#!/bin/bash
+#
+# dcent-rollback -- operator-side previous-firmware rollback for DCENT_OS
+# D-Central Technologies, 2026 (MIT)
+#
+# Use this tool to plan and confirm rollback on a supported storage layout.
+#
+# SAFETY PHILOSOPHY (read before changing anything):
+#   1. NEVER DESTRUCTIVE. A rollback flips the boot selection to the
+#      PREVIOUS image only after that image is VERIFIED intact (kernel
+#      uImage CRCs + rootfs magic on the target slot's UBI volumes, or
+#      a validated persisted receipt for the am2 native OTA class).
+#      When the previous image cannot be verified, everything refuses —
+#      there is no best-effort rollback that bricks.
+#   2. THE DEVICE OWNS THE MUTATION. This tool never runs fw_setenv,
+#      nandwrite, dd, or any raw write itself. It probes read-only
+#      state over SSH, plans, and — only with --yes — stages a plan
+#      JSON and invokes the DEVICE-SIDE executors
+#      (/usr/sbin/dcent-rollback-slot-flip, /usr/sbin/dcent-am2-ota-rollback)
+#      which run under their own deploy-lock/sysupgrade-lock/env-admission
+#      discipline. A host tool that flash-rm's a miner is how operators
+#      get bricks; the rail keeps custody on the device.
+#   3. fw_setenv ONLY (the pl35x law). The executors flip the U-Boot
+#      environment through libubootenv's redundant-copy-atomic batch
+#      ABI; raw dd/flash_erase/nandwrite on the env partition are
+#      forbidden by the workspace law and absent here.
+#   4. HONEST STATES. Targets report eligible / not-eligible /
+#      verified-previous / unknown with reasons. Board classes without
+#      an A/B mechanism (Amlogic single-slot piggyback, external-media
+#      BB, evidence-only CVITEK) get a truthful "not eligible" plus the
+#      supported route (restore-to-stock or recovery media).
+#   5. TWIN-CLASS NETWORKING. The only device this tool contacts by
+#      default is one the operator names explicitly per invocation;
+#      there is no scanning here at all (dcent-migrate owns discovery).
+#
+# USAGE:
+#   dcent-rollback --list-classes
+#         Print the per-storage-class rollback semantics table (from
+#         the committed install matrix; this tool carries ZERO board
+#         data of its own).
+#
+#   dcent-rollback --targets <ip> [--ssh-user root] [--ssh-port 22]
+#                  [--identity <key>] [--ssh-password <pw>]
+#         Read-only SSH probe: enumerate rollback targets from the
+#         device's actual state (boot env, /proc/mtd, persisted
+#         ota-native receipts, update-job history) with provenance.
+#
+#   dcent-rollback --plan <ip> --kind <kind> [--target-id <id>]
+#                  [ssh options]
+#         Print the dry-run plan for one target (env key/values, target
+#         slot, verification steps, executor path). No mutation.
+#
+#   dcent-rollback --execute <ip> --kind <kind> --target-id <id> --yes
+#                  [ssh options]
+#         Confirm: build the plan fresh, stage it to /tmp on the
+#         device, run the device-side executor, verify its readback
+#         classification, and remind the operator to reboot (the
+#         executor never reboots on its own).
+#
+# A Drop-1 config incompatibility may require --accept-incompatible-rollback-config
+# TOKEN and --confirm-string 'ROLL BACK FIRMWARE'; obtain TOKEN from --plan.
+#
+# EXIT CODES (distinct per refusal; scripts may rely on them):
+#    0  success (including honest not-eligible target reports)
+#    1  unclassified internal failure
+#    2  usage error
+#    3  confirmation required (no --yes)
+#   10  SSH_FAILED            ssh transport failure
+#   11  STATE_UNREADABLE      the probe could not read env/proc state
+#   20  NO_TARGET             no target of the requested kind exists
+#   21  NOT_ELIGIBLE          the class/target is honestly not eligible
+#   22  PLAN_STALE            device state drifted between plan+execute
+#   23  EXECUTOR_REFUSED      the device-side executor refused
+#                             (verification failure included; its
+#                             stderr is carried through)
+#   24  EXECUTOR_UNAVAILABLE  the executor is absent on the device
+#
+# ENVIRONMENT:
+#   DCENT_ROLLBACK_INSTALL_MATRIX=<path>  override the install matrix
+#       (default <repo>/DCENT_OS_Antminer/docs/architecture/install_matrix.tsv)
+#   DCENT_ROLLBACK_KNOWN_HOSTS=<path>     ssh known-hosts file
+#       (default ~/.ssh/known_hosts; TOFU accept-new policy)
+#   DCENT_ROLLBACK_SSH_OPTS=<string>      extra ssh -o options appended
+#       after this tool's own set (legacy-crypto additions are built in:
+#       real miners run old dropbear/OpenSSH)
+#
+# HOST REQUIREMENTS (Linux): bash, openssh (ssh), python3, coreutils.
+# No root. The device-side executors require root ON THE DEVICE (they
+# run under the deploy-lock discipline there); ssh as root or with an
+# authorized sudo path is the operator's choice.
+#
+# Fund DCENT_OS development: https://d-central.tech/fund/
+#
+
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+PROJECT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
+INSTALL_MATRIX="${DCENT_ROLLBACK_INSTALL_MATRIX:-$PROJECT_DIR/docs/architecture/install_matrix.tsv}"
+KNOWN_HOSTS="${DCENT_ROLLBACK_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+
+# Legacy-crypto SSH baseline (real miners run old dropbear/OpenSSH;
+# the modern defaults refuse their key exchanges).
+SSH_OPTS=(-o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new
+          -o UserKnownHostsFile="$KNOWN_HOSTS"
+          -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1
+          -o HostKeyAlgorithms=+ssh-rsa
+          -o PubkeyAcceptedKeyTypes=+ssh-rsa)
+if [ -n "${DCENT_ROLLBACK_SSH_OPTS:-}" ]; then
+    # shellcheck disable=SC2206
+    SSH_OPTS+=($DCENT_ROLLBACK_SSH_OPTS)
+fi
+
+SSH_USER=root
+SSH_PORT=22
+SSH_IDENTITY=
+SSH_PASSWORD=
+
+die() { echo "dcent-rollback: $*" >&2; exit "${2:-1}"; }
+
+usage_error() {
+    sed -n '/^# USAGE:/,/^# EXIT CODES/p' "$0" | sed '1d;$d' | sed 's/^# \{0,1\}//'
+    exit 2
+}
+
+# -----------------------------------------------------------------------------
+# SSH plumbing (dcent-migrate law: explicit device per invocation)
+# -----------------------------------------------------------------------------
+
+ssh_cmd() {
+    local ip="${1:?ip required}"; shift
+    local args=(ssh -p "$SSH_PORT" -o BatchMode=yes "${SSH_OPTS[@]}")
+    [ -n "$SSH_IDENTITY" ] && args+=(-i "$SSH_IDENTITY")
+    if [ -n "$SSH_PASSWORD" ]; then
+        die "ssh-password mode requires sshpass which this tool refuses to depend on; use an identity key" 2
+    fi
+    "${args[@]}" "${SSH_USER}@${ip}" "$@"
+}
+
+# Read-only device probe. Emits a normalized state document:
+#   env:<line>        for every fw_printenv line
+#   mtd:<line>        for every /proc/mtd line
+#   ota:<dir>|<receipt.json bytes b64>   per discovered transaction
+#   board:<target>    /etc/dcentos/board_target when present
+#   jobs:<state>      per update-job status state
+probe_device() {
+    local ip="${1:?ip required}"
+    ssh_cmd "$ip" 'sh -s' <<'REMOTE'
+printf 'board:'
+cat /etc/dcentos/board_target 2>/dev/null || echo '(unreadable)'
+if command -v fw_printenv >/dev/null 2>&1; then
+    fw_printenv 2>/dev/null | while IFS= read -r l; do printf 'env:%s\n' "$l"; done
+else
+    echo 'env:(absent)'
+fi
+if [ -r /proc/mtd ]; then
+    while IFS= read -r l; do printf 'mtd:%s\n' "$l"; done < /proc/mtd
+else
+    echo 'mtd:(absent)'
+fi
+if [ -d /data/dcent/ota-native ]; then
+    for d in /data/dcent/ota-native/*; do
+        [ -d "$d" ] || continue
+        if [ -f "$d/receipt.json" ]; then
+            printf 'ota:%s|%s\n' "${d##*/}" "$(base64 "$d/receipt.json" 2>/dev/null | tr -d '\n')"
+        else
+            printf 'ota:%s|(no-receipt)\n' "${d##*/}"
+        fi
+    done
+fi
+if [ -d /data/dcent/update-jobs ]; then
+    for j in /data/dcent/update-jobs/*/status.json; do
+        [ -f "$j" ] || continue
+        st=$(sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$j" | head -1)
+        [ -n "$st" ] && printf 'jobs:%s\n' "$st"
+    done
+fi
+REMOTE
+}
+
+# =============================================================================
+# ENUMERATION / PLAN CORE (pure; the honest grammar lives here)
+# Input: the normalized probe document on stdin. Output: JSON.
+# =============================================================================
+
+render_targets() {
+    # Buffer the probe document first: the heredoc below IS python's
+    # stdin (the program source), so the document rides argv instead.
+    local doc
+    doc=$(cat)
+    python3 - "$INSTALL_MATRIX" "$doc" <<'PYEOF'
+import base64, json, sys
+
+SELECTOR_KEYS = ("firmware", "bootslot", "active_slot", "dcent_boot_slot")
+FLIP = {"1": "2", "2": "1", "a": "b", "b": "a"}
+
+# Per-storage-class honest semantics (the operator doc's table, code form).
+CLASS_SEMANTICS = {
+    "redundant_slots": (
+        "A/B UBI slots (mtd7/mtd8): flip the boot selector back through "
+        "fw_setenv after verifying the previous slot's kernel+rootfs volumes."
+    ),
+    "external_media_only": (
+        "Boots from external media: the physical rollback is removing/swapping "
+        "the media or restoring the verified bootenv backup the first-install "
+        "capsule preserved."
+    ),
+    "single_slot": (
+        "Piggyback into the stock rootfs window: no second slot. Use "
+        "restore-to-stock or the vendor SDC-burn recovery."
+    ),
+    "unknown": "Storage topology unknown or evidence-only: no rollback mechanism is admitted.",
+}
+
+matrix_path, probe_doc = sys.argv[1], sys.argv[2]
+topology_by_board = {}
+try:
+    with open(matrix_path) as f:
+        header = f.readline().rstrip("\n").split("\t")
+        col = header.index("storage_topology")
+        for line in f:
+            row = line.rstrip("\n").split("\t")
+            if len(row) > col:
+                topology_by_board[row[0]] = row[col]
+except (OSError, ValueError):
+    pass
+
+env, mtd, ota, board, jobs = {}, [], [], "(unreadable)", []
+for line in probe_doc.splitlines():
+    if line.startswith("board:"):
+        board = line[6:]
+    elif line.startswith("env:") and "=" in line:
+        k, v = line[4:].split("=", 1)
+        env[k] = v
+    elif line.startswith("mtd:"):
+        mtd.append(line[4:])
+    elif line.startswith("ota:"):
+        name, _, b64 = line[4:].partition("|")
+        ota.append((name, b64))
+    elif line.startswith("jobs:"):
+        jobs.append(line[5:])
+
+targets = []
+# am2 native OTA replay targets from persisted receipts.
+for name, b64 in ota:
+    valid, previous, package, error = False, None, None, None
+    if b64 and b64 not in ("(no-receipt)",):
+        try:
+            receipt = json.loads(base64.b64decode(b64))
+            if receipt.get("schema") == "dcentos.am2-native-boot/v1":
+                valid = True
+                previous = receipt.get("previous_firmware") or receipt.get("previous_slot")
+                package = receipt.get("package_sha256")
+            else:
+                error = f"receipt schema {receipt.get('schema')!r} is not the native OTA receipt"
+        except Exception as exc:
+            error = f"receipt unparsable ({exc})"
+    else:
+        error = "no receipt.json in the transaction directory"
+    targets.append({
+        "kind": "am2_native_env_replay",
+        "target_id": f"ota-native:{name}",
+        "state": "verified_previous" if valid else "unknown",
+        "reason": error,
+        "provenance": f"update package sha256 {package}" if package else None,
+        "env_value_target": str(previous) if previous in (1, 2) else None,
+        "target_slot_mtd": {1: "/dev/mtd7", 2: "/dev/mtd8"}.get(previous),
+    })
+
+topology = topology_by_board.get(board, "unknown")
+found_selectors = [(k, env[k]) for k in SELECTOR_KEYS if env.get(k) in FLIP]
+values = {v for _, v in found_selectors}
+if len(values) > 1:
+    # Conflicting selectors are a conflict, never a guess.
+    selector = None
+    selector_conflict = True
+elif found_selectors:
+    k, v = found_selectors[0]
+    selector = (k, v, FLIP[v])
+    selector_conflict = False
+else:
+    selector = None
+    selector_conflict = False
+slots_present = any('"firmware1"' in l for l in mtd) and any('"firmware2"' in l for l in mtd)
+
+if topology == "redundant_slots":
+    if selector:
+        key, current, flipped = selector
+        targets.append({
+            "kind": "zynq_slot_flip",
+            "target_id": f"slot:{flipped}",
+            "destination_config": "pending",
+            "state": "eligible" if slots_present else "unknown",
+            "reason": None if slots_present else
+                "selector is set but the firmware1/firmware2 slot census is absent; "
+                "the previous slot cannot be verified",
+            "provenance": f"boot selector {key}={current}",
+            "env_key": key,
+            "env_value_current": current,
+            "env_value_target": flipped,
+            "target_slot_mtd": {"1": "/dev/mtd7", "2": "/dev/mtd8",
+                                "a": "/dev/mtd7", "b": "/dev/mtd8"}.get(flipped),
+        })
+    else:
+        reason = ("selector keys disagree: " + ", ".join(f"{k}={v}" for k, v in found_selectors)
+                  if selector_conflict
+                  else "no slot selector key is set in the boot environment")
+        targets.append({
+            "kind": "zynq_slot_flip", "target_id": "slot:unknown", "state": "unknown",
+            "reason": reason,
+        })
+else:
+    # Every non-redundant class gets its honest one-line entry.
+    reason = CLASS_SEMANTICS.get(topology, CLASS_SEMANTICS["unknown"])
+    kind = {"external_media_only": "media_swap_back",
+            "single_slot": "single_slot_no_ab"}.get(topology, "unknown_class")
+    targets.append({
+        "kind": kind, "target_id": topology, "state": "not_eligible", "reason": reason,
+    })
+
+print(json.dumps({
+    "board_target": board,
+    "storage_topology": topology,
+    "class_semantics": CLASS_SEMANTICS.get(topology, CLASS_SEMANTICS["unknown"]),
+    "update_job_states": sorted(set(jobs)),
+    "targets": targets,
+}, indent=2))
+PYEOF
+}
+
+# Render the EXECUTE plan JSON for the device-side executor.
+# $1 kind  $2 target_id  $3 targets-JSON. Echoes the plan file content.
+render_plan_json() {
+    local kind="${1:?}" target_id="${2:?}" targets_json="${3:?}"
+    python3 - "$kind" "$target_id" "$targets_json" "${4:-}" "${5:-}" <<'PYEOF'
+import json, sys, uuid
+kind, target_id, doc = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+match = [t for t in doc["targets"] if t["kind"] == kind and t.get("target_id") == target_id]
+if not match:
+    sys.stderr.write(f"no target matches kind={kind} id={target_id}\n")
+    sys.exit(20)
+target = match[0]
+if target["state"] == "not_eligible":
+    sys.stderr.write(f"not eligible: {target.get('reason')}\n")
+    sys.exit(21)
+plan = {
+    "schema": 1,
+    "plan_id": str(uuid.uuid4()),
+    "kind": kind,
+    "board_target": doc.get("board_target", "unknown"),
+    "target_id": target_id,
+    **({"accept_incompatible_rollback_config": sys.argv[4], "confirm_string_typed": sys.argv[5]} if sys.argv[4] else {}),
+    "env_key": target.get("env_key"),
+    "env_value_current": target.get("env_value_current"),
+    "env_value_target": target.get("env_value_target"),
+    "target_slot_mtd": target.get("target_slot_mtd"),
+    **({"destination_config": "pending"} if kind == "zynq_slot_flip" else {}),
+    "expected_kernel_sha256": None,
+}
+print(json.dumps(plan, indent=2))
+PYEOF
+}
+
+# -----------------------------------------------------------------------------
+# Subcommands
+# -----------------------------------------------------------------------------
+
+cmd_list_classes() {
+    [ -r "$INSTALL_MATRIX" ] || die "install matrix not readable: $INSTALL_MATRIX (set DCENT_ROLLBACK_INSTALL_MATRIX=<path>)" 2
+    python3 - "$INSTALL_MATRIX" <<'PYEOF'
+import sys
+seen = {}
+with open(sys.argv[1]) as f:
+    header = f.readline().rstrip("\n").split("\t")
+    col = header.index("storage_topology")
+    board_col = header.index("board_target")
+    for line in f:
+        row = line.rstrip("\n").split("\t")
+        if len(row) > col:
+            seen.setdefault(row[col], []).append(row[board_col])
+semantics = {
+    "redundant_slots": "A/B UBI slots, with a selector change after slot verification",
+    "external_media_only": "Not eligible for a slot flip. Restore the previous media or preserved boot environment.",
+    "single_slot": "Not eligible for a slot flip. Use restore-to-stock.",
+    "unknown": "evidence-only or unknown topology; NOT eligible",
+}
+print(f"{'storage class':<22} {'boards':>6}  rollback semantics")
+for topology in sorted(seen):
+    print(f"{topology:<22} {len(seen[topology]):>6}  {semantics.get(topology, semantics['unknown'])}")
+PYEOF
+}
+
+parse_ssh_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --ssh-user) SSH_USER=${2:?}; shift 2 ;;
+            --ssh-port) SSH_PORT=${2:?}; shift 2 ;;
+            --identity) SSH_IDENTITY=${2:?}; shift 2 ;;
+            --ssh-password) SSH_PASSWORD=${2:?}; shift 2 ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+# Sourceable core: defining the functions above is side-effect-free; the
+# CLI dispatch only runs when the file is EXECUTED (tests source this
+# file, the dcent-flash law).
+dcent_rollback_main() {
+    local MODE= IP= KIND= TARGET_ID= ASSUME_YES=0 CONSENT= TYPED=
+    while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --list-classes) MODE=list-classes; shift ;;
+        --targets) MODE=targets; IP=${2:?ip required}; shift 2 ;;
+        --plan) MODE=plan; IP=${2:?ip required}; shift 2 ;;
+        --execute) MODE=execute; IP=${2:?ip required}; shift 2 ;;
+        --kind) KIND=${2:?kind required}; shift 2 ;;
+        --target-id) TARGET_ID=${2:?id required}; shift 2 ;;
+        --accept-incompatible-rollback-config) CONSENT=${2:?review token required}; shift 2 ;;
+        --confirm-string) TYPED=${2:?typed rollback confirmation required}; shift 2 ;;
+        --yes) ASSUME_YES=1; shift ;;
+        -h|--help) sed -n '/^# dcent-rollback/,/^# Fund/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --ssh-user|--ssh-port|--identity|--ssh-password)
+            # ssh options may appear after the mode/ip pair
+            if [ -n "${MODE:-}" ] && [ -n "${IP:-}" ]; then
+                parse_ssh_args "$@" || usage_error
+                break
+            fi
+            usage_error ;;
+        *) usage_error ;;
+    esac
+done
+
+    case "${MODE:-}" in
+        list-classes) cmd_list_classes; exit 0 ;;
+        "") usage_error ;;
+    esac
+
+    if [ -n "$CONSENT" ]; then
+        [[ "$MODE" = execute && "$KIND" = zynq_slot_flip && "$CONSENT" =~ ^[a-f0-9]{64}$ && "$TYPED" = "ROLL BACK FIRMWARE" ]] ||
+            die "use the reviewed --target-id, --confirm-string 'ROLL BACK FIRMWARE' and the token shown by --plan" 3
+    fi
+    # Argument validation + the confirmation gate fire BEFORE any device
+    # contact: a malformed or unconfirmed request must not even probe.
+    if [ "$MODE" = plan ] || [ "$MODE" = execute ]; then
+        [ -n "$KIND" ] || usage_error
+    fi
+    if [ "$MODE" = execute ]; then
+        [ -n "$TARGET_ID" ] || usage_error
+        [ "$ASSUME_YES" = 1 ] || die "confirmation required: pass --yes to execute the rollback" 3
+        # am2 native replay: the executor takes the TRANSACTION DIRECTORY
+        # NAME positionally (its own deploy-locked interface: "dcent-am2-
+        # ota-rollback [--stop-miner] TRANSACTION_DIRECTORY_NAME"). Extract
+        # the name from the target id and validate it against the
+        # executor's own character class here, BEFORE the probe — a
+        # malformed name must never reach a device or the remote command
+        # string (injection guard).
+        TXN_NAME=
+        if [ "$KIND" = am2_native_env_replay ]; then
+            TXN_NAME="${TARGET_ID#ota-native:}"
+            case "$TXN_NAME" in
+                ''|.|..|*[!A-Za-z0-9._-]*)
+                    die "invalid transaction name in target id: $TARGET_ID" 2 ;;
+            esac
+        fi
+    fi
+
+    # All device modes need the probe first (read-only).
+    if ! PROBE=$(probe_device "$IP" 2>/dev/null); then
+        die "SSH probe failed for $IP (transport or auth)" 10
+    fi
+    TARGETS_JSON=$(printf '%s\n' "$PROBE" | render_targets) || die "probe state unreadable" 11
+
+    case "$MODE" in
+        targets)
+        printf '%s\n' "$TARGETS_JSON"
+        ;;
+    plan)
+        [ -n "$KIND" ] || usage_error
+        PLAN_JSON=$(TARGET_ID="${TARGET_ID:-}" python3 - "$KIND" "${TARGET_ID:-}" "$TARGETS_JSON" <<'PYEOF'
+import json, sys
+kind, target_id, doc = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+matches = [t for t in doc["targets"] if t["kind"] == kind and (not target_id or t.get("target_id") == target_id)]
+if not matches:
+    sys.stderr.write(f"no target of kind {kind}\n"); sys.exit(20)
+for target in matches:
+    if target["state"] == "not_eligible":
+        sys.stderr.write(f"not eligible: {target.get('reason')}\n"); sys.exit(21)
+print(json.dumps({"schema": 1, "kind": kind, "board_target": doc.get("board_target"),
+                  "storage_topology": doc.get("storage_topology"),
+                  "class_semantics": doc.get("class_semantics"),
+                  "target": target, "executor": {
+                      "zynq_slot_flip": "/usr/sbin/dcent-rollback-slot-flip",
+                      "am2_native_env_replay": "/usr/sbin/dcent-am2-ota-rollback",
+                  }.get(kind, "(none admitted)"),
+                  "verification": {
+                      "zynq_slot_flip": [
+                          "target slot kernel uImage header+data CRC verified on its UBI volume",
+                          "target slot rootfs magic+superblock geometry verified",
+                          "check the destination config against the identified rootfs schema before the selector write",
+                          "environment re-observed unchanged immediately before commit arming"],
+                      "am2_native_env_replay": [
+                          "persisted receipt validated (schema+slot+package digest)",
+                          "complete previous environment replayed through fw_setenv only",
+                          "post-flip readback classified committed/unchanged/indeterminate"],
+                  }.get(kind, []),
+                  "never_destructive": True, "reboot_after_commit": True}, indent=2))
+PYEOF
+        ) || exit $?
+        if [ "$KIND" = zynq_slot_flip ]; then
+            local selected review request id remote
+            selected=$(python3 -c 'import sys,json; print(json.load(sys.stdin)["target"]["target_id"])' <<< "$PLAN_JSON")
+            request=$(render_plan_json "$KIND" "$selected" "$TARGETS_JSON") || exit $?
+            id=$(python3 -c 'import sys,json; print(json.load(sys.stdin)["plan_id"])' <<< "$request")
+            remote="/tmp/dcent-rollback-inspect-$id.json"
+            if ! review=$(ssh_cmd "$IP" "umask 077; set -C; cat > $remote || exit 1; /usr/sbin/dcent-rollback-slot-flip --inspect --plan $remote; rc=\$?; rm -f $remote; exit \$rc" <<< "$request"); then
+                review='{"status":"unknown","reason":"destination_inspection_unavailable"}'
+            fi
+            PLAN_JSON=$(python3 -c 'import sys,json; p=json.loads(sys.argv[1]); p["destination_review"]=json.loads(sys.argv[2]); print(json.dumps(p,indent=2))' "$PLAN_JSON" "$review") || exit 11
+        fi
+            printf '%s\n' "$PLAN_JSON"
+            ;;
+        execute)
+        [ -n "$KIND" ] && [ -n "$TARGET_ID" ] || usage_error
+        case "$KIND" in
+            zynq_slot_flip) EXECUTOR=/usr/sbin/dcent-rollback-slot-flip ;;
+            am2_native_env_replay) EXECUTOR=/usr/sbin/dcent-am2-ota-rollback ;;
+            *) die "no executor is admitted for kind $KIND" 21 ;;
+        esac
+        # Build the plan FRESH from the just-probed state (stale plans refuse).
+        PLAN_JSON=$(render_plan_json "$KIND" "$TARGET_ID" "$TARGETS_JSON" "$CONSENT" "$TYPED") || exit $?
+        PLAN_ID=$(printf '%s\n' "$PLAN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["plan_id"])')
+        REMOTE_PLAN="/tmp/dcent-rollback-plan-$PLAN_ID.json"
+        # Stage the plan and run the executor ON THE DEVICE. The executor
+        # re-validates everything against actual state (env, /proc/mtd,
+        # UBI volumes) before flipping anything.
+        if ! printf '%s\n' "$PLAN_JSON" | ssh_cmd "$IP" "umask 077; set -C; cat > $REMOTE_PLAN"; then
+            die "could not stage the plan on $IP" 10
+        fi
+        if [ -n "$TXN_NAME" ]; then
+            EXEC_LINE="$EXECUTOR '$TXN_NAME'"
+        else
+            EXEC_LINE="$EXECUTOR --plan $REMOTE_PLAN"
+        fi
+        EXEC_RC=0
+        EXEC_OUTPUT=$(ssh_cmd "$IP" "if [ -x $EXECUTOR ]; then $EXEC_LINE; rc=\$?; rm -f $REMOTE_PLAN; exit \$rc; else echo 'executor absent: $EXECUTOR' >&2; exit 24; fi" 2>&1) || EXEC_RC=$?
+        if [ "$EXEC_RC" = 0 ]; then
+            echo "$EXEC_OUTPUT"
+            echo
+            echo "Rollback committed. Reboot the device to start the previous image:"
+            echo "  ssh $SSH_USER@$IP reboot"
+            echo "After reboot, verify: dcent-rollback --targets $IP (selector shows the previous slot)"
+        else
+            echo "$EXEC_OUTPUT" >&2
+            case "$EXEC_RC" in
+                20) die "plan rejected: device state drifted (env or slots changed since the probe)" 22 ;;
+                21) die "executor REFUSED: the previous image could not be verified intact" 23 ;;
+                24) die "executor unavailable" 24 ;;
+                *) die "executor refused (exit $EXEC_RC); the boot selection is unchanged" 23 ;;
+            esac
+        fi
+        ;;
+        *) usage_error ;;
+    esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    dcent_rollback_main "$@"
+fi

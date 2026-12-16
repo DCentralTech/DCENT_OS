@@ -10,35 +10,81 @@
 //!   4. Serve — concurrent heartbeat (60 s) + telemetry (10 s heating / 60 s
 //!      idle). On a USABLE external temperature AND the bridge reporting
 //!      `accessories.temperature_feedback.enabled == true` AND `cfg.feed_thermal`,
-//!      write `(temp_c*10) as u32` (clamped to [0,80] *10) into the EXISTING
-//!      `room_temp_c10` atomic via the [`RoomTempSink`] port. On staleness /
-//!      loss, STOP writing (the heater falls back to internal sensors).
+//!      publish an ambient observation via [`RoomTempSink`]. Withdraw it on
+//!      staleness, feedback disablement or pairing loss.
 //!
 //! The crate stays no-HAL / no-`dcentrald-api`: the daemon supplies the
-//! `room_temp_c10` write path through the tiny [`RoomTempSink`] trait + a
+//! ambient write path through the tiny [`RoomTempSink`] trait + a
 //! [`BridgeRuntime`] context for the identity / mode / secret it needs.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{BridgeClient, HeartbeatOutcome};
 use crate::config::BridgeConfig;
 use crate::crypto::UnitSecret;
 use crate::error::BridgeError;
-use crate::protocol::HeartbeatRequest;
+use crate::protocol::{BridgeTelemetry, HeartbeatRequest};
 
 /// The bridge subnet gateway IP that identifies a candidate bridge (spec §1.2).
 pub const BRIDGE_GATEWAY_IP: &str = "10.77.0.1";
 
-/// Port through which the bridge task writes the external temperature into the
-/// daemon's shared state. Implemented by the daemon for `AppState` (writes the
-/// existing `room_temp_c10` atomic) so this leaf crate need not depend on
-/// `dcentrald-api`.
+/// A bridge reading with a conservative local acquisition time.
+#[derive(Clone, Copy, Debug)]
+pub struct BridgeRoomTemperature {
+    pub temp_c: f32,
+    pub observed_at: Instant,
+    pub valid_for: Duration,
+}
+
+/// Port for publishing or withdrawing bridge-owned ambient observations.
 pub trait RoomTempSink: Send + Sync {
-    /// Store room temperature as Celsius*10 (the existing atomic encoding).
-    fn set_room_temp_c10(&self, value: u32);
+    fn update_bridge_room_temp(&self, sample: Option<(f32, Duration)>);
+
+    fn update_bridge_room_observation(&self, sample: Option<BridgeRoomTemperature>) {
+        self.update_bridge_room_temp(sample.and_then(|sample| {
+            let age = Instant::now().checked_duration_since(sample.observed_at)?;
+            let remaining = sample.valid_for.checked_sub(age)?;
+            (!remaining.is_zero()).then_some((sample.temp_c, remaining))
+        }));
+    }
+}
+
+fn room_observation(
+    telemetry: &BridgeTelemetry,
+    device_id: &str,
+    usable_temp_c: Option<f32>,
+    requested_at: Instant,
+    valid_for: Duration,
+) -> Option<BridgeRoomTemperature> {
+    if !telemetry.ok
+        || !telemetry.pairing.paired
+        || !telemetry.accessories.temperature_feedback.enabled
+        || device_id.is_empty()
+    {
+        return None;
+    }
+    let reported_device = telemetry.pairing.device_id.as_deref()?;
+    // The current bridge emits the first eight SHA-256 hex digits here.
+    // Older firmware reports the complete ID.
+    if reported_device != device_id
+        && format!("{:x}", Sha256::digest(device_id.as_bytes())).get(..8) != Some(reported_device)
+    {
+        return None;
+    }
+    let temp_c = usable_temp_c.filter(|c| (0.0..=80.0).contains(c))?;
+    // The reported age applies at receipt or earlier. Start from request time
+    // to charge the entire request duration against the remaining lifetime.
+    let age = Duration::from_millis(telemetry.temperature.last_sample_age_ms);
+    let observed_at = requested_at.checked_sub(age)?;
+    (observed_at.elapsed() < valid_for).then_some(BridgeRoomTemperature {
+        temp_c,
+        observed_at,
+        valid_for,
+    })
 }
 
 /// Runtime context the daemon supplies: stable identity + a live snapshot of
@@ -271,6 +317,7 @@ pub async fn bridge_client_task(
             &shutdown,
         )
         .await;
+        sink.update_bridge_room_temp(None);
         if shutdown.is_cancelled() {
             return;
         }
@@ -305,19 +352,6 @@ async fn discover(client: &BridgeClient, shutdown: &CancellationToken) -> bool {
         t = client.probe_telemetry_fallback() => t,
     };
     matches!(tel, Ok(Some(_)))
-}
-
-/// Sanitize an external bridge temperature (°C) into the daemon's
-/// `room_temp_c10` atomic (°C × 10, as `u32`). This is the ONE place an external
-/// sensor value crosses into the heater thermal-control input, so the clamp is a
-/// load-bearing input sanitizer — a garbage reading must never drive fan/throttle
-/// decisions. Bounds [0, 80]°C → [0, 800]. NaN maps to 0 (`f32::clamp` returns
-/// NaN for NaN, and `NaN as u32` saturates to 0 in Rust), i.e. a NaN reading
-/// reads as "0°C" — never a panic or an unbounded value. (gap-swarm no-HAL hunt
-/// #7: extracted from serve_loop so the clamp is host-testable.)
-pub(crate) fn clamp_room_temp_c10(c: f32) -> u32 {
-    let clamped = c.clamp(0.0, 80.0);
-    (clamped * 10.0) as u32
 }
 
 /// The concurrent heartbeat + telemetry serving loop. Returns `true` if the
@@ -385,24 +419,23 @@ async fn serve_loop(
                 // Skip the immediate tick the new interval fires at t=0.
                 tel.tick().await;
 
+                let requested_at = Instant::now();
                 match client.poll_telemetry().await {
                     Ok(t) => {
-                        let feedback_enabled = t.accessories.temperature_feedback.enabled;
-                        let temp = client.record_and_extract_temp(&t);
-                        if cfg.feed_thermal && feedback_enabled {
-                            if let Some(c) = temp {
-                                let c10 = clamp_room_temp_c10(c);
-                                sink.set_room_temp_c10(c10);
-                                tracing::trace!(temp_c10 = c10, "fed bridge external temp into room_temp_c10");
-                            }
-                            // On unusable/stale temp we simply STOP writing;
-                            // the existing atomic decays naturally and the
-                            // heater PID falls back to internal sensors.
-                        }
+                        let usable = client.record_and_extract_temp(&t).filter(|_| cfg.feed_thermal);
+                        let valid_for = Duration::from_secs(want.saturating_mul(2).min(300));
+                        sink.update_bridge_room_observation(room_observation(
+                            &t,
+                            &runtime.device_id,
+                            usable,
+                            requested_at,
+                            valid_for,
+                        ));
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "telemetry poll error; external sensor unavailable");
                         client.reset_staleness();
+                        sink.update_bridge_room_temp(None);
                     }
                 }
             }
@@ -432,20 +465,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clamp_room_temp_c10_bounds_and_quantization() {
-        // Normal reading → °C × 10.
-        assert_eq!(clamp_room_temp_c10(23.4), 234);
-        // Sub-zero (cold-room/outdoor sensor) floors at 0°C — documents the floor.
-        assert_eq!(clamp_room_temp_c10(-5.0), 0);
-        // Above 80°C ceilings at 80°C (= 800) — never feeds an unbounded value
-        // into the heater PID.
-        assert_eq!(clamp_room_temp_c10(120.0), 800);
-        assert_eq!(clamp_room_temp_c10(80.0), 800);
-        // NaN reads as 0°C (no panic, no garbage) — pins the f32::clamp(NaN)=NaN
-        // + `NaN as u32`=0 saturation contract.
-        assert_eq!(clamp_room_temp_c10(f32::NAN), 0);
-    }
+
 
     #[test]
     fn parse_gateway_basic() {
@@ -479,5 +499,57 @@ mod tests {
         // Override replaces the default match entirely.
         assert!(is_bridge_gateway("10.99.0.1", Some("10.99.0.1")));
         assert!(!is_bridge_gateway("10.77.0.1", Some("10.99.0.1")));
+    }
+
+    #[test]
+    fn room_observation_charges_sample_and_request_age() {
+        let telemetry: BridgeTelemetry = serde_json::from_str(r#"{
+            "ok":true,"pairing":{"paired":true,"device_id":"6b700ed9"},
+            "accessories":{"temperature_feedback":{"enabled":true}},
+            "temperature":{"present":true,"status":"ok","external_temperature_c":22.5,"last_sample_age_ms":4000}
+        }"#).unwrap();
+        let requested_at = Instant::now() - Duration::from_secs(2);
+        let usable = crate::usable_temperature(&telemetry);
+        let observe = |t: &BridgeTelemetry, miner: &str, ttl| {
+            room_observation(t, miner, usable, requested_at, ttl)
+        };
+        let observed = observe(&telemetry, "test-miner", Duration::from_secs(20)).unwrap();
+        assert_eq!(observed.temp_c, 22.5);
+        assert_eq!(observed.observed_at, requested_at - Duration::from_secs(4));
+        assert!(observe(&telemetry, "test-miner", Duration::from_secs(6)).is_none());
+        assert!(observe(&telemetry, "other-miner", Duration::from_secs(20)).is_none());
+
+        // Compare the old tenths-of-a-degree representation with what the
+        // room controller may actually consume. A saturated value cannot
+        // stand in for a missing or out-of-range observation.
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Option<(f32, Duration)>>);
+        impl RoomTempSink for Sink {
+            fn update_bridge_room_temp(&self, sample: Option<(f32, Duration)>) {
+                *self.0.lock().unwrap() = sample;
+            }
+        }
+        let sink = Sink::default();
+        for (temp_c, legacy_c10, admitted) in [
+            (23.4_f32, 234, true), (0.0, 0, true), (80.0, 800, true),
+            (-5.0, 0, false), (120.0, 800, false), (f32::NAN, 0, false),
+            (f32::INFINITY, 800, false), (f32::NEG_INFINITY, 0, false),
+        ] {
+            let sample = room_observation(
+                &telemetry, "test-miner", Some(temp_c), requested_at, Duration::from_secs(20),
+            );
+            assert_eq!((temp_c.clamp(0.0, 80.0) * 10.0) as u32, legacy_c10);
+            sink.update_bridge_room_observation(Some(observed));
+            sink.update_bridge_room_observation(sample);
+            let received = *sink.0.lock().unwrap();
+            assert_eq!(received.map(|(c, _)| c), admitted.then_some(temp_c));
+            assert_eq!(received.map(|(c, _)| (c * 10.0) as u32), admitted.then_some(legacy_c10));
+        }
+
+        let mut legacy = telemetry;
+        legacy.pairing.device_id = Some("test-miner".to_string());
+        assert!(observe(&legacy, "test-miner", Duration::from_secs(20)).is_some());
+        legacy.pairing.paired = false;
+        assert!(observe(&legacy, "test-miner", Duration::from_secs(20)).is_none());
     }
 }

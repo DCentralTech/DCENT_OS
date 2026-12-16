@@ -179,6 +179,15 @@ const MISC_CTRL_PER_CHIP: u32 = 0xF000_C100;
 ///
 /// This is the COMPILED DEFAULT and stays 1 Mbaud — see `FAST_UART_VALUE_3M`
 /// + `resolve_fast_uart_value()` for the default-OFF 3 Mbaud capability.
+///
+/// S1 (competitor-diff 2026-11-01, follow-up 4): full reg-0x28 bitfield
+/// decode + the per-lane ownership note live on
+/// `drivers/bm1366.rs`'s `init_values::FAST_UART_1MBPS` (BT8D = bits 15..8,
+/// baud = 25 MHz / ((BT8D + 1) × 8) per the Bitmain `baud2bt8d` decompile
+/// and ESP-Miner's own comment; `0x1130_0200` → BT8D 2 → 1,041,667 bps).
+/// The S21 PRODUCTION serial engine pins `0x0000_3001` @ `B3000000`
+/// (`serial_mining.rs::BM1368_FAST_UART`) — a different lane-owned pairing;
+/// never cross-copy constants between lanes.
 const FAST_UART_CONFIG: u32 = 0x1130_0200;
 
 /// PERF (W8 BM1368 FastUART target): env-override name for the BM1368 FastUART
@@ -423,6 +432,40 @@ impl Bm1368Driver {
             }
         }
     }
+
+    /// Encode register `0xA4` for a pool's live BIP-320 version mask.
+    #[inline]
+    pub const fn version_mask_reg_for_job(job_version_mask: u32) -> u32 {
+        dcentrald_common::version_rolling_reg_value(
+            job_version_mask & crate::drivers::bm139x::BIP320_VERSION_MASK,
+        )
+    }
+
+    /// Broadcast a dynamic `0xA4` rewrite when the pool's BIP-320 version mask
+    /// changes or disables mid-session.
+    pub fn rewrite_version_mask_if_changed(
+        tracker: &mut crate::drivers::bm139x::VersionMaskTracker,
+        chain: &mut FpgaChain,
+        job_version_mask: u32,
+    ) -> Option<u32> {
+        tracker.apply_to_chain(chain, job_version_mask)
+    }
+
+    /// Dynamic `HashCountingNumber` (`0x10`) for BM1368 (preserving S21 stock
+    /// `0x15A4` at nominal 108 chips / 490 MHz, dynamically scaling for
+    /// degraded chains or non-nominal PLL targets).
+    #[inline]
+    pub const fn dynamic_hash_counting_number(chip_count: u8, target_pll_mhz: u16) -> u32 {
+        crate::drivers::bm139x::resolve_dynamic_hash_counting(
+            chip_count,
+            1276,
+            25,
+            target_pll_mhz,
+            CHIPS_PER_CHAIN_S21,
+            490,
+            HASH_COUNTING_VAL,
+        )
+    }
 }
 
 impl ChipDriver for Bm1368Driver {
@@ -606,14 +649,23 @@ impl ChipDriver for Bm1368Driver {
             chip_count,
         );
 
-        // Step 5: Set difficulty mask (broadcast).
-        let mask = self.ticket_mask(DEFAULT_ASIC_DIFFICULTY);
+        // Step 5: Set difficulty mask (broadcast) — engine default difficulty
+        // (MinerProfile SSOT; DEFAULT_ASIC_DIFFICULTY == profile value 128),
+        // resolvable by the adaptive share-difficulty policy (M-01; default
+        // OFF = difficulty 128 byte-identical to the pre-policy constant).
+        let ticket_difficulty = dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+            &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+            MinerProfile::for_chip(CHIP_ID)
+                .map(|profile| profile.hardware_difficulty)
+                .unwrap_or(DEFAULT_ASIC_DIFFICULTY),
+        );
+        let mask = self.ticket_mask(ticket_difficulty);
         Self::write_reg_broadcast(chain, regs::TICKET_MASK, mask);
         tracing::info!(
             chain_id = chain.chain_id,
             mask = format_args!("0x{:08X}", mask),
-            "TicketMask set to difficulty {} (mask=0x{:08X})",
-            DEFAULT_ASIC_DIFFICULTY,
+            "TicketMask set to difficulty {} (mask=0x{:08X}, adaptive-policy resolved)",
+            ticket_difficulty,
             mask,
         );
 
@@ -940,6 +992,13 @@ impl ChipDriver for Bm1368Driver {
         )
     }
 
+    fn write_runtime_ticket_mask(&self, chain: &mut FpgaChain, mask: u32) -> Result<()> {
+        // M-01 adaptive policy hook: same broadcast write class init_chain's
+        // Step 5 uses (CMD FIFO).
+        Self::write_reg_broadcast(chain, regs::TICKET_MASK, mask);
+        Ok(())
+    }
+
     fn pll_params(&self, freq_mhz: u16) -> PllConfig {
         // BM1368 PLL: register 0x08
         // Formula: freq = 25 MHz * fb_div / (ref_div * postdiv1 * postdiv2)
@@ -1026,7 +1085,7 @@ mod tests {
     fn bm1368_matches_esp_miner_clean_room_reference() {
         // RE 2026-06-02 clean-room cross-check (no live hardware / no Ghidra): pin DCENT's BM1368
         // (S21) init values to ESP-Miner's open-source BM1368 driver
-        //. Confirms the S21 chip driver
+        // (). Confirms the S21 chip driver
         // (already live-accepted-share-proven on .135) also matches the independent open reference,
         // and that the S21 primer (0xFF0FC100) is distinct from the BM1370/S21Pro primer (0xF000C100).
         // ESP-Miner writes: 0xA8->00 07 00 00 | 0x18->FF 0F C1 00 | 0x54->00 00 00 03 |
@@ -1290,5 +1349,18 @@ mod tests {
         assert_eq!(FAST_UART_VALUE_3M & 0xFFFF_0000, 0x1130_0000);
         assert_eq!(FAST_UART_CONFIG & 0x0000_FFFF, 0x0000_0200);
         assert_eq!(FAST_UART_VALUE_3M & 0x0000_FFFF, 0x0000_0000);
+    }
+
+    #[test]
+    fn dynamic_version_mask_and_hash_counting_preserve_stock_and_scale_degraded() {
+        assert_eq!(Bm1368Driver::version_mask_reg_for_job(0x1FFF_E000), 0x9000_FFFF);
+        assert_eq!(Bm1368Driver::version_mask_reg_for_job(0x000F_E000), 0x9000_007F);
+        assert_eq!(Bm1368Driver::version_mask_reg_for_job(0), 0x9000_0000);
+        assert_eq!(
+            Bm1368Driver::dynamic_hash_counting_number(CHIPS_PER_CHAIN_S21, 490),
+            HASH_COUNTING_VAL
+        );
+        let degraded = Bm1368Driver::dynamic_hash_counting_number(54, 490);
+        assert!(degraded >= 1 && degraded < Bm1368Driver::dynamic_hash_counting_number(108, 600));
     }
 }

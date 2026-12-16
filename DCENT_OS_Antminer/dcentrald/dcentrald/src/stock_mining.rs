@@ -773,9 +773,24 @@ impl StockMiner {
             );
             None
         } else {
-            fpga.set_ticket_mask(0xFF);
-            info!("Ticket mask set to 0xFF (hardware difficulty 256)");
-            Some(HW_DIFFICULTY)
+            // FIX-M01: engine default difficulty 256, adaptive-policy-resolvable
+            // (default OFF = 0xFF byte-identical). The mask word is the raw
+            // asic_diff (difficulty - 1) on the stock FPGA nonce filter, and
+            // the returned bookkeeping difficulty resolves through the same
+            // policy so nonce-derived hashrate math stays equal to the wire
+            // filter.
+            let stock_ticket_difficulty =
+                dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+                    &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+                    u32::try_from(HW_DIFFICULTY).unwrap_or(256),
+                );
+            let stock_ticket_mask = stock_ticket_difficulty.saturating_sub(1);
+            fpga.set_ticket_mask(stock_ticket_mask);
+            info!(
+                mask = format_args!("0x{:02X}", stock_ticket_mask),
+                "Ticket mask set (hardware difficulty {})", stock_ticket_difficulty
+            );
+            Some(u64::from(stock_ticket_difficulty))
         };
 
         // Flush nonce FIFO (safe in both modes — just clears stale nonces)
@@ -1390,6 +1405,7 @@ impl StockMiner {
                             work_id,
                             StockWorkEntry {
                                 work_generation: stratum_work.work_generation,
+                                pool_target_difficulty: stratum_work.pool_target_difficulty,
                                 job_id: stratum_work.job_id.clone(),
                                 extranonce2: stratum_work.extranonce2.clone(),
                                 ntime: stratum_work.ntime,
@@ -1521,6 +1537,7 @@ impl StockMiner {
                         shares_submitted += 1;
                         let share = dcentrald_stratum::types::ValidShare {
                             work_generation: entry.work_generation,
+                            pool_target_difficulty: entry.pool_target_difficulty,
                             worker_name: self.config.pool.worker.clone(),
                             job_id: entry.job_id.clone(),
                             extranonce2: entry.extranonce2.clone(),
@@ -1691,6 +1708,9 @@ impl StockMiner {
 #[derive(Clone)]
 struct StockWorkEntry {
     work_generation: dcentrald_stratum::WorkGeneration,
+    /// Raw pool target for this exact job, independent of achieved difficulty
+    /// and effective hash-target clamping.
+    pool_target_difficulty: f64,
     job_id: String,
     extranonce2: String,
     ntime: u32,

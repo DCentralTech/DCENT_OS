@@ -93,9 +93,32 @@ pub struct ChainMetric {
     /// Chip-rail voltage in millivolts.
     pub voltage_mv: u32,
     /// Board / chip temperature in °C.
+    ///
+    ///  H5 (nulls-never-zeros, scrape-side): `0.0` with no
+    /// [`Self::temp_source`] means "no temperature at all" (board
+    /// unpowered / sensors silent + no die proxy — the same law
+    /// `ChainState::temp_c` documents). The encoder then OMITS that
+    /// chain's `dcentrald_temp_c` sample instead of exporting a
+    /// fabricated 0 °C reading.
     pub temp_c: f32,
+    /// Provenance of `temp_c` (BUG-11 vocabulary): `board_sensor` or
+    /// `soc_die_fallback`. `None`/absent = no temperature at all (or a
+    /// legacy snapshot predating the tag).
+    #[serde(default)]
+    pub temp_source: Option<String>,
     /// Per-board hashrate in GH/s.
+    ///
+    ///  H5: carries the same D-1 projected value the live
+    /// `/api/status` surface serves (a `derived_topline_split` estimate
+    /// when no chain has per-chain data yet), with the provenance in
+    /// [`Self::hashrate_source`] so a scrape never shows a bare
+    /// per-chain 0 under a live topline.
     pub hashrate_ghs: f64,
+    /// Provenance of `hashrate_ghs` (D-1 vocabulary): `per_chain`,
+    /// `derived_topline_split`, or `idle`. `None`/absent = a legacy raw
+    /// `ChainState::hashrate_ghs` value (treated as `per_chain`).
+    #[serde(default)]
+    pub hashrate_source: Option<String>,
     /// Cumulative CRC / hardware errors observed on this board.
     pub errors: u64,
 }
@@ -109,6 +132,32 @@ pub struct FanMetric {
     pub rpm: u32,
     /// PWM duty cycle percent (0..=100).
     pub pwm_percent: u8,
+}
+
+/// One PSU temperature sensor sample (wave 9 P5).
+///
+/// Honesty contract (absent-never-zero, same law as the per-chain
+/// `dcentrald_temp_c` family): a sample exists ONLY when a platform's PSU
+/// driver genuinely decoded a temperature from a PSU reply. Platforms whose
+/// PSU protocol exposes no temperature (see the driver-level evidence in
+/// `dcentrald-hal`: the APW121215a fw71 framed opcode set has no temperature
+/// read; the APW12 SMBus telemetry block layout has no documented
+/// temperature field; the register-mapped APW12+ model with TEMP1..3 is
+/// quarantined with no admitted platform) contribute NO samples, and the
+/// `dcentrald_psu_temp_c` family is omitted from the exposition entirely —
+/// never a fabricated 0 °C.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PsuTempMetric {
+    /// Sensor label within the PSU (e.g. `1`, `2`, `3` for multi-sensor
+    /// units). Free-form so future single-sensor platforms can use a
+    /// meaningful name; it is a Prometheus label value, not an enum.
+    pub sensor: String,
+    /// Reported temperature in °C.
+    pub temp_c: f64,
+    /// Provenance of the reading — which driver/wire path decoded it (the
+    /// same vocabulary style as `ChainMetric::temp_source`). Kept as a label
+    /// so a scrape can distinguish register reads from derived estimates.
+    pub source: String,
 }
 
 /// Evidence from one logical serial endpoint.
@@ -218,6 +267,12 @@ pub struct PrometheusSnapshot {
     pub chains_scope: Option<String>,
     /// Per-fan samples.
     pub fans: Vec<FanMetric>,
+    /// PSU temperature samples (wave 9 P5). Empty on every platform until a
+    /// PSU driver path that genuinely decodes a PSU temperature exists; the
+    /// encoder then omits the `dcentrald_psu_temp_c` family entirely (see
+    /// [`PsuTempMetric`] for the honesty contract).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub psu_temps: Vec<PsuTempMetric>,
 
     // ---- autotuner (W9/W15 silicon telemetry — fleet/Grafana parity) ---
     /// Whether the autotuner is enabled.
@@ -274,13 +329,85 @@ pub struct PrometheusSnapshot {
     #[serde(default)]
     pub donation_active: bool,
 
+    /// Donation-observability lane (wave 11): cumulative donation metrics
+    /// projected from `pool.donation_metrics`. `None` until the first
+    /// `DonationMetricsUpdated` event — the whole `dcentrald_donation_*`
+    /// detail family set is then OMITTED (never a fabricated 0), same rule
+    /// as the `dcentrald_sv2_*` families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donation_metrics: Option<DonationMetricsMetric>,
+
+    /// Chain-observability lane (wave 12): cumulative §9.6 chain-tag
+    /// ledger projected from `MinerState::chain_tag_ledger`. `None` until
+    /// the first mining-loop publish — the whole `dcentrald_chain_tag_*`
+    /// family set is then OMITTED (never a fabricated 0), same rule as
+    /// the donation/SV2 detail families. The mismatch counter is
+    /// HW-error-class ACCOUNTING, never a share gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_tag_ledger: Option<ChainTagLedgerMetric>,
+
+    // ---- SV2 (wave6d F8 — C5-F2 G6 closure) ----------------------------
+    /// SV2 session state: `Some("up")` while a live Noise session snapshot
+    /// exists, `Some("auto_fallback")` while Auto mode is temporarily on its
+    /// V1 backup. `None` = no SV2 evidence at all (V1-only daemon or no
+    /// session/fallback event observed) and the whole `dcentrald_sv2_*`
+    /// family set is OMITTED — never a fabricated "down" that cannot be
+    /// distinguished from "SV2 not configured".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_session_state: Option<String>,
+    /// SV2 mining channel id (assigned on OpenStandardMiningChannel /
+    /// OpenExtendedMiningChannel). Omitted while no channel is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_channel_id: Option<u32>,
+    /// Noise_NX handshake latency in ms. Omitted until a handshake completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_handshake_latency_ms: Option<u64>,
+    /// Noise TX nonce counter (per-session, u64 per spec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_noise_nonce_tx: Option<u64>,
+    /// Noise RX nonce counter (per-session, u64 per spec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_noise_nonce_rx: Option<u64>,
+    /// SV2 messages sent (since daemon start, live session counters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_messages_sent_total: Option<u64>,
+    /// SV2 messages received (since daemon start, live session counters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_messages_received_total: Option<u64>,
+    /// Encrypted bytes sent on the SV2 session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_bytes_encrypted_total: Option<u64>,
+    /// Encrypted bytes received on the SV2 session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_bytes_decrypted_total: Option<u64>,
+    /// Accepted shares while an SV2 session is the ACTIVE protocol (mirrors
+    /// the global `shares_accepted` counter under the active SV2 session,
+    /// same convention as `dcentrald_pool_shares_accepted_total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_shares_accepted_total: Option<u64>,
+    /// Rejected shares while an SV2 session is the ACTIVE protocol (mirrors
+    /// the global `shares_rejected` counter, same caveat as above).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_shares_rejected_total: Option<u64>,
+    /// Auto-mode V1-fallback backoff: seconds before the preferred SV2
+    /// endpoint is retried (F5-pinned policy: 1800 s base escalating ×2 per
+    /// consecutive fallback, 4 h cap, + 0..=180 s deterministic URL-derived
+    /// jitter — the value already includes the jitter). Only present while
+    /// the fallback is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_auto_retry_after_seconds: Option<u64>,
+    /// Age in seconds of the latest SV2 JD custom-job bridge event
+    /// (declared/accepted/rejected) — the jd-token-age equivalent derived
+    /// from F5's surfaced `sv2_custom_job.updated_at_s`. Only present while
+    /// a custom job has been observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_custom_job_age_seconds: Option<u64>,
+
     // ---- optional integrations (P2-6 §4.C) -----------------------------
     /// MQTT publisher integration state for the `dcentrald_integration_up`
-    /// family: `Some(true)` = enabled with a broker target (the publisher
-    /// task is active), `Some(false)` = a `[mqtt]` block exists but is
-    /// disabled / has no broker, `None` = not configured (the `kind="mqtt"`
-    /// sample is omitted). Reflects CONFIGURED + ENABLED intent — NOT a
-    /// verified live broker TCP/connack handshake.
+    /// family. `Some(true)` means the publisher has a live broker session.
+    /// `Some(false)` means MQTT is configured and the session is down.
+    /// `None` omits the sample when MQTT is unconfigured.
     #[serde(default)]
     pub mqtt_integration_up: Option<bool>,
     /// Webhook dispatcher integration state for `dcentrald_integration_up`,
@@ -311,6 +438,99 @@ fn family(buf: &mut String, name: &str, help: &str, kind: &str) {
     buf.push(' ');
     buf.push_str(kind);
     buf.push('\n');
+}
+
+/// Donation-observability lane (wave 11): Prometheus projection of the
+/// client-owned donation metrics snapshot. Pure numeric/enum telemetry —
+/// carries no pool URLs and no worker names, so nothing here needs masking.
+/// Counters are cumulative since the current stratum client instance
+/// started (a daemon restart, or the rare Auto-mode SV2↔V1 fallback
+/// handoff, starts a fresh instance — Prometheus sees this as a counter
+/// reset, which `rate()`/`increase()` handle by convention).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DonationMetricsMetric {
+    /// Donation enabled in config.
+    pub enabled: bool,
+    /// Configured donation percentage.
+    pub percent: f64,
+    /// Current phase: `user` | `donation` | `disabled` (empty = unknown).
+    pub phase: String,
+    /// Donation windows entered.
+    pub windows: u64,
+    /// Cumulative seconds credited to donation.
+    pub donated_time_s: u64,
+    /// Shares submitted to a donation route.
+    pub shares_submitted: u64,
+    /// Donation shares accepted.
+    pub shares_accepted: u64,
+    /// Donation shares rejected.
+    pub shares_rejected: u64,
+    /// User→Donation transitions.
+    pub user_to_donation_switches: u64,
+    /// Donation→User transitions.
+    pub donation_to_user_switches: u64,
+    /// Total phase transitions.
+    pub transitions_total: u64,
+    /// Primary→fallback route switches.
+    pub fallback_switches: u64,
+    /// Currently on the fallback route.
+    pub on_fallback: bool,
+}
+
+/// Chain-observability lane (wave 12): Prometheus projection of one
+/// producer path's §9.6 chain-tag derivation counters (the per-path view
+/// of `dcentrald-common`'s `ChainTagRetagCounters`). Pure numeric
+/// telemetry — counts LEDGER DECISIONS (how work bodies were tagged,
+/// degraded, or refused), never share acceptance.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChainTagPathMetric {
+    /// Producer path label: `native_multi_uart` | `am2_dual_chain`
+    /// (pinned by `ChainTagProducerPath::label`).
+    pub path: String,
+    /// Tagged work bodies/frames dispatched (all slots, incl. slot 0).
+    pub tagged: u64,
+    /// Tagged decisions split by dispatching chain slot
+    /// (`runtime_chain[4]` order; becomes the `slot` label).
+    pub tagged_by_slot: [u64; 4],
+    /// Subset of `tagged` where slot 0's tag is the all-zero fill
+    /// (byte-identical to the proven historical broadcast).
+    pub slot0_degenerate: u64,
+    /// Bodies left untouched (control/register/foreign-producer forms).
+    pub not_taggable: u64,
+    /// Fail-closed refusals (impossible chain slot on a taggable body).
+    pub refused: u64,
+}
+
+/// Chain-observability lane (wave 12): Prometheus projection of the
+/// cumulative §9.6 chain-tag ledger (producer derivation counters +
+/// consumer cross-check verdicts). Counters are cumulative since the
+/// mining runtime started; a daemon restart resets them (Prometheus sees
+/// the usual counter reset).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChainTagLedgerMetric {
+    /// Per-producer-path derivation counters.
+    pub paths: Vec<ChainTagPathMetric>,
+    /// Tagged decisions per chip family: (label, count) in
+    /// `SerialChainGeneration::ALL` order.
+    pub retag_by_generation: Vec<ChainTagGenerationMetric>,
+    /// Returned-nonce tags cross-checked against the dispatching slot.
+    pub checks: u64,
+    /// Tags that named the dispatching chain.
+    pub matched: u64,
+    /// Tags that named a possible but WRONG chain — HW-error-class
+    /// accounting observable, NEVER a share gate.
+    pub mismatched: u64,
+    /// Tags naming impossible chains (nibble 4..15; stock error bin).
+    pub out_of_range: u64,
+}
+
+/// One chip-family tagged-decision count (label + value).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChainTagGenerationMetric {
+    /// Family label: `BM1362` | `BM1366` | `BM1368` | `BM1370`.
+    pub generation: String,
+    /// Tagged work bodies/frames dispatched for this family.
+    pub tagged: u64,
 }
 
 impl PrometheusSnapshot {
@@ -612,17 +832,77 @@ impl PrometheusSnapshot {
         }
 
         // ---- per-board temp / hashrate / chips / freq / volt / errors --
-        family(
-            &mut b,
-            "dcentrald_temp_c",
-            "Board/chip temperature per chain in Celsius",
-            "gauge",
-        );
-        for c in &self.chains {
-            b.push_str(&format!(
-                "dcentrald_temp_c{{chain=\"{}\"}} {:.1}\n",
-                c.id, c.temp_c
-            ));
+        //  H5 (nulls-never-zeros): a chain with no temperature at
+        // all (0.0 + no temp_source) gets NO `dcentrald_temp_c` sample —
+        // an absent series, never a fabricated 0 °C reading. The family
+        // header is only emitted when at least one chain has temperature
+        // data, so the absence is visible in the exposition itself.
+        if self.chains.iter().any(|c| c.temp_c > 0.0 || c.temp_source.is_some()) {
+            family(
+                &mut b,
+                "dcentrald_temp_c",
+                "Board/chip temperature per chain in Celsius (omitted for chains with no temperature data)",
+                "gauge",
+            );
+            for c in &self.chains {
+                if c.temp_c > 0.0 || c.temp_source.is_some() {
+                    b.push_str(&format!(
+                        "dcentrald_temp_c{{chain=\"{}\"}} {:.1}\n",
+                        c.id, c.temp_c
+                    ));
+                }
+            }
+        }
+
+        // ---- PSU temperature (wave 9 P5 — absent-never-zero) ------------
+        // Emitted ONLY when at least one genuine PSU sensor sample exists.
+        // A platform whose PSU protocol exposes no readable temperature
+        // omits the family entirely — an absent series, never a fabricated
+        // 0 °C (the same law the per-chain temp family follows).
+        if !self.psu_temps.is_empty() {
+            family(
+                &mut b,
+                "dcentrald_psu_temp_c",
+                "PSU temperature per sensor in Celsius (family omitted when no PSU temperature is readable on this platform)",
+                "gauge",
+            );
+            for psu in &self.psu_temps {
+                b.push_str(&format!(
+                    "dcentrald_psu_temp_c{{sensor=\"{}\",source=\"{}\"}} {:.1}\n",
+                    escape_label_value(&psu.sensor),
+                    escape_label_value(&psu.source),
+                    psu.temp_c
+                ));
+            }
+        }
+
+        //  H5: hashrate provenance for the per-chain family, as an
+        // info-style family (the existing `dcentrald_chain_hashrate_ghs`
+        // series shape is unchanged so existing scrape configs / Grafana
+        // boards keep working — the same additive pattern as
+        // `dcentrald_chains_scope_info`). `derived_topline_split` marks an
+        // estimate split of the live topline (D-1), not a measured
+        // per-board value.
+        if self
+            .chains
+            .iter()
+            .any(|c| c.hashrate_source.as_deref().is_some_and(|s| !s.is_empty()))
+        {
+            family(
+                &mut b,
+                "dcentrald_chain_hashrate_source_info",
+                "Provenance of dcentrald_chain_hashrate_ghs per chain (always 1): per_chain=measured, derived_topline_split=estimated topline split, idle=no data",
+                "gauge",
+            );
+            for c in &self.chains {
+                if let Some(source) = c.hashrate_source.as_deref().filter(|s| !s.is_empty()) {
+                    b.push_str(&format!(
+                        "dcentrald_chain_hashrate_source_info{{chain=\"{}\",source=\"{}\"}} 1\n",
+                        c.id,
+                        escape_label_value(source)
+                    ));
+                }
+            }
         }
 
         family(
@@ -869,19 +1149,456 @@ impl PrometheusSnapshot {
             if self.donation_active { 1 } else { 0 }
         ));
 
+        // ---- donation observability (wave 11 lane) -----------------------
+        // Emitted ONLY once a real DonationMetricsUpdated event has been
+        // observed (the sv2_* "never a fabricated 0" rule). Counters are
+        // client-instance-cumulative; see DonationMetricsMetric docs.
+        if let Some(m) = self.donation_metrics.as_ref() {
+            family(
+                &mut b,
+                "dcentrald_donation_enabled",
+                "Donation time-slicing enabled in config (1=opted in, 0=disabled)",
+                "gauge",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_enabled {}\n",
+                if m.enabled { 1 } else { 0 }
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_percent",
+                "Configured donation percentage (0.0-5.0 opt-in policy range)",
+                "gauge",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_percent {:.2}\n",
+                m.percent
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_phase_info",
+                "Current donation phase (user/donation/disabled; always 1)",
+                "gauge",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_phase_info{{phase=\"{}\"}} 1\n",
+                escape_label_value(if m.phase.is_empty() {
+                    "unknown"
+                } else {
+                    m.phase.as_str()
+                })
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_windows_total",
+                "Donation windows entered since the stratum client started",
+                "counter",
+            );
+            b.push_str(&format!("dcentrald_donation_windows_total {}\n", m.windows));
+            family(
+                &mut b,
+                "dcentrald_donation_seconds_total",
+                "Cumulative seconds credited to donation windows since the stratum client started",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_seconds_total {}\n",
+                m.donated_time_s
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_shares_submitted_total",
+                "Shares submitted to a donation route",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_shares_submitted_total {}\n",
+                m.shares_submitted
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_shares_accepted_total",
+                "Donation shares accepted by the pool",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_shares_accepted_total {}\n",
+                m.shares_accepted
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_shares_rejected_total",
+                "Donation shares rejected by the pool",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_shares_rejected_total {}\n",
+                m.shares_rejected
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_phase_transitions_total",
+                "Donation phase transitions observed (both directions plus revocation)",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_phase_transitions_total {}\n",
+                m.transitions_total
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_user_to_donation_switches_total",
+                "User-to-donation window entries",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_user_to_donation_switches_total {}\n",
+                m.user_to_donation_switches
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_donation_to_user_switches_total",
+                "Donation-to-user returns (planned, resume-after-failure, early abort)",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_donation_to_user_switches_total {}\n",
+                m.donation_to_user_switches
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_fallback_switches_total",
+                "Primary-to-Braiins-fallback donation route switches",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_fallback_switches_total {}\n",
+                m.fallback_switches
+            ));
+            family(
+                &mut b,
+                "dcentrald_donation_on_fallback",
+                "Donation route currently carried by the Braiins fallback (1=fallback)",
+                "gauge",
+            );
+            b.push_str(&format!(
+                "dcentrald_donation_on_fallback {}\n",
+                if m.on_fallback { 1 } else { 0 }
+            ));
+        }
+
+        // ---- chain-tag ledger (wave-12 chain-observability lane) --------
+        // Emitted ONLY once a mining runtime has published a §9.6 chain-tag
+        // ledger snapshot; absent means "no runtime evidence yet" (unbound
+        // Track-1 passthrough, single-UART legacy, management-only boot),
+        // never a fabricated zero. Counters are LEDGER DECISIONS (how tags
+        // were derived/degraded/refused + consumer cross-check verdicts) —
+        // never share acceptance; the mismatch counter is HW-error-class
+        // accounting, NOT a share gate.
+        if let Some(m) = self.chain_tag_ledger.as_ref() {
+            family(
+                &mut b,
+                "dcentrald_chain_tag_law_info",
+                "§9.6 chain-tag law descriptor (labels pin the share gate and mismatch policy; always 1)",
+                "gauge",
+            );
+            b.push_str(&format!(
+                "dcentrald_chain_tag_law_info{{share_gate=\"{}\",mismatch_policy=\"{}\"}} 1\n",
+                escape_label_value("full_header_validation_only"),
+                escape_label_value("hw_error_accounting_never_share_gate"),
+            ));
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_retag_bodies_total",
+                "Work bodies/frames dispatched carrying their chain's §9.6 starting-nonce tag (ledger decisions, never share verdicts)",
+                "counter",
+            );
+            for p in &m.paths {
+                b.push_str(&format!(
+                    "dcentrald_chain_tag_retag_bodies_total{{path=\"{}\"}} {}\n",
+                    escape_label_value(&p.path),
+                    p.tagged
+                ));
+            }
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_retag_slot0_degenerate_total",
+                "Tagged dispatches where slot 0's tag is the all-zero fill (byte-identical to the proven historical broadcast)",
+                "counter",
+            );
+            for p in &m.paths {
+                b.push_str(&format!(
+                    "dcentrald_chain_tag_retag_slot0_degenerate_total{{path=\"{}\"}} {}\n",
+                    escape_label_value(&p.path),
+                    p.slot0_degenerate
+                ));
+            }
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_not_taggable_bodies_total",
+                "Bodies left on the verbatim broadcast (control/register/foreign-producer forms)",
+                "counter",
+            );
+            for p in &m.paths {
+                b.push_str(&format!(
+                    "dcentrald_chain_tag_not_taggable_bodies_total{{path=\"{}\"}} {}\n",
+                    escape_label_value(&p.path),
+                    p.not_taggable
+                ));
+            }
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_refused_bodies_total",
+                "Fail-closed refusals: taggable body plus an impossible chain slot (runtime_chain[4] bound)",
+                "counter",
+            );
+            for p in &m.paths {
+                b.push_str(&format!(
+                    "dcentrald_chain_tag_refused_bodies_total{{path=\"{}\"}} {}\n",
+                    escape_label_value(&p.path),
+                    p.refused
+                ));
+            }
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_slot_bodies_total",
+                "Tagged dispatches per dispatching chain slot (per-UART / per-hashboard identity)",
+                "counter",
+            );
+            for p in &m.paths {
+                for (slot, count) in p.tagged_by_slot.iter().enumerate() {
+                    b.push_str(&format!(
+                        "dcentrald_chain_tag_slot_bodies_total{{path=\"{}\",slot=\"{}\"}} {}\n",
+                        escape_label_value(&p.path),
+                        slot,
+                        count
+                    ));
+                }
+            }
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_retag_generation_total",
+                "Tagged dispatches per chip family (BM1362/BM1366/BM1368/BM1370)",
+                "counter",
+            );
+            for g in &m.retag_by_generation {
+                b.push_str(&format!(
+                    "dcentrald_chain_tag_retag_generation_total{{generation=\"{}\"}} {}\n",
+                    escape_label_value(&g.generation),
+                    g.tagged
+                ));
+            }
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_checks_total",
+                "Returned-nonce chain tags cross-checked against the dispatching slot",
+                "counter",
+            );
+            b.push_str(&format!("dcentrald_chain_tag_checks_total {}\n", m.checks));
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_matched_total",
+                "Chain tags that named the dispatching chain (in-range stock path)",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_chain_tag_matched_total {}\n",
+                m.matched
+            ));
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_mismatched_total",
+                "Chain tags naming a possible but WRONG chain (HW-error-class accounting; NEVER a share gate)",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_chain_tag_mismatched_total {}\n",
+                m.mismatched
+            ));
+
+            family(
+                &mut b,
+                "dcentrald_chain_tag_out_of_range_total",
+                "Chain tags naming impossible chains (nibble >= 4; the stock error bin)",
+                "counter",
+            );
+            b.push_str(&format!(
+                "dcentrald_chain_tag_out_of_range_total {}\n",
+                m.out_of_range
+            ));
+        }
+
+        // ---- SV2 (wave6d F8 — G6: session/reconnect/custom-job gauges) --
+        // The family set is only emitted when there is SV2 evidence
+        // (session up, or Auto mode parked on its V1 fallback). Detail
+        // families additionally require their own Some(_) datum — the same
+        // "never a fabricated 0" rule as the 15m/24h hashrate families.
+        // Live mid-session reconnect backoff seconds and an SV2 reconnect
+        // counter have no producer in MinerState yet and are deliberately
+        // NOT approximated here (see wave6d f8-sv2-api-tail.md residuals).
+        if let Some(state) = self.sv2_session_state.as_deref() {
+            family(
+                &mut b,
+                "dcentrald_sv2_session_up",
+                "SV2 Noise session established (1=up, 0=down/auto-fallback)",
+                "gauge",
+            );
+            b.push_str(&format!(
+                "dcentrald_sv2_session_up {}\n",
+                if state == "up" { 1 } else { 0 }
+            ));
+            family(
+                &mut b,
+                "dcentrald_sv2_auto_fallback",
+                "Auto mode temporarily mining on the V1 backup instead of the preferred SV2 endpoint (1=fallback)",
+                "gauge",
+            );
+            b.push_str(&format!(
+                "dcentrald_sv2_auto_fallback {}\n",
+                if state == "auto_fallback" { 1 } else { 0 }
+            ));
+            if let Some(channel_id) = self.sv2_channel_id {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_channel_id",
+                    "SV2 mining channel id assigned by the pool",
+                    "gauge",
+                );
+                b.push_str(&format!("dcentrald_sv2_channel_id {}\n", channel_id));
+            }
+            if let Some(latency) = self.sv2_handshake_latency_ms {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_handshake_latency_ms",
+                    "Noise_NX handshake latency in ms",
+                    "gauge",
+                );
+                b.push_str(&format!("dcentrald_sv2_handshake_latency_ms {}\n", latency));
+            }
+            if let Some(nonce) = self.sv2_noise_nonce_tx {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_noise_nonce_tx",
+                    "Noise TX nonce counter for the SV2 session",
+                    "counter",
+                );
+                b.push_str(&format!("dcentrald_sv2_noise_nonce_tx {}\n", nonce));
+            }
+            if let Some(nonce) = self.sv2_noise_nonce_rx {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_noise_nonce_rx",
+                    "Noise RX nonce counter for the SV2 session",
+                    "counter",
+                );
+                b.push_str(&format!("dcentrald_sv2_noise_nonce_rx {}\n", nonce));
+            }
+            if let Some(sent) = self.sv2_messages_sent_total {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_messages_sent_total",
+                    "SV2 messages sent since daemon start",
+                    "counter",
+                );
+                b.push_str(&format!("dcentrald_sv2_messages_sent_total {}\n", sent));
+            }
+            if let Some(received) = self.sv2_messages_received_total {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_messages_received_total",
+                    "SV2 messages received since daemon start",
+                    "counter",
+                );
+                b.push_str(&format!(
+                    "dcentrald_sv2_messages_received_total {}\n",
+                    received
+                ));
+            }
+            if let Some(bytes) = self.sv2_bytes_encrypted_total {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_bytes_encrypted_total",
+                    "Encrypted bytes sent on the SV2 session",
+                    "counter",
+                );
+                b.push_str(&format!("dcentrald_sv2_bytes_encrypted_total {}\n", bytes));
+            }
+            if let Some(bytes) = self.sv2_bytes_decrypted_total {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_bytes_decrypted_total",
+                    "Encrypted bytes received on the SV2 session",
+                    "counter",
+                );
+                b.push_str(&format!("dcentrald_sv2_bytes_decrypted_total {}\n", bytes));
+            }
+            if let Some(accepted) = self.sv2_shares_accepted_total {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_shares_accepted_total",
+                    "Accepted shares since daemon start while an SV2 session is the active protocol",
+                    "counter",
+                );
+                b.push_str(&format!(
+                    "dcentrald_sv2_shares_accepted_total {}\n",
+                    accepted
+                ));
+            }
+            if let Some(rejected) = self.sv2_shares_rejected_total {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_shares_rejected_total",
+                    "Rejected shares since daemon start while an SV2 session is the active protocol",
+                    "counter",
+                );
+                b.push_str(&format!(
+                    "dcentrald_sv2_shares_rejected_total {}\n",
+                    rejected
+                ));
+            }
+            if let Some(retry_after) = self.sv2_auto_retry_after_seconds {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_auto_retry_after_seconds",
+                    "Auto-mode V1-fallback backoff: seconds before the preferred SV2 endpoint is retried (policy: 1800s base x2 per fallback, 4h cap, +0..=180s deterministic jitter)",
+                    "gauge",
+                );
+                b.push_str(&format!(
+                    "dcentrald_sv2_auto_retry_after_seconds {}\n",
+                    retry_after
+                ));
+            }
+            if let Some(age) = self.sv2_custom_job_age_seconds {
+                family(
+                    &mut b,
+                    "dcentrald_sv2_custom_job_age_seconds",
+                    "Age of the latest SV2 Job-Declaration custom-job bridge event (declared/accepted/rejected)",
+                    "gauge",
+                );
+                b.push_str(&format!(
+                    "dcentrald_sv2_custom_job_age_seconds {}\n",
+                    age
+                ));
+            }
+        }
+
         // ---- optional integrations (P2-6) -------------------------------
-        // One `dcentrald_integration_up` family, one sample per configured
-        // integration `kind`. CONTRACT: this reflects CONFIGURED + ENABLED
-        // intent (the publisher/dispatcher task is active with a target), NOT
-        // a verified live broker/endpoint handshake. A `None` (integration not
-        // present in config) omits that kind's sample rather than fabricating
-        // a 0 for an integration the operator never set up. The family header
-        // is only emitted when at least one kind is present.
+        // Emit a sample per configured integration. MQTT reflects the active
+        // broker session. Webhook reflects an enabled dispatcher with a target.
         if self.mqtt_integration_up.is_some() || self.webhook_integration_up.is_some() {
             family(
                 &mut b,
                 "dcentrald_integration_up",
-                "Optional integration enabled with a target (1=up, 0=down). Reflects configured+enabled intent, not a verified live connection.",
+                "Optional integration readiness. MQTT tracks live broker connection. Webhook tracks enabled configuration with a target.",
                 "gauge",
             );
             if let Some(up) = self.mqtt_integration_up {
@@ -1062,7 +1779,9 @@ mod tests {
                     frequency_mhz: 525,
                     voltage_mv: 13_700,
                     temp_c: 49.5,
+                    temp_source: Some("board_sensor".into()),
                     hashrate_ghs: 52_000.0,
+                    hashrate_source: Some("per_chain".into()),
                     errors: 3,
                 },
                 ChainMetric {
@@ -1071,7 +1790,9 @@ mod tests {
                     frequency_mhz: 525,
                     voltage_mv: 13_700,
                     temp_c: 50.2,
+                    temp_source: Some("board_sensor".into()),
                     hashrate_ghs: 52_250.5,
+                    hashrate_source: Some("per_chain".into()),
                     errors: 7,
                 },
             ],
@@ -1089,6 +1810,15 @@ mod tests {
                     pwm_percent: 30,
                 },
             ],
+            //  P5 fixture: one genuine register-model PSU sample. The
+            // source label mirrors the provenance vocabulary the daemon-side
+            // publisher would set; a scrape can distinguish it from any
+            // future derived-estimate source.
+            psu_temps: vec![PsuTempMetric {
+                sensor: "1".into(),
+                temp_c: 41.5,
+                source: "psu_register_model".into(),
+            }],
             autotuner_enabled: true,
             autotuner_percent_complete: Some(87.5),
             autotuner_active_chips: Some(12),
@@ -1105,6 +1835,24 @@ mod tests {
             pool_label: "stratum+tcp://pool.example.com:3333".into(),
             worker_label: "bc1qex\u{2026}rig1".into(),
             donation_active: true,
+            donation_metrics: None,
+            chain_tag_ledger: None,
+            //  F8 fixture: a live SV2 session (up) with a fresh custom
+            // job. Auto-mode fallback is NOT active (session is up), so the
+            // retry gauge is None and must be omitted from the exposition.
+            sv2_session_state: Some("up".into()),
+            sv2_channel_id: Some(7),
+            sv2_handshake_latency_ms: Some(42),
+            sv2_noise_nonce_tx: Some(101),
+            sv2_noise_nonce_rx: Some(202),
+            sv2_messages_sent_total: Some(11),
+            sv2_messages_received_total: Some(22),
+            sv2_bytes_encrypted_total: Some(3_000),
+            sv2_bytes_decrypted_total: Some(4_000),
+            sv2_shares_accepted_total: Some(40),
+            sv2_shares_rejected_total: Some(1),
+            sv2_auto_retry_after_seconds: None,
+            sv2_custom_job_age_seconds: Some(60),
             mqtt_integration_up: Some(true),
             webhook_integration_up: Some(false),
         }
@@ -1293,6 +2041,148 @@ mod tests {
         assert!(txt.contains("dcentrald_fan_pwm{fan=\"0\"} 30"));
     }
 
+    // ──  H5: nulls-never-zeros + provenance on the per-chain families ──
+
+    #[test]
+    fn chain_with_no_temperature_is_omitted_never_zero() {
+        // Silent-sensor S9-class shape: temp 0.0 with no source on chain 1
+        // — its `dcentrald_temp_c` sample must be absent, and the family
+        // stays declared because chain 0 has real data.
+        let mut s = full_snapshot();
+        s.chains[1].temp_c = 0.0;
+        s.chains[1].temp_source = None;
+        let txt = s.to_exposition();
+        let families = assert_parseable(&txt);
+        assert!(families.contains("dcentrald_temp_c"));
+        assert!(txt.contains("dcentrald_temp_c{chain=\"0\"} 49.5"));
+        assert!(
+            !txt.contains("dcentrald_temp_c{chain=\"1\"}"),
+            "a chain with no temperature data must have no sample: {txt}"
+        );
+    }
+
+    #[test]
+    fn temp_family_omitted_entirely_when_no_chain_has_temperature() {
+        let mut s = full_snapshot();
+        for c in &mut s.chains {
+            c.temp_c = 0.0;
+            c.temp_source = None;
+        }
+        let txt = s.to_exposition();
+        assert_parseable(&txt);
+        assert!(
+            !txt.contains("dcentrald_temp_c"),
+            "the temp family must vanish when no chain has data: {txt}"
+        );
+        // Sibling per-chain families stay.
+        assert!(txt.contains("dcentrald_chain_hashrate_ghs{chain=\"0\"}"));
+    }
+
+    // ── wave 9 P5: PSU temperature family (absent-never-zero) ──────────
+
+    #[test]
+    fn psu_temp_family_emitted_with_sensor_and_source_labels() {
+        let txt = full_snapshot().to_exposition();
+        let families = assert_parseable(&txt);
+        assert!(
+            families.contains("dcentrald_psu_temp_c"),
+            "missing PSU temp family: {txt}"
+        );
+        assert!(txt.contains(
+            "dcentrald_psu_temp_c{sensor=\"1\",source=\"psu_register_model\"} 41.5"
+        ));
+    }
+
+    #[test]
+    fn psu_temp_family_omitted_entirely_when_no_psu_sample_exists() {
+        // The honest production state today: no platform driver decodes a
+        // PSU temperature yet, so the family must be ABSENT from the
+        // exposition — never a fabricated 0 °C sample.
+        let mut s = full_snapshot();
+        s.psu_temps.clear();
+        let txt = s.to_exposition();
+        let families = assert_parseable(&txt);
+        assert!(!families.contains("dcentrald_psu_temp_c"));
+        assert!(
+            !txt.contains("dcentrald_psu_temp_c"),
+            "PSU temp family must vanish without genuine samples: {txt}"
+        );
+        // Default (cold daemon) snapshot: same absence.
+        let cold = PrometheusSnapshot::default().to_exposition();
+        assert_parseable(&cold);
+        assert!(!cold.contains("dcentrald_psu_temp_c"));
+    }
+
+    #[test]
+    fn psu_temp_sensor_and_source_labels_are_escaped() {
+        let mut s = full_snapshot();
+        s.psu_temps = vec![PsuTempMetric {
+            sensor: "sensor \"1\"\n".into(),
+            temp_c: 40.0,
+            source: "weird\\source".into(),
+        }];
+        let txt = s.to_exposition();
+        assert_parseable(&txt);
+        assert!(txt.contains("sensor=\"sensor \\\"1\\\"\\n\""));
+        assert!(txt.contains("source=\"weird\\\\source\""));
+    }
+
+    #[test]
+    fn legacy_snapshot_wire_defaults_psu_temps_to_empty() {
+        // Older daemon JSON (pre-P5) carries no psu_temps field: serde must
+        // decode it to an empty Vec, and the wire form of an empty list is
+        // skipped entirely (same shape discipline as serial_endpoints).
+        let snapshot = full_snapshot();
+        let mut wire = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        assert!(wire.get("psu_temps").is_some());
+        wire.as_object_mut()
+            .expect("snapshot serializes to an object")
+            .remove("psu_temps");
+        let decoded: PrometheusSnapshot =
+            serde_json::from_value(wire).expect("deserialize legacy snapshot");
+        assert!(decoded.psu_temps.is_empty());
+        assert!(!decoded.to_exposition().contains("dcentrald_psu_temp_c"));
+    }
+
+    #[test]
+    fn chain_hashrate_source_info_family_is_additive_and_tagged() {
+        let mut s = full_snapshot();
+        s.chains[0].hashrate_source = Some("derived_topline_split".into());
+        let txt = s.to_exposition();
+        let families = assert_parseable(&txt);
+        assert!(families.contains("dcentrald_chain_hashrate_source_info"));
+        assert!(txt.contains(
+            "dcentrald_chain_hashrate_source_info{chain=\"0\",source=\"derived_topline_split\"} 1"
+        ));
+        assert!(txt.contains(
+            "dcentrald_chain_hashrate_source_info{chain=\"1\",source=\"per_chain\"} 1"
+        ));
+        // The value series shape is unchanged (no extra labels).
+        assert!(txt.contains("dcentrald_chain_hashrate_ghs{chain=\"0\"} 52000.00"));
+    }
+
+    #[test]
+    fn legacy_chain_metric_without_sources_deserializes() {
+        // Serde-default keeps older snapshots (and older daemon JSON)
+        // decodable: missing temp_source/hashrate_source default to None.
+        let legacy = r#"{
+            "id": 3, "chips": 63, "frequency_mhz": 525, "voltage_mv": 1370,
+            "temp_c": 60.0, "hashrate_ghs": 400.5, "errors": 1
+        }"#;
+        let c: ChainMetric = serde_json::from_str(legacy).expect("legacy ChainMetric decodes");
+        assert_eq!(c.temp_source, None);
+        assert_eq!(c.hashrate_source, None);
+        // A positive temp with no tag renders as a real sample (legacy
+        // shape — treated as a board-sensor-class reading).
+        let s = PrometheusSnapshot {
+            chains: vec![c],
+            ..full_snapshot()
+        };
+        let txt = s.to_exposition();
+        assert!(txt.contains("dcentrald_temp_c{chain=\"3\"} 60.0"));
+        assert!(!txt.contains("dcentrald_chain_hashrate_source_info"));
+    }
+
     #[test]
     fn hw_error_rate_is_fraction_over_total_work() {
         let txt = full_snapshot().to_exposition();
@@ -1401,6 +2291,171 @@ mod tests {
         assert!(!txt.contains("dcentrald_autotuner_active_chips"));
         assert!(!txt.contains("dcentrald_chip_imbalance_worst_celsius"));
         assert!(!txt.contains("dcentrald_chip_imbalance_flagged"));
+    }
+
+    // -------------------------------------------------------------------
+    // Donation-observability lane (wave 11).
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn donation_metrics_families_emitted_when_present() {
+        // With a real DonationMetricsUpdated-backed snapshot, every
+        // dcentrald_donation_* detail family must render with its value
+        // (and the phase gauge must carry the phase label).
+        let mut s = PrometheusSnapshot::default();
+        s.donation_active = true;
+        s.donation_metrics = Some(DonationMetricsMetric {
+            enabled: true,
+            percent: 2.0,
+            phase: "user".to_string(),
+            windows: 17,
+            donated_time_s: 1224,
+            shares_submitted: 5,
+            shares_accepted: 4,
+            shares_rejected: 1,
+            user_to_donation_switches: 17,
+            donation_to_user_switches: 17,
+            transitions_total: 34,
+            fallback_switches: 2,
+            on_fallback: false,
+        });
+        let txt = s.to_exposition();
+        assert_parseable(&txt);
+        assert!(txt.contains("dcentrald_donation_active 1"));
+        assert!(txt.contains("dcentrald_donation_enabled 1"));
+        assert!(txt.contains("dcentrald_donation_percent 2.00"));
+        assert!(txt.contains("dcentrald_donation_phase_info{phase=\"user\"} 1"));
+        assert!(txt.contains("dcentrald_donation_windows_total 17"));
+        assert!(txt.contains("dcentrald_donation_seconds_total 1224"));
+        assert!(txt.contains("dcentrald_donation_shares_submitted_total 5"));
+        assert!(txt.contains("dcentrald_donation_shares_accepted_total 4"));
+        assert!(txt.contains("dcentrald_donation_shares_rejected_total 1"));
+        assert!(txt.contains("dcentrald_donation_phase_transitions_total 34"));
+        assert!(txt.contains("dcentrald_donation_user_to_donation_switches_total 17"));
+        assert!(txt.contains("dcentrald_donation_donation_to_user_switches_total 17"));
+        assert!(txt.contains("dcentrald_donation_fallback_switches_total 2"));
+        assert!(txt.contains("dcentrald_donation_on_fallback 0"));
+    }
+
+    #[test]
+    fn donation_metrics_detail_omitted_before_first_event() {
+        // Honest None: no DonationMetricsUpdated observed yet — the whole
+        // detail family set is ABSENT (never a fabricated 0), while the
+        // pre-existing dcentrald_donation_active gauge still renders.
+        let txt = PrometheusSnapshot::default().to_exposition();
+        assert_parseable(&txt);
+        assert!(txt.contains("dcentrald_donation_active 0"));
+        assert!(!txt.contains("dcentrald_donation_enabled"));
+        assert!(!txt.contains("dcentrald_donation_phase_info"));
+        assert!(!txt.contains("dcentrald_donation_windows_total"));
+        assert!(!txt.contains("dcentrald_donation_seconds_total"));
+        assert!(!txt.contains("dcentrald_donation_shares_submitted_total"));
+        assert!(!txt.contains("dcentrald_donation_fallback_switches_total"));
+        assert!(!txt.contains("dcentrald_donation_on_fallback"));
+    }
+
+    #[test]
+    fn donation_metrics_empty_phase_renders_unknown_label() {
+        // A never-seeded snapshot (empty phase string) must not emit an empty
+        // Prometheus label value.
+        let mut s = PrometheusSnapshot::default();
+        s.donation_metrics = Some(DonationMetricsMetric {
+            phase: String::new(),
+            ..DonationMetricsMetric::default()
+        });
+        let txt = s.to_exposition();
+        assert_parseable(&txt);
+        assert!(txt.contains("dcentrald_donation_phase_info{phase=\"unknown\"} 1"));
+    }
+
+    // -------------------------------------------------------------------
+    // Chain-observability lane (wave 12).
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn chain_tag_families_emitted_when_present() {
+        // With a real mining-runtime-backed ledger snapshot, every
+        // dcentrald_chain_tag_* family must render with its labels and
+        // values. FAMILY-NAME PIN: these are the operator/fleet contract
+        // (docs/CHAIN_OBSERVABILITY.md); rename only in the same commit.
+        let mut s = PrometheusSnapshot::default();
+        s.chain_tag_ledger = Some(ChainTagLedgerMetric {
+            paths: vec![
+                ChainTagPathMetric {
+                    path: "native_multi_uart".to_string(),
+                    tagged: 4102,
+                    tagged_by_slot: [1368, 1367, 1367, 0],
+                    slot0_degenerate: 1368,
+                    not_taggable: 3,
+                    refused: 0,
+                },
+                ChainTagPathMetric {
+                    path: "am2_dual_chain".to_string(),
+                    tagged: 0,
+                    tagged_by_slot: [0; 4],
+                    slot0_degenerate: 0,
+                    not_taggable: 0,
+                    refused: 0,
+                },
+            ],
+            retag_by_generation: vec![
+                ChainTagGenerationMetric {
+                    generation: "BM1362".to_string(),
+                    tagged: 0,
+                },
+                ChainTagGenerationMetric {
+                    generation: "BM1366".to_string(),
+                    tagged: 4102,
+                },
+                ChainTagGenerationMetric {
+                    generation: "BM1368".to_string(),
+                    tagged: 0,
+                },
+                ChainTagGenerationMetric {
+                    generation: "BM1370".to_string(),
+                    tagged: 0,
+                },
+            ],
+            checks: 997,
+            matched: 995,
+            mismatched: 1,
+            out_of_range: 1,
+        });
+        let txt = s.to_exposition();
+        assert_parseable(&txt);
+        // Law descriptor info family (share gate + mismatch policy labels).
+        assert!(txt.contains(
+            "dcentrald_chain_tag_law_info{share_gate=\"full_header_validation_only\",mismatch_policy=\"hw_error_accounting_never_share_gate\"} 1"
+        ));
+        // Producer derivation counters, per path.
+        assert!(txt.contains("dcentrald_chain_tag_retag_bodies_total{path=\"native_multi_uart\"} 4102"));
+        assert!(txt.contains("dcentrald_chain_tag_retag_bodies_total{path=\"am2_dual_chain\"} 0"));
+        assert!(txt.contains(
+            "dcentrald_chain_tag_retag_slot0_degenerate_total{path=\"native_multi_uart\"} 1368"
+        ));
+        assert!(txt.contains("dcentrald_chain_tag_not_taggable_bodies_total{path=\"native_multi_uart\"} 3"));
+        assert!(txt.contains("dcentrald_chain_tag_refused_bodies_total{path=\"native_multi_uart\"} 0"));
+        // Per-slot identity.
+        assert!(txt.contains("dcentrald_chain_tag_slot_bodies_total{path=\"native_multi_uart\",slot=\"0\"} 1368"));
+        assert!(txt.contains("dcentrald_chain_tag_slot_bodies_total{path=\"native_multi_uart\",slot=\"1\"} 1367"));
+        assert!(txt.contains("dcentrald_chain_tag_slot_bodies_total{path=\"native_multi_uart\",slot=\"3\"} 0"));
+        // Per-chip-family retag counts.
+        assert!(txt.contains("dcentrald_chain_tag_retag_generation_total{generation=\"BM1366\"} 4102"));
+        assert!(txt.contains("dcentrald_chain_tag_retag_generation_total{generation=\"BM1362\"} 0"));
+        // Consumer cross-check verdicts (mismatch = HW-error accounting).
+        assert!(txt.contains("dcentrald_chain_tag_checks_total 997"));
+        assert!(txt.contains("dcentrald_chain_tag_matched_total 995"));
+        assert!(txt.contains("dcentrald_chain_tag_mismatched_total 1"));
+        assert!(txt.contains("dcentrald_chain_tag_out_of_range_total 1"));
+    }
+
+    #[test]
+    fn chain_tag_families_omitted_before_first_publish() {
+        // Honest None: no mining-loop publish yet — the whole family set is
+        // ABSENT (never a fabricated 0).
+        let txt = PrometheusSnapshot::default().to_exposition();
+        assert_parseable(&txt);
+        assert!(!txt.contains("dcentrald_chain_tag_"));
     }
 
     #[test]
@@ -1609,6 +2664,105 @@ mod tests {
     fn content_type_constant_matches_version() {
         assert!(CONTENT_TYPE.contains(EXPOSITION_VERSION));
         assert_eq!(EXPOSITION_VERSION, "0.0.4");
+    }
+
+    // ── wave6d F8 — SV2 session/reconnect/custom-job families ───────────
+
+    #[test]
+    fn sv2_families_emitted_for_live_session() {
+        let txt = full_snapshot().to_exposition();
+        let families = assert_parseable(&txt);
+        for must in [
+            "dcentrald_sv2_session_up",
+            "dcentrald_sv2_auto_fallback",
+            "dcentrald_sv2_channel_id",
+            "dcentrald_sv2_handshake_latency_ms",
+            "dcentrald_sv2_noise_nonce_tx",
+            "dcentrald_sv2_noise_nonce_rx",
+            "dcentrald_sv2_messages_sent_total",
+            "dcentrald_sv2_messages_received_total",
+            "dcentrald_sv2_bytes_encrypted_total",
+            "dcentrald_sv2_bytes_decrypted_total",
+            "dcentrald_sv2_shares_accepted_total",
+            "dcentrald_sv2_shares_rejected_total",
+            "dcentrald_sv2_custom_job_age_seconds",
+        ] {
+            assert!(families.contains(must), "missing SV2 family: {must}");
+        }
+        assert!(txt.contains("dcentrald_sv2_session_up 1"));
+        assert!(txt.contains("dcentrald_sv2_auto_fallback 0"));
+        assert!(txt.contains("dcentrald_sv2_channel_id 7"));
+        assert!(txt.contains("dcentrald_sv2_handshake_latency_ms 42"));
+        assert!(txt.contains("dcentrald_sv2_noise_nonce_tx 101"));
+        assert!(txt.contains("dcentrald_sv2_noise_nonce_rx 202"));
+        assert!(txt.contains("dcentrald_sv2_messages_sent_total 11"));
+        assert!(txt.contains("dcentrald_sv2_messages_received_total 22"));
+        assert!(txt.contains("dcentrald_sv2_shares_accepted_total 40"));
+        assert!(txt.contains("dcentrald_sv2_shares_rejected_total 1"));
+        assert!(txt.contains("dcentrald_sv2_custom_job_age_seconds 60"));
+        // Session is UP => no fallback retry gauge is fabricated.
+        assert!(!txt.contains("dcentrald_sv2_auto_retry_after_seconds"));
+    }
+
+    #[test]
+    fn sv2_families_omitted_without_sv2_evidence() {
+        // Default snapshot: no session, no fallback event. The whole
+        // dcentrald_sv2_* set must be absent (a V1-only daemon is not a
+        // fabricated "down" — MinerState cannot distinguish "SV2 configured
+        // but down" from "SV2 not configured").
+        let txt = PrometheusSnapshot::default().to_exposition();
+        assert_parseable(&txt);
+        assert!(!txt.contains("dcentrald_sv2_"));
+    }
+
+    #[test]
+    fn sv2_auto_fallback_state_emits_retry_gauge_and_omits_session_detail() {
+        let mut s = full_snapshot();
+        s.sv2_session_state = Some("auto_fallback".into());
+        s.sv2_channel_id = None;
+        s.sv2_handshake_latency_ms = None;
+        s.sv2_noise_nonce_tx = None;
+        s.sv2_noise_nonce_rx = None;
+        s.sv2_messages_sent_total = None;
+        s.sv2_messages_received_total = None;
+        s.sv2_bytes_encrypted_total = None;
+        s.sv2_bytes_decrypted_total = None;
+        s.sv2_shares_accepted_total = None;
+        s.sv2_shares_rejected_total = None;
+        s.sv2_custom_job_age_seconds = None;
+        // F5's S8 band: 1800 s base + deterministic URL-derived jitter
+        // (45 s x 5 buckets => 1980 s here).
+        s.sv2_auto_retry_after_seconds = Some(1980);
+        let txt = s.to_exposition();
+        let families = assert_parseable(&txt);
+        assert!(txt.contains("dcentrald_sv2_session_up 0"));
+        assert!(txt.contains("dcentrald_sv2_auto_fallback 1"));
+        assert!(
+            families.contains("dcentrald_sv2_auto_retry_after_seconds"),
+            "retry gauge must be present while fallback is active"
+        );
+        assert!(txt.contains("dcentrald_sv2_auto_retry_after_seconds 1980"));
+        // No live session => no fabricated session detail.
+        assert!(!families.contains("dcentrald_sv2_channel_id"));
+        assert!(!families.contains("dcentrald_sv2_shares_accepted_total"));
+        assert!(!families.contains("dcentrald_sv2_custom_job_age_seconds"));
+    }
+
+    #[test]
+    fn sv2_detail_families_omitted_when_datum_absent() {
+        // Session up but counters unknown (early handshake): only the state
+        // gauges whose data exists are emitted.
+        let mut s = full_snapshot();
+        s.sv2_channel_id = None;
+        s.sv2_messages_sent_total = None;
+        s.sv2_messages_received_total = None;
+        s.sv2_custom_job_age_seconds = None;
+        let txt = s.to_exposition();
+        let families = assert_parseable(&txt);
+        assert!(families.contains("dcentrald_sv2_session_up"));
+        assert!(!families.contains("dcentrald_sv2_channel_id"));
+        assert!(!families.contains("dcentrald_sv2_messages_sent_total"));
+        assert!(!families.contains("dcentrald_sv2_custom_job_age_seconds"));
     }
 
     #[test]

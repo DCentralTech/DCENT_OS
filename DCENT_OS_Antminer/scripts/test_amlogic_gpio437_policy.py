@@ -110,9 +110,22 @@ class PolicyTests(unittest.TestCase):
             row["board_target"]: policy.decision(row, value["sources"])
             for row in value["profiles"]
         }
-        self.assertEqual(len(counts), 11)
-        for target in ("am3-s19xp", "am3-s19jxp", "am3-s19jproa", "am3-s19jproplus", "am3-s19k", "am3-s19kpro", "am3-aml-s19kpro", "am3-s21", "am3-s21pro", "am3-s21xp", "am3-s19jpro-aml"):
+        self.assertEqual(len(counts), 12)
+        for target in ("am3-s19xp", "am3-s19jxp", "am3-s19jproa", "am3-s19jproplus", "am3-s19k", "am3-s19kpro", "am3-aml-s19kpro", "am3-s21", "am3-s21pro", "am3-s21xp", "am3-s19jpro-aml", "am3-t21"):
             self.assertEqual(counts[target], ("qualified", 2, (0, 1)))
+        # ghidra-quad 2026-10-12: T21 is now two-vendor qualified — the VNish
+        # T21 1.2.7 cgminer semantic dispatch chain (binder/wrapper/raw
+        # callback/sysfs writer, all in-binary verified) joins the Braiins
+        # r13 trace with agreeing raw0=ON/raw1=OFF.
+        t21 = next(row for row in value["profiles"] if row["board_target"] == "am3-t21")
+        self.assertEqual(t21["hashboard_names"], ["BHB68701", "BHB68703"])
+        self.assertEqual(
+            {value["sources"][item["source"]]["vendor"] for item in t21["evidence"] if item["kind"] == "complete-model-trace"},
+            {"braiins", "vnish"},
+        )
+        for name in ("BHB68701", "BHB68703"):
+            self.assertEqual(policy.decision(t21, value["sources"], name), ("qualified", 2, (0, 1)))
+        self.assertEqual(policy.decision(t21, value["sources"], "BHB68705"), ("unknown-hashboard", 0, None))
 
     def test_classic_requires_both_exact_vendor_coverages(self):
         value = policy.load_policy()

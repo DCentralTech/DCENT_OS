@@ -40,17 +40,25 @@ EXPECTED_DEFAULT_COUNTS = {
     "bm1391_stock_fw": 9,
     "bm1396": 3,
     "bm1397": 11,
-    "bm1398": 28,
+    # wave-20 nopic-capsule drift re-pin +1 (2026-10-17): measured 31 at
+    # base bca0c523d; the 2026-10-15 snapshot pinned 28.
+    "bm1398": 31,
     "bm1485": 10,
     "bm1489": 9,
     "efficiency": 11,
-    "energize_gate": 26,
+    # wave-20 nopic-capsule drift re-pin +1 (2026-10-17): measured 27.
+    "energize_gate": 27,
     "gdtuner": 13,
-    "gpio_maps": 18,
-    "hashboard_catalog": 15,
+    # wave-20 nopic-capsule drift re-pin +2 (2026-10-17): measured 20.
+    "gpio_maps": 20,
+    "hashboard_catalog": 19,
     "hashboard_topology": 18,
     "hashboards": 14,
     "hydro_fleet": 13,
+    # wave-20 nopic-capsule: noPIC SKU voltage-control variant profiles
+    # (G-016) — 5 Braiins noPIC SKUs refuse every PIC/dsPIC voltage
+    # actuation with one named error; capsule marker cross-proof.
+    "nopic_voltage_profile": 14,
     "operating_points": 17,
     "pic1704_crc": 4,
     "pic_heartbeat": 10,
@@ -58,20 +66,27 @@ EXPECTED_DEFAULT_COUNTS = {
     "power_topology": 12,
     "psus": 13,
     "registry": 38,
-    "s19k_nopic_admission": 14,
+    # wave-20 nopic-capsule drift re-pin +2 (2026-10-17): measured 16.
+    "s19k_nopic_admission": 16,
     # B5b/B6 stock transcription modules — registered retroactively by B9
     # 2026-09-02 (the merges declared them in lib.rs but this registry
     # lagged; pre-existing main drift cured).
-    "s19_family_stock": 11,
-    "s19_family_stock_topol": 9,
+    # wave-20 nopic-capsule drift re-pin +1 (2026-10-17): measured 12.
+    "s19_family_stock": 12,
+    # wave-20 nopic-capsule drift re-pin +1 (2026-10-17): measured 10.
+    "s19_family_stock_topol": 10,
     "scrypt_stock_topology": 17,
     "sensor_topology": 14,
     "staggered_powerup": 12,
     # B9 T21 stock contracts module (2026-09-02).
     "t21_stock_topol": 11,
     # B10 S21 air family stock contracts + controller adjudication (2026-09-02).
-    "s21_family_stock_topol": 12,
+    # wave-20 nopic-capsule drift re-pin +1 (2026-10-17): measured 13.
+    "s21_family_stock_topol": 13,
     "vnish_thermal": 11,
+    #  vf-actuation union re-pin (2026-10-15): envelope tables added by
+    # prod-ready/vf-actuation-20261015; 9 default module tests.
+    "vf_envelope": 9,
 }
 EXPECTED_FEATURE_ONLY = {"bm1360": 5, "bm1373": 5, "bm1491": 6}
 
@@ -127,13 +142,22 @@ class DcentraldSiliconProfilesModuleRegistryTests(unittest.TestCase):
             if row["default_enabled"]
         }
         self.assertEqual(default_observed, EXPECTED_DEFAULT_COUNTS)
-        self.assertEqual(sum(EXPECTED_DEFAULT_COUNTS.values()), 645)
+        # wave-20 nopic-capsule re-pin (2026-10-17): +14 nopic_voltage_profile
+        # module tests + 11 measured drift re-pins across seven modules that
+        # grew after the 2026-10-15 snapshot (679 = 654 + 25); the totals now
+        # match `cargo test -p dcentrald-silicon-profiles --lib` exactly
+        # (685 default incl. 6 crate-root tests; 701 with experimental_chips).
+        # 2026-11-17 identity-only v1.28.4: +2 catalog regressions;
+        # 681 module tests, 687 default including root, 703 experimental.
+        # 2026-11-18 published S21 Pro+ binding: +1 exact catalog regression;
+        # 682 module tests, 688 default including root, 704 experimental.
+        self.assertEqual(sum(EXPECTED_DEFAULT_COUNTS.values()), 683)
         self.assertEqual(
             self.registry["crate_root_test_prefixes"],
             [{"prefix": "tests", "tests": 6}],
         )
-        self.assertEqual(self.registry["default_module_tests"], 645)
-        self.assertEqual(self.registry["default_tests"], 651)
+        self.assertEqual(self.registry["default_module_tests"], 683)
+        self.assertEqual(self.registry["default_tests"], 689)
         for name, count in EXPECTED_FEATURE_ONLY.items():
             row = self.modules[name]
             self.assertFalse(row["default_enabled"])
@@ -141,9 +165,21 @@ class DcentraldSiliconProfilesModuleRegistryTests(unittest.TestCase):
             self.assertEqual(row["default_tests"], 0)
             self.assertEqual(row["feature_tests"], count)
         self.assertEqual(sum(EXPECTED_FEATURE_ONLY.values()), 16)
-        self.assertEqual(self.registry["experimental_chips_tests"], 667)
-        self.assertEqual(self.registry["declared_public_modules"], 43)
-        self.assertEqual(self.registry["default_enabled_modules"], 40)
+        self.assertEqual(self.registry["experimental_chips_tests"], 705)
+        self.assertEqual(self.registry["declared_public_modules"], 45)
+        self.assertEqual(self.registry["default_enabled_modules"], 42)
+
+    def test_catalog_source_test_count_matches_registered_scope(self) -> None:
+        # This catalog uses direct #[test] functions without per-test cfg or
+        # macro-generated cases. Bind its source count to the registry so a
+        # newly added regression cannot leave both metadata snapshots stale.
+        source = (SILICON_ROOT / "src" / "hashboard_catalog.rs").read_text(
+            encoding="utf-8"
+        )
+        names = re.findall(r"(?m)^\s*#\[test\]\s+fn\s+([A-Za-z0-9_]+)\s*\(", source)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len(names), self.modules["hashboard_catalog"]["default_tests"])
+        self.assertIn("published_s21proplus_binding_is_product_only_and_exact", names)
 
     def test_source_retains_high_risk_non_authority_boundaries(self) -> None:
         sources = {

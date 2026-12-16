@@ -207,6 +207,88 @@ pub fn ina260_oc_should_cut(strikes: u8, debounce: u8) -> bool {
     strikes >= debounce
 }
 
+// ─── NerdQX / multi-ASIC input-fuse interlocks (15A dynamic vs >=20A + AiO) ──
+
+/// Default unconfirmed barrel/input fuse rating (amperes). Dynamic limit is
+/// `15.0 * Vin` so PSU voltage droop never over-draws the 15 A fuse.
+pub const FUSE_STANDARD_AMPS: f32 = 15.0;
+
+/// Minimum confirmed fuse rating (amperes) required to unlock above-15 A power
+/// budgets. Any lower value fails closed to [`FUSE_STANDARD_AMPS`].
+pub const FUSE_CONFIRMED_HIGH_MIN_AMPS: u8 = 20;
+
+/// Default un-metered AiO water-cooling pump headroom (watts) subtracted from
+/// the fused input budget when a pump shares the board's fused supply upstream
+/// of the VRM input-power meter.
+pub const AIO_PUMP_DEFAULT_HEADROOM_W: f32 = 8.0;
+
+/// Input-fuse classification for high-power NerdQX / multi-ASIC boards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuseRating {
+    /// Standard or unconfirmed 15 A fuse: dynamic ceiling `15.0 * Vin`.
+    Standard15A,
+    /// Explicitly confirmed high-current fuse (`>= 20 A`, e.g. 20 A / 25 A).
+    /// Values `< 20` fail closed to 15 A.
+    ConfirmedHighCurrent { rated_amps: u8 },
+}
+
+/// Effective current ceiling (amperes) permitted by `fuse`.
+///
+/// Always fails closed to [`FUSE_STANDARD_AMPS`] unless `ConfirmedHighCurrent`
+/// carries at least [`FUSE_CONFIRMED_HIGH_MIN_AMPS`] (20 A).
+pub const fn fuse_effective_amps(fuse: FuseRating) -> f32 {
+    match fuse {
+        FuseRating::Standard15A => FUSE_STANDARD_AMPS,
+        FuseRating::ConfirmedHighCurrent { rated_amps } => {
+            if rated_amps >= FUSE_CONFIRMED_HIGH_MIN_AMPS {
+                rated_amps as f32
+            } else {
+                FUSE_STANDARD_AMPS
+            }
+        }
+    }
+}
+
+/// Dynamic VRM input-power budget (watts) permitted under the fuse interlock.
+///
+/// Computes `(fuse_effective_amps(fuse) * vin_v - pump_headroom_w).max(0.0)`.
+/// Fails closed to `0.0` if `vin_v` is non-finite or `<= 0.0`, or if
+/// `aio_pump_headroom_w` is non-finite. Negative headroom is clamped to `0.0`.
+pub fn fuse_power_budget_w(fuse: FuseRating, vin_v: f32, aio_pump_headroom_w: f32) -> f32 {
+    if !vin_v.is_finite() || vin_v <= 0.0 || !aio_pump_headroom_w.is_finite() {
+        return 0.0;
+    }
+    let pump_w = if aio_pump_headroom_w > 0.0 {
+        aio_pump_headroom_w
+    } else {
+        0.0
+    };
+    let gross_w = fuse_effective_amps(fuse) * vin_v;
+    let net_w = gross_w - pump_w;
+    if net_w > 0.0 {
+        net_w
+    } else {
+        0.0
+    }
+}
+
+/// Returns `true` when measured VRM input power exceeds the dynamic fuse
+/// budget (accounting for any un-metered AiO pump headroom).
+///
+/// NaN / non-finite `measured_pin_w` is treated as unavailable (`false`), while
+/// a positive finite `measured_pin_w` with invalid `vin_v` fails closed (`true`).
+pub fn fuse_interlock_exceeded(
+    fuse: FuseRating,
+    vin_v: f32,
+    measured_pin_w: f32,
+    aio_pump_headroom_w: f32,
+) -> bool {
+    if !power_field_available(measured_pin_w) || measured_pin_w <= 0.0 {
+        return false;
+    }
+    measured_pin_w > fuse_power_budget_w(fuse, vin_v, aio_pump_headroom_w)
+}
+
 // ─── HALPWR-2: per-field power telemetry fallback (independent fallibility) ───
 //
 // `PowerManager::get_telemetry` (power.rs, espidf-only) previously chained five
@@ -966,5 +1048,104 @@ mod tests {
         }
         assert_eq!(s, 255);
         assert!(ina260_oc_should_cut(s, OC_DEBOUNCE));
+    }
+
+    // ── NerdQX 15A dynamic vs confirmed >=20A fuse interlocks + AiO pump ────
+
+    #[test]
+    fn standard_15a_fuse_budget_tracks_vin_dynamically_and_reserves_aio_headroom() {
+        // 15A * 12.0V = 180W; under 11.4V droop -> 171W.
+        assert!((fuse_power_budget_w(FuseRating::Standard15A, 12.0, 0.0) - 180.0).abs() < 1e-4);
+        assert!((fuse_power_budget_w(FuseRating::Standard15A, 11.4, 0.0) - 171.0).abs() < 1e-4);
+
+        // Un-metered AiO pump headroom (8W) reduces allowable VRM input power to 172W at 12V.
+        assert!(
+            (fuse_power_budget_w(FuseRating::Standard15A, 12.0, AIO_PUMP_DEFAULT_HEADROOM_W)
+                - 172.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(!fuse_interlock_exceeded(
+            FuseRating::Standard15A,
+            12.0,
+            172.0,
+            AIO_PUMP_DEFAULT_HEADROOM_W
+        ));
+        assert!(fuse_interlock_exceeded(
+            FuseRating::Standard15A,
+            12.0,
+            172.5,
+            AIO_PUMP_DEFAULT_HEADROOM_W
+        ));
+    }
+
+    #[test]
+    fn confirmed_high_current_fuse_requires_at_least_20a_otherwise_fails_closed_to_15a() {
+        // Sub-20A fails closed to 15A.
+        assert_eq!(
+            fuse_effective_amps(FuseRating::ConfirmedHighCurrent { rated_amps: 18 }),
+            15.0
+        );
+        assert!(
+            (fuse_power_budget_w(
+                FuseRating::ConfirmedHighCurrent { rated_amps: 18 },
+                12.0,
+                0.0
+            ) - 180.0)
+                .abs()
+                < 1e-4
+        );
+
+        // Confirmed 20A unlocks 240W at 12V (232W with 8W AiO pump headroom).
+        assert_eq!(
+            fuse_effective_amps(FuseRating::ConfirmedHighCurrent { rated_amps: 20 }),
+            20.0
+        );
+        assert!(
+            (fuse_power_budget_w(
+                FuseRating::ConfirmedHighCurrent { rated_amps: 20 },
+                12.0,
+                AIO_PUMP_DEFAULT_HEADROOM_W
+            ) - 232.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(!fuse_interlock_exceeded(
+            FuseRating::ConfirmedHighCurrent { rated_amps: 20 },
+            12.0,
+            230.0,
+            AIO_PUMP_DEFAULT_HEADROOM_W
+        ));
+        assert!(fuse_interlock_exceeded(
+            FuseRating::ConfirmedHighCurrent { rated_amps: 20 },
+            12.0,
+            233.0,
+            AIO_PUMP_DEFAULT_HEADROOM_W
+        ));
+    }
+
+    #[test]
+    fn invalid_vin_or_headroom_fails_closed() {
+        assert_eq!(fuse_power_budget_w(FuseRating::Standard15A, 0.0, 0.0), 0.0);
+        assert_eq!(
+            fuse_power_budget_w(FuseRating::Standard15A, f32::NAN, 0.0),
+            0.0
+        );
+        assert_eq!(
+            fuse_power_budget_w(FuseRating::Standard15A, 12.0, f32::NAN),
+            0.0
+        );
+        assert!(fuse_interlock_exceeded(
+            FuseRating::Standard15A,
+            0.0,
+            50.0,
+            0.0
+        ));
+        assert!(!fuse_interlock_exceeded(
+            FuseRating::Standard15A,
+            12.0,
+            f32::NAN,
+            0.0
+        ));
     }
 }

@@ -28,6 +28,8 @@ export function useOverlayA11y({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const latestRef = useRef({ onClose, dismissible, closeOnInteractOutside });
+  latestRef.current = { onClose, dismissible, closeOnInteractOutside };
 
   useEffect(() => {
     if (!open) {
@@ -46,9 +48,9 @@ export function useOverlayA11y({
     }, 0);
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (dismissible && event.key === 'Escape') {
+      if (latestRef.current.dismissible && event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        latestRef.current.onClose();
         return;
       }
 
@@ -78,12 +80,12 @@ export function useOverlayA11y({
     };
 
     const handlePointerDown = (event: PointerEvent) => {
-      if (!dismissible || !closeOnInteractOutside) {
+      if (!latestRef.current.dismissible || !latestRef.current.closeOnInteractOutside) {
         return;
       }
 
       if (!containerRef.current?.contains(event.target as Node)) {
-        onClose();
+        latestRef.current.onClose();
       }
     };
 
@@ -99,7 +101,7 @@ export function useOverlayA11y({
       }
       previousFocusRef.current?.focus();
     };
-  }, [closeOnInteractOutside, dismissible, initialFocusRef, lockScroll, onClose, open]);
+  }, [initialFocusRef, lockScroll, open]);
 
   return { containerRef };
 }

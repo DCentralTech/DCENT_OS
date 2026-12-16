@@ -124,6 +124,46 @@ fn finite_temperature(reading: Option<f32>) -> Option<f32> {
     reading.filter(|temp| temp.is_finite())
 }
 
+// ─── M-11 Thermal Hygiene (plausibility window & post-reset diode settle) ────
+
+/// Lower bound of the M-11 plausible ASIC-diode temperature window (°C).
+pub const M11_PLAUSIBLE_TEMP_MIN_C: f32 = 0.0;
+
+/// Upper bound of the M-11 plausible ASIC-diode temperature window (°C).
+/// Readings strictly above 120 °C (e.g. 127 °C/255 °C stuck-high I2C glitches)
+/// or below 0 °C are discarded as implausible diode samples; repeated discards
+/// escalate into the existing fail-closed `THERMAL-BLIND` cut.
+pub const M11_PLAUSIBLE_TEMP_MAX_C: f32 = 120.0;
+
+/// Minimum settle duration (ms) after ASIC reset release before remote thermal
+/// diode readings are accepted.
+pub const M11_POST_RESET_DIODE_SETTLE_MS: u64 = 500;
+
+/// Apply the M-11 `0..=120 °C` plausibility discard window to one temperature
+/// sample. Non-finite and out-of-window values become `None`.
+pub fn m11_plausible_temp(reading: Option<f32>) -> Option<f32> {
+    finite_temperature(reading)
+        .filter(|&t| (M11_PLAUSIBLE_TEMP_MIN_C..=M11_PLAUSIBLE_TEMP_MAX_C).contains(&t))
+}
+
+/// Returns `true` once at least [`M11_POST_RESET_DIODE_SETTLE_MS`] (500 ms)
+/// have elapsed since ASIC reset release.
+pub const fn m11_diode_settled(elapsed_since_reset_ms: u64) -> bool {
+    elapsed_since_reset_ms >= M11_POST_RESET_DIODE_SETTLE_MS
+}
+
+/// Apply both M-11 post-reset diode settling (500 ms) and the `0..=120 °C`
+/// plausibility discard window.
+pub fn m11_filter_diode_reading(
+    reading: Option<f32>,
+    elapsed_since_reset_ms: u64,
+) -> Option<f32> {
+    if !m11_diode_settled(elapsed_since_reset_ms) {
+        return None;
+    }
+    m11_plausible_temp(reading)
+}
+
 /// A sweep of per-ASIC die readings from a multiplexed sensor, with the number
 /// of dies actually measured **counted** rather than inferred.
 ///
@@ -611,5 +651,29 @@ mod tests {
             CHIP_EXPECTED,
         );
         assert_eq!(muxed, unmuxed);
+    }
+
+    // ── M-11 thermal hygiene: 0–120 C plausibility & 500ms post-reset settle ─
+
+    #[test]
+    fn m11_plausible_temp_enforces_0_to_120_c_window() {
+        assert_eq!(m11_plausible_temp(Some(0.0)), Some(0.0));
+        assert_eq!(m11_plausible_temp(Some(65.5)), Some(65.5));
+        assert_eq!(m11_plausible_temp(Some(120.0)), Some(120.0));
+        assert_eq!(m11_plausible_temp(Some(-0.1)), None);
+        assert_eq!(m11_plausible_temp(Some(120.1)), None);
+        assert_eq!(m11_plausible_temp(Some(127.0)), None);
+        assert_eq!(m11_plausible_temp(Some(f32::NAN)), None);
+        assert_eq!(m11_plausible_temp(None), None);
+    }
+
+    #[test]
+    fn m11_post_reset_diode_settle_discards_before_500ms() {
+        assert!(!m11_diode_settled(0));
+        assert!(!m11_diode_settled(499));
+        assert!(m11_diode_settled(500));
+        assert_eq!(m11_filter_diode_reading(Some(55.0), 499), None);
+        assert_eq!(m11_filter_diode_reading(Some(55.0), 500), Some(55.0));
+        assert_eq!(m11_filter_diode_reading(Some(125.0), 500), None);
     }
 }

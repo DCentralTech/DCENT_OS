@@ -763,7 +763,7 @@ pub fn plan_hot_start_hybrid_wake_ops(misc_value: u32) -> Vec<TransportOp> {
 //
 // Bar: Pure owns the two inspectable AM2 MiscCtrl pre-baud register values —
 // `a lab unit`/BM1362_INIT_PLAN default `0xFF0F_C100` and bosminer cold capture
-// `0xB000_C100` (RE swarm `wf_b7891b82-31f`). Engines select via the existing
+// `0xB000_C100` (RE analysis). Engines select via the existing
 // opt-in flag only; do **not** invent a third value. Cadence remains MiscCtrl
 // triple-write SSOT (G1).
 
@@ -1002,7 +1002,7 @@ pub const MISC_CTRL_REG_BM1387: u8 = 0x1C;
 /// Load-bearing for the S9 75-s zero-nonce stall fix: after temp I2C, chip 0
 /// must leave I2C mode or the entire chain loses nonce output.
 ///
-/// Source: `feedback` / CLAUDE rust-firmware rule; `baud_switch` BM1387 anchor;
+/// Source: rust-firmware safety rule; `baud_switch` BM1387 anchor;
 /// `drivers/bm1387::disable_i2c_on_chip0` historical constant.
 pub const BM1387_MISC_CTRL_I2C_OFF_MINING: u32 = 0x4020_0180;
 

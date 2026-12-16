@@ -330,7 +330,11 @@ DCENT_TOOLBOX_INSTALL_COMMAND="dcent install <ip> -f dcentos-sysupgrade-am3-s19k
 DCENT_TOOLBOX_UPDATE_COMMAND="$DCENT_TOOLBOX_INSTALL_COMMAND"
 DCENT_TOOLBOX_REQUIRES_INACTIVE_SLOT=false
 DCENT_TOOLBOX_INSTALL_MODE=host_driven_rootfs_window_lab
-DCENT_TARGET_SIDE_SYSUPGRADE=false
+if grep -qx "usr/sbin/sysupgrade" "$ROOTFS_LIST"; then
+    DCENT_TARGET_SIDE_SYSUPGRADE=true
+else
+    DCENT_TARGET_SIDE_SYSUPGRADE=false
+fi
 DCENT_PACKAGE_INSTALLABLE=true
 # Do not allow ambient metadata from another package to add unreviewed payloads.
 DCENT_EXTRA_PAYLOAD_BLOCK=""

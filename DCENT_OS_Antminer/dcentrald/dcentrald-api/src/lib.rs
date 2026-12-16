@@ -34,6 +34,9 @@
 //! - Hacker: all standard endpoints + /api/debug/* raw access
 
 pub mod atomic_io;
+
+/// Version of the persisted daemon TOML. The shared REST snapshot has its own wire schema.
+pub const PERSISTED_CONFIG_SCHEMA: i64 = 2;
 pub mod auth;
 /// W13.D1 — live cold-boot phase tracker (host-safe API surface).
 /// Cold-boot orchestrators publish into this watch channel; the
@@ -47,6 +50,8 @@ pub mod cgminer;
 /// dashboard calls — no new control/voltage/NAND path.
 pub mod cgminer_luxos;
 pub mod cold_activation;
+pub mod mining_owner;
+pub mod parity_plus;
 /// P3-2: in-memory mirror of the persisted config table (`dcentrald.toml`) so
 /// read-only status handlers stop re-parsing the file from disk on every
 /// request. Post-write-fresh via the `atomic_io` config-write generation.
@@ -67,9 +72,11 @@ pub mod rest;
 /// hosts the silicon-profile-import endpoints under
 /// `/api/profiles/silicon/*` (see `routes/profiles.rs`).
 pub mod routes;
+pub mod b6_signed_profile;
 pub mod runtime_image;
 mod dashboard_tls;
 pub mod reset_default;
+pub mod s21_board_temps;
 mod update_job;
 mod channel_feed;
 mod channel_download;
@@ -91,7 +98,7 @@ use std::sync::{
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use dcentrald_autotuner::{
     AutotunerRuntimeStatus, EfficiencySnapshot, LivePowerEstimate, PowerAuthorityKind,
@@ -113,6 +120,39 @@ pub use dcentrald_api_types::{
 
 static DAEMON_STARTED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_HEALTH_RX: OnceLock<watch::Receiver<RuntimeHealthSnapshot>> = OnceLock::new();
+/// Configuration selected at process start. These wire values are independent of
+/// the TOML contents, file paths and parser diagnostics.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case", tag = "source", content = "reason")]
+pub enum StartupConfig {
+    Primary,
+    BakedFallback,
+    SafeDefaults(StartupConfigReason),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Error)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupConfigReason {
+    #[error("no config available")]
+    NoConfig,
+    #[error("config file unavailable")]
+    UnreadableConfig,
+    #[error("invalid config schema")]
+    InvalidSchema,
+    #[error("invalid config settings")]
+    InvalidSettings,
+    #[error("invalid saved power schedule")]
+    InvalidSchedule,
+    #[error("bare APW3 requires an explicit no-peer declaration")]
+    BareApw3RequiresNoPeer,
+}
+
+static STARTUP_CONFIG: OnceLock<StartupConfig> = OnceLock::new();
+
+pub fn record_startup_config(selection: StartupConfig) {
+    let _ = STARTUP_CONFIG.set(selection);
+}
+
 /// Wave-G G1 (E3b): live `ThermalSupervisor` snapshot, installed by the
 /// daemon thermal loop when `[thermal.supervisor].enabled = true`. Outer
 /// `None` (static unset) = the supervisor was never enabled on this daemon
@@ -155,7 +195,7 @@ pub enum ApiError {
     Io(#[from] std::io::Error),
 
     /// Mode access denied.
-    #[error("endpoint {endpoint} requires {required_mode} mode (current: {current_mode})")]
+    #[error("endpoint {endpoint} access denied (required mode ID: {required_mode}, current mode ID: {current_mode})")]
     ModeAccessDenied {
         endpoint: String,
         required_mode: String,
@@ -166,8 +206,8 @@ pub enum ApiError {
     #[error("authentication required")]
     AuthRequired,
 
-    /// Hacker mode confirmation required.
-    #[error("hacker mode write operation requires {{ \"confirm\": true }}")]
+    /// Advanced mode confirmation required.
+    #[error("Advanced mode write operation requires {{ \"confirm\": true }}")]
     ConfirmRequired,
 }
 
@@ -367,11 +407,160 @@ pub fn append_audit_record_to_path(
     trim_audit_log_to_max_bytes(path, audit_log_max_bytes())
 }
 
-/// broadcast channels for WebSocket push, and references to the
-/// configuration and subsystem handles.
+/// Cooling ownership observed by the live thermal loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalControlCooling {
+    AutomaticAir,
+    External,
+    Unavailable,
+}
+
+/// Limits applied by one iteration of the thermal control loop.
+#[derive(Debug, Clone, Copy)]
+pub struct ThermalControlSample {
+    pub observed_at: std::time::Instant,
+    pub valid_for: std::time::Duration,
+    pub cooling: ThermalControlCooling,
+    pub target_c: f32,
+    pub hot_c: f32,
+    pub dangerous_c: f32,
+    pub supervisor: Option<dcentrald_thermal::supervisor::SupervisorThresholds>,
+    pub water_inlet: Option<dcentrald_thermal::supervisor::SupervisorInletThresholds>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomTemperatureSource {
+    Manual,
+    Swarm,
+    Bridge,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoomTemperatureObservation {
+    pub temp_c: f32,
+    pub source: RoomTemperatureSource,
+    pub observed_at: std::time::Instant,
+    valid_for: std::time::Duration,
+}
+
+#[derive(Default)]
+struct RoomTemperatureReadings {
+    latest: Option<RoomTemperatureObservation>,
+    bridge: Option<RoomTemperatureObservation>,
+}
+
+/// Recent ambient observations for telemetry and paired-sensor control.
+#[derive(Default)]
+pub struct RoomTemperature(Mutex<RoomTemperatureReadings>);
+
+impl RoomTemperature {
+    pub fn update(&self, source: RoomTemperatureSource, sample: Option<(f32, std::time::Duration)>) {
+        self.update_observation(
+            source,
+            sample.map(|(temp_c, valid_for)| (temp_c, std::time::Instant::now(), valid_for)),
+        );
+    }
+
+    /// Publish a sample with its local acquisition time and complete lifetime.
+    pub fn update_observation(
+        &self,
+        source: RoomTemperatureSource,
+        sample: Option<(f32, std::time::Instant, std::time::Duration)>,
+    ) {
+        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let observation = match sample {
+            Some((temp_c, observed_at, valid_for))
+                if (0.0..=80.0).contains(&temp_c)
+                    && std::time::Instant::now()
+                        .checked_duration_since(observed_at)
+                        .is_some_and(|age| age < valid_for) =>
+            {
+                Some(RoomTemperatureObservation {
+                    temp_c,
+                    source,
+                    observed_at,
+                    valid_for,
+                })
+            }
+            _ => None,
+        };
+        if let Some(reading) = observation {
+            current.latest = Some(reading);
+        } else if current.latest.is_some_and(|reading| reading.source == source) {
+            current.latest = None;
+        }
+        if source == RoomTemperatureSource::Bridge {
+            current.bridge = observation;
+        }
+    }
+
+    pub fn current(&self) -> Option<RoomTemperatureObservation> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+            .latest
+            .filter(|reading| reading.observed_at.elapsed() < reading.valid_for)
+    }
+
+    /// Manual and Swarm reports never replace the control sensor's reading.
+    pub fn bridge(&self) -> Option<RoomTemperatureObservation> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+            .bridge
+            .filter(|reading| reading.observed_at.elapsed() < reading.valid_for)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn room_temperature_preserves_zero_and_checks_source_and_expiry() {
+    use std::time::Duration;
+
+    let ambient = RoomTemperature::default();
+    ambient.update(RoomTemperatureSource::Manual, Some((0.0, Duration::from_secs(10))));
+    ambient.update(RoomTemperatureSource::Bridge, None);
+    let current = ambient.current().unwrap();
+    assert_eq!(current.temp_c, 0.0);
+    assert_eq!(current.source, RoomTemperatureSource::Manual);
+    ambient.update(RoomTemperatureSource::Bridge, Some((17.5, Duration::ZERO)));
+    assert_eq!(ambient.current().unwrap().source, RoomTemperatureSource::Manual);
+    ambient.update(RoomTemperatureSource::Bridge, Some((17.5, Duration::from_secs(10))));
+    ambient.update(RoomTemperatureSource::Manual, Some((40.0, Duration::from_secs(10))));
+    assert_eq!(ambient.current().unwrap().source, RoomTemperatureSource::Manual);
+    assert_eq!(ambient.bridge().unwrap().temp_c, 17.5);
+    ambient.update(RoomTemperatureSource::Bridge, None);
+    assert!(ambient.bridge().is_none());
+    assert_eq!(ambient.current().unwrap().source, RoomTemperatureSource::Manual);
+}
+
+#[cfg(test)]
+#[test]
+fn room_temperature_ages_from_acquisition_and_rejects_future_and_expired_samples() {
+    use std::time::{Duration, Instant};
+
+    let ambient = RoomTemperature::default();
+    let acquired_at = Instant::now() - Duration::from_secs(9);
+    ambient.update_observation(
+        RoomTemperatureSource::Bridge,
+        Some((21.0, acquired_at, Duration::from_secs(20))),
+    );
+    assert_eq!(ambient.current().unwrap().observed_at, acquired_at);
+    ambient.update_observation(
+        RoomTemperatureSource::Bridge,
+        Some((21.0, acquired_at, Duration::from_secs(8))),
+    );
+    assert!(ambient.current().is_none());
+    ambient.update_observation(
+        RoomTemperatureSource::Bridge,
+        Some((21.0, Instant::now() + Duration::from_secs(10), Duration::from_secs(20))),
+    );
+    assert!(ambient.current().is_none());
+}
+
+/// Shared runtime state for REST and WebSocket handlers.
 pub struct AppState {
     /// Current miner state (read by API handlers via borrow()).
     pub state_rx: watch::Receiver<MinerState>,
+    /// Passive control-board temperature, separate from hashboards and coolant.
+    pub control_board_temperature_rx: Option<watch::Receiver<Option<ControlBoardTemperatureSample>>>,
     /// Current operating mode.
     pub mode_rx: watch::Receiver<OperatingMode>,
     /// Broadcast channel for WebSocket stats updates.
@@ -477,9 +666,7 @@ pub struct AppState {
     /// populate. Read by `GET /api/history/audit?limit=N`. Default
     /// capacity 256.
     pub audit_ring: Arc<Mutex<dcentrald_api_types::audit_log::AuditRing>>,
-    /// Room temperature (Celsius * 10, stored as u32) set via /api/home/room-temp.
-    /// Read by the thermal loop for PID targeting. 0 = not set.
-    pub room_temp_c10: std::sync::atomic::AtomicU32,
+    pub room_temperature: RoomTemperature,
     /// Static hardware information (populated at startup).
     pub hardware_info: Arc<Mutex<HardwareInfo>>,
     /// Optional runtime-owned PIC firmware snapshot receiver.
@@ -500,11 +687,23 @@ pub struct AppState {
     /// has no thermal loop; inner `None` = no thermal tick produced yet.
     /// Honest telemetry source for `/api/debug/pid-state` — never fabricated.
     pub pid_state_rx: Option<watch::Receiver<Option<dcentrald_thermal::controller::PidState>>>,
+    /// Readback from the active thermal owner for CGMiner fleet monitoring.
+    pub thermal_control_rx: Option<watch::Receiver<Option<ThermalControlSample>>>,
+    /// Exact S21 Amlogic connector 2 readings from the retained NoPIC poll.
+    pub s21_board_temperature_rx: Option<watch::Receiver<Option<s21_board_temps::S21BoardTemperatureSample>>>,
     /// Runtime thermal-PID tuning command channel (kp, ki, kd). None on
     /// daemon paths with no thermal loop. Safety-clamped at the handler;
     /// thermal state-machine / fan-caps / thresholds stay independent of
     /// PID gains. Mirrors the led_tx / autotuner_command_tx pattern.
     pub pid_command_tx: Option<mpsc::Sender<(f32, f32, f32)>>,
+    /// Hydro operator-reset command channel (round-5 lane L-O §4.2).
+    /// `None` on daemon paths with no thermal loop. The handler sends
+    /// ONLY after the request explicitly acknowledged physical
+    /// verification of the loop; the thermal task mints the
+    /// `OperatorResetToken` through the common operator surface and
+    /// clears BOTH hydro cutoff gates (re-armed CLOSED). The mining path
+    /// holds no capability to clear or bypass the gates.
+    pub hydro_reset_tx: Option<mpsc::Sender<HydroOperatorResetCommand>>,
     /// Solar / hybrid runtime telemetry (None when solar integration disabled).
     pub solar_rx: Option<watch::Receiver<SolarPolicyState>>,
     /// Rolling provider verification samples for commissioning and export.
@@ -1048,6 +1247,11 @@ pub struct RuntimeScrapeHealth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeHealthSnapshot {
+    /// WP-24d's current, bound activation verdict. Config and imported snapshots
+    /// cannot populate this field in production. The owner publishes it in-process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(test), serde(skip_deserializing))]
+    pub mining_admission: Option<rest::mining_capability::MiningAdmission>,
     pub mode: RuntimeHealthMode,
     pub bosminer: RuntimeBosminerHealth,
     pub scrape: RuntimeScrapeHealth,
@@ -1071,10 +1275,19 @@ impl Default for RuntimeHealthSnapshot {
     fn default() -> Self {
         Self {
             mode: RuntimeHealthMode::Native,
+            mining_admission: None,
             bosminer: RuntimeBosminerHealth::default(),
             scrape: RuntimeScrapeHealth::default(),
         }
     }
+}
+
+/// One hydro operator-reset request (round-5 lane L-O §4.2): the REST
+/// handler's forward into the thermal task. `reply` carries the human
+/// result (or the honest refusal when no hydro owner exists on the unit).
+#[derive(Debug)]
+pub struct HydroOperatorResetCommand {
+    pub reply: oneshot::Sender<std::result::Result<String, String>>,
 }
 
 pub fn install_runtime_health_rx(rx: watch::Receiver<RuntimeHealthSnapshot>) -> bool {
@@ -1172,6 +1385,171 @@ pub fn unix_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Chain-observability lane (wave 12): serializable projection of one
+/// producer path's §9.6 chain-tag derivation counters (the
+/// `chain_nonce_space` ledger's per-path view). Counts LEDGER DECISIONS —
+/// how tags were derived, degraded or refused — never share acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainTagRetagPathSnapshot {
+    /// Producer path label (`native_multi_uart` | `am2_dual_chain`; pinned
+    /// by `ChainTagProducerPath::label`).
+    pub path: String,
+    /// Tagged work bodies/frames dispatched on this path (all slots).
+    pub tagged: u64,
+    /// Tagged decisions split by dispatching chain slot
+    /// (`runtime_chain[4]` order).
+    pub tagged_by_slot: [u64; dcentrald_common::chain_nonce_space::RUNTIME_CHAIN_SLOTS],
+    /// Subset of `tagged` where slot 0's tag is the all-zero fill — the
+    /// wire form is byte-identical to the proven historical broadcast.
+    pub slot0_degenerate: u64,
+    /// Bodies left untouched (control/register/foreign-producer forms).
+    pub not_taggable: u64,
+    /// Fail-closed refusals (impossible chain slot on a taggable body).
+    pub refused: u64,
+}
+
+/// Chain-observability lane (wave 12): serializable projection of the
+/// cumulative §9.6 chain-tag ledger (producer decisions + consumer
+/// cross-checks). Mirrored into `MinerState::chain_tag_ledger` by the
+/// mining runtimes; `None` until a runtime publishes one (honest absence,
+/// never a fabricated zero — same posture as `pool.donation_metrics`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainTagLedgerSnapshot {
+    /// Per-producer-path derivation counters (one entry per counted path,
+    /// `ChainTagProducerPath::ALL` order).
+    pub paths: Vec<ChainTagRetagPathSnapshot>,
+    /// Tagged decisions per chip family (`SerialChainGeneration::ALL`
+    /// order, labeled).
+    pub retag_by_generation: Vec<ChainTagGenerationCount>,
+    /// Returned-nonce tags cross-checked against the dispatching slot.
+    pub checks: u64,
+    /// Tags that named the dispatching chain.
+    pub matched: u64,
+    /// Tags that named a possible but WRONG chain — HW-error-class
+    /// accounting observable, NEVER a share gate.
+    pub mismatched: u64,
+    /// Tags naming impossible chains (nibble 4..15; the stock error bin).
+    pub out_of_range: u64,
+}
+
+/// One chip-family entry of [`ChainTagLedgerSnapshot::retag_by_generation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainTagGenerationCount {
+    /// Family label (`BM1362` | `BM1366` | `BM1368` | `BM1370`; pinned by
+    /// `SerialChainGeneration::label`).
+    pub generation: String,
+    /// Tagged work bodies/frames dispatched for this family.
+    pub tagged: u64,
+}
+
+impl ChainTagLedgerSnapshot {
+    /// One-line operator readout (API `ledger_line` + the daemon loop
+    /// summary), e.g.
+    /// `chain-tags tagged=5(slot0=2 not_taggable=1 refused=0) checks=100 matched=99 mismatch=1 oor=0`.
+    /// Totals across producer paths; per-path detail lives in `paths`.
+    #[must_use]
+    pub fn ledger_line(&self) -> String {
+        let tagged: u64 = self.paths.iter().map(|p| p.tagged).sum();
+        let slot0: u64 = self.paths.iter().map(|p| p.slot0_degenerate).sum();
+        let not_taggable: u64 = self.paths.iter().map(|p| p.not_taggable).sum();
+        let refused: u64 = self.paths.iter().map(|p| p.refused).sum();
+        format!(
+            "chain-tags tagged={tagged}(slot0={slot0} not_taggable={not_taggable} refused={refused}) \
+             checks={} matched={} mismatch={} oor={}",
+            self.checks, self.matched, self.mismatched, self.out_of_range
+        )
+    }
+}
+
+impl From<&dcentrald_common::chain_nonce_space::ChainTagLedger> for ChainTagLedgerSnapshot {
+    fn from(ledger: &dcentrald_common::chain_nonce_space::ChainTagLedger) -> Self {
+        use dcentrald_common::chain_nonce_space::{
+            ChainTagProducerPath, ChainTagRetagCounters, SerialChainGeneration,
+        };
+        let path_snapshot = |path: ChainTagProducerPath, c: &ChainTagRetagCounters| {
+            ChainTagRetagPathSnapshot {
+                path: path.label().to_string(),
+                tagged: c.tagged(),
+                tagged_by_slot: c.tagged_by_slot(),
+                slot0_degenerate: c.slot0_degenerate(),
+                not_taggable: c.not_taggable(),
+                refused: c.refused(),
+            }
+        };
+        Self {
+            paths: ChainTagProducerPath::ALL
+                .iter()
+                .map(|path| path_snapshot(*path, &ledger.retag(*path)))
+                .collect(),
+            retag_by_generation: SerialChainGeneration::ALL
+                .iter()
+                .enumerate()
+                .map(|(idx, gen)| ChainTagGenerationCount {
+                    generation: gen.label().to_string(),
+                    tagged: ledger.retag_by_generation()[idx],
+                })
+                .collect(),
+            checks: ledger.checks(),
+            matched: ledger.matched(),
+            mismatched: ledger.mismatched(),
+            out_of_range: ledger.out_of_range(),
+        }
+    }
+}
+
+/// A passive Zynq control-board XADC reading and its monotonic acquisition time.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlBoardTemperatureSample {
+    pub temp_c: f32,
+    pub sampled_at: std::time::Instant,
+}
+
+impl ControlBoardTemperatureSample {
+    pub(crate) fn current_at(self, now: std::time::Instant) -> Option<(f32, u64)> {
+        let age = now.checked_duration_since(self.sampled_at)?;
+        (self.temp_c.is_finite() && age <= std::time::Duration::from_secs(6))
+            .then_some((self.temp_c, age.as_millis() as u64))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn control_board_temperature_preserves_zero_and_withdraws_stale_or_invalid_samples() {
+    use std::time::{Duration, Instant};
+
+    let sampled_at = Instant::now();
+    let sample = ControlBoardTemperatureSample { temp_c: 0.0, sampled_at };
+    assert_eq!(sample.current_at(sampled_at + Duration::from_secs(6)), Some((0.0, 6000)));
+    assert_eq!(sample.current_at(sampled_at + Duration::from_millis(6001)), None);
+    assert_eq!(sample.current_at(sampled_at - Duration::from_nanos(1)), None);
+    assert_eq!(ControlBoardTemperatureSample { temp_c: f32::NAN, ..sample }.current_at(sampled_at), None);
+}
+
+/// Stable machine-readable reason code published when BM1387 (Antminer S9)
+/// refuses a non-AsicBoost (`version_mask == 0`) pool job.
+pub const POOL_WORK_WARNING_BM1387_REQUIRES_VERSION_MASK: &str = "bm1387_requires_version_mask";
+
+/// Retained pool-work refusal warning surfaced on `GET /api/pools` so a
+/// polling client can observe why hashing paused even after the WebSocket event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolWorkWarning {
+    /// Stable machine-readable refusal reason (e.g. `bm1387_requires_version_mask`).
+    pub reason: String,
+    /// Human-readable description of why hashing is paused.
+    pub message: String,
+    /// Actionable recovery instruction for the operator.
+    pub recovery_action: String,
+    /// Owning Stratum session generation at refusal time.
+    #[serde(default)]
+    pub session_generation: u64,
+    /// Owning Stratum job generation at refusal time.
+    #[serde(default)]
+    pub job_generation: u64,
+    /// Refused pool job ID, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
 /// Snapshot of the current miner state.
 ///
 /// Published via watch channel by the state publisher task.
@@ -1213,6 +1591,19 @@ pub struct MinerState {
     pub firmware_version: String,
     /// Current operating mode.
     pub mode: OperatingMode,
+    /// Chain-observability lane (wave 12): cumulative §9.6 chain-tag
+    /// ledger snapshot mirrored from the mining runtime (producer
+    /// derivation counters + consumer cross-checks). `None` until a
+    /// runtime publishes one — never a fabricated zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_tag_ledger: Option<ChainTagLedgerSnapshot>,
+    /// Provenance of `chain_tag_ledger` (which runtime published it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_tag_ledger_source: Option<String>,
+    /// Retained pool-work warning (e.g. S9 BM1387 mask-0 refusal) surfaced on
+    /// `GET /api/pools` independently of pool connectivity and reject counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_work_warning: Option<PoolWorkWarning>,
 }
 
 impl MinerState {
@@ -1249,11 +1640,14 @@ impl MinerState {
                 sv2_session: None,
                 sv2_session_source: pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: pool_quality_honest_default_source(),
@@ -1275,6 +1669,9 @@ impl MinerState {
             uptime_s: 0,
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
             mode,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         }
     }
 }
@@ -1446,6 +1843,11 @@ impl ChainTempSource {
     /// sensor reading, and is typically ~20-30 °C cooler than a true board
     /// sensor at the same hashrate.
     pub const SOC_DIE_FALLBACK: &'static str = "soc_die_fallback";
+    /// `temp_c` is a real per-chip ASIC die-temperature reading from the
+    /// Synopsys PVT macro (`dcentrald-hal::bm13xx_die_temp`), published by a
+    /// gated serial-runtime poll (default OFF): the chain maximum of fresh
+    /// per-chip readings, never a fabricated or estimated value.
+    pub const ASIC_DIE_SENSOR: &'static str = "asic_die_sensor";
 }
 
 /// Fan state snapshot.
@@ -2109,6 +2511,11 @@ pub struct PoolState {
     /// SV2 Job Declaration custom-job injection state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sv2_custom_job: Option<Sv2CustomJobInfo>,
+    /// SV2 Job Declaration block-found latch (jd-blockfound lane): the most
+    /// recent proven winning custom-job solution. `None` until the first
+    /// daemon-side block-found event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_jd_block_found: Option<Sv2JdBlockFoundInfo>,
     /// Whether currently mining on the donation pool (transparent time-switching).
     #[serde(default)]
     pub donating: bool,
@@ -2131,6 +2538,18 @@ pub struct PoolState {
     /// at 0 outside the donation window — pair with `donating` to interpret.
     #[serde(default)]
     pub donation_pool_index: usize,
+    /// Donation-observability lane (wave 11): cumulative donation metrics
+    /// mirrored from the stratum client that owns the time-slicing — phase
+    /// gauge, window/transition counters with reasons, cumulative donated
+    /// time, donation share counts, fallback state, and the one-line
+    /// operator readout (`status_line()`). `None` until the first
+    /// `DonationMetricsUpdated` event (honest — no config-guessed metrics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donation_metrics: Option<dcentrald_stratum::types::DonationMetrics>,
+    /// Provenance of `donation_metrics`.
+    /// `None`/absent = legacy or unknown source. See [`PoolQualitySource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donation_metrics_source: Option<String>,
     /// Rolling accepted-share efficiency window grounded in accepted difficulty work and wall energy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_efficiency: Option<ShareEfficiencyWindow>,
@@ -2249,6 +2668,11 @@ impl PoolState {
         self.donation_pool_index = quality.donation_pool_index;
         self.donating_source = pool_quality_source_tag(quality.sources.donating);
 
+        // Donation-observability lane: verbatim snapshot mirror + provenance.
+        self.donation_metrics = quality.donation_metrics.clone();
+        self.donation_metrics_source =
+            pool_quality_source_tag(quality.sources.donation_metrics);
+
         self.auto_fallback_active = quality.auto_fallback_active;
         self.auto_retry_sv2_after_s = quality.auto_retry_sv2_after_s;
         self.auto_fallback_reason = quality.auto_fallback_reason.clone();
@@ -2363,6 +2787,59 @@ pub struct Sv2CustomJobInfo {
     pub last_error: Option<String>,
     #[serde(default)]
     pub updated_at_s: u64,
+}
+
+/// SV2 Job Declaration BLOCK FOUND (jd-blockfound lane, 2026-10-13).
+///
+/// Latched by the daemon's stratum-status handler exactly once per unique
+/// winning solution (the daemon-side block-found producer in
+/// `dcentrald-stratum::v2::jd_block_found` guarantees exactly-once per
+/// solution; a later find REPLACES the latch — full history lives in the
+/// daemon log under the `jd_block_found` tracing target). Alongside the
+/// latch, the daemon broadcasts a `mining_sync` websocket event with kind
+/// `block_found`, and the JD persistent session forwards the SV2-standard
+/// `PushSolution` (JDP 0x60) to the Job Declarator.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Sv2JdBlockFoundInfo {
+    /// Pool `SetCustomMiningJob` job id the winning share was against.
+    #[serde(default)]
+    pub job_id: u32,
+    /// TDP template id the declared job was built from.
+    #[serde(default)]
+    pub template_id: u64,
+    /// SV2 extended channel id.
+    #[serde(default)]
+    pub channel_id: u32,
+    /// Block hash hex, Bitcoin DISPLAY (big-endian) order.
+    #[serde(default)]
+    pub block_hash_hex: String,
+    /// Coinbase (generation) txid hex, display order.
+    #[serde(default)]
+    pub coinbase_txid_hex: String,
+    /// Winning header nonce.
+    #[serde(default)]
+    pub nonce: u32,
+    /// Winning header timestamp.
+    #[serde(default)]
+    pub ntime: u32,
+    /// Full rolled header version.
+    #[serde(default)]
+    pub version: u32,
+    /// Compact network difficulty the hash meets.
+    #[serde(default)]
+    pub nbits: u32,
+    /// Full coinbase extranonce (`prefix || fixed`), hex.
+    #[serde(default)]
+    pub extranonce_hex: String,
+    /// Network difficulty implied by `nbits` (pdiff convention).
+    #[serde(default)]
+    pub network_difficulty: f64,
+    /// Achieved difficulty of the winning hash (pdiff convention).
+    #[serde(default)]
+    pub achieved_difficulty: f64,
+    /// Daemon-local detection time (unix epoch, milliseconds).
+    #[serde(default)]
+    pub found_at_unix_ms: u64,
 }
 
 /// A single SV2 protocol message record for the protocol inspector.
@@ -2491,11 +2968,14 @@ pub fn build_minimal_app_state_with_hardware_mutation_gate(
             sv2_session: None,
             sv2_session_source: pool_quality_honest_default_source(),
             sv2_custom_job: None,
+            sv2_jd_block_found: None,
             donating: false,
             donating_source: pool_quality_honest_default_source(),
             donation_active_url: String::new(),
             donation_active_worker: String::new(),
             donation_pool_index: 0,
+            donation_metrics: None,
+            donation_metrics_source: None,
             share_efficiency: None,
             auto_fallback_active: false,
             auto_fallback_source: pool_quality_honest_default_source(),
@@ -2521,6 +3001,9 @@ pub fn build_minimal_app_state_with_hardware_mutation_gate(
         uptime_s: 0,
         firmware_version: inputs.firmware_version,
         mode: inputs.mode,
+        chain_tag_ledger: None,
+        chain_tag_ledger_source: None,
+        pool_work_warning: None,
     };
 
     // If a mining mode supplied a live `MinerState` publisher, serve that
@@ -2566,6 +3049,7 @@ pub fn build_minimal_app_state_with_hardware_mutation_gate(
 
     Arc::new(AppState {
         state_rx,
+        control_board_temperature_rx: None,
         mode_rx,
         stats_tx,
         mining_sync_tx,
@@ -2603,7 +3087,7 @@ pub fn build_minimal_app_state_with_hardware_mutation_gate(
         audit_ring: Arc::new(Mutex::new(
             dcentrald_api_types::audit_log::AuditRing::with_default_capacity(),
         )),
-        room_temp_c10: std::sync::atomic::AtomicU32::new(0),
+        room_temperature: RoomTemperature::default(),
         hardware_info,
         pic_firmware_snapshot_rx: None,
         // W13.D1: ships with default-Generic(Booting) phase. Cold-boot
@@ -2612,7 +3096,10 @@ pub fn build_minimal_app_state_with_hardware_mutation_gate(
         boot_phase_tracker: Arc::new(crate::boot_phase_tracker::BootPhaseTracker::new()),
         offgrid_rx: None,
         pid_state_rx: None,
+        thermal_control_rx: None,
+        s21_board_temperature_rx: None,
         pid_command_tx: None,
+        hydro_reset_tx: None,
         solar_rx: None,
         solar_history,
         config_cache: Arc::new(ConfigTableCache::new()),
@@ -3110,6 +3597,25 @@ fn admit_auth_storage_before_bind(
 pub async fn start_api_servers(
     state: Arc<AppState>,
 ) -> Result<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)> {
+    start_api_servers_with_auxiliary(state, std::future::pending()).await
+}
+
+/// Variant of [`start_api_servers`] that polls an owned auxiliary service
+/// future (notifications, live stats forwarding, opt-in gRPC) inside the
+/// retained HTTP listener task (WP-37).
+///
+/// Preserves the exact two-listener ABI, auth-storage preflight, middleware,
+/// samplers, and failure visibility: if HTTP bind/serve exits, the task exits
+/// immediately (cancelling the auxiliary future) even if `auxiliary` is still
+/// pending, and aborting the returned HTTP handle cancels the auxiliary work
+/// without leaving detached background tasks behind.
+pub async fn start_api_servers_with_auxiliary<F>(
+    state: Arc<AppState>,
+    auxiliary: F,
+) -> Result<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let cgminer_port = state.config.cgminer_port;
     let http_port = state.config.http_port;
     let http_bind = dashboard_tls::backend_bind(
@@ -3128,6 +3634,19 @@ pub async fn start_api_servers(
     // retain their warning-only recovery posture.
     admit_auth_storage_before_bind(auth::is_release_image(), auth::verify_auth_file_perms())?;
     mark_daemon_started();
+
+    //  H5 (R3 §2.2): REQUIRED 10 s per-hashboard history sampler —
+    // the chain-history rings must grow even when no operator is watching
+    // (the scrape-side self-record alone would only retain history while
+    // the dashboard is open). Read-only watch-channel sampling; a VecDeque
+    // push per chain per tick. Same task ownership as the servers below.
+    routes::chain_history::spawn_sampler(state.clone());
+
+    //  / P4 (R6 T3 telemetry): consent-gated receipt sampler
+    // (boot_witness first-healthy-tick + tier-window mining_health). A
+    // no-op while collect-consent is OFF (the default); writes LOCAL
+    // files only — zero unsolicited egress.
+    routes::telemetry_receipts::spawn_sampler(state.clone());
 
     // --- CGMiner TCP server on port 4028 ---
     let cgminer_state = state.clone();
@@ -3193,23 +3712,36 @@ pub async fn start_api_servers(
         let bind_addr = http_bind_addr(&http_bind, http_port);
         tracing::info!(bind = %http_bind, port = http_port, "HTTP API server listening");
 
-        let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(error = %e, addr = %bind_addr, "Failed to bind HTTP server");
-                return;
+        let http_serve = async move {
+            let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::error!(error = %e, addr = %bind_addr, "Failed to bind HTTP server");
+                    return;
+                }
+            };
+
+            // Use into_make_service_with_connect_info to enable ConnectInfo<SocketAddr>
+            // extraction in handlers (used by auth/setup rate limiter).
+            if let Err(e) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            {
+                tracing::error!(error = %e, "HTTP server exited with error");
             }
         };
-
-        // Use into_make_service_with_connect_info to enable ConnectInfo<SocketAddr>
-        // extraction in handlers (used by auth/setup rate limiter).
-        if let Err(e) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        {
-            tracing::error!(error = %e, "HTTP server exited with error");
+        tokio::pin!(http_serve);
+        tokio::pin!(auxiliary);
+        let mut aux_done = false;
+        loop {
+            tokio::select! {
+                _ = &mut http_serve => break,
+                _ = &mut auxiliary, if !aux_done => {
+                    aux_done = true;
+                }
+            }
         }
     });
 
@@ -3294,6 +3826,7 @@ pub fn update_led_config(
         }
     }
 
+    crate::rest::omit_false_sv2_ack(&mut table).map_err(anyhow::Error::msg)?;
     let output = toml::to_string_pretty(&table)?;
     crate::atomic_io::atomic_write(path, output)?;
     Ok(())
@@ -3397,7 +3930,7 @@ mod api_boundary_hardening_tests {
         let path = dir.join(crate::atomic_io::CONFIG_FILE_NAME);
         std::fs::write(
             &path,
-            "[pool]\nurl = \"stratum+tcp://example.invalid:3333\"\n\n[led]\nenabled = true\nheartbeat_on_ms = 100\n",
+            "[pool]\nurl = \"stratum+tcp://example.invalid:3333\"\n\n[sv2]\nexperimental_ack = false\nprefer_sv2 = true\n\n[led]\nenabled = true\nheartbeat_on_ms = 100\n",
         )
         .expect("write LED fixture");
         let generation_before = crate::atomic_io::config_write_generation();
@@ -3407,6 +3940,8 @@ mod api_boundary_hardening_tests {
 
         let persisted = std::fs::read_to_string(&path).expect("read LED config");
         let parsed: toml::Table = toml::from_str(&persisted).expect("parse LED config");
+        assert!(parsed["sv2"].get("experimental_ack").is_none());
+        assert_eq!(parsed["sv2"]["prefer_sv2"].as_bool(), Some(true));
         assert_eq!(
             parsed["pool"]["url"].as_str(),
             Some("stratum+tcp://example.invalid:3333")

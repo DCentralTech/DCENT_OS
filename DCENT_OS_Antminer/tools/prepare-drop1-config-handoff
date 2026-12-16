@@ -1,0 +1,179 @@
+#!/usr/bin/python3 -I
+"""Capture a Drop-1 source on the original unit, or admit a trusted restore."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+from pathlib import Path
+
+TARGET = "0.11.0"
+# Measured usr/local/bin/dcentrald from the published 20261002 S9 and
+# BB3 S19j Pro (same ARM ELF) and AML3 S19j Pro release roots respectively.
+DROP1_ARM = "196cd310c6daf89b23e14aa32abdb8acc616fb3c92fb30d0f624350af519a2e1"
+DROP1_AARCH64 = "95a7439bcaf91b88dd1b0f9c3555ec63ef972588f521787aa997296eee756d67"
+BUILDS = {"am1-s9": DROP1_ARM, "am3-bb-s19jpro": DROP1_ARM,
+          "am3-s19jpro-aml": DROP1_AARCH64}
+SOURCE_REVISION = "c0c78663092cb7830fc0e9248c3b452aa4d326dd"
+LOCAL_XIL = {"am2-s19jpro", "am2-s19jpro-zynq"}
+DROP1_BUILD_INFO = "eef37f8b2e7601fbd5cae9b4a77bf69f3e5edd3714b6872542ddf1c3f58dba41"
+RUN = Path("/run/dcentos-drop1")
+TRANSPORT_DIR = Path("/data/dcent")
+
+
+def read(path, limit, *, private=False):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        if private and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("receipt must be privately held by the updater")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        raw = f.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("file exceeds its size limit")
+        return raw
+
+
+def private_dir(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise ValueError("trusted receipt directory must be root-owned and private")
+
+
+def publish(path, content):
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(name, path)
+        except FileExistsError:
+            if read(path, 8192, private=True) != content:
+                raise ValueError("conflicting transaction evidence")
+        d = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+    finally:
+        os.unlink(name)
+
+
+def facts(transaction, board, mac, raw, qualification=None):
+    if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac):
+        raise ValueError("unrecognized board or device identity")
+    if int(mac[:2], 16) & 1 or int(mac.replace(":", ""), 16) == 0:
+        raise ValueError("invalid device identity")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", transaction):
+        raise ValueError("invalid upgrade transaction")
+    daemon = BUILDS.get(board)
+    if daemon is None:
+        # Only the independent updater can supply the measurement of a local
+        # XIL build. Never infer a build match from the shared ARM binary.
+        if board not in LOCAL_XIL or not isinstance(qualification, dict):
+            raise ValueError("independent predecessor build measurement required")
+        daemon = qualification.get("predecessor_daemon_sha256")
+        if not isinstance(daemon, str) or not re.fullmatch(r"[0-9a-f]{64}", daemon):
+            raise ValueError("invalid predecessor build measurement")
+        expected = {"source_revision": SOURCE_REVISION, "board": board, "device": mac,
+                    "target_release": TARGET, "transaction": transaction,
+                    "predecessor_build_info_sha256": DROP1_BUILD_INFO, "predecessor_daemon_sha256": daemon}
+        if qualification != expected:
+            raise ValueError("source build qualification differs from the transaction")
+    return {"target_release": TARGET, "source_revision": SOURCE_REVISION, "transaction": transaction, "board": board, "device": mac,
+            "predecessor_build_info_sha256": DROP1_BUILD_INFO,
+            "predecessor_daemon_sha256": daemon, "source_config_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def capture(transaction, board, mac, raw, executable, build_info, qualification=None):
+    record = facts(transaction, board, mac, raw, qualification)
+    if hashlib.sha256(build_info).hexdigest() != DROP1_BUILD_INFO:
+        raise ValueError("unrecognized predecessor release metadata")
+    if record["predecessor_daemon_sha256"] != hashlib.sha256(executable).hexdigest():
+        raise ValueError("predecessor executable does not match a measured Drop-1 build")
+    return (json.dumps(record, sort_keys=True) + "\n").encode()
+
+
+def admit(transaction, board, mac, raw, transported, trusted, qualification=None):
+    expected = facts(transaction, board, mac, raw, qualification)
+    if transported != trusted or json.loads(trusted) != expected:
+        raise ValueError("trusted source, target transaction or original config differs")
+    return expected["source_config_sha256"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=["capture", "admit", "boot"])
+    parser.add_argument("--transaction")
+    parser.add_argument("--trusted-directory", type=Path,
+                        help="root-private source receipt retained outside the imported data bank")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error("run inside the trusted upgrade or restore process")
+    if args.operation != "capture" and read(Path("/etc/dcentos-version"), 64).decode().strip() != TARGET:
+        raise ValueError("target release differs from the upgrade transaction")
+    if args.operation == "boot":
+        import tomllib
+        import subprocess
+        primary = Path("/data/dcentrald.toml")
+        if not primary.exists():
+            return
+        raw = read(primary, 1024 * 1024)
+        doc = tomllib.loads(raw.decode())
+        if doc.get("general", {}).get("schema_version", 0) >= 2:
+            return
+        psu = doc.get("power", {}).get("psu_override", {})
+        if psu.get("enabled") is not True or psu.get("psu_hardware_variant") != "bare-apw3" or "no_smbus_peer" in psu:
+            return
+        expected = hashlib.sha256(raw).hexdigest()
+        result = subprocess.run(["/usr/sbin/dcent-rollback-slot-flip", "--source-proof"],
+                                stdout=subprocess.PIPE, check=True, text=True)
+        if result.stdout.strip() != expected:
+            raise ValueError("previous bank did not attest this config")
+        private_dir(RUN)
+        publish(RUN / "verified-config.sha256", (expected + "\n").encode())
+        return
+    if not args.transaction or not args.trusted_directory:
+        parser.error("capture and admit require --transaction and --trusted-directory")
+    vault = args.trusted_directory.resolve(strict=True)
+    # /run is volatile, populated only by the updater from its independent
+    # source-side transcript. An exported /data receipt alone is never enough.
+    if vault.parent != Path("/run") or vault == RUN:
+        parser.error("the updater must supply its independent root-private /run directory")
+    private_dir(vault)
+    board = read(Path("/etc/dcentos/board_target"), 64).decode().strip()
+    mac = read(Path("/sys/class/net/eth0/address"), 64).decode().strip().lower()
+    raw = read(Path("/data/dcentrald.toml"), 1024 * 1024)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", args.transaction):
+        raise ValueError("invalid upgrade transaction")
+    qualification = None
+    if board in LOCAL_XIL:
+        qualification = json.loads(read(vault / (args.transaction + ".predecessor-build.json"), 8192, private=True))
+    facts(args.transaction, board, mac, raw, qualification)
+    receipt = vault / (args.transaction + ".drop1.json")
+    transport = TRANSPORT_DIR / ("drop1-source-" + args.transaction + ".json")
+    if args.operation == "capture":
+        record = capture(args.transaction, board, mac, raw,
+                         read(Path("/usr/local/bin/dcentrald"), 96 * 1024 * 1024),
+                         read(Path("/etc/dcentos/build-info.json"), 65536), qualification)
+        publish(receipt, record)
+        if TRANSPORT_DIR.is_symlink() or TRANSPORT_DIR.stat().st_uid != 0:
+            raise ValueError("invalid transport directory")
+        publish(transport, record)
+    else:
+        digest = admit(args.transaction, board, mac, raw, read(transport, 8192), read(receipt, 8192, private=True), qualification)
+        private_dir(RUN)
+        publish(RUN / "verified-config.sha256", (digest + "\n").encode())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise SystemExit(f"Drop-1 provenance unavailable: {error}")

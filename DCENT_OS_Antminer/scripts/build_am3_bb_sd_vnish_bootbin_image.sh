@@ -32,7 +32,7 @@
 #     both stages on this hardware.
 #
 # Why VNish's boot.bin VERBATIM (not a fork): the R11-1 clean-room decode
-#
+# (`vendor-inputs/research/vnish/2026-05-21-vnish-bb-boot-bin-deep-decode.md`)
 # proved the boot.bin is a self-decrypting 4 KiB shim cascade that self-relocates
 # into a mini-U-Boot and `bootm`-boots the already-fatloaded uImage (so the SD
 # card needs NO MLO / NO TI-U-Boot — only the verbatim boot.bin + a raw `go`
@@ -67,7 +67,7 @@ PAYLOAD_EXTRACTOR="$SCRIPT_DIR/safe_extract_am3_bb_payload.py"
 . "$SCRIPT_DIR/lib/buildroot_rootfs_arch_guard.sh"
 BUILDROOT_OUTPUT="${BUILDROOT_OUTPUT:-$PROJECT_DIR/buildroot/output/images}"
 SD_OUTPUT_DIR="$BUILDROOT_OUTPUT/sd_card_am3_bb_s19jpro"
-VNISH_HELD_ARTIFACT_DIR="$REPO_ROOT/knowledge-base/extractions/vnish-firmware-2026-05-14-batch/s19jpro-bb-v1.2.6/_partitions/p1_fat"
+VNISH_HELD_ARTIFACT_DIR="$REPO_ROOT/vendor-inputs/extractions/vnish-firmware-2026-05-14-batch/s19jpro-bb-v1.2.6/_partitions/p1_fat"
 ARTIFACT_DIR="$VNISH_HELD_ARTIFACT_DIR"
 PAYLOAD_TAR=""
 PAYLOAD_DIR=""
@@ -690,13 +690,18 @@ SECTOR_SIZE=512
 # Our payload (boot.bin + uImage + DTB + initramfs) must fit inside the 32 MiB
 # FAT16 budget. If it doesn't, bail with a clear diagnostic rather than
 # silently growing the image and breaking the byte-exact-VNish-layout contract.
+# SD-VALIDATE fix (2026-11-03): count ONLY the bytes that are actually written
+# to the FAT (boot.bin + uImage + dtb + the final update.image.gz copy). The
+# historical check ALSO added $ROOTFS_CPIO when set — but ROOTFS_CPIO is never
+# copied onto the card (it is only hashed into the manifest); when a payload
+# tar supplies BOTH uramdisk.image.gz and ramdisk.gz the same ramdisk content
+# was therefore counted twice, and every current-shape DCENT payload (~28 MiB
+# initramfs shipped as two wrapped copies) was falsely refused even though it
+# fits the 32 MiB budget with the VNish verbatim kernel.
 PAYLOAD_BYTES=0
 for f in "$BOOTBIN_PATH" "$UIMAGE_SRC" "$DTB_SRC" "$RAMDISK_UIMAGE_TMP"; do
     PAYLOAD_BYTES=$((PAYLOAD_BYTES + $(total_bytes "$f")))
 done
-if [ -n "$ROOTFS_CPIO" ]; then
-    PAYLOAD_BYTES=$((PAYLOAD_BYTES + $(total_bytes "$ROOTFS_CPIO")))
-fi
 FAT16_BUDGET_BYTES=$((VNISH_P1_SIZE_SECTORS * SECTOR_SIZE))
 # Reserve ~1 MiB for FAT16 metadata + README + manifest. VNish itself uses
 # ~16 MiB of the 32 MiB partition, so this headroom is conservative.

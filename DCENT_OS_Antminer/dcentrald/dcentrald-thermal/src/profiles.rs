@@ -15,11 +15,45 @@ pub struct ThermalProfile {
     /// Start throttling at this temperature. Default: 65.
     pub hot_temp_c: u8,
 
-    /// Emergency shutdown threshold. Default: 75.
+    /// Emergency shutdown threshold. Default: 70.
+    ///
+    /// X1 (competitor-diff 2026-11-01, follow-up 3): this field is NOT
+    /// itself the cutting threshold on supervisor-enabled units — the
+    /// thermal supervisor's `board_panic_c` (default
+    /// [`crate::supervisor::BOARD_PANIC_CUT_AUTHORITY_C`] = 70 °C) is the
+    /// single cutting authority there, and the effective cut is
+    /// [`crate::supervisor::effective_board_panic_c`] =
+    /// `min(dangerous_temp_c, board_panic_c)`. Consequences:
+    /// - the DEFAULTS are bound to the authority BY CONSTRUCTION (this
+    ///   `Default` impl and `home_quiet()` both derive the value from the
+    ///   supervisor constant), so an omitted key can never sit above the
+    ///   cut — the pre-X1 default (75) was unreachable dead-knob drift;
+    /// - an operator value ABOVE the supervisor panic never cuts there
+    ///   (upper bound only); a value BELOW tightens and is honored;
+    /// - on supervisor-DISABLED lanes (unknown platform / explicit opt-out)
+    ///   this field IS the cut: the controller's fail-closed
+    ///   `EmergencyShutdown`, residential ceiling 90;
+    /// - the explicit opt-out profiles (`hacker()` 85,
+    ///   `s19j_pro_industrial()` 90) are documented upper bounds: raising
+    ///   the actual cut on a supervisor-enabled unit requires raising
+    ///   `[thermal.supervisor].board_panic_c`, not this field alone.
     pub dangerous_temp_c: u8,
 
     /// Minimum fan speed (PWM, 0-100 on BraiinsOS fan_ctrl scale).
-    /// Default: 0 (~900 RPM hardware minimum; fans never fully stop).
+    /// Default: 51 — the documented RE-005 floor. Scale note: RE-005 quotes
+    /// "51 ≈ 20 %" on the 0-255 fan-register scale; this struct uses the
+    /// 0-100 `fan_ctrl` scale, so the DEFAULT floor is reconciled against
+    /// the platform cap at every consumption point —
+    /// [`effective_fan_min_pwm`] (and the identical normalization inside
+    /// [`crate::controller::ThermalController::new`] and the daemon's
+    /// `normalize_fan_pwm_bounds`) yield `min(fan_min_pwm, fan_max_pwm)`.
+    /// On the mandatory am2 home-unit quiet cap (PWM 30) the effective floor
+    /// is therefore 30, never 51 — the floor can only tighten airflow, it
+    /// can never push a command past a platform cap. T4
+    /// (competitor-diff 2026-11-01): 0 is no longer shippable as a silent
+    /// default — every vendor floors 10-20 % (VNish 10, LuxOS 20); the old
+    /// "~900 RPM hardware minimum; fans never fully stop" claim was
+    /// unmeasured per platform and is withdrawn.
     pub fan_min_pwm: u8,
 
     /// Maximum fan speed (PWM, 0-100 on BraiinsOS fan_ctrl scale).
@@ -42,8 +76,13 @@ impl Default for ThermalProfile {
         Self {
             target_temp_c: 55,
             hot_temp_c: 65,
-            dangerous_temp_c: 75,
-            fan_min_pwm: 0,
+            // X1: bound BY CONSTRUCTION to the supervisor board-panic
+            // authority (70), not a coincidental literal.
+            dangerous_temp_c: crate::supervisor::BOARD_PANIC_CUT_AUTHORITY_C as u8,
+            // T4: the documented RE-005 floor. Effective floor is always
+            // reconciled to the platform cap (min(floor, cap)) — with this
+            // struct's own default cap of 30 the effective floor is 30.
+            fan_min_pwm: 51,
             fan_max_pwm: 30, // Home mining default — quiet
             ramp_delay_s: 300,
             hysteresis_c: 3,
@@ -57,7 +96,8 @@ impl ThermalProfile {
         Self {
             target_temp_c: 55,
             hot_temp_c: 65,
-            dangerous_temp_c: 70, // Tighter limit for home use
+            // X1: same by-construction binding as Default (was already 70).
+            dangerous_temp_c: crate::supervisor::BOARD_PANIC_CUT_AUTHORITY_C as u8, // Tighter limit for home use
             fan_min_pwm: 10,      // Never fully silent (safety)
             fan_max_pwm: 30,      // Home mining — silent space heater
             ramp_delay_s: 300,
@@ -75,7 +115,9 @@ impl ThermalProfile {
             target_temp_c: 60,
             hot_temp_c: 75,
             dangerous_temp_c: 85, // Relaxed for testing
-            fan_min_pwm: 0,
+            // T4: even the relaxed testing profile keeps a nonzero airflow
+            // floor — VNish floors every model at 10 % duty ("never zero").
+            fan_min_pwm: 10,
             fan_max_pwm: 100, // IP ceiling — never above this
             ramp_delay_s: 120,
             hysteresis_c: 5,
@@ -84,7 +126,7 @@ impl ThermalProfile {
 
     /// S19j Pro am2 thermal profile — industrial 100 TH/s envelope.
     ///
-    /// Thresholds per Phase 1 Agent 7 probe + bosminer TEMPCTRL:
+    /// Thresholds per Phase engineering review 7 probe + bosminer TEMPCTRL:
     ///   target=60°C, hot=80°C, dangerous=90°C.
     ///
     /// Scope/truthfulness note: these thresholds are applied by `controller.rs`
@@ -336,6 +378,374 @@ pub fn enforce_amlogic_tach_safety_policy(
     }
 }
 
+/// T4 (competitor-diff 2026-11-01): the single named reconciliation between
+/// a profile's fan floor and a platform cap. The effective floor is always
+/// `min(fan_min_pwm, fan_max_pwm)` (both first clamped into the 0-100
+/// `fan_ctrl` scale): a floor may tighten airflow below the cap, but it can
+/// NEVER push a command past a platform cap — on the mandatory am2 home-unit
+/// quiet cap (PWM 30) a 51 floor reconciles to 30. This is the same policy
+/// `ThermalController::new` applies to the profile it is handed and the
+/// daemon applies via `normalize_fan_pwm_bounds`; it is named here so the
+/// contract is directly testable.
+pub fn effective_fan_min_pwm(fan_min_pwm: u8, fan_max_pwm: u8) -> u8 {
+    fan_min_pwm.min(PWM_FAN_CTRL_MAX).min(fan_max_pwm.min(PWM_FAN_CTRL_MAX))
+}
+
+/// BraiinsOS `fan_ctrl` PWM scale ceiling (0-100; writing >100 panics the
+/// am2 uio16 IP — see `ThermalProfile::fan_max_pwm`).
+pub const PWM_FAN_CTRL_MAX: u8 = 100;
+
+// ---------------------------------------------------------------------------
+// T5: per-model decided thermal defaults (competitor-diff truth table §2,
+// rows 1-3 / 5 / 6 — report follow-up 5, 2026-11-01)
+// ---------------------------------------------------------------------------
+
+/// ONE decided default-thermal row per supported model class, sourced
+/// against the competitor-diff multi-vendor truth table
+/// ( §2).
+///
+/// This table REPLACES the three-layer default drift the report's T5/X1
+/// rows flagged (profile layer / supervisor layer / shipped-toml layer each
+/// inventing numbers): the compiled defaults (`ThermalProfile::default()`,
+/// `crate::supervisor::ThermalSupervisorConfig::default()`, and the daemon
+/// `ThermalConfig` defaults) must stay CONSISTENT with their
+/// row here — pinned by the `t5_model_default_table_tests` module and the
+/// daemon-side `t5` config test. Changing a default without updating (and
+/// re-sourcing) its row fails those tests.
+///
+/// Decisions are uniform across air-cooled rows because no held vendor
+/// evidence differentiates per-model BOARD tiers (the truth-table
+/// disagreements are vendor-wide, not per-model); every disagreement and
+/// the chosen value + why is recorded in [`ModelThermalDefaults::decisions`]
+/// citing the truth-table row. Per-platform caps keep winning: every row
+/// carries the mandatory PWM-30 home quiet cap; the industrial envelope is
+/// an operator-selectable opt-out, not a row default.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelThermalDefaults {
+    /// The supervisor platform axis (mirrors `/etc/dcentos/board_target`
+    /// classification via `crate::supervisor::SupervisorPlatform`).
+    pub platform: crate::supervisor::SupervisorPlatform,
+    /// Human model/chip names the row covers (evidence pointer, not a key).
+    pub models: &'static str,
+    /// Board PCB PID target (°C) — truth-table row 3.
+    pub board_target_c: f32,
+    /// Board PCB hot/throttle threshold (°C).
+    pub board_hot_c: f32,
+    /// Board PCB panic — the cutting authority (°C) — truth-table row 2.
+    pub board_panic_c: f32,
+    /// Chip die hot tier (°C) — truth-table row 1; `None` where no die
+    /// feed is established for the model's chip family.
+    pub chip_hot_c: Option<f32>,
+    /// Chip die panic tier (°C); `None` where not established.
+    pub chip_panic_c: Option<f32>,
+    /// Working-fans floor — truth-table row 6.
+    pub min_fans: u8,
+    /// Fan duty floor — truth-table row 5.
+    pub fan_min_pwm: u8,
+    /// Fan duty cap (the mandatory home quiet cap wins per platform).
+    pub fan_max_pwm: u8,
+    /// Sourced decisions: chosen value + why per disagreeing vendor, citing
+    /// truth-table rows (1/2/3/5/6/16/16b) and held-evidence file paths.
+    pub decisions: &'static str,
+}
+
+/// The decided table — one row per [`crate::supervisor::SupervisorPlatform`].
+pub const MODEL_THERMAL_DEFAULTS: &[ModelThermalDefaults] = &[
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Am1S9,
+        models: "S9 / S9i / S9j (BM1387, am1)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: None,
+        chip_panic_c: None,
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "board 55/65/70: rows 2-3 — panic 70 = LuxOS (the RE-005 \
+            supervisor authority, [`BOARD_PANIC_CUT_AUTHORITY_C`]) chosen over VNish 80 \
+            and Braiins-S21 90; target 55 = LuxOS chosen over VNish/Braiins 65. chip \
+            tiers None: BM1387 has no Synopsys PVT macro (W4 sweep: no transfer-fn hit \
+            in any S9-class binary) and no per-model VNish offset row — 93/100 stay \
+            data-starved. min_fans 1 (row 6): S9-class chassis are 1-fan variants \
+            (1-of-1 semantics); VNish 4-of-4 and Braiins 2 recorded, not adopted \
+            without the T5 fan-kill bench. fan floor 10 (row 5: VNish 10 never-0, \
+            adopted; LuxOS 20 recorded); cap 30 = mandatory home quiet cap.",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Am1C43,
+        models: "S9 SE / S9k (BM1393, am1)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: None,
+        chip_panic_c: None,
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "same decided ladder as the S9 row (no C43-specific vendor \
+            evidence in the truth table); chip tiers None (no transfer-fn hit in the \
+            W4 sweep for BM1393); the compulsory native cooling custodian documented \
+            on [`SupervisorPlatform::Am1C43`] keeps runtime ownership.",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Am1Bm1391,
+        models: "S15 / T15 (BM1391, am1)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: None,
+        chip_panic_c: None,
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "same decided ladder as the S9 row (no BM1391-specific \
+            vendor evidence); chip tiers None (no transfer-fn hit in the W4 sweep).",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Am2Bm1396,
+        models: "T17e (BM1396, am2)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: None,
+        chip_panic_c: None,
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "same decided ladder as the S9 row (no T17e-specific \
+            vendor evidence); chip tiers None (no transfer-fn hit in the W4 sweep \
+            for BM1396); the exact-T17e mandatory native thermal owner documented on \
+            [`SupervisorPlatform::Am2Bm1396`] keeps runtime ownership.",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Am2Zynq,
+        models: "S17 / S19 / S19j Pro (BM1398 / BM1362, am2)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: Some(93.0),
+        chip_panic_c: Some(100.0),
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "board 55/65/70: rows 2-3 as the S9 row (LuxOS 70 panic \
+            ; observed vendor settings: VNish 80, Braiins 90). chip tiers ESTABLISHED 93/100 (row 1: = \
+            LuxOS hot 93 / panic 100, chosen over VNish 85/90 and Braiins board \
+            80/danger 90/internal-die 110): the BM1362 Synopsys transfer fn is \
+            multi-vendor-confirmed (row 16b — Bitmain S21 jig 0.171342/-299.5144 \
+            byte-identical in the held LuxOS BM1362 binary; Braiins' -298.829032 \
+            variant recorded, NOT adopted). VNish's S19j-Pro +15 chip offset (row \
+            16 census) maps to the supervisor estimate knob, default OFF. min_fans \
+            1 (row 6, LuxOS; VNish 4/4 / Braiins 2 recorded). floor 10 (row 5); \
+            cap 30 home quiet cap. DOCUMENTED OPT-OUT: the operator-selectable \
+            industrial envelope `ThermalProfile::s19j_pro_industrial` = 60/80/90 \
+            (bosminer TEMPCTRL probe) with cap 80 — an explicit profile choice, \
+            never this row's default; `hacker` = 60/75/85 likewise.",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Am3Aml,
+        models: "S19j Pro AML / S19k Pro / S21 (BM1362 / BM1366 / BM1368, am3)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: Some(93.0),
+        chip_panic_c: Some(100.0),
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "board 55/65/70: rows 2-3 — panic 70 = LuxOS authority \
+            chosen over VNish 80 AND over Braiins-S21 board 80/danger 90 (tighter, \
+            home-fleet margin); target 55; reference settings: LuxOS 55, VNish/Braiins 65, ePIC 60 \
+            air (row 4, recorded). chip tiers ESTABLISHED 93/100 (row 1 = LuxOS) \
+            for the BM1362/66/68 families: transfer fn confirmed Bitmain jig + \
+            LuxOS + Braiins variants (row 16b). min_fans 1 (row 6): Braiins S21 \
+            `default_min_fans: 2` and VNish 4-of-4 recorded, NOT adopted — no held \
+            bench evidence that 1-of-4 with the temp-escalation net is insufficient \
+            (the T5 fan-kill bench remains the named open test; adopting 2 without \
+            it risks false shutdowns on tach glitches). floor 10 (row 5: VNish 10; \
+            LuxOS 20 recorded); cap 30 mandatory home cap.",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Am3Bb,
+        models: "S19j Pro BBB (BM1362, am3-bb)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: Some(93.0),
+        chip_panic_c: Some(100.0),
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "same decided ladder and chip-tier evidence as the am3-AML \
+            row (same BM1362 chip family; transfer fn row 16b).",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Cv1835,
+        models: "Sophgo CV1835 (S19j Pro / S19k Pro / S19 XP / S19j XP / T21 / S21+ Hydro)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: Some(93.0),
+        chip_panic_c: Some(100.0),
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "conservative home-cap ladder matching am3-AML/BM136x-BM1370 \
+            silicon families (fan_min_pwm 10, fan_max_pwm 30 cap; hydro variants \
+            enforce external-loop cut ladder with zero chassis fans).",
+    },
+    ModelThermalDefaults {
+        platform: crate::supervisor::SupervisorPlatform::Unknown,
+        models: "unregistered board targets (baseline, fail-closed)",
+        board_target_c: 55.0,
+        board_hot_c: 65.0,
+        board_panic_c: 70.0,
+        chip_hot_c: None,
+        chip_panic_c: None,
+        min_fans: 1,
+        fan_min_pwm: 10,
+        fan_max_pwm: 30,
+        decisions: "BASELINE row — the ladder every code default must equal. \
+            The supervisor is NOT armed on Unknown targets \
+            (`supervisor_default_enabled`), so `[thermal] dangerous_temp_c` IS the \
+            cutting threshold here (X1 trace) and no sibling model's thermal policy \
+            is inherited. chip tiers None: nothing is established for an \
+            unregistered board.",
+    },
+];
+
+/// The decided default-thermal row for a platform (exact match; the
+/// `Unknown` row is the baseline). Panics only on a table-construction bug
+/// (pinned by `t5_table_covers_every_supervisor_platform`).
+pub fn model_thermal_defaults(
+    platform: crate::supervisor::SupervisorPlatform,
+) -> &'static ModelThermalDefaults {
+    MODEL_THERMAL_DEFAULTS
+        .iter()
+        .find(|row| row.platform == platform)
+        .expect("MODEL_THERMAL_DEFAULTS covers every SupervisorPlatform (pinned by test)")
+}
+
+#[cfg(test)]
+mod t5_model_default_table_tests {
+    use super::*;
+    use crate::supervisor::SupervisorPlatform;
+
+    /// The table has exactly one row per `SupervisorPlatform` variant — no
+    /// platform may carry drifted (or missing) defaults.
+    #[test]
+    fn t5_table_covers_every_supervisor_platform() {
+        for platform in [
+            SupervisorPlatform::Am1S9,
+            SupervisorPlatform::Am1C43,
+            SupervisorPlatform::Am1Bm1391,
+            SupervisorPlatform::Am2Bm1396,
+            SupervisorPlatform::Am2Zynq,
+            SupervisorPlatform::Am3Aml,
+            SupervisorPlatform::Am3Bb,
+            SupervisorPlatform::Cv1835,
+            SupervisorPlatform::Unknown,
+        ] {
+            let matches = MODEL_THERMAL_DEFAULTS
+                .iter()
+                .filter(|row| row.platform == platform)
+                .count();
+            assert_eq!(matches, 1, "exactly one decided row for {platform:?}");
+            assert_eq!(model_thermal_defaults(platform).platform, platform);
+        }
+    }
+
+    /// Table ↔ supervisor consistency: every row's board tiers, chip tiers
+    /// (where established), fan floor/cap and min_fans equal the compiled
+    /// `ThermalSupervisorConfig::default()` — the table and the supervisor
+    /// layer cannot drift apart.
+    #[test]
+    fn t5_table_matches_the_compiled_supervisor_defaults() {
+        let sup = crate::supervisor::ThermalSupervisorConfig::default();
+        for row in MODEL_THERMAL_DEFAULTS {
+            assert_eq!(row.board_target_c, sup.board_target_c, "{:?}", row.platform);
+            assert_eq!(row.board_hot_c, sup.board_hot_c, "{:?}", row.platform);
+            assert_eq!(row.board_panic_c, sup.board_panic_c, "{:?}", row.platform);
+            assert_eq!(row.min_fans, sup.min_fans, "{:?}", row.platform);
+            assert_eq!(row.fan_min_pwm, sup.fan_min_pwm, "{:?}", row.platform);
+            assert_eq!(row.fan_max_pwm, sup.fan_max_pwm, "{:?}", row.platform);
+            if let (Some(hot), Some(panic)) = (row.chip_hot_c, row.chip_panic_c) {
+                assert_eq!(hot, sup.chip_hot_c, "{:?}", row.platform);
+                assert_eq!(panic, sup.chip_panic_c, "{:?}", row.platform);
+            } else {
+                assert!(
+                    row.chip_hot_c.is_none() && row.chip_panic_c.is_none(),
+                    "{:?}: chip tiers are both-established or both-None",
+                    row.platform
+                );
+            }
+        }
+    }
+
+    /// Table ↔ profile consistency: the baseline (Unknown) row equals the
+    /// compiled `ThermalProfile::default()` ladder, and the effective floor
+    /// reconciles against the row's own cap (per-platform caps keep
+    /// winning).
+    #[test]
+    fn t5_baseline_row_matches_the_profile_defaults() {
+        let baseline = model_thermal_defaults(SupervisorPlatform::Unknown);
+        let profile = ThermalProfile::default();
+        assert_eq!(baseline.board_target_c, f32::from(profile.target_temp_c));
+        assert_eq!(baseline.board_hot_c, f32::from(profile.hot_temp_c));
+        assert_eq!(baseline.board_panic_c, f32::from(profile.dangerous_temp_c));
+        // The profile struct's documented RE-005 floor (51) reconciles to
+        // the row's PWM-30 cap; the row's own decided floor is 10.
+        assert_eq!(
+            effective_fan_min_pwm(profile.fan_min_pwm, baseline.fan_max_pwm),
+            baseline.fan_max_pwm
+        );
+        assert_eq!(
+            effective_fan_min_pwm(baseline.fan_min_pwm, baseline.fan_max_pwm),
+            baseline.fan_min_pwm
+        );
+    }
+
+    /// The chip-die tiers are established ONLY where the multi-vendor
+    /// transfer-function evidence exists (row 16b: BM1362/66/68), never for
+    /// the pre-Synopsys families (BM1387/1391/1393/1396 — no W4 hit).
+    #[test]
+    fn t5_chip_tiers_established_only_where_the_transfer_fn_is_confirmed() {
+        let established = [
+            SupervisorPlatform::Am2Zynq,
+            SupervisorPlatform::Am3Aml,
+            SupervisorPlatform::Am3Bb,
+            SupervisorPlatform::Cv1835,
+        ];
+        for row in MODEL_THERMAL_DEFAULTS {
+            let is_established = row.chip_hot_c.is_some();
+            assert_eq!(
+                is_established,
+                established.contains(&row.platform),
+                "{:?}: chip-tier establishment must match the W4/row-16b evidence",
+                row.platform
+            );
+        }
+    }
+
+    /// The named opt-out profiles are recorded in the table's decisions —
+    /// an operator-selectable envelope is a documented exception, never a
+    /// silent second default (the T5/X1 drift this table replaces).
+    #[test]
+    fn t5_documented_opt_out_profiles_are_recorded_in_the_table() {
+        let industrial = ThermalProfile::s19j_pro_industrial();
+        let am2 = model_thermal_defaults(SupervisorPlatform::Am2Zynq);
+        assert!(am2.decisions.contains("60/80/90"), "industrial ladder");
+        assert!(am2.decisions.contains("60/75/85"), "hacker ladder");
+        // And the opt-outs are NOT the row default (the row stays 55/65/70):
+        assert_ne!(
+            f32::from(industrial.dangerous_temp_c),
+            am2.board_panic_c,
+            "the industrial opt-out must never leak into the decided default"
+        );
+    }
+}
+
 /// BTU conversion factor (watts to BTU/h).
 pub const WATTS_TO_BTU: f32 = 3.412;
 
@@ -535,5 +945,134 @@ mod amlogic_tach_policy_tests {
                 "effective ceiling must only ever LOWER the configured max ({max})"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod t4_x1_default_floor_and_panic_tests {
+    use super::*;
+
+    // -- T4: a zero fan floor can no longer silently ship ---------------
+
+    #[test]
+    fn t4_struct_defaults_carry_a_nonzero_fan_floor() {
+        assert_eq!(
+            ThermalProfile::default().fan_min_pwm,
+            51,
+            "the documented RE-005 floor (51) replaces the silent 0-percent default"
+        );
+        assert_ne!(ThermalProfile::hacker().fan_min_pwm, 0);
+        assert_ne!(ThermalProfile::home_quiet().fan_min_pwm, 0);
+        assert_ne!(ThermalProfile::s19j_pro_industrial().fan_min_pwm, 0);
+    }
+
+    /// The mandatory am2 home-unit quiet cap (PWM 30) always wins over the
+    /// new 51 floor: the effective floor is min(floor, cap).
+    #[test]
+    fn t4_home_unit_cap_wins_over_the_new_floor() {
+        assert_eq!(effective_fan_min_pwm(51, 30), 30);
+        assert_eq!(
+            effective_fan_min_pwm(
+                ThermalProfile::default().fan_min_pwm,
+                ThermalProfile::default().fan_max_pwm
+            ),
+            30,
+            "default profile (floor 51, home cap 30) must reconcile to 30"
+        );
+        // A configured floor below the cap is honored unchanged.
+        assert_eq!(effective_fan_min_pwm(10, 30), 10);
+        // Degenerate inputs stay inside the 0-100 fan_ctrl scale.
+        assert_eq!(effective_fan_min_pwm(255, 255), 100);
+        assert_eq!(effective_fan_min_pwm(255, 30), 30);
+    }
+
+    /// The pure reconciliation equals the contract `ThermalController::new`
+    /// enforces on the profile it is handed (floor ≤ cap after the 0-100
+    /// clamp). The controller-level pin of the DEFAULT profile lives in
+    /// `controller.rs` (`t4_controller_normalizes_the_default_floor_to_the_cap`),
+    /// where the normalized profile is inspectable.
+    #[test]
+    fn t4_reconciliation_matches_the_controller_contract() {
+        for (floor, cap) in [
+            (0u8, 30u8),
+            (10, 30),
+            (51, 30),
+            (51, 80),
+            (51, 100),
+            (90, 64),
+            (100, 100),
+            (127, 30),
+            (255, 255),
+        ] {
+            assert_eq!(
+                effective_fan_min_pwm(floor, cap),
+                floor.min(PWM_FAN_CTRL_MAX).min(cap.min(PWM_FAN_CTRL_MAX)),
+                "({floor}, {cap})"
+            );
+        }
+    }
+
+    // -- X1: ONE board-panic authority (the supervisor, RE-005) ---------
+
+    #[test]
+    fn x1_profile_panic_default_is_unified_with_the_supervisor_authority() {
+        let supervisor_panic =
+            crate::supervisor::ThermalSupervisorConfig::default().board_panic_c;
+        assert_eq!(supervisor_panic, 70.0);
+        assert_eq!(
+            ThermalProfile::default().dangerous_temp_c as f32,
+            supervisor_panic,
+            "the profile default must equal the supervisor board-panic authority (X1)"
+        );
+        assert_eq!(
+            ThermalProfile::home_quiet().dangerous_temp_c as f32,
+            supervisor_panic,
+            "the home profile already sat at the unified value"
+        );
+    }
+
+    /// X1 follow-up: the default is BOUND to the supervisor authority
+    /// constant by construction — the profile reads the same exported const
+    /// the supervisor's `default_board_panic()` returns, not a coincidental
+    /// second literal. Changing the authority without re-binding the profile
+    /// fails here.
+    #[test]
+    fn x1_defaults_bind_by_construction_to_the_authority_constant() {
+        use crate::supervisor::BOARD_PANIC_CUT_AUTHORITY_C;
+        assert_eq!(
+            crate::supervisor::ThermalSupervisorConfig::default().board_panic_c,
+            BOARD_PANIC_CUT_AUTHORITY_C,
+            "the supervisor default must read the authority constant"
+        );
+        assert_eq!(
+            ThermalProfile::default().dangerous_temp_c as f32,
+            BOARD_PANIC_CUT_AUTHORITY_C,
+            "the profile default must derive from the authority constant"
+        );
+        assert_eq!(
+            ThermalProfile::home_quiet().dangerous_temp_c as f32,
+            BOARD_PANIC_CUT_AUTHORITY_C,
+            "the home profile must derive from the authority constant"
+        );
+    }
+
+    /// X1 follow-up: the named effective board cut = min(knob, supervisor
+    /// panic) when the supervisor is armed, and the knob alone when it is
+    /// not (the per-platform plumbing trace, expressed as one contract).
+    #[test]
+    fn x1_effective_cut_is_min_with_the_supervisor_panic_when_armed() {
+        use crate::supervisor::effective_board_panic_c;
+        // Operator knob ABOVE the panic: the supervisor authority wins —
+        // the knob is an upper bound only (the pre-X1 dead-knob trap).
+        assert_eq!(effective_board_panic_c(80, true, 70.0), 70.0);
+        assert_eq!(effective_board_panic_c(85, true, 70.0), 70.0);
+        // Operator knob BELOW the panic: tightening is honored (cuts first).
+        assert_eq!(effective_board_panic_c(65, true, 70.0), 65.0);
+        // Equal: identical either way.
+        assert_eq!(effective_board_panic_c(70, true, 70.0), 70.0);
+        // Supervisor not armed (unknown platform / explicit opt-out): the
+        // knob IS the cutting threshold (controller EmergencyShutdown).
+        assert_eq!(effective_board_panic_c(80, false, 70.0), 80.0);
+        assert_eq!(effective_board_panic_c(70, false, 70.0), 70.0);
     }
 }

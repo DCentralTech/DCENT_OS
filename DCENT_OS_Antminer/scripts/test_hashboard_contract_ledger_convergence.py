@@ -87,11 +87,19 @@ class HashboardContractLedgerConvergenceTests(unittest.TestCase):
             "bm1396_pure_contract_does_not_admit_an_active_carrier_or_work",
         ):
             self.assertIn(needle, protocol)
+        # 86669ca27 rewrote the transport module into the HAL-free
+        # TransportOp strangler: the Bm1397+ FPGA refusal is now structural
+        # (admit_protocol_over_transport rejects a backend that does not
+        # speak the Bm1397+ command surface -- stock FPGA backends are
+        # excluded by data, not by a named test), and the HAL twin note
+        # moved into the module docstring ("HAL-free twin"; live adapters
+        # remain in HAL).
         for needle in (
             "RecordingChainTransport",
             "empty_work_frame_refused",
-            "stock_fpga_backend_refuses_bm1397plus_even_if_protocol_were_1397",
-            "live_hal_bm1397plus_backend_remains_the_io_twin",
+            "speaks_bm1397plus_command_surface",
+            "BackendDoesNotSpeakBm1397Plus",
+            "HAL-free twin",
         ):
             self.assertIn(needle, transport)
 

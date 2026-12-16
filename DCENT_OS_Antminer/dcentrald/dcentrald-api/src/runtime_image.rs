@@ -18,9 +18,59 @@ use sha2::{Digest, Sha256};
 pub const RUNTIME_IMAGE_MANIFEST_PATH: &str = "/etc/dcentos/runtime-image.json";
 pub const RUNTIME_IMAGE_SIGNATURE_PATH: &str = "/etc/dcentos/runtime-image.sig";
 pub const RUNTIME_IMAGE_MANIFEST_PROFILE: &str = "dcentos-runtime-image/v1";
+pub const RUNTIME_IMAGE_MANIFEST_PROFILE_A7: &str = "dcentos-runtime-image/v2";
 pub const MAX_RUNTIME_MANIFEST_BYTES: u64 = 4096;
 pub const MAX_RUNTIME_DAEMON_BYTES: u64 = 256 * 1024 * 1024;
 const SIGNATURE_BYTES: u64 = 64;
+
+// The CV service format has distinct exact product identities and preview
+// channels. This verifier returns no hardware-dispatch token.
+#[path = "cv1835_trial_manifest.rs"]
+pub(crate) mod cv1835_trial_manifest;
+
+#[allow(dead_code)]
+pub(crate) async fn check_installed_cv_trial(
+    observed: cv1835_trial_manifest::TrialIdentity,
+    registered: Option<&'static cv1835_trial_manifest::RegistryRow>,
+) -> Result<(), String> {
+    use cv1835_trial_manifest::{measure, Members};
+    if registered.is_none() {
+        return Err("no qualified CV service in the release registry".into());
+    }
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        || cfg!(debug_assertions)
+        || dcentrald_common::lab_env::compiled()
+        || cfg!(feature = "recovery-tool")
+        || env!("CARGO_PKG_VERSION") != "0.11.0"
+    {
+        return Err("ineligible CV service build".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut keys = Vec::new();
+        for encoded in crate::ota_signature::compiled_public_key_hexes()
+            .ok_or("absent or malformed compiled CV trust")?
+        {
+            let bytes = decode_sha256_hex(&encoded.to_ascii_lowercase())
+                .map_err(|_| "malformed compiled CV trust entry")?;
+            keys.push(VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid compiled CV trust")?);
+        }
+        // The host producer verifies against the current key in the running
+        // binary's .dcent.runtime identity. A previous rotation key alone
+        // cannot qualify the CV package. Validate every compiled list entry.
+        let current = keys.first().ok_or("absent compiled CV trust")?;
+        let manifest = read_bounded_metadata(Path::new(RUNTIME_IMAGE_MANIFEST_PATH), MAX_RUNTIME_MANIFEST_BYTES)?;
+        let signature = read_bounded_metadata(Path::new(RUNTIME_IMAGE_SIGNATURE_PATH), SIGNATURE_BYTES)?;
+        let members = Members {
+            defaults: measure(open_regular(Path::new("/etc/dcentrald.toml"), false)?, 4096)?,
+            entry: measure(open_regular(Path::new("/usr/libexec/dcent/cv1835-entry"), false)?, 4096)?,
+            daemon: measure(open_regular(Path::new("/proc/self/exe"), true)?, MAX_RUNTIME_DAEMON_BYTES)?,
+        };
+        cv1835_trial_manifest::verify(registered, &observed, &members, env!("CARGO_PKG_VERSION"),
+                                    current, &manifest, &signature)
+    })
+    .await
+    .map_err(|e| format!("CV installed verification worker failed: {e}"))?
+}
 
 /// Authority minted only after signature, registry, build and executable checks.
 /// Fields are private, with no public constructor or deserialization support.
@@ -49,6 +99,9 @@ pub struct VerifiedRuntimeImage {
     daemon_sha256: String,
     daemon_size: u64,
     settings_default_sha256: Option<String>,
+    first_boot_config_sha256: Option<String>,
+    b6_mining: Option<crate::b6_signed_profile::B6Profile>,
+    native_sd_profile_sha256: Option<String>,
 }
 
 impl VerifiedRuntimeImage {
@@ -72,8 +125,21 @@ impl VerifiedRuntimeImage {
         &self.daemon_sha256
     }
 
+    pub fn first_boot_config_sha256(&self) -> Option<&str> {
+        self.first_boot_config_sha256.as_deref()
+    }
+
+    pub fn b6_profile(&self) -> Option<&crate::b6_signed_profile::B6Profile> {
+        self.b6_mining.as_ref()
+    }
+
     pub fn settings_default_sha256(&self) -> Option<&str> {
         self.settings_default_sha256.as_deref()
+    }
+
+    /// Signed removable-media profile binding, not hardware or rail authority.
+    pub fn native_sd_profile_sha256(&self) -> Option<&str> {
+        self.native_sd_profile_sha256.as_deref()
     }
 
     pub fn daemon_size(&self) -> u64 {
@@ -97,6 +163,16 @@ struct RuntimeManifest {
     daemon_size: u64,
     #[serde(default, deserialize_with = "present_settings_digest")]
     settings_default_sha256: Option<String>,
+    #[serde(default, deserialize_with = "present_settings_digest")]
+    first_boot_config_sha256: Option<String>,
+    #[serde(default, deserialize_with = "present_b6_profile")]
+    b6_mining: Option<crate::b6_signed_profile::B6Profile>,
+    #[serde(default, deserialize_with = "present_settings_digest")]
+    native_sd_profile_sha256: Option<String>,
+}
+
+fn present_b6_profile<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<crate::b6_signed_profile::B6Profile>, D::Error> {
+    crate::b6_signed_profile::B6Profile::deserialize(deserializer).map(Some)
 }
 
 fn present_settings_digest<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -118,7 +194,7 @@ pub async fn verify_installed_runtime_image(
     let expected_board_target = expected_board_target.to_owned();
     let expected_version = expected_version.to_owned();
     tokio::task::spawn_blocking(move || {
-        verify_paths_with_trust(
+        let image = verify_paths_with_trust(
             Path::new(RUNTIME_IMAGE_MANIFEST_PATH),
             Path::new(RUNTIME_IMAGE_SIGNATURE_PATH),
             Path::new("/proc/self/exe"),
@@ -126,7 +202,9 @@ pub async fn verify_installed_runtime_image(
             &expected_version,
             crate::ota_signature::compiled_public_key_hex(),
             dcentrald_common::lab_env::compiled(),
-        )
+        )?;
+        crate::reset_default::verify_installed_a7_configs(&image)?;
+        Ok(image)
     })
     .await
     .map_err(|error| format!("runtime image verification worker failed: {error}"))?
@@ -164,37 +242,82 @@ fn verify_paths_with_trust(
     }
     let key_hex =
         compiled_key_hex.ok_or("runtime image: no OTA public key compiled into this daemon")?;
-    if key_hex.len() != 64 {
-        return Err("runtime image: compiled OTA public key must be 32 bytes of hex".into());
+    // ADV-OTA-1 family (A2): the compiled pin may be the bounded rotation
+    // comma-list ("current,previous"). Try each entry in order; first
+    // success wins — a malformed list is a build defect and refuses hard
+    // (it must NOT fail closed on the comma the way a single-key decoder
+    // would, and must NOT silently narrow to the first entry either).
+    let entries = crate::ota_signature::split_bounded_key_hex_list(key_hex)
+        .ok_or("runtime image: compiled OTA public key list must hold 1-2 non-empty hex entries")?;
+    let mut keys = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.len() != 64 {
+            return Err("runtime image: compiled OTA public key must be 32 bytes of hex".into());
+        }
+        let key_bytes = decode_sha256_hex(&entry.to_ascii_lowercase())
+            .map_err(|_| "runtime image: compiled OTA public key must be 32 bytes of hex")?;
+        keys.push(
+            VerifyingKey::from_bytes(&key_bytes).map_err(|error| {
+                format!("runtime image: invalid compiled OTA public key: {error}")
+            })?,
+        );
     }
-    let key_bytes = decode_sha256_hex(&key_hex.to_ascii_lowercase())
-        .map_err(|_| "runtime image: compiled OTA public key must be 32 bytes of hex")?;
-    let key = VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|error| format!("runtime image: invalid compiled OTA public key: {error}"))?;
     let manifest_bytes = read_bounded_metadata(manifest_path, MAX_RUNTIME_MANIFEST_BYTES)?;
     let signature_bytes = read_bounded_metadata(signature_path, SIGNATURE_BYTES)?;
     let signature = Signature::from_slice(&signature_bytes)
         .map_err(|_| "runtime image: detached signature must be exactly 64 raw bytes")?;
-    key.verify_strict(&manifest_bytes, &signature)
-        .map_err(|_| {
-            "runtime image: manifest signature does not verify under the compiled OTA key"
-        })?;
+    if !keys
+        .iter()
+        .any(|key| key.verify_strict(&manifest_bytes, &signature).is_ok())
+    {
+        return Err(
+            "runtime image: manifest signature does not verify under the compiled OTA key".into(),
+        );
+    }
 
     let manifest: RuntimeManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("runtime image: invalid manifest JSON: {error}"))?;
-    if manifest.manifest_profile != RUNTIME_IMAGE_MANIFEST_PROFILE {
+    let a7 = manifest.manifest_profile == RUNTIME_IMAGE_MANIFEST_PROFILE_A7;
+    if !a7 && manifest.manifest_profile != RUNTIME_IMAGE_MANIFEST_PROFILE {
         return Err("runtime image: unknown manifest profile".into());
+    }
+    if !a7 && manifest.version.split(['+', '-']).next() == Some("0.11.0") {
+        return Err("runtime image: 0.11.0 requires both A7 configuration bindings".into());
     }
     if manifest.board_target != expected_board_target {
         return Err("runtime image: signed board target does not match the expected target".into());
     }
     let board = BoardDesc::lookup(&manifest.board_target)
         .ok_or("runtime image: signed board target is not registered")?;
-    let channel = manifest
-        .channel
-        .parse::<ReleaseChannel>()
-        .map_err(|_| "runtime image: unknown release channel")?;
-    validate_channel(channel, board.release_channel)?;
+    if a7 {
+        let first = manifest.first_boot_config_sha256.as_deref()
+            .ok_or("runtime image: missing A7 first boot config digest")?;
+        decode_sha256_hex(first).map_err(|_| "runtime image: invalid first boot config digest")?;
+        if manifest.settings_default_sha256.is_none() {
+            return Err("runtime image: missing A7 reset default digest".into());
+        }
+        if let Some(profile) = &manifest.b6_mining {
+            if !profile.matches_stock(&manifest.board_target) {
+                return Err("runtime image: B6 stock binding differs".into());
+            }
+        }
+    } else if manifest.first_boot_config_sha256.is_some() || manifest.b6_mining.is_some() {
+        return Err("runtime image: v2 fields on a legacy manifest".into());
+    }
+    let channel = if a7 {
+        ReleaseChannel::from_v2_token(&manifest.channel)
+            .map_err(|_| "runtime image: unknown v2 release channel")?
+    } else {
+        manifest.channel.parse::<ReleaseChannel>()
+            .map_err(|_| "runtime image: unknown release channel")?
+    };
+    if a7 && channel.is_trial() {
+        if channel != board.release_channel || manifest.b6_mining.is_none() {
+            return Err("runtime image: trial requires exact registered channel and B6 stock binding".into());
+        }
+    } else {
+        validate_channel(channel, board.release_channel)?;
+    }
     let hardware_recipe = manifest
         .hardware_recipe
         .parse::<HardwareRecipeProfile>()
@@ -215,6 +338,12 @@ fn verify_paths_with_trust(
     if let Some(digest) = &manifest.settings_default_sha256 {
         decode_sha256_hex(digest).map_err(|_| "runtime image: invalid settings default digest")?;
     }
+    if let Some(digest) = &manifest.native_sd_profile_sha256 {
+        decode_sha256_hex(digest).map_err(|_| "runtime image: invalid native SD profile digest")?;
+        if manifest.board_target != "am2-s19j" || hardware_recipe != HardwareRecipeProfile::BoardDefault {
+            return Err("runtime image: native SD profile requires exact S19j board-default composition".into());
+        }
+    }
     verify_executable(executable_path, manifest.daemon_size, &expected_hash)?;
 
     Ok(VerifiedRuntimeImage {
@@ -225,6 +354,9 @@ fn verify_paths_with_trust(
         daemon_sha256: manifest.daemon_sha256,
         daemon_size: manifest.daemon_size,
         settings_default_sha256: manifest.settings_default_sha256,
+        first_boot_config_sha256: manifest.first_boot_config_sha256,
+        b6_mining: manifest.b6_mining,
+        native_sd_profile_sha256: manifest.native_sd_profile_sha256,
     })
 }
 
@@ -456,6 +588,79 @@ mod tests {
             .is_ok());
     }
 
+    /// ADV-OTA-1 family (A2): the compiled runtime-image pin may be the
+    /// bounded rotation comma-list ("current,previous"). The overlap window
+    /// accepts an old-key-signed image under the two-key list; a list that
+    /// does not include the signing key, or a malformed list, refuses.
+    #[test]
+    fn runtime_image_verify_accepts_the_rotation_try_list() {
+        let fixture = Fixture::new();
+        let signed_hex = hex::encode(fixture.key.verifying_key().to_bytes());
+        let current_hex = hex::encode(
+            SigningKey::from_bytes(&[77u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+
+        // Overlap window: current first, the signing (previous) key second.
+        let overlap = format!("{current_hex},{signed_hex}");
+        assert!(
+            fixture
+                .verify_with(TARGET, VERSION, Some(&overlap), false)
+                .is_ok(),
+            "old-key-signed image must verify under the rotation try-list"
+        );
+
+        // A try-list that does not include the signing key refuses.
+        let wrong = format!("{current_hex},{}", hex::encode([88u8; 32]));
+        assert!(fixture
+            .verify_with(TARGET, VERSION, Some(&wrong), false)
+            .is_err());
+
+        // Malformed pins refuse hard — never narrowed to the first entry.
+        let three = format!("{current_hex},{signed_hex},{current_hex}");
+        assert!(fixture
+            .verify_with(TARGET, VERSION, Some(&three), false)
+            .is_err());
+        let empty_entry = format!("{current_hex},");
+        assert!(fixture
+            .verify_with(TARGET, VERSION, Some(&empty_entry), false)
+            .is_err());
+    }
+
+    #[test]
+    fn v2_signed_default_roles_are_both_required_and_v1_rejects_v2_fields() {
+        let fixture = Fixture::new();
+        let mut value = fixture.manifest();
+        value["manifest_profile"] = json!(RUNTIME_IMAGE_MANIFEST_PROFILE_A7);
+        value["settings_default_sha256"] = json!("a".repeat(64));
+        value["first_boot_config_sha256"] = json!("b".repeat(64));
+        fixture.sign_value(value.clone());
+        let verified = fixture.verify().unwrap();
+        assert_eq!(verified.first_boot_config_sha256(), Some("b".repeat(64).as_str()));
+        assert_eq!(verified.settings_default_sha256(), Some("a".repeat(64).as_str()));
+        assert!(verified.b6_profile().is_none());
+        for field in ["settings_default_sha256", "first_boot_config_sha256"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            fixture.sign_value(missing);
+            assert!(fixture.verify().is_err());
+            for invalid in [Value::Null, json!("ABC"), json!(42)] {
+                let mut malformed = value.clone();
+                malformed[field] = invalid;
+                fixture.sign_value(malformed);
+                assert!(fixture.verify().is_err());
+            }
+        }
+        let mut trial = value.clone();
+        trial["channel"] = json!("experimental");
+        fixture.sign_value(trial);
+        assert!(fixture.verify().is_err());
+        value["manifest_profile"] = json!(RUNTIME_IMAGE_MANIFEST_PROFILE);
+        fixture.sign_value(value);
+        assert!(fixture.verify().is_err());
+    }
+
     #[test]
     fn runtime_image_reset_binding_is_optional_signed_and_strict() {
         let fixture = Fixture::new();
@@ -472,6 +677,38 @@ mod tests {
             fixture.sign_value(value.clone());
             assert!(fixture.verify().is_err());
         }
+    }
+
+    #[test]
+    fn runtime_image_native_sd_binding_is_optional_signed_and_exactly_scoped() {
+        let fixture = Fixture::new();
+        assert!(fixture.verify().unwrap().native_sd_profile_sha256().is_none());
+        let key = hex::encode(fixture.key.verifying_key().as_bytes());
+        let mut value = fixture.manifest();
+        value["board_target"] = json!("am2-s19j");
+        value["hardware_recipe"] = json!("board-default");
+        value["native_sd_profile_sha256"] = json!("a".repeat(64));
+        fixture.sign_value(value.clone());
+        assert_eq!(fixture.verify_with("am2-s19j", VERSION, Some(&key), false).unwrap()
+            .native_sd_profile_sha256(), Some("a".repeat(64).as_str()));
+        value["native_sd_profile_sha256"] = json!("b".repeat(64));
+        std::fs::write(fixture.dir.join("manifest"), serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(fixture.verify_with("am2-s19j", VERSION, Some(&key), false).is_err());
+        for bad in [Value::Null, json!(true), json!("A".repeat(64)), json!("bad"), json!("0".repeat(63))] {
+            value["native_sd_profile_sha256"] = bad;
+            fixture.sign_value(value.clone());
+            assert!(fixture.verify_with("am2-s19j", VERSION, Some(&key), false).is_err());
+        }
+        value["native_sd_profile_sha256"] = json!("a".repeat(64));
+        for (board,recipe) in [("am1-s9","board-default"),("am2-s19j","am2-s19j-xil-loki")] {
+            value["board_target"] = json!(board); value["hardware_recipe"] = json!(recipe);
+            fixture.sign_value(value.clone());
+            assert!(fixture.verify_with(board, VERSION, Some(&key), false).is_err());
+        }
+        value["board_target"] = json!("am2-s19j"); value["hardware_recipe"] = json!("board-default");
+        let raw = serde_json::to_string(&value).unwrap();
+        fixture.sign_bytes(format!("{},\"native_sd_profile_sha256\":\"{}\"}}",&raw[..raw.len()-1],"a".repeat(64)).as_bytes());
+        assert!(fixture.verify_with("am2-s19j", VERSION, Some(&key), false).is_err());
     }
 
     #[test]

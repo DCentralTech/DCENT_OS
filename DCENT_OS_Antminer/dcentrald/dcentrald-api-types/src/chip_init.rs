@@ -227,9 +227,11 @@ pub fn init_spec(family: ChipFamily) -> ChipInitSpec {
         },
         ChipFamily::Bm1362 => ChipInitSpec {
             chip_id: [0x13, 0x62],
-            // HAZARD: BM1362 has 4 small cores per chip (per dcentrald
-            // driver), NOT 894 like BM1397. Common miscoding pitfall.
-            cores_per_chip: 4,
+            // Stock topol `asic_core_num: 65` big cores (E15 stock
+            // evidence, 2026-10-12, sha256 61a6404b…; retired the
+            // probe-era readback mis-parse "4"). Slot counts (894/514)
+            // are a different axis — MinerProfile::nonce_attribution_cores.
+            cores_per_chip: 65,
             default_baud: 115200,
             operational_baud: 3_125_000,
             response_bytes: 11,
@@ -273,7 +275,12 @@ pub fn init_spec(family: ChipFamily) -> ChipInitSpec {
         },
         ChipFamily::Bm1370 => ChipInitSpec {
             chip_id: [0x13, 0x70],
-            cores_per_chip: 1280,
+            // Stock topol `asic_core_num: 128` big cores (SG-1 graduation,
+            // 2026-10-12, S21-XP-Hydro Zynq topol sha256 `d765e8ef…`, E15
+            // nonce doc P8; retired the BM1368-copied 1280). Slot count
+            // (2040 = `asic_small_core_num`) is a different axis —
+            // MinerProfile::nonce_attribution_cores.
+            cores_per_chip: 128,
             default_baud: 115200,
             operational_baud: 3_125_000,
             response_bytes: 11,
@@ -424,14 +431,33 @@ mod tests {
     }
 
     #[test]
-    fn bm1362_cores_per_chip_is_4_not_894() {
-        // RE doc HAZARD callout (line 129): "BM1362 has 4 cores per chip,
-        // not 894 like BM1397. Using 894 in the autotuner overestimates
-        // hashrate by ~220x."
+    fn bm1362_cores_per_chip_is_the_stock_census_65() {
+        // Stock topol.conf `asic_core_num: 65` (E15 stock evidence,
+        // 2026-10-12, sha256 61a6404b…). The RE-doc-era "4" was the
+        // ChipAddress readback mis-parse retired tree-wide 2026-10-12;
+        // 894 was the borrowed-from-BM1366 slot count (a different axis).
         let s = init_spec(ChipFamily::Bm1362);
         assert_eq!(
-            s.cores_per_chip, 4,
-            "BM1362 cores_per_chip must be 4 — using 894 was a documented hazard"
+            s.cores_per_chip, 65,
+            "BM1362 cores_per_chip must be the stock census 65 — neither the \
+             retired mis-parse 4 nor the slot count 894/514 belongs here"
+        );
+    }
+
+    #[test]
+    fn bm1370_cores_per_chip_is_the_stock_census_128() {
+        // Stock topol.conf `asic_core_num: 128` (SG-1 graduation,
+        // 2026-10-12, S21-XP-Hydro Zynq topol sha256 `d765e8ef…`, E15
+        // nonce doc P8; corroborated by the U3S21EXPH .bmu decode,
+        // frontier §9.2, and the ePIC DB). The retired 1280 was copied
+        // from BM1368 (its 80×16 geometry) and never measured on BM1370;
+        // the 2040 slot count is a different axis
+        // (MinerProfile::nonce_attribution_cores).
+        let s = init_spec(ChipFamily::Bm1370);
+        assert_eq!(
+            s.cores_per_chip, 128,
+            "BM1370 cores_per_chip must be the stock census 128 — neither the \
+             retired BM1368-copied 1280 nor the slot count 2040 belongs here"
         );
     }
 
@@ -593,7 +619,7 @@ mod tests {
     /// W8-A: BM1360 chip_id placeholder pin. The byte pair is
     /// name-derived (`0x13 0x60`); per W7-A the actual chip_id is
     /// genuinely UNKNOWN. This test pins the placeholder so a future
-    /// agent who replaces it with a live-verified ID has to update
+    /// maintainer who replaces it with a live-verified ID has to update
     /// the test alongside the change.
     #[test]
     fn bm1360_chip_id_is_0x1360_placeholder() {
@@ -628,7 +654,7 @@ mod tests {
 
     /// W8-A: assert ChipFamily enum has all expected variants by
     /// constructing each one and round-tripping through serde. If a
-    /// future agent adds or removes a variant, this test forces them
+    /// future maintainer adds or removes a variant, this test forces them
     /// to update the count + the slice literal.
     #[test]
     fn chip_family_all_variants_complete() {

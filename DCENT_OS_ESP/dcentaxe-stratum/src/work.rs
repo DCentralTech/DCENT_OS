@@ -15,7 +15,7 @@
 use log::warn;
 use sha2::{Digest, Sha256};
 
-use crate::types::{StratumJob, MAX_EXTRANONCE2_SIZE, PDIFF1_TARGET};
+use crate::types::{StratumJob, V1WorkEpoch, MAX_EXTRANONCE2_SIZE, PDIFF1_TARGET};
 use dcentaxe_asic::common::PowAlgorithm;
 
 // ---------------------------------------------------------------------------
@@ -29,6 +29,9 @@ use dcentaxe_asic::common::PowAlgorithm;
 /// For BM1397: midstates + merkle4 are used.
 #[derive(Debug, Clone)]
 pub struct MiningWork {
+    /// Local V1 work generation, absent on prebuilt SV2 and mesh work.
+    pub v1_work_epoch: Option<V1WorkEpoch>,
+
     /// Pre-computed SHA-256 midstate(s). One per version-rolled variant.
     /// midstates[0] = original version, midstates[1..3] = rolled versions.
     pub midstates: Vec<[u8; 32]>,
@@ -93,16 +96,17 @@ pub struct MiningWork {
 
 /// Builds ASIC-ready work from Stratum pool job templates.
 ///
-/// Maintains the extranonce2 counter and version rolling state.
+/// Maintains the extranonce2 cursor and version rolling state.
 pub struct WorkBuilder {
-    /// Pool-assigned extranonce1 (raw bytes).
-    extranonce1: Vec<u8>,
-
-    /// Size of extranonce2 in bytes.
-    extranonce2_size: usize,
-
-    /// Incrementing extranonce2 counter.
-    extranonce2_counter: u64,
+    namespaces: Vec<ExtranonceNamespace>,
+    active_namespace: Option<usize>,
+    active_prefix: Vec<u8>,
+    pending_subscription: Option<PendingNamespace>,
+    evicted_floors: WidthFloors,
+    current_template: Option<[u8; 32]>,
+    current_prev_hash: Option<String>,
+    retired_templates: Vec<RetiredTemplate>,
+    usage_seq: u64,
 
     /// Negotiated version rolling mask. 0 = no rolling.
     version_mask: u32,
@@ -114,6 +118,69 @@ pub struct WorkBuilder {
     /// `Sha256d` unless the production caller (the dispatcher, from
     /// `DispatcherConfig::algorithm`) selects otherwise.
     algorithm: PowAlgorithm,
+}
+
+// Keep the cursors when a pool repeats earlier subscription parameters. Bound
+// retained pool input and fail closed if a pool keeps switching namespaces
+// without presenting an accepted work template.
+const MAX_EXTRANONCE_NAMESPACES: usize = 32;
+const MAX_RETIRED_TEMPLATES: usize = 32;
+
+type WidthFloors = [Option<u64>; MAX_EXTRANONCE2_SIZE + 1];
+
+fn fresh_width_floors() -> WidthFloors {
+    [Some(0); MAX_EXTRANONCE2_SIZE + 1]
+}
+
+fn merge_cursor_floor(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        _ => None,
+    }
+}
+
+fn hash_normalized_hex_field(hasher: &mut Sha256, value: &str) {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    hasher.update((lower.len() as u32).to_le_bytes());
+    hasher.update(lower.as_bytes());
+}
+
+/// Canonical fingerprint of a job's header-template identity.
+///
+/// Covers `prev_hash`, fixed coinbase halves (`coinbase1`, `coinbase2`), and
+/// `merkle_branches`. Deliberately excludes `job_id`, `ntime`, `version`, and
+/// `clean_jobs` so relabeled notifications or ntime tweaks on the same template
+/// cannot reset an exhausted extranonce2 domain.
+fn job_template_fingerprint(job: &StratumJob) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_normalized_hex_field(&mut hasher, &job.prev_hash);
+    hash_normalized_hex_field(&mut hasher, &job.coinbase1);
+    hash_normalized_hex_field(&mut hasher, &job.coinbase2);
+    hasher.update((job.merkle_branches.len() as u32).to_le_bytes());
+    for branch in &job.merkle_branches {
+        hash_normalized_hex_field(&mut hasher, branch);
+    }
+    hasher.finalize().into()
+}
+
+struct ExtranonceNamespace {
+    prefix_hash: [u8; 32],
+    width: usize,
+    next: Option<u64>,
+    last_used_seq: u64,
+}
+
+struct PendingNamespace {
+    prefix: Vec<u8>,
+    prefix_hash: [u8; 32],
+    width: usize,
+}
+
+struct RetiredTemplate {
+    template_fp: [u8; 32],
+    floors: WidthFloors,
+    last_used_seq: u64,
 }
 
 impl WorkBuilder {
@@ -130,14 +197,22 @@ impl WorkBuilder {
         extranonce2_size: usize,
         algorithm: PowAlgorithm,
     ) -> Self {
-        Self {
-            extranonce1: hex::decode(extranonce1).unwrap_or_default(),
-            extranonce2_size: extranonce2_size.clamp(1, MAX_EXTRANONCE2_SIZE),
-            extranonce2_counter: 0,
+        let mut builder = Self {
+            namespaces: Vec::new(),
+            active_namespace: None,
+            active_prefix: Vec::new(),
+            pending_subscription: None,
+            evicted_floors: fresh_width_floors(),
+            current_template: None,
+            current_prev_hash: None,
+            retired_templates: Vec::new(),
+            usage_seq: 0,
             version_mask: 0,
             difficulty: 1.0,
             algorithm,
-        }
+        };
+        builder.begin_subscription(extranonce1, extranonce2_size);
+        builder
     }
 
     /// The algorithm this builder stamps on emitted work.
@@ -145,10 +220,242 @@ impl WorkBuilder {
         self.algorithm
     }
 
-    /// Update extranonce1 (e.g., after mining.set_extranonce).
-    pub fn set_extranonce(&mut self, extranonce1: &str, extranonce2_size: usize) {
-        self.extranonce1 = hex::decode(extranonce1).unwrap_or_default();
-        self.extranonce2_size = extranonce2_size.clamp(1, MAX_EXTRANONCE2_SIZE);
+    /// Number of namespaces currently retained in the bounded table.
+    pub fn namespace_count(&self) -> usize {
+        self.namespaces.len()
+    }
+
+    /// Maximum number of retained namespaces per builder.
+    pub fn max_namespaces() -> usize {
+        MAX_EXTRANONCE_NAMESPACES
+    }
+
+    fn next_usage_seq(&mut self) -> u64 {
+        self.usage_seq = self.usage_seq.saturating_add(1);
+        self.usage_seq
+    }
+
+    fn namespace_index(&self, prefix_hash: [u8; 32], width: usize) -> Option<usize> {
+        self.namespaces
+            .iter()
+            .position(|namespace| namespace.prefix_hash == prefix_hash && namespace.width == width)
+    }
+
+    fn archive_current_template(&mut self, old_fp: [u8; 32]) {
+        let mut outgoing = self.evicted_floors;
+        for ns in &self.namespaces {
+            outgoing[ns.width] = merge_cursor_floor(outgoing[ns.width], ns.next);
+        }
+        let seq = self.next_usage_seq();
+        if let Some(existing) = self
+            .retired_templates
+            .iter_mut()
+            .find(|entry| entry.template_fp == old_fp)
+        {
+            for width in 0..=MAX_EXTRANONCE2_SIZE {
+                existing.floors[width] =
+                    merge_cursor_floor(existing.floors[width], outgoing[width]);
+            }
+            existing.last_used_seq = seq;
+        } else if self.retired_templates.len() < MAX_RETIRED_TEMPLATES {
+            self.retired_templates.push(RetiredTemplate {
+                template_fp: old_fp,
+                floors: outgoing,
+                last_used_seq: seq,
+            });
+        } else if let Some((victim_idx, _)) = self
+            .retired_templates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.last_used_seq)
+        {
+            self.retired_templates[victim_idx] = RetiredTemplate {
+                template_fp: old_fp,
+                floors: outgoing,
+                last_used_seq: seq,
+            };
+        }
+    }
+
+    fn admit_pending_with_eviction(&mut self, pending: PendingNamespace) {
+        let seq = self.next_usage_seq();
+        if let Some(index) = self.namespace_index(pending.prefix_hash, pending.width) {
+            self.namespaces[index].last_used_seq = seq;
+            self.active_namespace = Some(index);
+            self.active_prefix = pending.prefix;
+            return;
+        }
+        if self.namespaces.len() < MAX_EXTRANONCE_NAMESPACES {
+            let initial = self.evicted_floors[pending.width];
+            self.active_namespace = Some(self.namespaces.len());
+            self.namespaces.push(ExtranonceNamespace {
+                prefix_hash: pending.prefix_hash,
+                width: pending.width,
+                next: initial,
+                last_used_seq: seq,
+            });
+            self.active_prefix = pending.prefix;
+            return;
+        }
+        if let Some((victim_idx, _)) = self
+            .namespaces
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, ns)| ns.last_used_seq)
+        {
+            let victim = &self.namespaces[victim_idx];
+            self.evicted_floors[victim.width] =
+                merge_cursor_floor(self.evicted_floors[victim.width], victim.next);
+            let initial = self.evicted_floors[pending.width];
+            self.namespaces[victim_idx] = ExtranonceNamespace {
+                prefix_hash: pending.prefix_hash,
+                width: pending.width,
+                next: initial,
+                last_used_seq: seq,
+            };
+            self.active_namespace = Some(victim_idx);
+            self.active_prefix = pending.prefix;
+        }
+    }
+
+    /// Observe an accepted pool job BEFORE checking work readiness.
+    ///
+    /// - When a genuinely new header template arrives via `clean_jobs=true` or
+    ///   a changed `prev_hash`, retires superseded cursors into the bounded
+    ///   retired-template history and activates a fresh cursor domain (or
+    ///   restores the conservative retired floor if the template was seen
+    ///   before). A job-ID rename on identical template material does NOT
+    ///   reset an exhausted cursor.
+    /// - When a subscription was parked because the live 32-namespace table
+    ///   was full, retires the least-recently-used namespace into the
+    ///   conservative per-width floor and admits the pending subscription so
+    ///   evicted prefixes can never restart their header range at zero.
+    pub fn observe_job(&mut self, job: &StratumJob) {
+        let template_fp = job_template_fingerprint(job);
+        let prev_hash_norm = job.prev_hash.trim().to_ascii_lowercase();
+        let prev_hash_changed = self
+            .current_prev_hash
+            .as_deref()
+            .is_some_and(|prev| prev != prev_hash_norm);
+        let template_changed = self
+            .current_template
+            .is_some_and(|current| current != template_fp);
+
+        if template_changed && (job.clean_jobs || prev_hash_changed) {
+            if let Some(old_fp) = self.current_template {
+                self.archive_current_template(old_fp);
+            }
+
+            let seq = self.next_usage_seq();
+            let incoming_floors = if let Some(entry) = self
+                .retired_templates
+                .iter_mut()
+                .find(|entry| entry.template_fp == template_fp)
+            {
+                entry.last_used_seq = seq;
+                entry.floors
+            } else {
+                fresh_width_floors()
+            };
+
+            let active_sub = if let Some(pending) = self.pending_subscription.take() {
+                Some((pending.prefix, pending.prefix_hash, pending.width))
+            } else if let Some(index) = self.active_namespace {
+                let ns = &self.namespaces[index];
+                Some((
+                    std::mem::take(&mut self.active_prefix),
+                    ns.prefix_hash,
+                    ns.width,
+                ))
+            } else {
+                None
+            };
+
+            self.namespaces.clear();
+            self.evicted_floors = incoming_floors;
+            if let Some((prefix, prefix_hash, width)) = active_sub {
+                self.namespaces.push(ExtranonceNamespace {
+                    prefix_hash,
+                    width,
+                    next: incoming_floors[width],
+                    last_used_seq: seq,
+                });
+                self.active_namespace = Some(0);
+                self.active_prefix = prefix;
+            } else {
+                self.active_namespace = None;
+                self.active_prefix.clear();
+            }
+            self.current_template = Some(template_fp);
+            self.current_prev_hash = Some(prev_hash_norm);
+            return;
+        }
+
+        if self.current_template.is_none() {
+            self.current_template = Some(template_fp);
+            self.current_prev_hash = Some(prev_hash_norm);
+        }
+
+        if let Some(pending) = self.pending_subscription.take() {
+            self.admit_pending_with_eviction(pending);
+        } else if let Some(index) = self.active_namespace {
+            let seq = self.next_usage_seq();
+            self.namespaces[index].last_used_seq = seq;
+        }
+    }
+
+    /// Preserve cursors for all retained namespaces across subscriptions.
+    /// An untracked namespace is refused when the bounded history is full
+    /// until `observe_job` activates a safe work domain.
+    pub fn begin_subscription(&mut self, extranonce1: &str, extranonce2_size: usize) {
+        self.set_extranonce(extranonce1, extranonce2_size);
+    }
+
+    /// Select a mid-session extranonce namespace. Reports a change so the
+    /// dispatcher can wait for the notify that carries its coinbase layout.
+    pub fn set_extranonce(&mut self, extranonce1: &str, extranonce2_size: usize) -> bool {
+        let prefix = hex::decode(extranonce1).unwrap_or_default();
+        let prefix_hash: [u8; 32] = Sha256::digest(&prefix).into();
+        let width = extranonce2_size.clamp(1, MAX_EXTRANONCE2_SIZE);
+        let previous = self.active_namespace;
+        let prev_pending = self
+            .pending_subscription
+            .as_ref()
+            .map(|p| (p.prefix_hash, p.width));
+        let seq = self.next_usage_seq();
+        if let Some(index) = self.namespace_index(prefix_hash, width) {
+            self.namespaces[index].last_used_seq = seq;
+            self.active_namespace = Some(index);
+            self.pending_subscription = None;
+        } else if self.namespaces.len() < MAX_EXTRANONCE_NAMESPACES {
+            let initial = self.evicted_floors[width];
+            self.active_namespace = Some(self.namespaces.len());
+            self.namespaces.push(ExtranonceNamespace {
+                prefix_hash,
+                width,
+                next: initial,
+                last_used_seq: seq,
+            });
+            self.pending_subscription = None;
+        } else {
+            self.active_namespace = None;
+            self.pending_subscription = Some(PendingNamespace {
+                prefix: prefix.clone(),
+                prefix_hash,
+                width,
+            });
+            warn!("WorkBuilder: extranonce namespace limit reached; waiting for known pool parameters or fresh job");
+        }
+        self.active_prefix = if self.active_namespace.is_some() {
+            prefix
+        } else {
+            Vec::new()
+        };
+        let next_pending = self
+            .pending_subscription
+            .as_ref()
+            .map(|p| (p.prefix_hash, p.width));
+        self.active_namespace != previous || next_pending != prev_pending
     }
 
     /// Set the version rolling mask after BIP 310 negotiation.
@@ -161,31 +468,39 @@ impl WorkBuilder {
         self.difficulty = difficulty;
     }
 
-    /// Reset the extranonce2 counter (called on clean_jobs).
-    pub fn reset_extranonce2(&mut self) {
-        self.extranonce2_counter = 0;
+    pub fn can_generate_work(&self) -> bool {
+        self.active_namespace
+            .is_some_and(|index| self.namespaces[index].next.is_some())
     }
 
-    /// Generate the next mining work unit from a Stratum job.
-    ///
-    /// Each call increments extranonce2, producing a unique coinbase
-    /// and therefore a unique merkle root and work unit.
-    pub fn next_work(&mut self, job: &StratumJob) -> MiningWork {
-        let extranonce2 = self.extranonce2_counter;
-        self.extranonce2_counter += 1;
+    /// A local solo tip defines a new block header domain.
+    pub(crate) fn reset_extranonce2_for_solo(&mut self) {
+        if let Some(index) = self.active_namespace {
+            self.namespaces[index].next = Some(0);
+        }
+        self.evicted_floors = fresh_width_floors();
+    }
 
-        // Cap extranonce2 to max value for the configured byte size
-        let max_en2 = max_extranonce2_value(self.extranonce2_size);
-        if self.extranonce2_counter > max_en2 {
+    /// Allocate a unique extranonce2 in the current pool namespace. Keep the
+    /// cursor across notifications so replay of an older job cannot reissue it.
+    pub fn next_work(&mut self, job: &StratumJob) -> Option<MiningWork> {
+        let active_idx = self.active_namespace?;
+        let seq = self.next_usage_seq();
+        let namespace = &mut self.namespaces[active_idx];
+        let extranonce2 = namespace.next?;
+        namespace.last_used_seq = seq;
+        if extranonce2 == max_extranonce2_value(namespace.width) {
+            namespace.next = None;
             warn!(
-                "WorkBuilder: extranonce2 counter wrapped (size={}), resetting",
-                self.extranonce2_size
+                "WorkBuilder: extranonce2 space exhausted (size={})",
+                namespace.width
             );
-            self.extranonce2_counter = 0;
+        } else {
+            namespace.next = Some(extranonce2 + 1);
         }
 
         // Format extranonce2 as hex string (little-endian, zero-padded)
-        let extranonce2_hex = format_extranonce2(extranonce2, self.extranonce2_size);
+        let extranonce2_hex = format_extranonce2(extranonce2, namespace.width);
         let extranonce2_bytes = hex::decode(&extranonce2_hex).unwrap_or_default();
 
         // Step 1: Build coinbase transaction
@@ -193,7 +508,7 @@ impl WorkBuilder {
         let coinbase2_bytes = hex::decode(&job.coinbase2).unwrap_or_default();
         let coinbase_tx = build_coinbase(
             &coinbase1_bytes,
-            &self.extranonce1,
+            &self.active_prefix,
             &extranonce2_bytes,
             &coinbase2_bytes,
         );
@@ -276,7 +591,8 @@ impl WorkBuilder {
         // Sha256d is byte-identical to the pre-seam difficulty_to_target).
         let share_target = difficulty_to_target_for(self.algorithm, self.difficulty);
 
-        MiningWork {
+        Some(MiningWork {
+            v1_work_epoch: job.v1_work_epoch,
             midstates,
             merkle4,
             ntime,
@@ -290,10 +606,10 @@ impl WorkBuilder {
             share_target,
             coinbase: coinbase_tx,
             merkle_branches,
-            nonce2_offset: coinbase1_bytes.len() + self.extranonce1.len(),
-            nonce2_size: self.extranonce2_size,
+            nonce2_offset: coinbase1_bytes.len() + self.active_prefix.len(),
+            nonce2_size: namespace.width,
             algorithm: self.algorithm,
-        }
+        })
     }
 
     /// Decode the outputs of the coinbase transaction the next call to
@@ -310,13 +626,14 @@ impl WorkBuilder {
         job: &StratumJob,
         extranonce2_override: u64,
     ) -> Option<CoinbaseDecoded> {
-        let extranonce2_hex = format_extranonce2(extranonce2_override, self.extranonce2_size);
+        let namespace = &self.namespaces[self.active_namespace?];
+        let extranonce2_hex = format_extranonce2(extranonce2_override, namespace.width);
         let extranonce2_bytes = hex::decode(&extranonce2_hex).ok()?;
         let coinbase1_bytes = hex::decode(&job.coinbase1).ok()?;
         let coinbase2_bytes = hex::decode(&job.coinbase2).ok()?;
         let coinbase_tx = build_coinbase(
             &coinbase1_bytes,
-            &self.extranonce1,
+            &self.active_prefix,
             &extranonce2_bytes,
             &coinbase2_bytes,
         );
@@ -1306,28 +1623,59 @@ mod tests {
     }
 
     #[test]
-    fn next_work_resets_extranonce2_counter_at_cap_for_large_sizes() {
-        // size 5: at the cap (2^40 - 1) the next increment must wrap-reset,
-        // instead of climbing past it and silently reusing extranonce2 values.
-        let job = StratumJob {
-            job_id: "j".into(),
-            prev_hash: "0".repeat(64),
-            coinbase1: "01".into(),
-            coinbase2: "02".into(),
-            merkle_branches: vec![],
-            version: "20000000".into(),
-            nbits: "1d00ffff".into(),
-            block_height: 0,
-            ntime: "5dbe6c00".into(),
-            clean_jobs: false,
-        };
-        let mut wb = WorkBuilder::new("aabbccdd", 5);
-        wb.extranonce2_counter = max_extranonce2_value(5); // 2^40 - 1
-        let _ = wb.next_work(&job);
-        assert_eq!(
-            wb.extranonce2_counter, 0,
-            "counter must reset at the size-5 cap (regression: stayed at 2^40)"
-        );
+    fn one_byte_extranonce_uses_all_values_once_and_preserves_exhaustion_after_reseed() {
+        let job = dedup_test_job();
+        let mut wb = WorkBuilder::new("aabbccdd", 1);
+        for value in u8::MIN..=u8::MAX {
+            let work = wb.next_work(&job).unwrap();
+            assert_eq!(work.extranonce2, format!("{value:02x}"));
+        }
+        assert!(!wb.can_generate_work());
+        assert!(wb.next_work(&job).is_none());
+
+        wb.set_extranonce("AABBCCDD", 1);
+        assert!(wb.next_work(&job).is_none());
+        wb.set_extranonce("aabbccee", 1);
+        assert_eq!(wb.next_work(&job).unwrap().extranonce2, "00");
+        wb.set_extranonce("aabbccdd", 1);
+        assert!(wb.next_work(&job).is_none());
+        wb.set_extranonce("aabbccee", 1);
+        assert_eq!(wb.next_work(&job).unwrap().extranonce2, "01");
+    }
+
+    #[test]
+    fn eight_byte_extranonce_uses_u64_max_once_without_overflow() {
+        let job = dedup_test_job();
+        let mut wb = WorkBuilder::new("aabbccdd", 8);
+        wb.namespaces[0].next = Some(u64::MAX - 1);
+
+        assert_eq!(wb.next_work(&job).unwrap().extranonce2, "feffffffffffffff");
+        assert_eq!(wb.next_work(&job).unwrap().extranonce2, "ffffffffffffffff");
+        assert!(!wb.can_generate_work());
+        assert!(wb.next_work(&job).is_none());
+    }
+
+    #[test]
+    fn repeated_subscriptions_keep_prior_cursors_and_full_history_refuses_unknown() {
+        let job = dedup_test_job();
+        let mut wb = WorkBuilder::new("aa00", 1);
+        let first_a = wb.next_work(&job).unwrap();
+        wb.begin_subscription("bb00", 1);
+        assert_eq!(wb.next_work(&job).unwrap().extranonce2, "00");
+        wb.begin_subscription("AA00", 1);
+        let next_a = wb.next_work(&job).unwrap();
+        assert_eq!(first_a.extranonce2, "00");
+        assert_eq!(next_a.extranonce2, "01");
+        assert_ne!(first_a.merkle_root, next_a.merkle_root);
+
+        for index in 2..MAX_EXTRANONCE_NAMESPACES {
+            wb.begin_subscription(&format!("{index:04x}"), 1);
+            assert!(wb.can_generate_work());
+        }
+        wb.begin_subscription("cc00", 1);
+        assert!(!wb.can_generate_work());
+        wb.begin_subscription("bb00", 1);
+        assert_eq!(wb.next_work(&job).unwrap().extranonce2, "01");
     }
 
     #[test]
@@ -1342,6 +1690,7 @@ mod tests {
 
     fn dedup_test_job() -> StratumJob {
         StratumJob {
+            v1_work_epoch: None,
             job_id: "j".into(),
             prev_hash: "0".repeat(64),
             coinbase1: "01".into(),
@@ -1363,7 +1712,7 @@ mod tests {
         // wasted ASICBoost slots and caused duplicate-share rejects).
         let mut wb = WorkBuilder::new("aabbccdd", 4);
         wb.set_version_mask(0x0000_2000);
-        let work = wb.next_work(&job);
+        let work = wb.next_work(&job).unwrap();
         assert_eq!(
             work.midstates.len(),
             2,
@@ -1374,7 +1723,7 @@ mod tests {
         // A mask with >= 2 free bits fills all 4 with distinct midstates.
         let mut wb2 = WorkBuilder::new("aabbccdd", 4);
         wb2.set_version_mask(0x0000_6000);
-        let work2 = wb2.next_work(&job);
+        let work2 = wb2.next_work(&job).unwrap();
         assert_eq!(
             work2.midstates.len(),
             4,
@@ -1964,7 +2313,7 @@ mod tests {
         let job = dedup_test_job();
         let mut wb = WorkBuilder::new("aabbccdd", 4);
         assert_eq!(wb.pow_algorithm(), PowAlgorithm::Sha256d);
-        let work = wb.next_work(&job);
+        let work = wb.next_work(&job).unwrap();
         assert_eq!(work.algorithm, PowAlgorithm::Sha256d);
         assert!(
             !work.midstates.is_empty(),
@@ -1982,7 +2331,7 @@ mod tests {
         job.coinbase1 = "0102030405".into(); // 5 bytes
         job.merkle_branches = vec!["11".repeat(32), "22".repeat(32)];
         let mut wb = WorkBuilder::new("aabbccdd", 4); // en1 = 4 bytes
-        let work = wb.next_work(&job);
+        let work = wb.next_work(&job).unwrap();
 
         // coinbase = coinbase1(5) + en1(4) + en2(4) + coinbase2(1)
         assert_eq!(work.coinbase.len(), 5 + 4 + 4 + 1);
@@ -2016,7 +2365,7 @@ mod tests {
         let mut wb = WorkBuilder::new_for_algorithm("aabbccdd", 4, PowAlgorithm::Scrypt1024);
         wb.set_version_mask(0x1FFF_E000); // must NOT produce rolled midstates
         wb.set_difficulty(1024.0);
-        let work = wb.next_work(&job);
+        let work = wb.next_work(&job).unwrap();
         assert_eq!(work.algorithm, PowAlgorithm::Scrypt1024);
         assert!(
             work.midstates.is_empty(),
@@ -2045,6 +2394,7 @@ mod tests {
         // change. Values captured from the P1 seam build whose full pre-seam
         // test suite (genesis + block-125552 pipeline pins) passed unchanged.
         let job = StratumJob {
+            v1_work_epoch: None,
             job_id: "golden".into(),
             prev_hash: "ab02cd818b9e567ee21793cddef299feb29ad444a41b85b8000008a300000000".into(),
             coinbase1: "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff20020862062f503253482f04b8864e5008".into(),
@@ -2059,7 +2409,7 @@ mod tests {
         let mut wb = WorkBuilder::new("aabbccdd", 4);
         wb.set_difficulty(256.0);
         wb.set_version_mask(0x1FFF_E000);
-        let work = wb.next_work(&job);
+        let work = wb.next_work(&job).unwrap();
 
         assert_eq!(work.algorithm, PowAlgorithm::Sha256d);
         assert_eq!(work.extranonce2, "00000000");

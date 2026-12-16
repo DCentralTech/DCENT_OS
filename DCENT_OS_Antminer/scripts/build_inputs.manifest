@@ -75,64 +75,64 @@
 #
 # =============================================================================
 
-e3d6cb69890118e75b34cf069ee9fd32d0671e192535f6cf83775e69935ea35c  
-4004015bba6ff3d64c7626d3be2e24bf4486fe4bad1261be7b880ca6ef693e1c  
-496a1e8a505ee929c7a5fdb3260d83c73396387deaf2ebb919faa02ee0d49a01  
-e7353cb4a4b06434f3fc36b203fb0c794c54dc70491d319c23b0df3bfdaab222  
-85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  
-10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  
+e3d6cb69890118e75b34cf069ee9fd32d0671e192535f6cf83775e69935ea35c  vendor-inputs/extractions/s9/kernel.bin
+4004015bba6ff3d64c7626d3be2e24bf4486fe4bad1261be7b880ca6ef693e1c  vendor-inputs/extractions/s9/sd_recovery_BOOT.BIN
+496a1e8a505ee929c7a5fdb3260d83c73396387deaf2ebb919faa02ee0d49a01  vendor-inputs/extractions/s9/mtd2_fpga1.bin
+e7353cb4a4b06434f3fc36b203fb0c794c54dc70491d319c23b0df3bfdaab222  vendor-inputs/extractions/s9se/inner/BOOT.bin
+85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  vendor-inputs/extractions/s9se/inner/uImage
+10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  vendor-inputs/extractions/s9se/inner/devicetree.dtb
 # MSKMINERS 1.2.2 SD ZIP bin/ resident inputs; exact existing native BM1391 pins.
 # Top-level recovery BOOT.bin has a different FPGA and is not admitted.
-e6b85d66e226856203588794afb56da458716129852848c2c6069cb0ba84ab32  
-85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  
-10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  
+e6b85d66e226856203588794afb56da458716129852848c2c6069cb0ba84ab32  vendor-inputs/extractions/mskminers/s15-1.2.2-sd/bin/BOOT.bin
+85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  vendor-inputs/extractions/mskminers/s15-1.2.2-sd/bin/uImage
+10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  vendor-inputs/extractions/mskminers/s15-1.2.2-sd/bin/devicetree.dtb
 # Exact unsupported NoPic analysis recipe; adding inputs does not promote its channel.
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-e9a976cef48abced73e240afbd70d7c15310f7fe65c1d83b9910d1545b0bec0a  
-c500204acdf9bc53b0062276f9bc25b5ccd6d568d032419979af89426a11fea7  
-b2bf659de0fcb33ec7541bf5a62201d2e95bc52e8e1c497ab9229d7cf350b253  
-f9317611efc031705af33d1b595db20c62802f7aa45a3afc64cedbb62527d005  
-b0444ad2a5e9b9e2b021ec756a40cb1448128545a42c77bdabb4363617d03579  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-f1c495fb5d70e619602eefc1764aface200fd53c29e92f4b23ffd4b003eb018e  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-853eab52798c2e564e6c8edb47967bbbafae54e83328a33d31ddd0ae0ff0ed15  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-3625d6f454aa398e3d8855791e32a6adcddca5d986d3151865095cb9b19dbe92  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-d2b87592ccf14a7d934c61db4a214b519ed991088663ecaadc0e70b5e12c6c79  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-656e892b34d6559f59bd7c4b8f64234d1931b337db38caa89353d936d746e92c  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-2c2aca134728f17e853701ad860956de933f96a0ada5b0eeae42d6e338af8710  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-bf32b8780802346d7ec433feeee82f7f24199f6b69505d4da46d4d7d68c7ef14  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-eb26f9b22fdfc806fd612b5e11284541b9c8bf6836d3fcdaa4d97e5d5791bba5  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-1555b13eeec9be880c0df19ad626308bbc45d8a2117738296b5122201c99ffce  
-d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  
-540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  
-24699f1a8a3b279d22853d173dd8803fdd93dd2dc1cf1f3a0ec403c717189ece  
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install/devicetree.dtb
+e9a976cef48abced73e240afbd70d7c15310f7fe65c1d83b9910d1545b0bec0a  vendor-inputs/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install/rootfs/etc/fw-info
+c500204acdf9bc53b0062276f9bc25b5ccd6d568d032419979af89426a11fea7  vendor-inputs/extractions/s9/s9_devicetree.dtb
+b2bf659de0fcb33ec7541bf5a62201d2e95bc52e8e1c497ab9229d7cf350b253  vendor-inputs/extractions/s19j/kernel.bin
+f9317611efc031705af33d1b595db20c62802f7aa45a3afc64cedbb62527d005  vendor-inputs/extractions/s19j/fpga_bitstream.bit
+b0444ad2a5e9b9e2b021ec756a40cb1448128545a42c77bdabb4363617d03579  vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s19jpro/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s19jpro/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+f1c495fb5d70e619602eefc1764aface200fd53c29e92f4b23ffd4b003eb018e  vendor-inputs/extractions/vnish-farm/s19jpro/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s19jpro-plus/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s19jpro-plus/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+853eab52798c2e564e6c8edb47967bbbafae54e83328a33d31ddd0ae0ff0ed15  vendor-inputs/extractions/vnish-farm/s19jpro-plus/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s19jpro-a/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s19jpro-a/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+3625d6f454aa398e3d8855791e32a6adcddca5d986d3151865095cb9b19dbe92  vendor-inputs/extractions/vnish-farm/s19jpro-a/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s19xp/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s19xp/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+d2b87592ccf14a7d934c61db4a214b519ed991088663ecaadc0e70b5e12c6c79  vendor-inputs/extractions/vnish-farm/s19xp/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s19j-xp/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s19j-xp/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+656e892b34d6559f59bd7c4b8f64234d1931b337db38caa89353d936d746e92c  vendor-inputs/extractions/vnish-farm/s19j-xp/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s19kpro/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s19kpro/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+2c2aca134728f17e853701ad860956de933f96a0ada5b0eeae42d6e338af8710  vendor-inputs/extractions/vnish-farm/s19kpro/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s21/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s21/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+bf32b8780802346d7ec433feeee82f7f24199f6b69505d4da46d4d7d68c7ef14  vendor-inputs/extractions/vnish-farm/s21/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s21pro/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s21pro/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+eb26f9b22fdfc806fd612b5e11284541b9c8bf6836d3fcdaa4d97e5d5791bba5  vendor-inputs/extractions/vnish-farm/s21pro/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/s21xp/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/s21xp/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+1555b13eeec9be880c0df19ad626308bbc45d8a2117738296b5122201c99ffce  vendor-inputs/extractions/vnish-farm/s21xp/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
+d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6  vendor-inputs/extractions/vnish-farm/t21/vnishfarm-1.2.6-rc5-aml-nand-install/vmlinux.bin
+540c1770543d9620e106ea4287c2a534f5efd85c912e97d6be6295930506b257  vendor-inputs/extractions/vnish-farm/t21/vnishfarm-1.2.6-rc5-aml-nand-install/devicetree.dtb
+24699f1a8a3b279d22853d173dd8803fdd93dd2dc1cf1f3a0ec403c717189ece  vendor-inputs/extractions/vnish-farm/t21/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info
 cee0087b1f1205b73996651b99acd3a926d136e71047048f1758ffcec69b1ca2  DCENT_OS_Antminer/buildroot/dl/toolchain-external-custom/gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz
-8ddf0498b19949fcf52cb186c5e31dfb27c06e410817c9193424a44604736648  
-85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  
-10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  
+8ddf0498b19949fcf52cb186c5e31dfb27c06e410817c9193424a44604736648  vendor-inputs/extractions/asicminingsupplies/t17e-om-20210108/fw/BOOT.bin
+85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  vendor-inputs/extractions/asicminingsupplies/t17e-om-20210108/fw/uImage
+10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  vendor-inputs/extractions/asicminingsupplies/t17e-om-20210108/fw/devicetree.dtb
 
 # Exact S17e source provenance; shared bytes do not alias target identity.
-8ddf0498b19949fcf52cb186c5e31dfb27c06e410817c9193424a44604736648  
-85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  
-10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  
+8ddf0498b19949fcf52cb186c5e31dfb27c06e410817c9193424a44604736648  vendor-inputs/extractions/asicminingsupplies/s17e-om-20210108/fw/BOOT.bin
+85f7da5f8205a684acb057ce7268d2e395bc4f39e5ae4c088bbf4ede1fcb638f  vendor-inputs/extractions/asicminingsupplies/s17e-om-20210108/fw/uImage
+10a0199be8a638c4bf319a623362a89b6bee38f732ab00204df499a2f25ad2ea  vendor-inputs/extractions/asicminingsupplies/s17e-om-20210108/fw/devicetree.dtb
 
 # Pinned u-boot mkimage for the native AM2 fabric FIT pin (authority chain:
 # AM2_BOOT_PINS == the hardware-validated intermediate card's bytes, built

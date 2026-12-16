@@ -1,8 +1,7 @@
 # DCENT_OS Mining Daemon Configuration - Antminer S19j Pro AM335x BB
 #
 # Installed-image profile for the S19J_IO_BOARD_V2_0 control board (AM335x
-# BeagleBone, dsPIC fw89 rail control, BM1362). Mining ships OFF with an empty
-# pool/worker by default — configure your pool and worker, then enable mining.
+# BeagleBone, dsPIC fw89 rail control, BM1362). Set the pool and worker to request mining after runtime admission.
 
 [general]
 hostname = "dcentos-s19jpro-bb"
@@ -15,7 +14,7 @@ worker = ""
 password = "x"
 
 [mining]
-enabled = false
+enabled = true
 frequency_mhz = 400
 voltage_mv = 13700
 suggest_difficulty = 256
@@ -46,13 +45,13 @@ http_port = 8080
 websocket = true
 
 [watchdog]
-enabled = false
+enabled = true
 
 [hash_on_disconnect]
 enabled = false
 
 [autotuner]
-# Autotune is ON by default (operator decision 2026-09-01). Safety contract:
+# Autotune ships off by default (D19). Safety contract:
 # the tuner REFUSES to tune blind - every frequency/voltage step validates
 # against the variant BoardDesc cut-ladder + published envelope BEFORE
 # execution; variants with unknown/missing envelope datums surface
@@ -60,4 +59,4 @@ enabled = false
 # profile until health + fans + temp-in-envelope (+ ExperimentalOptIn
 # operator ack) pass. Voltage autotune on am2 stays behind the
 # DCENT_AM2_VOLTAGE_AUTOTUNE live-safety fence.
-enabled = true
+enabled = false

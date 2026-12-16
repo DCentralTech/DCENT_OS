@@ -11,7 +11,7 @@ REPO_ROOT=$(CDPATH= cd -- "$PROJECT_ROOT/../.." && pwd)
 . "$SCRIPT_DIR/lib/release_envelope.sh"
 
 KEY_PATH=${1:-}
-MANIFEST_PATH=${2:-"$REPO_ROOT/knowledge-base/firmware-archive/stock-bitmain-manifest.json"}
+MANIFEST_PATH=${2:-"$REPO_ROOT/vendor-inputs/firmware-archive/stock-bitmain-manifest.json"}
 SIG_OUT_PATH=${3:-"${MANIFEST_PATH}.sig.candidate"}
 PUBKEY_PATH=${DCENT_RELEASE_PUBKEY_FILE:-}
 
@@ -59,6 +59,6 @@ SIG_LEN=$(wc -c < "$SIG_OUT_PATH" | tr -d '[:space:]')
 echo "Verified stock-manifest signature candidate: $SIG_OUT_PATH"
 echo "No existing signature pathname was overwritten."
 echo "After review, copy these exact candidate bytes to both tracked files:"
-echo "  $REPO_ROOT/knowledge-base/firmware-archive/stock-bitmain-manifest.json.sig"
+echo "  $REPO_ROOT/vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig"
 echo "  $PROJECT_ROOT/dcentrald/dcentrald-api/assets/stock-bitmain-manifest.json.sig"
 echo "Then rebuild with DCENT_MANIFEST_PUBLIC_KEY_HEX derived from the trusted public key."

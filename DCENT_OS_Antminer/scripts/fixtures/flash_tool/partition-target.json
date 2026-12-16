@@ -1,0 +1,11 @@
+{
+   "blockdevices": [
+      {
+         "name": "mmcblk0", "type": "disk", "size": "29.7G", "model": "SR32G",
+         "rm": "1", "ro": "0", "mountpoints": null,
+         "children": [
+            {"name": "mmcblk0p1", "type": "part", "size": "29.7G", "model": null, "rm": "1", "ro": "0", "mountpoints": [null]}
+         ]
+      }
+   ]
+}

@@ -45,6 +45,7 @@ use tonic::{service::Interceptor, transport::Server, Request, Response, Status};
 use tracing::info;
 
 pub mod constraints;
+pub mod tls;
 
 // ---------------------------------------------------------------------------
 // SEC-W24-4 — Bearer auth interceptor (release-image gated).
@@ -101,6 +102,8 @@ pub enum GrpcServeError {
     MissingReleaseToken,
     #[error("gRPC startup refused: {0}")]
     InvalidReleaseToken(#[from] GrpcTokenError),
+    #[error("gRPC TLS mode failed: {0}")]
+    Tls(#[from] crate::tls::GrpcTlsError),
     #[error("gRPC reflection service construction failed: {0}")]
     Reflection(String),
     #[error("gRPC transport failed: {0}")]

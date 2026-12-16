@@ -25,7 +25,7 @@ CONFIRMATION = b"RESET DCENT_OS SETTINGS\n"
 MARKER = "data/dcent/reset-settings"
 SETTINGS = (
     "data/dcent/auth.json", "data/dcent/authorized_keys",
-    "data/dcent/setup.json", "data/dcent/onboarding.json",
+    "data/dcent/setup.json", "data/dcent/onboarding.json", "data/dcent/commissioning.pending",
     "data/dcent/safety_ack.json", "data/dcent/install_intent.json",
     "data/dcentos-compat",
 )
@@ -102,11 +102,18 @@ def reset(root, stop, status, reboot=None, *, verify, boot=False):
         raise ValueError("oversized immutable default")
     content = default.read_bytes()
     config = tomllib.loads(content.decode("utf-8"))
-    if config.get("mining", {}).get("enabled") is not False:
-        raise ValueError("image default must explicitly disable mining")
     def verify_default():
         result = subprocess.run(verify, check=True, capture_output=True, timeout=20)
         proof = json.loads(result.stdout)
+        profile = proof.get("manifest_profile", "dcentos-runtime-image/v1")
+        enabled = config.get("mining", {}).get("enabled")
+        if profile == "dcentos-runtime-image/v2":
+            pool = config.get("pool")
+            if (enabled is not True or not isinstance(pool, dict)
+                    or pool.get("url") != "" or pool.get("worker") != ""):
+                raise ValueError("A7 reset requires an enabled, unconfigured owner pool")
+        elif profile != "dcentos-runtime-image/v1" or enabled is not False:
+            raise ValueError("legacy image default must explicitly disable mining")
         if (proof.get("settings_default_sha256") != hashlib.sha256(content).hexdigest()
                 or proof.get("bytes") != len(content)):
             raise ValueError("default bytes differ from compiled-key signed image verification")

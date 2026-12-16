@@ -25,39 +25,46 @@ LEDGER_PATH = (
 
 EXPECTED_COUNTS = {
     "aging_tracker": 10,
-    "bad_chip_actuation": 12,
-    "bad_chip_supervisor": 21,
-    "binary_search": 20,
+    "bad_chip_actuation": 13,
+    "bad_chip_supervisor": 22,
+    "binary_search": 22,
     "chain_voltage": 4,
+    "chain_field_guard": 7,
     "chip_geometry": 0,
-    "chip_health": 14,
-    "chip_stats": 11,
-    "config": 52,
+    "chip_health": 16,
+    "chip_stats": 18,
+    "config": 68,
     "dps": 4,
     "dps_governor": 26,
-    "dvfs": 5,
+    "dvfs": 7,
     "efficiency": 15,
+    "efficiency_replay": 4,
     "error_model": 7,
     "event_log": 0,
     "fleet": 15,
     "mcr_fit": 3,
-    "power_budget": 37,
-    "power_pid": 31,
+    "mcr_online": 9,
+    "measured_efficiency": 12,
+    "power_budget": 39,
+    "power_pid": 42,
     "profile": 12,
     "profitability": 18,
     "pvt_envelope": 33,
-    "schedule": 6,
+    "schedule": 8,
+    "selfcal": 36,
     "silicon_profile_select": 6,
     "silicon_report": 19,
-    "state_persistence": 3,
-    "telemetry": 9,
-    "thermal_comp": 19,
+    "state_persistence": 4,
+    "telemetry": 10,
+    "thermal_comp": 22,
     "tune_guard": 16,
-    "tuner": 55,
+    "tuner": 91,
     "tuner_stability": 8,
+    "verified_profile_ladder": 6,
     "vnish_phase_fsm": 14,
-    "voltage_domain": 5,
+    "voltage_domain": 6,
     "voltage_search": 17,
+    "watts_anchor": 17,
 }
 
 EXPECTED_TEST_HELPERS = {
@@ -68,10 +75,13 @@ EXPECTED_TEST_HELPERS = {
     "last_resolved_power_target_watts_for_test",
     "runtime_status_for_test",
     "set_chain_hardware_identity_for_test",
+    "set_last_power_sample_for_test",
     "set_night_hour_override_for_test",
     "set_target_mode_for_test",
     "tick_runtime_commands_for_test",
     "tick_silicon_profile_targets_for_test",
+    "watt_voltage_disabled_for_test",
+    "watt_voltage_verified_rail_for_test",
 }
 
 
@@ -117,19 +127,19 @@ class DcentraldAutotunerModuleRegistryTests(unittest.TestCase):
             {name: row["tests"] for name, row in self.modules.items()},
             EXPECTED_COUNTS,
         )
-        self.assertEqual(sum(EXPECTED_COUNTS.values()), 527)
+        self.assertEqual(sum(EXPECTED_COUNTS.values()), 706)
         self.assertEqual(
             self.registry["private_modules"][0]["tests"],
             2,
         )
         self.assertEqual(
             self.registry["crate_root_test_prefixes"],
-            [{"prefix": "tests", "tests": 6}],
+            [{"prefix": "tests", "tests": 7}],
         )
-        self.assertEqual(self.registry["module_scoped_tests"], 527)
+        self.assertEqual(self.registry["module_scoped_tests"], 706)
         self.assertEqual(self.registry["private_module_tests"], 2)
-        self.assertEqual(self.registry["crate_root_tests"], 6)
-        self.assertEqual(self.registry["total_tests"], 535)
+        self.assertEqual(self.registry["crate_root_tests"], 7)
+        self.assertEqual(self.registry["total_tests"], 715)
 
     def test_feature_profile_is_exact_and_remains_test_only(self) -> None:
         tuner = (AUTOTUNER_ROOT / "src" / "tuner.rs").read_text(encoding="utf-8")
@@ -147,16 +157,16 @@ class DcentraldAutotunerModuleRegistryTests(unittest.TestCase):
                 {
                     "profile": "default",
                     "features": [],
-                    "public_modules": 34,
+                    "public_modules": 41,
                     "extra_public_test_helper_methods": [],
-                    "tests": 535,
+                    "tests": 715,
                 },
                 {
                     "profile": "test_helpers",
                     "features": ["test-helpers"],
-                    "public_modules": 34,
+                    "public_modules": 41,
                     "extra_public_test_helper_methods": sorted(EXPECTED_TEST_HELPERS),
-                    "tests": 535,
+                    "tests": 715,
                     "authority_ceiling": self.registry["feature_profiles"][1][
                         "authority_ceiling"
                     ],

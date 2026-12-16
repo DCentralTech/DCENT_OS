@@ -169,15 +169,21 @@ TARBALL="$OUTPUT_DIR/$TAR_NAME"
     exit 2
 }
 
+# Hard-link publication requires staging on the destination filesystem.
+# A caller TMPDIR (often tmpfs) must not make valid native extraction fail.
+TMPDIR="$(mktemp -d "$OUTPUT_DIR/.native-install.XXXXXX")"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+# Validate and extract one owned snapshot. A concurrent package producer may
+# replace or rewrite the public tarball after validation has returned.
+PACKAGE_SNAPSHOT="$TMPDIR/validated-package.tar"
+cp -- "$TARBALL" "$PACKAGE_SNAPSHOT"
 DCENT_ALLOW_UNSIGNED_SYSUPGRADE="${DCENT_ALLOW_UNSIGNED_SYSUPGRADE:-0}" \
 DCENT_PACKAGE_STATUS="${DCENT_PACKAGE_STATUS:-release}" \
 DCENT_REQUIRE_INSTALLABLE_PACKAGE=1 \
-    bash "$SCRIPT_DIR/pre_flash_validate.sh" --package-only "$TARBALL" "$BOARD_PKG_NAME"
+    bash "$SCRIPT_DIR/pre_flash_validate.sh" --package-only "$PACKAGE_SNAPSHOT" "$BOARD_PKG_NAME"
 
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
-
-tar -xf "$TARBALL" -C "$TMPDIR" "$ROOT_MEMBER"
+tar -xf "$PACKAGE_SNAPSHOT" -C "$TMPDIR" "$ROOT_MEMBER"
 STAGED_ROOT="$TMPDIR/native-rootfs.bin"
 cp "$TMPDIR/$ROOT_MEMBER" "$STAGED_ROOT"
 
@@ -198,8 +204,9 @@ ROOT_SHA=$(sha256sum "$STAGED_ROOT" | awk '{print $1}')
 
 # Publish with a no-replace hard-link operation. Unlike cp/redirection, ln
 # fails atomically if a regular file, hard link, or symlink appeared at the
-# destination after the preflight check, so an alias can never be followed.
-ln "$STAGED_ROOT" "$BIN_PATH" || {
+# destination after the preflight check. --no-target-directory also refuses
+# a raced directory or symlink to one instead of publishing inside it.
+ln --no-target-directory -- "$STAGED_ROOT" "$BIN_PATH" || {
     echo "ERROR: native-image output appeared during publication; refusing: $BIN_PATH" >&2
     exit 1
 }

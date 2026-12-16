@@ -1,0 +1,63 @@
+{
+  "origin": "First-party synthetic SV1 transcript. Python hashlib SHA256d over serialized headers. Test target allows roughly one in 4096 headers.",
+  "notify": {
+    "job_id": "cv-fixture",
+    "previous": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "coinbase1": "4235",
+    "coinbase2": "4356",
+    "branches": [
+      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    ],
+    "version": "20000000",
+    "nbits": "1d00ffff",
+    "ntime": "6553f100"
+  },
+  "extranonce1": "42",
+  "extranonce2_size": 1,
+  "version_mask": "00006000",
+  "target": "000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "rows": [
+    {
+      "extra": "00",
+      "merkle": "59acd6360a9fefccdd92c30b306d33ccba118d06564cd7114fea52bd3db08a87",
+      "bits": 0,
+      "nonce": 6351,
+      "header": "0000002003020100070605040b0a09080f0e0d0c13121110171615141b1a19181f1e1d1c59acd6360a9fefccdd92c30b306d33ccba118d06564cd7114fea52bd3db08a8700f15365ffff001dcf180000",
+      "hash_be": "000851b3b81413925b72ae8116556071ea4c8670ae5e9be1db116e6987bcb3f2",
+      "rx": {
+        "j": "aa55cf1800000000000089",
+        "k": "aa55cf1800000000000089",
+        "xp": "aa55cf1800000000000089"
+      },
+      "wrong_target_rx": "aa55000000000000000098"
+    },
+    {
+      "extra": "01",
+      "merkle": "729695362ef15aeb9af375278364b30578d45774bc0f24ba876a10b644393d2d",
+      "bits": 1,
+      "nonce": 1655,
+      "header": "0020002003020100070605040b0a09080f0e0d0c13121110171615141b1a19181f1e1d1c729695362ef15aeb9af375278364b30578d45774bc0f24ba876a10b644393d2d00f15365ffff001d77060000",
+      "hash_be": "000f32b54d9fbc8dc7bd7ef8d945f22860ccd098051357501ade0c5df14c7b5c",
+      "rx": {
+        "j": "aa55770600000030000199",
+        "k": "aa55770600000001000198",
+        "xp": "aa5577060000001800019b"
+      },
+      "wrong_target_rx": "aa5500000000003000018a"
+    },
+    {
+      "extra": "02",
+      "merkle": "70b4e4231f546f42800cf70ab536557ae48458a707586ae3c6d387c2bd91ef3a",
+      "bits": 2,
+      "nonce": 3471,
+      "header": "0040002003020100070605040b0a09080f0e0d0c13121110171615141b1a19181f1e1d1c70b4e4231f546f42800cf70ab536557ae48458a707586ae3c6d387c2bd91ef3a00f15365ffff001d8f0d0000",
+      "hash_be": "0000884860bda684cee6bee0a73c7cdc2d314d921669301ac692e11d60420066",
+      "rx": {
+        "j": "aa558f0d0000006000029e",
+        "k": "aa558f0d0000000200029c",
+        "xp": "aa558f0d0000003000029a"
+      },
+      "wrong_target_rx": "aa55000000000060000299"
+    }
+  ]
+}

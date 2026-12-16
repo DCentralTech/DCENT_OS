@@ -20,7 +20,7 @@
 //!
 //!    (425,084 B; the CVCtrl variant is byte-identical apart from BuildID).
 //!    The `bitmain_flush_api` path was xref'd end to end.
-//! 3. **AMTC S19k Pro factory jig**
+//! 3. **AMTC S19k Pro factory jig** -
 //!    (2,087,696 B, ELF32 ARM EABI5, dynamic, stripped, THUMB code).
 //!
 //! Headline (negative) result: **no held firmware was found to emit any

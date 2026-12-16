@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Test-only raw NAND replay inside the runner's disposable virtme guest.
 
-The public entry points always check the real guest, module and character
-devices. Pure page iteration below opens no device and grants no write access.
+The public entry points always check the real guest, module, exact route-bound
+partition label/index mapping, geometry, and character devices before opening
+any writable target. Pure page iteration below opens no device and grants no
+write access.
 """
 from __future__ import annotations
 
@@ -13,7 +15,12 @@ from pathlib import Path
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 from nandsim_snapshot import SnapshotError, allocated_pages, load_snapshot, regular, sha
 
@@ -22,7 +29,18 @@ RELEASE = "5.15.0-181-generic"
 KERNEL_SHA = "6d08ef6d2f4c8e609cb91a512e7f37e85e9077561667da10de8f44e2eec6d85d"
 MODULE_SHA = "6f16a506ede045c51f3a39a0dfb71e13c96683ed2b9ed99547f73cbf6d4e1e5d"
 MODULE = Path("/lib/modules") / RELEASE / "kernel/drivers/mtd/nand/raw/nandsim.ko"
+
+# Route-bound simulator partition block maps (all tile 2048 x 128 KiB = 256 MiB).
 PART_BLOCKS = (64, 96, 16, 16, 4, 4, 696, 456, 456, 240)
+S9_STOCK3_PART_BLOCKS = (256, 1152, 640)
+S9_BRAIINS10_PART_BLOCKS = (4, 20, 16, 16, 4, 4, 176, 760, 760, 288)
+LAYOUTS = {
+    "am2-first-install-v1": PART_BLOCKS,
+    "s9-stock3-first-install-v1": S9_STOCK3_PART_BLOCKS,
+    "s9-braiins10-v1": S9_BRAIINS10_PART_BLOCKS,
+}
+DEFAULT_ROUTE = "am2-first-install-v1"
+
 PAGE, RAW_PAGE, ERASE = 2048, 2112, 131072
 ERASED = b"\xff" * RAW_PAGE
 
@@ -31,11 +49,19 @@ def token_is_valid(value):
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
-def guard(token: str):
-    """Refuse before opening a writable device outside this exact guest."""
+def layout_for_route(route: str | None) -> tuple[str, tuple[int, ...]]:
+    selected = DEFAULT_ROUTE if route is None else route
+    if selected not in LAYOUTS:
+        raise SnapshotError(f"unsupported simulated NAND route layout: {selected!r}")
+    return selected, LAYOUTS[selected]
+
+
+def guard(token: str, *, route: str | None = None):
+    """Refuse before opening a writable device outside this exact guest and route."""
+    selected_route, part_blocks = layout_for_route(route)
     if (os.name != "posix" or os.geteuid() != 0 or os.uname().release != RELEASE
             or not token_is_valid(token)
-            or os.environ.get("DCENT_DISPOSABLE_VIRTME") != "am2-first-install-v1"):
+            or os.environ.get("DCENT_DISPOSABLE_VIRTME") != selected_route):
         raise SnapshotError("exact disposable root guest and run token required")
     if not {"nopti", "no5lvl"}.issubset(Path("/proc/cmdline").read_text().split()):
         raise SnapshotError("snapshot requires the explicit four-level kernel mapping")
@@ -52,13 +78,18 @@ def guard(token: str):
             raise SnapshotError("unmodeled simulator fault/ECC mode: " + name)
     devices = []
     rows = Path("/proc/mtd").read_text().splitlines()[1:]
-    if len(rows) != len(PART_BLOCKS):
-        raise SnapshotError("exclusive ten-partition simulated NAND required")
-    for index, blocks in enumerate(PART_BLOCKS):
+    if len(rows) != len(part_blocks):
+        raise SnapshotError(
+            f"exclusive {len(part_blocks)}-partition simulated NAND required for {selected_route}"
+        )
+    for index, blocks in enumerate(part_blocks):
         fields = rows[index].split()
+        expected_label = f'"NAND simulator partition {index}"'
         if (fields[:3] != [f"mtd{index}:", f"{blocks*ERASE:08x}", "00020000"]
-                or "NAND simulator" not in " ".join(fields[3:])):
-            raise SnapshotError("exact nandsim partition inventory differs")
+                or " ".join(fields[3:]) != expected_label):
+            raise SnapshotError(
+                f"exact nandsim partition inventory differs at mtd{index}: expected {expected_label}"
+            )
         node = Path(f"/sys/class/mtd/mtd{index}")
         for field, expected in (("size", blocks*ERASE), ("erasesize", ERASE),
                                 ("writesize", PAGE), ("oobsize", 64)):
@@ -67,7 +98,9 @@ def guard(token: str):
         device = Path(f"/dev/mtd{index}")
         info = device.lstat()
         major, minor = map(int, (node / "dev").read_text().strip().split(":"))
-        if not stat.S_ISCHR(info.st_mode) or info.st_rdev != os.makedev(major, minor):
+        if (stat.S_ISLNK(info.st_mode)
+                or not stat.S_ISCHR(info.st_mode)
+                or info.st_rdev != os.makedev(major, minor)):
             raise SnapshotError("exact real simulated character device required")
         devices.append((device, blocks))
     return tuple(devices)
@@ -93,8 +126,8 @@ def bad_blocks(devices):
     return found
 
 
-def runtime_binding(token: str):
-    devices = guard(token)
+def runtime_binding(token: str, *, route: str | None = None):
+    devices = guard(token, route=route)
     symbols = [line.split() for line in Path("/proc/kallsyms").read_text().splitlines()
                if line.split()[2:] == ["nsmtd", "[nandsim]"]]
     if len(symbols) != 1 or int(symbols[0][0], 16) == 0:
@@ -107,20 +140,20 @@ def runtime_binding(token: str):
             "bad_blocks": bad_blocks(devices)}
 
 
-def replay_runs(allocation: bytes, pages: bytes):
+def replay_runs(allocation: bytes, pages: bytes, *, part_blocks: tuple[int, ...] = PART_BLOCKS):
     """Yield bounded contiguous raw records; preserve allocated all-FF pages."""
     if len(allocation) != 16384 or len(pages) != sum(value.bit_count() for value in allocation) * RAW_PAGE:
         raise SnapshotError("complete bounded raw allocation map required")
     partition, first_page = 0, 0
     start, pending = None, bytearray()
     for page, raw in allocated_pages(allocation, pages):
-        while page >= first_page + PART_BLOCKS[partition] * (ERASE // PAGE):
+        while page >= first_page + part_blocks[partition] * (ERASE // PAGE):
             if pending:
                 yield partition, start*PAGE, bytes(pending)
                 start, pending = None, bytearray()
-            first_page += PART_BLOCKS[partition] * (ERASE // PAGE)
+            first_page += part_blocks[partition] * (ERASE // PAGE)
             partition += 1
-            if partition == len(PART_BLOCKS):
+            if partition == len(part_blocks):
                 raise SnapshotError("raw allocation exceeds simulator partitions")
         local_page = page - first_page
         if pending and (local_page != start + len(pending)//RAW_PAGE or len(pending) >= RAW_PAGE*64):
@@ -171,16 +204,17 @@ def compare_raw(devices, allocation: bytes, pages: bytes):
     return digest.hexdigest()
 
 
-def replay(directory: Path, token: str):
+def replay(directory: Path, token: str, *, route: str | None = None):
     meta, allocation, pages, _ = load_snapshot(directory, kernel_sha256=KERNEL_SHA, module_sha256=MODULE_SHA)
-    devices = guard(token)
+    selected_route, part_blocks = layout_for_route(route or meta.get("route"))
+    devices = guard(token, route=selected_route)
     # No existing contents are erased to make this precondition pass.
     if bad_blocks(devices):
         raise SnapshotError("fresh replay guest already has bad-block state")
     compare_raw(devices, bytes(16384), b"")
     with tempfile.TemporaryDirectory(prefix="dcent-raw-replay-") as temporary:
         piece = Path(temporary) / "pages.raw"
-        for partition, offset, raw in replay_runs(allocation, pages):
+        for partition, offset, raw in replay_runs(allocation, pages, part_blocks=part_blocks):
             piece.write_bytes(raw)
             result = subprocess.run(["nandwrite", "-q", "-n", "-N", "-o", "-s", str(offset),
                                      str(devices[partition][0]), str(piece)], capture_output=True, timeout=30)
@@ -190,4 +224,4 @@ def replay(directory: Path, token: str):
     if bad_blocks(devices) != meta["bad_blocks"]:
         raise SnapshotError("fresh guest MTD bad-block decisions differ after raw replay")
     return {"raw_nand_oob_sha256": observed, "bad_blocks": meta["bad_blocks"],
-            "boundary": meta["boundary"], "raw_readback": "verified"}
+            "boundary": meta["boundary"], "route": selected_route, "raw_readback": "verified"}

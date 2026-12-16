@@ -109,6 +109,7 @@ function stubHeaterTelemetry(withProvenance = true) {
   cy.intercept('GET', '/api/status', {
     statusCode: 200,
     body: {
+      mining_capable: true, mining_operation: { consent: 'covered', interlock: 'clear', pool_configured: true, hashing: true },
       hashrate_ghs: 13500,
       uptime_s: 3600,
       accepted: 12,

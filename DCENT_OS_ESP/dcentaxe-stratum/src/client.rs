@@ -218,6 +218,14 @@ pub struct StratumClient {
     /// Session state (extranonce, difficulty, version mask, etc.)
     pub session: SessionState,
 
+    /// Generation of work the authorized V1 connection can submit.
+    v1_work_epoch: Option<V1WorkEpoch>,
+
+    /// Last prev_hash published on the current authorized V1 session, used to
+    /// advance the local work epoch when prev_hash changes even if
+    /// `clean_jobs=false` (including across the early-authorized-job boundary).
+    current_v1_prev_hash: Option<String>,
+
     /// Incrementing ID for share submissions.
     next_submit_id: u64,
 
@@ -323,6 +331,8 @@ impl StratumClient {
             donation_cycle_started_at: std::time::Instant::now(),
             stream: None,
             session: SessionState::default(),
+            v1_work_epoch: None,
+            current_v1_prev_hash: None,
             next_submit_id: ID_SUBMIT_BASE,
             event_tx,
             share_rx,
@@ -666,11 +676,11 @@ impl StratumClient {
         true
     }
 
-    /// Quick reachability test: DNS resolve + TCP connect with 5s timeout.
+    /// Quick reachability test: transport validation + DNS resolve + TCP connect with 5s timeout.
     fn check_pool_reachable(url: &str, port: u16) -> Result<(), String> {
         use std::net::{TcpStream, ToSocketAddrs};
-        let host = endpoint_host_from_url(url);
-        let addr = format!("{}:{}", host, port);
+        let parsed = parse_pool_endpoint(url, port).map_err(|e| e.to_string())?;
+        let addr = format!("{}:{}", parsed.host, port);
         let socket_addr = addr
             .to_socket_addrs()
             .map_err(|e| format!("DNS failed: {}", e))?
@@ -732,7 +742,7 @@ impl StratumClient {
             }
 
             match self.connect_and_handshake() {
-                Ok(()) => {
+                Ok(early_job) => {
                     self.consecutive_failures = 0;
                     self.with_status_mut(|status| {
                         status.last_connect_cause = "handshake_complete".to_string();
@@ -761,30 +771,7 @@ impl StratumClient {
                     }
                     self.backoff_secs = INITIAL_BACKOFF_SECS;
 
-                    // Send session data so the mining dispatcher can create a WorkBuilder.
-                    // Without this, the dispatcher never knows extranonce1/extranonce2_size
-                    // and generate_next_work() returns None forever.
-                    self.drain_pending_share_queue();
-                    let _ = self.event_tx.send(StratumEvent::ExtranonceChanged {
-                        extranonce1: self.session.extranonce1.clone(),
-                        extranonce2_size: self.session.extranonce2_size,
-                    });
-
-                    // Send initial difficulty if pool set it during handshake
-                    if self.session.difficulty > 0.0 {
-                        let _ = self
-                            .event_tx
-                            .send(StratumEvent::DifficultyChanged(self.session.difficulty));
-                    }
-
-                    // Send version mask if negotiated
-                    if self.session.version_mask != 0 {
-                        let _ = self
-                            .event_tx
-                            .send(StratumEvent::VersionMaskChanged(self.session.version_mask));
-                    }
-
-                    let _ = self.event_tx.send(StratumEvent::Reconnected);
+                    self.publish_connected(early_job);
                     self.sync_status(None);
                 }
                 Err(e) => {
@@ -848,13 +835,18 @@ impl StratumClient {
                         status.last_disconnect_unix_ms = Self::current_unix_ms();
                     });
                     self.record_status_event(StratumEventKind::Disconnect, e.clone());
-                    let _ = self.event_tx.send(StratumEvent::Disconnected);
                     self.sync_status(None);
                 }
             }
 
+            // Every completed socket, including failback and donation switches,
+            // closes its dispatcher work epoch before a new handshake starts.
+            let _ = self.event_tx.send(StratumEvent::Disconnected);
             self.stream = None;
             self.session.authorized = false;
+            self.session.difficulty = 0.0;
+            self.v1_work_epoch = None;
+            self.current_v1_prev_hash = None;
             self.session.extranonce_subscribe_requested = false;
             self.session.extranonce_subscribe_accepted = false;
             if immediate_reconnect {
@@ -873,6 +865,39 @@ impl StratumClient {
 
             self.do_backoff();
         }
+    }
+
+    fn publish_connected(&mut self, early_job: Option<StratumJob>) {
+        self.drain_pending_share_queue();
+        let _ = self.event_tx.send(StratumEvent::ExtranonceChanged {
+            extranonce1: self.session.extranonce1.clone(),
+            extranonce2_size: self.session.extranonce2_size,
+        });
+        if self.session.difficulty > 0.0 {
+            let _ = self
+                .event_tx
+                .send(StratumEvent::DifficultyChanged(self.session.difficulty));
+        }
+        let _ = self
+            .event_tx
+            .send(StratumEvent::VersionMaskChanged(self.session.version_mask));
+        let _ = self.event_tx.send(StratumEvent::Reconnected);
+        if let Some(job) = early_job {
+            self.publish_v1_job(job);
+        }
+    }
+
+    fn advance_v1_work_epoch(&mut self) -> Result<(), String> {
+        self.v1_work_epoch = V1WorkEpoch::allocate();
+        self.v1_work_epoch
+            .map(|_| ())
+            .ok_or_else(|| "Stratum V1 work generation exhausted".into())
+    }
+
+    fn publish_v1_job(&mut self, mut job: StratumJob) {
+        self.current_v1_prev_hash = Some(job.prev_hash.clone());
+        job.v1_work_epoch = self.v1_work_epoch;
+        let _ = self.event_tx.send(StratumEvent::NewJob(job));
     }
 
     /// Sleep for the current backoff period, then double it (up to max).
@@ -1040,7 +1065,7 @@ impl StratumClient {
         let mut probe = StratumClient::new(self.primary_config.clone(), event_tx, share_rx);
         // Use the tightened reprobe budget so a slow/unreachable primary cannot
         // stall the live fallback socket read path for tens of seconds.
-        probe.connect_and_handshake_with_budget(HandshakeBudget::reprobe())?;
+        let _ = probe.connect_and_handshake_with_budget(HandshakeBudget::reprobe())?;
         probe.wait_for_reprobe_job(Duration::from_secs(PRIMARY_REPROBE_JOB_PROOF_TIMEOUT_SECS))
     }
 
@@ -1057,7 +1082,7 @@ impl StratumClient {
                     match msg {
                         StratumMessage::Notify(job) => {
                             if Self::job_has_reprobe_proof(&job) {
-                                self.flush_pending_job_context();
+                                self.flush_pending_job_context(false);
                                 self.usable_job_seen = true;
                                 self.jobs_received += 1;
                                 return Ok(());
@@ -1131,21 +1156,30 @@ impl StratumClient {
 
     /// Establish TCP connection and perform the full Stratum V1 handshake on
     /// the live connection path, using the default (historic) timeout budget.
-    fn connect_and_handshake(&mut self) -> Result<(), String> {
+    fn connect_and_handshake(&mut self) -> Result<Option<StratumJob>, String> {
         self.connect_and_handshake_with_budget(HandshakeBudget::default_live())
     }
 
     /// Establish TCP connection and perform the full Stratum V1 handshake with
     /// an explicit per-phase timeout budget. The reprobe path passes a tightened
     /// budget so it cannot stall the live fallback socket for tens of seconds.
-    fn connect_and_handshake_with_budget(&mut self, budget: HandshakeBudget) -> Result<(), String> {
+    fn connect_and_handshake_with_budget(
+        &mut self,
+        budget: HandshakeBudget,
+    ) -> Result<Option<StratumJob>, String> {
+        self.v1_work_epoch = None;
+        self.current_v1_prev_hash = None;
+        self.session.difficulty = self.pow_algorithm.min_pool_difficulty();
         self.session.pending_difficulty = None;
         self.session.pending_extranonce = None;
+        self.session.version_mask = 0;
         self.session.extranonce_subscribe_requested = false;
         self.session.extranonce_subscribe_accepted = false;
         self.usable_job_seen = false;
 
-        let host = self.config.endpoint_host();
+        let parsed =
+            parse_pool_endpoint(&self.config.url, self.config.port).map_err(|e| e.to_string())?;
+        let host = parsed.host;
         let addr = format!("{}:{}", host, self.config.port);
         info!("Stratum: connecting to {}", addr);
         self.with_status_mut(|status| {
@@ -1251,6 +1285,7 @@ impl StratumClient {
         // mining.authorize
         self.send_authorize()?;
 
+        let mut early_job = None;
         let deadline = std::time::Instant::now() + budget.authorize_deadline;
         while std::time::Instant::now() < deadline {
             match self.recv_line() {
@@ -1264,8 +1299,10 @@ impl StratumClient {
                                 if self.config.suggest_difficulty > 0 {
                                     let _ = self.send_suggest_difficulty();
                                 }
-                                self.flush_pending_job_context();
-                                return Ok(());
+                                if early_job.is_none() {
+                                    self.flush_pending_job_context(false);
+                                }
+                                return Ok(early_job);
                             } else if id == ID_CONFIGURE {
                                 self.handle_configure_response(result, error)?;
                             }
@@ -1280,14 +1317,14 @@ impl StratumClient {
                             self.stage_extranonce(extranonce1, extranonce2_size, "authorize-stage");
                         }
                         StratumMessage::Notify(job) => {
-                            // Pool may send first job before auth response
-                            self.flush_pending_job_context();
-                            if Self::job_has_reprobe_proof(&job) {
-                                self.usable_job_seen = true;
-                            }
+                            // Apply the context attached to this job. A later
+                            // set_extranonce or set_difficulty waits for its own
+                            // notify, including when authorization arrives first.
+                            self.flush_pending_job_context(false);
+                            self.usable_job_seen = Self::job_has_reprobe_proof(&job);
                             self.jobs_received += 1;
                             self.sync_status(None);
-                            let _ = self.event_tx.send(StratumEvent::NewJob(job));
+                            early_job = Some(job);
                         }
                         _ => {}
                     }
@@ -1418,7 +1455,7 @@ impl StratumClient {
     }
 
     /// Send mining.submit for a share.
-    pub fn submit_share(&mut self, share: &ShareSubmission) -> Result<(), String> {
+    fn submit_share(&mut self, share: &ShareSubmission) -> Result<(), String> {
         let id = self.next_submit_id;
         self.next_submit_id += 1;
 
@@ -1762,6 +1799,8 @@ impl StratumClient {
             return Err(format!("authorize failed: result={:?}", result));
         }
 
+        self.current_v1_prev_hash = None;
+        self.advance_v1_work_epoch()?;
         self.session.authorized = true;
         info!(
             "Stratum: authorized as '{}'",
@@ -1788,6 +1827,15 @@ impl StratumClient {
                     share.job_id
                 );
             }
+            return Ok(());
+        }
+        if !self.session.authorized
+            || share.v1_work_epoch.is_none()
+            || share.v1_work_epoch != self.v1_work_epoch
+        {
+            self.shares_unresolved = self.shares_unresolved.saturating_add(1);
+            self.sync_status(None);
+            debug!("Stratum: dropped queued share outside the current V1 work generation");
             return Ok(());
         }
         self.submit_share(&share)
@@ -1859,11 +1907,13 @@ impl StratumClient {
         }
     }
 
-    fn flush_pending_job_context(&mut self) {
+    fn flush_pending_job_context(&mut self, publish: bool) -> bool {
         if let Some(diff) = self.session.pending_difficulty.take() {
             self.session.difficulty = diff;
             info!("Stratum: applying pending difficulty {} to next job", diff);
-            let _ = self.event_tx.send(StratumEvent::DifficultyChanged(diff));
+            if publish {
+                let _ = self.event_tx.send(StratumEvent::DifficultyChanged(diff));
+            }
         }
 
         if let Some((extranonce1, extranonce2_size)) = self.session.pending_extranonce.take() {
@@ -1872,19 +1922,25 @@ impl StratumClient {
                     "Stratum: dropping invalid pending extranonce2_size={} (valid range 1..={})",
                     extranonce2_size, MAX_EXTRANONCE2_SIZE
                 );
-                return;
+                return false;
             }
+            let changed = !self.session.extranonce1.eq_ignore_ascii_case(&extranonce1)
+                || self.session.extranonce2_size != extranonce2_size;
             self.session.extranonce1 = extranonce1.clone();
             self.session.extranonce2_size = extranonce2_size;
             info!(
                 "Stratum: applying pending extranonce -- en1={}, en2_size={}",
                 extranonce1, extranonce2_size
             );
-            let _ = self.event_tx.send(StratumEvent::ExtranonceChanged {
-                extranonce1,
-                extranonce2_size,
-            });
+            if publish {
+                let _ = self.event_tx.send(StratumEvent::ExtranonceChanged {
+                    extranonce1,
+                    extranonce2_size,
+                });
+            }
+            return changed;
         }
+        false
     }
 
     /// Handle a single parsed message from the pool.
@@ -1893,7 +1949,14 @@ impl StratumClient {
 
         match msg {
             StratumMessage::Notify(job) => {
-                self.flush_pending_job_context();
+                let reseeded = self.flush_pending_job_context(true);
+                let prev_hash_changed = self
+                    .current_v1_prev_hash
+                    .as_deref()
+                    .is_some_and(|prev| !prev.eq_ignore_ascii_case(&job.prev_hash));
+                if job.clean_jobs || reseeded || prev_hash_changed {
+                    self.advance_v1_work_epoch()?;
+                }
                 if Self::job_has_reprobe_proof(&job) {
                     self.usable_job_seen = true;
                 }
@@ -1903,7 +1966,7 @@ impl StratumClient {
                     "Stratum: new job #{} (clean={})",
                     job.job_id, job.clean_jobs
                 );
-                let _ = self.event_tx.send(StratumEvent::NewJob(job));
+                self.publish_v1_job(job);
             }
             StratumMessage::SetDifficulty(diff) => {
                 self.session.pending_difficulty = Some(diff);
@@ -2572,6 +2635,7 @@ fn parse_notify(params: Value) -> StratumMessage {
     let block_height = extract_block_height(&coinbase1);
 
     StratumMessage::Notify(StratumJob {
+        v1_work_epoch: None,
         job_id,
         prev_hash,
         coinbase1,
@@ -3094,6 +3158,7 @@ mod tests {
 
     fn submission(job_id: &str) -> ShareSubmission {
         ShareSubmission {
+            v1_work_epoch: None,
             job_id: job_id.to_string(),
             extranonce2: "00000000".to_string(),
             ntime: "65a7e340".to_string(),
@@ -3228,6 +3293,7 @@ mod tests {
     #[test]
     fn primary_reprobe_job_proof_requires_structural_job_fields() {
         let mut job = StratumJob {
+            v1_work_epoch: None,
             job_id: "job-1".into(),
             prev_hash: "00".repeat(32),
             coinbase1: "01000000".into(),
@@ -3456,6 +3522,302 @@ mod tests {
         let (mut client, _share_tx) = test_client_with_share_tx();
         client.drain_pending_share_queue();
         assert_eq!(client.shares_unresolved, 0);
+    }
+
+    #[test]
+    fn preauthorization_notify_waits_for_its_connected_namespace() {
+        for initial_difficulty in [None, Some(2.0)] {
+            assert_preauthorization_notify(initial_difficulty);
+        }
+    }
+
+    fn assert_preauthorization_notify(initial_difficulty: Option<f64>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_client().config;
+        config.url = "127.0.0.1".into();
+        config.port = listener.local_addr().unwrap().port();
+        config.version_rolling = false;
+        let notify = serde_json::json!({
+            "id": null,
+            "method": "mining.notify",
+            "params": ["first", "1".repeat(64), "01", "02", [], "20000000", "1d00ffff", "65a7e340", true],
+        })
+        .to_string();
+        let first_notify = notify.clone();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&socket).read_line(&mut request).unwrap();
+            assert!(request.contains("mining.subscribe"));
+            writeln!(
+                socket,
+                "{}",
+                serde_json::json!({"id": ID_SUBSCRIBE, "result": [[], "aabb", 1], "error": null})
+            )
+            .unwrap();
+
+            request.clear();
+            BufReader::new(&socket).read_line(&mut request).unwrap();
+            assert!(request.contains("mining.authorize"));
+            if let Some(difficulty) = initial_difficulty {
+                writeln!(
+                    socket,
+                    "{}",
+                    serde_json::json!({"method": "mining.set_difficulty", "params": [difficulty]})
+                )
+                .unwrap();
+            }
+            writeln!(socket, "{first_notify}").unwrap();
+            writeln!(
+                socket,
+                "{}",
+                serde_json::json!({"method": "mining.set_extranonce", "params": ["eeff", 2]})
+            )
+            .unwrap();
+            writeln!(
+                socket,
+                "{}",
+                serde_json::json!({"id": ID_AUTHORIZE, "result": true, "error": null})
+            )
+            .unwrap();
+        });
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let (_share_tx, share_rx) = mpsc::channel();
+        let mut client = StratumClient::new(config, event_tx, share_rx);
+        client.session.difficulty = 8192.0;
+        let early_job = client.connect_and_handshake().unwrap();
+        assert!(event_rx.try_recv().is_err());
+        client.publish_connected(early_job);
+        let received = || event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            matches!(received(), StratumEvent::ExtranonceChanged { extranonce1, extranonce2_size: 1 } if extranonce1 == "aabb")
+        );
+        let expected = initial_difficulty.unwrap_or(client.pow_algorithm.min_pool_difficulty());
+        assert!(matches!(received(), StratumEvent::DifficultyChanged(value) if value == expected));
+        assert!(matches!(received(), StratumEvent::VersionMaskChanged(0)));
+        assert!(matches!(received(), StratumEvent::Reconnected));
+        assert!(matches!(received(), StratumEvent::NewJob(job)
+            if job.job_id == "first" && job.v1_work_epoch == client.v1_work_epoch));
+
+        client.handle_message(&notify).unwrap();
+        assert!(
+            matches!(received(), StratumEvent::ExtranonceChanged { extranonce1, extranonce2_size: 2 } if extranonce1 == "eeff")
+        );
+        assert!(matches!(received(), StratumEvent::NewJob(_)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn queues_only_submit_work_from_the_current_v1_generation() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (event_tx, event_rx) = mpsc::channel();
+        let (share_tx, share_rx) = mpsc::channel();
+        let mut client = StratumClient::new(StratumConfig::default(), event_tx, share_rx);
+        let notify = |clean| {
+            serde_json::json!({
+                "method": "mining.notify",
+                "params": ["reused", "1".repeat(64), "01", "02", [], "20000000", "1d00ffff", "65a7e340", clean],
+            })
+            .to_string()
+        };
+        let next_job = || {
+            event_rx
+                .try_iter()
+                .find_map(|event| match event {
+                    StratumEvent::NewJob(job) => Some(job),
+                    _ => None,
+                })
+                .expect("published job")
+        };
+        let queue = |job: Option<&StratumJob>, nonce| {
+            let mut share = submission("reused");
+            share.v1_work_epoch = job.and_then(|job| job.v1_work_epoch);
+            share.nonce = format!("{nonce:08x}");
+            share_tx.send(MiningEvent::SubmitShare(share)).unwrap();
+        };
+
+        client
+            .handle_authorize_response(Some(Value::Bool(true)), None)
+            .unwrap();
+        client.handle_message(&notify(false)).unwrap();
+        let disconnected = next_job();
+
+        // The pool may reuse both job ID and extranonce namespace after auth.
+        client.stream = Some(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut server, _) = listener.accept().unwrap();
+        client
+            .handle_authorize_response(Some(Value::Bool(true)), None)
+            .unwrap();
+        client.publish_connected(None);
+        client.handle_message(&notify(false)).unwrap();
+        let reconnected = next_job();
+        assert_ne!(reconnected.v1_work_epoch, disconnected.v1_work_epoch);
+
+        // These arrive after the initial drain, as can happen on the ASIC task.
+        queue(Some(&disconnected), 1);
+        queue(None, 2);
+        queue(Some(&reconnected), 3);
+        client.drain_pending_shares().unwrap();
+
+        client.handle_message(&notify(false)).unwrap();
+        assert_eq!(next_job().v1_work_epoch, reconnected.v1_work_epoch);
+        client
+            .handle_message(r#"{"method":"mining.set_extranonce","params":["aabb",4]}"#)
+            .unwrap();
+        client.handle_message(&notify(false)).unwrap();
+        let reseeded = next_job();
+        assert_ne!(reseeded.v1_work_epoch, reconnected.v1_work_epoch);
+        queue(Some(&reconnected), 4);
+        queue(Some(&reseeded), 5);
+        client.drain_pending_shares().unwrap();
+
+        client.handle_message(&notify(true)).unwrap();
+        let clean = next_job();
+        assert_ne!(clean.v1_work_epoch, reseeded.v1_work_epoch);
+        queue(Some(&reseeded), 6);
+        queue(Some(&clean), 7);
+        client.drain_pending_shares().unwrap();
+
+        assert_eq!(client.shares_submitted, 3);
+        assert_eq!(client.shares_unresolved, 4);
+        assert_eq!(client.pending_submits.len(), 3);
+        client.stream = None;
+        let mut raw = String::new();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        server.read_to_string(&mut raw).unwrap();
+        let submitted: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(submitted.len(), 3);
+        for (message, nonce) in submitted.iter().zip(["00000003", "00000005", "00000007"]) {
+            assert_eq!(message["method"], "mining.submit");
+            assert_eq!(message["params"][1], "reused");
+            assert_eq!(message["params"][4], nonce);
+            assert_eq!(message["params"].as_array().unwrap().len(), 5);
+        }
+    }
+
+    #[test]
+    fn changed_prevhash_retires_queued_share_with_reused_job_id() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (event_tx, event_rx) = mpsc::channel();
+        let (share_tx, share_rx) = mpsc::channel();
+        let mut client = StratumClient::new(StratumConfig::default(), event_tx, share_rx);
+
+        let notify_with_prev = |prev_char: char, clean: bool| {
+            serde_json::json!({
+                "method": "mining.notify",
+                "params": [
+                    "reused-job",
+                    prev_char.to_string().repeat(64),
+                    "01",
+                    "02",
+                    [],
+                    "20000000",
+                    "1d00ffff",
+                    "65a7e340",
+                    clean
+                ],
+            })
+            .to_string()
+        };
+        let next_job = || {
+            event_rx
+                .try_iter()
+                .find_map(|event| match event {
+                    StratumEvent::NewJob(job) => Some(job),
+                    _ => None,
+                })
+                .expect("published job")
+        };
+        let queue_share = |job: &StratumJob, nonce: u32| {
+            let mut share = submission(&job.job_id);
+            share.v1_work_epoch = job.v1_work_epoch;
+            share.nonce = format!("{nonce:08x}");
+            share_tx.send(MiningEvent::SubmitShare(share)).unwrap();
+        };
+
+        client.stream = Some(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut server, _) = listener.accept().unwrap();
+
+        // 1. Early-authorized job path: buffered notify published at connect.
+        client
+            .handle_authorize_response(Some(Value::Bool(true)), None)
+            .unwrap();
+        let StratumMessage::Notify(early_raw) = parse_message(&notify_with_prev('a', false)) else {
+            panic!("expected notify");
+        };
+        client.publish_connected(Some(early_raw));
+        let early_job = next_job();
+        assert!(early_job.v1_work_epoch.is_some());
+
+        // Same job_id, different prev_hash, clean_jobs=false must retire the early job's epoch.
+        client
+            .handle_message(&notify_with_prev('b', false))
+            .unwrap();
+        let tip_b_job = next_job();
+        assert_ne!(tip_b_job.v1_work_epoch, early_job.v1_work_epoch);
+
+        queue_share(&early_job, 0x10);
+        queue_share(&tip_b_job, 0x11);
+        client.drain_pending_shares().unwrap();
+
+        // 2. Ordinary authorized notify path: same job_id, different prev_hash, clean_jobs=false.
+        client
+            .handle_message(&notify_with_prev('c', false))
+            .unwrap();
+        let tip_c_job = next_job();
+        assert_ne!(tip_c_job.v1_work_epoch, tip_b_job.v1_work_epoch);
+
+        queue_share(&tip_b_job, 0x20);
+        queue_share(&tip_c_job, 0x21);
+        client.drain_pending_shares().unwrap();
+
+        assert_eq!(client.shares_submitted, 2);
+        assert_eq!(client.shares_unresolved, 2);
+        assert_eq!(client.pending_submits.len(), 2);
+
+        client.stream = None;
+        let mut raw = String::new();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        server.read_to_string(&mut raw).unwrap();
+        let submitted: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(submitted.len(), 2);
+        for (message, expected_nonce) in submitted.iter().zip(["00000011", "00000021"]) {
+            assert_eq!(message["method"], "mining.submit");
+            assert_eq!(message["params"][1], "reused-job");
+            assert_eq!(message["params"][4], expected_nonce);
+            // Local v1_work_epoch must never appear on the wire.
+            assert_eq!(message["params"].as_array().unwrap().len(), 5);
+            assert!(message.get("v1_work_epoch").is_none());
+        }
+
+        // Unsupported TLS transport fails before DNS/connect with a redacted error.
+        let tls_err = StratumClient::check_pool_reachable("stratum+ssl://secret.pool.invalid", 3333)
+            .expect_err("TLS pool must be rejected before connect");
+        assert!(tls_err.contains("TLS"));
+        assert!(!tls_err.contains("secret.pool.invalid"));
     }
 
     // -----------------------------------------------------------------------

@@ -105,10 +105,19 @@ class ControllerDiagnosticBoundary(unittest.TestCase):
         # s19k-stage1-authorizer (the live stage1 authorizer) is a second opt-in,
         # non-default workspace member (present in `members`, absent from
         # `default-members`) — the same fail-closed "not shipped by default" posture
-        # as pic-recovery. Added to this pin 2026-09-01; both are the only non-default
-        # members, and each is separately depth-checked by the tests below.
+        # as pic-recovery. Added to this pin 2026-09-01; each non-default member
+        # is separately depth-checked by the tests below. Repinned 2026-10-13:
+        # the no-cloud fleet controller + simulator scaffold (200a19a58) joined
+        # the same members-only pattern (manifest comment: "cargo test -p
+        # dcent-fleet-controller -p dcent-fleet-sim").
         self.assertEqual(
-            members - defaults, {"pic-recovery", "s19k-stage1-authorizer"}
+            members - defaults,
+            {
+                "pic-recovery",
+                "s19k-stage1-authorizer",
+                "dcent-fleet-controller",
+                "dcent-fleet-sim",
+            },
         )
 
         build_commands = read(BUILD_DRIVER)

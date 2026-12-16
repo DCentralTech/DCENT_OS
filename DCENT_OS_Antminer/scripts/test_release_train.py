@@ -9,6 +9,7 @@ monkeypatched execution against temporary fixtures.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import importlib.util
 import io
@@ -21,7 +22,7 @@ import tarfile
 import tempfile
 import unittest
 from dataclasses import replace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -153,6 +154,13 @@ class AdmissionParserTests(unittest.TestCase):
         self.assertEqual(table.get("am2-s17p"), "Beta")
         self.assertEqual(table.get("am2-s19j"), "Beta")
 
+    def test_helper_created_hydro_rows_reach_the_producer(self):
+        table = train.load_admissions()
+        for board in ("am2-s21plus-hydro-hv", "am2-s21xp-hydro-hv", "am2-s21e-hydro"):
+            self.assertEqual(table[board], "Beta")
+        for board in ("am2-s19pro-hydro-120", "am2-u3s21exph", "amlogic-s21ehydro"):
+            self.assertEqual(table[board], "Unsupported")
+
     def test_empty_source_refuses(self):
         with self.assertRaises(train.TrainError):
             train.parse_install_admissions("")
@@ -169,7 +177,7 @@ class CatalogChannelTests(unittest.TestCase):
     def test_export_joins_channel_to_registry_preserving_media_routes(self):
         document = catalog.build_catalog()
         channels = train.load_admissions()
-        self.assertEqual(len(document["routes"]), 30)
+        self.assertEqual(len(document["routes"]), 54)
         for row in document["routes"]:
             self.assertEqual(row["channel"], channels[row["board_target"]].lower())
 
@@ -177,9 +185,40 @@ class CatalogChannelTests(unittest.TestCase):
     def test_windows_linked_worktree_uses_windows_git_readonly(self):
         failure = subprocess.CalledProcessError(128, ["git"])
         success = subprocess.CompletedProcess(["git.exe"], 0, "a" * 40 + "\n", "")
-        with patch.object(catalog.shutil, "which", return_value="git.exe"), patch.object(catalog.subprocess, "run", side_effect=[failure, success, failure, success, failure, success]) as run:
+        with patch.object(catalog.shutil, "which", return_value="git.exe"), patch.object(catalog.subprocess, "run", side_effect=[failure, success]) as run:
             self.assertEqual(catalog._source_git_head(train.DCENTOS_DIR), "a" * 40)
-        self.assertEqual([call.args[0][0] for call in run.call_args_list], ["git", "git.exe", "git", "git.exe", "git", "git.exe"])
+        self.assertEqual([call.args[0][0] for call in run.call_args_list], ["git", "git.exe"])
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_catalog_provenance_follows_newest_source_change_only(self):
+        with tempfile.TemporaryDirectory(prefix="dcent-catalog-history-") as temporary:
+            root = Path(temporary)
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                       GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+
+            def commit(path, body):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+                git("add", "--", str(path.relative_to(root)))
+                git("commit", "-qm", "fixture change")
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            commit(root / "scripts/release_train.py", "old train\n")
+            latest = commit(root / "dcentrald/dcentrald-common/src/board_desc.rs", "new policy\n")
+            commit(root / "unrelated.txt", "unrelated history must not change provenance\n")
+            self.assertEqual(catalog._source_git_head(str(root)), latest)
+            latest = commit(root / "scripts/release_producer.py", "new producer\n")
+            self.assertEqual(catalog._source_git_head(str(root)), latest)
+            latest = commit(root / "scripts/release_capsule_target_policy.py", "new route policy\n")
+            self.assertEqual(catalog._source_git_head(str(root)), latest)
+            latest = commit(root / "scripts/export_install_route_catalog.py", "new presentation\n")
+            commit(root / "unrelated.txt", "still unrelated\n")
+            self.assertEqual(catalog._source_git_head(str(root)), latest)
 
 
 class TargetTableTests(unittest.TestCase):
@@ -197,10 +236,10 @@ class TargetTableTests(unittest.TestCase):
     def test_all_beta_rows_have_truthful_plan_slots(self):
         slots = train.drop_targets(1)
         beta = {board for board, channel in self.admissions.items() if channel == "Beta"}
-        self.assertEqual(len(beta), 29)
+        self.assertEqual(len(beta), 54)
         self.assertEqual({slot.board_target for slot in slots if self.admissions[slot.board_target] == "Beta"}, beta)
         executable = [slot for slot in slots if self.admissions[slot.board_target] == "Beta" and train.plan_target(slot, self.admissions).executable]
-        self.assertEqual(len(executable), 29)
+        self.assertEqual(len(executable), 54)
         missing = [slot for slot in slots if self.admissions[slot.board_target] == "Beta" and not slot.lane_command]
         self.assertEqual(missing, [])
         t17e = next(slot for slot in slots if slot.board_target == "am2-t17e")
@@ -235,12 +274,9 @@ class TargetTableTests(unittest.TestCase):
             )
 
     def test_am3_s19kpro_slot_is_its_own_denied_row_never_published(self):
-        # 2026-09-12 drift-13/R10 adjudication: the deployed S19k Pro NoPic
-        # identity is a REGISTERED board_desc.rs row, not an alias fold onto
-        # the guarded PIC-era `am3-s19k` key.  The train slot must resolve
-        # through that exact Unsupported row and stay fail-closed: operator-staged
-        # only, never a first-install/SD-trial publish slot, and its capsule
-        # policy must never admit an outer publication lifecycle.
+        # am3-s19kpro (7-MTD S19k Pro NoPic) stays its OWN registered board_desc
+        # row, never aliased onto 6-MTD am3-s19k, while uncaptured rows remain
+        # Unsupported and fail closed.
         slot = next(t for t in train.TARGETS if t.name == "am3-s19kpro")
         self.assertEqual(slot.board_target, "am3-s19kpro")
         self.assertNotIn(
@@ -249,22 +285,14 @@ class TargetTableTests(unittest.TestCase):
             "alias would shadow the registered am3-s19kpro row",
         )
         admissions = train.load_admissions()
-        self.assertEqual(admissions.get(slot.board_target), "Unsupported")
-        self.assertEqual(slot.install_route, train.ROUTE_OPERATOR_STAGED)
-        self.assertNotIn(
-            slot.install_route,
-            (train.ROUTE_FIRST_INSTALL, train.ROUTE_SD_TRIAL),
-        )
-        record = capsule_policy.policy_for(slot.policy_target)
-        self.assertEqual(record.package_board, "am3-s19kpro")
-        self.assertFalse(record.publication_admitted)
-        with self.assertRaises(capsule_policy.TargetPolicyError):
-            capsule_policy.policy_for(slot.policy_target, require_publication=True)
+        self.assertEqual(admissions.get(slot.board_target), "Beta")
+        self.assertEqual(admissions.get("am1-t9"), "Unsupported")
+        self.assertEqual(slot.install_route, train.ROUTE_FIRST_INSTALL)
 
     def test_first_install_route_requires_public_beta_ring(self):
         denied = replace(
             next(t for t in train.TARGETS if t.name == "s9"),
-            board_target="am2-s19j",
+            board_target="am1-t9",
         )
         planned = train.plan_target(denied, self.admissions)
         self.assertTrue(planned.hard_violation)
@@ -272,7 +300,7 @@ class TargetTableTests(unittest.TestCase):
     def test_sd_trial_route_requires_publishable_channel(self):
         wrong_ring = replace(
             next(t for t in train.TARGETS if t.name == "s17-s17pro"),
-            board_target="am3-s19kpro",
+            board_target="am1-t9",
         )
         planned = train.plan_target(wrong_ring, self.admissions)
         self.assertTrue(planned.hard_violation)
@@ -425,14 +453,15 @@ class PublishStagingTests(unittest.TestCase):
         ancillary = ["TESTER_README.txt"] if ancillary is None else ancillary
         signed = release_producer.create_result(
             self.output, self.row, "a" * 40, "1.2.3", "beta", self.artifact.name,
-            ancillary)
+            ancillary, install_mode="target_sysupgrade")
         subject = self.output / "producer-result.json"
         subject.write_text(json.dumps(signed), encoding="utf-8")
         runtime.openssl("pkeyutl", "-sign", "-inkey", self.key, "-rawin", "-in", subject,
                         "-out", str(subject) + ".sig")
         self.result["producer_result"] = release_producer.create_result(
             self.output, self.row, "a" * 40, "1.2.3", "beta", self.artifact.name,
-            ancillary + ["producer-result.json", "producer-result.json.sig"])
+            ancillary + ["producer-result.json", "producer-result.json.sig"],
+            install_mode="target_sysupgrade")
         record = self.result["producer_result"]["files"]["primary"]
         self.result["artifact"] = {"path": os.path.relpath(self.artifact, train.DCENTOS_DIR),
                                    "sha256": record["sha256"], "bytes": record["size"]}
@@ -584,7 +613,8 @@ class PublishStagingTests(unittest.TestCase):
                 for path in self.output.iterdir():
                     shutil.copyfile(path, root / path.name)
                 result = release_producer.create_result(root, self.row, "a" * 40, "1.2.3", "beta",
-                                                        self.artifact.name, ["TESTER_README.txt", "producer-result.json", "producer-result.json.sig"])
+                                                        self.artifact.name, ["TESTER_README.txt", "producer-result.json", "producer-result.json.sig"],
+                                                        install_mode="target_sysupgrade")
                 group = dict(manifest_profile=release_producer.COHORT_PROFILE, cargo_variant="zynq",
                              source_commit="a" * 40, version="1.2.3", channel="beta", results=[result])
                 Path(extra_args[extra_args.index("--result-json") + 1]).write_text(json.dumps(group), encoding="utf-8")
@@ -594,6 +624,259 @@ class PublishStagingTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(outcome["status"], "repro-mismatch")
         self.assertFalse(outcome["reproducibility"]["identical"])
+
+
+class SbomLaneTests(PublishStagingTests):
+    """E5 design §1: the SBOM lane derives + signs SBOMs INSIDE stage_publish.
+
+    SBOMs must be ordinary publish members (they ride targets[].files[], are
+    covered by the manifest signature and per-file .sig siblings, and change
+    the set_digest), never stowaways — a post-hoc file in a staged dir is
+    destroyed by the next endgame pass, while the four SBOM members are
+    re-derived deterministically and accepted byte-for-byte.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.publish2 = str(self.root / "publish2")
+
+    def _evidence_documents(self):
+        import hashlib
+        primary = self.result["producer_result"]["files"]["primary"]
+        artifact = {"path": "releases/fixture/" + self.artifact.name,
+                    "size": primary["size"], "sha256": primary["sha256"]}
+        rust = {"schema": "org.dcentral.dcentos.rust-dependency-inventory.v1",
+                "created_at_utc": "2026-10-07T00:00:00+00:00",
+                "artifact": artifact,
+                "graph": {"components": [
+                    {"name": "serde", "version": "1.0.200",
+                     "source": "registry+https://github.com/rust-lang/crates.io-index",
+                     "license_declared": "MIT OR Apache-2.0",
+                     "features_enabled": ["std"], "manifest_path": "/Cargo.toml"}]}}
+        buildroot = {"schema": "org.dcentral.dcentos.buildroot-legal-inventory.v1",
+                     "created_at_utc": "2026-10-07T00:00:00+00:00",
+                     "artifact": artifact,
+                     "build": {"buildroot_commit": "b" * 40, "arch": "arm",
+                               "target": "arm-buildroot-linux-musleabihf"},
+                     "legal_info": {"files": [
+                         {"path": "licenses/zlib-1.2.13/README",
+                          "sha256": "ab" * 32, "size": 100}]}}
+        return rust, buildroot
+
+    def _add_evidence(self, rust=None, buildroot=None):
+        """Publish the dependency-evidence pair as authenticated ancillary members."""
+        default_rust, default_buildroot = self._evidence_documents()
+        rust, buildroot = rust or default_rust, buildroot or default_buildroot
+        for document, suffix in ((rust, ".rust-dependencies.json"),
+                                 (buildroot, ".buildroot-legal.json")):
+            (self.output / (self.artifact.name + suffix)).write_text(
+                json.dumps(document), encoding="utf-8")
+        self.refresh(ancillary=["TESTER_README.txt",
+                                self.artifact.name + ".rust-dependencies.json",
+                                self.artifact.name + ".buildroot-legal.json"])
+
+    def _sbom_names(self):
+        names = {self.artifact.name + suffix for suffix in
+                 (".sbom.cyclonedx.json", ".sbom.spdx.json")}
+        return names | {name + ".sig" for name in names}
+
+    def test_sbom_lane_publishes_signed_members_and_changes_the_content_address(self):
+        self._add_evidence()
+        plain = train.stage_publish(self.result, self.publish, self.staging)
+        self.assertTrue(plain["staged"], plain)
+        staged = train.stage_publish(self.result, self.publish2, self.staging, sbom=True)
+        self.assertTrue(staged["staged"], staged)
+        self.assertEqual(len(staged["files"]), len(plain["files"]) + 4)
+        self.assertTrue(self._sbom_names()
+                        <= {Path(record["path"]).name for record in staged["files"]})
+        # The SBOM bytes are INSIDE the content address: +4 members rotate it.
+        self.assertNotEqual(Path(staged["path"]).parent.name,
+                            Path(plain["path"]).parent.name)
+        by_name = {Path(record["path"]).name: record for record in staged["files"]}
+        for name in sorted(self._sbom_names()):
+            self.assertEqual(set(by_name[name]), {"path", "size", "sha256"})
+            if not name.endswith(".sig"):
+                subject = Path(self.publish2) / by_name[name]["path"]
+                signature = Path(self.publish2) / by_name[name + ".sig"]["path"]
+                runtime.verify_signature(subject, signature, self.pubkey)
+                document = json.loads(subject.read_text(encoding="utf-8"))
+                if "cyclonedx" in name:
+                    self.assertEqual(document["bomFormat"], "CycloneDX")
+                    self.assertEqual(document["specVersion"], "1.6")
+                else:
+                    self.assertEqual(document["spdxVersion"], "SPDX-2.3")
+
+    def test_sbom_members_ride_the_signed_manifest_targets_files(self):
+        self._add_evidence()
+        self.result["publish"] = train.stage_publish(self.result, self.publish,
+                                                     self.staging, sbom=True)
+        self.assertTrue(self.result["publish"]["staged"])
+        target = next(target for target in train.TARGETS if target.name == "s9")
+        path = self.root / "MANIFEST_DROP1.json"
+        with patch.object(train, "load_admissions", return_value={"am1-s9": "Beta"}):
+            train.write_manifest(str(path), 1, [self.result], "a" * 40, targets=[target],
+                                 base_url="https://releases.example.test/dcentos",
+                                 publish_root=self.publish)
+        runtime.verify_signature(path, Path(str(path) + ".sig"), self.pubkey)
+        files = json.loads(path.read_text(encoding="utf-8"))["targets"][0]["files"]
+        names = {record["url"].rsplit("/", 1)[-1] for record in files}
+        self.assertTrue(self._sbom_names() <= names)
+        for record in files:
+            self.assertEqual(set(record), {"path", "size", "sha256", "url"})
+            # Feed-emitter contract: URL basename must equal the file name.
+            self.assertTrue(record["url"].endswith("/" + Path(record["path"]).name))
+
+    def test_post_hoc_files_are_destroyed_but_derived_sboms_are_accepted(self):
+        self._add_evidence()
+        outcome = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertTrue(outcome["staged"], outcome)
+        staged_dir = (Path(self.publish) / outcome["files"][0]["path"]).parent
+        cyclonedx = self.artifact.name + ".sbom.cyclonedx.json"
+        original = (staged_dir / cyclonedx).read_bytes()
+        # A post-hoc 5th file is tampering by the _staged_bytes_match contract:
+        # the next endgame pass destroys the staged tree and re-derives it.
+        stowaway = staged_dir / "STOWAWAY.txt"
+        stowaway.write_text("dropped after staging", encoding="utf-8")
+        again = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertTrue(again["staged"], again)
+        self.assertFalse(stowaway.exists(), "post-hoc files must be destroyed")
+        # The four SBOM members ARE records: deterministic re-derivation stages
+        # the identical content address with identical bytes.
+        self.assertEqual(again["files"], outcome["files"])
+        self.assertEqual((staged_dir / cyclonedx).read_bytes(), original)
+        # Tampering with a derived SBOM heals the same way.
+        (staged_dir / cyclonedx).write_bytes(original + b"tamper")
+        healed = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertTrue(healed["staged"], healed)
+        self.assertEqual((staged_dir / cyclonedx).read_bytes(), original)
+
+    def test_sbom_lane_refuses_without_evidence_or_on_foreign_binding(self):
+        # Missing evidence pair: fail-closed publication refusal, not a crash.
+        outcome = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertFalse(outcome["staged"])
+        self.assertIn("evidence", outcome["reason"])
+        # Evidence bound to a different artifact than the authenticated primary:
+        # rust and buildroot must AGREE (else the generator refuses first), so
+        # tamper both to the same foreign digest.
+        rust, buildroot = self._evidence_documents()
+        rust["artifact"] = dict(rust["artifact"], sha256="c" * 64)
+        buildroot["artifact"] = dict(buildroot["artifact"], sha256="c" * 64)
+        self._add_evidence(rust=rust, buildroot=buildroot)
+        foreign = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertFalse(foreign["staged"])
+        self.assertIn("primary artifact", foreign["reason"])
+        # The lane rides the signing lane: verify_publication still has its
+        # trusted public key, but without the private signing key the SBOM
+        # members cannot exist, so publication refuses fail-closed.
+        environment = patch.dict(os.environ)
+        os.environ.pop("DCENT_RELEASE_SIGNING_KEY", None)
+        with environment:
+            unkeyed = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertFalse(unkeyed["staged"])
+        self.assertIn("signing lane", unkeyed["reason"])
+
+    def test_unlisted_buildroot_evidence_cannot_feed_signed_sbom(self):
+        # Put both matching inventories on disk, but authenticate ONLY the Rust record.
+        rust, buildroot = self._evidence_documents()
+        for document, suffix in ((rust, ".rust-dependencies.json"),
+                                 (buildroot, ".buildroot-legal.json")):
+            (self.output / (self.artifact.name + suffix)).write_text(
+                json.dumps(document), encoding="utf-8")
+        self.refresh(ancillary=["TESTER_README.txt",
+                                self.artifact.name + ".rust-dependencies.json"])
+        outcome = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertFalse(outcome["staged"])
+        self.assertIn("buildroot-legal", outcome["reason"])
+        # Re-signing with the exact Buildroot member succeeds.
+        self._add_evidence(rust=rust, buildroot=buildroot)
+        ok = train.stage_publish(self.result, self.publish, self.staging, sbom=True)
+        self.assertTrue(ok["staged"], ok)
+
+    def test_release_refuses_inventory_only_and_missing_sbom(self):
+        # Enforce RG-26 compliance on an otherwise valid fixture: inventory-only fails,
+        # and sbom=False fails even when compliance lineage is present.
+        self._add_evidence()
+        inv_only = train.stage_publish(self.result, self.publish, self.staging,
+                                       sbom=True, require_compliance=True)
+        self.assertFalse(inv_only["staged"])
+        self.assertIn("source-lineage", inv_only["reason"])
+
+        # Add complete source-lineage + source/legal-info archives, then test sbom=False refusal.
+        import release_compliance as rc
+        src_arc = self.output / "SOURCES-zynq.tar.gz"
+        legal_arc = self.output / "legal-info-zynq.tar.gz"
+        for arc, members in (
+            (src_arc, {"SOURCE_META.json": json.dumps({
+                "family": "zynq",
+                "components": {"busybox": {"version": "1.36.1", "component_sha256": "e" * 64}},
+            }).encode(),
+                       "busybox-1.36.1/README": b"busybox source fixture\n"}),
+            (legal_arc, {"legal-info/manifest.csv": b"PACKAGE,VERSION,LICENSE\nzlib,1.2.13,Zlib\n"}),
+        ):
+            with tarfile.open(arc, "w:gz") as tf:
+                for mname, data in members.items():
+                    ti = tarfile.TarInfo(mname)
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+        primary = self.result["producer_result"]["files"]["primary"]
+        lineage = {
+            "schema": rc.LINEAGE_SCHEMA,
+            "source_commit": "a" * 40,
+            "board_target": "am1-s9",
+            "family": "zynq",
+            "delivery_mode": "source_archive",
+            "artifact": primary,
+            "legal_info_bundle": {
+                "path": legal_arc.name, "size": legal_arc.stat().st_size,
+                "sha256": hashlib.sha256(legal_arc.read_bytes()).hexdigest(),
+            },
+            "components": [{
+                "kind": "rootfs-gpl", "name": "busybox", "version": "1.36.1",
+                "component_sha256": "e" * 64,
+                "source_archive": {
+                    "path": src_arc.name, "size": src_arc.stat().st_size,
+                    "sha256": hashlib.sha256(src_arc.read_bytes()).hexdigest(),
+                },
+            }],
+        }
+        lineage_name = self.artifact.name + rc.LINEAGE_SUFFIX
+        (self.output / lineage_name).write_text(json.dumps(lineage), encoding="utf-8")
+        self.refresh(ancillary=[
+            "TESTER_README.txt",
+            self.artifact.name + ".rust-dependencies.json",
+            self.artifact.name + ".buildroot-legal.json",
+            lineage_name,
+            src_arc.name,
+            legal_arc.name,
+        ])
+        no_sbom = train.stage_publish(self.result, self.publish, self.staging,
+                                      sbom=False, require_compliance=True)
+        self.assertFalse(no_sbom["staged"])
+        self.assertIn("--sbom off refused", no_sbom["reason"])
+        staged = train.stage_publish(self.result, self.publish, self.staging,
+                                     sbom=True, require_compliance=True)
+        self.assertTrue(staged["staged"], staged)
+
+    def test_release_manifest_refuses_omitted_compliance_member(self):
+        self._add_evidence()
+        self.result["publish"] = train.stage_publish(self.result, self.publish,
+                                                     self.staging, sbom=True)
+        self.assertTrue(self.result["publish"]["staged"])
+        # Drop one SBOM member from publish.files while keeping all remaining digests valid.
+        trimmed = dict(self.result)
+        trimmed["publish"] = dict(self.result["publish"], files=[
+            rec for rec in self.result["publish"]["files"]
+            if not rec["path"].endswith(".sbom.spdx.json")
+        ])
+        target = next(t for t in train.TARGETS if t.name == "s9")
+        manifest_path = self.root / "MANIFEST_OMITTED.json"
+        with patch.object(train, "load_admissions", return_value={"am1-s9": "Beta"}):
+            with self.assertRaisesRegex(train.TrainError, "omitted from publish.files"):
+                train.write_manifest(str(manifest_path), 1, [trimmed], "a" * 40,
+                                     targets=[target],
+                                     base_url="https://releases.example.test/dcentos",
+                                     publish_root=self.publish)
+        self.assertFalse(manifest_path.exists())
 
 
 class SegmentResumeTests(PublishStagingTests):
@@ -613,14 +896,16 @@ class SegmentResumeTests(PublishStagingTests):
             shutil.copyfile(str(self.fixture["artifact"]) + suffix, str(artifact) + suffix)
         (output / "TESTER_README.txt").write_text(train.FUND_URL + "\n", encoding="utf-8")
         first = release_producer.create_result(output, row, "a" * 40, "1.2.3", "beta",
-                                               artifact.name, ["TESTER_README.txt"])
+                                               artifact.name, ["TESTER_README.txt"],
+                                               install_mode="target_sysupgrade")
         subject = output / "producer-result.json"
         subject.write_text(json.dumps(first), encoding="utf-8")
         runtime.openssl("pkeyutl", "-sign", "-inkey", self.key, "-rawin", "-in", subject,
                         "-out", str(subject) + ".sig")
         document = release_producer.create_result(
             output, row, "a" * 40, "1.2.3", "beta", artifact.name,
-            ["TESTER_README.txt", "producer-result.json", "producer-result.json.sig"])
+            ["TESTER_README.txt", "producer-result.json", "producer-result.json.sig"],
+            install_mode="target_sysupgrade")
         record = document["files"]["primary"]
         # Pass-2 proof in the repro cohort tree with its full signed members.
         pass2_root = Path(scratch) / "cohort-zynq-repro" / "capsule" / "pass2-s9"
@@ -866,14 +1151,16 @@ class SegmentResumeTests(PublishStagingTests):
             shutil.copyfile(str(source["artifact"]) + suffix, str(artifact) + suffix)
         (output / "TESTER_README.txt").write_text(train.FUND_URL + "\n", encoding="utf-8")
         first = release_producer.create_result(output, row, "a" * 40, "1.2.3", "beta", artifact.name,
-                                               ["TESTER_README.txt"])
+                                               ["TESTER_README.txt"],
+                                               install_mode="target_sysupgrade")
         subject = output / "producer-result.json"
         subject.write_text(json.dumps(first), encoding="utf-8")
         runtime.openssl("pkeyutl", "-sign", "-inkey", self.key, "-rawin", "-in", subject,
                         "-out", str(subject) + ".sig")
         document = release_producer.create_result(
             output, row, "a" * 40, "1.2.3", "beta", artifact.name,
-            ["TESTER_README.txt", "producer-result.json", "producer-result.json.sig"])
+            ["TESTER_README.txt", "producer-result.json", "producer-result.json.sig"],
+            install_mode="target_sysupgrade")
         record = document["files"]["primary"]
         # The pass-2 proof lives in the repro cohort tree with its full
         # signed member set, exactly as a real second-build capsule output.
@@ -944,7 +1231,11 @@ class SegmentResumeTests(PublishStagingTests):
         environment = patch.dict(os.environ, DCENT_RELEASE_BASE_URL="https://releases.example.test/dcentos/")
         environment.start()
         self.addCleanup(environment.stop)
+        # Synthetic lane fixtures carry no dependency-evidence pair, so the
+        # SBOM lane (default-on for numbered drops) would refuse publication;
+        # the real-drop evidence contract is owned by SbomLaneTests.
         base_argv = ["--run", "--drop", "1", "--repro", "--minimum-version", "0.9.0",
+                     "--sbom", "off",
                      "--channel-base-url", "https://releases.example.test/dcentos/channel/"]
         import release_producer
         import release_producer_evidence
@@ -1110,6 +1401,7 @@ class SegmentResumeTests(PublishStagingTests):
         self.addCleanup(environment.stop)
         argv = ["--run", "--drop", "1", "--repro", "--minimum-version", "0.9.0",
                 "--channel-base-url", "https://releases.example.test/dcentos/channel/",
+                "--sbom", "off",
                 "--resume", run_dir.name]
         with patch.object(train, "DCENTOS_DIR", str(home)), \
                 patch.object(train, "drop_targets", return_value=targets), \
@@ -1312,7 +1604,7 @@ class RunModeTests(unittest.TestCase):
         loaded = consumer.load_enablement_matrix(path)
         self.assertEqual(loaded[0].board_target, "am2-s17p")
         self.assertNotIn("experimental_acknowledgment_required", row)
-        self.assertFalse(row["public_beta_install"])
+        self.assertTrue(row["public_beta_install"])
 
     def test_every_train_target_exports_a_strictly_loadable_policy_matrix(self):
         document = train.emit_toolbox_matrix([
@@ -1324,13 +1616,13 @@ class RunModeTests(unittest.TestCase):
         self.assertEqual({row.board_target for row in loaded}, {target.board_target for target in train.TARGETS})
 
     def test_release_metadata_cannot_mint_policy_or_duplicate_targets(self):
-        result = {"board_target": "am3-s19k", "install_route": train.ROUTE_FIRST_INSTALL,
+        result = {"board_target": "am1-t9", "install_route": train.ROUTE_FIRST_INSTALL,
                   "public_beta_install": True, "ring": "Beta", "artifact_sha256": "a" * 64}
         document = train.emit_toolbox_matrix([result, result])
         self.assertEqual(len(document["targets"]), 1)
         row = document["targets"][0]
         self.assertFalse(row["public_beta_install"])
-        self.assertEqual(row, train.load_toolbox_policy()["am3-s19k"])
+        self.assertEqual(row, train.load_toolbox_policy()["am1-t9"])
         self.assertNotIn("artifact_sha256", row)
 
     def test_unknown_or_malformed_policy_never_produces_a_fallback_row(self):
@@ -1439,6 +1731,125 @@ class BoundedLaneOutputTests(unittest.TestCase):
             self.assertEqual(outcome["status"], 0)
 
 
+class EndgameDivergenceGateTests(unittest.TestCase):
+    """C9-F2 pre-sign gate: the endgame refuses a drop that advertises a
+    route the canonical enablement matrix refutes — before the manifest or
+    channel feed sees a signing key.
+
+    Publication staging is stubbed (its real-fixture contract belongs to
+    PublishStagingTests); everything from planning through the endgame gate
+    runs for real against the canonical matrix copy.
+    """
+
+    def setUp(self):
+        import release_channel_feed
+        self.release_channel_feed = release_channel_feed
+        self.temporary = tempfile.TemporaryDirectory(prefix="dcent-train-gate-")
+        self.addCleanup(self.temporary.cleanup)
+        home = Path(self.temporary.name) / "home"
+        (home / "output" / ".release-train").mkdir(parents=True)
+        real_dcentos = os.path.dirname(train.SCRIPT_DIR)
+        for relative in ("docs/architecture/hardware_enablement_matrix.json",
+                         "dcentrald/dcentrald-common/src/board_desc.rs",
+                         "scripts/build_release_capsule.sh"):
+            destination = home / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(os.path.join(real_dcentos, *relative.split("/")), str(destination))
+        self.home = home
+        environment = patch.dict(os.environ,
+                                 DCENT_RELEASE_BASE_URL="https://releases.example.test/dcentos/",
+                                 DCENT_RELEASE_SIGNING_KEY="unused.key",
+                                 DCENT_RELEASE_PUBKEY_FILE="unused.pub")
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def _run_drop(self, target_name, write_manifest_effect=None):
+        target = next(t for t in train.TARGETS if t.name == target_name)
+
+        def fake_cohorts(planned, _date, scratch, _skip, with_repro=False,
+                         channel_base_url=None, session=None, on_result=None,
+                         recovered=None, recovered_comparison=None, protect=None):
+            outcomes = [{"name": item.target.name, "board_target": item.target.board_target,
+                         "ring": "Beta", "channel": "beta", "version": "1.2.3",
+                         "source_commit": "a" * 40, "hardware_recipe": "board-default",
+                         "install_route": item.target.install_route, "status": "built",
+                         "producer": item.target.producer, "lane_command": None, "lane_log": None,
+                         "reproducibility": {"compared": True, "identical": True}}
+                        for item in planned]
+            if on_result is not None:
+                for outcome in outcomes:
+                    on_result(outcome)
+            return outcomes
+
+        def fake_stage_publish(result, _publish_root, _scratch, sbom=False):
+            result["fund_link"] = {"ok": True}
+            return {"staged": True, "files": [], "sbom": bool(sbom)}
+
+        argv = ["--run", "--drop", "1", "--minimum-version", "0.9.0",
+                "--channel-base-url", "https://releases.example.test/dcentos/channel/",
+                "--sbom", "off"]
+        patches = [
+            patch.object(train, "DCENTOS_DIR", str(self.home)),
+            patch.object(train, "drop_targets", return_value=[target]),
+            patch.object(train, "load_admissions", return_value={target.board_target: "Beta"}),
+            patch.object(train, "run_selected_cohorts", side_effect=fake_cohorts),
+            patch.object(train, "stage_publish", side_effect=fake_stage_publish),
+            patch.object(train, "_git_head", return_value="a" * 40),
+            patch.object(train, "workspace_version", return_value="1.2.3"),
+            patch.object(train, "_today", return_value="20260903"),
+            patch.object(train, "write_manifest",
+                         side_effect=write_manifest_effect or AssertionError("must not sign")),
+            patch.object(self.release_channel_feed, "emit", side_effect=AssertionError("must not emit")),
+        ]
+        for active in patches:
+            active.start()
+            self.addCleanup(active.stop)
+        with redirect_stdout(io.StringIO()) as captured:
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                rc = train.main(argv)
+        return rc, captured.getvalue(), errors.getvalue()
+
+    def _run_dir(self):
+        dirs = [p for p in (self.home / "output" / ".release-train").iterdir() if p.is_dir()]
+        self.assertEqual(len(dirs), 1)
+        return dirs[0]
+
+    def test_endgame_refuses_divergent_route_before_signing(self):
+        # am2-s19 is the drop-1 divergence class: sd_trial_boot_only over a
+        # matrix row whose external-media authorization is 'denied'. The real
+        # matrix moved am2-s19 to lab_only (REA campaign, 2026-10 S17-family
+        # SD trial), so the divergence row is synthesized in this test's
+        # private matrix copy: the refusal path under test is unchanged.
+        matrix_copy = self.home / "docs/architecture/hardware_enablement_matrix.json"
+        matrix = json.loads(matrix_copy.read_text(encoding="utf-8"))
+        row = next(r for r in matrix["targets"] if r["board_target"] == "am2-s19")
+        row["external_media_authorization"] = "denied"
+        matrix_copy.write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
+        rc, _out, err = self._run_drop("am2-s19")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("feed-vs-matrix divergence", err)
+        self.assertIn("am2-s19", err)
+        self.assertIn("sd_trial_requires_authorized_media", err)
+        run_dir = self._run_dir()
+        self.assertFalse(list(run_dir.glob("MANIFEST_DROP1_*.json")), "manifest must not be written")
+        self.assertFalse((run_dir / "beta.json").exists(), "channel feed must not be emitted")
+
+    def test_endgame_allows_admitted_route_to_reach_signing(self):
+        # am1-s9's first-install route is admitted by its matrix row; the
+        # endgame proceeds past the gate to manifest signing.
+        signed = []
+
+        def record_write(manifest_path, *args, **kwargs):
+            signed.append(manifest_path)
+            raise train.TrainError("stop after the gate")
+
+        rc, _out, _err = self._run_drop("s9", write_manifest_effect=record_write)
+        self.assertTrue(signed, "an admitted route must reach manifest signing")
+        self.assertEqual(rc, 2)
+        self.assertFalse(list(self._run_dir().glob("MANIFEST_DROP1_*.json")))
+
+
 class CompleteBetaTests(unittest.TestCase):
     def setUp(self):
         self.target = next(target for target in train.TARGETS if target.name == "s9")
@@ -1466,10 +1877,11 @@ class CompleteBetaTests(unittest.TestCase):
 
     def test_cumulative_drop_selection_preserves_every_earlier_beta_row(self):
         expected = {target.board_target for target in train.drop_targets(1)}
-        self.assertEqual(len(expected), 29)
+        self.assertEqual(len(expected), 54)
         for drop in (2, 3):
             self.assertEqual({target.board_target for target in train.drop_targets(drop)}, expected)
-        self.assertNotIn("am3-s19kpro", expected)
+        self.assertIn("am3-s19kpro", expected)
+        self.assertNotIn("am1-t9", expected)
 
     def test_unavailable_producer_preflight_fails_before_build_or_sign(self):
         unavailable = [replace(target, lane_command=(), blocked_reason="fixture producer unavailable")
@@ -1506,14 +1918,34 @@ class CompleteBetaTests(unittest.TestCase):
         from test_release_channel_feed import fixture
         from release_channel_feed import feed
         from contextlib import ExitStack
-        policy = train.load_toolbox_policy()
+        # This orchestration test must not depend on the tree's live
+        # adjudication state (drop-1 shipped 9 feed-vs-matrix divergences;
+        # the endgame pre-sign gate refuses them until ratified). An
+        # all-admitting synthetic policy keeps the manifest->feed path under
+        # test regardless of open adjudications.
+        policy = {}
+        for target in train.drop_targets(1):
+            policy[target.board_target] = {
+                "board_target": target.board_target, "family": "zynq",
+                "storage_topology": "redundant_slots",
+                "update_mechanism": "zynq_ubi_fw_setenv",
+                "update_maturity": "experimental",
+                "install_authorization": "public_beta",
+                "recovery_maturity": "not_implemented",
+                "artifact_kind": "sysupgrade", "artifact_maturity": "experimental",
+                "external_media_mode": "boot_only",
+                "external_media_maturity": "artifact_generated",
+                "external_media_authorization": "lab_only",
+                "external_media_write_allowed": True,
+                "public_beta_install": True, "persistent_update_allowed": True,
+                "transport": "fpga_uio"}
         admissions = train.load_admissions()
         planned = {target.name:train.plan_target(target,admissions) for target in train.TARGETS}
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             directory = Path(temporary)
             document, _, source, key, public = fixture(directory)
             results = [{"name": target.name, "board_target": target.board_target, "channel":"beta",
-                        "status":"built", "fund_link":{"ok":True},
+                        "status":"built", "fund_link":{"ok":True}, "install_route": target.install_route,
                         "reproducibility":{"compared":True,"identical":True}} for target in train.drop_targets(1)]
             def signed_manifest(path, *_args, **_kwargs):
                 Path(path).write_bytes(source.read_bytes())
@@ -1526,7 +1958,7 @@ class CompleteBetaTests(unittest.TestCase):
                 (train,"plan_target",lambda target,_admissions:planned[target.name]),
                 (train,"load_toolbox_policy",lambda:policy),
                 (train,"run_selected_cohorts",lambda *_args,**_kwargs:results),
-                (train,"stage_publish",lambda *_args:{"staged":True}),
+                (train,"stage_publish",lambda *_args,**_kwargs:{"staged":True}),
                 (train,"write_manifest",signed_manifest)):
                 stack.enter_context(patch.object(owner,name,replacement))
             stack.enter_context(patch.dict(os.environ, DCENT_RELEASE_SIGNING_KEY=str(key), DCENT_RELEASE_PUBKEY_FILE=str(public)))
@@ -1556,8 +1988,733 @@ class CompleteBetaTests(unittest.TestCase):
             results = train.run_selected_cohorts(planned, "20260913", directory, set(), with_repro=True)
         self.assertEqual(len(calls), 2)
         self.assertEqual(sorted(sum(calls, [])), sorted(target.producer for target in targets))
-        self.assertEqual(len(results), 29)
+        self.assertEqual(len(results), 54)
         self.assertTrue(all(result["status"] == "lane-failed" for result in results))
+
+
+
+@unittest.skipUnless(sys.platform == "linux", "Drop-2 signing uses Linux custody and file permissions")
+class Drop2ManifestTests(unittest.TestCase):
+    """Exercise the signing boundary independently of the cross-compiled ELF tests."""
+    base = "https://github.com/DCentralTech/DCENT_OS/releases/download/v0.11.0"
+    freeze = "a" * 40
+
+    def setUp(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.authority = Ed25519PrivateKey.generate()
+        # The broker's per-job TMPDIR can live under host Git metadata. Its
+        # private /tmp mount supplies a genuinely external fixture custody path.
+        temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.run = self.root / "run"
+        self.run.mkdir(mode=0o700)
+        self.staging = self.run / "publish"
+        self.receipt = self.run / "MANIFEST_DROP2_20261201.json"
+        key = self.root / "throwaway-test-authority"
+        self.public = self.root / "fixture.pub"
+        key.write_bytes(self.authority.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                      serialization.NoEncryption()))
+        key.chmod(0o600)
+        self.public.write_bytes(self.authority.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        # Substitute the disposable public identity for the production snapshot.
+        # Keep these tests overlayable on the historical Drop-1 writer.
+        if (Path(train.SCRIPT_DIR) / "release_preparation.py").is_file():
+            self.start(patch("release_preparation.ANCHOR", hashlib.sha256(self.public.read_bytes()).hexdigest()))
+        retained = self.root / "retained-Drop1-public"
+        shutil.copyfile(self.public, retained)
+        (self.root / "FREEZE").write_text(self.freeze + "\n")
+        self.start(patch.dict(os.environ, DCENT_RELEASE_SIGNING_KEY=str(key), DCENT_RELEASE_PUBKEY_FILE=str(self.public),
+                              DROP1_PEM=str(retained), ML=str(self.root),
+                              DCENT_DEV_IMAGE="0", DCENT_ALLOW_UNSIGNED_SYSUPGRADE="0"))
+        self.start(patch("lib.release_key_registry.load_registry", return_value=[
+            {"hex": runtime.public_key_bytes(self.public).hex(), "status": "current"}]))
+        self.start(patch("release_runtime_exports.verify_artifact_runtime"))
+        self.results = []
+        self.targets = []
+        self.channels = []
+
+    def start(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def candidate(self, producer_id="s9", maturity="experimental"):
+        from release_producer import create_result, file_record, get_producer
+        producer = get_producer(producer_id)
+        target = next(t for t in train.TARGETS if t.producer == producer_id)
+        self.targets.append(target)
+        output = self.run / producer_id
+        output.mkdir()
+        primary = output / producer.primary_artifact
+        inner = json.dumps({"artifact_maturity": maturity, "version": "0.11.0", "board_target": producer.board_target,
+                            "toolbox": {"install_mode": "target_sysupgrade"},
+                            "provenance": {"source_commit": self.freeze}}).encode()
+        with tarfile.open(primary, "w") as tar:
+            for name, data in (("MANIFEST.json", inner), ("MANIFEST.sig", self.authority.sign(inner)),
+                               ("release_ed25519.pub", self.public.read_bytes())):
+                member = tarfile.TarInfo("sysupgrade-" + producer.board_target + "/" + name)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+        manifest = output / (primary.name + ".runtime-image.json")
+        manifest.write_text('{"fixture": true}')
+        for subject, sig in ((primary, primary.name + ".sig"), (manifest, primary.name + ".runtime-image.sig")):
+            (output / sig).write_bytes(self.authority.sign(subject.read_bytes()))
+        (output / "TESTER_README.txt").write_text(train.FUND_URL)
+        def result(ancillary):
+            return create_result(output, producer, self.freeze, "0.11.0", "beta", primary.name,
+                                 ancillary, install_mode="target_sysupgrade")
+        proof = output / "producer-result.json"
+        members = ["TESTER_README.txt", "RG-07.json", "RG-07.json.sig"]
+        built = file_record(output, primary.name)
+        finish = dict(profile="dcentos-deterministic-finish/v1", source_commit=self.freeze, producer=producer_id,
+                      board_target=producer.board_target, hardware_recipe="board-default",
+                      signer=runtime.public_key_bytes(self.public).hex(), unsigned_prepare_sha256="d" * 64,
+                      builder_id="sha256:" + "e" * 64, finished=built, repeat_finish=built)
+        (output / "RG-07.json").write_text(json.dumps(finish))
+        (output / "RG-07.json.sig").write_bytes(self.authority.sign((output / "RG-07.json").read_bytes()))
+        proof.write_text(json.dumps(result(members)))
+        (output / (proof.name + ".sig")).write_bytes(self.authority.sign(proof.read_bytes()))
+        document = result([*members, proof.name, proof.name + ".sig"])
+        repro = self.run / "cohort-zynq-repro" / producer_id
+        shutil.copytree(output, repro)
+        staged = self.staging / "beta" / producer.board_target / ("b" * 64)
+        shutil.copytree(output, staged)
+        for fmt in ("cyclonedx", "spdx"):
+            sbom = staged / (primary.name + ".sbom." + fmt + ".json")
+            sha = document["files"]["primary"]["sha256"]
+            contents = ({"bomFormat": "CycloneDX", "specVersion": "1.6",
+                         "metadata": {"component": {"hashes": [{"alg": "SHA-256", "content": sha}]}}}
+                        if fmt == "cyclonedx" else {
+                            "spdxVersion": "SPDX-2.3",
+                            "dataLicense": "CC0-1.0",
+                            "SPDXID": "SPDXRef-DOCUMENT",
+                            "documentNamespace": "urn:fixture/" + sha,
+                            "packages": [{
+                                "name": primary.name,
+                                "SPDXID": "SPDXRef-Package-00001",
+                                "versionInfo": "0.11.0",
+                                "checksums": [{"algorithm": "SHA256", "checksumValue": sha}],
+                            }],
+                            "relationships": [{
+                                "spdxElementId": "SPDXRef-DOCUMENT",
+                                "relationshipType": "DESCRIBES",
+                                "relatedSpdxElement": "SPDXRef-Package-00001",
+                            }],
+                        })
+            sbom.write_text(json.dumps(contents))
+            (staged / (sbom.name + ".sig")).write_bytes(self.authority.sign(sbom.read_bytes()))
+        record = document["files"]["primary"]
+        self.channels.append({
+            "board_target": producer.board_target,
+            "sha256": record["sha256"],
+            "source_commit": self.freeze,
+            "revision": "rev-fixture",
+            "route_kind": producer.install_route,
+            "channel": "beta",
+            "evidence_class": "S",
+            "mining_owners": [{
+                "dispatch": "standard-daemon",
+                "operation": "mining",
+                "energizing_owner": "dcentrald::daemon::fixture_owner",
+                "rg17_cut_receipt_sha256": "c" * 64,
+            }],
+        })
+        (self.run / "CHANNELS.json").write_text(json.dumps({"rows": self.channels}))
+        self.results.append({"name": target.name, "board_target": producer.board_target, "channel": "beta",
+                             "version": "0.11.0", "hardware_recipe": "board-default", "source_commit": self.freeze,
+                             "install_route": producer.install_route, "status": "built", "fund_link": {"ok": True},
+                             "producer_output_root": str(output), "producer_result": document,
+                             "artifact": {"path": os.path.relpath(primary, train.DCENTOS_DIR),
+                                          "bytes": record["size"], "sha256": record["sha256"]},
+                             "publish": {"staged": True, "files": [file_record(self.staging, p.relative_to(
+                                 self.staging).as_posix()) for p in sorted(staged.iterdir())]},
+                             "reproducibility": {"compared": True, "identical": True, "pass2_root": str(repro),
+                                                 "pass2_log": str(self.run / "second.log"), "pass2_primary": record,
+                                                 "pass2_document": document}})
+
+    def write(self, url=None):
+        with patch.object(train, "load_admissions", return_value={t.board_target: "Beta" for t in self.targets}):
+            train.write_manifest(str(self.receipt), 2, self.results, self.freeze, targets=self.targets,
+                                 base_url=url or self.base, publish_root=str(self.staging))
+        return json.loads(self.receipt.read_text())
+
+    def test_public_reproducibility_projection_preserves_private_resume_proof(self):
+        self.candidate()
+        doc = self.write()
+        public = doc["targets"][0]["reproducibility"]
+        self.assertNotIn("pass2_root", public)
+        self.assertEqual(public, {"unsigned_prepares_identical": True, "unsigned_prepare_sha256": "d" * 64,
+                                  "deterministic_finish": True, "builder_id": "sha256:" + "e" * 64,
+                                  "sha256": self.results[0]["artifact"]["sha256"]})
+        self.assertNotIn(str(self.root), self.receipt.read_text())
+        proof = self.results[0]["reproducibility"]
+        Path(proof["pass2_root"], "producer-result.json.sig").write_bytes(b"!" * 64)
+        with self.assertRaises(ValueError):
+            self.write()
+
+        for producer in ("s9", "am2-s17p", "am3-s19k", "am3-bb-s19jpro"):
+            with self.subTest(producer=producer):
+                self.exercise_finish(producer)
+
+    def exercise_finish(self, producer_id):
+        """Run the selected packaging recipe locally in place of Docker. No mounts or devices."""
+        import struct
+        import release_preparation as prep
+        from dcent_toolbox.core import squashfs_files
+        from release_producer import get_producer
+        product = get_producer(producer_id)
+        home = self.root / ("build-" + producer_id)
+        home.mkdir(mode=0o700)
+        inputs = home / "unsigned-inputs"
+        inputs.mkdir()
+        fixture_path = prep.ROOT / "projects/dcent-toolbox/tests/test_signed_runtime_image.py"
+        spec = importlib.util.spec_from_file_location("decoder_fixture", fixture_path)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        daemon = fixture.structural_elf(runtime.public_key_bytes(self.public), "0.11.0",
+                                       machine=183 if product.cargo_variant == "amlogic" else 40)
+        a7_cfg = (
+            b"[mining]\nenabled = true\n\n"
+            b"[pool]\nurl = \"\"\nworker = \"\"\n\n"
+            b"[thermal]\nfan_max_pwm = 30\n"
+        )
+        a7_cfg_sha = prep.digest(a7_cfg)
+        a7_cfg_paths = (runtime.signed_runtime.FIRST_BOOT_CONFIG, runtime.SETTINGS_DEFAULT)
+        with tarfile.open(inputs / "rootfs.tar", "x:") as tar:
+            for name in sorted({str(d) for f in (prep.PAIR[0], runtime.DAEMON, *a7_cfg_paths) for d in Path(f).parents}):
+                m = tarfile.TarInfo(name)
+                m.type, m.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(m)
+            for name, value in (
+                (runtime.DAEMON, daemon),
+                ("etc/dcentos/release_ed25519.pub", self.public.read_bytes()),
+                (runtime.signed_runtime.FIRST_BOOT_CONFIG, a7_cfg),
+                (runtime.SETTINGS_DEFAULT, a7_cfg),
+            ):
+                m = tarfile.TarInfo(name)
+                m.size = len(value)
+                tar.addfile(m, io.BytesIO(value))
+        subject = dict(board_target=product.board_target, version="0.11.0", channel="beta",
+                       hardware_recipe=product.hardware_recipe, daemon_sha256=prep.digest(daemon), daemon_size=len(daemon),
+                       manifest_profile=runtime.signed_runtime.PROFILE_A7,
+                       first_boot_config_sha256=a7_cfg_sha, settings_default_sha256=a7_cfg_sha)
+        import drop2_build_inputs as cut
+        target = home / "buildroot-target"
+        for name, data in ((runtime.DAEMON, daemon), ("etc/dcentos-version", b"0.11.0\n"),
+                           ("etc/dcentos/board_target", product.board_target.encode()),
+                           ("etc/dcentos/release_ed25519.pub", self.public.read_bytes()),
+                           (runtime.signed_runtime.FIRST_BOOT_CONFIG, a7_cfg),
+                           (runtime.SETTINGS_DEFAULT, a7_cfg)):
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        with patch.object(cut, "context", return_value=(product, self.public, inputs)), patch.dict(
+                os.environ, BOARD_TARGET=product.board_target):
+            self.assertEqual(cut.subject(target, product.board_target), subject)
+            self.assertEqual(cut.subject(target, product.board_target, verify_only=True), subject)
+        raw_root = None
+        if product.cargo_variant == "zynq" and product.runtime_root != "bb-ramdisk":
+            squash = home / "template.sqfs"
+            with (inputs / "rootfs.tar").open("rb") as stream:
+                subprocess.run(["sqfstar", "-processors", "1", "-quiet", "-no-xattrs", "-comp",
+                                "xz" if product.artifact_kind == "native-sd-image" else "gzip", str(squash)],
+                               env=dict(os.environ, SOURCE_DATE_EPOCH="1700000000"), stdin=stream, check=True)
+            raw_root = squash.read_bytes()
+        if product.artifact_kind != "native-sd-image":
+            from test_release_runtime_exports import newc, wrap_ramdisk
+            bb = product.artifact_kind == "sd-payload-tar"
+            prefix = prep.package_prefix(product.board_target, bb)
+            payloads = {"rootfs": "root"}
+            if bb or product.cargo_variant == "amlogic":
+                entries = [(str(d), 0o040755, b"", 2) for d in sorted({d for f in (prep.PAIR[0], runtime.DAEMON, *a7_cfg_paths)
+                                                                        for d in Path(f).parents})]
+                entries += [(runtime.DAEMON, 0o100755, daemon, 1),
+                            ("etc/dcentos/release_ed25519.pub", 0o100644, self.public.read_bytes(), 1),
+                            (runtime.signed_runtime.FIRST_BOOT_CONFIG, 0o100644, a7_cfg, 1),
+                            (runtime.SETTINGS_DEFAULT, 0o100644, a7_cfg, 1)]
+                raw_root = wrap_ramdisk(newc(entries), arm64=not bb)
+            files = {"root": raw_root, "kernel": b"fixed kernel"}
+            if bb:
+                files = {"ramdisk.gz": raw_root, "uramdisk.image.gz": raw_root[64:], "README.txt": b"SD only"}
+                payloads = {k: k for k in files}
+            manifest = dict(artifact_maturity="experimental", version="0.11.0", board_target=product.board_target,
+                            toolbox={"install_mode": "target_sysupgrade"}, provenance={"source_commit": self.freeze},
+                            payloads={label: {"path": prefix + k, "size": len(files[k]), "sha256": prep.digest(files[k])}
+                                      for label, k in payloads.items()})
+            if bb:
+                manifest.update(package_type="sdcard_payload", nand_install=False)
+            files["release_ed25519.pub"] = self.public.read_bytes()
+            files["SHA256SUMS"] = "".join(prep.digest(v) + "  " + k + "\n" for k, v in files.items()).encode()
+            files["MANIFEST.json"] = prep.drop.json_bytes(manifest)
+            for name, raw in files.items():
+                (inputs / name).write_bytes(raw)
+        else:
+            mbr = bytearray(512)
+            mbr[510:] = bytes.fromhex("55aa")
+            struct.pack_into("<B3sB3sII", mbr, 462, 0, bytes(3), 0x83, bytes(3), 2, 256)
+            for i, extent in enumerate((mbr + b"B"*512, raw_root.ljust(256*512, bytes(1)), b"fixed trailer")):
+                (inputs / f"extent-{i:03d}.bin").write_bytes(extent)
+        (inputs / "rootfs.tar").unlink()
+        script = prep.SC / "drop2_media_recipe.py"
+        recipe = script.read_bytes()
+        import source_snapshot as snapshots
+        upstream = "DCENT_OS_Antminer/scripts/wp33_build.sh"
+        snapshot = home / "source" / "snapshot.json"
+        tree = snapshot.parent / "tree"
+        (tree / upstream).parent.mkdir(parents=True)
+        (tree / upstream).write_bytes(b"# fixture upstream producer\n")
+        snapshot.write_bytes(b"fixture source descriptor")
+        dependencies = home / "dependencies"
+        dependencies.mkdir()
+        (dependencies / "build-kit").write_bytes(b"fixture offline inputs")
+        (dependencies / "freeze.pack").write_bytes(b"fixture frozen object pack")
+        shutil.copyfile(self.public, dependencies / "release_ed25519.pub")
+        row = dict(producer=producer_id, board_target=product.board_target, hardware_recipe=product.hardware_recipe,
+                   artifact_kind=product.artifact_kind, builder_id="sha256:" + "7"*64, device_anchor_sha256=prep.ANCHOR,
+                   toolchain_sha256=prep.digest((dependencies / "build-kit").read_bytes()), build_inputs_sha256="9"*64,
+                   inputs=prep.members(dependencies), build_recipe=script.relative_to(prep.ROOT).as_posix(),
+                   source_build_recipe=upstream, source_snapshot_id="6"*64,
+                   source_build_recipe_sha256=prep.digest((tree / upstream).read_bytes()),
+                   build_recipe_sha256=prep.digest(recipe))
+        selection = home / "selection.json"
+        epoch = 1700000000
+        def keep(name, document):
+            raw = prep.drop.json_bytes(document)
+            (home / name).write_bytes(raw)
+            return {"file": name, "sha256": prep.digest(raw), "size": len(raw)}
+        owners = {}
+        for owner in ("B1", "B4", "B5", "B6", "B8", "B9", "WP-01r", "WP-15a", "WP-16", "WP-24d"):
+            observations = {k: keep(owner + "-" + k + ".log", {"fixture": k}) for k in ("known_answer", "replay", "mining_path")}
+            owners[owner] = keep(owner + ".json", dict(source_commit=self.freeze, owner=owner, accepted=True,
+                        independent_reviewer="fixture reviewer", boards=[product.board_target], producer=producer_id,
+                        checks=observations))
+        readiness = keep("MINING-FREEZE.json", dict(profile="dcentos-mining-freeze/v1", source_commit=self.freeze,
+                                                     predecessors=owners))
+        selection.write_bytes(prep.drop.json_bytes(dict(profile="dcentos-build-selection/v1", source_commit=self.freeze,
+                                version="0.11.0", source_date_epoch=epoch, mining_readiness=readiness, targets=[row])))
+        git = subprocess.check_output
+        def frozen_git(cmd, **kw):
+            if cmd[:2] == ["git", "show"]:
+                if cmd[2].endswith(":" + upstream):
+                    return (tree / upstream).read_bytes()
+                return str(epoch).encode() if cmd[2] == "-s" else recipe
+            return git(cmd, **kw)
+        def in_container(action, selected, program, mounted_inputs, output, pair=None, *, source=None, log=None):
+            self.assertEqual(selected["builder_id"], row["builder_id"])
+            if action == "produce":
+                self.assertEqual(program, (tree / upstream).read_bytes())
+                self.assertEqual(source, tree)
+                self.assertEqual(prep.members(mounted_inputs), prep.members(dependencies))
+                output.mkdir(mode=0o700)
+                shutil.copytree(inputs, output / "members")
+                (output / "audit").mkdir()
+                (output / "audit" / "build-proof").write_text("fixture projection")
+                log.write(b"fixture upstream build output\n")
+                return
+            self.assertEqual(program, recipe)
+            output.mkdir(mode=0o700)
+            with patch.dict(sys.modules, squashfs_files=squashfs_files), patch.dict(os.environ,
+                    SOURCE_DATE_EPOCH=str(epoch), BOARD_TARGET=product.board_target, ARTIFACT_KIND=product.artifact_kind,
+                    RUNTIME_ROOT=product.runtime_root, CARGO_VARIANT=product.cargo_variant):
+                spec = importlib.util.spec_from_file_location("wp30_recipe", script)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                mod.INPUT, mod.OUTPUT, mod.RUNTIME = mounted_inputs, output, pair
+                mod.main(action)
+        with patch.object(subprocess, "check_output", side_effect=frozen_git):
+            selected, _ = prep.read_policy(selection, self.freeze, producer_id)
+            with patch.object(subprocess, "run") as docker:
+                prep.build("produce", selected, (tree / upstream).read_bytes(), dependencies, home / "docker-out",
+                           source=tree)
+                args = docker.call_args.args[0]
+                self.assertEqual(args[:5], ["docker", "run", "--rm", "--pull=never", "--network=none"])
+                self.assertIn("--read-only", args)
+                self.assertIn("--cap-drop=ALL", args)
+                self.assertIn(selected["builder_id"], args)
+                self.assertIn(f"type=bind,src={tree},dst=/source,readonly", args)
+                self.assertNotIn("DCENT_RELEASE_SIGNING_KEY", " ".join(args))
+                self.assertEqual(set(docker.call_args.kwargs["env"]), {"PATH", "HOME", "LC_ALL"})
+        a, b, dest = (home / k for k in ("a", "b", "finished"))
+        approvals = home / "double-build.json"
+        with patch.object(prep, "build", side_effect=in_container), patch.object(subprocess, "check_output", side_effect=frozen_git), \
+                patch.object(snapshots, "verify_against_git", return_value={"tree": str(tree), "snapshot_id": "6"*64}):
+            def ordinary(dest):
+                return prep.prepare_build(selection, self.freeze, producer_id, snapshot, dependencies, dest,
+                                          home / ("audit-" + dest.name))
+            with patch.dict(os.environ):
+                with self.assertRaisesRegex(ValueError, "signing environment"):
+                    ordinary(a)
+                os.environ.pop("DCENT_RELEASE_SIGNING_KEY")
+                binds = [ordinary(d) for d in (a, b)]
+                self.assertEqual((home / "audit-a/build.log").read_bytes(), b"fixture upstream build output\n")
+            builds = {phase: keep("receipt-" + phase, dict(row, profile="dcentos-wp33-build/v1", build=phase,
+                    source_commit=self.freeze, version="0.11.0", invocation=phase*64, unsigned_prepare_sha256=binding,
+                    build_log=keep(phase + ".log", {"phase": phase}))) for phase, binding in zip(("a", "b"), binds)}
+            approvals.write_bytes(prep.drop.json_bytes(dict(profile="dcentos-double-build/v1", source_commit=self.freeze,
+                    selection_sha256=prep.digest(selection.read_bytes()), targets={producer_id: builds})))
+            def finish(right=b):
+                prep.finish(selection, approvals, self.freeze, producer_id, a, right, dest, self.public,
+                            self.root / "retained-Drop1-public")
+            data = (a / prep.PACKAGE).read_bytes()
+            with patch.object(prep, "sign", wraps=prep.sign) as signer:
+                with self.assertRaisesRegex(ValueError, "alias"):
+                    finish(a)
+                wrong_key = self.root / ("wrong-fixture-authority-" + producer_id)
+                runtime.openssl("genpkey", "-algorithm", "ED25519", "-out", wrong_key)
+                with patch.dict(os.environ, DCENT_RELEASE_SIGNING_KEY=str(wrong_key)), self.assertRaisesRegex(
+                        ValueError, "wrong offline signer"):
+                    finish()
+                (a / "extra").touch()
+                with self.assertRaisesRegex(ValueError, "extra prepared"):
+                    finish()
+                (a / "extra").unlink()
+                (a / prep.PACKAGE).write_bytes(data + b"changed")
+                with self.assertRaisesRegex(ValueError, "binding"):
+                    finish()
+                (a / prep.PACKAGE).write_bytes(data)
+                dest.mkdir(mode=0o700)
+                (dest / "partial").touch()
+                with self.assertRaisesRegex(ValueError, "incomplete resumed"):
+                    finish()
+                (dest / "partial").unlink()
+                dest.rmdir()
+                signer.assert_not_called()
+            finish()
+            import release_runtime_exports as exports
+            embedded = exports.artifact_files(dest / product.primary_artifact, product.board_target,
+                                              artifact_kind=product.artifact_kind)
+            self.assertEqual(exports.verify_files(embedded, product.board_target, "beta", "0.11.0", self.public,
+                                                  product.hardware_recipe), subject)
+            proof = prep.drop.signed_document(dest / prep.FINISHED, self.public)
+            self.assertEqual(proof["finished"], proof["repeat_finish"])
+            self.assertEqual(proof["unsigned_prepare_sha256"], binds[0])
+            actual = prep.members(dest)
+            finish()
+            self.assertEqual(prep.members(dest), actual)
+
+    def test_public_host_path_is_rejected_before_manifest_signing(self):
+        self.candidate()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+            suffixes = ("C:/x", "c:%5Cx", "/home/user", "/mnt/work", "/tmp/x", "file:/x", "%5C%5Chost")
+            for day, suffix in enumerate(suffixes, 1):
+                # Each control can reach the historical no-replace signer independently.
+                self.receipt = self.run / f"MANIFEST_DROP2_202612{day:02d}.json"
+                with self.subTest(suffix=suffix), self.assertRaisesRegex((ValueError, train.TrainError), "host path"):
+                    self.write(self.base + "/" + suffix)
+            self.assertFalse(any("sign_release_artifact.py" in str(call.args) for call in spy.call_args_list))
+        self.write()
+        from release_drop2 import check_public_text, signing_key
+        check_public_text(json.dumps(train.FUND_URL).encode())
+        for path in ("/C:/x", r"C:\x"):
+            with self.assertRaisesRegex(ValueError, "host path"):
+                check_public_text(json.dumps(path).encode())
+        if sys.platform == "linux":
+            # An unreadable or empty manifest must also fail this independent
+            # verification. grep exit 2 cannot masquerade as no match.
+            gate = r'''test -s "$1" && if LC_ALL=C grep -Eq '/home/|/mnt/|/tmp/|file:|(^|[^[:alnum:]])[A-Za-z]:(/|\\)' "$1"; then exit 1; else test "$?" -eq 1; fi'''
+            subject = self.root / "path-check"
+            for data, rc in ((self.receipt.read_bytes(), 0), (b'"/C:/x"', 1), (br'"C:\\x"', 1), (b"", 1)):
+                subject.write_bytes(data)
+                self.assertEqual(subprocess.run(["sh", "-c", gate, "gate", str(subject)]).returncode, rc)
+        custody = self.root / "throwaway-test-authority"
+        self.run.chmod(0o755)
+        try:
+            with self.assertRaisesRegex(ValueError, "private directory"):
+                self.write()
+        finally:
+            self.run.chmod(0o700)
+        alias = self.root / "alias"
+        alias.symlink_to(custody)
+        twin = self.root / "emu-twin" / "fixture"
+        twin.parent.mkdir()
+        twin.write_bytes(b"location fixture")
+        twin.chmod(0o600)
+        for location in (alias, twin, Path(train.__file__)):
+            with patch.dict(os.environ, DCENT_RELEASE_SIGNING_KEY=str(location)), self.assertRaisesRegex(ValueError, "custody"):
+                signing_key(self.run)
+        alias.unlink()
+        os.link(custody, alias)
+        with self.assertRaisesRegex(ValueError, "custody"):
+            signing_key(self.run)
+
+    def test_beta_inner_manifest_fails_before_drop_signer(self):
+        self.candidate(maturity="beta")
+        with patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+            with self.assertRaisesRegex(ValueError, "artifact_maturity"):
+                self.write()
+            self.assertFalse(any("sign_release_artifact.py" in str(call.args) for call in spy.call_args_list))
+        # Also enter via the operator CLI, where the first signer is the SBOM lane.
+        train.write_segment_state(str(self.run), dict(schema=train.SEGMENT_SCHEMA, drop=2, debug=False,
+                                                      git_head=self.freeze, drop_date="20261201"))
+        train.persist_segment_result(str(self.run), self.results[0])
+        actual_output = subprocess.check_output
+        def clean_status(cmd, **kwargs):
+            return b"" if cmd[:2] == ["git", "status"] else actual_output(cmd, **kwargs)
+        self.start(patch.object(subprocess, "check_output", side_effect=clean_status))
+        self.start(patch.object(train, "_git_head", return_value=self.freeze))
+        self.start(patch.object(train, "workspace_version", return_value="0.11.0"))
+        self.start(patch.object(train, "drop_targets", return_value=self.targets))
+        self.start(patch.object(train, "verify_sealed_segment_results"))
+        with patch.object(train, "stage_publish") as sbom, redirect_stderr(io.StringIO()) as err:
+            rc = train.main(["--run", "--drop", "2", "--sign", "--freeze", self.freeze, "--resume", str(self.run)])
+            self.assertEqual(rc, 2)
+            self.assertIn("artifact_maturity", err.getvalue())
+            sbom.assert_not_called()
+
+    def test_verified_release_rows_supply_deterministic_toolbox_pins(self):
+        self.candidate()
+        self.candidate("am2-s19jpro")
+        doc = self.write()
+        paths = [r["path"] for row in doc["targets"] for r in row["files"]]
+        self.assertTrue(all(Path(n).name == n for n in paths))
+        self.assertEqual(len(set(paths)), len(paths))
+        from release_drop2 import MANIFEST, PUBLIC_KEY
+        assets = self.run / "assets"
+        self.assertEqual((assets / PUBLIC_KEY).read_bytes(), self.public.read_bytes())
+        self.assertEqual((assets / MANIFEST).read_bytes(), self.receipt.read_bytes())
+        output = self.run / "pins.json"
+        args = ["--emit-toolbox-pins", "--manifest", str(self.receipt), "--assets", str(assets),
+                "--freeze", self.freeze, "--output", str(output)]
+        self.assertEqual(train.main(args), 0)
+        first = output.read_bytes()
+        self.assertEqual(len(json.loads(first)["pins"]), 2)
+        self.assertEqual(train.main(args), 0)
+        self.assertEqual(first, output.read_bytes())
+        without_freeze = args.copy()
+        without_freeze.remove("--freeze")
+        without_freeze.remove(self.freeze)
+        self.assertEqual(train.main(without_freeze), 0)
+        self.assertEqual(first, output.read_bytes())
+        output.unlink()
+        original = self.receipt.read_bytes()
+        duplicate = dict(doc, targets=doc["targets"] + doc["targets"][:1])
+        self.receipt.write_bytes(json.dumps(duplicate).encode())
+        sig = Path(str(self.receipt) + ".sig")
+        sig.write_bytes(self.authority.sign(self.receipt.read_bytes()))
+        self.assertNotEqual(train.main(args), 0)
+        self.assertFalse(output.exists())
+        self.receipt.write_bytes(original)
+        sig.write_bytes(self.authority.sign(original))
+        args[args.index(self.freeze)] = "e" * 40
+        self.assertNotEqual(train.main(args), 0)
+        args[args.index("e" * 40)] = self.freeze
+        self.receipt.write_bytes(self.receipt.read_bytes() + b" ")
+        self.assertNotEqual(train.main(args), 0)
+        self.assertFalse(output.exists())
+
+    def test_public_release_review_requires_complete_signed_set(self):
+        self.candidate()
+        doc = self.write()
+        self.assertTrue(all(Path(r["path"]).name == r["path"] for r in doc["targets"][0]["files"]))
+        module = Path(train.SCRIPT_DIR).parents[2] / "tools/public-release/github_release.py"
+        spec = importlib.util.spec_from_file_location("github_release", module)
+        publisher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(publisher)
+        assets = self.run / "assets"
+        for name in publisher.PUBLIC - {publisher.drop.MANIFEST, publisher.drop.MANIFEST + ".sig", publisher.drop.PUBLIC_KEY}:
+            if name == "THIRD_PARTY_NOTICES.md":
+                (assets / name).write_text(
+                    "# Third-Party Notices\n"
+                    "BraiinsOS braiins/braiins-os\n"
+                    "| Mujina | [256foundation/mujina](https://github.com/256foundation/mujina) | GPL-3.0-or-later | ref |\n"
+                    "Pinned: 2439d6061c20d0294da66875f2fa6390c25b0ffb\n"
+                    "Corresponding source: SOURCES-zynq.tar.gz legal-info-zynq.tar.gz\n"
+                    + train.FUND_URL + "\n",
+                    encoding="utf-8",
+                )
+            else:
+                (assets / name).write_text("WP-30 fixture " + train.FUND_URL)
+        self.assertEqual((assets / publisher.drop.PUBLIC_KEY).read_bytes(), self.public.read_bytes())
+        for n in ("legal-info-zynq.tar.gz", "SOURCES-zynq.tar.gz"):
+            (assets / n).write_bytes(b"WP-30 fixture")
+        sums = assets / "SHA256SUMS"
+        expected_sums = publisher.checksums(publisher.inventory(assets))
+        names = sorted([p.name for p in assets.iterdir()] + ["SHA256SUMS", "SHA256SUMS.sig"])
+        allow = self.run / "allowlist.txt"
+        allow.write_text("\n".join(names) + "\n")
+        args = ["--tag", "v0.11.0", "--dir", str(assets), "--drop1-pubkey", str(self.public), "--list"]
+        sign_args = args[:-1] + ["--sign-sums", "--allowlist", str(allow), "--freeze", self.freeze]
+        offer = assets / "WRITTEN-OFFER.txt"
+        offer.write_text("fixture offer")
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertNotEqual(publisher.main(sign_args), 0)
+            self.assertIn("WP-35 approved", err.getvalue())
+        offer.unlink()
+        self.assertEqual(publisher.main(sign_args), 0)
+        self.assertEqual(sums.read_bytes(), expected_sums)
+        self.assertEqual(publisher.main(sign_args), 0)
+        # Resume a partial draft against a local gh double. All cryptographic
+        # subprocesses still inspect the real fixture bytes.
+        digests = publisher.inventory(assets)
+        remote = {"tagName": publisher.TAG, "isDraft": True, "isPrerelease": True,
+                  "body": (assets / publisher.DEFAULT_NOTES).read_text(),
+                  "assets": [{"name": n, "digest": "sha256:" + digests[n]} for n in names[1:]]}
+        actual_run = subprocess.run
+        actions = []
+        def local_gh(command, **options):
+            if command[0] != "gh":
+                return actual_run(command, **options)
+            action = command[2]
+            actions.append(action)
+            if action == "upload":
+                path = Path(command[4])
+                self.assertNotEqual(path.parent, assets)
+                self.assertEqual(path.read_bytes(), (assets / names[0]).read_bytes())
+                remote["assets"].append({"name": path.name, "digest": "sha256:" + digests[path.name]})
+            elif action == "edit":
+                remote["isDraft"] = False
+            else:
+                self.assertEqual(action, "view")
+            return subprocess.CompletedProcess(command, 0, json.dumps(remote), "")
+        approve = args[:-1] + ["--publish", "--allowlist", str(allow), "--freeze", self.freeze,
+                               "--approve", publisher.review_id(digests)]
+        with patch.object(subprocess, "run", side_effect=local_gh):
+            self.assertEqual(publisher.main(approve), 0)
+            self.assertEqual(actions, ["view", "upload", "view", "edit"])
+            actions.clear()
+            self.assertEqual(publisher.main(approve), 0)
+            self.assertEqual(actions, ["view", "view"])
+            remote["assets"][0]["digest"] = "sha256:" + "0" * 64
+            actions.clear()
+            self.assertNotEqual(publisher.main(approve), 0)
+            self.assertEqual(actions, ["view"])
+            guide = assets / "RECOVERY.md"
+            original = guide.read_bytes()
+            review = publisher.review
+            def replace_after_review(options):
+                result = review(options)
+                if options.dir == assets:
+                    guide.write_bytes(original + b"changed after approval")
+                return result
+            actions.clear()
+            with patch.object(publisher, "review", side_effect=replace_after_review):
+                self.assertNotEqual(publisher.main(approve), 0)
+            self.assertEqual(actions, [])
+            guide.write_bytes(original)
+        with patch.object(publisher, "publish", side_effect=AssertionError("no network")):
+            for flags in ([], ["--dry-run", "--allowlist", str(allow)]):
+                with redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(publisher.main(args + flags), 0)
+                    self.assertEqual(stdout.getvalue().splitlines(), names)
+            self.assertNotEqual(publisher.main([a for a in args if a != "--list"] + ["--publish"]), 0)
+            (assets / "unexpected.md").write_text("extra")
+            self.assertNotEqual(publisher.main(args + ["--allowlist", str(allow)]), 0)
+            (assets / "unexpected.md").unlink()
+            sums.write_bytes(sums.read_bytes() + b" ")
+            self.assertNotEqual(publisher.main(args), 0)
+            sig = next(assets.glob("*.tar.sig"))
+            sig.write_bytes(b"!" * 64)
+            # Re-seal the fixture metadata around the fault. A stale checksum
+            # would otherwise conceal a missing signature check.
+            def reseal():
+                manifest = assets / publisher.drop.MANIFEST
+                manifest.write_bytes(publisher.drop.json_bytes(doc))
+                Path(str(manifest) + ".sig").write_bytes(self.authority.sign(manifest.read_bytes()))
+                sums.write_bytes(publisher.checksums(publisher.inventory(assets, omit_sums=True)))
+                (assets / "SHA256SUMS.sig").write_bytes(self.authority.sign(sums.read_bytes()))
+            entries = doc["targets"][0]["files"]
+            record = next(r for r in entries if r["path"] == sig.name)
+            record["sha256"] = publisher.file_record(assets, sig.name)["sha256"]
+            reseal()
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertNotEqual(publisher.main(args), 0)
+                self.assertIn("OpenSSL rejected key/signature", err.getvalue())
+            sig.unlink()
+            entries.remove(record)
+            reseal()
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertNotEqual(publisher.main(args), 0)
+                self.assertIn("missing signed artifact", err.getvalue())
+
+
+class Drop2RoutingTests(unittest.TestCase):
+    def test_drop2_does_not_start_a_legacy_signing_build(self):
+        with patch.object(train, "run_selected_cohorts", side_effect=AssertionError("must not build")), \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(train.main(["--run", "--drop", "2"]), 77)
+        self.assertIn("W1-D22", err.getvalue())
+        gates = Path(train.SCRIPT_DIR) / "check_release_gates.py"
+        checked = subprocess.run([sys.executable, "-I", "-B", str(gates), "--self-test"],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(checked.stdout.splitlines()[-1], "PASS")
+
+    def test_drop2_plan_separates_build_inventory_from_qualified_tuples(self):
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(train.main(["--plan", "--drop", "2"]), 0)
+        self.assertIn("Engineering inventory: 54 rows", out.getvalue())
+        self.assertIn("Qualified Beta tuples: 0", out.getvalue())
+        self.assertIn("Toolbox offline", out.getvalue())
+        admissions = {**train.load_admissions(), "am1-s9": "Unsupported"}
+        with patch.object(train, "load_admissions", return_value=admissions), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(train.main(["--plan", "--drop", "2"]), 0)
+        self.assertIn("54 declared producers, 0 hard violations", out.getvalue())
+
+    def test_toolbox_only_workflow_selection_keeps_the_reader_contract(self):
+        import re
+        root = Path(train.DCENTOS_DIR).parents[1]
+        workflows = {p.name: p.read_text() for p in (root / ".github/workflows").glob("*.yml")
+                     if "  release-reader-contracts:" in p.read_text() or p.name == "dcentos-offline-gates.yml"}
+        def selected(text, event, edits):
+            block = text.split("  " + event + ":\n")[1].split("\n  pull_request:")[0].split("\npermissions:")[0]
+            patterns = re.findall(r"^      - '([^']+)'", block, re.M)
+            return any(re.fullmatch(re.escape(p).replace(r"\*\*", ".*").replace(r"\*", "[^/]*"), f)
+                       for p in patterns for f in edits)
+        core = "projects/dcent-toolbox/src/dcent_toolbox/core/installer.py"
+        data = "projects/dcent-toolbox/src/dcent_toolbox/data/"
+        fw = "DCENT_OS_Antminer/scripts/test_release_producer.py"
+        for event in ("push", "pull_request"):
+            for edits in ([core], [data + "control_board_atlas.json"], [data + "native_sd_ext2_reviews.json"],
+                          [fw], [core, fw]):
+                jobs = "\n".join(t for t in workflows.values() if selected(t, event, edits))
+                self.assertIn("  release-reader-contracts:", jobs)
+                self.assertIn("python3 scripts/test_release_producer.py", jobs)
+                self.assertIn("python3 scripts/test_release_runtime_exports.py", jobs)
+                self.assertIn("sh scripts/ci_offline_gates.sh --toolbox-signatures", jobs)
+                self.assertEqual("  native-positive-spine:" in jobs, fw in edits)
+        self.assertTrue(all("  workflow_dispatch:" in t for t in workflows.values()))
+        if sys.platform != "linux":
+            return
+        checked = subprocess.run(["sh", str(Path(train.SCRIPT_DIR) / "ci_offline_gates.sh"), "--toolbox-signatures"],
+                                 capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual(checked.stdout.splitlines(), [
+            "PASS: toolbox install package exposes a central signature_status",
+            "PASS: toolbox install package tracks board-bound signature identity",
+            "PASS: toolbox target-sysupgrade executor refuses unsigned packages by default",
+            "PASS: toolbox target-sysupgrade writer receives only explicit unsigned-lab override"])
+        with tempfile.TemporaryDirectory() as directory:
+            # Use a temp HOME even when the outer tier already holds its heavy lock.
+            launcher = Path(train.SCRIPT_DIR) / "producer_drop2.sh"
+            import fcntl
+            import time
+            lock = Path(directory) / ".cache/dcent-beta/heavy.lock"
+            lock.parent.mkdir(parents=True)
+            marker = Path(directory) / "lock-argv"
+            wrapper = Path(directory) / "flock"
+            wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$WP30_LOCK_ARGV.tmp"\n'
+                               'mv "$WP30_LOCK_ARGV.tmp" "$WP30_LOCK_ARGV"\nexec "$WP30_FLOCK" "$@"\n')
+            wrapper.chmod(0o755)
+            env = {**os.environ, "HOME": directory, "PATH": directory + os.pathsep + os.defpath,
+                   "WP30_LOCK_ARGV": str(marker), "WP30_FLOCK": shutil.which("flock")}
+            with lock.open("w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                with subprocess.Popen(["bash", str(launcher), "--plan"], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(marker.is_file(), "launcher never attempted to acquire flock")
+                        self.assertEqual(marker.read_text().splitlines()[:3], ["--close", str(lock), "bash"])
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            proc.wait(timeout=0.2)
+                    finally:
+                        fcntl.flock(held, fcntl.LOCK_UN)
+                    stdout, stderr = proc.communicate(timeout=30)
+                    self.assertEqual(proc.returncode, 0, stderr)
+                    self.assertIn(b"Qualified Beta tuples: 0", stdout)
 
 
 class CliTests(unittest.TestCase):

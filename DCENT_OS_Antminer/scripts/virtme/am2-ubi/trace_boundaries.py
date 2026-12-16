@@ -3,19 +3,29 @@
 
 Utilities retain their real syscalls. Ptrace pauses the child at a syscall or
 exit boundary; the host then stops all QEMU CPUs and saves only simulated NAND.
+Includes bounded interior cut checkpoints strictly inside ubiupdatevol, S9
+stock3 flash_erase /dev/mtd0, and nandwrite / s9-nand-window FSBL programming
+while the writer process is still stopped mid-operation.
 No target script hooks, fake successful tools, or physical power claim exists.
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import struct
+import sys
 import time
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 from nandsim_snapshot import SnapshotError
 
@@ -24,6 +34,10 @@ TRACEME, PEEKDATA, SYSCALL, GETREGS, SETOPTIONS, GETEVENTMSG = 0, 2, 24, 12, 0x4
 GET_SYSCALL_INFO = 0x420E
 OPTIONS = 1 | 2 | 4 | 8 | 16 | 64 | 0x100000  # syscall, fork/vfork/clone/exec/exit, EXITKILL
 REG_NAMES = "r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi orig_rax rip cs eflags rsp ss fs_base gs_base ds es fs gs".split()
+
+MAX_INTERIOR_PER_TASK = 16
+ERASEBLOCK_BYTES = 131072
+PAGE_BYTES = 2048
 
 
 class Registers(ctypes.Structure):
@@ -112,8 +126,11 @@ def path_role(pid, path, directory=-100):
 
 # The census records one completed logical utility operation, including its
 # number of actual write syscalls. Unknown persistent writers fail the census.
-WRITERS = frozenset(("ubiformat", "ubirmvol", "ubimkvol", "ubiupdatevol", "am2-nand-window",
-                    "fw_setenv", "cp", "mv", "rm", "mkdir", "rmdir", "chmod", "tar"))
+WRITERS = frozenset((
+    "ubiformat", "ubirmvol", "ubimkvol", "ubiupdatevol",
+    "am2-nand-window", "s9-nand-window", "flash_erase", "nandwrite",
+    "fw_setenv", "cp", "mv", "rm", "mkdir", "rmdir", "chmod", "tar",
+))
 BARRIERS = frozenset(("sync", "mount", "umount", "ubiattach", "ubidetach", "ubiblock"))
 
 
@@ -139,6 +156,23 @@ def ioctl_mutates(command):
             return False
         raise SnapshotError("unclassified UBI volume ioctl")
     return bool(command & 0x40000000)
+
+
+def _is_mtd_erase_ioctl(command: int) -> bool:
+    group, number = command >> 8 & 255, command & 255
+    return group == ord("M") and number in (2, 20)  # MEMERASE / MEMERASE64
+
+
+def _is_mtd_write_ioctl(command: int) -> bool:
+    group, number = command >> 8 & 255, command & 255
+    return group == ord("M") and number in (3, 21, 24)  # MEMWRITEOOB / 64 / MEMWRITE
+
+
+def _should_emit_interior(op_count: int, emitted: int) -> bool:
+    """Bounded checkpoint cadence: emit on first progress and powers of 2 up to cap."""
+    if op_count <= 0 or emitted >= MAX_INTERIOR_PER_TASK:
+        return False
+    return op_count == 1 or (op_count & (op_count - 1)) == 0
 
 
 def syscall_role(pid, regs, *, fd_classifier=fd_role, path_classifier=path_role):
@@ -184,19 +218,135 @@ def syscall_role(pid, regs, *, fd_classifier=fd_role, path_classifier=path_role)
     return None
 
 
+def _new_task(program: str) -> dict:
+    return {
+        "program": program,
+        "pending": None,
+        "writes": 0,
+        "roles": set(),
+        "bytes_written": 0,
+        "write_ops": 0,
+        "erase_ops": 0,
+        "interior_emitted": 0,
+    }
+
+
+def handle_syscall_exit(item: dict, number: int, ret: int, role: str | None,
+                        arg_rsi: int, arg_r10: int, checkpoint) -> None:
+    """Process one successful syscall exit for a traced task while stopped."""
+    if not role:
+        return
+    item["writes"] += 1
+    item["roles"].add(role)
+    prog = item["program"]
+    if prog in ("sh", "dash", "bash"):
+        checkpoint({"operation": f"shell:syscall-{number}", "writes": 1, "roles": [role]})
+        item["writes"] = 0
+        item["roles"].clear()
+    elif prog == "fw_setenv" and number in (1, 16, 18):
+        # A successful mutating MTD ioctl includes erasing the inactive redundant
+        # environment record. Cut there too, before its later write can hide the
+        # erased-record recovery boundary.
+        checkpoint({"operation": f"fw_setenv:syscall-{number}", "writes": 1, "roles": [role]})
+    elif prog == "ubiupdatevol" and number in (1, 18) and ret > 0:
+        # Bounded interior UBI volume update cut strictly before utility exit.
+        prev_bytes = item["bytes_written"]
+        item["bytes_written"] += ret
+        item["write_ops"] += 1
+        if _should_emit_interior(item["write_ops"], item["interior_emitted"]):
+            item["interior_emitted"] += 1
+            offset = arg_r10 if number == 18 else prev_bytes
+            checkpoint({
+                "operation": "ubiupdatevol:interior-write",
+                "writes": 1,
+                "roles": [role],
+                "progress": {
+                    "bytes": item["bytes_written"],
+                    "offset": int(offset),
+                    "write_ops": item["write_ops"],
+                    "target": role,
+                    "complete": False,
+                },
+            })
+    elif prog == "flash_erase" and number == 16:
+        # S9 stock3 mid-mtd0 erase cut: completed eraseblock ioctl strictly
+        # before utility exit. Progress banners written to stdout/stderr never
+        # produce an interior erase event.
+        item["erase_ops"] += 1
+        if _should_emit_interior(item["erase_ops"], item["interior_emitted"]):
+            item["interior_emitted"] += 1
+            checkpoint({
+                "operation": "flash_erase:interior-erase",
+                "writes": 1,
+                "roles": [role],
+                "progress": {
+                    "eraseblocks": item["erase_ops"],
+                    "offset": (item["erase_ops"] - 1) * ERASEBLOCK_BYTES,
+                    "target": role,
+                    "complete": False,
+                },
+            })
+    elif prog in ("nandwrite", "s9-nand-window"):
+        if number == 16 and _is_mtd_erase_ioctl(arg_rsi):
+            item["erase_ops"] += 1
+            if _should_emit_interior(item["erase_ops"], item["interior_emitted"]):
+                item["interior_emitted"] += 1
+                checkpoint({
+                    "operation": f"{prog}:interior-erase",
+                    "writes": 1,
+                    "roles": [role],
+                    "progress": {
+                        "eraseblocks": item["erase_ops"],
+                        "offset": (item["erase_ops"] - 1) * ERASEBLOCK_BYTES,
+                        "target": role,
+                        "complete": False,
+                    },
+                })
+        elif (number in (1, 18) and ret > 0) or (number == 16 and _is_mtd_write_ioctl(arg_rsi)):
+            delta = ret if number in (1, 18) else PAGE_BYTES
+            prev_bytes = item["bytes_written"]
+            item["bytes_written"] += delta
+            item["write_ops"] += 1
+            if _should_emit_interior(item["write_ops"], item["interior_emitted"]):
+                item["interior_emitted"] += 1
+                offset = arg_r10 if number == 18 else prev_bytes
+                checkpoint({
+                    "operation": f"{prog}:interior-write",
+                    "writes": 1,
+                    "roles": [role],
+                    "progress": {
+                        "bytes": item["bytes_written"],
+                        "pages": (item["bytes_written"] + PAGE_BYTES - 1) // PAGE_BYTES,
+                        "offset": int(offset),
+                        "write_ops": item["write_ops"],
+                        "target": role,
+                        "complete": False,
+                    },
+                })
+
+
 def trace(argv, checkpoint, *, classifier=syscall_role):
     """Run the real child; checkpoint executes while that tracee is stopped."""
     if os.name != "posix" or os.uname().machine != "x86_64":
         raise SnapshotError("native x86-64 disposable Linux guest required")
+    argv = list(argv)
+    if not argv:
+        raise SnapshotError("missing traced command")
+    executable = argv[0]
+    if "/" not in executable:
+        resolved = shutil.which(executable)
+        if not resolved:
+            raise SnapshotError(f"traced executable not found on PATH: {executable}")
+        executable = resolved
     child = os.fork()
     if child == 0:
         try:
             ptrace(TRACEME, 0)
             os.kill(os.getpid(), signal.SIGSTOP)
-            os.execv(argv[0], argv)
+            os.execv(executable, argv)
         finally:
             os._exit(127)
-    tasks = {child: {"program": "sh", "pending": None, "writes": 0, "roles": set()}}
+    tasks = {child: _new_task("sh")}
     completed = None
     try:
         while tasks:
@@ -208,7 +358,7 @@ def trace(argv, checkpoint, *, classifier=syscall_role):
                 continue
             if not os.WIFSTOPPED(status):
                 raise SnapshotError("unexpected trace wait state")
-            item = tasks.setdefault(pid, {"program": "sh", "pending": None, "writes": 0, "roles": set()})
+            item = tasks.setdefault(pid, _new_task("sh"))
             stopped, event = os.WSTOPSIG(status), status >> 16
             deliver = 0
             if stopped == signal.SIGSTOP:
@@ -216,7 +366,7 @@ def trace(argv, checkpoint, *, classifier=syscall_role):
             elif event in (1, 2, 3):
                 other = ctypes.c_ulong()
                 ptrace(GETEVENTMSG, pid, 0, ctypes.byref(other))
-                tasks[other.value] = {"program": item["program"], "pending": None, "writes": 0, "roles": set()}
+                tasks[other.value] = _new_task(item["program"])
             elif event == 4:
                 command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
                 item["program"] = Path(os.fsdecode(command[0])).name
@@ -233,23 +383,14 @@ def trace(argv, checkpoint, *, classifier=syscall_role):
                 regs = Registers()
                 ptrace(GETREGS, pid, 0, ctypes.byref(regs))
                 if operation == 1:
-                    item["pending"] = (regs.orig_rax, classifier(pid, regs))
+                    item["pending"] = (regs.orig_rax, classifier(pid, regs), regs.rsi, regs.r10)
                 elif operation == 2 and item["pending"] and ctypes.c_longlong(regs.rax).value >= 0:
-                    number, role = item["pending"]
-                    if role:
-                        item["writes"] += 1
-                        item["roles"].add(role)
-                        if item["program"] in ("sh", "dash", "bash"):
-                            checkpoint({"operation": f"shell:syscall-{number}", "writes": 1, "roles": [role]})
-                            item["writes"] = 0
-                            item["roles"].clear()
-                        elif item["program"] == "fw_setenv" and number in (1, 16, 18):
-                            # A successful mutating MTD ioctl includes erasing
-                            # the inactive redundant environment record. Cut
-                            # there too, before its later write can hide the
-                            # erased-record recovery boundary. Read-only ioctls
-                            # have already been excluded by syscall_role().
-                            checkpoint({"operation": f"fw_setenv:syscall-{number}", "writes": 1, "roles": [role]})
+                    number, role, arg_rsi, arg_r10 = item["pending"]
+                    ret = ctypes.c_longlong(regs.rax).value
+                    item["pending"] = None
+                    handle_syscall_exit(item, number, ret, role, arg_rsi, arg_r10, checkpoint)
+                elif operation == 2:
+                    item["pending"] = None
                 elif operation not in (1, 2):
                     raise SnapshotError("expected a kernel-reported syscall entry or exit")
             elif stopped not in (signal.SIGTRAP,):
@@ -285,3 +426,58 @@ def trace(argv, checkpoint, *, classifier=syscall_role):
                     pass
         if tasks:
             raise SnapshotError("owned tracees did not retire within the teardown bound")
+
+
+class _StopAtBoundary(BaseException):
+    """Internal control-flow signal raised to cut immediately at `--stop-at`."""
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="JSON file for recorded boundary events")
+    parser.add_argument("--stop-at", default=None, help="Optional operation name (or comma-separated list) to stop/kill the tracee at")
+    parser.add_argument("--stop-occurrence", type=int, default=1, help="1-based occurrence index for --stop-at")
+    parser.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to trace (preceded by --)")
+    args = parser.parse_args(argv)
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        parser.error("missing traced command after --")
+    stop_targets = {s.strip() for s in args.stop_at.split(",") if s.strip()} if args.stop_at else set()
+    events: list[dict] = []
+    hits = 0
+    stopped_on_target = False
+
+    def on_checkpoint(event: dict) -> None:
+        nonlocal hits, stopped_on_target
+        events.append(event)
+        if stop_targets and event.get("operation") in stop_targets:
+            hits += 1
+            if hits >= args.stop_occurrence:
+                stopped_on_target = True
+                raise _StopAtBoundary()
+
+    rc = 0
+    try:
+        trace(cmd, on_checkpoint)
+    except _StopAtBoundary:
+        rc = 0
+    except SnapshotError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        rc = 1
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(
+        json.dumps({
+            "schema": "dcentos-trace-boundaries/v1",
+            "stop_at": args.stop_at,
+            "stopped_on_target": stopped_on_target,
+            "events": events,
+        }, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -37,6 +37,9 @@ EXPECTED_COUNTS = {
     "register_transaction": 6,
     "serial_chip_address": 6,
     "uart_trans": 15,
+    #  vf-actuation union re-pin (2026-10-15): planner module added by
+    # prod-ready/vf-actuation-20261015; 19 module-scoped tests.
+    "vf_actuation": 19,
     "voltage_rail_adapters": 3,
     "work_tx": 5,
 }
@@ -77,7 +80,7 @@ class DcentraldAsicModuleRegistryTests(unittest.TestCase):
             {name: row["tests"] for name, row in self.modules.items()},
             EXPECTED_COUNTS,
         )
-        self.assertEqual(sum(EXPECTED_COUNTS.values()), 598)
+        self.assertEqual(sum(EXPECTED_COUNTS.values()), 617)
         self.assertEqual(
             self.registry["crate_root_test_prefixes"],
             [
@@ -85,9 +88,9 @@ class DcentraldAsicModuleRegistryTests(unittest.TestCase):
                 {"prefix": "process_environment_source_contract", "tests": 2},
             ],
         )
-        self.assertEqual(self.registry["module_scoped_tests"], 598)
+        self.assertEqual(self.registry["module_scoped_tests"], 617)
         self.assertEqual(self.registry["crate_root_tests"], 3)
-        self.assertEqual(self.registry["total_tests"], 601)
+        self.assertEqual(self.registry["total_tests"], 620)
 
     def test_source_retains_high_risk_non_authority_boundaries(self) -> None:
         sources = {

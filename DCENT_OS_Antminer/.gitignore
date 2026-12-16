@@ -47,9 +47,6 @@ vendor/soc-boot/**
 !vendor/soc-boot/**/
 !vendor/soc-boot/**/README.md
 
-# Accidental junction that breaks pytest rootdir detection
-/Claude
-
 # Session one-shot Track-1 / WSL prove-and-build helpers (kept on disk)
 _*.sh
 _*.py

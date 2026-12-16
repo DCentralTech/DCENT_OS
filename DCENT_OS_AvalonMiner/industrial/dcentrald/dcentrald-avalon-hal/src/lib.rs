@@ -11,7 +11,7 @@
 // Avalon-spec PSU register set, PID fan controller, V/F auto-adjust) land in
 // next plan after we confirm `cargo check` passes.
 //
-// for the
+// See  for the
 // industrial-specific HAL bits (TCA9546A mux, custom PSU regs, separate
 // A15_AC vs A15_HYDRO board variants).
 

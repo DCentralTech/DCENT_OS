@@ -83,6 +83,26 @@ dcent_fan_lock_release_typed() {
     rm -f "$DCENT_FAN_RELEASE_PATH"
 }
 
+# Stop-initiated fallback shares the already-running S82 budget. Other fan
+# operations retain their ordinary lock, readiness and exact-identity waits.
+dcent_fan_wait_tick() {
+    if [ "${DCENT_FAN_STOP_BUDGET:-0}" -eq 1 ]; then
+        dcent_stop_pause_until "$DCENT_STOP_DEADLINE"
+    else
+        sleep 1
+    fi
+}
+
+dcent_fan_wait_for_death() {
+    if [ "${DCENT_FAN_STOP_BUDGET:-0}" -eq 1 ]; then
+        dcent_stop_clock || return 1
+        DCENT_FAN_WAIT_END=$((DCENT_STOP_NOW + $4 * 100))
+        dcent_stop_wait_for_death "$1" "$2" "$3" "$DCENT_FAN_WAIT_END"
+    else
+        dcent_wait_child_identity_dead "$@"
+    fi
+}
+
 dcent_fan_lock_acquire() {
     DCENT_FAN_LOCK_DIR=$1
     DCENT_FAN_LOCK_WAIT=${2:-10}
@@ -93,6 +113,9 @@ dcent_fan_lock_acquire() {
 
     DCENT_FAN_LOCK_WAITED=0
     while [ "$DCENT_FAN_LOCK_WAITED" -le "$DCENT_FAN_LOCK_WAIT" ]; do
+        if [ "${DCENT_FAN_STOP_BUDGET:-0}" -eq 1 ]; then
+            dcent_stop_in_budget || break
+        fi
         if ! dcent_fan_lock_path_exists "$DCENT_FAN_RECOVERY_LOCK" \
             && dcent_fan_lock_try_publish "$DCENT_FAN_LOCK_DIR" fan-custody-lock; then
             # A recovery contender can appear between the pre-check and link.
@@ -125,7 +148,7 @@ dcent_fan_lock_acquire() {
                 fan-custody-recovery || return 1
             continue
         fi
-        sleep 1
+        dcent_fan_wait_tick || break
         DCENT_FAN_LOCK_WAITED=$((DCENT_FAN_LOCK_WAITED + 1))
     done
     echo "  [FAIL] Timed out acquiring serialized fan-custody transition; stale recovery remains fail-closed" >&2
@@ -211,12 +234,19 @@ dcent_fan_custodian_stop_locked() {
 
     dcent_child_identity_matches "$DCENT_FAN_PID" "$DCENT_FAN_START_TICKS" \
         "$DCENT_FAN_DAEMON" && kill -TERM "$DCENT_FAN_PID" 2>/dev/null
-    if ! dcent_wait_child_identity_dead "$DCENT_FAN_PID" "$DCENT_FAN_START_TICKS" \
+    if ! dcent_fan_wait_for_death "$DCENT_FAN_PID" "$DCENT_FAN_START_TICKS" \
         "$DCENT_FAN_DAEMON" "$DCENT_FAN_GRACE"; then
-        dcent_child_identity_matches "$DCENT_FAN_PID" "$DCENT_FAN_START_TICKS" \
-            "$DCENT_FAN_DAEMON" && kill -9 "$DCENT_FAN_PID" 2>/dev/null
+        if [ "${DCENT_FAN_STOP_BUDGET:-0}" -eq 1 ]; then
+            dcent_stop_in_budget && [ "$DCENT_STOP_NOW" -ge "$DCENT_FAN_WAIT_END" ] || return 1
+        fi
+        if dcent_child_identity_matches "$DCENT_FAN_PID" "$DCENT_FAN_START_TICKS" "$DCENT_FAN_DAEMON"; then
+            if [ "${DCENT_FAN_STOP_BUDGET:-0}" -eq 1 ]; then
+                dcent_stop_in_budget || return 1
+            fi
+            kill -9 "$DCENT_FAN_PID" 2>/dev/null
+        fi
     fi
-    if ! dcent_wait_child_identity_dead "$DCENT_FAN_PID" "$DCENT_FAN_START_TICKS" \
+    if ! dcent_fan_wait_for_death "$DCENT_FAN_PID" "$DCENT_FAN_START_TICKS" \
         "$DCENT_FAN_DAEMON" "$DCENT_FAN_REAP"; then
         echo "  [FAIL] Exact fan custodian remains live after SIGKILL" >&2
         return 1
@@ -293,7 +323,7 @@ dcent_fan_custodian_start_locked() {
                 fi
                 ;;
         esac
-        sleep 1
+        dcent_fan_wait_tick || break
         DCENT_FAN_WAITED=$((DCENT_FAN_WAITED + 1))
     done
 

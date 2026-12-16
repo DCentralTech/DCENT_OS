@@ -80,7 +80,7 @@ import stat
 import sys
 
 
-EXPECTED_POLICY_SHA256 = "f7101ab4eff6fe2eb59a4080f0d3aef96d9e6ef525e0071c861298c4d4378fa1"
+EXPECTED_POLICY_SHA256 = "d922fecdfec6873969ad75240f892be0fa70b9890935afc01827112957d652ab"
 POLICY_REL = Path("DCENT_OS_Antminer/scripts/s19k_hermetic_dependencies.json")
 MATERIALIZER_REL = Path("DCENT_OS_Antminer/scripts/s19k_hermetic_materialize_inner.sh")
 SNAPSHOT_HELPER_REL = Path("DCENT_OS_Antminer/scripts/source_snapshot.py")
@@ -512,7 +512,7 @@ import sys
 
 
 SELECTION_SCHEMA = "dcentos.s19k-hermetic-dependency-selection/v1"
-EXPECTED_POLICY_SHA256 = "f7101ab4eff6fe2eb59a4080f0d3aef96d9e6ef525e0071c861298c4d4378fa1"
+EXPECTED_POLICY_SHA256 = "d922fecdfec6873969ad75240f892be0fa70b9890935afc01827112957d652ab"
 MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_FILES = 1_000_000
 MAX_TOTAL_BYTES = MAX_FILE_BYTES * 16

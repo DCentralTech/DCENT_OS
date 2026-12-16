@@ -9,12 +9,24 @@
 //!   reg `0x54 = 0x00000002` (NOT 0x03 â€” different from other chips),
 //!   reg `0x58 = 0x00011111` (S21 Pro variant â€” NOT 0x02111111),
 //!   HASHCOUNTING `= 0x00001EB5`.
-//! - **`general/BM1373_S23_RESEARCH.md` line 79**: "S21 Pro: 234 TH/s Ã·
-//!   195 chips = 1.2 TH/s per chip (at 525 MHz)".
 //! - **`general/BM1373_S23_RESEARCH.md` line 42**: "S21 Pro (BM1370):
 //!   15 J/TH" nameplate.
 //! - **`protocols/POWER_PROFILES_CATALOG.md` lines 1267-1270**: BM1370
 //!   variants achieve 11.6-15.0 J/TH across the profile range.
+//! - **FREQUENCY RE-DERIVATION (2026-10-12, catalog-sweep lane
+//!   `prod-ready/catalog-sweep-20261012`)**: the hashrate column keeps the
+//!   public nameplate anchors (234 TH/s / 3510 W / 15.0 J/TH at step 0);
+//!   the frequency column was re-derived under the stock-derived
+//!   per-chip coefficient **2.04 GH/s/MHz/chip** (= first-party
+//!   `asic_small_core_num: 2040`/1000, S21-XP-Hydro Zynq topol sha256
+//!   `d765e8ef…`; cross-checked by three held stock pairs within 2.5% —
+//!   see `dcentrald-asic/src/drivers/mod.rs` BM1370 row for the
+//!   arithmetic). Each step's freq is the PLL-lattice-exact integer
+//!   nearest `hashrate_TH×1000 / (195×2.04)` (540/560/585/615/640, each
+//!   within 0.6% of the linear point). The retired 480-585 column scaled
+//!   linearly around a PLACEHOLDER 525 MHz stock frequency no held
+//!   artifact states (S21 Pro air images are sealed AML; the implied
+//!   stock point is 588.2 MHz, pinned at 585 on the 25 MHz lattice).
 //! - **Reconstructed**: linear extrapolation around the operator-known
 //!   nameplate point.
 //!
@@ -28,11 +40,15 @@ use crate::{Profile, ProfileSource, SiliconTable};
 ///
 /// Voltage column is chain-rail voltage in volts. Hashrate column is
 /// in TH/s summed across 1 board Ã— 195 chips (S21 Pro single-board
-/// reference; multi-board variants scale proportionally).
+/// reference; multi-board variants scale proportionally). Frequency
+/// column re-derived 2026-10-12 under the stock-derived 2.04 GH/s/MHz/chip
+/// coefficient (module docs) — each value PLL-lattice-exact at the 25 MHz
+/// reference (540 = 25Â·216/10, 560 = 25Â·224/10, 585 = 25Â·117/5,
+/// 615 = 25Â·246/10, 640 = 25Â·128/5).
 pub const BM1370_PROFILES: [Profile; 5] = [
     Profile {
         step: -2,
-        freq_mhz: 480,
+        freq_mhz: 540,
         voltage_v: 13.4,
         wall_watts: Some(3000),
         hashrate_ths: Some(215.0),
@@ -40,7 +56,7 @@ pub const BM1370_PROFILES: [Profile; 5] = [
     },
     Profile {
         step: -1,
-        freq_mhz: 500,
+        freq_mhz: 560,
         voltage_v: 13.6,
         wall_watts: Some(3220),
         hashrate_ths: Some(224.0),
@@ -48,7 +64,7 @@ pub const BM1370_PROFILES: [Profile; 5] = [
     },
     Profile {
         step: 0,
-        freq_mhz: 525,
+        freq_mhz: 585,
         voltage_v: 13.8,
         wall_watts: Some(3510),
         hashrate_ths: Some(234.0), // S21 Pro nameplate
@@ -56,7 +72,7 @@ pub const BM1370_PROFILES: [Profile; 5] = [
     },
     Profile {
         step: 1,
-        freq_mhz: 555,
+        freq_mhz: 615,
         voltage_v: 14.0,
         wall_watts: Some(3820),
         hashrate_ths: Some(245.0),
@@ -64,7 +80,7 @@ pub const BM1370_PROFILES: [Profile; 5] = [
     },
     Profile {
         step: 2,
-        freq_mhz: 585,
+        freq_mhz: 640,
         voltage_v: 14.2,
         wall_watts: Some(4150),
         hashrate_ths: Some(256.0),
@@ -87,16 +103,36 @@ pub const BM1370_TABLE: SiliconTable = SiliconTable {
     live_status: crate::ChipStatus::RegisterMappedFromRE,
 };
 
-/// Per-chip cores. 1280 = 80 domains x 16 small cores, matching this crate's
-/// own `operating_points.rs` BM1370 rows, the `dcentrald-asic` BM1370 driver
-/// (`CORES_PER_CHIP = 1280`), and the fixture-total ground truth — the same
-/// source-conflict `bm1368.rs` documents and resolves to the fixture total.
-/// (Was 1024 from a spec-block small-core-matrix misread, like the pre-fix
-/// BM1368; reconciled to 1280 so a future consumer can't import the wrong value.)
-pub const BM1370_CORES_PER_CHIP: u32 = 1280;
+/// Per-chip big (hashing) cores — 128, first-party stock `asic_core_num`.
+///
+/// **SG-1 graduation (2026-10-12, lane `prod-ready/bm1370-ladder-20261012`)**:
+/// the S21-XP-Hydro Zynq `topol.conf` (sha256 `d765e8ef…`; E15 nonce doc
+/// P8; machines H6HB70601/02, H6HB70501, H1HB70601) declares 128 big /
+/// 2040 small / 16 per core, agreeing with our own live-mining ESP tree
+/// (Bitaxe Gamma BM1370) and the ePIC DB — and re-deriving this crate's
+/// own value. The previous 1280 ("80 domains × 16 small cores") was
+/// BM1368's geometry, copied across on an asserted "same geometry" that
+/// was never measured on BM1370 silicon (the same class of misread that
+/// put 1024 here before it). The nonce-attribution slot count
+/// (`asic_small_core_num: 2040`) lives on the `dcentrald-asic`
+/// MinerProfile row, SSOT'd as
+/// [`crate::s21_family_stock_topol::S21_HYDRO_BM1370_BIG_CORES`] /
+/// [`crate::s21_family_stock_topol::S21_HYDRO_BM1370_SMALL_CORES`].
+///
+/// Independent third corpus (silicon-rows lane, 2026-10-13): the VNish
+/// 1.3.5 `hwscan` model DB's `s21e-hydro` record (held package sha256
+/// `12a87211…db22`) declares `chip.model BM1370, num_cores 2040` — the
+/// same 2040 attribution, from a second vendor-side model DB (values
+/// unchanged; corroborating comment only).
+pub const BM1370_CORES_PER_CHIP: u32 =
+    crate::s21_family_stock_topol::S21_HYDRO_BM1370_BIG_CORES;
 
-/// Per-chip hashrate at S21 Pro nameplate (per BM1373_S23_RESEARCH.md
-/// line 79: 234 TH/s Ã· 195 chips â‰ˆ 1.2 TH/s per chip at 525 MHz).
+/// Per-chip hashrate at S21 Pro nameplate (234 TH/s Ã· 195 chips Ã≈ 1.2 TH/s
+/// per chip). The historical "at 525 MHz" pairing (BM1373_S23_RESEARCH.md
+/// line 79) rested on a PLACEHOLDER frequency: under the stock-derived
+/// 2.04 GH/s/MHz/chip coefficient (module docs, 2026-10-12 re-derivation)
+/// the nameplate implies Ã¢Â¼588 MHz; the S21 Pro air stock frequency is
+/// unheld (sealed AML images).
 pub const BM1370_PER_CHIP_HASHRATE_THS: f32 = 1.2;
 
 /// Total BM1370 chips in a standard 3-hashboard Antminer S21 Pro (195).
@@ -691,9 +727,13 @@ mod tests {
 
     #[test]
     fn pll_525_matches_hand_derived_dividers() {
-        // The jig searches refdiv=2 before refdiv=1, then pd1 ascending and
-        // pd2 from pd1..=7. The first strict-error winner for 525 MHz is
-        // (refdiv=2, pd1=1, pd2=4, fbdiv=168), VCO=2100 MHz.
+        // Historical lattice probe (525 was a ladder point until the
+        // 2026-10-12 frequency re-derivation moved step 0 to 585; it
+        // stays as an independent resolver check with a hand-derived
+        // divider tuple). The jig searches refdiv=2 before refdiv=1,
+        // then pd1 ascending and pd2 from pd1..=7. The first strict-error
+        // winner for 525 MHz is (refdiv=2, pd1=1, pd2=4, fbdiv=168),
+        // VCO=2100 MHz.
         let p = bm1370_pll_compute(525, 25).unwrap();
         assert_eq!(
             p,

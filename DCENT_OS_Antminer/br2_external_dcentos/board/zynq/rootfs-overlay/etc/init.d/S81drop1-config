@@ -1,0 +1,8 @@
+#!/bin/sh
+# Read-only previous-bank evidence before S82 starts or rewrites the primary.
+# Missing provenance is handled by the strict loader and the owner PSU action.
+case "${1:-}" in
+    start) /usr/libexec/dcentos/prepare-drop1-config-handoff boot ||
+        echo "Drop-1 source proof unavailable; startup will validate the saved PSU declaration" >&2 ;;
+esac
+exit 0

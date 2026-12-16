@@ -2,7 +2,13 @@
 # Stage the exact raw FPGA bytes consumed by the native two-slot AM2 updater.
 dcent_stage_am2_native_ota_payload() {
     case "$BOARD_NAME" in
-        am2-s17p|am2-s17plus|am2-t17|am2-t17plus|am2-s19pro|am2-s19j) ;;
+        am2-s17p|am2-s17plus|am2-t17|am2-t17plus|am2-s17e|am2-t17e|\
+        am2-s19pro|am2-s19|am2-s19a|am2-s19apro|am2-s19plus|am2-t19|\
+        am2-s19j|am2-s19j-classic|\
+        am2-s19-hydro|am2-t19-hydro|am2-s19pro-hydro|am2-s19pro-plus-hydro|\
+        am2-s19xp-hydro|am2-s19exp-hydro|am2-t19pro-hydro|am2-s21-hydro|\
+        am2-s21xp-hydro|am2-s21xp-hydro-hv|am2-s21plus-hydro|\
+        am2-s21plus-hydro-hv|am2-s21e-hydro|am2-s21e-xp-hydro) ;;
         *) echo "Error: no native AM2 OTA fabric for $BOARD_NAME" >&2; return 1 ;;
     esac
     DCENT_NATIVE_FPGA_SOURCE=${DCENT_AM2_NATIVE_BITSTREAM:-${BITSTREAM:-}}

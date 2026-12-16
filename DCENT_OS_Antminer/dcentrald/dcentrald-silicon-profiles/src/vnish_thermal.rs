@@ -77,7 +77,7 @@
 //! - **Mux-bank subset (6 SKUs):** on A3HB705xx/A3HB706xx (S21 Pro/XP),
 //!   VNish's 4×`0x4C` via-bus-switch roster matches the ePIC `switchsensor`
 //!   bank exactly — but VNish does NOT list the 4-sensor direct bank the
-//!   ePIC DB also declares there. Under-report vs. superset; recorded.
+//!   ePIC DB also declares there. The records do not distinguish under-reporting from a superset.
 //! - **2-sensor rows (24 SKUs):** VNish's modern `direct` pair
 //!   (`0x48`+`0x4C`) is 2 sensors where the ePIC board bank declares 4 at
 //!   `0x48..=0x4B` (plus a ctrl-board pair at `0x48`/`0x4C`). The two

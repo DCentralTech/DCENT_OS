@@ -1,0 +1,2 @@
+board:am2-s19j
+ota:txn-2|eyJzY2hlbWEiOiAic29tZXRoaW5nLWVsc2UvdjkifQ==

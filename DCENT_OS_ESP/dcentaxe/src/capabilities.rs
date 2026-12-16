@@ -42,6 +42,7 @@ pub fn deployment_allows_operational_mutations(
 pub fn build_esp_capability_descriptor(
     config: &DcentAxeConfig,
     mining_enabled: bool,
+    ds4432u_ack_required: bool,
     min_frequency_mhz: f32,
     max_frequency_mhz: f32,
     min_voltage_mv: u16,
@@ -70,6 +71,8 @@ pub fn build_esp_capability_descriptor(
         profile_allows_mining,
     );
 
+    let power_writes_allowed =
+        board.model.has_voltage_control() && !read_only && !ds4432u_ack_required;
     let mut runtime_caps = READ_ONLY_RUNTIME_CAPABILITIES.to_vec();
     if !read_only {
         runtime_caps.extend_from_slice(&[
@@ -84,7 +87,7 @@ pub fn build_esp_capability_descriptor(
             RuntimeCapability::Identify,
             RuntimeCapability::WifiScan,
         ]);
-        if board.model.has_voltage_control() {
+        if power_writes_allowed {
             runtime_caps.push(RuntimeCapability::PowerControl);
         }
     }
@@ -98,7 +101,9 @@ pub fn build_esp_capability_descriptor(
     };
     let asic_family = asic_family(&board.asic_model);
     let install = install_capability_plan(deployment.install_policy);
-    let fail_safe_reason = if read_only {
+    let fail_safe_reason = if ds4432u_ack_required {
+        "DS4432U rail inhibited. Check owner consent for unmeasured VCORE and the boot interlocks".to_string()
+    } else if read_only {
         format!(
             "build policy is runtime_mode={} install_policy={}; expose identity and monitoring only",
             deployment.runtime_mode, deployment.install_policy
@@ -178,7 +183,7 @@ pub fn build_esp_capability_descriptor(
             fail_closed_on_sensor_loss: board.temp_sensor != TempSensorKind::None,
         },
         power: PowerCapability {
-            runtime_caps: if board.model.has_voltage_control() && !read_only {
+            runtime_caps: if power_writes_allowed {
                 vec![RuntimeCapability::PowerControl]
             } else {
                 Vec::new()
@@ -187,7 +192,7 @@ pub fn build_esp_capability_descriptor(
             psu_protocol: Some("board-regulator".to_string()),
             psu_mode: PsuMode::AutoDetect,
             psu_model: Some(power_controller_label(board.power_controller).to_string()),
-            writes_enabled: board.model.has_voltage_control() && !read_only,
+            writes_enabled: power_writes_allowed,
         },
         controllers: Vec::new(),
         operating_envelopes: OperatingEnvelopes {
@@ -217,7 +222,7 @@ pub fn build_esp_capability_descriptor(
         references: CapabilityReferences {
             fixture_refs: vec![
                 "DCENT_OS_ESP/dcentaxe-hal/src/board.rs".to_string(),
-                "DCENT_OS_ESP/"
+                "DCENT_OS_ESP/knowledge-base/upstream/esp-miner/device_config.h"
                     .to_string(),
             ],
             sim_profile_ref: None,
@@ -226,7 +231,10 @@ pub fn build_esp_capability_descriptor(
         runtime_caps,
         install,
         safe_defaults: SafeDefaults {
-            mining_enabled: mining_enabled && !read_only && profile_allows_mining,
+            mining_enabled: mining_enabled
+                && !ds4432u_ack_required
+                && !read_only
+                && profile_allows_mining,
             fan_pwm_cap: if read_only { 30 } else { 100 },
             frequency_mhz: Some(clamp_f32_to_u16(
                 board.default_frequency,
@@ -241,7 +249,7 @@ pub fn build_esp_capability_descriptor(
         },
         fail_safe: FailSafePolicy {
             read_only,
-            mining_start_allowed: !read_only && profile_allows_mining,
+            mining_start_allowed: !ds4432u_ack_required && !read_only && profile_allows_mining,
             mutating_routes_allowed: !read_only,
             reason: fail_safe_reason,
         },
@@ -460,6 +468,7 @@ mod tests {
         let desc = build_esp_capability_descriptor(
             &cfg,
             true,
+            false,
             50.0,
             650.0,
             850,
@@ -488,6 +497,7 @@ mod tests {
         let desc = build_esp_capability_descriptor(
             &cfg,
             true,
+            false,
             50.0,
             650.0,
             850,
@@ -515,6 +525,7 @@ mod tests {
         let desc = build_esp_capability_descriptor(
             &cfg,
             true,
+            false,
             50.0,
             650.0,
             1000,

@@ -7,7 +7,7 @@
 #   re-tagged for the s19jpro variant). Produces a staging directory
 #   and tarball only. It never writes NAND or a host block device.
 #
-# Wave reference: AGENT B3 wave W10.x (2026-05-09).
+# Board reference: am3-bb-s19jpro (2026-05-09).
 #
 # NAND install/revert is intentionally disabled until dated live
 # /proc/mtd evidence exists for the AM335x BB S19j Pro carrier (per

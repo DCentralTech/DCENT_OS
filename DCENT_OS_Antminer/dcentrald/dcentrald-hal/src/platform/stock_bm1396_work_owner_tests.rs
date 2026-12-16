@@ -508,7 +508,7 @@ async fn fixed_work_partial_publication_retains_actual_hot_reset_source_and_elap
             .await
             .unwrap();
         hw.adapted_defect.store(3, Ordering::SeqCst);
-        let (control, _events, _health, inbox) = app.fixed_work_channels();
+        let (control, mut events, health, inbox) = app.fixed_work_channels();
         control
             .enqueue_publication(fixed_test_packet(0), deadline())
             .await
@@ -538,11 +538,18 @@ async fn fixed_work_partial_publication_retains_actual_hot_reset_source_and_elap
             _ => unreachable!(),
         }
         gate.release();
+        // Observe channel closure before awaiting the counted worker result,
+        // as a dispatch-first coordinator can do.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while events.next().await.is_some() {}
+        }).await.expect("terminal worker must release its event sender");
+        let retained = health.terminal_cause().expect("receipt closure lost the worker fault");
         let error = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
             .unwrap()
             .unwrap_err();
+        assert_eq!(retained, error.as_str());
         assert!(
             error.contains(match defect {
                 0 => "temperature reached cutoff",
@@ -653,4 +660,188 @@ async fn fixed_work_channel_close_while_actual_asic_entry_is_blocked_prevents_dm
         assert!(owner.publications().unwrap().is_empty());
         assert!(owner.is_terminal());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_work_clean_handoff_requires_return_identity_and_retirement() {
+    let (hw, owner, app, line, _pin, _) = adapted(&[0]).await;
+    app.initialize_final_pll(line.clone(), deadline())
+        .await
+        .unwrap();
+    hw.adapted_defect.store(3, Ordering::SeqCst);
+    let (control, mut events, _health, inbox) = app.fixed_work_channels();
+    control
+        .enqueue_publication(fixed_test_packet(0), deadline())
+        .await
+        .unwrap();
+    let first = arm_work_step(&hw);
+    let task = {
+        let app = app.clone();
+        let line = line.clone();
+        tokio::spawn(async move { app.serve_fixed_work(line, inbox, deadline()).await })
+    };
+    wait_gate(&first).await;
+    let mut gate = advance_work_step(&hw, &first).await;
+    let FixedWorkEvent::Publication(old) = work_event(&mut events).await else {
+        panic!("first completed publication expected");
+    };
+    assert!(old.completed() && old.same_owner(&owner));
+    control
+        .acknowledge_publication(old.clone(), deadline())
+        .await
+        .unwrap();
+    gate = advance_work_step(&hw, &gate).await;
+    let before_swap = hw.inner().events.lock().unwrap().len();
+    control
+        .enqueue_publication(fixed_test_packet(1), deadline())
+        .await
+        .unwrap();
+    let mut next = None;
+    for _ in 0..8 {
+        gate = advance_work_step(&hw, &gate).await;
+        if let Ok(event) = tokio::time::timeout(Duration::from_millis(5), events.next()).await {
+            next = event;
+            break;
+        }
+    }
+    let Some(FixedWorkEvent::Publication(next)) = next else {
+        gate.release();
+        panic!("second completed publication expected");
+    };
+    assert!(next.completed() && next.same_owner(&owner));
+    assert_eq!((old.job_id(), next.job_id()), (0, 1));
+    assert_ne!(old.buffer(), next.buffer());
+    control
+        .acknowledge_publication(next.clone(), deadline())
+        .await
+        .unwrap();
+    gate = advance_work_step(&hw, &gate).await;
+    assert_ne!(hw.inner().regs.lock().unwrap()[&DHASH] & RUN, 0);
+    {
+        let timeline = hw.inner().events.lock().unwrap();
+        let swap = &timeline[before_swap..];
+        let clear = swap
+            .iter()
+            .position(|event| matches!(event, Event::Write(DHASH, word) if word & RUN == 0))
+            .expect("ordinary publication clears RUN");
+        let run = swap
+            .iter()
+            .position(|event| matches!(event, Event::Write(DHASH, word) if word & RUN != 0))
+            .expect("ordinary publication restarts RUN");
+        assert!(clear < run);
+        assert!(swap[clear + 1..run]
+            .iter()
+            .any(|event| matches!(event, Event::Read(DHASH))));
+    }
+
+    // A previously completed FPGA entry may still be present in the modeled
+    // RX/DMA return path. A publication ACK has no old-work retirement data.
+    hw.inner().dma.lock().unwrap()[64..68].copy_from_slice(&0u32.to_le_bytes());
+    hw.queue_words(&[0x80010080, 0, 0, 0x5555aaaa]);
+    gate = advance_work_step(&hw, &gate).await;
+    let FixedWorkEvent::Return(raw) = work_event(&mut events).await else {
+        panic!("old retained work return expected after second publication ACK");
+    };
+    let ReturnPayload::Nonce { outstanding, .. } = raw.payload() else {
+        panic!("expected nonce and original outstanding identity");
+    };
+    assert_eq!(outstanding.publication(), &old);
+    assert_eq!(outstanding.decoded().job_id, old.job_id());
+    assert_ne!(outstanding.publication(), &next);
+    control
+        .acknowledge_return(raw.clone(), deadline())
+        .await
+        .unwrap();
+    gate = advance_work_step(&hw, &gate).await;
+
+    // The emitted frame has no publication discriminator. Hold all frame
+    // bytes fixed and rebind only the current FPGA table entry in the model.
+    hw.inner().dma.lock().unwrap()[64..68].copy_from_slice(&next.job_id().to_le_bytes());
+    hw.queue_words(&[0x80010080, 0, 0, 0x5555aaaa]);
+    gate = advance_work_step(&hw, &gate).await;
+    let FixedWorkEvent::Return(after_rebind) = work_event(&mut events).await else {
+        panic!("same frame with modeled table rebind expected");
+    };
+    let ReturnPayload::Nonce {
+        outstanding: rebound,
+        ..
+    } = after_rebind.payload()
+    else {
+        panic!("expected nonce and newly bound outstanding identity");
+    };
+    assert_eq!(raw.words(), after_rebind.words());
+    assert_eq!(outstanding.work_id(), rebound.work_id());
+    assert!(raw.sequence() < after_rebind.sequence());
+    assert_eq!(outstanding.publication(), &old);
+    assert_eq!(rebound.publication(), &next);
+    assert_eq!(
+        (
+            outstanding.publication().sequence(),
+            rebound.publication().sequence()
+        ),
+        (1, 2)
+    );
+    control
+        .acknowledge_return(after_rebind, deadline())
+        .await
+        .unwrap();
+    gate = advance_work_step(&hw, &gate).await;
+    println!(
+        "ordinary swap checked RUN clear and restart; the same FIFO word record and work ID {} joined stable publication sequences {} and {} before and after modeled table rebind",
+        outstanding.work_id(),
+        old.sequence(),
+        next.sequence()
+    );
+
+    let closing = {
+        let owner = owner.clone();
+        let line = line.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let cutoff = deadline();
+            owner
+                .close_terminal_controls(line, app, cutoff, cutoff + Duration::from_secs(1))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !owner.is_terminal() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    gate.release();
+    assert!(task.await.unwrap().is_err());
+    let receipt = closing.await.unwrap().unwrap();
+    assert!(receipt.same_owner(&owner) && receipt.controls_completed());
+    assert_eq!(hw.inner().regs.lock().unwrap()[&DHASH] & RUN, 0);
+    assert_eq!(owner.workers.lock().unwrap().count, 0);
+    assert!(owner.workers.lock().unwrap().closed);
+    assert_eq!(owner.publications().unwrap(), vec![old, next]);
+    assert!(owner.asic.lock().unwrap().dma_initialized);
+    assert!(owner.pending_returns().unwrap().is_empty());
+
+    let before = hw.inner().events.lock().unwrap().len();
+    let (control, _events, _health, inbox) = app.fixed_work_channels();
+    // A new request can enter a new host channel before the real owner denies
+    // it. Only the worker's sealed admission is relevant.
+    control
+        .enqueue_publication(fixed_test_packet(2), deadline())
+        .await
+        .unwrap();
+    let reentry = app
+        .serve_fixed_work(line, inbox, deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(reentry, "BM1396 transport is terminal");
+    let reclaim = Transport::observe(hw.clone(), owner.model(), owner.chains().to_vec())
+        .await
+        .err()
+        .expect("the retained native-style mapping is already claimed");
+    assert_eq!(reclaim, "already claimed");
+    assert!(!hw.inner().events.lock().unwrap()[before..]
+        .iter()
+        .any(|event| matches!(event, Event::Write(_, _) | Event::DmaWrite(_, _))));
+    println!("terminal controls completed; RUN=0 workers=0 registry=closed publications=2 same_owner_reentry={reentry:?} same_mapping_reclaim={reclaim:?}");
 }

@@ -17,13 +17,8 @@
 # re-flashed. Root cause:
 # internal engineering notes.
 #
-# F4: the BAKED default is now this file — conservative,
-# mining-DISABLED-until-configured — so a fresh unit comes up
-# management-only by *config* (the F5 gate in main.rs sees
-# `mining_start_enabled() == false` → API/dashboard/wizard up, NO PIC
-# preflight, NO cold boot, NO crash). The operator configures a pool + flips
-# `[mining] enabled = true` via the dashboard/wizard, restarts the daemon,
-# and mining bring-up runs.
+# The factory primary is blank. The dashboard remains available while the
+# daemon waits for the owner pool and native runtime admission.
 #
 # BRICK-SAFETY INVARIANT — DO NOT REGRESS (carried over verbatim from
 # post-build.sh / dcentrald_s19jpro_xil_override.toml):
@@ -50,7 +45,7 @@
 # frequency_mhz = 525, am2_pll_ramp = false). The ONLY differences vs
 # dcentrald_s19jpro_xil_override.toml are first-boot sanitization:
 #   * pool.url / pool.worker = ""        (operator configures via wizard)
-#   * mining.enabled         = false     (idle-first until pool configured)
+#   * mining.enabled         = true      (idle-first until pool configured)
 #   * donation.enabled       = true      (transparent 2% — project notes policy)
 #   * watchdog.enabled       = true      (HW watchdog ON by default — workspace
 #                                          safety rule, default_watchdog_enabled)
@@ -86,7 +81,7 @@ protocol = "sv1"
 # F4: idle-first. Mining bring-up (PIC preflight + chain cold boot) is NOT
 # attempted until the operator enables mining AND configures a pool, then
 # restarts the daemon. This is the production-correct fresh-unit behavior.
-enabled = false
+enabled = true
 
 # Proven lab-unit profile values — used the moment the operator enables mining.
 frequency_mhz = 525

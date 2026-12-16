@@ -227,7 +227,7 @@ validated host-only — run from the repository root, set `ip`, and repeat for
 ```bash
 py -3 - <<'EOF'
 import socket
-ip = "192.168.101.XX"      # A1246 CGMiner API address on the bench LAN
+ip = "203.0.113.XX"      # A1246 CGMiner API address on the bench LAN
 cmd = "version"            # version | stats | estats
 out = r"C:\evidence\a1246-unit-01\source\stock_version_response.json"
 with socket.create_connection((ip, 4028), timeout=10) as s:

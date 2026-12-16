@@ -13,6 +13,14 @@ path = "src/main.rs"
 name = "dcentos-discovery"
 path = "src/bin/dcentos_discovery.rs"
 
+# Track-1 chain-discover evidence tool (wave 12, 2026-10-14): bounded
+# read-class-only GetAddress scan over a UART device set; twin/emulated paths
+# scan freely, live-miner-class paths require the exact operator token
+# --live-chain-scan-authorized (see the module docs).
+[[bin]]
+name = "dcent-chain-discover"
+path = "src/bin/dcent_chain_discover.rs"
+
 [[bin]]
 name = "dcentos-sim"
 path = "src/bin/dcentos_sim.rs"
@@ -72,11 +80,17 @@ thiserror.workspace = true
 anyhow.workspace = true
 sha2.workspace = true
 hex = "0.4"
+# ADV-S19-07 (wave55a_recipe_guard): Ed25519 verification of the
+# operator-signed `a lab unit` unit-identity stamp — public half only, pinned at
+# build time via DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX (same registry
+# convention and crate/version as dcentrald-api's OTA/manifest pins).
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rumqttc.workspace = true
 
 [dev-dependencies]
+dcentrald-autotuner = { path = "../dcentrald-autotuner", features = ["test-helpers"] }
 proptest = { workspace = true }
 
 [features]
@@ -91,6 +105,17 @@ sim-hal = [
 ]
 # MQTT TLS passthrough. DEFAULT-OFF — see dcentrald-api `mqtt-tls`.
 mqtt-tls = ["dcentrald-api/mqtt-tls"]
+# Z4 DATUM D4 follow-on (2026-11-08): daemon `[datum]` TOML wiring — the
+# OCEAN DATUM primary pool with the ordinary V1 pool list as its fallback
+# ladder (dcentrald/src/config.rs `DatumSectionConfig` +
+# `validate_datum_contract` startup gate; daemon.rs hands the section to
+# `StratumRouter::with_datum_config`). Forwards to the client feature in
+# dcentrald-stratum; DEFAULT-OFF like the client ("DATUM client, sim-proven,
+# opt-in" — the D4 atomic-flip product-copy law; the live ocean.xyz
+# round-trip stays the D5 operator ceremony). A present [datum] section in
+# a build WITHOUT this feature refuses at startup (fail-closed feature
+# cut, never a silent-ignore).
+datum = ["dcentrald-stratum/datum"]
 
 # W4.7 lint inheritance + grandfather override (DCENT_DevOps + DCENT_QA, 2026-05-07).
 # This crate has ~148 grandfathered unwrap/expect/panic occurrences in src/

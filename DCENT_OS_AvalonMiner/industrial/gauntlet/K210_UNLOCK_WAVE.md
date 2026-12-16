@@ -1,6 +1,6 @@
 # K210 unlock workflow — current wave
 
-Host-only dispatch state. Desk lanes are executed by expert agents under the
+Host-only dispatch state. Desk lanes are executed by parallel desk tracks under the
 coordinating session; operator nodes pause the workflow until the operator
 confirms the runbook step. Nothing here qualifies gauntlet gates by itself.
 

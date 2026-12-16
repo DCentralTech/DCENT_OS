@@ -182,7 +182,37 @@ dcent_sysupgrade_manifest_profile() {
     printf '%s\n' "$DCENT_SYSUPGRADE_UNSIGNED_LAB_PROFILE"
 }
 
+dcent_validate_release_leaf() {
+    _dcent_leaf_path=$1
+    _dcent_manifest_helper=""
+    if [ -n "${PROJECT_ROOT:-}" ] && [ -r "$PROJECT_ROOT/scripts/lib/sysupgrade_manifest_json.py" ]; then
+        _dcent_manifest_helper="$PROJECT_ROOT/scripts/lib/sysupgrade_manifest_json.py"
+    elif [ -n "${SCRIPT_DIR:-}" ] && [ -r "$SCRIPT_DIR/lib/sysupgrade_manifest_json.py" ]; then
+        _dcent_manifest_helper="$SCRIPT_DIR/lib/sysupgrade_manifest_json.py"
+    elif [ -n "${BR2_EXTERNAL_DCENTOS_PATH:-}" ] && [ -r "$BR2_EXTERNAL_DCENTOS_PATH/../scripts/lib/sysupgrade_manifest_json.py" ]; then
+        _dcent_manifest_helper="$BR2_EXTERNAL_DCENTOS_PATH/../scripts/lib/sysupgrade_manifest_json.py"
+    fi
+    if [ -z "$_dcent_manifest_helper" ]; then
+        echo "ERROR: sysupgrade_manifest_json.py is unavailable to validate release_ed25519.pub" >&2
+        exit 1
+    fi
+    if ! python3 "$_dcent_manifest_helper" validate-release-leaf "$_dcent_leaf_path" >/dev/null 2>&1; then
+        echo "ERROR: release_ed25519.pub must contain exactly one valid Ed25519 PUBLIC KEY PEM block" >&2
+        exit 1
+    fi
+}
+
 dcent_stage_release_key() {
+    if [ "${DCENT_DROP2_PREPARE:-0}" = 1 ]; then
+        dcent_release_run_python "$PROJECT_ROOT/scripts/drop2_build_inputs.py" check "$BOARD_NAME" || exit 1
+        cp /inputs/release_ed25519.pub "$SUP_DIR/release_ed25519.pub" || exit 1
+        dcent_validate_release_leaf "$SUP_DIR/release_ed25519.pub"
+        DCENT_RELEASE_KEY_SIZE=$(wc -c < "$SUP_DIR/release_ed25519.pub")
+        DCENT_RELEASE_KEY_SHA256=$(sha256sum "$SUP_DIR/release_ed25519.pub" | cut -d' ' -f1)
+        printf '%s  release_ed25519.pub\n' "$DCENT_RELEASE_KEY_SHA256" >> "$SUP_DIR/SHA256SUMS" || exit 1
+        DCENT_RELEASE_KEY_STAGED=1
+        return 0
+    fi
     DCENT_RELEASE_KEY_STAGED=0
     DCENT_RELEASE_KEY_SIZE=""
     DCENT_RELEASE_KEY_SHA256=""
@@ -194,6 +224,7 @@ dcent_stage_release_key() {
             exit 1
         }
         cp "$DCENT_RELEASE_PUBKEY_FILE" "$SUP_DIR/release_ed25519.pub"
+        dcent_validate_release_leaf "$SUP_DIR/release_ed25519.pub"
         DCENT_RELEASE_KEY_SIZE=$(stat -c%s "$SUP_DIR/release_ed25519.pub" 2>/dev/null || stat -f%z "$SUP_DIR/release_ed25519.pub")
         DCENT_RELEASE_KEY_SHA256=$(sha256sum "$SUP_DIR/release_ed25519.pub" | awk '{print $1}')
         echo "${DCENT_RELEASE_KEY_SHA256}  release_ed25519.pub" >> "$SUP_DIR/SHA256SUMS"
@@ -233,6 +264,7 @@ dcent_stage_release_key() {
             exit 1
         }
         cp "$DCENT_RELEASE_PUBKEY_FILE" "$SUP_DIR/release_ed25519.pub"
+        dcent_validate_release_leaf "$SUP_DIR/release_ed25519.pub"
     else
         echo "ERROR: release-root signing requires a pinned DCENT_RELEASE_PUBKEY_FILE" >&2
         echo "       The package must never derive its trust root from the signing key." >&2
@@ -288,7 +320,7 @@ dcent_require_toolbox_install_contract() {
     fi
 
     case "$_dcent_toolbox_install_mode" in
-        host_driven_rootfs_window_lab)
+        host_driven_rootfs_window_lab|host_driven_7mtd_nvdata_ubifs)
             if ! dcent_toolbox_command_has_token "$_dcent_toolbox_command" "--artifact-dir"; then
                 echo "ERROR: Amlogic install metadata must require restore-verified --artifact-dir evidence" >&2
                 return 1
@@ -370,7 +402,7 @@ dcent_require_toolbox_update_contract() {
     fi
 
     case "$_dcent_toolbox_install_mode" in
-        host_driven_rootfs_window_lab)
+        host_driven_rootfs_window_lab|host_driven_7mtd_nvdata_ubifs)
             if ! dcent_toolbox_command_has_token "$_dcent_toolbox_command" "--artifact-dir"; then
                 echo "ERROR: Amlogic update metadata must require restore-verified --artifact-dir evidence" >&2
                 return 1
@@ -539,6 +571,11 @@ EOF
 }
 
 dcent_sign_sysupgrade_manifest() {
+    if [ "${DCENT_DROP2_PREPARE:-0}" = 1 ]; then
+        dcent_release_run_python "$PROJECT_ROOT/scripts/drop2_build_inputs.py" package "$BOARD_NAME" "$SUP_DIR" || exit 1
+        # This post-image process has completed its private build stage.
+        exit 0
+    fi
     if [ "${DCENT_S19K_UNSIGNED_INTERMEDIATE:-0}" = "1" ]; then
         dcent_require_s19k_unsigned_release_intermediate
         [ "${DCENT_RELEASE_KEY_STAGED:-0}" = "1" ] || {

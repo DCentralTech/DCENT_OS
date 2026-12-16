@@ -182,7 +182,19 @@ pub(super) fn merge_config_update_table(
     }
 
     for (key, value) in update_table {
-        if let Some(existing) = table.get_mut(&key) {
+        if key == "telemetry" {
+            // W9-D3: consent sections REPLACE, never deep-merge. The write IS
+            // the complete consent statement (the dashboard consent pane sends
+            // the full qualification shape and omits `transmit` when OFF,
+            // expecting the parser's absent=OFF default). Under generic
+            // table-deep-merge a stale `transmit.enabled = true` would survive
+            // an unchecked step-2 write — a config-vs-engine consent
+            // divergence. Import already replaces at section granularity
+            // (`merge_imported_config_sections`); telemetry POST matches that
+            // law. The strict shape is enforced right below by
+            // `validate_imported_config_table` → `validate_telemetry_table`.
+            table.insert(key, value);
+        } else if let Some(existing) = table.get_mut(&key) {
             merge_toml_value(existing, value);
         } else {
             table.insert(key, value);
@@ -352,6 +364,482 @@ pub(crate) async fn post_config(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    // CONFIG_TEST_PATHS is process-wide. Pin both paths in a dedicated copy of
+    // the test binary, including on hosts with an existing daemon config.
+    fn with_drop1_config(body: impl FnOnce(&Path)) {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        let dir = std::env::temp_dir().join(format!("dcent-wp20-{}", Uuid::new_v4()));
+        if std::env::var_os("WP20_CONFIG_FIXTURE").is_none() {
+            std::fs::create_dir(&dir).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("WP20_CONFIG_FIXTURE", &dir)
+                .output().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            // Keep a successful named check visible exactly once to the receipt runner.
+            assert!(child.status.success(), "{}{}", String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let dir = std::path::PathBuf::from(std::env::var_os("WP20_CONFIG_FIXTURE").unwrap());
+        let fixture_path = |leaf: &str| -> &'static str {
+            Box::leak(dir.join(leaf).to_str().unwrap().to_owned().into_boxed_str())
+        };
+        let data = fixture_path("data.toml");
+        CONFIG_TEST_PATHS.set((data, fixture_path("baked.toml"))).unwrap();
+        body(Path::new(data));
+    }
+
+    fn drop1_api_state(path: &Path) -> Arc<AppState> {
+        let state = crate::build_minimal_app_state(crate::MinimalAppStateInputs {
+            api_config: crate::ApiConfig::default(),
+            pool_url: String::new(),
+            pool_protocol: "sv1".into(),
+            mode: crate::OperatingMode::Standard,
+            firmware_version: "fixture".into(),
+            fan_pwm: 30,
+            network_block: Default::default(),
+            profile_path: path.with_extension("profile").display().to_string(),
+            control_board_label: "am1-s9".into(),
+            chip_type_label: "BM1387".into(),
+            external_state_rx: None,
+        });
+        state.hardware_info.lock().unwrap().identification = crate::HardwareIdentification::from_evidence(
+            vec![
+                crate::HardwareIdentityEvidence::declared_asic_board_target("am1-s9", "BM1387"),
+                crate::HardwareIdentityEvidence::measured_asic_enumeration(
+                    0x1387, "BM1387", crate::HardwareCompositionToken::new(1, "fixture:am1-s9"),
+                ),
+            ],
+            None,
+        );
+        state
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), 16384).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    // This is only the daemon's input to the API. For a base replay its
+    // adapter is empty because that daemon never reported its selection.
+    fn supply_bare_apw3_startup_observation() {
+        crate::record_startup_config(crate::StartupConfig::SafeDefaults(
+            crate::StartupConfigReason::BareApw3RequiresNoPeer,
+        ));
+    }
+
+    #[test]
+    fn management_only_config_get_reports_redacted_load_reason() {
+        with_drop1_config(|path| {
+            std::fs::write(path, "[general]\nhostname='private-fixture-name'\n").unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let state = drop1_api_state(path);
+                let unreported = get_config(State(state.clone())).await.into_response();
+                assert_eq!(response_json(unreported).await.get("startup_config"),
+                           Some(&serde_json::Value::Null));
+                supply_bare_apw3_startup_observation();
+                let response = get_config(State(state)).await.into_response();
+                assert_eq!(response.status(), StatusCode::OK);
+                let config = response_json(response).await;
+                assert_eq!(config["startup_config"], serde_json::json!({
+                    "source": "safe_defaults", "reason": "bare_apw3_requires_no_peer",
+                }));
+                assert!(!config.to_string().contains("private-fixture-name"));
+            });
+        });
+    }
+
+    #[test]
+    fn api_write_unknown_psu_variant_refused() {
+        with_drop1_config(|path| {
+            let allowed = "[power.psu_override]\nenabled=true\npsu_hardware_variant='Loki'\n";
+            apply_config_import(allowed).unwrap();
+            let before = std::fs::read(path).unwrap();
+            assert!(apply_config_update_body(&serde_json::json!({"power": "other"})).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            for bad in ["'other'", "7", "'bare-apw3'"] {
+                let candidate = allowed.replace("'Loki'", bad);
+                assert!(apply_config_import(&candidate).is_err());
+                let table: toml::Table = toml::from_str(&candidate).unwrap();
+                assert!(apply_config_update_body(&serde_json::to_value(table).unwrap()).is_err());
+                assert_eq!(std::fs::read(path).unwrap(), before);
+            }
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let state = drop1_api_state(path);
+                let patch = serde_json::json!({"power":{"psu_override":{"psu_hardware_variant":"other"}}});
+                assert_eq!(post_config(State(state.clone()), Json(patch)).await.status(), StatusCode::BAD_REQUEST);
+                let import = serde_json::from_value(serde_json::json!({
+                    "config_toml": allowed.replace("Loki", "other"),
+                })).unwrap();
+                assert_eq!(post_config_import(State(state.clone()), Json(import)).await.status(), StatusCode::BAD_REQUEST);
+                for peer in [serde_json::json!(false), serde_json::json!("true")] {
+                    let body = serde_json::json!({"enabled":true, "voltage_v":0.0,
+                        "psu_hardware_variant":"bare-apw3", "no_smbus_peer":peer});
+                    let response = post_psu_override(State(state.clone()), Json(body)).await;
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    assert_eq!(response_json(response).await["status"], "error");
+                }
+                for (variant, reason) in [
+                    (serde_json::json!("other"), "Unknown PSU hardware variant"),
+                    (serde_json::json!(7), "psu_hardware_variant must be a string"),
+                ] {
+                    // The invalid voltage also prevents any stamp write on an older daemon.
+                    let body = serde_json::json!({"enabled":true, "voltage_v":0.0, "psu_hardware_variant":variant});
+                    let response = post_psu_override(State(state.clone()), Json(body)).await;
+                    let result = response_json(response).await;
+                    assert_eq!(result["status"], "error");
+                    assert!(result["message"].as_str().unwrap().contains(reason), "{result}");
+                }
+            });
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn portable_mqtt_import_preserves_config_and_requires_reentry() {
+        with_drop1_config(|path| {
+            let get = || std::fs::read_to_string(path).unwrap().parse::<toml::Table>().unwrap();
+            std::fs::write(path, "[general]\nhostname='keep'\n").unwrap();
+            let backup = "[mqtt]\nenabled=true\nbroker='mqtt://example.invalid'\nusername='owner'\npassword='<redacted>'\n[mode]\nactive='home'\n";
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let payload = serde_json::from_value(serde_json::json!({"config_toml": backup})).unwrap();
+                let response = post_config_import(State(drop1_api_state(path)), Json(payload)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let receipt = response_json(response).await;
+                assert_eq!(receipt["mqtt_credentials_required"], true);
+                assert!(receipt["message"].as_str().unwrap().contains("Re-enter"));
+            });
+            let restored = get();
+            assert_eq!(restored["mqtt"]["enabled"].as_bool(), Some(false));
+            assert!(restored["mqtt"].get("username").is_none());
+            assert!(restored["mqtt"].get("password").is_none());
+            assert_eq!(restored["general"]["hostname"].as_str(), Some("keep"));
+            assert_eq!(restored["mode"]["active"].as_str(), Some("home"));
+
+            apply_config_import(backup).unwrap();
+            assert_eq!(get(), restored);
+            apply_config_import(&backup.replace("<redacted>", "fixture-value")).unwrap();
+            let before = std::fs::read(path).unwrap();
+            assert!(apply_config_import(&backup.replace("example.invalid", "other.invalid")).is_err());
+            assert!(apply_config_import(&backup.replace("mqtt://", "mqtts://")).is_err());
+            assert!(apply_config_import(&backup.replace("owner", "other")).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            apply_config_import(backup).unwrap();
+            assert_eq!(get()["mqtt"]["password"].as_str(), Some("fixture-value"));
+            apply_config_import("[mqtt]\nenabled=true\nbroker='mqtt://example.invalid'").unwrap();
+            assert_eq!(get()["mqtt"]["enabled"].as_bool(), Some(true));
+            assert!(get()["mqtt"].get("password").is_none());
+
+            std::fs::write(path, "[broken").unwrap();
+            let error = apply_config_import(backup).unwrap_err();
+            assert!(!format!("{error:?}").contains("[broken"));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "[broken");
+
+            // A syntactically valid but oversized primary cannot be loaded on boot.
+            let oversized = "#".repeat(1024 * 1024 + 1);
+            std::fs::write(path, &oversized).unwrap();
+            assert!(apply_config_import(backup).is_err());
+            assert!(std::fs::read(path).unwrap().as_slice() == oversized.as_bytes());
+        });
+    }
+
+    #[test]
+    fn drop1_tou_schedule_preserves_caps_or_reports_reason() {
+        let config: toml::Table = toml::from_str(include_str!(
+            "../../../dcentrald/tests/fixtures/config_migration/drop1_s9_dashboard.toml"
+        )).unwrap();
+        let fixture = &config["autotuner"]["schedule"];
+        let schedule: dcentrald_autotuner::PowerSchedule = fixture.clone().try_into().unwrap();
+        assert!(schedule.validate().is_ok());
+        assert_eq!(schedule.target_for_hour(23), Some(600));
+        assert_eq!(schedule.target_for_hour(5), Some(600));
+        assert_eq!(schedule.target_for_hour(6), None);
+        let mut disabled = schedule;
+        disabled.enabled = false;
+        assert!(disabled.current_target_watts().is_none());
+        assert!(validate_imported_config_table(&config).is_ok());
+        assert!(merge_config_update_table(config.clone(), &serde_json::json!({"autotuner": "invalid"})).is_err());
+        let invalid_cap = serde_json::json!([{"start_hour": 22, "end_hour": 6, "target_watts": 199}]);
+        for (key, value) in [
+            ("ramp_duration_s", serde_json::json!(301)),
+            ("slots", serde_json::json!("invalid")),
+            ("slots", invalid_cap),
+        ] {
+            let patch = serde_json::json!({"autotuner": {"schedule": {key: value}}});
+            assert!(merge_config_update_table(config.clone(), &patch).is_err(),
+                    "generic save admitted invalid saved schedule field {key}");
+        }
+        with_drop1_config(|path| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+                let saved = get_tou_schedule().await.into_response();
+                assert_eq!(saved.status(), StatusCode::OK);
+                assert_eq!(response_json(saved).await["slots"][0]["target_watts"], 600);
+
+                // Use a 0..24 slot so the live current_slot() is deterministic.
+                let full_day = "[autotuner.schedule]\nenabled=true\n[[autotuner.schedule.slots]]\n\
+                                start_hour=0\nend_hour=24\ntarget_watts=600";
+                for (mode, base, expected, source) in [
+                    ("power", "target_watts=900", Some(600), "schedule"),
+                    ("power", "target_watts=450", Some(450), "autotuner"),
+                    ("power", "", None, "autotuner"),
+                    ("hashrate", "target_watts=900", Some(900), "autotuner"),
+                ] {
+                    std::fs::write(path, format!("[autotuner]\ntarget_mode='{mode}'\n{base}\n{full_day}")).unwrap();
+                    let target = read_configured_power_target(crate::OperatingMode::Standard).unwrap();
+                    assert_eq!(target.target_watts, expected);
+                    assert_eq!(target.source, source);
+                }
+                let overlap = format!("[autotuner]\ntarget_mode='power'\ntarget_watts=900\n{full_day}\n\
+                                      [[autotuner.schedule.slots]]\nstart_hour=1\nend_hour=2\ntarget_watts=700");
+                for (text, reason) in [
+                    ("[invalid", "unreadable_saved_config"),
+                    ("[autotuner]\nschedule='bad'", "invalid_schedule_format"),
+                    ("[autotuner.schedule]\nramp_duration_s=301", "invalid_schedule_policy"),
+                    ("[[autotuner.schedule.slots]]\nstart_hour=22\nend_hour=6\ntarget_watts=199",
+                     "invalid_schedule_policy"),
+                    (overlap.as_str(), "invalid_schedule_policy"),
+                ] {
+                    std::fs::write(path, text).unwrap();
+                    let response = get_tou_schedule().await.into_response();
+                    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                    assert_eq!(response_json(response).await["reason"], reason);
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+                    assert!(read_configured_power_target(crate::OperatingMode::Standard).is_none());
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn d11_mode_display_pairs() {
+        use crate::OperatingMode::{Hacker, Home, Standard};
+        for (mode, id, title) in [
+            (Home, "home", "Heating"),
+            (Standard, "standard", "Standard"),
+            (Hacker, "hacker", "Advanced"),
+        ] {
+            assert_eq!(mode_display_label(&mode), title);
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(id));
+        }
+    }
+
+    #[test]
+    fn legacy_bm1396_dashboard_save_and_backup_round_trip() {
+        const NAME: &str = "rest::late::tests::legacy_bm1396_dashboard_save_and_backup_round_trip";
+        const CHILD: &str = "DCENT_BM1396_CONFIG_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture =
+            Cleanup(std::env::temp_dir().join(format!("dcent-bm1396-config-{}", Uuid::new_v4())));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let writable = fixture.0.join("data.toml");
+        let baked = fixture.0.join("baked.toml");
+        let owned_path = |path: &Path| -> &'static str {
+            Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
+        };
+        CONFIG_TEST_PATHS
+            .set((owned_path(&writable), owned_path(&baked)))
+            .unwrap();
+        CONFIG_TEST_BOARD_IDENTITY.set(fixture.0.clone()).unwrap();
+        let marker = |name: &str, value: &str| std::fs::write(fixture.0.join(name), value).unwrap();
+        let load = || std::fs::read_to_string(&writable).unwrap();
+        let volume = |config: &toml::Table| config["mining"]["voltage_mv"].as_integer();
+        let patch = serde_json::json!({"general": {"hostname": "dcent-after-save"}});
+
+        for (target, model, template) in [
+            (
+                "am2-s17e",
+                "s17e",
+                include_str!("../../../configs/beta/am2-s17e-baked-default.toml"),
+            ),
+            (
+                "am2-t17e",
+                "t17e",
+                include_str!("../../../configs/beta/am2-t17e-baked-default.toml"),
+            ),
+        ] {
+            let legacy = match std::env::var_os("DCENT_BM1396_HELD_CONFIG_TEST_ROOT") {
+                Some(path) => std::fs::read_to_string(
+                    Path::new(&path).join(format!("{target}-operator.toml")),
+                )
+                .unwrap(),
+                None => template.replace("voltage_mv = 0", "voltage_mv = 20000"),
+            };
+            let source: toml::Table = toml::from_str(&legacy).unwrap();
+            assert_eq!(source["mining"]["model"].as_str(), Some(model));
+            assert_eq!(volume(&source), Some(20_000));
+            assert_eq!(source["mining"]["enabled"].as_bool(), Some(true));
+            assert_eq!(source["pool"]["url"].as_str(), Some(""));
+            marker("board_family", "am2\n");
+            marker("board_target", target);
+            marker("platform", "zynq-bm1396-stock\n");
+            std::fs::write(&writable, &legacy).unwrap();
+
+            let exported = build_config_export().unwrap();
+            assert_eq!(exported["reimportable"], true);
+            let exported_toml = exported["config_toml"].as_str().unwrap();
+            let export: toml::Table = toml::from_str(exported_toml).unwrap();
+            assert_eq!(volume(&export), Some(0));
+            assert_eq!(
+                export["pool"]["password"].as_str(),
+                Some(SECRET_REDACTION_PLACEHOLDER)
+            );
+            assert!(load() == legacy, "read-only export changed retained DATA");
+
+            let shared_patch: SharedConfigPatch = serde_json::from_value(
+                serde_json::json!({"network": {"hostname": "dcent-shared-save"}}),
+            )
+            .unwrap();
+            let shared = merge_shared_config_patch_table(
+                load_config_table_for_write().unwrap(),
+                shared_patch,
+            )
+            .unwrap();
+            assert_eq!(volume(&shared), Some(0));
+            assert_eq!(
+                shared["general"]["hostname"].as_str(),
+                Some("dcent-shared-save")
+            );
+
+            let saved = apply_config_update_body(&patch).unwrap();
+            assert_eq!(saved["mining"]["voltage_mv"], 0);
+            let persisted: toml::Table = toml::from_str(&load()).unwrap();
+            assert_eq!(volume(&persisted), Some(0));
+            assert_eq!(
+                persisted["general"]["hostname"].as_str(),
+                Some("dcent-after-save")
+            );
+            assert!(
+                persisted["pool"] == source["pool"],
+                "save changed pool settings"
+            );
+
+            let older_backup = exported_toml.replace("voltage_mv = 0", "voltage_mv = 20000");
+            apply_config_import(&older_backup).unwrap();
+            apply_config_import(exported_toml).unwrap();
+            let imported = load();
+            let imported_table: toml::Table = toml::from_str(&imported).unwrap();
+            assert_eq!(volume(&imported_table), Some(0));
+            assert!(
+                imported_table["pool"] == source["pool"],
+                "backup lost retained pool settings"
+            );
+            assert!(apply_config_update_body(
+                &serde_json::json!({"mining": {"voltage_mv": 20000}})
+            )
+            .is_err());
+            assert!(
+                apply_config_import(&older_backup.replace("\"BM1396\"", "\"BM1398\"")).is_err()
+            );
+            assert!(apply_config_import(
+                &older_backup.replace("voltage_mv = 20000", "voltage_mv = 20001")
+            )
+            .is_err());
+            assert!(load() == imported, "rejected edits changed persisted data");
+
+            let sibling = if target == "am2-s17e" {
+                "am2-t17e"
+            } else {
+                "am2-s17e"
+            };
+            marker("board_target", sibling);
+            std::fs::write(&writable, &legacy).unwrap();
+            assert!(apply_config_update_body(&patch).is_err());
+            assert!(apply_config_import(&older_backup).is_err());
+            marker("board_target", "am2-s19pro");
+            marker("platform", "zynq-bm3-am2");
+            assert!(apply_config_import(&older_backup).is_err());
+            std::fs::remove_file(fixture.0.join("board_target")).unwrap();
+            assert!(apply_config_import(&older_backup).is_err());
+            assert!(
+                load() == legacy,
+                "a foreign or incomplete board modified retained DATA"
+            );
+        }
+    }
+
+    /// release-hygiene 2026-10-14 (S19-JOURNEY-OUTCOME Â§4.4/1): the three
+    /// auth-randomness REST handlers (session tokens, first-boot setup
+    /// argon2-salt + token, ws-ticket) must acquire their CSPRNG bytes on
+    /// the BLOCKING pool. On a 1-CPU miner with an uninitialized kernel
+    /// CRNG a direct on-worker getrandom would freeze the single tokio
+    /// worker (watchdog kicks stop â terminal Bringup failure);
+    /// with spawn_blocking only the individual request waits until
+    /// entropy arrives. Shape pin, wave-11 self-match law: needles are
+    /// runtime-concatenated so the literal never appears in this file.
+    #[test]
+    fn auth_randomness_handlers_acquire_csprng_on_the_blocking_pool() {
+        let source = include_str!("late.rs");
+        let blocking: String = ["task::spawn_blo", "cking"].concat();
+        let handler_regions = [
+            (
+                "post_auth_session",
+                ["pub(super) async fn post_auth_sess", "ion("].concat(),
+                vec![
+                    ["crate::auth::issue_ses", "sion("].concat(),
+                ],
+            ),
+            (
+                "post_auth_setup",
+                ["pub(super) async fn post_auth_se", "tup("].concat(),
+                vec![
+                    ["crate::auth::hash_pass", "word("].concat(),
+                    ["crate::auth::issue_ses", "sion("].concat(),
+                ],
+            ),
+            (
+                "post_auth_ws_ticket",
+                ["pub(super) async fn post_auth_ws_ti", "cket("].concat(),
+                vec![
+                    ["crate::auth::issue_ws_ti", "cket("].concat(),
+                ],
+            ),
+        ];
+        for (name, opener, randomness_calls) in handler_regions {
+            let start = source.find(&opener).unwrap_or_else(|| {
+                panic!("handler {name} not found at its pinned signature")
+            });
+            // Region = handler body up to the next handler definition.
+            let rest = &source[start..];
+            let end = rest[1..]
+                .find("pub(super) async fn ")
+                .map(|offset| offset + 1)
+                .unwrap_or(rest.len());
+            let region = &rest[..end];
+            assert!(
+                region.contains(&blocking),
+                "{name} must route its auth randomness through the blocking pool                  (release-hygiene 2026-10-14 Â§4.4/1)"
+            );
+            for needle in randomness_calls {
+                assert!(
+                    region.contains(&needle),
+                    "{name} region lost the auth call {needle:?} â pin is stale, re-anchor it"
+                );
+            }
+        }
+    }
 
     #[test]
     fn system_soc_label_distinguishes_am3_bb_from_zynq_and_amlogic() {
@@ -845,6 +1333,7 @@ end_hour = 5
             chip_imbalance_threshold_c: 8.0,
             worst_chip_imbalance_c: None,
             hydro_configured: false,
+            hydro: None,
         };
         let status = crate::ThermalSupervisorRuntimeStatus {
             configured_enabled: true,
@@ -886,6 +1375,7 @@ end_hour = 5
         "/api/autotuner/profitability",
         "/api/autotuner/room-temp-factor",
         "/api/autotuner/saved-status",
+        "/api/autotuner/scaling-reset",
         "/api/autotuner/set_default_hashrate_target",
         "/api/autotuner/silicon-report",
         "/api/autotuner/state",
@@ -1554,19 +2044,46 @@ end_hour = 5
         }
     }
 
+    /// Complete catalog of production router modules under `src/routes/`,
+    /// kept in exact parity with `rest::build_router()` merges.
+    const PRODUCTION_ROUTE_MODULES: &[(&str, &str)] = &[
+        ("audit_log", include_str!("../routes/audit_log.rs")),
+        ("autotuner_quota", include_str!("../routes/autotuner_quota.rs")),
+        ("boot_phase", include_str!("../routes/boot_phase.rs")),
+        ("chain_history", include_str!("../routes/chain_history.rs")),
+        ("chains", include_str!("../routes/chains.rs")),
+        ("chip_health", include_str!("../routes/chip_health.rs")),
+        ("donation", include_str!("../routes/donation.rs")),
+        ("jd", include_str!("../routes/jd.rs")),
+        ("perf", include_str!("../routes/perf.rs")),
+        ("profiles", include_str!("../routes/profiles.rs")),
+        ("pvt_table", include_str!("../routes/pvt_table.rs")),
+        ("re_catalog", include_str!("../routes/re_catalog.rs")),
+        ("reset_settings", include_str!("../routes/reset_settings.rs")),
+        ("restore_to_stock", include_str!("../routes/restore_to_stock.rs")),
+        ("rollback", include_str!("../routes/rollback.rs")),
+        ("rolling_metrics", include_str!("../routes/rolling_metrics.rs")),
+        ("ssh_keys", include_str!("../routes/ssh_keys.rs")),
+        ("stock_parity", include_str!("../routes/stock_parity.rs")),
+        ("sv2", include_str!("../routes/sv2.rs")),
+        (
+            "telemetry_receipts",
+            include_str!("../routes/telemetry_receipts.rs"),
+        ),
+        ("vf_profile", include_str!("../routes/vf_profile.rs")),
+    ];
+
+    /// Non-router Rust files legitimately residing in `src/routes/`.
+    const NON_ROUTER_ROUTE_FILES: &[&str] = &["mod.rs", "ssh_keys_tests.rs"];
+
     fn mounted_route_paths_from_source() -> std::collections::BTreeSet<String> {
         let mut routes = std::collections::BTreeSet::new();
-        for source in [
-            include_str!("../rest.rs"),
-            include_str!("../routes/re_catalog.rs"),
-            include_str!("../routes/profiles.rs"),
-            include_str!("../routes/restore_to_stock.rs"),
-            include_str!("../routes/stock_parity.rs"),
-            include_str!("../routes/reset_settings.rs"),
-            include_str!("../channel_update.rs"),
-        ] {
+        collect_route_literals(include_str!("../rest.rs"), &mut routes);
+        collect_route_literals(include_str!("../channel_update.rs"), &mut routes);
+        for &(_module, source) in PRODUCTION_ROUTE_MODULES {
             collect_route_literals(source, &mut routes);
         }
+        // routes/re_catalog.rs mounts `BASE_PATH` ("/api/re/catalog") via constant.
         routes.insert("/api/re/catalog".to_string());
         routes
     }
@@ -1589,6 +2106,77 @@ end_hour = 5
             .filter(|path| route_path_is_manifest_relevant(path))
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn mounted_route_inventory_includes_all_router_modules() {
+        let routes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
+        let mut actual_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&routes_dir).expect("read src/routes directory") {
+            let entry = entry.expect("src/routes dir entry");
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if file_name.ends_with(".rs") {
+                actual_files.insert(file_name);
+            }
+        }
+
+        let mut accounted_files: std::collections::BTreeSet<String> = NON_ROUTER_ROUTE_FILES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let rest_source = include_str!("../rest.rs");
+        let build_router_idx = rest_source
+            .find("pub fn build_router()")
+            .expect("build_router in rest.rs");
+        let build_router_body = &rest_source[build_router_idx..];
+
+        for &(module, _source) in PRODUCTION_ROUTE_MODULES {
+            accounted_files.insert(format!("{module}.rs"));
+            let merge_call = format!(".merge(crate::routes::{module}::router())");
+            assert!(
+                build_router_body.contains(&merge_call),
+                "production route module `{module}` must be merged in rest::build_router(): missing `{merge_call}`"
+            );
+        }
+
+        assert_eq!(
+            actual_files, accounted_files,
+            "every .rs file under src/routes/ must be explicitly classified as either a merged production router module or a non-router support/test file"
+        );
+
+        let mounted = mounted_route_paths_from_source();
+        let snapshot = expected_mounted_route_paths_snapshot();
+        for required_path in [
+            "/api/audit-log",
+            "/api/autotuner/quota",
+            "/api/boot/phase",
+            "/api/boot/timeline",
+            "/api/chains/info",
+            "/api/chips/health",
+            "/api/donation/info",
+            "/api/jd/status",
+            "/api/metrics/chain-history",
+            "/api/metrics/rolling",
+            "/api/miner/pvt-table",
+            "/api/perf/calibrate",
+            "/api/perf/efficiency",
+            "/api/pool/sv2/status",
+            "/api/profile/download",
+            "/api/profile/upload",
+            "/api/system/ssh/keys",
+            "/api/telemetry/consent",
+            "/api/telemetry/receipts",
+            "/api/telemetry/export-pack",
+        ] {
+            assert!(
+                mounted.contains(required_path),
+                "mounted route inventory must include {required_path}"
+            );
+            assert!(
+                snapshot.contains(required_path),
+                "route_paths_snapshot.txt must include {required_path}"
+            );
+        }
     }
 
     #[test]
@@ -2225,6 +2813,8 @@ end_hour = 5
                     password: "old-password".to_string(),
                     protocol: None,
                     sv2_url: None,
+                    sv2_mining_dialect: "legacy_braiins".into(),
+                    inherit_sv2_mining_dialect: false,
                     split_bps: None,
                 },
                 PoolAuditSlot {
@@ -2233,6 +2823,8 @@ end_hour = 5
                     password: "failover-password".to_string(),
                     protocol: None,
                     sv2_url: None,
+                    sv2_mining_dialect: "legacy_braiins".into(),
+                    inherit_sv2_mining_dialect: false,
                     split_bps: None,
                 },
             ],
@@ -2247,6 +2839,8 @@ end_hour = 5
                     password: "old-password".to_string(),
                     protocol: None,
                     sv2_url: None,
+                    sv2_mining_dialect: "legacy_braiins".into(),
+                    inherit_sv2_mining_dialect: false,
                     split_bps: None,
                 },
                 PoolAuditSlot {
@@ -2255,6 +2849,8 @@ end_hour = 5
                     password: "new-failover-password".to_string(),
                     protocol: None,
                     sv2_url: None,
+                    sv2_mining_dialect: "legacy_braiins".into(),
+                    inherit_sv2_mining_dialect: false,
                     split_bps: None,
                 },
             ],
@@ -2687,11 +3283,14 @@ end_hour = 5
                 sv2_session: None,
                 sv2_session_source: crate::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: crate::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: crate::pool_quality_honest_default_source(),
@@ -2713,6 +3312,9 @@ end_hour = 5
             uptime_s: 600,
             firmware_version: "test".to_string(),
             mode: crate::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         };
         let hardware = crate::HardwareInfo {
             chip_type: "BM1387".to_string(),
@@ -2798,11 +3400,14 @@ end_hour = 5
                 sv2_session: None,
                 sv2_session_source: crate::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: crate::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: crate::pool_quality_honest_default_source(),
@@ -2824,6 +3429,9 @@ end_hour = 5
             uptime_s: 30,
             firmware_version: "test".to_string(),
             mode: crate::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         };
         let hardware = crate::HardwareInfo::default();
 
@@ -2887,11 +3495,14 @@ end_hour = 5
                 sv2_session: None,
                 sv2_session_source: crate::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: crate::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: crate::pool_quality_honest_default_source(),
@@ -2913,6 +3524,9 @@ end_hour = 5
             uptime_s: 600,
             firmware_version: "test".to_string(),
             mode: crate::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         };
         let hardware = crate::HardwareInfo {
             chip_type: "BM1387".to_string(),
@@ -3060,11 +3674,14 @@ end_hour = 5
                 sv2_session: None,
                 sv2_session_source: crate::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: crate::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: crate::pool_quality_honest_default_source(),
@@ -3091,6 +3708,9 @@ end_hour = 5
             uptime_s: 600,
             firmware_version: "test".to_string(),
             mode: crate::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         };
         let hardware = crate::HardwareInfo {
             chip_type: "BM1387".to_string(),
@@ -3154,11 +3774,14 @@ end_hour = 5
                 sv2_session: None,
                 sv2_session_source: crate::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: crate::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: crate::pool_quality_honest_default_source(),
@@ -3180,6 +3803,9 @@ end_hour = 5
             uptime_s: 12,
             firmware_version: "test".to_string(),
             mode: crate::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         };
 
         assert_eq!(fleet_status_for_miner(&miner), FleetMinerStatus::Starting);
@@ -3619,28 +4245,42 @@ end_hour = 5
     // test must resolve that placeholder back to the stored secret, not test the
     // literal "<redacted>" string.
     #[test]
-    fn resolve_mqtt_test_password_restores_kept_secret() {
+    fn resolve_mqtt_password_binds_kept_secret_to_broker_and_user() {
         let table: toml::Table = toml::from_str(
             "[mqtt]\nbroker = \"mqtt://h:1883\"\nusername = \"u\"\npassword = \"realsecret\"\n",
         )
         .expect("valid toml");
 
-        // Placeholder round-trip resolves to the real stored secret.
+        let mut submitted = MqttConfigPayload {
+            broker: "TCP://H".into(),
+            username: "u".into(),
+            password: SECRET_REDACTION_PLACEHOLDER.into(),
+            ..Default::default()
+        };
         assert_eq!(
-            resolve_mqtt_test_password(SECRET_REDACTION_PLACEHOLDER, &table),
+            resolve_mqtt_password(&submitted, &table).unwrap(),
             "realsecret"
         );
-        // A genuinely changed password is used verbatim (not resolved away).
-        assert_eq!(resolve_mqtt_test_password("newpass", &table), "newpass");
-        // An explicitly empty password (anonymous broker) is used verbatim.
-        assert_eq!(resolve_mqtt_test_password("", &table), "");
-        // No stored secret -> placeholder resolves to empty (no credentials),
-        // never the literal mask.
-        let empty = toml::Table::new();
-        assert_eq!(
-            resolve_mqtt_test_password(SECRET_REDACTION_PLACEHOLDER, &empty),
-            ""
-        );
+        for changed in ["mqtt://other:1883", "mqtt://h:1884", "mqtts://h:1883"] {
+            submitted.broker = changed.into();
+            assert!(resolve_mqtt_password(&submitted, &table).is_err());
+        }
+        submitted.broker = "mqtt://h:1883".into();
+        submitted.username = "other".into();
+        assert!(resolve_mqtt_password(&submitted, &table).is_err());
+        assert!(resolve_mqtt_password(&submitted, &toml::Table::new()).is_err());
+        for password in ["newpass", ""] {
+            submitted.password = password.into();
+            assert_eq!(resolve_mqtt_password(&submitted, &table).unwrap(), password);
+        }
+        assert_eq!(mqtt_broker_display("mqtt://u:realsecret@h"), "");
+        let mut imported: toml::Table = toml::from_str(
+            "[mqtt]\nbroker = \"mqtt://other\"\nusername = \"u\"\npassword = \"<redacted>\"",
+        ).unwrap();
+        assert!(resolve_imported_mqtt_config(&mut imported, &table).is_err());
+        imported["mqtt"]["broker"] = toml::Value::String("mqtt://h".to_owned());
+        resolve_imported_mqtt_config(&mut imported, &table).unwrap();
+        assert_eq!(imported["mqtt"]["password"].as_str(), Some("realsecret"));
     }
 
     // TEL-3 (2026-06-20): worst_chip_hw_err_rate is a RESERVED / always-null
@@ -3685,15 +4325,19 @@ end_hour = 5
             "[mqtt]\nenabled = true\nbroker = \"mqtt://h:1883\"\ndiscovery = true\n",
         )
         .expect("valid toml");
-        let v = mqtt_status_payload(&enabled);
+        let v = mqtt_status_payload(&enabled, None);
         assert_eq!(v["enabled"], serde_json::json!(true));
-        assert_eq!(v["command_subscriber_enabled"], serde_json::json!(true));
-        assert_eq!(v["integration_up"], serde_json::json!(true));
-        // Truth contract: NEVER advertise a connection we don't track.
+        assert_eq!(v["command_subscriber_enabled"], serde_json::json!(false));
+        assert_eq!(v["integration_up"], serde_json::json!(false));
+        assert_eq!(v["phase"], serde_json::json!("configured"));
+        assert_eq!(v["connected"], serde_json::Value::Null);
         assert_eq!(v["live_connection_tracked"], serde_json::json!(false));
-
-        // Not configured -> disabled, integration_up null (omitted gauge).
-        let v2 = mqtt_status_payload(&toml::Table::new());
+        let runtime = crate::mqtt::MqttRuntimeStatus { phase: "connected", last_broker_ack_ms: Some(123), ..Default::default() };
+        let live = mqtt_status_payload(&enabled, Some(runtime));
+        assert_eq!(live["connected"], true);
+        assert_eq!(live["integration_up"], true);
+        assert_eq!(live["last_broker_ack_ms"], 123);
+        let v2 = mqtt_status_payload(&toml::Table::new(), None);
         assert_eq!(v2["enabled"], serde_json::json!(false));
         assert_eq!(v2["integration_up"], serde_json::Value::Null);
         assert_eq!(v2["live_connection_tracked"], serde_json::json!(false));
@@ -4251,6 +4895,174 @@ end_hour = 5
         );
     }
 
+    // -----------------------------------------------------------------
+    // W9-D3 — telemetry consent-section admission (strict, fail-closed).
+    // These exercise the PURE config law (merge + validate); the engine
+    // half of the round-trip (admitted table -> consent state) lives in
+    // telemetry_receipts.rs under its TEST_LOCK/reset_engine discipline —
+    // deliberately NOT touched here (the engine is process-global).
+    // -----------------------------------------------------------------
+
+    /// The EXACT payload the dashboard consent pane POSTs
+    /// (TelemetryConsentTab.tsx applyDraft): admitted, and the persisted
+    /// table is byte-shape-identical (no merge side effects).
+    #[test]
+    fn telemetry_admission_accepts_the_pane_exact_payload() {
+        let pane_payload = serde_json::json!({
+            "telemetry": {
+                "qualification": {
+                    "enabled": true,
+                    "classes": ["boot_witness", "fault"],
+                    "health_tier": 2,
+                    "transmit": {"enabled": true},
+                }
+            }
+        });
+        let merged = merge_config_update_table(toml::Table::new(), &pane_payload)
+            .expect("the pane's exact payload must be admitted");
+        // The persisted telemetry section is EXACTLY what was sent.
+        let merged_json =
+            serde_json::to_value(merged.get("telemetry").cloned().unwrap()).unwrap();
+        assert_eq!(merged_json, pane_payload["telemetry"]);
+    }
+
+    /// Consent sections REPLACE, never deep-merge: an unchecked step-2
+    /// write (transmit omitted, parser default OFF) must not keep a stale
+    /// `transmit.enabled = true` — config-admitted == engine consent, no
+    /// divergence (W9-D3 design law).
+    #[test]
+    fn telemetry_admission_replaces_the_section_no_stale_transmit() {
+        // Prior consented state persisted on disk.
+        let base: toml::Table = toml::from_str(
+            "[telemetry.qualification]\nenabled = true\nclasses = [\"boot_witness\"]\n\
+             health_tier = 1\n[telemetry.qualification.transmit]\nenabled = true\n",
+        )
+        .unwrap();
+        // The pane's disable-all POST: transmit ABSENT (absent = OFF).
+        let disable_all = serde_json::json!({
+            "telemetry": {
+                "qualification": {
+                    "enabled": false,
+                    "classes": [],
+                    "health_tier": 0,
+                }
+            }
+        });
+        let merged = merge_config_update_table(base, &disable_all)
+            .expect("disable-all must be admitted");
+        let qualification = merged
+            .get("telemetry")
+            .and_then(|t| t.get("qualification"))
+            .unwrap();
+        assert!(qualification.get("transmit").is_none(),
+            "a consent-section write REPLACES the section — stale transmit must not survive");
+        // And a step-2-off write while collecting stays admitted + transmit gone.
+        let step2_off = serde_json::json!({
+            "telemetry": {
+                "qualification": {
+                    "enabled": true,
+                    "classes": ["boot_witness"],
+                    "health_tier": 1,
+                }
+            }
+        });
+        let merged = merge_config_update_table(merged, &step2_off).expect("admitted");
+        assert!(
+            merged
+                .get("telemetry")
+                .and_then(|t| t.get("qualification"))
+                .and_then(|q| q.get("transmit"))
+                .is_none()
+        );
+    }
+
+    /// Strict-parse refusals — every one of these must REFUSE the write
+    /// (fail-closed) with a reason, mirroring the engine's parser law
+    /// exactly (unknown class incl. the reserved tuning_convergence,
+    /// unknown key, out-of-range tier, malformed transmit, half statement,
+    /// unknown sub-section, scalar section).
+    #[test]
+    fn telemetry_admission_strict_refuses_every_malformed_shape() {
+        let refuse = |body: serde_json::Value, why: &str| {
+            let err = merge_config_update_table(toml::Table::new(), &body)
+                .expect_err(why);
+            assert!(
+                err.to_ascii_lowercase().contains("telemetry"),
+                "{why}: refusal must name telemetry, got: {err}"
+            );
+        };
+        // Unknown class.
+        refuse(serde_json::json!({"telemetry": {"qualification": {
+            "enabled": true, "classes": ["bogus_class"]}}}),
+            "unknown class refused");
+        // RESERVED class (tuning_convergence) refused — engine law.
+        refuse(serde_json::json!({"telemetry": {"qualification": {
+            "enabled": true, "classes": ["tuning_convergence"]}}}),
+            "reserved class refused");
+        // Unknown key under qualification.
+        refuse(serde_json::json!({"telemetry": {"qualification": {
+            "enabled": true, "classes": ["boot_witness"], "rogue": 1}}}),
+            "unknown key refused");
+        // Out-of-range tier.
+        refuse(serde_json::json!({"telemetry": {"qualification": {
+            "enabled": true, "classes": ["boot_witness"], "health_tier": 9}}}),
+            "out-of-range tier refused");
+        // Malformed transmit: non-bool enabled.
+        refuse(serde_json::json!({"telemetry": {"qualification": {
+            "enabled": true, "classes": ["boot_witness"],
+            "transmit": {"enabled": "yes"}}}}),
+            "malformed transmit refused");
+        // Unknown transmit sub-key.
+        refuse(serde_json::json!({"telemetry": {"qualification": {
+            "enabled": true, "classes": ["boot_witness"],
+            "transmit": {"enabled": true, "url": "x"}}}}),
+            "unknown transmit key refused");
+        // enabled=true with zero classes (the parser's refusal shape).
+        refuse(serde_json::json!({"telemetry": {"qualification": {
+            "enabled": true, "classes": []}}}),
+            "enabled with zero classes refused");
+        // [telemetry] present without [telemetry.qualification].
+        refuse(serde_json::json!({"telemetry": {}}),
+            "half statement refused");
+        // Unknown sub-section under [telemetry].
+        refuse(serde_json::json!({"telemetry": {
+            "qualification": {"enabled": false},
+            "sampler": {"interval_s": 1}}}),
+            "unknown telemetry sub-section refused");
+        // Scalar telemetry.
+        refuse(serde_json::json!({"telemetry": 5}), "scalar telemetry refused");
+        // Back-compat default: a config with NO telemetry section admits fine.
+        let plain: toml::Table =
+            toml::from_str("[mode]\nactive = \"home\"\n").unwrap();
+        assert!(validate_imported_config_table(&plain).is_ok());
+    }
+
+    /// Back-compat honesty: the allowed-key law still refuses non-admitted
+    /// top-level keys with the exact message shape the pane renders
+    /// verbatim (older images without `telemetry` in the list answer the
+    /// same shape — a refusal stays a legitimate answer there).
+    #[test]
+    fn telemetry_admission_keeps_the_allowed_key_refusal_surface() {
+        let err = merge_config_update_table(
+            toml::Table::new(),
+            &serde_json::json!({"rogue": {"anything": 1}}),
+        )
+        .expect_err("non-admitted key must be refused");
+        assert!(
+            err.starts_with("Disallowed config keys: rogue. Allowed: "),
+            "the pane-rendered refusal shape must be preserved, got: {err}"
+        );
+        assert!(err.contains("telemetry"), "telemetry is now among the allowed keys");
+        // And the import-side section gate admits telemetry in an exported
+        // backup while still refusing an unknown section.
+        assert!(!disallowed_import_sections(&toml::from_str(
+            "[telemetry.qualification]\nenabled = false\n").unwrap()
+        ).contains(&"telemetry".to_string()));
+        assert!(disallowed_import_sections(&toml::from_str(
+            "[no_such_section]\nx = 1\n").unwrap()
+        ).contains(&"no_such_section".to_string()));
+    }
+
     #[test]
     fn shared_config_rejects_out_of_range_frequency() {
         let patch: SharedConfigPatch = serde_json::from_value(serde_json::json!({
@@ -4559,9 +5371,10 @@ end_hour = 5
                 }
                 Some(_) => false,
             };
+            let expected_schedule_valid = saved_tou_schedule(&expected).is_ok();
             let result = merge_config_update_table(current_table.clone(), &update_json);
-            if !expected_api_valid {
-                prop_assert!(result.is_err(), "malformed API controls must refuse persistence");
+            if !expected_api_valid || !expected_schedule_valid {
+                prop_assert!(result.is_err(), "malformed API or schedule controls must refuse persistence");
                 return Ok(());
             }
             let merged = result.expect("validation-safe config update should merge");
@@ -4879,6 +5692,48 @@ end_hour = 5
 
     #[tokio::test]
     async fn donation_config_route_rejects_bad_percent() {
+        // Isolation (wave-11 test-debt): the donation route reads config
+        // through load_config_table_for_write(); without CONFIG_TEST_PATHS
+        // pinned for this process it falls back to the PRODUCTION
+        // /data/dcentrald.toml. A root-context host (or leftover root-run
+        // debris — root  mandates removing /data after root daemon
+        // test runs precisely because of this) then serves a root-owned
+        // 0600 file and an unprivileged test process fails with EACCES;
+        // observed flaky in full-suite runs on 2026-10-13. Re-exec in a
+        // child process with fresh pinned paths — the established pattern
+        // from rest::initial_idle_api_tests (its OnceLock is process-wide,
+        // so a same-process fix would race every other config test).
+        const NAME: &str = "rest::late::tests::donation_config_route_rejects_bad_percent";
+        if std::env::var("DCENT_DONATION_ROUTE_TEST_CHILD").as_deref() != Ok("1") {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("DCENT_DONATION_ROUTE_TEST_CHILD", "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let isolation = std::env::temp_dir()
+            .join(format!("dcent-donation-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&isolation).unwrap();
+        CONFIG_TEST_PATHS
+            .set((
+                Box::leak(
+                    isolation
+                        .join("persisted.toml")
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_boxed_str(),
+                ),
+                Box::leak(
+                    isolation
+                        .join("baked.toml")
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_boxed_str(),
+                ),
+            ))
+            .ok();
         let state = crate::build_minimal_app_state(crate::MinimalAppStateInputs {
             api_config: crate::ApiConfig::default(),
             pool_url: "stratum+tcp://pool.example.com:3333".to_string(),
@@ -4887,8 +5742,8 @@ end_hour = 5
             firmware_version: "test".to_string(),
             fan_pwm: 30,
             network_block: crate::NetworkBlockConfig::default(),
-            profile_path: std::env::temp_dir()
-                .join(format!("dcentrald-donation-route-{}", std::process::id()))
+            profile_path: isolation
+                .join("profile")
                 .to_string_lossy()
                 .into_owned(),
             control_board_label: "am1-s9".to_string(),
@@ -5155,6 +6010,207 @@ end_hour = 5
         assert_eq!(body["runtime"], body["runtime_command"]);
     }
 
+    /// ADV-S17-02 (2026-11-05 round-5 armada red-team, HIGH) — the
+    /// scaling-reset scope guard. Behavioral half: the persisted-mode
+    /// parser round-trips the exact TOML shape `persist_autotuner_mode`
+    /// writes, and the refusal classifier names exactly the three
+    /// operator-authored modes (the ones whose reset would silently
+    /// REPLACE a saved operating point instead of moving a scaling
+    /// number). ADV-S18-07 (LOW): a PRESENT-but-unparseable persisted
+    /// mode is its own fail-closed arm — only the genuinely absent key
+    /// reads as "nothing to protect".
+    #[test]
+    fn scaling_reset_scope_guard_parses_and_classifies_the_persisted_mode() {
+        use dcentrald_autotuner::config::TunerMode;
+
+        let refused = [
+            TunerMode::Manual {
+                freq_mhz: 650,
+                voltage_mv: 1250,
+            },
+            TunerMode::Heater { btu_h: 5000 },
+            TunerMode::PowerTarget { watts: 1500 },
+        ];
+        for mode in &refused {
+            let value = toml::Value::try_from(mode).expect("serialize persisted shape");
+            let mut autotuner = toml::Table::new();
+            autotuner.insert("tuner_mode".to_string(), value);
+            let mut table = toml::Table::new();
+            table.insert("autotuner".to_string(), toml::Value::Table(autotuner));
+            let parsed = match persisted_tuner_mode_from_table(&table) {
+                PersistedTunerMode::Mode(parsed) => parsed,
+                other => panic!("an operator-authored point must parse back: {other:?}"),
+            };
+            assert_eq!(&parsed, mode);
+            assert!(
+                scaling_reset_scope_refusal(&parsed).is_some(),
+                "{parsed:?} is an operator-authored operating point — the \
+                 scaling-reset guard must refuse over it"
+            );
+        }
+
+        // The hashrate/parameterless modes the reset IS scoped to.
+        for allowed in [
+            TunerMode::Performance,
+            TunerMode::Efficiency,
+            TunerMode::HashrateTarget { ths: 120.0 },
+        ] {
+            assert!(
+                scaling_reset_scope_refusal(&allowed).is_none(),
+                "{allowed:?} carries no operator number to destroy — reset proceeds"
+            );
+        }
+
+        // Absent key/section is NOT an operator point: nothing to protect
+        // (the daemon default Performance carries no numbers).
+        assert!(matches!(
+            persisted_tuner_mode_from_table(&toml::Table::new()),
+            PersistedTunerMode::Absent
+        ));
+        let mut section_without_key = toml::Table::new();
+        section_without_key.insert(
+            "autotuner".to_string(),
+            toml::Value::Table(toml::Table::new()),
+        );
+        assert!(matches!(
+            persisted_tuner_mode_from_table(&section_without_key),
+            PersistedTunerMode::Absent
+        ));
+
+        // ADV-S18-07: PRESENT-but-unparseable must REFUSE (fail-closed),
+        // not collapse into "nothing to protect" and let the reset
+        // key-replace it. A corrupted section shape, a non-table value and
+        // a newer-daemon unknown variant are all unparseable.
+        let mut malformed = toml::Table::new();
+        malformed.insert(
+            "autotuner".to_string(),
+            toml::Value::String("not-a-table".to_string()),
+        );
+        assert!(matches!(
+            persisted_tuner_mode_from_table(&malformed),
+            PersistedTunerMode::Unparseable(_)
+        ));
+        let mut future_mode = toml::Table::new();
+        future_mode.insert(
+            "mode".to_string(),
+            toml::Value::String("some_future_mode".to_string()),
+        );
+        for unparseable_value in [
+            toml::Value::String("performance".to_string()),
+            toml::Value::Table(future_mode),
+        ] {
+            let mut autotuner = toml::Table::new();
+            autotuner.insert("tuner_mode".to_string(), unparseable_value);
+            let mut table = toml::Table::new();
+            table.insert("autotuner".to_string(), toml::Value::Table(autotuner));
+            assert!(
+                matches!(
+                    persisted_tuner_mode_from_table(&table),
+                    PersistedTunerMode::Unparseable(_)
+                ),
+                "a present-but-unparseable tuner_mode must fail closed (ADV-S18-07)"
+            );
+        }
+    }
+
+    /// ADV-S17-02 — source-contract half: inside the scaling-reset handler
+    /// the guard fires BEFORE the persist and answers 409 with the
+    /// `scaling_reset_scope_refused` discriminator; the explicit
+    /// set-default sibling deliberately keeps its unguarded shape (an
+    /// operator calling it is explicitly SETTING the mode, not resetting
+    /// "a number" — the red-team lane verdict treats that as correct).
+    /// ADV-S18-04: the guard read and the persist sit inside ONE
+    /// `config_write_lock()` critical section (ADV-S17-10's prescription —
+    /// the two-cycle check-then-act window is closed), and ADV-S18-07: the
+    /// unparseable persisted shape refuses with the same discriminator.
+    #[test]
+    fn scaling_reset_handler_guards_before_the_persist_with_a_409() {
+        let source = include_str!("late.rs");
+        // Self-match law (wave-11 shape): needles are runtime-concatenated
+        // so the literal never appears in this file — the tests module sits
+        // BEFORE the handlers, so a plain literal would find this test.
+        let scaling_reset_marker =
+            ["pub(super) async fn post_autotuner_scal", "ing_reset("].concat();
+        let set_default_marker =
+            ["pub(super) async fn post_autotuner_set_default_", "hashrate_target("].concat();
+        let next_fn_marker = ["pub(super) async f", "n "].concat();
+
+        let handler_start = source
+            .find(&scaling_reset_marker)
+            .expect("scaling-reset handler");
+        let handler_end = source[handler_start + 1..]
+            .find(&next_fn_marker)
+            .map(|offset| handler_start + 1 + offset)
+            .unwrap_or(source.len());
+        let handler = &source[handler_start..handler_end];
+
+        let guard_pos = handler
+            .find("scaling_reset_scope_refusal(&persisted)")
+            .expect("the scope guard call");
+        let persist_pos = handler
+            .find("persist_autotuner_mode_under_lock(&mode)")
+            .expect("the under-lock persist call");
+        assert!(
+            guard_pos < persist_pos,
+            "the ADV-S17-02 scope guard must refuse BEFORE the mode-replacing persist"
+        );
+        assert!(
+            handler.contains("StatusCode::CONFLICT"),
+            "the refusal is 409-class (state conflict), not a 500"
+        );
+        assert!(
+            handler.contains("\"error\": \"scaling_reset_scope_refused\""),
+            "the refusal body must carry the scaling_reset_scope_refused discriminator"
+        );
+        assert!(
+            handler.contains("read_persisted_tuner_mode()"),
+            "the guard must consult the PERSISTED mode (the saved operating point), \
+             not the live tuner state"
+        );
+        assert!(
+            handler.contains("unknown persisted tuner_mode shape"),
+            "the ADV-S18-07 unparseable refusal must name its cause"
+        );
+
+        // ADV-S18-04: guard read + persist are ONE config-write critical
+        // section — the lock is acquired BEFORE the guard read, and the
+        // persist goes through the under-lock body (calling the locking
+        // wrapper inside the section would self-deadlock: the mutex is
+        // non-reentrant).
+        let lock_pos = handler
+            .find("let _cfg_write_guard = crate::atomic_io::config_write_lock();")
+            .expect("the config-write lock acquisition");
+        let read_pos = handler
+            .find("read_persisted_tuner_mode()")
+            .expect("the guarded persisted-mode read");
+        assert!(
+            lock_pos < read_pos,
+            "the lock must be held ACROSS the guard read (ADV-S18-04: a concurrent \
+             PUT /api/autotuner/active or MQTT set_target_watts persist can no \
+             longer land an operating point in the window and be key-replaced)"
+        );
+        assert!(
+            !handler.contains("persist_autotuner_mode(&mode)"),
+            "the handler must NOT call the locking persist wrapper inside its own \
+             critical section (non-reentrant mutex — self-deadlock)"
+        );
+
+        // The sibling set-default route stays an explicit mode-set route:
+        // no scope guard there (deliberate, documented asymmetry).
+        let sibling_start = source
+            .find(&set_default_marker)
+            .expect("set-default sibling handler");
+        let sibling_end = source[sibling_start + 1..]
+            .find(&next_fn_marker)
+            .map(|offset| sibling_start + 1 + offset)
+            .unwrap_or(source.len());
+        let sibling = &source[sibling_start..sibling_end];
+        assert!(
+            !sibling.contains("scaling_reset_scope_refusal"),
+            "the explicit set-default sibling must keep its unguarded shape"
+        );
+    }
+
     #[test]
     fn build_api_compatibility_manifest_response_reports_declared_no_probe_contract() {
         let body = build_api_compatibility_manifest_response();
@@ -5380,6 +6436,50 @@ end_hour = 5
     }
 
     #[test]
+    fn readiness_payload_contains_only_release_evidence() {
+        use serde_json::Value;
+        use std::net::{IpAddr, SocketAddr};
+
+        fn check_text(text: &str) {
+            let lower = text.to_ascii_lowercase();
+            for forbidden in ["braiins", "bosminer", "vnish", "luxos", "luxminer", "bitmain",
+                              "supremacy", "ralph", ".139", "_139", "s19jpro"] {
+                assert!(!lower.contains(forbidden), "{forbidden} in {text}");
+            }
+            for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || ".:[]".contains(c))) {
+                let address = token.trim_end_matches('.').trim_matches(['[', ']']);
+                assert!(address.parse::<IpAddr>().is_err() && token.parse::<SocketAddr>().is_err(),
+                        "network address in {text}");
+            }
+        }
+
+        fn visit(value: &Value) {
+            match value {
+                Value::String(s) => check_text(s),
+                Value::Array(items) => items.iter().for_each(visit),
+                Value::Object(fields) => {
+                    for (key, value) in fields {
+                        check_text(key);
+                        visit(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let body = build_competitive_readiness_response(123_000);
+        visit(&body);
+        let matrix = &body["firmware_matrix"];
+        let rows = matrix["rows"].as_array().expect("matrix rows");
+        assert_eq!(matrix["row_count"].as_u64(), Some(rows.len() as u64));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["flavor"], "dcent_os");
+        let features = body["features"].as_array().expect("feature rows");
+        assert_eq!(body["feature_count"].as_u64(), Some(features.len() as u64));
+        assert!(!features.is_empty());
+    }
+
+    #[test]
     fn build_competitive_readiness_response_reports_read_only_gate_contract() {
         let body = build_competitive_readiness_response(123_000);
 
@@ -5449,7 +6549,7 @@ end_hour = 5
         let features = body["features"].as_array().expect("features array");
         assert!(features.len() >= 8);
         assert!(features.iter().any(|feature| {
-            feature["id"].as_str() == Some("s19jpro_139_native_mining")
+            feature["id"].as_str() == Some("s19jpro_native_uart_evidence")
                 && feature["status"].as_str() == Some("blocked")
         }));
         assert!(features.iter().any(|feature| {
@@ -6839,6 +7939,56 @@ end_hour = 5
     }
 
     #[test]
+    fn onboarding_commit_stays_pending_after_config_or_final_state_write_failure() {
+        let dir = std::env::temp_dir().join(format!("dcent-onboarding-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("setup.json");
+        let inhibitor = dir.join("commissioning.pending");
+        std::fs::write(&old, r#"{"completed":true,"completed_at":"drop1"}"#).unwrap();
+        let completion = || read_legacy_setup_completed_at(old.to_str().unwrap(), commissioning_inhibited_at(&inhibitor));
+        assert_eq!(completion().as_deref(), Some("drop1"));
+        std::fs::write(&inhibitor, b"pending\n").unwrap();
+        assert!(completion().is_none());
+        std::fs::remove_file(&inhibitor).unwrap();
+        std::fs::write(&old, r#"{"completed":false,"completed_at":"drop1"}"#).unwrap();
+        assert!(completion().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        for config_fails in [true, false] {
+            let mut saved = None;
+            let inhibited = std::cell::Cell::new(false);
+            let result = commit_onboarding_setup(
+                onboarding_state_modulo_password(),
+                true,
+                |state| {
+                    saved = Some(state.clone());
+                    if state.steps.complete {
+                        return Err("final state appeared before directory sync failed".into());
+                    }
+                    Ok(())
+                },
+                |enabled| {
+                    assert!(enabled);
+                    if config_fails { Err("config write failed".into()) } else { Ok(()) }
+                },
+                |pending| { inhibited.set(pending); Ok(()) },
+            );
+            assert!(result.is_err());
+            let saved = saved.unwrap();
+            assert!(inhibited.get());
+            assert_eq!(saved.steps.commissioning_pending, config_fails);
+            assert_eq!(saved.steps.complete, !config_fails);
+            let retry = commit_onboarding_setup(saved, true, |_| Ok(()), |_| Ok(()), |pending| {
+                inhibited.set(pending);
+                Ok(())
+            }).unwrap();
+            assert!(!inhibited.get());
+            assert!(retry.steps.complete && !retry.steps.commissioning_pending);
+            assert!(retry.completed_at.is_some());
+        }
+    }
+
+    #[test]
     fn password_opt_out_cleared_when_password_set() {
         // Reconciliation: a real password supersedes the opt-out.
         let mut auth = OnboardingAuthState {
@@ -7121,32 +8271,27 @@ pub(super) async fn get_mqtt_config(State(state): State<Arc<AppState>>) -> impl 
     Json(mqtt_config_response(read_mqtt_config(&table)))
 }
 
-/// Build the observable MQTT/HA integration posture from a config table (P2-10).
-///
-/// Reports the CONFIGURED state (enabled / broker / discovery / command
-/// subscriber) plus the config-derived `integration_up` (the same value the
-/// Prometheus `dcentrald_integration_up{kind="mqtt"}` sample reflects). It does
-/// NOT claim a live "connected" state: the daemon does not track an in-process
-/// broker socket, so `live_connection_tracked` is always `false` and a real
-/// connected/last-publish proof requires a broker (operator-gated). Pure over
-/// its input so it is host-testable without disk/AppState.
-pub(super) fn mqtt_status_payload(table: &toml::Table) -> serde_json::Value {
+/// Report configured settings alongside the current publisher connection.
+pub(super) fn mqtt_status_payload(table: &toml::Table, runtime: Option<crate::mqtt::MqttRuntimeStatus>) -> serde_json::Value {
     let cfg = read_mqtt_config(table);
-    let (mqtt_up, _webhook_up) = integration_up_from_config_table(table);
+    let connected = runtime.as_ref().map(|status| status.phase == "connected");
+    let mqtt_up = table.get("mqtt").map(|_| connected.unwrap_or(false));
+    let phase = runtime.as_ref().map_or(if cfg.enabled { "configured" } else { "disabled" }, |status| status.phase);
     serde_json::json!({
         "enabled": cfg.enabled,
-        "broker": cfg.broker,
+        "broker": mqtt_broker_display(&cfg.broker),
         "topic_prefix": cfg.topic_prefix,
         "discovery": cfg.discovery,
-        // The HA command subscriber (P2-7) is active whenever the publisher is
-        // enabled; every command it applies is re-clamped to the safety caps.
-        "command_subscriber_enabled": cfg.enabled,
-        // Config-derived: Some(true) when [mqtt].enabled, else null when the
-        // integration is not configured (matches the Prometheus gauge).
+        "active_broker": runtime.as_ref().and_then(|status| status.active_broker.as_deref()),
+        "active_topic_prefix": runtime.as_ref().and_then(|status| status.active_prefix.as_deref()),
+        "phase": phase,
+        "error": runtime.as_ref().and_then(|status| status.error.as_deref()),
+        "connected": connected,
+        "commands_enabled": false,
+        "command_subscriber_enabled": false,
+        "last_broker_ack_ms": runtime.as_ref().and_then(|status| status.last_broker_ack_ms),
         "integration_up": mqtt_up,
-        // Honest: this is configuration state, NOT a live connection proof.
-        "live_connection_tracked": false,
-        "note": "Configured posture only - live broker connection (connected / last-publish) is not tracked in-process; verify with mosquitto (operator-gated).",
+        "live_connection_tracked": runtime.is_some(),
     })
 }
 
@@ -7155,7 +8300,7 @@ pub(super) fn mqtt_status_payload(table: &toml::Table) -> serde_json::Value {
 pub(super) async fn get_mqtt_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // P3-2: post-write-fresh in-memory config cache (no per-request disk read).
     let table = state.config_cache.snapshot();
-    Json(mqtt_status_payload(&table))
+    Json(mqtt_status_payload(&table, crate::mqtt::mqtt_runtime_status()))
 }
 
 /// POST /api/config/mqtt -- Persist MQTT / Home Assistant config.
@@ -7197,15 +8342,17 @@ pub(super) async fn post_mqtt_config(
                     body.enabled, body.discovery
                 ),
             );
+            let mut config = mqtt_config_response(body);
+            config.restart_required = true;
             Json(serde_json::json!({
                 "status": "ok",
                 "message": mqtt_runtime_message(),
-                "config": mqtt_config_response(body),
+                "config": config,
             }))
             .into_response()
         }
-        Err(message) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err((status, message)) => (
+            status,
             Json(serde_json::json!({
                 "status": "error",
                 "message": message,
@@ -7221,13 +8368,18 @@ pub(super) async fn post_mqtt_test(Json(mut body): Json<MqttConfigPayload>) -> i
     body.topic_prefix = body.topic_prefix.trim().trim_matches('/').to_string();
     body.username = body.username.trim().to_string();
 
-    // MQTT-1: a dashboard "Test connection" round-trip re-POSTs the masked
-    // password placeholder when the operator didn't change it. Resolve it back
-    // to the stored secret so the connection test uses the real credential,
-    // not the literal "<redacted>" mask.
     if body.password == SECRET_REDACTION_PLACEHOLDER {
         let stored = load_config_table_for_write().unwrap_or_default();
-        body.password = resolve_mqtt_test_password(&body.password, &stored);
+        match resolve_mqtt_password(&body, &stored) {
+            Ok(password) => body.password = password,
+            Err(message) => {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                    "ok": false,
+                    "connected": false,
+                    "message": message,
+                }))).into_response();
+            }
+        }
     }
 
     if body.broker.is_empty() {
@@ -7272,10 +8424,10 @@ pub(super) async fn post_mqtt_test(Json(mut body): Json<MqttConfigPayload>) -> i
             "connected": true,
             "client_id": client_id,
             "broker": body.broker,
-            "state_topic": format!("{}/state", body.topic_prefix),
-            "availability_topic": format!("{}/availability", body.topic_prefix),
-            "restart_required": true,
-            "message": "MQTT broker connection succeeded. Saved settings will be used by the daemon after restart.",
+            "state_topic": (!body.topic_prefix.is_empty()).then(|| format!("{}/state", body.topic_prefix)),
+            "availability_topic": (!body.topic_prefix.is_empty()).then(|| format!("{}/availability", body.topic_prefix)),
+            "restart_required": false,
+            "message": "MQTT broker connection succeeded. Save settings to apply them to the publisher.",
         }))
         .into_response(),
         Err(error) => (
@@ -7284,7 +8436,7 @@ pub(super) async fn post_mqtt_test(Json(mut body): Json<MqttConfigPayload>) -> i
                 "ok": false,
                 "connected": false,
                 "broker": body.broker,
-                "restart_required": true,
+                "restart_required": false,
                 "message": format!("MQTT connection test failed: {}", error),
             })),
         )
@@ -7660,17 +8812,9 @@ pub(super) fn dashboard_health_payload(pid: u32, uptime_s: u64) -> serde_json::V
     })
 }
 
-/// Map an `OperatingMode` to its user-facing display label.
-/// DCENT_OS rule: "Space Heater / Mining / Hacker" —
-/// NEVER "Advanced" or other generic names. Backend enum values stay unchanged
-/// for API / config compatibility; any surface that renders a mode name to a
-/// human must go through this helper.
+/// Dashboard title for the separate human-readable system-info field.
 pub(super) fn mode_display_label(mode: &crate::OperatingMode) -> &'static str {
-    match mode {
-        crate::OperatingMode::Home => "Space Heater",
-        crate::OperatingMode::Standard => "Mining",
-        crate::OperatingMode::Hacker => "Hacker",
-    }
+    mode.display_title()
 }
 
 /// GET /api/system/health -- Proxy-aware health truth layer.
@@ -8512,9 +9656,8 @@ pub(super) async fn get_system_info(State(state): State<Arc<AppState>>) -> impl 
     let power_projection = project_power_telemetry(&live_power, &miner, &hw);
     let measured_wall_watts = measured_wall_watts_for_unprovenanced_surface(&power_projection);
     let profile = chip_type_to_chip_id(&hw.chip_type).and_then(MinerProfile::for_chip);
-    let device_model = profile.map(|p| p.name).unwrap_or("Antminer");
-    // Prefer MinerProfile::name (e.g. "Antminer S19j Pro") over chip-typed
-    // "Antminer (BM1362)" so pyasic/hass-miner classify the hardware model.
+    // Prefer a consistent exact image declaration for presentation, retaining
+    // its existing evidence/confidence; otherwise use the shared chip fallback.
     let model_label = fleet_model_label(&hw);
     let dcent_swarm = dcent_swarm_info(
         &state,
@@ -8605,7 +9748,7 @@ pub(super) async fn get_system_info(State(state): State<Arc<AppState>>) -> impl 
         "coreVoltage": primary_voltage,
         "coreVoltageActual": primary_voltage,
         "ASICModel": &hw.chip_type,
-        "deviceModel": device_model,
+        "deviceModel": model_label,
         "swarmColor": "gray",
         "boardVersion": &board,
         "poolDifficulty": miner.pool.difficulty,
@@ -8728,7 +9871,7 @@ pub(super) async fn get_system_asic(State(state): State<Arc<AppState>>) -> impl 
 
     Json(serde_json::json!({
         "ASICModel": hw.chip_type,
-        "deviceModel": profile.map(|p| p.name).unwrap_or("Antminer"),
+        "deviceModel": fleet_model_label(&hw),
         "swarmColor": "gray",
         "asicCount": total_chips,
         "hashDomains": match hw.chip_type.as_str() {
@@ -10625,6 +11768,8 @@ pub(super) fn build_silicon_table_response() -> serde_json::Value {
                 "efficiency_jth": p.watts_per_ths(),
                 "heat_btu_per_hour": p.heat_btu_per_hour(),
                 "source": format!("{:?}", p.source),
+                "evidence_class": p.evidence_class(),
+                "is_measured": p.evidence_class().is_dcentos_measured(),
             })
         })
         .collect();
@@ -10966,6 +12111,8 @@ async fn trigger_system_reboot_with(program: &str) -> Result<(), RebootRequestEr
 
 /// POST /api/action/sleep -- Enter curtailment sleep mode.
 pub(crate) async fn post_action_sleep(State(state): State<Arc<AppState>>) -> Response {
+    use dcentrald_thermal::curtailment::CurtailmentOwner;
+
     if let Err(response) = require_antminer_runtime_capability(
         &state,
         RuntimeCapability::PowerControl,
@@ -10995,47 +12142,36 @@ pub(crate) async fn post_action_sleep(State(state): State<Arc<AppState>>) -> Res
     }
 
     let mut curtailment = state.curtailment.lock().await;
-    let response = match curtailment.state() {
-        dcentrald_thermal::curtailment::CurtailmentState::Active => {
-            let _ = curtailment.enter_sleep();
-            // W21 audit-coverage: record the operator-initiated curtailment sleep.
-            push_rest_audit_free(&state, "curtailment", "Curtailment sleep requested via API");
-            tracing::info!("Curtailment sleep requested — thermal loop will power down hash boards on the next control tick");
-            (
-                StatusCode::ACCEPTED,
-                serde_json::json!({
-                    "status": "ok",
-                    "message": "Sleep transition started. Hash boards will power down and fans will move to the standby envelope.",
-                    "state": "EnteringSleep",
-                    "supported": true,
-                }),
-            )
-        }
-        dcentrald_thermal::curtailment::CurtailmentState::EnteringSleep
-        | dcentrald_thermal::curtailment::CurtailmentState::Sleeping => (
-            StatusCode::OK,
-            serde_json::json!({
-                "status": "ok",
-                "message": "Miner is already entering sleep or sleeping.",
-                "state": format!("{:?}", curtailment.state()),
-                "supported": true,
-            }),
-        ),
-        dcentrald_thermal::curtailment::CurtailmentState::Waking => (
-            StatusCode::CONFLICT,
-            serde_json::json!({
-                "status": "error",
-                "message": "Wake transition already in progress. Wait for wake to finish before requesting sleep again.",
-                "state": "Waking",
-                "supported": true,
-            }),
-        ),
+    let already_held = curtailment.holds().contains(&CurtailmentOwner::Operator);
+    let started = curtailment.enter_sleep();
+    if !already_held {
+        push_rest_audit_free(&state, "curtailment", "Operator curtailment hold set via API");
+    }
+    let (code, message) = if started {
+        (
+            StatusCode::ACCEPTED,
+            "Sleep transition started. Hash boards will power down and fans will move to the standby envelope.",
+        )
+    } else {
+        (StatusCode::OK, "Operator sleep hold is active.")
     };
-    (response.0, Json(response.1)).into_response()
+    (
+        code,
+        Json(serde_json::json!({
+            "status": "ok",
+            "message": message,
+            "state": format!("{:?}", curtailment.state()),
+            "held_by": curtailment.holds(),
+            "supported": true,
+        })),
+    )
+        .into_response()
 }
 
 /// POST /api/action/wake -- Wake from curtailment sleep mode.
 pub(crate) async fn post_action_wake(State(state): State<Arc<AppState>>) -> Response {
+    use dcentrald_thermal::curtailment::{CurtailmentOwner, CurtailmentState};
+
     if let Err(response) = require_antminer_runtime_capability(
         &state,
         RuntimeCapability::PowerControl,
@@ -11066,42 +12202,115 @@ pub(crate) async fn post_action_wake(State(state): State<Arc<AppState>>) -> Resp
 
     let mut curtailment = state.curtailment.lock().await;
     let response = match curtailment.state() {
-        dcentrald_thermal::curtailment::CurtailmentState::Sleeping => {
-            let _ = curtailment.wake();
-            // W21 audit-coverage: record the operator-initiated curtailment wake.
-            push_rest_audit_free(&state, "curtailment", "Curtailment wake requested via API");
-            tracing::info!("Curtailment wake requested — thermal loop will restore controller outputs on the next control tick");
+        CurtailmentState::Sleeping => {
+            let operator_held = curtailment.holds().contains(&CurtailmentOwner::Operator);
+            let started = curtailment.wake();
+            if operator_held {
+                push_rest_audit_free(&state, "curtailment", "Operator curtailment hold released via API");
+            }
+            if !started {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "status": "error",
+                        "message": "A policy still holds the miner asleep.",
+                        "operator_hold_released": operator_held,
+                        "state": "Sleeping",
+                        "held_by": curtailment.holds(),
+                        "supported": true,
+                    })),
+                )
+                    .into_response();
+            }
             (
                 StatusCode::ACCEPTED,
                 serde_json::json!({
                     "status": "ok",
                     "message": "Wake transition started. Controller outputs will be restored on the next thermal tick.",
                     "state": "Waking",
+                    "held_by": curtailment.holds(),
                     "supported": true,
                 }),
             )
         }
-        dcentrald_thermal::curtailment::CurtailmentState::Waking
-        | dcentrald_thermal::curtailment::CurtailmentState::Active => (
+        CurtailmentState::Waking | CurtailmentState::Active => (
             StatusCode::OK,
             serde_json::json!({
                 "status": "ok",
                 "message": "Miner is already waking or active.",
                 "state": format!("{:?}", curtailment.state()),
+                "held_by": curtailment.holds(),
                 "supported": true,
             }),
         ),
-        dcentrald_thermal::curtailment::CurtailmentState::EnteringSleep => (
+        CurtailmentState::EnteringSleep => (
             StatusCode::CONFLICT,
             serde_json::json!({
                 "status": "error",
                 "message": "Sleep transition still in progress. Wait for sleep to complete before waking.",
                 "state": "EnteringSleep",
+                "held_by": curtailment.holds(),
                 "supported": true,
             }),
         ),
     };
     (response.0, Json(response.1)).into_response()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn curtailment_operator_sleep_and_wake_preserve_off_grid_hold() {
+    use dcentrald_thermal::curtailment::{CurtailmentOwner, CurtailmentState};
+
+    let state = crate::build_minimal_app_state(crate::MinimalAppStateInputs {
+        api_config: crate::ApiConfig::default(),
+        pool_url: String::new(),
+        pool_protocol: "sv1".into(),
+        mode: crate::OperatingMode::Home,
+        firmware_version: "test".into(),
+        fan_pwm: 30,
+        network_block: crate::NetworkBlockConfig::default(),
+        profile_path: String::new(),
+        control_board_label: "test".into(),
+        chip_type_label: "BM1387".into(),
+        external_state_rx: None,
+    });
+    {
+        let mut hw = state.hardware_info.lock().unwrap();
+        hw.identification = crate::HardwareIdentification::from_evidence(
+            vec![
+                crate::HardwareIdentityEvidence::declared_asic_board_target("am1-s9", "BM1387"),
+                crate::HardwareIdentityEvidence::measured_asic_enumeration(
+                    0x1387,
+                    "BM1387",
+                    crate::HardwareCompositionToken::new(1, "test:am1-s9"),
+                ),
+            ],
+            None,
+        );
+        hw.capabilities.sleep_wake_supported = true;
+    }
+    {
+        let mut controller = state.curtailment.lock().await;
+        controller.request_sleep(CurtailmentOwner::OffGrid);
+        controller.sleep_complete();
+    }
+
+    let response = post_action_sleep(State(state.clone())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(state.curtailment.lock().await.holds().contains(&CurtailmentOwner::Operator));
+
+    let response = post_action_wake(State(state.clone())).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["held_by"], serde_json::json!(["off_grid"]));
+    assert_eq!(result["operator_hold_released"], true);
+
+    let mut controller = state.curtailment.lock().await;
+    assert_eq!(controller.state(), CurtailmentState::Sleeping);
+    assert!(controller.release_sleep(CurtailmentOwner::OffGrid));
+    assert_eq!(controller.state(), CurtailmentState::Waking);
 }
 
 // ─── Fan Control Handler ─────────────────────────────────────────────
@@ -11175,8 +12384,8 @@ pub(crate) fn compute_commanded_fan_pwm(
         if let Some(raw) = custom_pwm {
             if raw < safety_min_fan_pwm {
                 return Err(format!(
-                    "Custom PWM {} is below safety minimum {} for {} mode. Switch to Hacker mode to override.",
-                    raw, safety_min_fan_pwm, current_mode
+                    "Custom PWM {} is below safety minimum {} for {} mode. Switch to Advanced mode to override.",
+                    raw, safety_min_fan_pwm, current_mode.display_title()
                 ));
             }
         }
@@ -11783,6 +12992,21 @@ pub(super) async fn get_psu_override(State(state): State<Arc<AppState>>) -> impl
             .as_str()
             .map(|s| s.to_string())
     });
+    // LOKI-L1 (2026-11-05): surface the SECOND config surface — the
+    // functional /etc/dcentos/psu_hardware_variant stamp file the
+    // guard/serial/hybrid predicates read — so TOML-vs-file drift is
+    // observable from the dashboard/API (audit §2.1's two-surfaces finding).
+    let stamp_psu_hardware_variant = std::fs::read_to_string(W55A_PSU_HARDWARE_VARIANT_FILE)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let variant_surfaces_agree = match (
+        stored_psu_hardware_variant.as_deref(),
+        stamp_psu_hardware_variant.as_deref(),
+    ) {
+        (Some(toml), Some(stamp)) => Some(toml.trim().eq_ignore_ascii_case(stamp.trim())),
+        _ => None,
+    };
 
     Json(serde_json::json!({
         "active": hw.psu_override_active,
@@ -11790,6 +13014,9 @@ pub(super) async fn get_psu_override(State(state): State<Arc<AppState>>) -> impl
         "voltage_v": stored_voltage,
         "voltage_range": hw.psu_voltage_range.unwrap_or_default(),
         "psu_hardware_variant": stored_psu_hardware_variant,
+        // LOKI-L1 additive fields (ignored by pre-L1 dashboard clients).
+        "psu_hardware_variant_file": stamp_psu_hardware_variant,
+        "variant_surfaces_agree": variant_surfaces_agree,
         "available_models": [
             { "id": "APW3", "name": "APW3 / APW3++", "voltage_range": "11.60 - 13.00 V" },
             { "id": "APW7", "name": "APW7", "voltage_range": "11.60 - 14.50 V" },
@@ -11798,6 +13025,234 @@ pub(super) async fn get_psu_override(State(state): State<Arc<AppState>>) -> impl
             { "id": "custom", "name": "Custom / Other", "voltage_range": "10.00 - 20.00 V" },
         ],
     }))
+}
+
+/// LOKI-L1 (2026-11-05) — per-surface outcome of one wizard PUT
+/// transaction (audit §5 Wave L1 "wizard-stamp atomicity").
+#[derive(Debug)]
+pub(super) struct PsuOverrideSurfacesOutcome {
+    validation_error: Option<String>,
+    /// The TOML `[power.psu_override]` surface was written.
+    pub config_persisted: bool,
+    /// `Some(ok)` when a stamp-file write was attempted this call.
+    pub stamp_persisted: Option<bool>,
+    /// Variant value in the TOML surface after the transaction (`None` =
+    /// absent — e.g. the disable path removes the whole table).
+    pub toml_variant: Option<String>,
+    /// Variant value in the stamp file after the transaction.
+    pub stamp_variant: Option<String>,
+}
+
+impl PsuOverrideSurfacesOutcome {
+    /// `Some(agrees)` when BOTH surfaces hold a variant — the audit's drift
+    /// detector. `None` when at most one surface is set (e.g. the
+    /// stock-apw12 disable path records the chassis fact only in the stamp
+    /// file; the TOML table is deliberately removed).
+    pub fn variant_surfaces_agree(&self) -> Option<bool> {
+        match (&self.toml_variant, &self.stamp_variant) {
+            (Some(toml), Some(stamp)) => Some(toml.trim().eq_ignore_ascii_case(stamp.trim())),
+            _ => None,
+        }
+    }
+}
+
+/// LOKI-L1 (2026-11-05, audit §5 Wave L1) — persist BOTH psu-override
+/// config surfaces as one transaction.
+///
+/// * Surface 1 (posture, TOML): the `[power.psu_override]` table — the
+///   daemon's override-branch config.
+/// * Surface 2 (chassis fact, stamp file): `/etc/dcentos/psu_hardware_variant`
+///   — the FUNCTIONAL surface read by `wave55a_recipe_guard::enforce`, the
+///   serial D6-4 MCR-OUT2 gate and
+///   `s19j_hybrid_mining::am2_xil_25_fingerprint_matches`. Before LOKI-L1
+///   the wizard wrote only surface 1, so a variant declared in the
+///   dashboard never reached the functional gates (audit §2.1/§5 L1).
+///
+/// Semantics:
+/// - `enabled = true`: the table is seeded from the existing override
+///   (LK-06 — operator-set keys like `no_smbus_peer` survive the rewrite),
+///   then enabled/model/voltage_v are set, the declared variant is
+///   persisted, and — the LOKI-L1 fleet-default promotion — a declared
+///   `bare-apw3` additionally stamps `no_smbus_peer = true`: one wizard
+///   action produces the full software-only posture the config validate()
+///   interlock requires.
+/// - `enabled = false`: clean removal of the TOML table (unchanged legacy
+///   behavior); the stamp file is still written when the caller declares a
+///   variant — the chassis fact outlives posture changes (a `stock-apw12`
+///   declaration must de-match the Loki-specific gates).
+/// - The disable + `loki`/`bare-apw3` combination never reaches this
+///   helper (refused at the route boundary — it would fail the validate()
+///   interlock at next start).
+///
+/// Caller holds `atomic_io::config_write_lock()`; both file writes use
+/// `atomic_write` (temp + rename) inside that lock. Returns per-surface
+/// outcomes so the route can report drift loudly instead of failing
+/// silently.
+pub(super) fn persist_psu_override_config_and_stamp(
+    config_paths: &[&str],
+    stamp_file: &str,
+    enabled: bool,
+    model: &str,
+    voltage_v: f64,
+    variant: Option<&str>,
+) -> PsuOverrideSurfacesOutcome {
+    let mut config_persisted = false;
+    let mut persisted_path: Option<&str> = None;
+    for config_path in config_paths {
+        if !std::path::Path::new(config_path).exists() {
+            continue;
+        }
+        match std::fs::read_to_string(config_path) {
+            Ok(contents) => match contents.parse::<toml::Value>() {
+                Ok(mut doc) => match ensure_toml_value_table_section(&mut doc, "power") {
+                    Ok(power) => {
+                        if enabled {
+                            // LK-06 (round-5 Loki adversarial, 2026-11-05): the
+                            // rebuild-from-scratch below used to silently DROP
+                            // `no_smbus_peer = true` — the EE review's T3 defense
+                            // against phantom-ACK/unconditional-emission on a
+                            // bare-APW3 (Loki) unit — so any dashboard voltage
+                            // tweak re-armed the lenient smart-APW12 probe after
+                            // restart. Seed the table from the existing override
+                            // so operator-set keys survive the rewrite.
+                            let mut ovr = power
+                                .get("psu_override")
+                                .and_then(|v| v.as_table())
+                                .cloned()
+                                .unwrap_or_default();
+                            ovr.insert("enabled".into(), toml::Value::Boolean(true));
+                            ovr.insert("model".into(), toml::Value::String(model.to_string()));
+                            ovr.insert("voltage_v".into(), toml::Value::Float(voltage_v));
+                            //  (2026-05-22) — operator-declared hardware
+                            // variant. LOKI-L1: only persist canonical spellings
+                            // (validated at the route boundary) and promote
+                            // bare-apw3 to the full software-only posture.
+                            if let Some(variant) = variant {
+                                ovr.insert(
+                                    "psu_hardware_variant".into(),
+                                    toml::Value::String(variant.to_string()),
+                                );
+                                if variant == "bare-apw3" {
+                                    ovr.insert(
+                                        "no_smbus_peer".into(),
+                                        toml::Value::Boolean(true),
+                                    );
+                                }
+                            }
+                            if let Err(message) = config_backup::validate_psu_override(&ovr) {
+                                return PsuOverrideSurfacesOutcome {
+                                    validation_error: Some(message), config_persisted: false,
+                                    stamp_persisted: None, toml_variant: None, stamp_variant: None,
+                                };
+                            }
+                            power.insert("psu_override".into(), toml::Value::Table(ovr));
+                        } else {
+                            // Clean removal — don't leave stale override in config
+                            power.remove("psu_override");
+                        }
+
+                        match toml::to_string_pretty(&doc) {
+                            Ok(serialized) => match atomic_write(config_path, &serialized) {
+                                Ok(_) => {
+                                    config_persisted = true;
+                                    persisted_path = Some(config_path);
+                                    tracing::info!(
+                                        path = config_path,
+                                        "PSU override saved to config"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, path = config_path, "Failed to write PSU override config")
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Failed to serialize PSU override config")
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = config_path, "Failed to update PSU override config")
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, path = config_path, "Failed to parse config TOML")
+                }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, path = config_path, "Failed to read config file")
+            }
+        }
+        break;
+    }
+
+    // Surface 2 — the functional stamp file. Written whenever the caller
+    // declares a variant (enable or disable path), with the same content
+    // shape the `a lab unit` launcher writes (`echo loki > file`).
+    let mut stamp_persisted = None;
+    if let Some(variant) = variant {
+        stamp_persisted = Some(false);
+        if let Some(parent) = std::path::Path::new(stamp_file).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match atomic_write(stamp_file, format!("{variant}\n")) {
+            Ok(()) => {
+                tracing::info!(
+                    path = stamp_file,
+                    variant,
+                    "PSU hardware variant stamp file written (LOKI-L1 unified surfaces)"
+                );
+                stamp_persisted = Some(true);
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    path = stamp_file,
+                    variant,
+                    "FAILED to write the psu_hardware_variant stamp file — the functional \
+                     variant gates (Wave-55a guard, D6-4 MCR-OUT2, hybrid Wave-55b) may \
+                     disagree with the TOML declaration"
+                );
+            }
+        }
+    }
+
+    // Read the ACTUAL variant back from the persisted TOML (not the caller's
+    // argument): the LK-06 seeding preserves a previously-stored variant
+    // when the caller's body omits it, and the agreement check must see the
+    // real file state.
+    let toml_variant = persisted_path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|contents| contents.parse::<toml::Value>().ok())
+        .and_then(|doc| {
+            doc.get("power")
+                .and_then(|p| p.get("psu_override"))
+                .and_then(|o| o.get("psu_hardware_variant"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let stamp_variant = std::fs::read_to_string(stamp_file)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let outcome = PsuOverrideSurfacesOutcome {
+        validation_error: None,
+        config_persisted,
+        stamp_persisted,
+        toml_variant,
+        stamp_variant,
+    };
+    if outcome.variant_surfaces_agree() == Some(false) {
+        tracing::error!(
+            toml_variant = ?outcome.toml_variant,
+            stamp_variant = ?outcome.stamp_variant,
+            stamp_file = stamp_file,
+            "LOKI-L1 variant surface DRIFT: the TOML declaration and the functional stamp \
+             file disagree after the wizard transaction"
+        );
+    }
+    outcome
 }
 
 /// POST /api/config/psu-override -- Set PSU override.
@@ -11826,6 +13281,16 @@ pub(super) async fn post_psu_override(
         return response;
     }
 
+    if !body.is_object()
+        || body.get("enabled").is_some_and(|v| !v.is_boolean())
+        || body.get("model").is_some_and(|v| !v.is_string())
+        || body.get("voltage_v").is_some_and(|v| !v.is_number())
+        || body.get("no_smbus_peer").is_some_and(|v| !v.is_boolean())
+    {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "status": "error", "message": "Invalid type in the PSU declaration",
+        }))).into_response();
+    }
     let enabled = body
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -11842,18 +13307,71 @@ pub(super) async fn post_psu_override(
     //  (2026-05-22) — optional operator-declared hardware variant
     // (e.g. "loki" / "bare-apw3" / "stock-apw12"). Missing field => None
     // for backward compatibility with pre- dashboard clients.
-    let psu_hardware_variant = body
-        .get("psu_hardware_variant")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    //
+    // LOKI-L1 (2026-11-05): the variant is now a TYPED chassis fact on the
+    // config side (`dcentrald::config::PsuHardwareVariant`) — the canonical
+    // spellings below mirror `PsuHardwareVariant::CANONICAL_VALUES`. Parse
+    // leniently (trim + lowercase, matching the enum's case-insensitive
+    // deserializer) but reject unknown values outright: writing an unknown
+    // string would produce a config that refuses to load at next start.
+    let psu_hardware_variant = match body.get("psu_hardware_variant") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+        Some(serde_json::Value::String(s)) => Some(s.trim().to_ascii_lowercase()),
+        Some(_) => return Json(serde_json::json!({
+            "status": "error", "message": "psu_hardware_variant must be a string",
+        })).into_response(),
+    };
+    if let Some(variant) = psu_hardware_variant.as_deref() {
+        if variant == "bare-apw3" && body.get("no_smbus_peer").and_then(|v| v.as_bool()) == Some(false) {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                "status": "error", "message": "A bare APW3 cannot have an SMBus peer",
+            }))).into_response();
+        }
+        if !ALLOWED_PSU_HARDWARE_VARIANTS.contains(&variant) {
+            return Json(serde_json::json!({
+                "status": "error",
+                "message": format!(
+                    "Unknown PSU hardware variant '{}'. Allowed: {}. (LOKI-L1: the variant is a \
+                     typed chassis fact — config load refuses unknown values.)",
+                    variant,
+                    ALLOWED_PSU_HARDWARE_VARIANTS.join(", ")
+                ),
+            }))
+            .into_response();
+        }
+    }
+
+    // LOKI-L1 refusal matrix at the API boundary: the config validate()
+    // interlock refuses `psu_hardware_variant in {loki, bare-apw3}` with
+    // `enabled = false` at next daemon start — do not write a config that
+    // cannot boot. (stock-apw12 + disabled is the wizard's scenario (c) and
+    // stays legal: the canonical smart-APW12 handshake path.)
+    if !enabled
+        && matches!(
+            psu_hardware_variant.as_deref(),
+            Some("loki") | Some("bare-apw3")
+        )
+    {
+        return Json(serde_json::json!({
+            "status": "error",
+            "message": format!(
+                "psu_hardware_variant '{}' requires enabled = true — a declared Loki/bare-APW3 \
+                 chassis boots into the PSU-override posture (LOKI-L1 interlock; config validate \
+                 refuses this combination at next start). Disable the override without a variant, \
+                 or declare 'stock-apw12' if this unit really has a smart APW12.",
+                psu_hardware_variant.as_deref().unwrap_or_default()
+            ),
+        }))
+        .into_response();
+    }
 
     // Validate model allowlist (matches available_models in GET /api/config/psu-override).
     // Accepting unknown strings would pollute config and confuse downstream efficiency tables.
-    const ALLOWED_MODELS: &[&str] = &["APW3", "APW7", "APW9", "APW12", "custom"];
-    if enabled && !ALLOWED_MODELS.contains(&model.as_str()) {
+    if enabled && !ALLOWED_PSU_MODELS.contains(&model.as_str()) {
         return Json(serde_json::json!({
             "status": "error",
-            "message": format!("Unknown PSU model '{}'. Allowed: {}.", model, ALLOWED_MODELS.join(", ")),
+            "message": format!("Unknown PSU model '{}'. Allowed: {}.", model, ALLOWED_PSU_MODELS.join(", ")),
         }))
         .into_response();
     }
@@ -11867,83 +13385,27 @@ pub(super) async fn post_psu_override(
         .into_response();
     }
 
-    // Persist to config file FIRST — only update in-memory state on success
-    let mut persisted = false;
+    // Persist to config file FIRST — only update in-memory state on success.
+    // LOKI-L1 (2026-11-05): the persistence is factored into
+    // `persist_psu_override_config_and_stamp` so the TOML surface AND the
+    // /etc/dcentos/psu_hardware_variant stamp file are written inside the
+    // same config-write transaction (audit §2.1: the TOML field is metadata
+    // while the FILE is functional — they must not drift).
     let _cfg_write_guard = crate::atomic_io::config_write_lock();
-    let config_paths = ["/data/dcentrald.toml", "/etc/dcentrald.toml"];
-    for config_path in &config_paths {
-        if std::path::Path::new(config_path).exists() {
-            match std::fs::read_to_string(config_path) {
-                Ok(contents) => {
-                    match contents.parse::<toml::Value>() {
-                        Ok(mut doc) => {
-                            match ensure_toml_value_table_section(&mut doc, "power") {
-                                Ok(power) => {
-                                    if enabled {
-                                        let mut ovr = toml::value::Table::new();
-                                        ovr.insert("enabled".into(), toml::Value::Boolean(true));
-                                        ovr.insert(
-                                            "model".into(),
-                                            toml::Value::String(model.clone()),
-                                        );
-                                        ovr.insert(
-                                            "voltage_v".into(),
-                                            toml::Value::Float(voltage_v),
-                                        );
-                                        //  (2026-05-22) — operator-declared hardware
-                                        // variant metadata. Only persist when the dashboard
-                                        // sent a value; absent => keep TOML byte-identical
-                                        // to pre- saved configs.
-                                        if let Some(variant) = psu_hardware_variant.as_ref() {
-                                            ovr.insert(
-                                                "psu_hardware_variant".into(),
-                                                toml::Value::String(variant.clone()),
-                                            );
-                                        }
-                                        power
-                                            .insert("psu_override".into(), toml::Value::Table(ovr));
-                                    } else {
-                                        // Clean removal — don't leave stale override in config
-                                        power.remove("psu_override");
-                                    }
-
-                                    match toml::to_string_pretty(&doc) {
-                                        Ok(serialized) => {
-                                            match atomic_write(config_path, &serialized) {
-                                                Ok(_) => {
-                                                    persisted = true;
-                                                    tracing::info!(
-                                                        path = config_path,
-                                                        "PSU override saved to config"
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    tracing::warn!(error = %e, path = config_path, "Failed to write PSU override config")
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, "Failed to serialize PSU override config")
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, path = config_path, "Failed to update PSU override config")
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, path = config_path, "Failed to parse config TOML")
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, path = config_path, "Failed to read config file")
-                }
-            }
-            break;
-        }
+    let outcome = persist_psu_override_config_and_stamp(
+        &["/data/dcentrald.toml", "/etc/dcentrald.toml"],
+        W55A_PSU_HARDWARE_VARIANT_FILE,
+        enabled,
+        &model,
+        voltage_v,
+        psu_hardware_variant.as_deref(),
+    );
+    if let Some(message) = &outcome.validation_error {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "status": "error", "persisted": false, "message": message,
+        }))).into_response();
     }
+    let persisted = outcome.config_persisted;
 
     if !persisted {
         tracing::warn!("PSU override applied in memory only — no config file was writable");
@@ -11970,7 +13432,10 @@ pub(super) async fn post_psu_override(
         enabled,
         model = %model,
         voltage_v,
+        variant = ?psu_hardware_variant,
         persisted,
+        stamp_persisted = ?outcome.stamp_persisted,
+        surfaces_agree = ?outcome.variant_surfaces_agree(),
         "PSU override updated"
     );
     push_rest_audit_free(
@@ -11982,20 +13447,43 @@ pub(super) async fn post_psu_override(
         ),
     );
 
+    // LOKI-L1: surface agreement is part of the status — a variant whose
+    // stamp file could not be written (or disagrees with the TOML) is a
+    // "warning" outcome, same as a failed config persist.
+    let stamp_ok = outcome.stamp_persisted.unwrap_or(true);
+    let surfaces_agree = outcome.variant_surfaces_agree();
+    let healthy_surfaces = stamp_ok && surfaces_agree != Some(false);
+    let mut message = if enabled {
+        format!("PSU override active: {} at {:.2}V — no Loki device needed. Restart dcentrald to apply efficiency changes.{}", model, voltage_v,
+            if !persisted { " (NOT saved to disk — config file read-only)" } else { "" })
+    } else {
+        "PSU override disabled — auto-detect via I2C".to_string()
+    };
+    if !stamp_ok {
+        message.push_str(
+            " (variant stamp file NOT written — the functional variant gates may \
+             disagree with the TOML declaration)",
+        );
+    } else if surfaces_agree == Some(false) {
+        message.push_str(
+            " (VARIANT SURFACE DRIFT: TOML and /etc/dcentos/psu_hardware_variant \
+             disagree — reconcile before restart)",
+        );
+    }
+
     Json(serde_json::json!({
-        "status": if persisted { "ok" } else { "warning" },
+        "status": if persisted && healthy_surfaces { "ok" } else { "warning" },
         "enabled": enabled,
         "model": model,
         "voltage_v": voltage_v,
         "psu_hardware_variant": psu_hardware_variant,
+        // LOKI-L1 additive fields (unknown keys are ignored by pre-L1
+        // dashboard clients; the two config surfaces are now reportable).
+        "variant_stamp_persisted": outcome.stamp_persisted,
+        "variant_surfaces_agree": surfaces_agree,
         "persisted": persisted,
         "restart_required": true,
-        "message": if enabled {
-            format!("PSU override active: {} at {:.2}V — no Loki device needed. Restart dcentrald to apply efficiency changes.{}", model, voltage_v,
-                if !persisted { " (NOT saved to disk — config file read-only)" } else { "" })
-        } else {
-            "PSU override disabled — auto-detect via I2C".to_string()
-        },
+        "message": message,
     }))
     .into_response()
 }
@@ -14502,210 +15990,86 @@ pub(super) async fn get_solar_verification_history(
 
 // ─── TOU / Power Schedule Handlers ──────────────────────────────────
 
-/// GET /api/tou/schedule -- Current TOU/power schedule.
-pub(super) async fn get_tou_schedule() -> impl IntoResponse {
-    let config_path = if std::path::Path::new("/data/dcentrald.toml").exists() {
-        "/data/dcentrald.toml"
-    } else {
-        "/etc/dcentrald.toml"
-    };
-
-    let schedule = (|| {
-        let contents = std::fs::read_to_string(config_path).ok()?;
-        let table: toml::Table = toml::from_str(&contents).ok()?;
-        let sched = table
-            .get("autotuner")?
-            .as_table()?
-            .get("schedule")?
-            .as_table()?;
-
-        let enabled = sched
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tz_offset = sched
-            .get("timezone_offset_hours")
-            .and_then(|v| v.as_integer())
-            .unwrap_or(0) as i8;
-        let ramp = sched
-            .get("ramp_duration_s")
-            .and_then(|v| v.as_integer())
-            .unwrap_or(60) as u32;
-
-        let slots: Vec<serde_json::Value> = sched
-            .get("slots")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter().map(|s| {
-                serde_json::json!({
-                    "start_hour": s.get("start_hour").and_then(|v| v.as_integer()).unwrap_or(0),
-                    "end_hour": s.get("end_hour").and_then(|v| v.as_integer()).unwrap_or(0),
-                    "target_watts": s.get("target_watts").and_then(|v| v.as_integer()).unwrap_or(0),
-                    "label": s.get("label").and_then(|v| v.as_str()).unwrap_or(""),
-                })
-            }).collect()
-            })
-            .unwrap_or_default();
-
-        // Determine active slot based on current hour
-        let now_hour = {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let total_hours = (secs / 3600) as i64;
-            (((total_hours + tz_offset as i64) % 24 + 24) % 24) as u8
-        };
-
-        Some(serde_json::json!({
-            "enabled": enabled,
-            "slots": slots,
-            "timezone_offset_hours": tz_offset,
-            "ramp_duration_s": ramp,
-            "current_hour": now_hour,
-        }))
-    })();
-
-    Json(schedule.unwrap_or_else(|| {
-        serde_json::json!({
-            "enabled": false,
-            "slots": [],
-            "timezone_offset_hours": 0,
-            "ramp_duration_s": 60,
-            "current_hour": 0,
-        })
-    }))
+pub(super) fn saved_tou_schedule(
+    table: &toml::Table,
+) -> Result<Option<dcentrald_autotuner::PowerSchedule>, &'static str> {
+    let Some(tuner) = table.get("autotuner") else { return Ok(None) };
+    let tuner = tuner.as_table().ok_or("invalid_schedule_format")?;
+    let Some(value) = tuner.get("schedule") else { return Ok(None) };
+    let schedule: dcentrald_autotuner::PowerSchedule = value.clone().try_into()
+        .map_err(|_| "invalid_schedule_format")?;
+    schedule.validate().map_err(|_| "invalid_schedule_policy")?;
+    Ok(Some(schedule))
 }
 
-/// POST /api/tou/schedule -- Update TOU/power schedule.
+/// GET /api/tou/schedule -- Current saved schedule.
+pub(super) async fn get_tou_schedule() -> Response {
+    // A cached empty table can also mean the file failed to parse. Returning
+    // the default schedule in that case would hide a saved power cap.
+    let table = match load_config_table_for_write() {
+        Ok(table) => table,
+        Err(_) => return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"reason": "unreadable_saved_config",
+                "message": "Cannot read the saved configuration to check its power schedule"})),
+        ).into_response(),
+    };
+    match saved_tou_schedule(&table) {
+        Ok(schedule) => Json(schedule.unwrap_or_default()).into_response(),
+        Err(reason) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"reason": reason, "message": if reason == "invalid_schedule_format" {
+                "The saved TOU schedule has an invalid format"
+            } else { "The saved TOU schedule exceeds the supported policy limits" }})),
+        ).into_response(),
+    }
+}
+
+/// POST /api/tou/schedule -- Persist a bounded policy for the power-target tuner.
 pub(super) async fn post_tou_schedule(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<serde_json::Value>,
+    Json(schedule): Json<dcentrald_autotuner::PowerSchedule>,
 ) -> Response {
-    // CE-111: dedicated power-policy writer — gate on ConfigRw AND PowerControl
-    // (the TOU schedule drives runtime mining power over time).
-    if let Err(response) = require_antminer_runtime_capability(
-        &state,
-        RuntimeCapability::ConfigRw,
-        "/api/tou/schedule",
-    ) {
-        return response;
-    }
-    if let Err(response) = require_antminer_runtime_capability(
-        &state,
-        RuntimeCapability::PowerControl,
-        "/api/tou/schedule",
-    ) {
-        return response;
-    }
-
-    let enabled = body
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let tz_offset = body
-        .get("timezone_offset_hours")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let ramp = body
-        .get("ramp_duration_s")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(60);
-
-    // Validate
-    if !(-12..=14).contains(&tz_offset) {
-        return Json(serde_json::json!({
-            "status": "error",
-            "message": "timezone_offset_hours must be between -12 and 14",
-        }))
-        .into_response();
-    }
-
-    // Persist to config
-    let config_path = if std::path::Path::new("/data/dcentrald.toml").exists() {
-        "/data/dcentrald.toml"
-    } else {
-        "/etc/dcentrald.toml"
-    };
-
-    let mut persisted = false;
-    let _cfg_write_guard = crate::atomic_io::config_write_lock();
-    if let Ok(contents) = std::fs::read_to_string(config_path) {
-        if let Ok(mut doc) = contents.parse::<toml::Value>() {
-            match ensure_toml_value_table_section(&mut doc, "autotuner") {
-                Ok(autotuner) => {
-                    let mut sched = toml::value::Table::new();
-                    sched.insert("enabled".into(), toml::Value::Boolean(enabled));
-                    sched.insert(
-                        "timezone_offset_hours".into(),
-                        toml::Value::Integer(tz_offset),
-                    );
-                    sched.insert("ramp_duration_s".into(), toml::Value::Integer(ramp as i64));
-
-                    // Convert slots from JSON to TOML
-                    if let Some(slots) = body.get("slots").and_then(|v| v.as_array()) {
-                        let toml_slots: Vec<toml::Value> = slots
-                            .iter()
-                            .map(|s| {
-                                let mut slot = toml::value::Table::new();
-                                slot.insert(
-                                    "start_hour".into(),
-                                    toml::Value::Integer(
-                                        s.get("start_hour").and_then(|v| v.as_i64()).unwrap_or(0),
-                                    ),
-                                );
-                                slot.insert(
-                                    "end_hour".into(),
-                                    toml::Value::Integer(
-                                        s.get("end_hour").and_then(|v| v.as_i64()).unwrap_or(0),
-                                    ),
-                                );
-                                slot.insert(
-                                    "target_watts".into(),
-                                    toml::Value::Integer(
-                                        s.get("target_watts").and_then(|v| v.as_i64()).unwrap_or(0),
-                                    ),
-                                );
-                                if let Some(label) = s.get("label").and_then(|v| v.as_str()) {
-                                    slot.insert(
-                                        "label".into(),
-                                        toml::Value::String(label.to_string()),
-                                    );
-                                }
-                                toml::Value::Table(slot)
-                            })
-                            .collect();
-                        sched.insert("slots".into(), toml::Value::Array(toml_slots));
-                    }
-
-                    autotuner.insert("schedule".into(), toml::Value::Table(sched));
-
-                    if let Ok(serialized) = toml::to_string_pretty(&doc) {
-                        if atomic_write(config_path, &serialized).is_ok() {
-                            persisted = true;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, path = config_path, "Failed to update TOU schedule config")
-                }
-            }
+    for capability in [RuntimeCapability::ConfigRw, RuntimeCapability::PowerControl] {
+        if let Err(response) = require_antminer_runtime_capability(&state, capability, "/api/tou/schedule") {
+            return response;
         }
     }
-
-    tracing::info!(enabled, tz_offset, ramp, persisted, "TOU schedule updated");
-
-    Json(serde_json::json!({
-        "status": if persisted { "ok" } else { "warning" },
-        "persisted": persisted,
-        "restart_required": true,
-        "message": if enabled {
-            "TOU schedule active — mining power will follow the configured time slots. Restart to apply."
-        } else {
-            "TOU schedule disabled — mining at full power. Restart to apply."
-        },
-    }))
-    .into_response()
+    if let Err(message) = schedule.validate() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"message": message}))).into_response();
+    }
+    let result = (|| -> std::result::Result<(), String> {
+        let _guard = crate::atomic_io::config_write_lock();
+        let mut table = load_config_table_for_write()?;
+        let tuner = table.entry("autotuner".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| "autotuner config must be a table".to_string())?;
+        let value = toml::Value::try_from(&schedule).map_err(|error| error.to_string())?;
+        tuner.insert("schedule".to_string(), value);
+        let parsed: dcentrald_autotuner::AutoTunerConfig = toml::Value::Table(tuner.clone())
+            .try_into()
+            .map_err(|error: toml::de::Error| format!("Invalid effective autotuner config: {error}"))?;
+        parsed.schedule.validate()?;
+        let path = std::path::Path::new(get_writable_config_path());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let output = toml::to_string_pretty(&table).map_err(|error| error.to_string())?;
+        atomic_write(path, output).map_err(|error| error.to_string())
+    })();
+    match result {
+        Ok(()) => Json(serde_json::json!({
+            "status": "ok",
+            "persisted": true,
+            "restart_required": true,
+            "message": "Schedule saved. Restart to apply it with an active power-target autotuner.",
+        })).into_response(),
+        Err(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"status": "error", "persisted": false, "message": message})),
+        ).into_response(),
+    }
 }
 
 // ─── Home Mode Handlers ──────────────────────────────────────────────
@@ -14796,14 +16160,11 @@ pub(super) async fn get_home_status(State(state): State<Arc<AppState>>) -> impl 
     };
     let circuit_usage_pct = 100.0 - circuit_headroom_pct;
 
-    // Read room temp from shared atomic (set via POST /api/home/room-temp)
-    let room_temp_raw = state
-        .room_temp_c10
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let room_temp_val: serde_json::Value = if room_temp_raw == 0 {
-        serde_json::Value::Null
-    } else {
-        serde_json::json!(room_temp_raw as f32 / 10.0)
+    let room_temperature = state.room_temperature.current();
+    let room_temp_age_ms = room_temperature.map(|reading| reading.observed_at.elapsed().as_millis());
+    let (room_thermostat, room_heat_holds) = {
+        let controller = state.curtailment.lock().await;
+        (controller.room_thermostat_status(), controller.holds().clone())
     };
 
     // P0-4 (C-5/C-6): estimate sats earned today from the CANONICAL,
@@ -14864,7 +16225,12 @@ pub(super) async fn get_home_status(State(state): State<Arc<AppState>>) -> impl 
         "noise_note": noise_note,
         "airflow_cfm": airflow_cfm,
         "preset": targeting.preset,
-        "room_temp_c": room_temp_val,
+        "room_temp_c": room_temperature.map(|reading| reading.temp_c),
+        "room_temp_source": room_temperature.map(|reading| reading.source),
+        "room_temp_age_s": room_temp_age_ms.map(|age_ms| age_ms / 1000),
+        "room_temp_age_ms": room_temp_age_ms,
+        "room_thermostat": room_thermostat,
+        "room_heat_holds": room_heat_holds,
         "cost_today_usd": daily_cost_usd_rounded,
         "daily_cost_usd": daily_cost_usd_rounded,
         "daily_cost_power_watts": home_cost.wall_watts,
@@ -15135,10 +16501,7 @@ pub(super) async fn get_home_presets(State(state): State<Arc<AppState>>) -> impl
     Json(response)
 }
 
-/// POST /api/home/room-temp -- Set room temperature (manual/userinput source).
-///
-/// Stores the room temperature in shared atomic state so the thermal loop's
-/// HeaterController PID can read it. Also used by Home Assistant integration.
+/// POST /api/home/room-temp -- Record a manual ambient observation.
 pub(super) async fn post_home_room_temp(
     State(state): State<Arc<AppState>>,
     Json(body): Json<RoomTempRequest>,
@@ -15166,16 +16529,9 @@ pub(super) async fn post_home_room_temp(
             .into_response();
     }
 
-    // Store as fixed-point (temp * 10) in the atomic for lock-free access
-    let temp_c10 = (body.temp_c * 10.0) as u32;
-    state
-        .room_temp_c10
-        .store(temp_c10, std::sync::atomic::Ordering::Relaxed);
-
-    tracing::info!(
-        temp_c = body.temp_c,
-        temp_c10,
-        "Room temperature stored in shared state"
+    state.room_temperature.update(
+        crate::RoomTemperatureSource::Manual,
+        Some((body.temp_c, std::time::Duration::from_secs(300))),
     );
     push_rest_audit_free(
         &state,
@@ -15186,9 +16542,65 @@ pub(super) async fn post_home_room_temp(
     Json(serde_json::json!({
         "status": "ok",
         "room_temp_c": body.temp_c,
-        "message": "Room temperature updated — thermal PID will use this on next cycle",
+        "message": "Room temperature recorded for telemetry.",
+        "target_temp_control": false,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RoomTargetRequest {
+    Setpoint { target_c: f32 },
+    Manual,
+}
+
+/// POST /api/home/room-target -- Change the runtime-only local thermostat.
+/// The target changes only the room hold. The thermal owner cuts hash before
+/// lowering cooling and enforces the Home PWM-30 cap on the sleep command.
+pub(super) async fn post_home_room_target(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RoomTargetRequest>,
+) -> Response {
+    use dcentrald_thermal::curtailment::{RoomTargetError, ROOM_TARGET_MAX_MC, ROOM_TARGET_MIN_MC};
+
+    if let Err(response) = require_antminer_runtime_capability(
+        &state, RuntimeCapability::PowerControl, "/api/home/room-target",
+    ) {
+        return response;
+    }
+    if !state.mode_rx.borrow().is_home() {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({
+            "error": "Room thermostat is available in Heating mode."
+        }))).into_response();
+    }
+    let target = match body {
+        RoomTargetRequest::Setpoint { target_c } => Some(target_c),
+        RoomTargetRequest::Manual => None,
+    };
+    let min_c = ROOM_TARGET_MIN_MC as f32 / 1_000.0;
+    let max_c = ROOM_TARGET_MAX_MC as f32 / 1_000.0;
+    let out_of_range = || (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+        "error": format!("target_c must be between {min_c} and {max_c} °C.")
+    }))).into_response();
+    if target.is_some_and(|value| !(min_c..=max_c).contains(&value)) {
+        return out_of_range();
+    }
+    let thermostat = {
+        let mut controller = state.curtailment.lock().await;
+        match controller.set_room_target(target.map(|value| (value * 1_000.0).round() as i32)) {
+            Ok(()) => controller.room_thermostat_status(),
+            Err(RoomTargetError::OutOfRange) => return out_of_range(),
+            Err(RoomTargetError::Unsupported) => return (StatusCode::NOT_IMPLEMENTED,
+                Json(serde_json::json!({"error": "This runtime does not own a supported room thermostat."}))).into_response(),
+        }
+    };
+    let audit = match target {
+        Some(c) => format!("Local room thermostat target set to {c:.1} °C until daemon restart"),
+        None => "Local room thermostat returned to watt control".to_string(),
+    };
+    push_rest_audit_free(&state, "room_thermostat", audit);
+    Json(serde_json::json!({"room_thermostat": thermostat})).into_response()
 }
 
 /// GET /api/swarm — lightweight shared swarm status for future queen/worker logic.
@@ -15239,10 +16651,10 @@ pub(super) async fn post_swarm_room_temp(
             .into_response();
     }
 
-    let temp_c10 = (body.temp_c * 10.0) as u32;
-    state
-        .room_temp_c10
-        .store(temp_c10, std::sync::atomic::Ordering::Relaxed);
+    state.room_temperature.update(
+        crate::RoomTemperatureSource::Swarm,
+        Some((body.temp_c, std::time::Duration::from_secs(300))),
+    );
     push_rest_audit_free(
         &state,
         "room_temperature",
@@ -15258,6 +16670,7 @@ pub(super) async fn post_swarm_room_temp(
         "acceptedTempC": body.temp_c,
         "source": body.source,
         "ttlSupported": false,
+        "expiresAfterS": 300,
         "message": "Swarm room temperature updated",
     }))
     .into_response()
@@ -15295,6 +16708,15 @@ fn authoritative_wall_watts_from_power_watch(
         .then(|| (live.wall_watts as u32, authority.as_str()))
 }
 
+fn thermal_night_timezone_offset(table: &toml::Table) -> i8 {
+    table.get("thermal")
+        .and_then(|thermal| thermal.get("night_mode"))
+        .and_then(|night| night.get("timezone_offset_hours"))
+        .and_then(toml::Value::as_integer)
+        .and_then(|hours| i8::try_from(hours).ok())
+        .unwrap_or_default()
+}
+
 /// GET /api/home/night-mode -- Night mode configuration.
 ///
 /// Reads the [mode.home.night_mode] section from the config file, with a
@@ -15302,36 +16724,17 @@ fn authoritative_wall_watts_from_power_watch(
 /// Returns the current configuration including whether night mode
 /// is currently active based on the system clock.
 pub(super) async fn get_home_night_mode(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let config_path = if std::path::Path::new("/data/dcentrald.toml").exists() {
-        "/data/dcentrald.toml"
-    } else {
-        "/etc/dcentrald.toml"
-    };
-
-    // Try to read night mode config from TOML.
-    let view = (|| {
-        let contents = std::fs::read_to_string(config_path).ok()?;
-        let table: toml::Table = toml::from_str(&contents).ok()?;
-        Some(read_home_night_mode_from_table(&table))
-    })()
-    .unwrap_or(HomeNightModeView {
-        enabled: false,
-        start_hour: 22,
-        end_hour: 7,
-        max_fan_pwm: 30,
-        power_reduction_pct: 40,
-        max_frequency_mhz: 400,
-        schema_source: "defaults",
-    });
-
-    let live = state.autotuner_status_rx.borrow().night_power.clone();
-    let truth = dcentrald_autotuner::night_mode_read_truth(
+    let table = state.config_cache.snapshot();
+    let view = read_home_night_mode_from_table(&table);
+    let saved = dcentrald_autotuner::NightPowerPolicy::from_home_night_mode(
         view.enabled,
         view.start_hour,
         view.end_hour,
         view.power_reduction_pct,
-        live.as_ref(),
+        thermal_night_timezone_offset(&table),
     );
+    let live = state.autotuner_status_rx.borrow().night_power.clone();
+    let truth = dcentrald_autotuner::night_mode_read_truth(&saved, live.as_ref());
     let serial_snap = state.serial_live_mhz_tx.as_ref().map(|tx| *tx.borrow());
     let serial_mhz = dcentrald_common::night_power::serial_live_mhz_from_watch(serial_snap);
     let serial_home = state.home_night_fan_tx.as_ref().map(|tx| *tx.borrow());
@@ -15447,17 +16850,18 @@ async fn dispatch_night_power_policy(
     };
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
     let command = dcentrald_autotuner::AutoTunerCommand::ApplyNightPowerPolicy { policy, ack_tx };
-    if tx.send(command).await.is_err() {
+    let send = tokio::time::timeout(std::time::Duration::from_secs(2), tx.send(command)).await;
+    if !matches!(send, Ok(Ok(()))) {
         return NightPowerDispatch {
             runtime_adopted: false,
             applied_runtime: false,
             runtime_source: "none",
-            message: "night mode saved; live autotuner command channel is closed".to_string(),
+            message: "Night mode saved. The live autotuner did not accept the request.".to_string(),
         };
     }
     match tokio::time::timeout(std::time::Duration::from_secs(2), ack_rx).await {
         Ok(Ok(result)) => NightPowerDispatch {
-            runtime_adopted: true,
+            runtime_adopted: result.applied_runtime,
             applied_runtime: result.applied_runtime,
             runtime_source: "autotuner.night_power",
             message: result.message,
@@ -15469,7 +16873,7 @@ async fn dispatch_night_power_policy(
             message: "night mode saved; autotuner closed before acknowledgement".to_string(),
         },
         Err(_) => NightPowerDispatch {
-            runtime_adopted: true,
+            runtime_adopted: false,
             applied_runtime: false,
             runtime_source: "autotuner.night_power",
             message: "night policy sent to the live tuner; acknowledgement timed out".to_string(),
@@ -15507,7 +16911,7 @@ pub(super) async fn post_home_night_mode(
     // `[home]`-only file that shadows every other baked section. The dead
     // `if/else` (both arms identical) is removed.
     let config_path = get_writable_config_path();
-    let write_result = (|| -> std::result::Result<HomeNightModeWrite, String> {
+    let write_result = (|| -> std::result::Result<(HomeNightModeWrite, i8), String> {
         // RELIAB-2b: serialize load→modify→write (lost-update guard). Scoped to
         // this synchronous closure so it drops before any `.await`.
         let _cfg_write_guard = crate::atomic_io::config_write_lock();
@@ -15545,11 +16949,11 @@ pub(super) async fn post_home_night_mode(
         let output =
             toml::to_string_pretty(&table).map_err(|e| format!("Serialize error: {}", e))?;
         atomic_write(config_path, output).map_err(|e| format!("Write error: {}", e))?;
-        Ok(write)
+        Ok((write, thermal_night_timezone_offset(&table)))
     })();
 
     match write_result {
-        Ok(write) => {
+        Ok((write, timezone_offset_hours)) => {
             tracing::info!(
                 enabled = body.enabled,
                 start = write.start_hour,
@@ -15564,7 +16968,7 @@ pub(super) async fn post_home_night_mode(
                 write.start_hour,
                 write.end_hour,
                 write.power_reduction_pct,
-                0,
+                timezone_offset_hours,
             );
             if let Some(tx) = state.home_night_fan_tx.as_ref() {
                 let _ = tx.send(
@@ -15960,6 +17364,93 @@ pub(super) async fn get_debug_pid_state(State(state): State<Arc<AppState>>) -> i
             Json(serde_json::json!({
                 "available": false,
                 "reason": "thermal PID telemetry not wired in this daemon path",
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// The acknowledged-physical-verification body of the hydro operator
+/// reset (§4.2: the token's doc contract made an explicit wire field —
+/// the handler refuses without it).
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct HydroResetRequest {
+    pub physical_verification_acknowledged: bool,
+}
+
+/// POST /api/thermal/hydro/reset — clear a latched hydro cutoff gate
+/// (round-5 lane L-O §4.2). Operator surface ONLY: the request must
+/// explicitly acknowledge physical verification of the loop; the thermal
+/// task then mints the `OperatorResetToken` through the common operator
+/// surface and clears BOTH gates (re-armed CLOSED — work resumes only
+/// after a fresh passing evaluation). The mining path holds no mint
+/// capability. Refuses honestly when no hydro owner exists.
+pub(super) async fn post_thermal_hydro_reset(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<HydroResetRequest>,
+) -> impl IntoResponse {
+    if let Err(response) = require_antminer_runtime_capability(
+        &state,
+        RuntimeCapability::ConfigRw,
+        "/api/thermal/hydro/reset",
+    ) {
+        return response;
+    }
+    let mode = *state.mode_rx.borrow();
+    if let Err(resp) = crate::mode_middleware::check_mode_access("/api/thermal/hydro/reset", mode) {
+        return resp.into_response();
+    }
+    if !body.physical_verification_acknowledged {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "reset": false,
+                "reason": "the hydro cutoff gate is operator-token-gated: set                            physical_verification_acknowledged = true AFTER physically                            verifying the coolant loop (pump, flow, temperatures) — the                            token exists precisely so a latched cut is never cleared as a                            side effect",
+            })),
+        )
+            .into_response();
+    }
+    let Some(tx) = state.hydro_reset_tx.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "reset": false,
+                "reason": "this daemon path has no thermal loop (hydro owner unavailable)",
+            })),
+        )
+            .into_response();
+    };
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if tx.try_send(crate::HydroOperatorResetCommand { reply: reply_tx }).is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "reset": false,
+                "reason": "the thermal loop is not consuming hydro commands",
+            })),
+        )
+            .into_response();
+    }
+    match reply_rx.await {
+        Ok(Ok(note)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "reset": true,
+                "detail": note,
+                "audit": "hydro_operator_reset",
+            })),
+        )
+            .into_response(),
+        Ok(Err(reason)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "reset": false, "reason": reason })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "reset": false,
+                "reason": "the thermal loop dropped the hydro reset request",
             })),
         )
             .into_response(),
@@ -18221,10 +19712,14 @@ pub(super) async fn get_profile_presets() -> impl IntoResponse {
     use dcentrald_api_types::power_profile_preset::{PowerProfile, ALL_MODELS};
 
     fn preset_row(p: &PowerProfile) -> serde_json::Value {
-        serde_json::json!({
-            "watts": p.watts,
-            "hashrate_th": p.hashrate_th,
-            "j_per_th": p.j_per_th,
+        serde_json::to_value(p.to_wire_row()).unwrap_or_else(|_| {
+            serde_json::json!({
+                "watts": p.watts,
+                "hashrate_th": p.hashrate_th,
+                "j_per_th": p.j_per_th,
+                "evidence_class": p.evidence_class,
+                "is_measured": p.evidence_class.is_dcentos_measured(),
+            })
         })
     }
 
@@ -18346,7 +19841,7 @@ pub(super) async fn get_diagnostics_state_machine() -> impl IntoResponse {
 /// GET /api/system/update_capability
 ///
 /// Read-only transparency contract for DCENT_OS firmware-update +
-/// rollback integrity, with the reverse-engineered LuxOS comparison.
+/// rollback integrity, including the observed LuxOS layout.
 /// DCENT_OS enforces an ed25519-signed manifest, fail-closed OTA
 /// (`crate::ota_signature`); the RE'd LuxOS path is MD5-only with NO
 /// cryptographic signature
@@ -19219,61 +20714,17 @@ pub(super) fn read_autotuner_resume_state(
     serde_json::Value,
 ) {
     let path = Path::new(profile_path).join(AUTOTUNER_STATE_FILENAME);
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => {
-            match toml::from_str::<dcentrald_autotuner::AutotunerResumeState>(&contents) {
-                Ok(state) => {
-                    let manifest = serde_json::json!({
-                        "available": true,
-                        "file": AUTOTUNER_STATE_FILENAME,
-                        "present": true,
-                        "read_ok": true,
-                        "parse_ok": true,
-                        "version": state.version,
-                        "saved_at_unix_s": state.saved_at_unix_s,
-                        "platform": state.fingerprint.platform.as_deref(),
-                        "chain_count": state.chains.len(),
-                        "fingerprint": &state.fingerprint,
-                        "reason": "Hardware-fingerprinted last-known-good autotuner state is available."
-                    });
-                    (Some(state), manifest)
-                }
-                Err(error) => (
-                    None,
-                    serde_json::json!({
-                        "available": false,
-                        "file": AUTOTUNER_STATE_FILENAME,
-                        "present": true,
-                        "read_ok": true,
-                        "parse_ok": false,
-                        "reason": format!("Autotuner resume state exists but could not be parsed: {error}")
-                    }),
-                ),
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-            None,
-            serde_json::json!({
-                "available": false,
-                "file": AUTOTUNER_STATE_FILENAME,
-                "present": false,
-                "read_ok": false,
-                "parse_ok": false,
-                "reason": "No hardware-fingerprinted autotuner resume state exists yet."
-            }),
-        ),
-        Err(error) => (
-            None,
-            serde_json::json!({
-                "available": false,
-                "file": AUTOTUNER_STATE_FILENAME,
-                "present": true,
-                "read_ok": false,
-                "parse_ok": false,
-                "reason": format!("Autotuner resume state exists but could not be read: {error}")
-            }),
-        ),
+    let mut manifest = dcentrald_autotuner::inspect_resume_state_for_api(&path, None, None);
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.insert(
+            "file".to_string(),
+            serde_json::Value::String(AUTOTUNER_STATE_FILENAME.to_string()),
+        );
     }
+    let state = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|contents| toml::from_str::<dcentrald_autotuner::AutotunerResumeState>(&contents).ok());
+    (state, manifest)
 }
 
 pub(super) fn autotuner_resume_chain_summary(
@@ -19394,6 +20845,117 @@ pub(super) fn read_autotuner_target_config() -> AutotunerTargetConfig {
 }
 
 // ───────────────────────────────────────────────────────────────────────
+// ADV-S17-02 (2026-11-05 round-5 armada red-team, HIGH) — the persisted
+// `[autotuner].tuner_mode` is the operator's SAVED operating point, and
+// `persist_autotuner_mode` key-replaces the whole `[autotuner]` entry
+// list when it writes. Any route that resets "just a number" through
+// that persist path must first refuse when the saved mode itself is the
+// thing the write would destroy (Manual freq/voltage point, Heater
+// BTU/h target, PowerTarget watts setpoint — the modes that carry an
+// operator-authored number).
+// ───────────────────────────────────────────────────────────────────────
+
+/// The persisted `[autotuner].tuner_mode` read outcome for the
+/// scaling-reset scope guard.
+///
+/// ADV-S18-07 (2026-11-05 round-5 armada red-team, LOW): a PRESENT but
+/// unparseable persisted mode (written by a newer daemon — an unknown
+/// variant — or hand-edited) used to collapse into "nothing to protect"
+/// and let the reset key-replace it. It is now its own fail-closed arm:
+/// only the genuinely ABSENT key proceeds.
+#[derive(Debug)]
+enum PersistedTunerMode {
+    /// No `tuner_mode` on file (section absent, section not a table with
+    /// the key, or key absent): the daemon default `Performance` carries
+    /// no operator numbers — nothing to protect, the reset proceeds.
+    Absent,
+    /// A parseable persisted mode (the saved operating point).
+    Mode(dcentrald_autotuner::config::TunerMode),
+    /// `tuner_mode` (or the `[autotuner]` section shape) is present but
+    /// not one of the six lawful modes — refuse rather than assume.
+    Unparseable(String),
+}
+
+/// Parse the persisted `[autotuner].tuner_mode` out of a loaded config
+/// table, using the exact serde shape `persist_autotuner_mode` writes
+/// (a `{ mode = "..." }`-tagged table). See [`PersistedTunerMode`] for the
+/// absent-vs-unparseable boundary (ADV-S18-07).
+fn persisted_tuner_mode_from_table(table: &toml::Table) -> PersistedTunerMode {
+    let Some(section) = table.get("autotuner") else {
+        return PersistedTunerMode::Absent;
+    };
+    let Some(autotuner) = section.as_table() else {
+        // The section exists but is not a table — a corrupted shape this
+        // daemon never writes; treat it as present-but-unparseable, not as
+        // "nothing to protect" (ADV-S18-07).
+        return PersistedTunerMode::Unparseable(section.to_string());
+    };
+    let Some(value) = autotuner.get("tuner_mode") else {
+        return PersistedTunerMode::Absent;
+    };
+    match value.clone().try_into() {
+        Ok(mode) => PersistedTunerMode::Mode(mode),
+        Err(_) => PersistedTunerMode::Unparseable(value.to_string()),
+    }
+}
+
+/// The live config file's persisted tuner mode (the saved operating
+/// point). An unreadable/unparseable FILE reads as [`PersistedTunerMode::Absent`]:
+/// that case is already fail-closed end-to-end because the reset persist
+/// itself re-loads the file and would 500 before publishing anything
+/// (ADV-S18-07 fixes the VALUE-level parse failure, which persists fine).
+fn read_persisted_tuner_mode() -> PersistedTunerMode {
+    match load_config_table_for_write() {
+        Ok(table) => persisted_tuner_mode_from_table(&table),
+        Err(_) => PersistedTunerMode::Absent,
+    }
+}
+
+/// The scaling-reset scope guard: `Some(kind)` for the three persisted
+/// modes whose reset would silently REPLACE an operator-authored
+/// operating point instead of moving a scaling number; `None` for the
+/// parameterless and hashrate-dimension modes (`Performance`,
+/// `Efficiency`, `HashrateTarget`) the reset is honestly scoped to.
+fn scaling_reset_scope_refusal(
+    persisted: &dcentrald_autotuner::config::TunerMode,
+) -> Option<&'static str> {
+    use dcentrald_autotuner::config::TunerMode;
+    match persisted {
+        TunerMode::Manual { .. } => Some("Manual (fixed freq/voltage operating point)"),
+        TunerMode::Heater { .. } => Some("Heater (space-heater BTU/h target)"),
+        TunerMode::PowerTarget { .. } => Some("PowerTarget (watts setpoint)"),
+        _ => None,
+    }
+}
+
+/// What the (ADV-S18-04-locked) guard-read → persist critical section of
+/// `post_autotuner_scaling_reset` decided, so the HTTP response is built
+/// AFTER the config-write lock has dropped.
+enum ScalingResetPersistOutcome {
+    /// ADV-S17-02: a persisted operator-authored mode refuses the reset.
+    RefusedOperatorPoint {
+        kind: &'static str,
+        persisted: dcentrald_autotuner::config::TunerMode,
+    },
+    /// ADV-S18-07: a present-but-unparseable persisted mode refuses
+    /// (fail-closed) instead of falling through to the reset.
+    RefusedUnknownPersistedShape { raw: String },
+    /// The reset persisted the HashrateTarget default.
+    Persisted,
+    /// The persist failed (surfaced as 500, unchanged shape).
+    PersistFailed(String),
+}
+
+impl From<Result<(), String>> for ScalingResetPersistOutcome {
+    fn from(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::Persisted,
+            Err(message) => Self::PersistFailed(message),
+        }
+    }
+}
+
+// ───────────────────────────────────────────────────────────────────────
 // CE-052: MQTT / Home-Assistant command sink impl.
 //
 // Relocated here from `rest.rs` (the struct `AppStateMqttCommandSink` and the
@@ -19458,9 +21020,12 @@ impl crate::mqtt::MqttCommandSink for AppStateMqttCommandSink {
     }
 }
 
-pub(crate) fn persist_autotuner_mode(
+/// The exact `[autotuner]` entry list a mode persist writes (shared by the
+/// locking wrapper and the ADV-S18-04 under-lock variant so the two can
+/// never drift).
+fn autotuner_mode_persist_entries(
     mode: &dcentrald_autotuner::config::TunerMode,
-) -> Result<(), String> {
+) -> Result<Vec<(&'static str, toml::Value)>, String> {
     let tuner_mode_value = toml::Value::try_from(mode)
         .map_err(|error| format!("Failed to serialize tuner mode: {}", error))?;
     let target_mode = mode.legacy_target_mode();
@@ -19487,8 +21052,30 @@ pub(crate) fn persist_autotuner_mode(
         entries.push(("target_hashrate_ths", toml::Value::Float(ths)));
         entries.push(("target_watts", toml::Value::Integer(0)));
     }
+    Ok(entries)
+}
 
+pub(crate) fn persist_autotuner_mode(
+    mode: &dcentrald_autotuner::config::TunerMode,
+) -> Result<(), String> {
+    let entries = autotuner_mode_persist_entries(mode)?;
     write_toml_section("autotuner", &entries)
+}
+
+/// ADV-S18-04 (2026-11-05 round-5 armada red-team, MEDIUM) — the identical
+/// persist for a caller that ALREADY holds `atomic_io::config_write_lock()`.
+/// `post_autotuner_scaling_reset` must run its scope-guard read and its
+/// persist as ONE serialized critical section (a concurrent
+/// `PUT /api/autotuner/active` or MQTT `set_target_watts` persist landing in
+/// the old two-cycle window was key-replaced by the reset); the lock is a
+/// non-reentrant std Mutex, so that route cannot call the locking wrapper
+/// from inside its own critical section — it calls this under-lock body
+/// instead. Every other caller keeps using [`persist_autotuner_mode`].
+pub(crate) fn persist_autotuner_mode_under_lock(
+    mode: &dcentrald_autotuner::config::TunerMode,
+) -> Result<(), String> {
+    let entries = autotuner_mode_persist_entries(mode)?;
+    write_toml_section_locked("autotuner", &entries)
 }
 
 pub(super) fn autotuner_mode_response(
@@ -19998,6 +21585,172 @@ pub(super) async fn post_autotuner_set_default_hashrate_target(
             .into_response()
         }
         Err(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "status": "error", "message": message })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/autotuner/scaling-reset -- reset the active tuner scaling
+/// target to the default (the E5 fleet-control scaling-reset unlock).
+///
+/// Semantics — the narrowest honest version of ePIC RigRunner's
+/// `config --scaling-reset` (which resets the tuner's scaling target to
+/// default), built ENTIRELY on the reset operation the daemon already owns:
+///
+/// * What "scaling" IS in this daemon: the operator-facing tuning target
+///   the DPS walker steps through — the `[autotuner]` `tuner_mode` plus
+///   `target_watts` / `target_hashrate_ths` fields in `dcentrald.toml`.
+///   The walker itself is STATELESS (`autotuner_dps_walker` rebuilds it
+///   from config and the increment/decrement routes read the persisted
+///   target as the walk position), so the persisted target IS the scaling
+///   position — resetting it clears every increment/decrement step.
+/// * What this route RESETS: the active tuner target, to exactly the same
+///   default `post_autotuner_set_default_hashrate_target` applies
+///   (`default_autotuner_hashrate_target_ths`: live hashrate → saved
+///   per-chain profile sum → 120.0 TH/s family default), persisted as
+///   `TunerMode::HashrateTarget` and dispatched to the live tuner over the
+///   same `AutoTunerCommand::ApplyMode` channel (audit event included).
+/// * What this route does NOT reset — and REFUSES over (ADV-S17-02,
+///   2026-11-05 round-5 armada red-team, HIGH): operator-authored
+///   operating points. When the PERSISTED `[autotuner].tuner_mode` is
+///   `Manual`, `Heater`, or `PowerTarget`, the route answers
+///   `409 scaling_reset_scope_refused` BEFORE any persist:
+///   `persist_autotuner_mode` key-replaces the whole `[autotuner]` entry
+///   list, so a reset would silently overwrite the saved operating point
+///   (and zero `target_watts`) — the exact clobber this route must never
+///   perform. An operator who wants the hashrate-target default on such
+///   a unit moves the mode explicitly first (`PUT /api/autotuner/active`)
+///   — every mode change stays an explicit operator act. For units on
+///   the parameterless or hashrate modes (`Performance` / `Efficiency` /
+///   `HashrateTarget`) the reset proceeds as documented above.
+///   ADV-S18-04 (2026-11-05, MEDIUM): the guard read and the persist are
+///   ONE `config_write_lock()` critical section (ADV-S17-10's
+///   prescription) — a concurrent `PUT /api/autotuner/active` or MQTT
+///   `set_target_watts` persist can no longer land an operating point in
+///   the window between them and be key-replaced by the reset.
+///   ADV-S18-07 (2026-11-05, LOW): a present-but-unparseable persisted
+///   `tuner_mode` REFUSES (fail-closed) with the same 409 discriminator —
+///   only the genuinely absent key reads as "nothing to protect". Also NOT
+///   reset: the power-target dimension (the daemon has NO default watts
+///   — the set-default operation covers the hashrate dimension only, so
+///   this route deliberately does not invent one), operator
+///   `PowerCalibration` wattmeter data, tuned per-chain profiles / resume
+///   state, the DPS thermal governor (compiled but never driven —
+///   observe-only shadow behind `DCENT_DPS_GOVERNOR_SHADOW`, so no
+///   governor state exists in the running daemon to clear), and
+///   fan/thermal configuration.
+pub(super) async fn post_autotuner_scaling_reset(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if let Err(response) = require_antminer_runtime_capability(
+        &state,
+        RuntimeCapability::AsicOptions,
+        "/api/autotuner/scaling-reset",
+    ) {
+        return response;
+    }
+
+    let mode = *state.mode_rx.borrow();
+    if let Err(resp) =
+        crate::mode_middleware::check_mode_access("/api/autotuner/scaling-reset", mode)
+    {
+        return resp.into_response();
+    }
+
+    // ADV-S17-02 + ADV-S18-04 + ADV-S18-07 — the scope guard and the reset
+    // persist run as ONE `config_write_lock()` critical section (the guard
+    // read is re-verified INSIDE the locked region; ADV-S17-10's
+    // prescription, adopted). The persisted tuner_mode is the operator's
+    // saved operating point; the reset persist would key-replace it (and
+    // zero `target_watts`). Refuse over the three operator-authored modes,
+    // and fail-closed over a present-but-unparseable persisted mode; see
+    // the route docstring for the operator path (explicit
+    // PUT /api/autotuner/active first).
+    //
+    // The critical section is fully synchronous (file reads + one
+    // `write_toml_section_locked` publish); the guard drops BEFORE the
+    // async dispatch below — the config-write lock must never live across
+    // an `.await`.
+    let default_ths = default_autotuner_hashrate_target_ths(&state);
+    let mode = dcentrald_autotuner::config::TunerMode::HashrateTarget { ths: default_ths };
+    let outcome = {
+        let _cfg_write_guard = crate::atomic_io::config_write_lock();
+        match read_persisted_tuner_mode() {
+            PersistedTunerMode::Mode(persisted) => match scaling_reset_scope_refusal(&persisted) {
+                Some(kind) => ScalingResetPersistOutcome::RefusedOperatorPoint { kind, persisted },
+                None => ScalingResetPersistOutcome::from(persist_autotuner_mode_under_lock(&mode)),
+            },
+            // ADV-S18-07: present-but-unparseable refuses (fail-closed) —
+            // the old `try_into().ok()` collapsed this into "nothing to
+            // protect" and let the reset key-replace the unknown shape.
+            PersistedTunerMode::Unparseable(raw) => {
+                ScalingResetPersistOutcome::RefusedUnknownPersistedShape { raw }
+            }
+            PersistedTunerMode::Absent => {
+                ScalingResetPersistOutcome::from(persist_autotuner_mode_under_lock(&mode))
+            }
+        }
+    };
+    match outcome {
+        ScalingResetPersistOutcome::RefusedOperatorPoint { kind, persisted } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "status": "error",
+                "error": "scaling_reset_scope_refused",
+                "persisted_mode": &persisted,
+                "message": format!(
+                    "scaling-reset is scoped to the hashrate scaling dimension and refuses \
+                     to run while the persisted tuner_mode is {kind}: the reset persist \
+                     would silently REPLACE that operator-authored operating point (and \
+                     zero its watts field) instead of moving a scaling number. Move the \
+                     mode explicitly instead — PUT /api/autotuner/active with the \
+                     HashrateTarget default — then reset if still needed (ADV-S17-02)."
+                ),
+            })),
+        )
+            .into_response(),
+        ScalingResetPersistOutcome::RefusedUnknownPersistedShape { raw } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "status": "error",
+                "error": "scaling_reset_scope_refused",
+                "persisted_mode": &raw,
+                "message": format!(
+                    "scaling-reset refuses to run: the persisted [autotuner].tuner_mode is \
+                     present but not one of the six lawful modes (raw shape: {raw:?}) — an \
+                     unknown persisted tuner_mode shape, possibly written by a newer daemon \
+                     or hand-edited. The reset persist would key-replace a value this build \
+                     cannot even read; resolve the config explicitly (inspect \
+                     /data/dcentrald.toml, PUT /api/autotuner/active with a lawful mode) \
+                     before resetting (ADV-S18-07, fail-closed)."
+                ),
+            })),
+        )
+            .into_response(),
+        ScalingResetPersistOutcome::Persisted => {
+            let runtime_command = dispatch_autotuner_mode_command(&state, mode.clone()).await;
+            Json(autotuner_mode_response(
+                "scaling_reset",
+                &mode,
+                serde_json::json!({
+                    "current": default_ths,
+                    "desired": default_ths,
+                    "next": default_ths,
+                    "direction": "hold",
+                    "reset_scope": "active_tuner_target",
+                    "source": if state.state_rx.borrow().hashrate_ghs > 0.0 {
+                        "live_hashrate"
+                    } else {
+                        "saved_profile_or_family_default"
+                    }
+                }),
+                runtime_command,
+            ))
+            .into_response()
+        }
+        ScalingResetPersistOutcome::PersistFailed(message) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "status": "error", "message": message })),
         )
@@ -20853,14 +22606,56 @@ pub(super) async fn post_auth_setup(
             .into_response();
     }
 
-    let hash = crate::auth::hash_password(&body.password);
-    let mut auth_data = crate::auth::AuthData {
-        version: 2,
-        password_hash: hash,
-        api_token: None,
-        sessions: Vec::new(),
+    // Do not start an uncancellable password worker while Linux positively
+    // reports that its kernel CSPRNG is still initializing. The ordinary
+    // password/session cryptography remains unchanged when setup proceeds.
+    if crate::routes::telemetry_receipts::kernel_crng_initializing() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (axum::http::header::RETRY_AFTER, "5"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
+            Json(serde_json::json!({
+                "error": "Device security is initializing",
+                "detail": "Please retry password setup shortly.",
+                "retryable": true,
+            })),
+        )
+            .into_response();
+    }
+
+    // Keep normal Argon2 salt/session randomness and password hashing on
+    // the blocking pool. The positive Linux initialization signal above
+    // defers before starting this uncancellable work; unsupported kernels
+    // and other platforms retain their existing OS-CSPRNG behavior.
+    let password = body.password.clone();
+    let (auth_data, issued) = match tokio::task::spawn_blocking(move || {
+        let hash = crate::auth::hash_password(&password);
+        let mut auth_data = crate::auth::AuthData {
+            version: 2,
+            password_hash: hash,
+            api_token: None,
+            sessions: Vec::new(),
+        };
+        let issued = crate::auth::issue_session(&mut auth_data, Some("dashboard-setup"));
+        (auth_data, issued)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join_error) => {
+            tracing::error!(error = %join_error, "auth setup worker task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Failed to create session",
+                    "detail": "auth worker task failed",
+                })),
+            )
+                .into_response();
+        }
     };
-    let issued = crate::auth::issue_session(&mut auth_data, Some("dashboard-setup"));
 
     match crate::auth::save_auth(&auth_data) {
         Ok(()) => {
@@ -20954,7 +22749,30 @@ pub(super) async fn post_auth_session(
     // Auth succeeded — clear this IP's failure streak so a legitimate user is not
     // throttled by earlier typos (W9 C1 brute-force limiter).
     crate::auth::record_login_success(addr.ip());
-    let issued = crate::auth::issue_session(&mut auth_data, body.label.as_deref());
+    // release-hygiene 2026-10-14 (§4.4/1): token randomness (two
+    // getrandom-backed tokens per session) is acquired on the blocking
+    // pool so an entropy-drought login parks THIS request instead of the
+    // single tokio worker (watchdog would otherwise miss its kicks).
+    let label = body.label.clone();
+    let (auth_data, issued) = match tokio::task::spawn_blocking(move || {
+        let issued = crate::auth::issue_session(&mut auth_data, label.as_deref());
+        (auth_data, issued)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join_error) => {
+            tracing::error!(error = %join_error, "session issue worker task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Failed to create session",
+                    "detail": "auth worker task failed",
+                })),
+            )
+                .into_response();
+        }
+    };
 
     match crate::auth::save_auth(&auth_data) {
         Ok(()) => {
@@ -21003,8 +22821,30 @@ pub(super) async fn post_auth_session(
 pub(super) async fn post_auth_ws_ticket(headers: HeaderMap) -> impl IntoResponse {
     let authorization = headers
         .get("authorization")
-        .and_then(|value| value.to_str().ok());
-    match crate::auth::issue_ws_ticket(authorization) {
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+    // release-hygiene 2026-10-14 (§4.4/1): the ticket's token randomness
+    // rides the blocking pool for the same 1-CPU entropy-drought reason
+    // as post_auth_session.
+    let issued = match tokio::task::spawn_blocking(move || {
+        crate::auth::issue_ws_ticket(authorization.as_deref())
+    })
+    .await
+    {
+        Ok(issued) => issued,
+        Err(join_error) => {
+            tracing::error!(error = %join_error, "ws-ticket worker task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Failed to issue ticket",
+                    "detail": "auth worker task failed",
+                })),
+            )
+                .into_response();
+        }
+    };
+    match issued {
         Ok(issued) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({
@@ -21090,7 +22930,9 @@ pub(super) async fn delete_auth_session_current(headers: HeaderMap) -> impl Into
 pub(super) const SAFETY_ACK_FILE: &str = "/data/dcent/safety_ack.json";
 pub(super) const SETUP_FILE: &str = "/data/dcent/setup.json";
 pub(super) const ONBOARDING_FILE: &str = "/data/dcent/onboarding.json";
+const COMMISSIONING_INHIBIT_FILE: &str = "/data/dcent/commissioning.pending";
 pub(super) const INSTALL_INTENT_FILE: &str = "/data/dcent/install_intent.json";
+static ONBOARDING_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -21135,6 +22977,7 @@ pub(super) struct OnboardingStepState {
     circuit_configured: bool,
     mode_configured: bool,
     pool_configured: bool,
+    commissioning_pending: bool,
     complete: bool,
 }
 
@@ -21211,11 +23054,18 @@ pub(super) fn read_safety_acknowledged() -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn read_legacy_setup_completed_at() -> Option<String> {
-    read_json_value(SETUP_FILE).and_then(|v| {
+pub(super) fn read_legacy_setup_completed_at(path: &str, inhibited: bool) -> Option<String> {
+    if inhibited {
+        return None;
+    }
+    read_json_value(path).and_then(|v| {
+        if v.get("completed").and_then(|value| value.as_bool()) != Some(true) {
+            return None;
+        }
         v.get("completed_at")
             .and_then(|ts| ts.as_str())
-            .map(|s| s.to_string())
+            .map(str::to_owned)
+            .or_else(|| Some(chrono_now_iso()))
     })
 }
 
@@ -21313,7 +23163,7 @@ pub(super) fn shared_config_snapshot(
     let hostname = config_string(table, "general", "hostname");
     let profile = chip_type_to_chip_id(&hw.chip_type).and_then(MinerProfile::for_chip);
     SharedConfigSnapshot {
-        schema: CONFIG_SCHEMA_VERSION,
+        schema: dcent_schema::config::CONFIG_SCHEMA_VERSION,
         family: "antminer".to_string(),
         device_model: profile.map(|p| p.name).unwrap_or("Antminer").to_string(),
         board_target: antminer_board_target(hw),
@@ -21569,7 +23419,8 @@ pub(super) fn is_same_origin_setup_headers(headers: &HeaderMap) -> bool {
 }
 
 pub(super) fn onboarding_is_complete(state: &OnboardingState) -> bool {
-    state.steps.complete
+    !state.steps.commissioning_pending
+        && state.steps.complete
         && state.steps.mode_configured
         // Freedom-first: the circuit/breaker/safety acknowledgement is
         // strongly recommended but never forced. The operator can
@@ -21723,17 +23574,59 @@ pub(super) fn onboarding_phase_for(state: &OnboardingState) -> &'static str {
     }
 }
 
+pub fn onboarding_commissioning_pending() -> bool {
+    commissioning_inhibited() || read_json_value(ONBOARDING_FILE)
+        .and_then(|state| state.get("steps")?.get("commissioning_pending")?.as_bool())
+        .unwrap_or(false)
+}
+
+fn commissioning_inhibited() -> bool {
+    commissioning_inhibited_at(Path::new(COMMISSIONING_INHIBIT_FILE))
+}
+
+fn commissioning_inhibited_at(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn set_commissioning_inhibitor(pending: bool) -> std::io::Result<()> {
+    if pending {
+        return atomic_write(COMMISSIONING_INHIBIT_FILE, b"pending\n");
+    }
+    match std::fs::remove_file(COMMISSIONING_INHIBIT_FILE) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    // Completed onboarding and config have already been synchronized. A
+    // reappearing marker after power loss will safely require another retry.
+    if let Err(error) = std::fs::File::open("/data/dcent").and_then(|directory| directory.sync_all()) {
+        tracing::warn!(%error, "Could not synchronize commissioning marker removal");
+    }
+    Ok(())
+}
+
 pub(super) fn load_onboarding_state() -> OnboardingState {
+    let _guard = ONBOARDING_STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    load_onboarding_state_locked()
+}
+
+fn load_onboarding_state_locked() -> OnboardingState {
+    let commissioning_inhibited = commissioning_inhibited();
     let password_set = crate::auth::is_password_set();
     let token_issued = crate::auth::has_active_sessions();
     let safety_ack = read_safety_acknowledged();
-    let legacy_complete = std::path::Path::new(SETUP_FILE).exists();
     let install_origin = read_install_intent_field("install_origin");
     let bootstrap_transport = read_install_intent_field("bootstrap_transport");
     let hardening_profile = read_install_intent_field("hardening_profile");
 
     if let Some(value) = read_json_value(ONBOARDING_FILE) {
         if let Ok(mut state) = serde_json::from_value::<OnboardingState>(value) {
+            if commissioning_inhibited {
+                state.steps.commissioning_pending = true;
+                state.steps.complete = false;
+                state.completed_at = None;
+            }
             let now = chrono_now_iso();
             let mut dirty = false;
             if state.version == 0 {
@@ -21800,14 +23693,8 @@ pub(super) fn load_onboarding_state() -> OnboardingState {
             if reconcile_safety_opt_out(&mut state.steps) {
                 dirty = true;
             }
-            if legacy_complete && !state.steps.complete {
-                state.steps.complete = true;
-                state.steps.mode_configured = true;
-                state.steps.safety_ack = true;
-                dirty = true;
-            }
-            if state.steps.complete && state.completed_at.is_none() {
-                state.completed_at = read_legacy_setup_completed_at().or_else(|| Some(now.clone()));
+            if !state.steps.commissioning_pending && state.steps.complete && state.completed_at.is_none() {
+                state.completed_at = Some(now.clone());
                 dirty = true;
             }
             state.phase = onboarding_phase_for(&state).to_string();
@@ -21822,7 +23709,7 @@ pub(super) fn load_onboarding_state() -> OnboardingState {
     let mut state = OnboardingState {
         created_at: now.clone(),
         updated_at: now.clone(),
-        completed_at: read_legacy_setup_completed_at(),
+        completed_at: read_legacy_setup_completed_at(SETUP_FILE, commissioning_inhibited),
         ..OnboardingState::default()
     };
     state.auth.password_set = password_set;
@@ -21838,7 +23725,8 @@ pub(super) fn load_onboarding_state() -> OnboardingState {
         state.trust.hardening_profile = profile;
     }
     state.steps.safety_ack = safety_ack;
-    state.steps.complete = legacy_complete;
+    state.steps.commissioning_pending = commissioning_inhibited;
+    state.steps.complete = state.completed_at.is_some();
     if state.steps.complete {
         // Legacy completed setups predate structured onboarding; treat mode as satisfied
         // and safety as acknowledged so existing miners don't get forced back into
@@ -21871,7 +23759,8 @@ pub(super) fn update_onboarding_state<F>(mutate: F) -> std::result::Result<Onboa
 where
     F: FnOnce(&mut OnboardingState),
 {
-    let mut state = load_onboarding_state();
+    let _guard = ONBOARDING_STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = load_onboarding_state_locked();
     mutate(&mut state);
     if state.created_at.is_empty() {
         state.created_at = chrono_now_iso();
@@ -22000,7 +23889,23 @@ pub(super) async fn get_setup_status(
     let actively_mining = miner_is_actively_mining(&app_state.state_rx.borrow());
     let mining_ready =
         onboarding_is_mining_ready(&onboarding, solar_provider_runtime_adopted, actively_mining);
-    let needs_setup = !device_ready;
+    let psu_confirmation = psu_upgrade_confirmation();
+    let mut notices = upgrade_notices();
+    if notices.iter().any(|n| n == "confirm_pool") {
+        let saved = load_config_table_for_write().unwrap_or_default();
+        if let Some(pool) = saved.get("pool").and_then(toml::Value::as_table) {
+            let ready = |ep: &toml::Table| ["url", "worker"].iter().all(|key|
+                ep.get(*key).and_then(toml::Value::as_str).is_some_and(|v| !v.trim().is_empty()));
+            let backups_ready = ["failover1", "failover2"].iter().all(|key|
+                pool.get(*key).is_none_or(|ep| ep.as_table().is_some_and(ready)));
+            if ready(pool) && backups_ready {
+                notices.retain(|n| n != "confirm_pool");
+            }
+        }
+    }
+    let needs_pool = notices.iter().any(|n| n == "confirm_pool");
+    let gap_pending = !actively_mining && notices.iter().any(|n| n == "crash_cut_ack_required");
+    let needs_setup = !device_ready || psu_confirmation.is_some() || needs_pool;
     let password_opt_out = onboarding.auth.password_opt_out;
     let password_decision_made = onboarding_password_decision_made(&onboarding.auth);
     let safety_opt_out = onboarding.steps.safety_opt_out;
@@ -22027,8 +23932,10 @@ pub(super) async fn get_setup_status(
     };
     Json(serde_json::json!({
         "needs_setup": needs_setup,
+        "upgrade_notices": notices,
+        "psu_confirmation": if expose_details { psu_confirmation.as_ref() } else { None },
         "device_ready": device_ready,
-        "mining_ready": mining_ready,
+        "mining_ready": mining_ready && psu_confirmation.is_none() && !needs_pool && !gap_pending,
         "resume_requires_auth": onboarding.auth.password_set,
         // Freedom-first: surfaced so the dashboard can (a) drive the
         // self-clearing "no owner password" security warning and (b) treat
@@ -22417,6 +24324,19 @@ pub(super) async fn post_setup_pool(Json(body): Json<SetupPoolRequest>) -> impl 
         "Pool configured in setup wizard"
     );
 
+    // One setup transaction owns the pending marker, pool write and durable
+    // step. Completion uses the same lock order (onboarding, then config).
+    let _state_guard = ONBOARDING_STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut onboarding = load_onboarding_state_locked();
+    if onboarding_is_complete(&onboarding) {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({
+            "error": "Setup already complete; use the ordinary pool settings"
+        }))).into_response();
+    }
+    if body.url.as_deref().is_none_or(|s| s.trim().is_empty())
+        || body.worker.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return pool_validation_error("A setup pool requires a URL and worker".to_owned());
+    }
     if let Some(url) = body.url.as_deref().filter(|url| !url.trim().is_empty()) {
         if let Err(message) = validate_pool_url_support(url) {
             return pool_validation_error(message);
@@ -22444,6 +24364,16 @@ pub(super) async fn post_setup_pool(Json(body): Json<SetupPoolRequest>) -> impl 
             .as_ref()
             .map(|worker| !worker.trim().is_empty())
             .unwrap_or(false);
+    onboarding.steps.commissioning_pending = true;
+    let inhibit = {
+        let _config_guard = crate::atomic_io::config_write_lock();
+        set_commissioning_inhibitor(true).and_then(|_| save_onboarding_state(&onboarding))
+    };
+    if let Err(error) = inhibit {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+            "error": format!("Could not inhibit mining before saving the setup pool: {error}")
+        }))).into_response();
+    }
     let persisted = if !entries.is_empty() {
         write_toml_section("pool", &entries)
             .map(|_| true)
@@ -22456,10 +24386,11 @@ pub(super) async fn post_setup_pool(Json(body): Json<SetupPoolRequest>) -> impl 
     };
 
     if persisted {
-        if let Err(e) = update_onboarding_state(|state| {
-            state.steps.pool_configured = pool_configured;
-        }) {
-            tracing::warn!(error = %e, "Failed to update onboarding state after pool configuration");
+        onboarding.steps.pool_configured = pool_configured;
+        if let Err(error) = save_onboarding_state(&onboarding) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+                "error": format!("Could not record the pending setup pool: {error}")
+            }))).into_response();
         }
     }
 
@@ -22470,7 +24401,7 @@ pub(super) async fn post_setup_pool(Json(body): Json<SetupPoolRequest>) -> impl 
             "url": body.url,
             "worker": body.worker,
         },
-        "mining_ready": pool_configured,
+        "mining_ready": false,
     }))
     .into_response()
 }
@@ -22611,14 +24542,38 @@ pub(super) async fn post_setup_skip_safety() -> impl IntoResponse {
     }
 }
 
+/// Record a pending phase before publishing the mining config. If either write
+/// after that point fails, restarting remains management-only until a retry.
+fn commit_onboarding_setup(
+    mut state: OnboardingState,
+    enable_mining: bool,
+    mut save_state: impl FnMut(&OnboardingState) -> std::result::Result<(), String>,
+    save_mining: impl FnOnce(bool) -> std::result::Result<(), String>,
+    mut set_inhibitor: impl FnMut(bool) -> std::result::Result<(), String>,
+) -> std::result::Result<OnboardingState, String> {
+    state.steps.commissioning_pending = true;
+    state.steps.complete = false;
+    state.completed_at = None;
+    state.updated_at = chrono_now_iso();
+    state.phase = onboarding_phase_for(&state).to_string();
+    save_state(&state)?;
+    set_inhibitor(true)?;
+    save_mining(enable_mining)?;
+
+    state.steps.commissioning_pending = false;
+    state.steps.complete = true;
+    state.updated_at = chrono_now_iso();
+    state.completed_at = Some(state.updated_at.clone());
+    state.phase = onboarding_phase_for(&state).to_string();
+    save_state(&state)?;
+    set_inhibitor(false)?;
+    Ok(state)
+}
+
 /// POST /api/setup/complete -- Finalize first-boot setup.
 pub(super) async fn post_setup_complete() -> impl IntoResponse {
-    let onboarding = load_onboarding_state();
-    // Freedom-first: a password is strongly recommended but never forced.
-    // Completion is blocked ONLY when the operator has made no password
-    // decision at all (neither set one nor explicitly opted out). The
-    // wizard's "Continue without a password" / "Skip setup" paths call
-    // POST /api/setup/skip-password first, which flips password_opt_out.
+    let _guard = ONBOARDING_STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let onboarding = load_onboarding_state_locked();
     if !onboarding_password_decision_made(&onboarding.auth) {
         return (
             StatusCode::BAD_REQUEST,
@@ -22629,73 +24584,79 @@ pub(super) async fn post_setup_complete() -> impl IntoResponse {
         )
             .into_response();
     }
-    let enable_mining = onboarding.steps.pool_configured
-        && onboarding.steps.safety_ack
-        && onboarding.steps.mode_configured
-        && onboarding.steps.circuit_configured;
-    let data = serde_json::json!({
-        "completed": true,
-        "completed_at": chrono_now_iso(),
-    });
-    if let Some(parent) = std::path::Path::new(SETUP_FILE).parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if onboarding_is_complete(&onboarding) {
+        return Json(serde_json::json!({
+            "status": "ok",
+            "persisted": true,
+            "completed_at": onboarding.completed_at,
+            "message": "Setup is already complete.",
+        }))
+        .into_response();
     }
-    match atomic_write(
-        SETUP_FILE,
-        serde_json::to_string_pretty(&data).unwrap_or_default(),
-    ) {
-        Ok(()) => {
-            if let Err(e) = write_toml_section(
-                "mining",
-                &[("enabled", toml::Value::Boolean(enable_mining))],
-            ) {
-                tracing::error!(error = %e, "Failed to persist mining enabled state during setup completion");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": "Failed to finalize setup",
-                        "detail": e,
-                    })),
-                )
-                    .into_response();
-            }
-            if let Err(e) = update_onboarding_state(|state| {
-                state.steps.complete = true;
-            }) {
-                tracing::warn!(error = %e, "Failed to update onboarding state after setup completion");
-            }
-            // W1.1 default-credential lockdown: flip the dropbear gate
-            // now that the wizard has completed (Argon2id password is
-            // set, onboarding is finalized). Failure here must NOT block
-            // setup completion -- the operator can still re-run the
-            // helper from the dashboard. We log loudly so the dashboard
-            // log tail surfaces it.
-            if let Err(e) = invoke_enable_ssh_helper("wizard") {
-                tracing::warn!(
-                    error = %e,
-                    "Failed to enable SSH gate after wizard completion; SSH stays disabled until dcent-enable-ssh runs"
-                );
-            }
-            tracing::info!("First-boot setup completed");
+    if !onboarding.steps.mode_configured || !(onboarding.steps.safety_ack || onboarding.steps.safety_opt_out) {
+        return (
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "status": "ok",
-                "message": if enable_mining {
-                    "Setup complete — reboot to begin mining with your configured pool."
-                } else {
-                    "Setup complete — reboot to enter dashboard-ready idle mode. Mining stays disabled until you opt in."
-                },
-            }))
-            .into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": "Failed to save setup state",
-                "detail": e.to_string(),
+                "error": "Commissioning decisions required",
+                "detail": "Choose an operating mode and record a safety decision before completing setup",
             })),
-        )
-            .into_response(),
+        ).into_response();
     }
+
+    let enable_mining = read_config_table_or_default().get("mining")
+        .and_then(|section| section.get("enabled")).and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let result = commit_onboarding_setup(
+        onboarding,
+        enable_mining,
+        |state| save_onboarding_state(state).map_err(|error| error.to_string()),
+        // Setup must not rewrite the live owner intent. A concurrent pause
+        // therefore remains effective when commissioning finishes.
+        |_| Ok(()),
+        |pending| set_commissioning_inhibitor(pending).map_err(|error| error.to_string()),
+    );
+    let committed = match result {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::error!(%error, "Failed to finalize setup");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Failed to finalize setup",
+                    "detail": error,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    // Current readers use the structured completion. Keep the old marker for
+    // older images, and only publish it after committing both settings.
+    let legacy = serde_json::json!({
+        "completed": true,
+        "completed_at": committed.completed_at,
+    });
+    if let Err(error) = atomic_write(SETUP_FILE, legacy.to_string()) {
+        tracing::warn!(%error, "Could not mirror completed setup to legacy marker");
+    }
+    drop(_guard);
+    if let Err(error) = invoke_enable_ssh_helper("wizard") {
+        tracing::warn!(%error, "Could not enable SSH after setup completion");
+    }
+    crate::cold_activation::request_initial_idle_activation();
+    tracing::info!(enable_mining, "First-boot setup completed");
+    Json(serde_json::json!({
+        "status": "ok",
+        "persisted": true,
+        "completed_at": committed.completed_at,
+        "mining_enabled": enable_mining,
+        "message": if enable_mining {
+            "Setup complete. Mining waits for an owner pool and runtime admission."
+        } else {
+            "Setup complete — reboot to enter dashboard-ready idle mode. Check pool and commissioning status in the dashboard."
+        },
+    }))
+    .into_response()
 }
 
 /// Get current time as ISO 8601 string (no chrono dependency).
@@ -23158,6 +25119,44 @@ pub(super) fn integration_up_from_config_table(
     (mqtt, webhook)
 }
 
+/// Chain-observability lane (wave 12): project the watched
+/// `MinerState::chain_tag_ledger` snapshot into the pure Prometheus
+/// encoder's `ChainTagLedgerMetric` (1:1 numeric copy; the encoder owns
+/// family names + labels). Pure + host-testable.
+pub(super) fn chain_tag_metric_from_snapshot(
+    snapshot: &crate::ChainTagLedgerSnapshot,
+) -> dcentrald_api_types::prometheus_metrics::ChainTagLedgerMetric {
+    use dcentrald_api_types::prometheus_metrics::{
+        ChainTagGenerationMetric, ChainTagLedgerMetric, ChainTagPathMetric,
+    };
+    ChainTagLedgerMetric {
+        paths: snapshot
+            .paths
+            .iter()
+            .map(|p| ChainTagPathMetric {
+                path: p.path.clone(),
+                tagged: p.tagged,
+                tagged_by_slot: p.tagged_by_slot,
+                slot0_degenerate: p.slot0_degenerate,
+                not_taggable: p.not_taggable,
+                refused: p.refused,
+            })
+            .collect(),
+        retag_by_generation: snapshot
+            .retag_by_generation
+            .iter()
+            .map(|g| ChainTagGenerationMetric {
+                generation: g.generation.clone(),
+                tagged: g.tagged,
+            })
+            .collect(),
+        checks: snapshot.checks,
+        matched: snapshot.matched,
+        mismatched: snapshot.mismatched,
+        out_of_range: snapshot.out_of_range,
+    }
+}
+
 pub(super) fn build_prometheus_snapshot(
     miner: &crate::MinerState,
     power: &dcentrald_autotuner::LivePowerEstimate,
@@ -23171,11 +25170,31 @@ pub(super) fn build_prometheus_snapshot(
     // not configured and its `dcentrald_integration_up` sample is omitted.
     mqtt_integration_up: Option<bool>,
     webhook_integration_up: Option<bool>,
+    // wave6d F8 — current unix seconds, passed in (not sampled) so the
+    // builder stays pure/host-testable. Used for read-time ages such as the
+    // SV2 custom-job age.
+    now_s: u64,
 ) -> dcentrald_api_types::prometheus_metrics::PrometheusSnapshot {
     use dcentrald_api_types::prometheus_metrics::{
         ChainMetric, FanMetric, PrometheusSnapshot, SerialEndpointMetric,
     };
     let power_projection = project_power_telemetry(power, miner, hardware);
+
+    //  H5: same D-1 per-chain hashrate/voltage provenance projection
+    // the live `/api/status` surface serves, so the scrape never shows a
+    // bare per-chain 0 under a live topline and the chain-history ring and
+    // Prometheus agree on every point.
+    let profile_default_voltage_mv = crate::rest::chip_type_to_chip_id(&hardware.chip_type)
+        .and_then(|chip_id| {
+            dcentrald_asic::drivers::MinerProfile::for_chip(chip_id)
+                .map(|profile| profile.default_voltage_mv)
+        })
+        .unwrap_or(0);
+    let projection = crate::rest::project_chain_telemetry_live(
+        &miner.chains,
+        miner.hashrate_ghs,
+        profile_default_voltage_mv,
+    );
 
     // Per-fan: prefer the detailed per-fan readings; fall back to the
     // single legacy aggregate fan when no per-fan list is published.
@@ -23196,6 +25215,20 @@ pub(super) fn build_prometheus_snapshot(
                 pwm_percent: f.pwm_percent,
             })
             .collect()
+    };
+
+    // wave6d F8 (G6) — SV2 session/reconnect state from the same MinerState
+    // watch channel the REST `/api/pool/sv2/*` routes read (populated by the
+    // daemon from real StratumStatus events). No SV2 evidence at all =>
+    // `sv2_session_state = None` and the encoder omits the whole
+    // `dcentrald_sv2_*` family set (never a fabricated "down").
+    let sv2_session = miner.pool.sv2_session.as_ref();
+    let sv2_session_state = if sv2_session.is_some() {
+        Some("up".to_string())
+    } else if miner.pool.auto_fallback_active {
+        Some("auto_fallback".to_string())
+    } else {
+        None
     };
 
     PrometheusSnapshot {
@@ -23233,13 +25266,20 @@ pub(super) fn build_prometheus_snapshot(
         chains: miner
             .chains
             .iter()
-            .map(|c| ChainMetric {
+            .zip(projection.iter())
+            .map(|(c, proj)| ChainMetric {
                 id: c.id,
                 chips: c.chips as u32,
                 frequency_mhz: c.frequency_mhz as u32,
                 voltage_mv: c.voltage_mv as u32,
+                //  H5: provenance rides onto the scrape surface so
+                // the encoder can omit no-data temps (nulls-never-zeros)
+                // and tag hashrate estimates — same vocabulary the live
+                // `/api/status` chains[] serves.
                 temp_c: c.temp_c,
-                hashrate_ghs: c.hashrate_ghs,
+                temp_source: c.temp_source.clone(),
+                hashrate_ghs: proj.hashrate_ghs,
+                hashrate_source: Some(proj.hashrate_source.to_string()),
                 errors: c.errors as u64,
             })
             .collect(),
@@ -23266,6 +25306,28 @@ pub(super) fn build_prometheus_snapshot(
             .collect(),
         chains_scope: miner.chains_scope.clone(),
         fans,
+        //  P5 — PSU temperature feed point. Genuinely decodable PSU
+        // temperature, per the HAL driver evidence today, does not exist on
+        // any admitted platform:
+        //   - `psu.rs` (APW121215a, fw=0x71 PIC16F1704 disassembly ground
+        //     truth): the observation opcode set is DEVICE_TYPE /
+        //     FW_VERSION / READ_COUNTER / READ_RAM_WORD — no temperature
+        //     opcode (PSU_PROTOCOL_BIBLE comparison: APW12 temperature
+        //     "Not available");
+        //   - `psu_apw12_smbus.rs`: the READ_TELEMETRY 32-byte block layout
+        //     (RE2 `apw12_telemetry_t`) documents volts/current/power/
+        //     status only — no temperature field;
+        //   - `psu_apw12_plus.rs`: the register model with TEMP1..3
+        //     (0x0A-0x0C) is quarantined — no production constructor and no
+        //     admitted platform (three independent firmware sources refute
+        //     the register association for observed S21 APW121215a/f paths);
+        //   - `psu_apw_uart_tunnel.rs` / BB `bb_pic_lm75`: replies carry no
+        //     admitted PSU sensor identity.
+        // Emit `dcentrald_psu_temp_c` samples ONLY when genuine PSU temperature
+        // telemetry has been published into `parity_plus::publish_psu_stats`.
+        // Remains empty (omitted from Prometheus exposition, never a fake 0) on
+        // platforms without a proven PSU temperature sensor.
+        psu_temps: crate::parity_plus::current_psu_temp_metrics(),
         // W17 fleet/Grafana parity — surface the W9/W15 autotuner-silicon +
         // Wave-G chip-imbalance telemetry on the Prometheus consumer too (the
         // dashboard got it in W16). All detail fields stay `None` until real
@@ -23295,6 +25357,56 @@ pub(super) fn build_prometheus_snapshot(
         pool_label: dcentrald_stratum::pool_api::sanitize_pool_url(&miner.pool.url),
         worker_label: dcentrald_common::wallet_mask::mask_wallet(&miner.pool.worker),
         donation_active: miner.pool.donating,
+        // Donation-observability lane (wave 11): project the client-owned
+        // donation metrics snapshot (counters, phase gauge, fallback state)
+        // into the Prometheus detail families. `None` until the first
+        // DonationMetricsUpdated event — the families are then omitted
+        // entirely (never a fabricated 0).
+        donation_metrics: miner.pool.donation_metrics.as_ref().map(|m| {
+            dcentrald_api_types::prometheus_metrics::DonationMetricsMetric {
+                enabled: m.enabled,
+                percent: m.percent as f64,
+                phase: m.phase.clone(),
+                windows: m.windows,
+                donated_time_s: m.donated_time_s,
+                shares_submitted: m.shares_submitted,
+                shares_accepted: m.shares_accepted,
+                shares_rejected: m.shares_rejected,
+                user_to_donation_switches: m.user_to_donation_switches,
+                donation_to_user_switches: m.donation_to_user_switches,
+                transitions_total: m.transitions_total,
+                fallback_switches: m.fallback_switches,
+                on_fallback: m.on_fallback,
+            }
+        }),
+        // Chain-observability lane (wave 12): project the mining runtime's
+        // §9.6 chain-tag ledger snapshot (producer derivation counters +
+        // consumer cross-check verdicts) into the Prometheus detail
+        // families. `None` until the first mining-loop publish — the
+        // families are then omitted entirely (never a fabricated 0).
+        chain_tag_ledger: miner.chain_tag_ledger.as_ref().map(chain_tag_metric_from_snapshot),
+        // wave6d F8 (G6) — SV2 gauges/counters from the live session
+        // snapshot. Detail fields are `None` while their datum is absent so
+        // the encoder omits them instead of fabricating zeros. Share
+        // counters mirror the global counters while SV2 is the ACTIVE
+        // protocol (same convention as the {pool,worker}-labeled counters).
+        sv2_session_state,
+        sv2_channel_id: sv2_session.and_then(|session| session.channel_id),
+        sv2_handshake_latency_ms: sv2_session.map(|session| session.handshake_latency_ms),
+        sv2_noise_nonce_tx: sv2_session.map(|session| session.noise_nonce_tx),
+        sv2_noise_nonce_rx: sv2_session.map(|session| session.noise_nonce_rx),
+        sv2_messages_sent_total: sv2_session.map(|session| session.messages_sent),
+        sv2_messages_received_total: sv2_session.map(|session| session.messages_received),
+        sv2_bytes_encrypted_total: sv2_session.map(|session| session.bytes_encrypted),
+        sv2_bytes_decrypted_total: sv2_session.map(|session| session.bytes_decrypted),
+        sv2_shares_accepted_total: sv2_session.map(|_| miner.accepted),
+        sv2_shares_rejected_total: sv2_session.map(|_| miner.rejected),
+        sv2_auto_retry_after_seconds: miner.pool.auto_retry_sv2_after_s,
+        sv2_custom_job_age_seconds: miner
+            .pool
+            .sv2_custom_job
+            .as_ref()
+            .map(|job| now_s.saturating_sub(job.updated_at_s)),
         mqtt_integration_up,
         webhook_integration_up,
     }
@@ -23332,8 +25444,11 @@ pub(super) async fn get_metrics(State(state): State<Arc<AppState>>) -> impl Into
     // P3-2: post-write-fresh in-memory config cache instead of re-parsing
     // dcentrald.toml on every Prometheus scrape. An empty table (absent config)
     // yields (None, None), identical to the prior unwrap_or((None, None)).
-    let (mqtt_integration_up, webhook_integration_up) =
-        integration_up_from_config_table(&state.config_cache.snapshot());
+    let config = state.config_cache.snapshot();
+    let (_, webhook_integration_up) = integration_up_from_config_table(&config);
+    let mqtt_integration_up = config.get("mqtt").map(|_| {
+        crate::mqtt::mqtt_runtime_status().is_some_and(|status| status.phase == "connected")
+    });
 
     let snapshot = build_prometheus_snapshot(
         &miner,
@@ -23345,6 +25460,7 @@ pub(super) async fn get_metrics(State(state): State<Arc<AppState>>) -> impl Into
         thermal.as_ref(),
         mqtt_integration_up,
         webhook_integration_up,
+        now_s,
     );
     let body = snapshot.to_exposition();
     (
@@ -23553,8 +25669,11 @@ pub(super) fn read_fw_printenv_key(key: &str) -> Option<String> {
     }
 }
 
-async fn read_running_board_target_for_update() -> std::result::Result<String, String> {
-    let path = Path::new(SYSTEM_BOARD_TARGET_PATH);
+pub(crate) async fn read_running_board_target_for_update() -> std::result::Result<String, String> {
+    read_board_target_marker_at(Path::new(SYSTEM_BOARD_TARGET_PATH)).await
+}
+
+pub(super) async fn read_board_target_marker_at(path: &Path) -> std::result::Result<String, String> {
     let metadata = tokio::fs::symlink_metadata(path).await.map_err(|error| {
         format!(
             "OTA policy: failed to inspect canonical board target marker '{}': {error}",
@@ -23583,10 +25702,69 @@ async fn read_running_board_target_for_update() -> std::result::Result<String, S
         .map_err(|error| format!("OTA policy: invalid canonical board target marker: {error}"))
 }
 
+/// Process-wide atomic lock preventing concurrent streaming OTA uploads.
+static SYSTEM_UPGRADE_UPLOAD_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct SystemUpgradeUploadGuard;
+
+impl SystemUpgradeUploadGuard {
+    fn try_acquire() -> Option<Self> {
+        SYSTEM_UPGRADE_UPLOAD_IN_PROGRESS
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SystemUpgradeUploadGuard {
+    fn drop(&mut self) {
+        SYSTEM_UPGRADE_UPLOAD_IN_PROGRESS.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Purge stale staging entries under `stage_root` before writing a new upload
+/// so partial/abandoned uploads never exhaust embedded `/tmp` or `/data` space.
+async fn purge_stale_upgrade_stage_root(stage_root: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(stage_root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = tokio::fs::remove_dir_all(&path).await;
+        } else {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+/// Durability helper: `fsync` a directory so newly created entries survive
+/// unexpected power loss.
+async fn sync_directory_durably(dir: &Path) -> std::io::Result<()> {
+    let dir_handle = tokio::fs::File::open(dir).await?;
+    dir_handle.sync_all().await
+}
+
 pub(super) async fn post_system_upgrade(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
+    let _upload_guard = match SystemUpgradeUploadGuard::try_acquire() {
+        Some(guard) => guard,
+        None => {
+            return system_upgrade_error(
+                StatusCode::CONFLICT,
+                "Another firmware upload or upgrade is already in progress",
+            );
+        }
+    };
+
     let descriptor = current_antminer_capability_descriptor(&state);
     if let Some(error) = runtime_capability_guard_error(
         &descriptor,
@@ -23709,6 +25887,9 @@ pub(super) async fn post_system_upgrade(
             );
         }
 
+        // Reclaim stale staged uploads before allocating a new staging directory.
+        purge_stale_upgrade_stage_root(Path::new(SYSTEM_UPGRADE_STAGE_ROOT)).await;
+
         let stage_dir = format!("{}/{}", SYSTEM_UPGRADE_STAGE_ROOT, uuid::Uuid::new_v4());
         if let Err(err) = tokio::fs::create_dir_all(&stage_dir).await {
             return system_upgrade_error(
@@ -23766,6 +25947,22 @@ pub(super) async fn post_system_upgrade(
             return system_upgrade_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to flush staged package to disk: {err}"),
+            );
+        }
+        if let Err(err) = output.sync_all().await {
+            return system_upgrade_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to fsync staged package to disk: {err}"),
+            );
+        }
+        if let Err(err) = sync_directory_durably(Path::new(&stage_dir)).await {
+            tracing::warn!(stage_dir = %stage_dir, error = %err, "Stage directory fsync failed");
+        }
+        if let Err(err) = sync_directory_durably(Path::new(SYSTEM_UPGRADE_STAGE_ROOT)).await {
+            tracing::warn!(
+                stage_root = SYSTEM_UPGRADE_STAGE_ROOT,
+                error = %err,
+                "Stage root directory fsync failed"
             );
         }
 
@@ -23967,7 +26164,53 @@ async fn finish_staged_sysupgrade(
     // allow_downgrade is hard-false (matches the advertised default).
     let candidate_version = authorized_sysupgrade.version().to_string();
     {
-        let current_version = env!("CARGO_PKG_VERSION");
+        // OTA-6 (2026-11-05): ONE rollback oracle on the write paths. The
+        // channel path has always reconciled against the SIGNED runtime-image
+        // version (channel_update::context ->
+        // verify_installed_runtime_image(..., env!("CARGO_PKG_VERSION"))); this
+        // shared finish path used to floor on the raw daemon build version, so
+        // a lab daemon overlaid on an older image could skew the Rust floor
+        // (the shell floor in sysupgrade still guarded — two oracles is one
+        // too many). Verify the installed runtime image against the running
+        // board and THIS build, then floor assess_rollback on its SIGNED
+        // version: on a coherent image this is byte-identical to the old
+        // behavior (verify asserts version equality), and an incoherent image
+        // now refuses the write instead of scheduling from a skewed floor.
+        let runtime_image = match crate::runtime_image::verify_installed_runtime_image(
+            &running_board_target,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .await
+        {
+            Ok(image) => image,
+            Err(message) => {
+                tracing::warn!(
+                    staged_path = %staged_path,
+                    running_board_target = %running_board_target,
+                    runtime_image_error = %message,
+                    "sysupgrade refused: the signed runtime image could not be verified as the rollback floor oracle"
+                );
+                crate::push_audit_event(
+                    &state,
+                    "operator",
+                    dcentrald_api_types::audit_log::AuditEvent::Free {
+                        category: "firmware_update".to_string(),
+                        message: format!(
+                            "Sysupgrade refused: runtime-image version oracle unavailable: {message}"
+                        ),
+                    },
+                );
+                return system_upgrade_error(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Refusing sysupgrade: the running firmware version could not be \
+                         established from the signed runtime image ({message}). DCENT_OS will \
+                         not schedule a flash from an unreconciled version floor."
+                    ),
+                );
+            }
+        };
+        let current_version = runtime_image.version();
         let verdict = dcentrald_api_types::ota_rollback_protection::assess_rollback(
             &candidate_version,
             current_version,
@@ -24112,6 +26355,289 @@ async fn finish_staged_sysupgrade(
             "reused_staged_path": reused_staged_path,
         })),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Extended API Diagnostics & Live Control Handlers
+// ---------------------------------------------------------------------------
+
+/// `GET /api/diagnostics/errors` -- Active fault list + 10-entry persistent
+/// recent error ring (ePIC v1.28.4 parity-plus).
+pub(super) async fn get_diagnostics_errors() -> impl IntoResponse {
+    let snap = crate::parity_plus::miner_errors_snapshot();
+    Json(serde_json::json!({
+        "status": "ok",
+        "capacity": snap.capacity,
+        "active_count": snap.active_errors.len(),
+        "recent_count": snap.recent_errors.len(),
+        "active_errors": snap.active_errors,
+        "recent_errors": snap.recent_errors,
+    }))
+}
+
+fn csv_escape_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// `GET /api/chains/:id/eeprom.csv` -- Read-only RFC-4180 CSV export of
+/// observed chain board metadata without touching hardware EEPROM `0x50-0x57`.
+pub(super) async fn get_chain_eeprom_csv(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(chain_id): axum::extract::Path<u8>,
+) -> Response {
+    let miner = state.state_rx.borrow().clone();
+    let hardware = state
+        .hardware_info
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let Some(chain) = miner.chains.iter().find(|c| c.id == chain_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("Chain {} not found", chain_id),
+            })),
+        )
+            .into_response();
+    };
+
+    let board_model = hardware
+        .hb_type
+        .as_deref()
+        .unwrap_or(hardware.control_board.as_str());
+    let temp_source = chain.temp_source.as_deref().unwrap_or("unknown");
+
+    let mut csv = String::from(
+        "chain_id,model,chip_type,chips,frequency_mhz,voltage_mv,temp_c,temp_source,hashrate_ghs,errors,status,eeprom_access\n",
+    );
+    csv.push_str(&format!(
+        "{},{},{},{},{},{},{:.2},{},{:.2},{},{},read_only_snapshot\n",
+        chain.id,
+        csv_escape_field(board_model),
+        csv_escape_field(&hardware.chip_type),
+        chain.chips,
+        chain.frequency_mhz,
+        chain.voltage_mv,
+        chain.temp_c,
+        csv_escape_field(temp_source),
+        chain.hashrate_ghs,
+        chain.errors,
+        csv_escape_field(&chain.status),
+    ));
+
+    let disposition = format!("attachment; filename=\"chain-{chain_id}-eeprom.csv\"");
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(axum::http::header::CONTENT_DISPOSITION, disposition)
+        .body(axum::body::Body::from(csv))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CgMinerHttpQuery {
+    pub command: String,
+    #[serde(default)]
+    pub parameter: Option<String>,
+}
+
+/// Read-only allowlist for HTTP GET `/api/command?command=<cgm>` so a GET query
+/// can never execute state-mutating CGMiner commands.
+fn is_read_only_http_cgminer_command(command: &str) -> bool {
+    matches!(
+        command.trim().to_ascii_lowercase().as_str(),
+        "version"
+            | "summary"
+            | "devs"
+            | "edevs"
+            | "pools"
+            | "stats"
+            | "estats"
+            | "config"
+            | "coin"
+            | "devdetails"
+            | "tempctrl"
+            | "fans"
+            | "power"
+            | "limits"
+            | "profiles"
+            | "groups"
+            | "session"
+            | "healthchipget"
+            | "healthctrl"
+    )
+}
+
+/// `GET /api/command?command=<cgm>` -- HTTP CGMiner compatibility shim for
+/// `pyasic`, `hass-miner`, and HTTP CGMiner fleet tooling.
+pub(super) async fn get_cgminer_http_command(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CgMinerHttpQuery>,
+) -> Response {
+    let raw_cmd = query.command.trim();
+    if raw_cmd.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Missing required 'command' query parameter",
+            })),
+        )
+            .into_response();
+    }
+    let normalized = raw_cmd.to_ascii_lowercase();
+    if !is_read_only_http_cgminer_command(&normalized) {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(serde_json::json!({
+                "error": format!("CGMiner command '{}' is not permitted on HTTP GET /api/command", normalized),
+                "read_only": true,
+            })),
+        )
+            .into_response();
+    }
+    let cmd = crate::cgminer::CgMinerCommand {
+        command: normalized,
+        parameter: query.parameter.filter(|p| !p.trim().is_empty()),
+    };
+    let loopback: std::net::SocketAddr = ([127, 0, 0, 1], 0).into();
+    let reply = crate::cgminer::handle_command_from_peer(&state, &cmd, loopback).await;
+    (StatusCode::OK, Json(reply)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LogStreamQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/logs/stream` -- W3C Server-Sent Events (`text/event-stream`)
+/// wallet-masked live log stream endpoint.
+pub(super) async fn get_logs_stream(Query(query): Query<LogStreamQuery>) -> Response {
+    let limit = query.limit.unwrap_or(50);
+    let entries = crate::parity_plus::recent_log_lines(limit);
+    let body = crate::parity_plus::render_sse_log_payload(&entries, 2000);
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "text/event-stream; charset=utf-8",
+        )
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// `GET /api/openapi.json` -- OpenAPI 3.1.0 machine-readable specification
+/// synthesized dynamically from the mounted route compatibility manifest.
+pub(super) async fn get_openapi_spec() -> impl IntoResponse {
+    let manifest = build_api_compatibility_manifest_response();
+    let mut paths = serde_json::Map::new();
+    for surface in manifest.surfaces {
+        for route in surface.routes {
+            let method_key = route.method.to_ascii_lowercase();
+            let entry = paths
+                .entry(route.path.to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert(
+                    method_key,
+                    serde_json::json!({
+                        "summary": format!("{} ({})", route.path, route.support),
+                        "description": route.provenance,
+                        "tags": [surface.id],
+                        "x-mutates": route.mutates,
+                        "responses": {
+                            "200": { "description": "Successful response" }
+                        }
+                    }),
+                );
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "DCENT_OS dcentrald REST API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "license": { "name": "GPL-3.0" },
+            "x-dev-fee-default-percent": 0.0,
+        },
+        "paths": paths,
+        "components": {
+            "schemas": {
+                "PsuStats": {
+                    "type": "object",
+                    "properties": {
+                        "vin_v": { "type": ["number", "null"] },
+                        "vout_v": { "type": ["number", "null"] },
+                        "iin_a": { "type": ["number", "null"] },
+                        "iout_a": { "type": ["number", "null"] },
+                        "target_v": { "type": ["number", "null"] },
+                        "temp_c": { "type": ["number", "null"] },
+                        "fault_flags": { "type": "integer" },
+                        "source": { "type": "string" }
+                    }
+                },
+                "MinerErrorEntry": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string" },
+                        "severity": { "type": "string" },
+                        "message": { "type": "string" },
+                        "chain_id": { "type": ["integer", "null"] },
+                        "observed_at_s": { "type": "integer" },
+                        "active": { "type": "boolean" }
+                    }
+                },
+                "PoolDiffPlan": {
+                    "type": "object",
+                    "properties": {
+                        "applied": { "type": "boolean" },
+                        "mode": { "type": "string" },
+                        "restart_required": { "type": "boolean" },
+                        "generation": { "type": "integer" },
+                        "keep_count": { "type": "integer" },
+                        "stop_count": { "type": "integer" },
+                        "start_count": { "type": "integer" }
+                    }
+                }
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
+mod parity_plus_ota_tests {
+    use super::*;
+
+    #[test]
+    fn ota_upload_lock_rejects_concurrent_upload_and_releases_on_drop() {
+        let guard = SystemUpgradeUploadGuard::try_acquire().expect("first lock acquires");
+        assert!(
+            SystemUpgradeUploadGuard::try_acquire().is_none(),
+            "concurrent OTA upload must fail with 409 Conflict"
+        );
+        drop(guard);
+        assert!(
+            SystemUpgradeUploadGuard::try_acquire().is_some(),
+            "lock must release cleanly on drop"
+        );
+    }
+
+    #[test]
+    fn cgminer_http_shim_blocks_mutating_commands_on_get() {
+        assert!(is_read_only_http_cgminer_command("summary"));
+        assert!(is_read_only_http_cgminer_command("pools"));
+        assert!(is_read_only_http_cgminer_command("devs"));
+        assert!(!is_read_only_http_cgminer_command("restart"));
+        assert!(!is_read_only_http_cgminer_command("addpool"));
+        assert!(!is_read_only_http_cgminer_command("tempctrlset"));
+    }
 }
 
 ///  HIGH-1/2/3 (2026-05-24) inline tests for the pure helpers
@@ -24336,7 +26862,17 @@ mod capability_contract_tests {
 
         assert_eq!(descriptor.support, CapabilitySupportTier::Unknown);
         assert_eq!(descriptor.identity.confidence, IdentityConfidence::Low);
-        assert!(descriptor.fail_safe.read_only);
+        // The am1-t9 registration (S9-generation completion wave, capture-first
+        // lineage row) makes the board_target KNOWN, so the exact-declaration
+        // carve-out applies: pool/config persistence is allowed with NO
+        // physical-control grant — not the fully-read-only posture of the
+        // pre-registration era, and never the S9 beta anchor's mutation set.
+        assert!(!descriptor.fail_safe.read_only);
+        assert!(!descriptor.fail_safe.mining_start_allowed);
+        assert!(descriptor.fail_safe.mutating_routes_allowed);
+        assert!(!descriptor
+            .runtime_caps
+            .contains(&RuntimeCapability::PowerControl));
     }
 
     #[test]
@@ -24470,13 +27006,13 @@ mod capability_contract_tests {
         );
         assert!(!public_metadata.toolbox.install_command.is_empty());
 
-        let lab_zynq = declared_hardware("BM1397", "am2-s19pro", "am2-s19pro");
-        let lab_metadata = update_metadata_payload(&empty_miner(), &lab_zynq);
-        assert_eq!(lab_metadata.board_target, "am2-s19pro");
-        assert_eq!(lab_metadata.package_type, "sysupgrade");
-        assert!(lab_metadata.inactive_slot_supported);
-        assert_eq!(lab_metadata.upload_endpoint, None);
-        assert!(lab_metadata.toolbox.install_command.is_empty());
+        let s19pro_zynq = declared_hardware("BM1398", "am2-s19pro", "am2-s19pro");
+        let s19pro_metadata = update_metadata_payload(&empty_miner(), &s19pro_zynq);
+        assert_eq!(s19pro_metadata.board_target, "am2-s19pro");
+        assert_eq!(s19pro_metadata.package_type, "sysupgrade");
+        assert!(s19pro_metadata.inactive_slot_supported);
+        assert_eq!(s19pro_metadata.upload_endpoint, None);
+        assert!(s19pro_metadata.toolbox.install_command.is_empty());
 
         let amlogic = declared_hardware("BM1368", "AML Amlogic", "am3-s21");
         let amlogic_metadata = update_metadata_payload(&empty_miner(), &amlogic);
@@ -24489,12 +27025,21 @@ mod capability_contract_tests {
         let cv_metadata = update_metadata_payload(&empty_miner(), &cv);
         assert_eq!(cv_metadata.board_target, "cv1835-s19jpro");
         assert_eq!(
-            cv_metadata.package_type, "none",
-            "CV1835 is evidence-only: BoardDesc denies installation and declares no artifact lane"
+            cv_metadata.package_type, "sysupgrade",
+            "0.11.0 Wave-2 promoted CV1835 targets declare the reversible /nvdata p3 sysupgrade lane"
         );
-        assert!(!cv_metadata.inactive_slot_supported);
+        assert!(cv_metadata.inactive_slot_supported);
         assert_eq!(cv_metadata.upload_endpoint, None);
         assert!(cv_metadata.toolbox.install_command.is_empty());
+
+        // Genuinely uncaptured targets must still declare no artifact lane or browser OTA.
+        let uncaptured_cv = declared_hardware("RUNTIME-DISCOVERED", "CVITEK CV1835", "cv1835-u3s19xph");
+        let uncaptured_cv_metadata = update_metadata_payload(&empty_miner(), &uncaptured_cv);
+        assert_eq!(uncaptured_cv_metadata.board_target, "cv1835-u3s19xph");
+        assert_eq!(uncaptured_cv_metadata.package_type, "none");
+        assert!(!uncaptured_cv_metadata.inactive_slot_supported);
+        assert_eq!(uncaptured_cv_metadata.upload_endpoint, None);
+        assert!(uncaptured_cv_metadata.toolbox.install_command.is_empty());
 
         let unknown_metadata =
             update_metadata_payload(&empty_miner(), &crate::HardwareInfo::default());
@@ -24798,11 +27343,14 @@ mod group_b_monitoring_profiles_tests {
                 sv2_session: None,
                 sv2_session_source: crate::pool_quality_honest_default_source(),
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 donating: false,
                 donating_source: crate::pool_quality_honest_default_source(),
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: crate::pool_quality_honest_default_source(),
@@ -24824,6 +27372,9 @@ mod group_b_monitoring_profiles_tests {
             uptime_s: 0,
             firmware_version: "test".to_string(),
             mode: crate::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         }
     }
 
@@ -25033,6 +27584,7 @@ mod group_b_monitoring_profiles_tests {
             None,
             None,
             None,
+            1_700_000_000,
         );
         let exposition = snapshot.to_exposition();
 
@@ -25046,6 +27598,140 @@ mod group_b_monitoring_profiles_tests {
         assert!(!exposition.contains("dcentrald_wall_watts "));
         assert!(!exposition.contains("dcentrald_efficiency_jth "));
         assert!(!exposition.contains("dcentrald_btu_h "));
+    }
+
+    ///  H5 — the scrape surface carries the same per-chain honesty
+    /// laws as the live surface and the chain-history ring: a silent board
+    /// sensor yields NO temp sample (never a fabricated 0 °C), and a chain
+    /// with no per-chain hashrate under a live topline carries the
+    /// split estimate tagged `derived_topline_split`.
+    #[test]
+    fn prometheus_snapshot_carries_chain_provenance_and_omits_no_data_temp() {
+        let mut miner = minimal_miner_state();
+        // Fresh-warm S9 shape: topline live, per-chain hashrate not yet
+        // published, board sensors silent (chain 0), die fallback (chain 1).
+        miner.hashrate_ghs = 1_100.0;
+        miner.chains.push(crate::ChainState {
+            id: 6,
+            chips: 63,
+            frequency_mhz: 550,
+            voltage_mv: 8_700,
+            temp_c: 0.0,
+            temp_source: None,
+            hashrate_ghs: 0.0,
+            errors: 0,
+            status: "ok".to_string(),
+        });
+        miner.chains.push(crate::ChainState {
+            id: 7,
+            chips: 63,
+            frequency_mhz: 550,
+            voltage_mv: 8_700,
+            temp_c: 42.0,
+            temp_source: Some(crate::ChainTempSource::SOC_DIE_FALLBACK.to_string()),
+            hashrate_ghs: 0.0,
+            errors: 0,
+            status: "ok".to_string(),
+        });
+
+        let snapshot = build_prometheus_snapshot(
+            &miner,
+            &dcentrald_autotuner::LivePowerEstimate::default(),
+            &crate::HardwareInfo::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000,
+        );
+        // Both chains carry the split estimate + provenance tag.
+        for chain in &snapshot.chains {
+            assert!(chain.hashrate_ghs > 0.0, "split estimate must be positive");
+            assert_eq!(chain.hashrate_source.as_deref(), Some("derived_topline_split"));
+        }
+        let body = snapshot.to_exposition();
+        // Chain 6 (no temp at all): no temp sample, never 0.0.
+        assert!(!body.contains("dcentrald_temp_c{chain=\"6\"}"), "body: {body}");
+        // Chain 7 (die fallback): real sample retained.
+        assert!(body.contains("dcentrald_temp_c{chain=\"7\"} 42.0"), "body: {body}");
+        assert!(body.contains(
+            "dcentrald_chain_hashrate_source_info{chain=\"6\",source=\"derived_topline_split\"} 1"
+        ));
+        assert!(body.contains("dcentrald_chain_hashrate_ghs{chain=\"6\"} 550.00"));
+    }
+
+    /// Chain-observability lane (wave 12): a MinerState carrying a
+    /// published §9.6 chain-tag ledger snapshot must light up the
+    /// `dcentrald_chain_tag_*` families end-to-end through
+    /// `build_prometheus_snapshot`; an absent ledger omits them entirely.
+    #[test]
+    fn prometheus_snapshot_projects_chain_tag_ledger_families() {
+        use dcentrald_common::chain_nonce_space::{
+            ChainTagProducerPath, SerialChainGeneration,
+        };
+        let mut ledger = dcentrald_common::chain_nonce_space::ChainTagLedger::default();
+        ledger.note_retag(
+            ChainTagProducerPath::NativeMultiUart,
+            SerialChainGeneration::Bm1366,
+            0,
+        );
+        ledger.note_retag(
+            ChainTagProducerPath::NativeMultiUart,
+            SerialChainGeneration::Bm1366,
+            1,
+        );
+        ledger.note_not_taggable(ChainTagProducerPath::NativeMultiUart);
+        ledger.check(0x0000_0001, 1); // match
+        ledger.check(0x0000_0009, 1); // out of range (nibble 9)
+
+        let mut miner = minimal_miner_state();
+        miner.chain_tag_ledger = Some(crate::ChainTagLedgerSnapshot::from(&ledger));
+        miner.chain_tag_ledger_source = Some("serial_mining.amlogic_multi_uart".to_string());
+
+        let snapshot = build_prometheus_snapshot(
+            &miner,
+            &dcentrald_autotuner::LivePowerEstimate::default(),
+            &crate::HardwareInfo::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000,
+        );
+        let body = snapshot.to_exposition();
+        assert!(body.contains(
+            "dcentrald_chain_tag_retag_bodies_total{path=\"native_multi_uart\"} 2"
+        ));
+        assert!(body
+            .contains("dcentrald_chain_tag_retag_slot0_degenerate_total{path=\"native_multi_uart\"} 1"));
+        assert!(
+            body.contains("dcentrald_chain_tag_not_taggable_bodies_total{path=\"native_multi_uart\"} 1")
+        );
+        assert!(body.contains("dcentrald_chain_tag_slot_bodies_total{path=\"native_multi_uart\",slot=\"1\"} 1"));
+        assert!(body.contains("dcentrald_chain_tag_retag_generation_total{generation=\"BM1366\"} 2"));
+        assert!(body.contains("dcentrald_chain_tag_checks_total 2"));
+        assert!(body.contains("dcentrald_chain_tag_matched_total 1"));
+        assert!(body.contains("dcentrald_chain_tag_out_of_range_total 1"));
+        assert!(body.contains("dcentrald_chain_tag_law_info{share_gate=\"full_header_validation_only\""));
+
+        // Honest absence: no publish => whole family set omitted.
+        let bare = build_prometheus_snapshot(
+            &minimal_miner_state(),
+            &dcentrald_autotuner::LivePowerEstimate::default(),
+            &crate::HardwareInfo::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000,
+        );
+        assert!(!bare.to_exposition().contains("dcentrald_chain_tag_"));
     }
 
     #[test]
@@ -25069,6 +27755,7 @@ mod group_b_monitoring_profiles_tests {
             None,
             None,
             None,
+            1_700_000_000,
         );
         let exposition = snapshot.to_exposition();
 
@@ -25287,6 +27974,7 @@ mod group_b_monitoring_profiles_tests {
             None,
             None,
             None,
+            1_700_000_000,
         );
         let body = snap.to_exposition();
         assert!(
@@ -25305,7 +27993,7 @@ mod group_b_monitoring_profiles_tests {
         let power = dcentrald_autotuner::LivePowerEstimate::default();
         let hardware = crate::HardwareInfo::default();
         let snap = build_prometheus_snapshot(
-            &miner, &power, &hardware, None, None, None, None, None, None,
+            &miner, &power, &hardware, None, None, None, None, None, None, 1_700_000_000,
         );
         let body = snap.to_exposition();
         assert!(
@@ -25316,6 +28004,125 @@ mod group_b_monitoring_profiles_tests {
             !body.contains("dcentrald_hashrate_24h_ghs"),
             "24h family must be omitted when None"
         );
+    }
+
+    // ── wave6d F8 (G6): SV2 session/reconnect/custom-job projection ─────
+
+    #[test]
+    fn prometheus_snapshot_projects_live_sv2_session_and_custom_job_age() {
+        let mut miner = minimal_miner_state();
+        miner.accepted = 40;
+        miner.rejected = 1;
+        miner.pool.protocol = "sv2".to_string();
+        miner.pool.encrypted = true;
+        miner.pool.sv2_session = Some(crate::Sv2SessionInfo {
+            cipher_suite: "Noise_NX/ChaChaPoly/SHA256".to_string(),
+            handshake_latency_ms: 42,
+            pool_pubkey_fingerprint: "a1b2c3d4e5f60718".to_string(),
+            certificate_valid_from: 1_700_000_000,
+            certificate_not_after: 1_766_227_200,
+            channel_id: Some(7),
+            noise_nonce_tx: 101,
+            noise_nonce_rx: 202,
+            bytes_encrypted: 3_000,
+            bytes_decrypted: 4_000,
+            messages_sent: 11,
+            messages_received: 22,
+        });
+        miner.pool.sv2_custom_job = Some(crate::Sv2CustomJobInfo {
+            status: "accepted".to_string(),
+            channel_id: Some(7),
+            request_id: Some(3),
+            template_id: Some(99),
+            job_id: Some(301),
+            last_error: None,
+            updated_at_s: 1_700_000_040,
+        });
+
+        let snap = build_prometheus_snapshot(
+            &miner,
+            &dcentrald_autotuner::LivePowerEstimate::default(),
+            &crate::HardwareInfo::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_100,
+        );
+        assert_eq!(snap.sv2_session_state.as_deref(), Some("up"));
+        let body = snap.to_exposition();
+        assert!(body.contains("dcentrald_sv2_session_up 1"));
+        assert!(body.contains("dcentrald_sv2_auto_fallback 0"));
+        assert!(body.contains("dcentrald_sv2_channel_id 7"));
+        assert!(body.contains("dcentrald_sv2_handshake_latency_ms 42"));
+        assert!(body.contains("dcentrald_sv2_noise_nonce_tx 101"));
+        assert!(body.contains("dcentrald_sv2_noise_nonce_rx 202"));
+        assert!(body.contains("dcentrald_sv2_messages_sent_total 11"));
+        assert!(body.contains("dcentrald_sv2_messages_received_total 22"));
+        assert!(body.contains("dcentrald_sv2_bytes_encrypted_total 3000"));
+        assert!(body.contains("dcentrald_sv2_bytes_decrypted_total 4000"));
+        // Share counters mirror the global counters while SV2 is active.
+        assert!(body.contains("dcentrald_sv2_shares_accepted_total 40"));
+        assert!(body.contains("dcentrald_sv2_shares_rejected_total 1"));
+        // Custom-job age computed at scrape time from updated_at_s.
+        assert!(body.contains("dcentrald_sv2_custom_job_age_seconds 60"));
+        // Session up => no fabricated fallback retry gauge.
+        assert!(!body.contains("dcentrald_sv2_auto_retry_after_seconds"));
+    }
+
+    #[test]
+    fn prometheus_snapshot_auto_fallback_emits_retry_gauge_without_session_detail() {
+        let mut miner = minimal_miner_state();
+        miner.pool.auto_fallback_active = true;
+        // F5's S8 band: 1800 s base + deterministic URL-derived jitter
+        // (45 s x 5 buckets => 1980 s here) — assert the band, not a point.
+        miner.pool.auto_retry_sv2_after_s = Some(1980);
+        miner.pool.auto_fallback_reason = Some("sv2_early_failures".to_string());
+
+        let snap = build_prometheus_snapshot(
+            &miner,
+            &dcentrald_autotuner::LivePowerEstimate::default(),
+            &crate::HardwareInfo::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000,
+        );
+        assert_eq!(snap.sv2_session_state.as_deref(), Some("auto_fallback"));
+        let body = snap.to_exposition();
+        assert!(body.contains("dcentrald_sv2_session_up 0"));
+        assert!(body.contains("dcentrald_sv2_auto_fallback 1"));
+        assert!(body.contains("dcentrald_sv2_auto_retry_after_seconds 1980"));
+        assert!(!body.contains("dcentrald_sv2_channel_id"));
+        assert!(!body.contains("dcentrald_sv2_shares_accepted_total"));
+    }
+
+    #[test]
+    fn prometheus_snapshot_omits_sv2_families_for_v1_only_daemon() {
+        // No session and no fallback event => no SV2 evidence at all; the
+        // family set must stay out of the exposition rather than fabricate a
+        // "down" state that MinerState cannot prove.
+        let miner = minimal_miner_state();
+        let snap = build_prometheus_snapshot(
+            &miner,
+            &dcentrald_autotuner::LivePowerEstimate::default(),
+            &crate::HardwareInfo::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000,
+        );
+        assert!(snap.sv2_session_state.is_none());
+        let body = snap.to_exposition();
+        assert!(!body.contains("dcentrald_sv2_"));
     }
 
     // ── P2-6 §4.C: fleet-grade {pool,worker} labels + integration health ──
@@ -25351,6 +28158,7 @@ mod group_b_monitoring_profiles_tests {
             None,
             None,
             None,
+            1_700_000_000,
         );
 
         assert_eq!(
@@ -25388,6 +28196,7 @@ mod group_b_monitoring_profiles_tests {
             None,
             Some(true),  // mqtt up
             Some(false), // webhook present-but-down
+            1_700_000_000,
         );
         let body = snap.to_exposition();
         // OBS-2 (security): the worker is the operator's payout identity and is
@@ -25426,7 +28235,7 @@ mod group_b_monitoring_profiles_tests {
         let power = dcentrald_autotuner::LivePowerEstimate::default();
         let hardware = crate::HardwareInfo::default();
         let snap = build_prometheus_snapshot(
-            &miner, &power, &hardware, None, None, None, None, None, None,
+            &miner, &power, &hardware, None, None, None, None, None, None, 1_700_000_000,
         );
         let body = snap.to_exposition();
         assert!(!body.contains("dcentrald_pool_shares_accepted_total"));
@@ -25578,6 +28387,48 @@ mod group_b_monitoring_profiles_tests {
 
     // ── P1-3 (D-9): rated nameplate hashrate (nominal != measured) ──────
 
+    #[tokio::test]
+    async fn status_nominal_hashrate_preserves_unknown_and_identified_chip_provenance() {
+        let inputs = || crate::MinimalAppStateInputs {
+            api_config: crate::ApiConfig::default(),
+            pool_url: String::new(),
+            pool_protocol: "v1".to_string(),
+            mode: crate::OperatingMode::Standard,
+            firmware_version: "test".to_string(),
+            fan_pwm: 0,
+            network_block: crate::NetworkBlockConfig::default(),
+            profile_path: String::new(),
+            control_board_label: "Idle-first boot".to_string(),
+            chip_type_label: "Antminer S23 Hydro".to_string(),
+            external_state_rx: None,
+        };
+        let seed = crate::build_minimal_app_state(inputs());
+        let (miner_tx, miner_rx) = tokio::sync::watch::channel(seed.state_rx.borrow().clone());
+        let state = crate::build_minimal_app_state(crate::MinimalAppStateInputs {
+            external_state_rx: Some(miner_rx),
+            ..inputs()
+        });
+        let s9 = MinerProfile::for_chip(0x1387).unwrap();
+
+        for (chip, measured_ghs, source, expected_ths) in [
+            ("Antminer S23 Hydro", 0.0, "unavailable", 0.0),
+            ("BM1387", 0.0, "chip_profile", rated_nominal_ths(s9, 0)),
+            ("BM1372", 142_500.0, "measured_fallback", 142.5),
+        ] {
+            state.hardware_info.lock().unwrap().chip_type = chip.to_string();
+            miner_tx.send_modify(|miner| miner.hashrate_ghs = measured_ghs);
+            let response = get_status(State(state.clone())).await.into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status["nominal_hashrate_source"], source);
+            let reported = status["nominal_hashrate_ths"].as_f64().unwrap();
+            assert!((reported - expected_ths).abs() < 1e-9);
+            assert_eq!(status["hashrate_ghs"].as_f64(), Some(measured_ghs));
+        }
+    }
+
     #[test]
     fn rated_nominal_ths_is_rated_capacity_not_measured() {
         let profile = dcentrald_asic::drivers::MinerProfile::for_chip(0x1387)
@@ -25607,17 +28458,85 @@ mod group_b_monitoring_profiles_tests {
 mod p2_5_target_temp_control_tests {
     use super::*;
 
-    /// P2-5 regression: the swarm node must NOT advertise `target_temp_control`
-    /// while no live room-temp PID + setpoint endpoint exist. Heater watt
-    /// commands exist, but there is still no REST surface to set a room-temp
-    /// setpoint — so the capability stays honestly false.
+    #[tokio::test]
+    async fn local_room_target_requires_live_owner_and_preserves_other_holds() {
+        use dcentrald_thermal::curtailment::{CurtailmentOwner, RoomHeatState};
+
+        let state = crate::build_minimal_app_state(crate::MinimalAppStateInputs {
+            api_config: crate::ApiConfig::default(),
+            pool_url: String::new(), pool_protocol: "sv1".into(), mode: crate::OperatingMode::Home,
+            firmware_version: "test".into(), fan_pwm: 30,
+            network_block: crate::NetworkBlockConfig::default(), profile_path: String::new(),
+            control_board_label: "test".into(), chip_type_label: "BM1387".into(), external_state_rx: None,
+        });
+        state.hardware_info.lock().unwrap().identification = crate::HardwareIdentification::from_evidence(vec![
+            crate::HardwareIdentityEvidence::declared_asic_board_target("am1-s9", "BM1387"),
+            crate::HardwareIdentityEvidence::measured_asic_enumeration(
+                0x1387, "BM1387", crate::HardwareCompositionToken::new(1, "test:am1-s9"),
+            ),
+        ], None);
+        let set = |target_c| post_home_room_target(State(state.clone()), Json(RoomTargetRequest::Setpoint { target_c }));
+        assert_eq!(set(21.5).await.status(), StatusCode::NOT_IMPLEMENTED);
+        {
+            let mut curt = state.curtailment.lock().await;
+            curt.enable_room_thermostat();
+            curt.request_sleep(CurtailmentOwner::Operator);
+        }
+        assert_eq!(set(f32::NAN).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(set(21.5).await.status(), StatusCode::OK);
+        let status = state.curtailment.lock().await.room_thermostat_status().unwrap();
+        assert_eq!(status.target_millicelsius, Some(21_500));
+        assert_eq!(status.state, RoomHeatState::WaitingForSensor);
+        let response = get_home_status(State(state.clone())).await.into_response();
+        let raw = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(status["room_thermostat"]["target_millicelsius"], 21_500);
+        assert_eq!(status["room_heat_holds"], serde_json::json!(["operator", "room_thermostat"]));
+        let response = post_home_room_target(State(state.clone()), Json(RoomTargetRequest::Manual)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let curt = state.curtailment.lock().await;
+        assert_eq!(curt.holds(), &std::collections::BTreeSet::from([CurtailmentOwner::Operator]));
+        assert_eq!(curt.room_thermostat_status().unwrap().state, RoomHeatState::Manual);
+    }
+
+    #[tokio::test]
+    async fn home_status_reports_bridge_acquisition_age() {
+        use std::time::{Duration, Instant};
+
+        let state = crate::build_minimal_app_state(crate::MinimalAppStateInputs {
+            api_config: crate::ApiConfig::default(),
+            pool_url: String::new(),
+            pool_protocol: "sv1".into(),
+            mode: crate::OperatingMode::Home,
+            firmware_version: "test".into(),
+            fan_pwm: 30,
+            network_block: crate::NetworkBlockConfig::default(),
+            profile_path: String::new(),
+            control_board_label: "test".into(),
+            chip_type_label: "BM1387".into(),
+            external_state_rx: None,
+        });
+        state.room_temperature.update_observation(
+            crate::RoomTemperatureSource::Bridge,
+            Some((22.5, Instant::now() - Duration::from_secs(4), Duration::from_secs(60))),
+        );
+        let response = get_home_status(State(state)).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["room_temp_c"].as_f64(), Some(22.5));
+        assert_eq!(status["room_temp_source"], "bridge");
+        let age_ms = status["room_temp_age_ms"].as_u64().unwrap();
+        assert!(age_ms >= 4_000);
+        assert_eq!(status["room_temp_age_s"].as_u64(), Some(age_ms / 1_000));
+    }
+
+    /// Swarm observation authority is separate from local Home thermostat control.
     #[test]
     fn swarm_capabilities_do_not_advertise_unwired_target_temp_control() {
         let caps = swarm_node_capabilities(true);
         assert!(
             !caps.target_temp_control,
-            "target_temp_control must stay false until a live room-temp PID + \
-             setpoint endpoint are wired"
+            "Swarm exposes observations without local thermostat control"
         );
         // The genuinely-wired capabilities must still be advertised.
         assert!(caps.room_temp_input, "observed room-temp input IS wired");
@@ -25757,5 +28676,325 @@ mod setup_circuit_validation_tests {
             ..dcentrald_autotuner::LivePowerEstimate::default()
         };
         assert_eq!(authoritative_wall_watts_from_power_watch(&nan), None);
+    }
+}
+
+/// LOKI-L1 (2026-11-05, audit §5 Wave L1) — wizard-stamp atomicity tests:
+/// the TOML `[power.psu_override].psu_hardware_variant` surface and the
+/// functional `/etc/dcentos/psu_hardware_variant` stamp file are written by
+/// ONE transaction (`persist_psu_override_config_and_stamp`), the bare-apw3
+/// fleet-default promotion stamps `no_smbus_peer = true`, the LK-06 seeding
+/// survives, and stamp failure / surface drift are reported, never
+/// swallowed. Host-runnable against tempdir paths (no /etc, no hardware).
+#[cfg(test)]
+mod loki_l1_psu_override_surface_tests {
+    use super::persist_psu_override_config_and_stamp;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "dcent_loki_l1_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&p).expect("scratch dir");
+        p
+    }
+
+    fn read_toml_table(path: &std::path::Path) -> toml::value::Table {
+        let contents = std::fs::read_to_string(path).expect("config readable");
+        let doc: toml::Value = contents.parse().expect("persisted TOML must parse");
+        doc.get("power")
+            .and_then(|p| p.get("psu_override"))
+            .and_then(|v| v.as_table())
+            .cloned()
+            .expect("[power.psu_override] table")
+    }
+
+    #[test]
+    fn wizard_put_stamps_both_variant_surfaces_in_one_transaction() {
+        let dir = scratch_dir("both_surfaces");
+        let config_path = dir.join("dcentrald.toml");
+        let stamp_path = dir.join("psu_hardware_variant");
+        std::fs::write(&config_path, "[general]\nhostname = \"x\"\n").expect("seed config");
+
+        let outcome = persist_psu_override_config_and_stamp(
+            &[config_path.to_str().unwrap()],
+            stamp_path.to_str().unwrap(),
+            true,
+            "APW3",
+            12.8,
+            Some("loki"),
+        );
+
+        assert!(outcome.config_persisted, "TOML surface must persist");
+        assert_eq!(outcome.stamp_persisted, Some(true), "stamp surface must persist");
+        // TOML surface: the typed enum's canonical spelling.
+        let table = read_toml_table(&config_path);
+        assert_eq!(
+            table.get("psu_hardware_variant").and_then(|v| v.as_str()),
+            Some("loki")
+        );
+        // Stamp surface: the launcher's content shape ("loki\n").
+        assert_eq!(
+            std::fs::read_to_string(&stamp_path).unwrap(),
+            "loki\n",
+            "stamp file must carry the canonical variant in the launcher shape"
+        );
+        assert_eq!(outcome.variant_surfaces_agree(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_put_promotes_bare_apw3_to_the_software_only_posture() {
+        // The LOKI-L1 fleet-default promotion: declaring bare-apw3 stamps
+        // no_smbus_peer = true in the same transaction — one wizard action
+        // yields the exact posture the config validate() interlock requires.
+        let dir = scratch_dir("bare_promotion");
+        let config_path = dir.join("dcentrald.toml");
+        let stamp_path = dir.join("psu_hardware_variant");
+        std::fs::write(&config_path, "[pool]\nurl = \"stratum+tcp://x:1\"\nworker = \"w\"\n")
+            .expect("seed config");
+
+        let outcome = persist_psu_override_config_and_stamp(
+            &[config_path.to_str().unwrap()],
+            stamp_path.to_str().unwrap(),
+            true,
+            "APW3",
+            12.8,
+            Some("bare-apw3"),
+        );
+
+        let table = read_toml_table(&config_path);
+        assert_eq!(
+            table.get("psu_hardware_variant").and_then(|v| v.as_str()),
+            Some("bare-apw3")
+        );
+        assert_eq!(
+            table.get("no_smbus_peer").and_then(|v| v.as_bool()),
+            Some(true),
+            "bare-apw3 declaration must promote no_smbus_peer=true (probe hard-skip)"
+        );
+        assert_eq!(outcome.stamp_variant.as_deref(), Some("bare-apw3"));
+        assert_eq!(outcome.variant_surfaces_agree(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_disable_with_stock_apw12_records_chassis_fact_in_stamp_only() {
+        // Wizard scenario (c): enabled=false + stock-apw12 — the TOML table
+        // is cleanly removed (legacy behavior) while the chassis fact is
+        // recorded in the functional stamp file so the Loki-specific gates
+        // de-match.
+        let dir = scratch_dir("stock_disable");
+        let config_path = dir.join("dcentrald.toml");
+        let stamp_path = dir.join("psu_hardware_variant");
+        std::fs::write(
+            &config_path,
+            "[power.psu_override]\nenabled = true\nmodel = \"APW3\"\nvoltage_v = 12.8\npsu_hardware_variant = \"loki\"\n",
+        )
+        .expect("seed config");
+
+        let outcome = persist_psu_override_config_and_stamp(
+            &[config_path.to_str().unwrap()],
+            stamp_path.to_str().unwrap(),
+            false,
+            "APW3",
+            12.8,
+            Some("stock-apw12"),
+        );
+
+        assert!(outcome.config_persisted);
+        let contents = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            !contents.contains("psu_override"),
+            "disable must cleanly remove the override table; got:\n{contents}"
+        );
+        assert_eq!(outcome.toml_variant, None);
+        assert_eq!(outcome.stamp_variant.as_deref(), Some("stock-apw12"));
+        assert_eq!(
+            outcome.variant_surfaces_agree(),
+            None,
+            "stamp-only chassis fact is not drift"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_lk06_seeding_survives_a_variant_absent_rewrite() {
+        // LK-06 regression guard INSIDE the LOKI-L1 refactor: a PUT without
+        // a variant (a plain voltage tweak) must neither drop a previously
+        // stored no_smbus_peer=true nor lose the stored variant — and the
+        // readback-based agreement must see the PRESERVED variant.
+        let dir = scratch_dir("lk06_seed");
+        let config_path = dir.join("dcentrald.toml");
+        let stamp_path = dir.join("psu_hardware_variant");
+        std::fs::write(
+            &config_path,
+            "[power.psu_override]\nenabled = true\nmodel = \"APW3\"\nvoltage_v = 12.8\nno_smbus_peer = true\npsu_hardware_variant = \"bare-apw3\"\n",
+        )
+        .expect("seed config");
+        std::fs::write(&stamp_path, "bare-apw3\n").expect("seed stamp");
+
+        let outcome = persist_psu_override_config_and_stamp(
+            &[config_path.to_str().unwrap()],
+            stamp_path.to_str().unwrap(),
+            true,
+            "APW3",
+            13.0,
+            None,
+        );
+
+        let table = read_toml_table(&config_path);
+        assert_eq!(table.get("no_smbus_peer").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            table.get("psu_hardware_variant").and_then(|v| v.as_str()),
+            Some("bare-apw3"),
+            "a variant-absent PUT must preserve the stored variant (LK-06 seeding)"
+        );
+        assert_eq!(
+            table.get("voltage_v").and_then(|v| v.as_float()),
+            Some(13.0),
+            "the actual tweak must land"
+        );
+        assert_eq!(outcome.toml_variant.as_deref(), Some("bare-apw3"));
+        assert_eq!(outcome.stamp_persisted, None, "no variant => no stamp write");
+        assert_eq!(outcome.variant_surfaces_agree(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_stamp_failure_is_reported_not_swallowed() {
+        // A stamp path whose parent is a regular file cannot be created:
+        // the TOML surface persists, the stamp failure is surfaced via
+        // stamp_persisted=Some(false) (the route turns that into a
+        // "warning" status + operator-facing message).
+        let dir = scratch_dir("stamp_fail");
+        let config_path = dir.join("dcentrald.toml");
+        let parent_file = dir.join("not-a-dir");
+        std::fs::write(&config_path, "[general]\nhostname = \"x\"\n").expect("seed config");
+        std::fs::write(&parent_file, "regular file").expect("parent blocker");
+        let stamp_path = parent_file.join("psu_hardware_variant");
+
+        let outcome = persist_psu_override_config_and_stamp(
+            &[config_path.to_str().unwrap()],
+            stamp_path.to_str().unwrap(),
+            true,
+            "APW3",
+            12.8,
+            Some("loki"),
+        );
+
+        assert!(outcome.config_persisted);
+        assert_eq!(
+            outcome.stamp_persisted,
+            Some(false),
+            "stamp failure must be reported, never swallowed"
+        );
+        assert_eq!(
+            outcome.variant_surfaces_agree(),
+            None,
+            "no stamp file => no agreement verdict (not silent drift)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_detects_preexisting_surface_drift() {
+        // Pre-seeded drift: TOML says loki, the functional stamp file says
+        // bare-apw3, and the PUT body carries no variant (so neither
+        // surface is rewritten). The readback-based agreement check must
+        // flag the disagreement — this is the audit §2.1 drift detector.
+        let dir = scratch_dir("drift");
+        let config_path = dir.join("dcentrald.toml");
+        let stamp_path = dir.join("psu_hardware_variant");
+        std::fs::write(
+            &config_path,
+            "[power.psu_override]\nenabled = true\nmodel = \"APW3\"\nvoltage_v = 12.8\npsu_hardware_variant = \"loki\"\n",
+        )
+        .expect("seed config");
+        std::fs::write(&stamp_path, "bare-apw3\n").expect("seed divergent stamp");
+
+        let outcome = persist_psu_override_config_and_stamp(
+            &[config_path.to_str().unwrap()],
+            stamp_path.to_str().unwrap(),
+            true,
+            "APW3",
+            12.8,
+            None,
+        );
+
+        assert_eq!(outcome.toml_variant.as_deref(), Some("loki"));
+        assert_eq!(outcome.stamp_variant.as_deref(), Some("bare-apw3"));
+        assert_eq!(
+            outcome.variant_surfaces_agree(),
+            Some(false),
+            "pre-existing drift must be detected and reported"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ota6_rollback_oracle_tests {
+    //! OTA-6 (2026-11-05): ONE rollback oracle on the write paths. The
+    //! browser/channel finish path must floor `assess_rollback` on the SIGNED
+    //! runtime-image version (the channel path's law) — never on the raw
+    //! daemon build version, which a lab daemon overlaid on an older image
+    //! could skew. `finish_staged_sysupgrade` is a full-`AppState` HTTP
+    //! handler, so this suite pins the load-bearing source contract the same
+    //! way the shell suites pin sysupgrade laws: on the handler's own source.
+
+    /// The finish path verifies the installed runtime image against the
+    /// running board + this build, REFUSES (HTTP 409) when it cannot be
+    /// established, and floors the verdict on the verified image's version.
+    #[test]
+    fn write_path_rollback_floor_comes_from_the_verified_runtime_image() {
+        let source = include_str!("late.rs");
+        let start = source
+            .find("async fn finish_staged_sysupgrade(")
+            .expect("finish_staged_sysupgrade must exist");
+        let body = &source[start..];
+
+        // The oracle call, bound to the running board and the build version.
+        let verify = body
+            .find("crate::runtime_image::verify_installed_runtime_image(")
+            .expect("the finish path must verify the installed runtime image");
+        // The floor flows from the verified image, not from env! directly.
+        let floor = body
+            .find("let current_version = runtime_image.version();")
+            .expect("assess_rollback's floor must be the verified runtime-image version");
+        let verdict = body
+            .find("ota_rollback_protection::assess_rollback(")
+            .expect("the rollback verdict call must exist");
+        assert!(
+            verify < floor && floor < verdict,
+            "verify -> verified floor -> verdict, in that order"
+        );
+
+        // The refusal is fail-closed and names the unreconciled floor.
+        let refusal = body
+            .find("not schedule a flash from an unreconciled version floor")
+            .expect("an unverifiable runtime image must refuse the write");
+        let conflict = body.find("StatusCode::CONFLICT").expect("conflict status");
+        assert!(
+            conflict < refusal,
+            "the oracle refusal must be an HTTP conflict"
+        );
+
+        // No raw-build-version floor may survive at the verdict: the only
+        // env!(\"CARGO_PKG_VERSION\") between verify and verdict is the
+        // verify EXPECTATION (the equality assertion), never the floor.
+        let between = &body[verify..verdict];
+        assert!(
+            !between.contains("let current_version = env!("),
+            "the daemon build version must not be the rollback floor"
+        );
     }
 }

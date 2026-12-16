@@ -128,7 +128,11 @@ case "$1" in
                     fi
                     sleep $RESTART_DELAY
                 done
-            "
+            " || {
+            LAUNCH_STATUS=$?
+            echo "  [FAIL] dashboard supervisor launch failed (exit $LAUNCH_STATUS)" >&2
+            exit "$LAUNCH_STATUS"
+        }
         echo "  [OK] dashboard supervisor started (HTTPS :443, redirect :$PORT)"
         echo "  Log: $LOGFILE"
         ;;
@@ -172,7 +176,7 @@ case "$1" in
         if [ -f "$CHILD_PIDFILE" ]; then
             CHILD_PID=$(cat "$CHILD_PIDFILE" 2>/dev/null || true)
             if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
-                echo "dashboard is running (PID $CHILD_PID, HTTPS :443, redirect :$PORT)"
+                echo "dashboard process is running (PID $CHILD_PID)"
                 exit 0
             fi
         fi

@@ -33,8 +33,15 @@ compile_error!(
 )))]
 compile_error!("No board selected — use --features bitaxe-gamma (or nerdnos, nerdaxe, etc)");
 
-#[cfg(all(feature = "display-ssd1306", feature = "display-none"))]
-compile_error!("Display families are mutually exclusive — select one display feature");
+#[cfg(any(
+    all(feature = "display-ssd1306", feature = "display-none"),
+    all(feature = "display-ssd1306", feature = "display-st7789"),
+    all(feature = "display-st7789", feature = "display-none"),
+))]
+compile_error!(
+    "Display families are mutually exclusive — select exactly one of display-ssd1306, \
+     display-st7789, or display-none"
+);
 
 use crate::ntc_convert::NtcChannel;
 use crate::tmp451_convert::Calibration as Tmp451Calibration;
@@ -204,7 +211,7 @@ pub enum BitAxeModel {
 
     // ── Hammer BC0x family (Volc/Hammer ODM, SHA-256; EXPERIMENTAL) ──
     // Registered from the 2026-07-27 Hammer RE wave
-    //.
+    // ().
     // ⚠ IDENTITY + ENVELOPE REGISTRATION ONLY: no Hammer peripheral driver
     // (VRM address, TMP75@0x49/0x4D temp, fan path) is shipped yet, so the
     // rows below declare fan/temp/power = None and the fail-closed board
@@ -327,7 +334,7 @@ pub enum BitAxeModel {
     /// Uniquely well-evidenced for a third-party board: we hold BOTH the vendor
     /// firmware (whose only device model is
     /// `BITFORGE_NANO`) and the CERN-OHL-S schematic
-    ///. The mux address, the channel
+    /// (). The mux address, the channel
     /// assignment and the parallel topology are each confirmed by both.
     ///
     /// ⚠ TOPOLOGY: the two dies are in PARALLEL on one rail (README: "connected
@@ -2196,7 +2203,7 @@ pub struct BoardVersionProfile {
 }
 
 impl BoardVersionProfile {
-    pub const ALL: [BoardVersionProfile; 57] = [
+    pub const ALL: [BoardVersionProfile; 58] = [
         Self {
             board_version: "2.2",
             device_model: "max",
@@ -3278,6 +3285,29 @@ impl BoardVersionProfile {
             pow_algorithm: PowAlgorithm::Sha256d,
         },
         Self {
+            // NerdQAxe++ Rev 7 — `nerdqaxeplus2.cpp:56-83` (`m_version = 502`).
+            // 4x BM1370 on a TPS546 (`0x24`/`0x6b` or `0x6d`) wired as TWO
+            // series voltage domains (~2.3 V rail, `m_maxPin = 120.0`,
+            // `m_defaultAsicVoltageMillis = 1200`). Runtime-probed at boot via
+            // `PowerManager::probe_nerdqaxe_pp_rev7_buck`.
+            board_version: "502",
+            device_model: "NerdQAxe++",
+            asic_model: "BM1370",
+            model: BitAxeModel::NerdQaxePP,
+            live_proof: LiveProof::Host,
+            fan_controller: FanControllerKind::Emc2302,
+            temp_sensor: TempSensorKind::Tmp1075,
+            power_controller: PowerControllerKind::Tps546,
+            has_ina260: false,
+            emc_internal_temp: false,
+            emc_ideality_factor: 0x12,
+            emc_beta_compensation: 0x00,
+            temp_offset_c: 10,
+            power_consumption_target_w: 120,
+            temp_flip: false,
+            pow_algorithm: PowAlgorithm::Sha256d,
+        },
+        Self {
             // NerdOCTAXE+ — `nerdoctaxeplus.cpp:6-21`. 8x BM1368, 3-phase
             // TPS53647. `NerdOctaxePlus : public NerdQaxePlus`
             // (`nerdoctaxeplus.h:5`), so it inherits the BASE thermal path.
@@ -3734,7 +3764,45 @@ impl BoardVersionProfile {
     /// `mandatory_tach_set_is_exactly_the_declared_boards` — extend that test
     /// consciously when declaring a new row here.
     pub fn fan_tach_required(&self) -> bool {
-        matches!(self.board_version, "2007" | "2008")
+        // Lucky LV07/LV08 (2007/2008) plus ALL multi-phase EMC2302 Nerd/Q-series
+        // boards (4001/4002/4003/4006/4007/502/4008/4009/4370/4373): high-power
+        // multi-ASIC boards must prove their primary cooling fan spins at boot
+        // (#9) instead of entering thermal soak with a dead FAN1.
+        matches!(
+            self.board_version,
+            "2007"
+                | "2008"
+                | "4001"
+                | "4002"
+                | "4003"
+                | "4006"
+                | "4007"
+                | "502"
+                | "4008"
+                | "4009"
+                | "4370"
+                | "4373"
+        )
+    }
+
+    /// Default physical fan-header population for this board row (#9 / XPSAFE-8).
+    ///
+    /// BitAxe Hex, DCENT_axe Quad/Hex, and Lucky LV07/LV08 ship with both EMC2302
+    /// fan headers populated (`FanPopulation::Both`). Multi-phase Nerd / Q-series
+    /// boards ship with FAN1 ("M2" ASIC heatsink fan) populated and FAN2 ("M1"
+    /// optional VReg fan) commonly unpopulated, so defaulting them to
+    /// `FanPopulation::Fan1Only` prevents false 15 s runtime kills on stock 1-fan
+    /// units while keeping FAN1 tach mandatory at boot and runtime. Dual-fan Nerd
+    /// owners can switch to `Both` via the dashboard `fansPopulated` selector.
+    pub fn default_fan_population(&self) -> FanPopulation {
+        if matches!(
+            self.board_version,
+            "4001" | "4002" | "4003" | "4006" | "4007" | "502" | "4008" | "4009" | "4370" | "4373"
+        ) {
+            FanPopulation::Fan1Only
+        } else {
+            FanPopulation::Both
+        }
     }
 
     /// Read-only board-identity strap address for registered Hammer DC rows.
@@ -3999,6 +4067,27 @@ pub fn resolve_identity(
         };
     }
 
+    // #14: Stock NerdAxe (`nerdaxe.cpp`) writes boardversion="204", devicemodel="NerdAxe"
+    // (colliding with BitAxe Ultra 204), and stock NerdAxe-Gamma (`nerdaxegamma.cpp`)
+    // writes boardversion="200", devicemodel="NerdAxeGamma" (colliding with BitAxe Ultra 200).
+    // Disambiguate Nerd / Q-series devicemodels BEFORE generic legacy boardversion lookup.
+    if let Some(dm_model) = BitAxeModel::from_device_model(&dm) {
+        if bv == "204" && dm_model == BitAxeModel::NerdAxe {
+            return IdentityVerdict::Resolved(*BoardVersionProfile::find("4004").unwrap());
+        }
+        if bv == "200" && dm_model == BitAxeModel::NerdAxeGamma {
+            return IdentityVerdict::Resolved(*BoardVersionProfile::find("4005").unwrap());
+        }
+        if dm_model.is_nerd() || dm_model.is_q_series() {
+            if let Some(profile) = BoardVersionProfile::find(bv) {
+                if profile.model == dm_model {
+                    return IdentityVerdict::Resolved(*profile);
+                }
+            }
+            return IdentityVerdict::Resolved(*BoardVersionProfile::default_for_model(dm_model));
+        }
+    }
+
     // Non-collision fallthrough: the normal resolution ladder.
     if let Some(profile) = BoardVersionProfile::find(bv) {
         return IdentityVerdict::Resolved(*profile);
@@ -4153,6 +4242,28 @@ pub struct BoardConfig {
     /// as `Both`.
     #[serde(default)]
     pub fans_populated: FanPopulation,
+}
+
+/// WP-26b physical cut capability classification for DS4432U revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ds4432uCutCapability {
+    /// Confirmed discrete buck enable GPIO verified on the stock row.
+    VerifiedEnableGpio { pin: i32, active_low: bool },
+    /// Ultra rev 204 omits `asic_enable` — holding ASIC reset stops hashing
+    /// while VNOM (~1.50 V) may remain on the rail.
+    ResetHoldOnlyVnomMayRemain,
+    /// Revision or wiring lacks independent schematic/cut verification.
+    Unverified,
+}
+
+/// WP-26b exact revision-bound DS4432U resistor network & VCORE ADC specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ds4432uRevisionSpec {
+    pub network: crate::ds4432u_rail::Network,
+    pub adc_gpio: i32,
+    pub adc_scale_num: u32,
+    pub adc_scale_den: u32,
+    pub cut_capability: Ds4432uCutCapability,
 }
 
 /// Which headers of a dual-fan controller are physically populated.
@@ -4322,10 +4433,10 @@ impl BoardConfig {
             // to the inherent Hex/EMC2103 requirement, see requires_fan_tach.
             fan_tach_required: profile.fan_tach_required(),
             identity_strap_addr: profile.identity_strap_addr(),
-            // XPSAFE-8: every row's reference build populates both headers, so
-            // the default reproduces the prior gate exactly. An operator running
-            // one fan declares it through config (`fans_populated`).
-            fans_populated: FanPopulation::Both,
+            // XPSAFE-8 / #9: default fan population follows board hardware truth
+            // (Both on BitAxe Hex / DCENT / Lucky; Fan1Only on multi-phase Nerd/Q
+            // boards where FAN1="M2" ASIC fan is stock and FAN2="M1" is optional).
+            fans_populated: profile.default_fan_population(),
             plug_sense: profile.plug_sense(),
             asic_enable: profile.asic_enable(),
             uart_tx_pin: uart_tx_gpio(),
@@ -4557,21 +4668,26 @@ impl BoardConfig {
                 ..common
             },
             BitAxeModel::NerdQaxePP => BoardConfig {
-                // NerdQaxe++: 4x BM1370, 3-phase TPS53647, 12 V in, ~100 W.
-                // Upstream m_defaultAsicFrequency is 600 and m_absMax voltage
-                // 1400. NOTE: a rev7 NerdQAxe++ replaces the TPS53647 with a
-                // TPS546 driven as TWO series voltage domains (~2.3 V rail).
-                // That revision is detected by an I2C probe upstream
-                // (probeRev7Buck) and is NOT represented by this row — a rev7
-                // unit must not be energized from here.
+                // NerdQaxe++: 4x BM1370, 12 V in.
+                // - Pre-rev7 ("4007"): 3-phase TPS53647, 1 voltage domain, 1150 mV default, ~100 W.
+                // - Rev 7 ("502"): TPS546 (`0x24`/`0x6b`), 2 series voltage domains (~2.3 V rail),
+                //   1200 mV per-domain default, ~120 W (probed at boot via `probe_nerdqaxe_pp_rev7_buck`).
                 asic_count: 4,
                 default_frequency: 600.0,
-                default_voltage_mv: 1150,
+                default_voltage_mv: if profile.board_version == "502" {
+                    1200
+                } else {
+                    1150
+                },
                 max_voltage_mv: 1400,
                 min_voltage_mv: 1050,
-                voltage_domains: 1,
+                voltage_domains: if profile.board_version == "502" { 2 } else { 1 },
                 fan_controller: FanControllerKind::Emc2302,
-                power_controller: PowerControllerKind::Tps5364x,
+                power_controller: if profile.board_version == "502" {
+                    PowerControllerKind::Tps546
+                } else {
+                    PowerControllerKind::Tps5364x
+                },
                 temp_sensor: TempSensorKind::Tmp1075,
                 power_offset_w: 8.0,
                 ..common
@@ -5228,6 +5344,128 @@ impl BoardConfig {
         self.normalize_power_pins();
     }
 
+    /// Include the registered wiring even if a custom profile claims another controller.
+    pub fn ds4432u_declared(&self) -> bool {
+        self.power_controller == PowerControllerKind::Ds4432u
+            || BoardVersionProfile::find(&self.board_version)
+                .is_some_and(|row| row.power_controller == PowerControllerKind::Ds4432u)
+    }
+
+    /// The verified stock row owns this pin. A custom or defaulted model cannot
+    /// establish the polarity of GPIO10 on its own.
+    pub fn confirmed_ds_off_pin(&self, build_model: BitAxeModel, revision: Option<&str>, dac_only: bool) -> bool {
+        if !dac_only || self.model != build_model || revision != Some(self.board_version.as_str()) {
+            return false;
+        }
+        BoardVersionProfile::find(&self.board_version).is_some_and(|row| {
+            let stock = Self::for_profile(row);
+            row.model == build_model && row.power_controller == PowerControllerKind::Ds4432u
+                && self.power_controller == row.power_controller
+                && (self.asic_reset_pin, self.ldo_enable_pin, self.led_pin)
+                    == (stock.asic_reset_pin, stock.ldo_enable_pin, stock.led_pin)
+                && (self.buck_enable_pin, self.buck_enable_active_low)
+                    == (stock.buck_enable_pin, stock.buck_enable_active_low)
+        })
+    }
+
+    /// WP-26b physical rail-cut provenance for DS4432U revisions.
+    /// Ultra rev 204 omits `asic_enable` in stock hardware tables, so holding
+    /// ASIC reset stops hashing while VNOM (~1.50 V) may remain on the rail.
+    pub fn ds4432u_cut_capability(&self, confirmed_revision: Option<&str>) -> Ds4432uCutCapability {
+        if confirmed_revision != Some(self.board_version.as_str()) {
+            return Ds4432uCutCapability::Unverified;
+        }
+        if self.model == BitAxeModel::Ultra && self.board_version == "204" {
+            return Ds4432uCutCapability::ResetHoldOnlyVnomMayRemain;
+        }
+        if let Some(row) = BoardVersionProfile::find(&self.board_version) {
+            if row.model == self.model
+                && row.power_controller == PowerControllerKind::Ds4432u
+                && row.asic_enable()
+                && self.buck_enable_pin >= 0
+            {
+                return Ds4432uCutCapability::VerifiedEnableGpio {
+                    pin: self.buck_enable_pin,
+                    active_low: self.buck_enable_active_low,
+                };
+            }
+        }
+        Ds4432uCutCapability::Unverified
+    }
+
+    /// WP-26b exact revision-bound DS4432U resistor network & VCORE ADC provenance.
+    ///
+    /// Returns `Some` ONLY for revisions backed by independently traced KiCad
+    /// schematics (Bitaxe Max rev 2.2 and Bitaxe Ultra rev 205) when runtime
+    /// identity, build model, and confirmed revision all agree. Unknown, inferred,
+    /// inconsistently overridden, or unschematized rows (e.g., Supra 400/401,
+    /// Ultra 204, NerdAxe 4004) return `None` so lab DAC writes fail closed.
+    pub fn ds4432u_revision_spec(
+        &self,
+        build_model: BitAxeModel,
+        confirmed_revision: Option<&str>,
+    ) -> Option<Ds4432uRevisionSpec> {
+        if self.model != build_model || confirmed_revision != Some(self.board_version.as_str()) {
+            return None;
+        }
+        let row = BoardVersionProfile::find(&self.board_version)?;
+        if row.model != build_model
+            || row.power_controller != PowerControllerKind::Ds4432u
+            || self.power_controller != PowerControllerKind::Ds4432u
+        {
+            return None;
+        }
+        let network = crate::ds4432u_rail::Network::for_board(
+            self.model.board_target(),
+            self.board_version.as_str(),
+        )?;
+        Some(Ds4432uRevisionSpec {
+            network,
+            adc_gpio: 2,
+            adc_scale_num: 1,
+            adc_scale_den: 1,
+            cut_capability: self.ds4432u_cut_capability(confirmed_revision),
+        })
+    }
+
+    pub fn family_has_ds4432u(model: BitAxeModel) -> bool {
+        BoardVersionProfile::ALL
+            .iter()
+            .any(|row| row.model == model && row.power_controller == PowerControllerKind::Ds4432u)
+    }
+
+    /// The PMBus block contains its byte count followed by the six-byte TI ID.
+    /// ESP-Miner accepts D24A and D24S. The stock NerdAxe Gamma and Qaxe++
+    /// rev7 drivers additionally identify the 0x6b variant.
+    pub fn recognizes_tps546(&self, id: &[u8]) -> bool {
+        match id {
+            [6, 0x54, 0x49, 0x54, 0x6d, 0x24, 0x41 | 0x62] => true,
+            [6, 0x54, 0x49, 0x54, 0x6b, 0x24, 0x41] => {
+                matches!(self.model, BitAxeModel::NerdAxeGamma | BitAxeModel::NerdQaxePP)
+            }
+            _ => false,
+        }
+    }
+
+    /// A family default may be synthesized during provisioning. Even an exact
+    /// TPS row in a mixed family needs independent read-only part identification.
+    pub fn ds4432u_ack_required(&self, confirmed_tps546: bool, possible_dac: bool) -> bool {
+        self.ds4432u_declared()
+            || possible_dac
+            || (Self::family_has_ds4432u(self.model)
+                && !(confirmed_tps546
+                    && BoardVersionProfile::find(&self.board_version).is_some_and(|row| {
+                        row.model == self.model
+                            && row.power_controller == PowerControllerKind::Tps546
+                    })))
+    }
+
+    /// The first probe may miss a late DS responder. A shared GPIO10 or a
+    /// nominal programmable rail needs independent evidence of its regulator.
+    pub fn rail_probe_inconclusive(&self, identified_regulator: bool) -> bool {
+        !identified_regulator && (self.buck_enable_pin == 10 || self.power_controller != PowerControllerKind::None)
+    }
+
     pub fn mining_capable(&self) -> bool {
         self.asic_count > 0 && self.default_frequency > 0.0
     }
@@ -5446,7 +5684,8 @@ mod xpsafe7_fan_tach_capability {
         // dies, and the EMC2103's own SYS_SHDN/ALERT pins are unconnected on
         // that board, so a stalled fan has no hardware backstop at all.
         let expected: &[&str] = &[
-            "302", "303", "701", "702", "801", "920", "9060", "2007", "2008", "4200",
+            "302", "303", "701", "702", "801", "920", "9060", "2007", "2008", "4001", "4002",
+            "4003", "4006", "4007", "502", "4008", "4009", "4370", "4373", "4200",
         ];
         let mut actual: Vec<&str> = Vec::new();
         for profile in BoardVersionProfile::ALL.iter() {
@@ -5461,11 +5700,26 @@ mod xpsafe7_fan_tach_capability {
              this is a safety-posture change in BOTH directions; edit this \
              list only with explicit intent"
         );
-        // And the row capability itself is declared on exactly 2007/2008.
+        // And the row capability itself is declared on Lucky LV07/LV08 plus
+        // every multi-phase EMC2302 Nerd/Q-series board (#9).
         for profile in BoardVersionProfile::ALL.iter() {
             assert_eq!(
                 profile.fan_tach_required(),
-                matches!(profile.board_version, "2007" | "2008"),
+                matches!(
+                    profile.board_version,
+                    "2007"
+                        | "2008"
+                        | "4001"
+                        | "4002"
+                        | "4003"
+                        | "4006"
+                        | "4007"
+                        | "502"
+                        | "4008"
+                        | "4009"
+                        | "4370"
+                        | "4373"
+                ),
                 "board {}: row-declared fan_tach_required drifted",
                 profile.board_version
             );
@@ -5500,19 +5754,24 @@ mod xpsafe7_fan_tach_capability {
     fn default_fan_population_equals_the_old_both_fans_predicate() {
         for profile in BoardVersionProfile::ALL {
             let cfg = BoardConfig::for_profile(&profile);
+            let expected_pop = profile.default_fan_population();
             assert_eq!(
-                cfg.fans_populated,
-                FanPopulation::Both,
-                "{}: every row must default to both headers populated",
+                cfg.fans_populated, expected_pop,
+                "{}: default fan population must match board row truth",
                 profile.board_version
             );
             for (rpm1, rpm2) in [(0, 0), (0, 1500), (1500, 0), (1500, 1500)] {
+                let expected_missing = match expected_pop {
+                    FanPopulation::Both => rpm1 == 0 || rpm2 == 0,
+                    FanPopulation::Fan1Only => rpm1 == 0,
+                    FanPopulation::Fan2Only => rpm2 == 0,
+                };
                 assert_eq!(
                     cfg.declared_fan_tach_missing(rpm1, rpm2),
-                    rpm1 == 0 || rpm2 == 0,
-                    "{}: default population must reproduce the old predicate at \
-                     fan1={rpm1} fan2={rpm2}",
-                    profile.board_version
+                    expected_missing,
+                    "{}: default population {:?} mismatch at fan1={rpm1} fan2={rpm2}",
+                    profile.board_version,
+                    expected_pop
                 );
             }
         }
@@ -5916,9 +6175,9 @@ mod dcent_axe_bm1397_variants {
     // When ESP-Miner adds a new board_version, this test flags the gap — that is
     // how the 603 (Gamma) gap was caught during the ESP-Miner cross-check.
     const ESP_MINER_DEVICE_CONFIG_H: &str =
-        include_str!("../../");
+        include_str!("../../knowledge-base/upstream/esp-miner/device_config.h");
     const ESP_MINER_FIXTURE_MANIFEST: &str =
-        include_str!("../../");
+        include_str!("../../knowledge-base/upstream/esp-miner/fixture_manifest.json");
 
     #[derive(Clone, Copy, Debug)]
     struct UpstreamBoardVersion<'a> {
@@ -6935,6 +7194,7 @@ mod dcent_axe_bm1397_variants {
             // resolves through the MODEL, not the row.
             ("4006", DisplayKind::TDisplayS3),
             ("4007", DisplayKind::TDisplayS3),
+            ("502", DisplayKind::TDisplayS3),
             ("4008", DisplayKind::TDisplayS3),
             ("4009", DisplayKind::TDisplayS3),
             // NerdNOS is the one Nerd board that is HEADLESS — it is a hat on a
@@ -9515,11 +9775,23 @@ mod asic_ldo_enable {
             if model.asic_ldo_enable().is_none() {
                 continue;
             }
-            assert_eq!(
-                cfg.power_controller,
-                PowerControllerKind::Tps5364x,
-                "{model:?} declares an ASIC LDO but not the TPS5364x core rail it sits on"
-            );
+            // NerdQAxe++ Rev 7 ("502") keeps GPIO13 LDO_enable() while replacing
+            // the TPS53647 with a 2-series-domain TPS546 (`nerdqaxeplus2.cpp:129-138`).
+            let is_nerdqaxe_pp_rev7 =
+                model == BitAxeModel::NerdQaxePP && profile.board_version == "502";
+            if is_nerdqaxe_pp_rev7 {
+                assert_eq!(
+                    cfg.power_controller,
+                    PowerControllerKind::Tps546,
+                    "NerdQaxePP Rev 7 row 502 carries a 2-domain TPS546 beneath GPIO13 LDO"
+                );
+            } else {
+                assert_eq!(
+                    cfg.power_controller,
+                    PowerControllerKind::Tps5364x,
+                    "{model:?} declares an ASIC LDO but not the TPS5364x core rail it sits on"
+                );
+            }
             // The core rail must have an actuator too — by whichever transport.
             // An LDO up with no way to raise (or cut) the core rail beneath it
             // is a half-powered chain, and the LDO cannot hash on its own.
@@ -10506,5 +10778,47 @@ mod board_version_profile_completeness {
                 default.board_version, default.model
             );
         }
+    }
+
+    #[test]
+    fn stock_nerdaxe_nvs_collisions_disambiguate_from_bitaxe_ultra() {
+        // #14: stock NerdAxe writes boardversion="204", devicemodel="NerdAxe";
+        // stock NerdAxeGamma writes boardversion="200", devicemodel="NerdAxeGamma".
+        match resolve_identity("204", "NerdAxe", "") {
+            IdentityVerdict::Resolved(p) => {
+                assert_eq!(p.board_version, "4004");
+                assert_eq!(p.model, BitAxeModel::NerdAxe);
+            }
+            other => panic!("expected NerdAxe 4004, got {other:?}"),
+        }
+        match resolve_identity("200", "NerdAxeGamma", "") {
+            IdentityVerdict::Resolved(p) => {
+                assert_eq!(p.board_version, "4005");
+                assert_eq!(p.model, BitAxeModel::NerdAxeGamma);
+            }
+            other => panic!("expected NerdAxeGamma 4005, got {other:?}"),
+        }
+        // Genuine BitAxe Ultra 204 still resolves to Ultra 204.
+        match resolve_identity("204", "Ultra", "") {
+            IdentityVerdict::Resolved(p) => {
+                assert_eq!(p.board_version, "204");
+                assert_eq!(p.model, BitAxeModel::Ultra);
+            }
+            other => panic!("expected BitAxe Ultra 204, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nerdqaxe_pp_rev7_row_502_declares_two_domain_tps546_120w() {
+        let profile = BoardVersionProfile::find("502").expect("rev7 row 502 exists");
+        assert_eq!(profile.model, BitAxeModel::NerdQaxePP);
+        assert_eq!(profile.power_controller, PowerControllerKind::Tps546);
+        assert_eq!(profile.power_consumption_target_w, 120);
+        let cfg = BoardConfig::for_profile(profile);
+        assert_eq!(cfg.voltage_domains, 2);
+        assert_eq!(cfg.default_voltage_mv, 1200);
+        assert_eq!(cfg.power_controller, PowerControllerKind::Tps546);
+        assert!(cfg.requires_fan_tach());
+        assert_eq!(cfg.fans_populated, FanPopulation::Fan1Only);
     }
 }

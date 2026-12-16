@@ -1,6 +1,6 @@
 # Exact S17e / 135-chip BM1396 per-chip factory source profile.
 # frequency_mhz is a ceiling: factory targets must fit and are never rewritten.
-# Mining stays disabled until pool setup and native runtime admission.
+# Mining intent is armed (A7) and waits for owner pool setup and native runtime admission.
 # Support development: https://d-central.tech/fund/
 [general]
 hostname = "dcentos-s17e"
@@ -13,10 +13,11 @@ password = "x"
 protocol = "sv1"
 
 [mining]
-enabled = false
+enabled = true
 model = "s17e"
 frequency_mhz = 530
-voltage_mv = 20000
+# The native runtime uses factory voltage calibration.
+voltage_mv = 0
 version_rolling = false
 passthrough = false
 suggest_difficulty = 256

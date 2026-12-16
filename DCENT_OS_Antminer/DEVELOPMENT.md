@@ -101,8 +101,98 @@ cd dashboard && npm run build && npx vitest run
 
 Crates with Linux-specific HAL code are validated on the target / in CI rather than on a Windows
 host. When you change a shared struct, grep for ALL its fixtures — including feature-gated ones
-(`--features mock-pool`) and other crates' integration tests — so you don't miss a test that the
-default `cargo check --tests` skips.
+(`--features mock-pool`) and other crates' integration tests — so you don't miss a test that
+the default `cargo check --tests` skips.
+
+## Commit gates on the desk host
+
+`make install-hooks` (from this directory) installs the tracked `scripts/git-hooks/pre-commit`
+and `pre-push` into Git's effective hook directory — for linked worktrees that is the shared
+common-dir hooks folder. The pre-commit hook resolves everything from
+`git rev-parse --show-toplevel`, so the SAME hook file runs each checkout's own gate copy:
+never patch a worktree path into a hook.
+
+**Why the blocking tier usually runs as root.** The blocking battery asserts root-owned /
+root-only-mode fixtures and drops privileges to prove unprivileged refusals; it was exercised
+as root from the WSL era onward. As an unprivileged user ~13 suites fail for that reason alone.
+
+**Root delegation (tracked since 2026-10-11).** When the committer is unprivileged and
+`~/bin/dcent-gates-as-root` exists and is executable, the hook delegates the whole blocking
+tier to that wrapper: it elevates only the gate run (`sudo -n`), reuses the developer's Rust
+toolchain and cargo cache, and hands root-created files back afterwards. The hook exports
+`DCENT_REPO` (the invoking checkout) and `DCENT_HEAVY_LOCK` so the wrapper can never gate a
+different tree or take a foreign lock. Without the wrapper the hook still runs the tier
+directly and prints a clear note that root-asserting suites will fail unprivileged — which
+keeps root environments (CI, WSL-era) and wrapper-less machines working. The wrapper lives in
+`~/bin` OUTSIDE the repository on purpose (the elevation path must not be writable by the repo
+it guards); the tracked template with install instructions is
+`scripts/git-hooks/dcent-gates-as-root.sh`:
+
+```bash
+install -m 0755 scripts/git-hooks/dcent-gates-as-root.sh ~/bin/dcent-gates-as-root
+```
+
+**Heavy lock scoping (per checkout, since 2026-10-11).** The battery, its signing fixtures and
+the api compile-honesty `cargo check` serialize on a lock keyed on the checkout's absolute
+path: `/tmp/dcent-heavy.<first 16 hex of sha256(checkout-root)>.lock`. Parallel lane worktrees
+hold disjoint locks and certify concurrently; two commits racing inside ONE checkout still
+exclude each other. Every consumer derives the identical path (pre-commit hook, the wrapper,
+`scripts/test_l12_amlogic_install.sh`, `dcentrald/dcentrald-thermal/src/verify_liquid.py`).
+Set `DCENT_HEAVY_LOCK` to pin a specific lock for diagnostics — the hook honors it and
+exports it. A root-owned 0666 lock file is the compatible shape in sticky `/tmp`
+(`fs.protected_regular=2`); either creation order inter-operates (root opens any owner's lock
+via `CAP_FOWNER`). The desk-global `/tmp/dcent-heavy.lock` of the 2026-10-10 model is retired
+for new runs and may be deleted once no old wrapper holds it.
+
+**Desk-host integrator checklist** (things outside this repo):
+1. Install the tracked hooks: `cd DCENT_OS_Antminer && make install-hooks` — this replaces the
+   hand-patched `.git/hooks/pre-commit`; the local patch is obsolete and should be dropped.
+2. Review and install the wrapper template (command above). The 2026-10-10 `~/bin` version
+   still works (it ignores `DCENT_REPO`/`DCENT_HEAVY_LOCK` and locks the global path), so the
+   update is not urgent — but until it is updated, root-delegated battery runs still serialize
+   desk-wide on the old global lock.
+
+### Bootstrapping a fresh lane worktree (held gate/test assets)
+
+A worktree cut from git carries only tracked bytes, but part of the gate/test surface reads
+gitignored assets that exist only in the canonical checkout
+(`$DCENT_CANONICAL_CHECKOUT`; evidence: master-plan TASKS.md "Fresh-worktree caveat" and the
+`lane-notes/{daemon-drift,e15-harvest}.md` journals). `scripts/bootstrap-lane-worktree.sh`
+provisions exactly that set, idempotently and fail-closed:
+
+```bash
+# from the lane worktree (donor defaults to $DCENT_CANONICAL_CHECKOUT):
+bash DCENT_OS_Antminer/scripts/bootstrap-lane-worktree.sh                 # provision (--fix default)
+bash DCENT_OS_Antminer/scripts/bootstrap-lane-worktree.sh --check         # verify only (CI-able)
+# or from anywhere, right after `git worktree add ... /path/to/lane-wt`:
+bash DCENT_OS_Antminer/scripts/bootstrap-lane-worktree.sh /path/to/lane-wt        # provision it
+bash DCENT_OS_Antminer/scripts/bootstrap-lane-worktree.sh --check /path/to/lane-wt # verify it
+```
+
+Classes it covers — (A) untracked workspace `Cargo.lock` files (dcent-pool's pins the
+yanked-upstream `bip322 0.0.10`, so a fresh resolve fails without the lock); (B) the pinned
+`toolchain-cache/u-boot-2026.04-mkimage/mkimage` (hardlink when possible so the gate's
+tamper check guards the donor too; pin verified on both ends — a mismatched donor is refused,
+never propagated); (C) the AM2 donor image `braiins-os_am2-s17_sd.img` as a REAL copy (never a
+hardlink: read-write image tooling must not alias the canonical evidence; size+sha256 pinned);
+(D) the 18 corpus fixtures behind the 12 known `dcentrald-common` fixture-absence test reads
+(9 s9se + 3 s19k tests — the exact documented fresh-worktree residual set; content authority
+stays with the tests' own pins); (E) dashboard dist assets — `DCENT_OS_Antminer/dashboard/dist`
+is tracked in git (sanity-asserted only), while `projects/dcent-pool/dashboard/dist` is
+gitignored and embedded by the pool bin at compile time (RustEmbed — the pool workspace does
+not build without it; copied as a tree, rebuildable with `npm run build`).
+Hash-pinned *build* inputs are a separate class: use `scripts/provision_build_inputs.sh`.
+
+ interface (bash + `set -euo pipefail`): the helper takes an optional positional
+`<worktree-path>` — so you can provision a freshly cut worktree from anywhere, e.g. right
+after `git worktree add` — and an explicit `--fix` (the default mode) next to `--check`
+(the two are mutually exclusive). Exit codes are machine-readable: `0` bootstrapped / no
+gaps, `1` gaps remain (either found by `--check` or not cleared by `--fix`), `2` usage or
+environment error. The script never touches the network (donor copies only; bip322 comes
+from the copied lock + the local cargo cache, never a re-resolve). Hermetic regression
+coverage: `scripts/test_bootstrap_lane_worktree.py` (12 checks — gap reporting, provisioning,
+idempotency, donor-tamper refusal, usage errors, pin single-sourcing).
+
 
 ## Coding standards
 

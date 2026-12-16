@@ -107,6 +107,7 @@ jobs:
           ./scripts/build-matrix.sh
 
       - name: Validate packaged artifacts
+        id: verified
         shell: bash
         env:
           REQUIRE_SIGNATURE: ${{ github.event_name != 'pull_request' && '1' || '' }}
@@ -118,7 +119,7 @@ jobs:
           expected_models = {
               target['board_target']: target['device_model']
               for target in registry['targets']
-              if target['package_policy'] == 'public'
+              if target['package_policy'] == 'public' and not target.get('ds4432u')
           }
           manifests = list(pathlib.Path('dist').glob('*/*-manifest.json'))
           assert manifests, 'no packaged manifests found'
@@ -127,6 +128,8 @@ jobs:
               f'public package matrix mismatch: expected {sorted(expected_models)}, '
               f'found {sorted(found_boards)}'
           )
+          assert len(manifests) == len(expected_models), 'duplicate or stale package manifest'
+          upload_paths = []
           for manifest_path in manifests:
               dist = manifest_path.parent
               cmd = [sys.executable, 'scripts/verify_ota_package.py', str(manifest_path)]
@@ -154,8 +157,14 @@ jobs:
                   assert manifest.get('otaKeyId'), manifest_path
                   assert manifest.get('otaSignature'), manifest_path
               checksums_path = next(dist.glob('*SHA256SUMS.txt'))
+              upload_paths.extend([manifest_path, checksums_path] + [dist / payloads[k]['path'] for k in ('factory', 'update')])
               checksums = checksums_path.read_text(encoding='ascii')
               assert manifest_path.name in checksums, f'{manifest_path}: manifest checksum missing'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('files<<END_FILES', file=output)
+              for path in upload_paths:
+                  print('DCENT_OS_ESP/' + str(path), file=output)
+              print('END_FILES', file=output)
           PY
 
       # Defense-in-depth: run the offline release-gate script (test_ota_e2e.sh)
@@ -177,4 +186,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ github.event_name == 'pull_request' && 'bitaxe-dcentaxe-dist-unsigned-pr' || 'bitaxe-dcentaxe-dist-signed' }}
-          path: DCENT_OS_ESP/dist/**
+          path: ${{ steps.verified.outputs.files }}

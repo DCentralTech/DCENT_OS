@@ -96,18 +96,156 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Host signature for STM32MP15-class boards, including BCB100.
-pub fn looks_like_bcb100_host() -> bool {
-    let compatible = read_bytes("/proc/device-tree/compatible");
-    let compatible_alt = read_bytes("/sys/firmware/devicetree/base/compatible");
-    let cpuinfo = read_bytes("/proc/cpuinfo");
+fn primary_root_compatible(compatible: &[u8]) -> Option<&[u8]> {
+    compatible.strip_suffix(&[0])?.split(|byte| *byte == 0).next()
+}
 
-    compatible_bytes_look_like_stm32mp15(&compatible)
-        || compatible_bytes_look_like_stm32mp15(&compatible_alt)
-        || compatible_bytes_look_like_stm32mp15(&cpuinfo)
-        || BCB100_CANDIDATE_CHAIN_UARTS
-            .iter()
-            .any(|path| Path::new(path).exists())
+fn bcb100_board_compatible(compatible: &[u8]) -> Option<&[u8]> {
+    let board = primary_root_compatible(compatible)?;
+    // Linux DT compatible lists put the specific board first. Both names
+    // are present in the held default and P03 A1.2 Linux artifacts.
+    match board {
+        b"braiins,stm32mp157c-ii1-am2" | b"braiins,stm32mp157c-ii1-am2_p03_a12" => Some(board),
+        _ => None,
+    }
+}
+
+fn bcb100_identity_from_compatibles(procfs: &[u8], sysfs: &[u8]) -> bool {
+    let primary = if procfs.is_empty() { sysfs } else { procfs };
+    let board = bcb100_board_compatible(primary);
+    board.is_some() && (sysfs.is_empty() || bcb100_board_compatible(sysfs) == board)
+}
+
+/// Identify a held BCB100 board revision from the Linux root Device Tree.
+/// The STM32 silicon family and UART device names are shared with other boards.
+pub fn looks_like_bcb100_host() -> bool {
+    bcb100_identity_from_compatibles(
+        &read_bytes("/proc/device-tree/compatible"),
+        &read_bytes("/sys/firmware/devicetree/base/compatible"),
+    )
+}
+
+const BMM101_COMPATIBLE: &[u8] = b"braiins,stm32mp157c-ii2-bmm1";
+const BMM_FAN_NODES: [&str; 2] = ["fan-input", "fan-output"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BmmFanReading {
+    pub pwm_raw: u8,
+    pub tach_rpm: [u32; 2],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BmmFanSnapshot {
+    pub board_target: &'static str,
+    pub input: BmmFanReading,
+    pub output: BmmFanReading,
+}
+
+fn bmm_fan_target(
+    marker: &str,
+    procfs: &[u8],
+    sysfs: &[u8],
+) -> Result<Option<&'static str>> {
+    let proc_board = primary_root_compatible(procfs);
+    let sys_board = primary_root_compatible(sysfs);
+    let ii2_present = proc_board == Some(BMM101_COMPATIBLE) || sys_board == Some(BMM101_COMPATIBLE);
+    let agrees_on_ii2 = ii2_present
+        && (procfs.is_empty() || proc_board == Some(BMM101_COMPATIBLE))
+        && (sysfs.is_empty() || sys_board == Some(BMM101_COMPATIBLE));
+    match marker.trim() {
+        "bmm100" if bcb100_identity_from_compatibles(procfs, sysfs) => Ok(Some("bmm100")),
+        "" | "bmm101" if agrees_on_ii2 => Ok(Some("bmm101")),
+        "bmm100" | "bmm101" => Err(HalError::Fan(
+            "Braiins Mini Miner target disagrees with the root Device Tree".to_string(),
+        )),
+        _ if ii2_present => Err(HalError::Fan(
+            "BMM 101 Device Tree aliases or the selected target disagree".to_string(),
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn read_bmm_fan_attribute<T: std::str::FromStr>(root: &Path, name: &str) -> Result<T> {
+    let path = root.join(name);
+    let value = fs::read_to_string(&path)
+        .map_err(|error| HalError::Fan(format!("{}: {error}", path.display())))?;
+    value
+        .trim()
+        .parse()
+        .map_err(|_| HalError::Fan(format!("{} has an invalid numeric value", path.display())))
+}
+
+fn read_bmm_fan_snapshot_in(
+    board_target: &'static str,
+    hwmon: &Path,
+    tree: &Path,
+) -> Result<BmmFanSnapshot> {
+    let node_path = |node: &str| {
+        let path = tree.join(node);
+        if !matches!(fs::read(path.join("compatible")).as_deref(), Ok(b"pwm-fan\0")) {
+            return Err(HalError::Fan(format!("missing pwm-fan DT node {node}")));
+        }
+        Ok(path.canonicalize()?)
+    };
+    let expected = [node_path(BMM_FAN_NODES[0])?, node_path(BMM_FAN_NODES[1])?];
+    let mut selected = [None, None];
+    let entries = fs::read_dir(hwmon)
+        .map_err(|error| HalError::Fan(format!("pwmfan hwmon class unavailable: {error}")))?;
+    for entry in entries {
+        let path = entry?.path();
+        if fs::read_to_string(path.join("name")).ok().as_deref().map(str::trim) != Some("pwmfan") {
+            continue;
+        }
+        let direct = path.join("of_node").canonicalize().ok();
+        let parent = path.join("device/of_node").canonicalize().ok();
+        if let (Some(direct), Some(parent)) = (&direct, &parent) {
+            if direct != parent && (expected.contains(direct) || expected.contains(parent)) {
+                return Err(HalError::Fan("pwmfan OF aliases disagree".to_string()));
+            }
+        }
+        let Some(node) = direct.or(parent) else {
+            continue;
+        };
+        let Some(index) = expected.iter().position(|candidate| *candidate == node) else {
+            continue;
+        };
+        if selected[index].replace(path).is_some() {
+            return Err(HalError::Fan(format!("multiple pwmfan devices for {}", BMM_FAN_NODES[index])));
+        }
+    }
+    let reading = |index: usize| -> Result<BmmFanReading> {
+        let path = selected[index].as_deref().ok_or_else(|| {
+            HalError::Fan(format!("pwmfan hwmon unavailable for {}", BMM_FAN_NODES[index]))
+        })?;
+        Ok(BmmFanReading {
+            pwm_raw: read_bmm_fan_attribute(path, "pwm1")?,
+            tach_rpm: [
+                read_bmm_fan_attribute(path, "fan1_input")?,
+                read_bmm_fan_attribute(path, "fan2_input")?,
+            ],
+        })
+    };
+    Ok(BmmFanSnapshot {
+        board_target,
+        input: reading(0)?,
+        output: reading(1)?,
+    })
+}
+
+/// Read already bound Linux pwmfan providers. The snapshot grants no fan or
+/// mining control, and does not load or bind a driver.
+pub fn read_bmm_fan_snapshot(board_target: &str) -> Result<Option<BmmFanSnapshot>> {
+    let procfs = read_bytes("/proc/device-tree/compatible");
+    let sysfs = read_bytes("/sys/firmware/devicetree/base/compatible");
+    let Some(target) = bmm_fan_target(board_target, &procfs, &sysfs)? else {
+        return Ok(None);
+    };
+    read_bmm_fan_snapshot_in(
+        target,
+        Path::new("/sys/class/hwmon"),
+        Path::new("/sys/firmware/devicetree/base"),
+    )
+    .map(Some)
 }
 
 fn tty_candidates_for_chain(chain: &ChainConfig) -> Vec<String> {
@@ -134,7 +272,7 @@ impl Bcb100Platform {
     pub fn new() -> Result<Self> {
         if !looks_like_bcb100_host() {
             return Err(HalError::Platform(
-                "BCB100: no STM32MP15 or ttySTM signature found".to_string(),
+                "BCB100: qualified board compatible is missing or inconsistent".to_string(),
             ));
         }
 
@@ -475,6 +613,133 @@ pub mod board_map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BCB100_DEFAULT: &[u8] = b"braiins,stm32mp157c-ii1-am2\0st,stm32mp157\0";
+    const BCB100_P03_A12: &[u8] =
+        b"braiins,stm32mp157c-ii1-am2_p03_a12\0st,stm32mp157\0";
+    const EPIC_UMC: &[u8] = b"st,stm32mp153a-gpio-only-mx\0st,stm32mp153\0";
+    const BMM101: &[u8] = b"braiins,stm32mp157c-ii2-bmm1\0st,stm32mp157\0";
+
+    #[test]
+    fn bmm_fan_target_checks_ii1_marker_and_ii2_board_identity() {
+        for ii1 in [BCB100_DEFAULT, BCB100_P03_A12] {
+            assert_eq!(bmm_fan_target("", ii1, ii1).unwrap(), None);
+            assert_eq!(bmm_fan_target("bmm100", ii1, ii1).unwrap(), Some("bmm100"));
+            assert!(bmm_fan_target("bmm101", ii1, ii1).is_err());
+        }
+        assert_eq!(bmm_fan_target("", BMM101, BMM101).unwrap(), Some("bmm101"));
+        assert_eq!(bmm_fan_target("bmm101\n", b"", BMM101).unwrap(), Some("bmm101"));
+        assert!(bmm_fan_target("bmm100", BMM101, BMM101).is_err());
+        assert!(bmm_fan_target("", EPIC_UMC, BMM101).is_err());
+        assert!(bmm_fan_target("bcb100-s19jpro", BMM101, BMM101).is_err());
+        assert_eq!(bmm_fan_target("", EPIC_UMC, EPIC_UMC).unwrap(), None);
+    }
+
+    struct BmmHwmonFixture(std::path::PathBuf);
+
+    impl BmmHwmonFixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "dcent-bmm-hwmon-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let fixture = Self(root);
+            fs::create_dir_all(fixture.0.join("class/hwmon")).unwrap();
+            for node in ["fan-input", "fan-output", "other-fan"] {
+                let path = fixture.0.join("tree").join(node);
+                fs::create_dir_all(&path).unwrap();
+                fs::write(path.join("compatible"), b"pwm-fan\0").unwrap();
+            }
+            fixture
+        }
+
+        fn provider(&self, index: u8, node: &str, parent_link: bool, values: [&str; 3]) {
+            use std::os::unix::fs::symlink;
+            let provider = self.0.join(format!("devices/hwmon{index}"));
+            fs::create_dir_all(provider.join("device")).unwrap();
+            let of_node = if parent_link { "device/of_node" } else { "of_node" };
+            symlink(self.0.join("tree").join(node), provider.join(of_node)).unwrap();
+            symlink(&provider, self.0.join(format!("class/hwmon/hwmon{index}"))).unwrap();
+            fs::write(provider.join("name"), b"pwmfan\n").unwrap();
+            for (attribute, value) in ["pwm1", "fan1_input", "fan2_input"].into_iter().zip(values) {
+                fs::write(provider.join(attribute), value).unwrap();
+            }
+        }
+
+        fn read(&self) -> Result<BmmFanSnapshot> {
+            read_bmm_fan_snapshot_in("bmm101", &self.0.join("class/hwmon"), &self.0.join("tree"))
+        }
+    }
+
+    impl Drop for BmmHwmonFixture {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                if !std::thread::panicking() {
+                    panic!("could not remove BMM hwmon fixture {}: {error}", self.0.display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bmm_fan_snapshot_reads_exact_of_nodes_and_ignores_class_order() {
+        let fixture = BmmHwmonFixture::new();
+        fixture.provider(4, "other-fan", false, ["255\n", "9100\n", "9000\n"]);
+        fixture.provider(6, "fan-output", false, ["181\n", "3200\n", "0\n"]);
+        fixture.provider(9, "fan-input", true, ["112\n", "4300\n", "1400\n"]);
+        assert_eq!(fixture.read().unwrap(), BmmFanSnapshot {
+            board_target: "bmm101",
+            input: BmmFanReading { pwm_raw: 112, tach_rpm: [4300, 1400] },
+            output: BmmFanReading { pwm_raw: 181, tach_rpm: [3200, 0] },
+        });
+        assert_eq!(fs::read(fixture.0.join("devices/hwmon9/pwm1")).unwrap(), b"112\n");
+        assert_eq!(fs::read(fixture.0.join("devices/hwmon6/pwm1")).unwrap(), b"181\n");
+    }
+
+    #[test]
+    fn bmm_fan_snapshot_refuses_missing_duplicate_and_invalid_providers() {
+        let fixture = BmmHwmonFixture::new();
+        fixture.provider(7, "fan-input", false, ["112\n", "4300\n", "1400\n"]);
+        assert!(fixture.read().unwrap_err().to_string().contains("unavailable for fan-output"));
+        fixture.provider(8, "fan-output", true, ["256\n", "3200\n", "0\n"]);
+        assert!(fixture.read().unwrap_err().to_string().contains("invalid numeric value"));
+        fixture.provider(10, "fan-input", true, ["90\n", "2000\n", "3000\n"]);
+        assert!(fixture.read().unwrap_err().to_string().contains("multiple pwmfan devices"));
+    }
+
+    #[test]
+    fn bcb100_identity_accepts_both_held_linux_revisions() {
+        for compatible in [BCB100_DEFAULT, BCB100_P03_A12] {
+            assert!(bcb100_identity_from_compatibles(compatible, compatible));
+            assert!(bcb100_identity_from_compatibles(compatible, b""));
+            assert!(bcb100_identity_from_compatibles(b"", compatible));
+        }
+    }
+
+    #[test]
+    fn bcb100_identity_refuses_shared_soc_siblings_and_conflicting_aliases() {
+        let sibling = b"braiins,stm32mp157c-ii2-bmm1\0st,stm32mp157\0";
+        for compatible in [
+            EPIC_UMC,
+            sibling,
+            b"st,stm32mp157\0",
+            b"braiins,stm32mp157c-ii1-am2_other\0st,stm32mp157\0",
+            b"st,stm32mp153a-gpio-only-mx\0braiins,stm32mp157c-ii1-am2\0",
+            b"braiins,stm32mp157c-ii1-am2",
+            b"",
+        ] {
+            assert!(!bcb100_identity_from_compatibles(compatible, compatible));
+        }
+        assert!(!bcb100_identity_from_compatibles(BCB100_DEFAULT, EPIC_UMC));
+        assert!(!bcb100_identity_from_compatibles(EPIC_UMC, BCB100_DEFAULT));
+        assert!(!bcb100_identity_from_compatibles(
+            BCB100_DEFAULT, BCB100_P03_A12
+        ));
+    }
 
     #[test]
     fn stm32mp15_signature_handles_nul_separated_compatible() {

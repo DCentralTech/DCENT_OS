@@ -34,6 +34,14 @@ dcent_base_sha=$(sha256sum "$dcent_rootfs" | awk '{print $1}')
     --root-uuid "$dcent_root_uuid" --data-uuid "$dcent_data_uuid" --base-sha256 "$dcent_base_sha"
 /usr/bin/python3 "$dcent_script_dir/prepare_bm1396_sd_boot.py" --output "$dcent_output" --donor "$dcent_donor" --target "$dcent_target"
 dcent_output=$(CDPATH= cd -- "$dcent_output" && pwd)
+# SD-ADV-M1 (round-5 adversarial): pin the mke2fs epoch under BOTH names so
+# the rootfs/data superblock wall-clock fields (s_wtime etc.) stop differing
+# run-to-run; e2fsprogs >=1.47 gives SOURCE_DATE_EPOCH precedence while
+# older trees need E2FSPROGS_FAKE_TIME (same contract as build_sd_image.sh
+# and the release composer). 1700000000 = the pinned native-lane epoch.
+E2FSPROGS_FAKE_TIME=1700000000
+SOURCE_DATE_EPOCH=1700000000
+export E2FSPROGS_FAKE_TIME SOURCE_DATE_EPOCH
 truncate -s 134217728 "$dcent_output/rootfs.ext2"
 /usr/sbin/mke2fs -q -F -t ext2 -b 4096 -U "$dcent_root_uuid" -L DCENT_BM1396_RT \
     -O 'none,ext_attr,resize_inode,dir_index,filetype,sparse_super,large_file' \
@@ -55,12 +63,36 @@ done
 dcent_version=$(cat "$dcent_work/rootfs/etc/dcentos-version")
 /usr/bin/python3 "$dcent_script_dir/prepare_bm1396_sd_image.py" assemble --output "$dcent_output" --target "$dcent_target" --version "$dcent_version"
 cp "$dcent_work/rootfs/etc/dcentos/bm1396-runtime-inputs.json" "$dcent_output/runtime-inputs.json"
+dcent_image_sha=$(sha256sum "$dcent_output/dcentos-sd.img" | awk '{print $1}')
+# SD-ADV-H1 (round-5 adversarial): the shipped README is procedural — the
+# mandatory boot-selector step, the exact write command and the exact
+# signature-verification command. release_producer gates the published bytes
+# on these three elements; a README without them yields a silent non-boot.
 cat > "$dcent_output/TESTER_README.txt" <<README
-DCENTos $dcent_model native SD beta: removable media must remain inserted.
-Mining is off by default. Verify the signed artifact and runtime companions.
-The image performs no NAND installation. Remove the card to return to NAND.
-Physical quiet-policy airflow, hashing and recovery remain bench qualification.
-Support development: https://d-central.tech/fund/
+DCENT_OS $dcent_target ($dcent_model) native SD beta: removable media must
+remain inserted. Mining is off by default. The image performs no NAND
+installation; remove the card and restore the original boot selection to
+return to NAND. Physical quiet-policy airflow, hashing and recovery remain
+bench qualification. Support development: https://d-central.tech/fund/
+
+Steps to a booting miner:
+
+1. Verify the artifact signature (Ed25519, raw) before writing:
+     openssl pkeyutl -verify -pubin -inkey <trusted-release-pubkey.pem> -rawin -in dcentos-sd.img -sigfile dcentos-sd.img.sig
+   The Toolbox consumer 'dcent sdcard install --board-target $dcent_target
+   --payload <image-directory> --dry-run' performs the full trust join.
+
+2. Write the complete image with the guarded writer, digest-bound:
+     dcent sdcard write dcentos-sd.img --device <sd-device> --expected-sha256 $dcent_image_sha
+   (<sd-device> is the raw device: \\\\.\\PhysicalDriveN on Windows, /dev/sdX
+   on Linux, /dev/rdiskN on macOS. Keep the .manifest.json beside the image.)
+
+3. MANDATORY BOOT-SELECTOR STEP: power the miner OFF and select SD boot using
+   the exact $dcent_model controller's boot selection procedure (jumper-class
+   per controller; check the controller's PCB markings). A NAND-strapped
+   board silently ignores this card.
+
+4. Insert the card, power on, complete dashboard setup and save your pool and worker.
 README
 case "$dcent_work" in /tmp/dcentos-bm1396.????????) rm -rf -- "$dcent_work" ;; *) exit 3 ;; esac
 echo "Built $dcent_target native SD candidate: $dcent_output/dcentos-sd.img"

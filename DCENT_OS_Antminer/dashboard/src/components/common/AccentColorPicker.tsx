@@ -92,7 +92,7 @@ export function ThemeStudio() {
         <span className="accent-picker-eyebrow">Theme Studio</span>
         <span
           className="accent-picker-current"
-          data-tooltip="Current accent. Affects every mode (Hacker keeps phosphor-green on the default); saved locally in this browser."
+          data-tooltip="Current accent. Affects every mode (Advanced keeps phosphor-green on the default); saved locally in this browser."
         >
           <span
             className="accent-picker-current-dot"

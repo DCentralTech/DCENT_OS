@@ -54,8 +54,8 @@ RECEIPT_CLAIM_V4 = (
 )
 EXCLUDED_PARTS = {".git", "target", "__pycache__"}
 BAKED_INPUTS = (
-    "",
-    "",
+    "vendor-inputs/firmware-archive/stock-bitmain-manifest.json",
+    "vendor-inputs/firmware-archive/stock-bitmain-manifest.json.sig",
     "DCENT_OS_Antminer/scripts/build-dcentrald.sh",
     "DCENT_OS_Antminer/scripts/binary_build_receipt.py",
 )

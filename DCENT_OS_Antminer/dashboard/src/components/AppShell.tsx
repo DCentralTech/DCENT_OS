@@ -5,9 +5,13 @@ export { DCENT_FUND_CANONICAL_URL, fundContributeUrl } from '../utils/links';
 
 import React, { useEffect } from 'react';
 import { useMinerStore } from '../store/miner';
+import { effectiveMode, heatingBlockReason, miningActivity } from '../utils/platformCapabilities';
 import { setHash, normalizePageForMode } from '../utils/router';
 import { StandardDashboard } from './standard/StandardDashboard';
 import { HelpPage } from './common/HelpPage';
+import { ConsoleDrawer } from './common/ConsoleDrawer';
+import { OverlayDialog } from './common/OverlayDialog';
+import { SHORTCUT_REFERENCE, useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 
 /** Cross-mode Fund chip for heater / hacker chrome (Standard uses Sidebar + KitTopBar). */
 export function FundSupportLink({ placement }: { placement: string }) {
@@ -60,9 +64,21 @@ const BasicDashboard = React.lazy(() =>
 );
 
 export function AppShell() {
-  const mode = useMinerStore(s => s.mode);
+  const mode = useMinerStore(effectiveMode);
+  const requestedMode = useMinerStore(s => s.mode);
+  const reason = useMinerStore(s => s.mode === 'heater' || s.status?.mining_capable === true ? heatingBlockReason(s) : null);
+  const activity = useMinerStore(miningActivity);
   const currentPage = useMinerStore(s => s.currentPage);
   const setCurrentPage = useMinerStore(s => s.setCurrentPage);
+  const shortcutHudOpen = useMinerStore(s => s.shortcutHudOpen);
+  const setShortcutHudOpen = useMinerStore(s => s.setShortcutHudOpen);
+
+  // Global keyboard-first cyberdeck bindings (vim chords g+d/t/a/p/f/o/l/s,
+  // ` Quake console drawer, ? shortcut HUD, Escape).
+  useKeyboardShortcuts({
+    setCurrentPage,
+    globalMode: true,
+  });
 
   // Sync store -> hash (when currentPage changes programmatically)
   useEffect(() => {
@@ -84,8 +100,9 @@ export function AppShell() {
   // (mode-basic, mode-standard, mode-hacker), so no extra wrapper here.
   // The lazy (non-default) modes need a Suspense ancestor; Standard renders
   // synchronously so the fallback never shows on the default path.
+  const isHelp = currentPage.split('/')[0] === 'help';
   const content =
-    currentPage.split('/')[0] === 'help' ? (
+    isHelp ? (
       <HelpPage />
     ) : mode === 'heater' ? (
       <BasicDashboard />
@@ -103,8 +120,42 @@ export function AppShell() {
         </div>
       }
     >
+      {!isHelp && (reason || activity) && <p role="status">{[reason, activity].filter(Boolean).join(' ')}</p>}
       {content}
-      {mode !== 'standard' && <FundSupportLink placement="appshell" />}
+      <ConsoleDrawer />
+      {shortcutHudOpen && (
+        <OverlayDialog
+          open={shortcutHudOpen}
+          onClose={() => setShortcutHudOpen(false)}
+          ariaLabel="Keyboard shortcuts reference"
+          maxWidth={680}
+        >
+          <div style={{ padding: 18 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <strong style={{ fontFamily: 'var(--font-mono)', letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--accent)' }}>
+                DCENT_OS Keyboard Shortcuts
+              </strong>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '4px 10px', fontSize: '.72rem' }}
+                onClick={() => setShortcutHudOpen(false)}
+              >
+                Close (Esc)
+              </button>
+            </div>
+            <div className="shortcut-hud-grid" data-testid="global-shortcut-hud">
+              {SHORTCUT_REFERENCE.map(entry => (
+                <div key={`${entry.keys}-${entry.description}`} className="shortcut-hud-row">
+                  <span>{entry.description}</span>
+                  <kbd className="shortcut-hud-kbd">{entry.keys}</kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </OverlayDialog>
+      )}
+      {(isHelp ? requestedMode : mode) !== 'standard' && <FundSupportLink placement="appshell" />}
     </React.Suspense>
   );
 }

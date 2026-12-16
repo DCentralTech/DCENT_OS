@@ -1,0 +1,303 @@
+#!/bin/sh
+#
+# S13watchdog_custody - boot-time hardware-watchdog custody (B-02 fix)
+#
+# DCENT_OS previously had NO hardware-watchdog custody between kernel handoff
+# and mining-engine admission: dcentrald arms /dev/watchdog only at engine
+# admission (dcentrald/src/runtime/safety_watchdog.rs - "requires an observed
+# arm admission before an engine may energize hardware"), which can be
+# MINUTES into boot (S82dcentrald pre-exec admission work) and NEVER happens
+# on management-only images, watchdog-disabled configs (`a lab unit`-class XIL
+# bring-up sets [watchdog] enabled=false) or crash-latched boots. An init
+# hang, a dashboard/MCP hang or a latched boot left nothing to reset the box.
+# Competitor evidence: ePIC arms `watchdog -t 60` from S15 init on every fs-*
+# variant; stock Amlogic arms meson_wdt at t=4.1s and feeds a live 5s
+# watchdog; Braiins bosminer owns /dev/watchdog at runtime.
+# The boot custodian owns liveness until the daemon takes watchdog custody.
+#
+# CUSTODY LAW (the exact handoff semantics this script and dcentrald share):
+#
+#   1. ARM EARLY, GUARDED. This script runs at S13 on every product family
+#      (common overlay, installed first in all 13 defconfigs). It arms the
+#      hardware watchdog ONLY if a watchdog device node exists or can be
+#      materialized from sysfs. Watchdog-less platforms and management
+#      images without a SoC watchdog are a logged no-op (exit 0).
+#
+#   2. FEED BOX-LIVENESS, NOT MINING-LIVENESS. The custodian's feeder proves
+#      only "userspace scheduling is alive". The stall-gated mining-liveness
+#      feed (daemon stops feeding when the thermal/runtime loop stalls) stays
+#      EXCLUSIVELY with dcentrald's watchdog kicker. This script must never
+#      keep feeding while the daemon owns the device (that would cancel the
+#      daemon's fail-closed crash-reset design).
+#
+#   3. HANDOFF AT ENGINE ADMISSION, NO GAP, NO DOUBLE-FEED. /dev/watchdog is
+#      single-open (a second open gets EBUSY), so while this script's feeder
+#      holds the device dcentrald CANNOT open it. The protocol: dcentrald
+#      publishes /run/dcentos/watchdog-custody/handoff-request (plus its pid
+#      in `owner`) immediately BEFORE its Watchdog::open() and retries the
+#      open while EBUSY (deadline 10s, retry 250ms - constants live in
+#      dcentrald-common::init_watchdog_custody and are pinned equal to this
+#      script's poll interval of 1s by a source-contract test there). This
+#      loop sees the request within its 1s poll, then:
+#        a. SIGKILLs the feeder applet (or plainly closes fd 3 in the
+#           fallback feeder). SIGKILL is load-bearing: it is uncatchable, so
+#           no signal handler can write the Linux magic-close byte 'V'.
+#           (busybox watchdog revisions write 'V' on graceful signals; that
+#           would DISARM the watchdog mid-handoff on WDIOF_MAGICCLOSE
+#           drivers.) A plain close keeps MAGICCLOSE drivers armed - the
+#           daemon's open then re-times the hardware to its configured
+#           window and kicks immediately. On stop-on-close drivers the close
+#           disarms for the milliseconds until the daemon's open re-arms;
+#           there is no way to hand a single-open device across processes
+#           without closing it.
+#        b. Waits for handoff-request to disappear (daemon settled the open),
+#           then watches `owner`. Feed gap at handoff: bounded by this
+#           script's 1s poll + kill + the daemon's 250ms retry, far inside
+#          the conservative custody timeout set below.
+#
+#   4. RE-TAKE ON DAEMON EXIT. When the owner pid dies (daemon crash, clean
+#      stop, typed teardown), the custodian re-opens the device, re-sets the
+#      conservative timeout and resumes box-level feeding, keeping the box
+#      and its management plane reachable for the operator. Hardware
+#      re-admission after a daemon exit remains the session latch's decision
+#      (B-01, separate design lane - deliberately NOT touched here). If the
+#      daemon restarts and reaches admission again, the same handoff
+#      protocol runs (idempotent per cycle; markers are /run-scoped tmpfs,
+#      so they never survive a reboot).
+#
+#   5. NEVER CASUALLY CLOSE. The custodian NEVER writes the magic-close byte
+#      'V' and never issues a graceful feeder stop. The only feeder close is
+#      process death (SIGKILL) or the deliberate fd close in the handoff
+#      path. `stop` kills the loop and feeder but leaves the device state to
+#      the kernel: a shutdown/reboot is imminent and the conservative
+#      timeout covers a normal rcK pass (vendor precedent: ePIC S15watchdog
+#      stop is a no-op; stock Amlogic feeds a 5s window through shutdown).
+#      nowayout note: on CONFIG_WATCHDOG_NOWAYOUT kernels nothing userspace
+#      does disarms the device anyway; the law above is identical.
+#
+# OUT OF SCOPE (deliberate): external-media/ephemeral boots run the filtered
+# rcS/dcentos-init allowlist, which intentionally excludes this service -
+# those are recovery boots with a minimized surface (B-06 lane owns their
+# recovery affordances). The bosminer legacy compat bootstrap (zynq S15pic_boot,
+# am1-s9 allowlisted lab path) opens /dev/watchdog after this script: its open
+# fails EBUSY and its own watchdog wrapper degrades, while this custodian
+# keeps box-level custody for that 90s one-shot - acceptable for the legacy
+# compat path, which never mines (disabled.picinit pool).
+#
+# D-Central Technologies - DCENT_OS
+#
+
+CUSTODY_DIR="/run/dcentos/watchdog-custody"
+HANDOFF_REQUEST="$CUSTODY_DIR/handoff-request"
+OWNER_MARKER="$CUSTODY_DIR/owner"
+LOOP_PIDFILE="$CUSTODY_DIR/loop.pid"
+FEEDER_PIDFILE="$CUSTODY_DIR/feeder.pid"
+# Conservative box-level window (B-02 fix lane: ">=90 s generous timeout").
+# 120s covers the S82 pre-admission phase (fan serialization, optional PIC
+# bootstrap wait, deploy-generation revalidation can take minutes) with the
+# 5s feed cadence; drivers clamp to their max (e.g. AM335x 60s, meson 8s)
+# and 5s feeding stays inside every clamp (stock Amlogic itself feeds 5s).
+CUSTODY_TIMEOUT_S=120
+CUSTODY_FEED_INTERVAL_S=5
+# Daemon-side open retry (dcentrald-common::init_watchdog_custody) allows
+# 10s; this loop's poll cadence must stay comfortably below it.
+CUSTODY_POLL_INTERVAL_S=1
+
+dcent_watchdog_log() {
+    # State TRANSITIONS only: the steady-state loop below stays silent so the
+    # serial console is not spammed every poll tick.
+    echo "  [WATCHDOG-CUSTODY] $*"
+}
+
+# Materialize /dev/watchdog only from kernel-declared sysfs facts (same law
+# as the zynq native-sd dcentos-early-init.sh: never blind-mknod a guessed
+# major/minor). On devtmpfs kernels (amlogic, am3-bb) the node already
+# exists and nothing here runs.
+dcent_watchdog_node_ready() {
+    [ -c /dev/watchdog ] && return 0
+    for dcent_sysfs_dev in /sys/class/watchdog/watchdog*/dev /sys/class/misc/watchdog/dev; do
+        [ -r "$dcent_sysfs_dev" ] || continue
+        dcent_numbers=$(cat "$dcent_sysfs_dev" 2>/dev/null)
+        case "$dcent_numbers" in
+            *[!0-9:]*|:*|*:*:*) continue ;;
+        esac
+        mknod -m 600 /dev/watchdog c "${dcent_numbers%:*}" "${dcent_numbers#*:}" 2>/dev/null \
+            && return 0
+    done
+    if [ ! -e /dev/watchdog ] && [ -c /dev/watchdog0 ]; then
+        ln -s watchdog0 /dev/watchdog 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+dcent_owner_pid() {
+    dcent_owner_raw=$(cat "$OWNER_MARKER" 2>/dev/null)
+    case "$dcent_owner_raw" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$dcent_owner_raw" -gt 0 ] || return 1
+    printf '%s\n' "$dcent_owner_raw"
+}
+
+dcent_loop_alive() {
+    [ -f "$LOOP_PIDFILE" ] || return 1
+    dcent_loop_pid=$(cat "$LOOP_PIDFILE" 2>/dev/null)
+    case "$dcent_loop_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$dcent_loop_pid" 2>/dev/null
+}
+
+dcent_feeder_alive() {
+    [ -f "$FEEDER_PIDFILE" ] || return 1
+    dcent_feeder_pid=$(cat "$FEEDER_PIDFILE" 2>/dev/null)
+    case "$dcent_feeder_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$dcent_feeder_pid" 2>/dev/null
+}
+
+dcent_stop_feeder() {
+    # SIGKILL ONLY - see law 5. A graceful SIGTERM would let the busybox
+    # watchdog applet's signal handler write the magic-close byte and disarm
+    # the device mid-handoff on WDIOF_MAGICCLOSE drivers.
+    if dcent_feeder_alive; then
+        kill -9 "$(cat "$FEEDER_PIDFILE" 2>/dev/null)" 2>/dev/null
+    fi
+    rm -f "$FEEDER_PIDFILE"
+}
+
+# One background custodian loop owns both roles (feeder supervisor + handoff
+# watcher) so there is exactly one process per boot to stop.
+dcent_custody_loop() {
+    dcent_mode=feeding
+    dcent_yield_owner=
+    while :; do
+        if [ "$dcent_mode" = feeding ]; then
+            if [ -e "$HANDOFF_REQUEST" ]; then
+                # LAW 3: yield NOW, via uncatchable death of the feeder.
+                dcent_stop_feeder
+                dcent_yield_owner=$(dcent_owner_pid || printf '0')
+                rm -f "$OWNER_MARKER"
+                dcent_mode=watching
+                dcent_watchdog_log "handoff requested by daemon (owner pid ${dcent_yield_owner}); feeder stopped, custody yielded"
+            fi
+        else
+            if [ -e "$HANDOFF_REQUEST" ]; then
+                # Daemon restarted and re-requested before we noticed the old
+                # owner died: treat exactly like a fresh handoff (we are not
+                # feeding, so only refresh the watched owner).
+                dcent_new_owner=$(dcent_owner_pid) \
+                    || dcent_new_owner=$dcent_yield_owner
+                dcent_yield_owner=$dcent_new_owner
+                rm -f "$OWNER_MARKER"
+                dcent_watchdog_log "repeat handoff requested by daemon (owner pid ${dcent_yield_owner})"
+            elif [ -z "$dcent_yield_owner" ] || [ "$dcent_yield_owner" = "0" ]; then
+                # No provable owner pid was published (marker missing or
+                # malformed at handoff time). pid 0 must NEVER be watched:
+                # `kill -0 0` targets our process group and would always
+                # succeed, freezing the re-take law. Resume feeding instead.
+                dcent_watchdog_log "no provable daemon owner; re-taking watchdog custody"
+                dcent_mode=feeding
+            elif ! kill -0 "$dcent_yield_owner" 2>/dev/null; then
+                # LAW 4: owner died - re-take box-level custody.
+                dcent_watchdog_log "daemon owner ${dcent_yield_owner} exited; re-taking watchdog custody"
+                dcent_mode=feeding
+            fi
+        fi
+        if [ "$dcent_mode" = feeding ]; then
+            if dcent_feeder_alive; then
+                :
+            else
+                rm -f "$FEEDER_PIDFILE"
+                if command -v watchdog >/dev/null 2>&1; then
+                    # Primary feeder: the busybox applet sets the generous
+                    # timeout via WDIOC_SETTIMEOUT (-T) - a shell cannot
+                    # ioctl. -F keeps it in the foreground of its own process
+                    # so its PID is exact and only SIGKILL ends it.
+                    watchdog -T "$CUSTODY_TIMEOUT_S" -t "$CUSTODY_FEED_INTERVAL_S" \
+                        -F /dev/watchdog >/dev/null 2>&1 &
+                    printf '%s\n' "$!" > "$FEEDER_PIDFILE"
+                else
+                    # Degraded fallback feeder (applet unexpectedly absent -
+                    # a build regression: the applet is pinned =y in every
+                    # family busybox config). Holds fd 3 open and writes one
+                    # NUL keepalive byte per interval. No ioctl is possible,
+                    # so the DRIVER-DEFAULT timeout governs; the 3s cadence
+                    # stays inside the narrowest known default window on our
+                    # boards (zynq cadence-wdt DTB default ~10s) with
+                    # bounded shell-sleep jitter (<=1s per tick).
+                    (
+                        exec 3>/dev/watchdog
+                        while :; do
+                            printf '\000' >&3
+                            sleep 3
+                        done
+                    ) &
+                    printf '%s\n' "$!" > "$FEEDER_PIDFILE"
+                    # Log once per boot: while the device is held elsewhere
+                    # (torn handoff, daemon-owned), each respawn attempt is
+                    # quiet so a 1 s retry cadence cannot spam the console.
+                    if [ ! -e "$CUSTODY_DIR/degraded-logged" ]; then
+                        dcent_watchdog_log "DEGRADED: busybox watchdog applet absent; shell feeder at 3s with driver-default timeout"
+                        : > "$CUSTODY_DIR/degraded-logged"
+                    fi
+                fi
+            fi
+        fi
+        sleep "$CUSTODY_POLL_INTERVAL_S"
+    done
+}
+
+case "$1" in
+    start)
+        # THE GUARD: everything below this point is a no-op without a real
+        # watchdog device (management images and watchdog-less platforms).
+        if ! dcent_watchdog_node_ready; then
+            dcent_watchdog_log "no /dev/watchdog device; boot-time watchdog custody not assumed"
+            exit 0
+        fi
+        if dcent_loop_alive; then
+            dcent_watchdog_log "custodian loop already running (pid $(cat "$LOOP_PIDFILE" 2>/dev/null))"
+            exit 0
+        fi
+        mkdir -p "$CUSTODY_DIR"
+        rm -f "$HANDOFF_REQUEST" "$OWNER_MARKER"
+        dcent_custody_loop &
+        printf '%s\n' "$!" > "$LOOP_PIDFILE"
+        dcent_watchdog_log "boot-time custody armed (timeout ${CUSTODY_TIMEOUT_S}s, feed ${CUSTODY_FEED_INTERVAL_S}s); handoff markers in $CUSTODY_DIR"
+        ;;
+    stop)
+        # LAW 5: kill the custodian and the feeder, NEVER write 'V'. A
+        # reboot/poweroff follows; the conservative window covers rcK. On
+        # watchdog-less platforms this is harmless.
+        if [ -f "$LOOP_PIDFILE" ]; then
+            dcent_loop_pid=$(cat "$LOOP_PIDFILE" 2>/dev/null)
+            case "$dcent_loop_pid" in
+                ''|*[!0-9]*) ;;
+                *) kill -9 "$dcent_loop_pid" 2>/dev/null ;;
+            esac
+        fi
+        dcent_stop_feeder
+        rm -f "$LOOP_PIDFILE" "$FEEDER_PIDFILE" "$HANDOFF_REQUEST" "$OWNER_MARKER"
+        dcent_watchdog_log "custodian stopped; device state left to the kernel (no magic close written)"
+        ;;
+    restart)
+        "$0" stop || exit $?
+        exec "$0" start
+        ;;
+    status)
+        if dcent_loop_alive; then
+            echo "watchdog custody loop running (pid $(cat "$LOOP_PIDFILE" 2>/dev/null))"
+        else
+            echo "watchdog custody loop not running"
+            exit 3
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

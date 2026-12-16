@@ -302,15 +302,7 @@ impl BM1370 {
             chip_counter = chip_counter.saturating_add(1);
         }
 
-        if chip_counter != expected_count {
-            log::warn!(
-                "{} chip(s) detected on the chain, expected {}",
-                chip_counter,
-                expected_count
-            );
-        }
-
-        Ok(chip_counter)
+        enforce_enumeration_count("BM1370", expected_count, chip_counter)
     }
 
     /// Gated open-core (cross-pollination ASIC-2/XPRE-1) — DEFERRED no-op for
@@ -988,5 +980,51 @@ mod tests {
             driver.send_hash_frequency(10.0).is_err(),
             "below-min target must error, not write fb_divider=0"
         );
+    }
+
+    fn chip_id_frame(addr: u8) -> [u8; 11] {
+        with_valid_crc5(
+            [
+                0xAA,
+                0x55,
+                (CHIP_ID >> 8) as u8,
+                (CHIP_ID & 0xff) as u8,
+                0x00,
+                addr,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ],
+            false,
+        )
+    }
+
+    fn count_chips_with(detected: u8, expected: u8) -> Result<u8, AsicError> {
+        let mut serial = SerialPort::new();
+        serial.init().unwrap();
+        for i in 0..detected {
+            serial.push_rx(&chip_id_frame(i));
+        }
+        let mut driver = BM1370::new(serial);
+        driver.count_chips(expected)
+    }
+
+    #[test]
+    fn count_chips_refuses_partial_multi_chip_enumeration() {
+        let err = count_chips_with(3, 4).expect_err("3 of 4 NerdQAxe++ must be refused");
+        match err {
+            AsicError::InitFailed(msg) => {
+                assert!(msg.contains("BM1370") && msg.contains("enumeration mismatch"));
+            }
+            other => panic!("expected InitFailed, got {other:?}"),
+        }
+        assert!(count_chips_with(7, 8).is_err(), "7 of 8 NerdOctaxe must be refused");
+        assert!(count_chips_with(1, 2).is_err(), "1 of 2 Gamma Duo/Turbo must be refused");
+        assert!(count_chips_with(5, 4).is_err(), "5 of 4 must be refused");
+        assert_eq!(count_chips_with(4, 4).expect("4 of 4 ok"), 4);
+        assert_eq!(count_chips_with(0, 4).expect("dark chain stays Ok(0)"), 0);
+        assert_eq!(count_chips_with(1, 1).expect("1 of 1 ok"), 1);
     }
 }

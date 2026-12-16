@@ -4,7 +4,7 @@
 # sysupgrade tarball.
 #
 # Provenance: derived from `build_am3_bb_sdcard.sh`. Wave reference:
-# AGENT B3 wave W10.x (2026-05-09).
+# am3-bb-s19jpro board bring-up (2026-05-09).
 #
 # A local Buildroot tree selects `dcentos_am3_bb_s19jpro_defconfig`, the
 # variant board/beaglebone/am3-bb-s19jpro post-build.sh + post-image.sh, and

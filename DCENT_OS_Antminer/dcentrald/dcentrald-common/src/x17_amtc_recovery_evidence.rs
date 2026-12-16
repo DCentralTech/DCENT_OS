@@ -219,10 +219,10 @@ mod tests {
         ));
         assert_eq!(
             s17e.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        assert!(!s17e.public_beta_install());
-        assert!(!s17e.mining_default_enabled);
+        assert!(s17e.public_beta_install());
+        assert!(s17e.mining_default_enabled);
         assert!(s17e.admit_protocol_transport_and_work_engine().is_err());
 
         // am2-t17e landed its exact native cold-300 BM1396 runtime
@@ -247,10 +247,10 @@ mod tests {
         ));
         assert_eq!(
             t17e.enablement.install_authorization,
-            InstallAuthorization::Denied
+            InstallAuthorization::PublicBeta
         );
-        assert!(!t17e.public_beta_install());
-        assert!(!t17e.mining_default_enabled);
+        assert!(t17e.public_beta_install());
+        assert!(t17e.mining_default_enabled);
         assert!(
             t17e.admit_protocol_transport_and_work_engine().is_err(),
             "am2-t17e generic admit must stay refused"

@@ -7,13 +7,13 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from test_removable_media_tools import install_writer_fixture, peer_custody
 
 import prepare_bm1391_sd_image as image
 
 ROOT_UUID = "d362a466-39dc-4208-b7fd-203de7d7ad4a"
 DATA_UUID = "cc62df83-522e-43c1-89ac-ed13c4edc30a"
 BOOT_ID = "12345678-1234-1234-1234-123456789abc"
-DONOR = Path(__file__).resolve().parents[3] / "tmp/bm1391-evidence/s15-msk-sd/bin"
 
 
 def fixture(directory):
@@ -42,7 +42,12 @@ class ImageTests(unittest.TestCase):
         for target, count in (("am1-s15", 72), ("am1-t15", 60)):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
                 root, binaries = fixture(Path(temp))
+                read_peer = install_writer_fixture(root)
+                (root / "etc/dcentrald-experimental.toml").write_text("old fixture settings\n")
                 image.prepare_root(root, target, binaries, ROOT_UUID, image.DATA_UUIDS[target], image.ADMITTED_AM2_BASE_SHA256)
+                self.assertFalse((root / "etc/dcentrald-experimental.toml").exists())
+                self.assertFalse((root / "usr/bin/fw_setenv").is_symlink())
+                self.assertEqual(peer_custody(root / "usr/bin/fw_printenv"), read_peer)
                 self.assertEqual((root / "etc/dcentos/board_target").read_text().strip(), target)
                 self.assertEqual((root / "etc/dcentos/platform").read_text().strip(), "zynq-bm1391-stock")
                 self.assertEqual((root / "etc/dcentos/bm1391-bitstream.sha256").read_text().strip(), image.BITSTREAM_SHA256)
@@ -102,9 +107,10 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual((root / 'etc/dcentos/board_target').read_text(), 'am2-s19j\n')
 
     def test_final_boot_rejoin_refuses_target_swap_and_rehashed_dma_corruption(self):
+        donor = image.boot_source.held_boot_donor()
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
-            image.boot_source.prepare_boot(output, DONOR, 'am1-s15')
+            image.boot_source.prepare_boot(output, donor, 'am1-s15')
             image.verify_boot_files(output, 'am1-s15')
             with self.assertRaises(ValueError):
                 image.verify_boot_files(output, 'am1-t15')

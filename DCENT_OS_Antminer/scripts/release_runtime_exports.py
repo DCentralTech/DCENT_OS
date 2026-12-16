@@ -29,11 +29,21 @@ LIMITS = {runtime.DAEMON: runtime.MAX_DAEMON, runtime.MANIFEST: 4096, runtime.SI
 TOOLBOX = Path(__file__).resolve().parents[2] / "dcent-toolbox/src"
 
 
-def producer_for(board: str):
+def producer_for(board: str, *, artifact_kind: str | None = None):
+    """Select a declared media route without changing the existing NAND default.
+
+    S19j has two products under one canonical hardware identity. File extensions
+    and caller-declared manifests cannot choose a container parser implicitly.
+    """
     from release_producer import list_producers
-    matches = [row for row in list_producers() if row.board_target == board]
+    kinds = {"sysupgrade-tar", "sd-payload-tar", "native-sd-image", "cv1835-overlay-cpio"}
+    if artifact_kind is not None and artifact_kind not in kinds:
+        raise runtime.ManifestError("exact declared artifact kind required")
+    matches = [row for row in list_producers(include_media=artifact_kind is not None) if row.board_target == board]
+    if artifact_kind is not None:
+        matches = [row for row in matches if row.artifact_kind == artifact_kind]
     if len(matches) != 1:
-        raise runtime.ManifestError("exact canonical release producer required")
+        raise runtime.ManifestError("exact canonical release producer and media route required")
     return matches[0]
 
 
@@ -114,12 +124,14 @@ def ramdisk(raw: bytes, *, arm64=False) -> bytes:
     return gunzip(raw[64:])
 
 
-def cpio_files(raw: bytes, *, expected: dict[str, int] = None) -> dict[str, bytes]:
+def cpio_files(raw: bytes, *, expected: dict[str, int] = None, optional=()) -> dict[str, bytes]:
     """Read bounded newc files; publication always uses the signed runtime set.
 
     Read-only archive audits may supply their own exact member roster. This
     low-level extraction helper does not confer publication/image authority.
     """
+    if optional and (not isinstance(expected, dict) or not set(optional).issubset(expected)):
+        raise runtime.ManifestError("optional archive members require an explicit audit roster")
     if expected is not None:
         if not isinstance(expected, dict) or not 0 < len(expected) <= 128:
             raise runtime.ManifestError("invalid requested initramfs file roster")
@@ -179,6 +191,11 @@ def cpio_files(raw: bytes, *, expected: dict[str, int] = None) -> dict[str, byte
         manifest = payloads.get(manifest_entry[2], b"")
         expected = runtime.signed_runtime.required_files(manifest)
     for name, limit in expected.items():
+        if name not in entries and name in optional:
+            if any(str(parent) in entries and not stat.S_ISDIR(entries[str(parent)][0])
+                   for parent in Path(name).parents):
+                raise runtime.ManifestError("optional config traverses a non-directory initramfs member")
+            continue
         for parent in Path(name).parents:
             if str(parent) != "." and (parent.as_posix() not in entries or not stat.S_ISDIR(entries[parent.as_posix()][0])):
                 raise runtime.ManifestError("runtime path traverses a missing/non-directory initramfs member")
@@ -196,7 +213,7 @@ def squashfs_files(raw: bytes) -> dict[str, bytes]:
     return runtime.signed_runtime.squashfs_files(raw)
 
 
-def ext2_files(raw: bytes, board: str) -> dict[str, bytes]:
+def ext2_filesystem(raw: bytes, board: str):
     # Reuse the independent exact-layout readers. This keeps publication
     # portable and preserves their allocation, owner, link and feature checks.
     if str(TOOLBOX) not in sys.path:
@@ -207,7 +224,11 @@ def ext2_files(raw: bytes, board: str) -> dict[str, bytes]:
         from dcent_toolbox.core.bm1396_sd_media import ExtFiles
     else:
         from dcent_toolbox.core.bm1391_sd_media import ExtFiles
-    filesystem = ExtFiles(raw)
+    return ExtFiles(raw)
+
+
+def ext2_files(raw: bytes, board: str) -> dict[str, bytes]:
+    filesystem = ext2_filesystem(raw, board)
     daemon_inode = filesystem.find(runtime.DAEMON)
     if daemon_inode is None or daemon_inode != filesystem.find("usr/bin/dcentrald"):
         raise runtime.ManifestError("native daemon alias must share the canonical inode")
@@ -237,27 +258,33 @@ def partition(stream, total: int, index: int) -> bytes:
     return region(stream, begin, end - begin, MAX_ROOT)
 
 
-def artifact_files(artifact: Path, board: str) -> dict[str, bytes]:
+def artifact_files(artifact: Path, board: str, *, artifact_kind: str | None = None) -> dict[str, bytes]:
     try:
-        return _artifact_files(artifact, board)
+        return _artifact_files(artifact, board, artifact_kind=artifact_kind)
     except (tarfile.TarError, zlib.error, struct.error, EOFError) as error:
         raise runtime.ManifestError("malformed release container: " + str(error)) from error
 
 
-def _artifact_files(artifact: Path, board: str) -> dict[str, bytes]:
-    producer = producer_for(board)
+def _artifact_files(artifact: Path, board: str, *, artifact_kind: str | None = None) -> dict[str, bytes]:
+    producer = producer_for(board, artifact_kind=artifact_kind)
+    return read_artifact_root(artifact, producer, cpio_files, squashfs_files, ext2_files)
+
+
+def read_artifact_root(artifact, producer, read_cpio, read_squashfs, read_ext2):
+    """Open the declared producer format and pass its booted filesystem to the reader."""
+    board = producer.board_target
     with artifact_reader(artifact) as (stream, total):
         if producer.runtime_root == "sysupgrade-root":
             name = f"sysupgrade-{board}/root"
             payload = tar_payloads(stream, {name: MAX_ROOT})[name]
-            return cpio_files(ramdisk(payload, arm64=True)) if producer.cargo_variant == "amlogic" else squashfs_files(payload)
+            return read_cpio(ramdisk(payload, arm64=True)) if producer.cargo_variant == "amlogic" else read_squashfs(payload)
         if producer.runtime_root == "bb-ramdisk":
             prefix = f"dcentos-{board}-sdcard/"
             files = tar_payloads(stream, {prefix + "ramdisk.gz": MAX_ROOT, prefix + "uramdisk.image.gz": MAX_ROOT})
             root = ramdisk(files[prefix + "ramdisk.gz"])
             if root != gunzip(files[prefix + "uramdisk.image.gz"]):
                 raise runtime.ManifestError("BB boot and inspection ramdisks disagree")
-            return cpio_files(root)
+            return read_cpio(root)
         if producer.runtime_root == "fat-ramdisk":
             if str(TOOLBOX) not in sys.path:
                 sys.path.insert(0, str(TOOLBOX))
@@ -265,19 +292,25 @@ def _artifact_files(artifact: Path, board: str) -> dict[str, bytes]:
             boot = read_flat_fat32(partition(stream, total, 0), label="DCENTOS", limits={
                 "BOOT.BIN": 4 * 1024**2, "devicetree.dtb": 1024**2, "system.bit": 4 * 1024**2,
                 "uImage": 8 * 1024**2, "uEnv.txt": 65536, "uramdisk.image.gz": 48 * 1024**2})
-            return squashfs_files(ramdisk(boot["uramdisk.image.gz"]))
+            return read_squashfs(ramdisk(boot["uramdisk.image.gz"]))
         if producer.runtime_root == "partition2-squashfs":
-            return squashfs_files(partition(stream, total, 1))
+            return read_squashfs(partition(stream, total, 1))
         if producer.runtime_root == "partition2-ext2":
-            return ext2_files(partition(stream, total, 1), board)
+            return read_ext2(partition(stream, total, 1), board)
+        if producer.runtime_root == "cpio-gz":
+            return read_cpio(gunzip(region(stream, 0, total, MAX_ROOT)))
         raise runtime.ManifestError("unsupported canonical runtime root format")
 
 
 def verify_files(files: dict[str, bytes], board: str, channel: str, version: str, pubkey: Path, hardware_recipe: str) -> dict:
+    if runtime.MANIFEST not in files:
+        raise runtime.ManifestError("runtime manifest missing")
+    limits = runtime.signed_runtime.required_files(files[runtime.MANIFEST])
+    if set(files) != set(limits):
+        raise runtime.ManifestError("exact signed runtime file set required")
     with tempfile.TemporaryDirectory(prefix="dcent-packaged-runtime-") as temporary:
         root = Path(temporary)
         for name, data in files.items():
-            limits = {**LIMITS, runtime.SETTINGS_DEFAULT: runtime.signed_runtime.MAX_SETTINGS}
             if name not in limits or not 0 < len(data) <= limits[name]:
                 raise runtime.ManifestError("unexpected or oversized runtime file")
             destination = root / name
@@ -287,16 +320,18 @@ def verify_files(files: dict[str, bytes], board: str, channel: str, version: str
 
 
 def verify_artifact_runtime(artifact: Path, manifest: Path, signature: Path, pubkey: Path,
-                            board: str, channel: str, version: str, hardware_recipe: str) -> dict:
-    files = artifact_files(artifact, board)
+                            board: str, channel: str, version: str, hardware_recipe: str,
+                            *, artifact_kind: str | None = None) -> dict:
+    files = artifact_files(artifact, board, artifact_kind=artifact_kind)
     if files[runtime.MANIFEST] != runtime.regular_bytes(manifest, 4096) or files[runtime.SIGNATURE] != runtime.regular_bytes(signature, 64):
         raise runtime.ManifestError("exported runtime pair differs from actual packaged pair")
     return verify_files(files, board, channel, version, pubkey, hardware_recipe)
 
 
 def export_artifact_runtime(artifact: Path, pubkey: Path, board: str, channel: str,
-                            version: str, hardware_recipe: str = "board-default") -> dict:
-    files = artifact_files(artifact, board)
+                            version: str, hardware_recipe: str = "board-default",
+                            *, artifact_kind: str | None = None) -> dict:
+    files = artifact_files(artifact, board, artifact_kind=artifact_kind)
     document = verify_files(files, board, channel, version, pubkey, hardware_recipe)
     # Byte-copy the in-image signed pair; never re-sign/reconstruct metadata.
     with tempfile.TemporaryDirectory(prefix=".runtime-exports-", dir=artifact.parent) as temporary:
@@ -353,16 +388,17 @@ def main() -> int:
     parser.add_argument("action", choices=("export", "verify"))
     parser.add_argument("--artifact", required=True, type=host_path)
     parser.add_argument("--board-target", required=True)
-    parser.add_argument("--channel", required=True, choices=("beta", "stable"))
+    parser.add_argument("--channel", required=True, choices=("beta", "stable", *runtime.signed_runtime.TRIAL_CHANNELS))
     parser.add_argument("--version", required=True)
     parser.add_argument("--pubkey", required=True, type=host_path)
     parser.add_argument("--hardware-recipe", default="board-default")
+    parser.add_argument("--artifact-kind", choices=("sysupgrade-tar", "sd-payload-tar", "native-sd-image", "cv1835-overlay-cpio"))
     args = parser.parse_args()
     try:
         if args.action == "export":
-            result = export_artifact_runtime(args.artifact, args.pubkey, args.board_target, args.channel, args.version, args.hardware_recipe)
+            result = export_artifact_runtime(args.artifact, args.pubkey, args.board_target, args.channel, args.version, args.hardware_recipe, artifact_kind=args.artifact_kind)
         else:
-            result = verify_artifact_runtime(args.artifact, Path(str(args.artifact) + ".runtime-image.json"), Path(str(args.artifact) + ".runtime-image.sig"), args.pubkey, args.board_target, args.channel, args.version, args.hardware_recipe)
+            result = verify_artifact_runtime(args.artifact, Path(str(args.artifact) + ".runtime-image.json"), Path(str(args.artifact) + ".runtime-image.sig"), args.pubkey, args.board_target, args.channel, args.version, args.hardware_recipe, artifact_kind=args.artifact_kind)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, zlib.error) as error:

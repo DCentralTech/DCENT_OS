@@ -44,7 +44,7 @@
 //! ```
 //!
 //! Until W2.3 lands, treat this module as the cross-reference doc that
-//! tells future agents WHERE the S9 bring-up code lives, even though it
+//! tells future maintainers WHERE the S9 bring-up code lives, even though it
 //! has not yet been physically relocated.
 
 /// Future entry point. Placeholder until W2.3 ships the `MiningServices`
@@ -53,5 +53,5 @@
 #[allow(dead_code)]
 pub fn _placeholder_bringup_signature() {
     // intentionally empty — present only so this module isn't an empty
-    // file and downstream agents see the planned signature.
+    // file and downstream modules see the planned signature.
 }

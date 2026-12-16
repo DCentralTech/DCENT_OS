@@ -1,7 +1,7 @@
 # DCENTos Buildroot defconfig — Antminer T17 (Zynq am2 17-series, BM1397).
 # D-Central Technologies, 2026.
 #
-# 2026-08-27 Antminer 17-Series Complete Unlock Armada (agent B2) — clone of
+# 2026-08-27 Antminer 17-Series Complete Unlock Armada — clone of
 # dcentos_am2_s17pro_zynq_defconfig for the T17 target: 3 chains x 30
 # chips, hashboard BHB07701 / dsPIC33EP16GS202 (G2a). Same Xilinx Zynq 7007S Cortex-A9 + Linaro 7.2.1
 # toolchain as every am2 sibling; ONLY the per-product identity and the
@@ -12,7 +12,7 @@
 #
 # ## EXPERIMENTAL — DESK-VALIDATED, NO LIVE PROOF ###########################
 # No live T17 unit exists on the D-Central fleet. The BM1397 runtime lane
-# (--s17-hybrid, agent B1) is admitted desk-side; images export NONE of the
+# (--s17-hybrid) is admitted desk-side; images export NONE of the
 # DCENT_AM2_S17_* knobs and the energize gate is bench-only. Install surface:
 # SD trial image, package-only sysupgrade tarball, fail-closed stock revert,
 # VNish-model ramdisk-swap LAB route. Evidence: (R2,A2,A1)_*.md

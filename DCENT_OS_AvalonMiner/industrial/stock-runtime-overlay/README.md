@@ -108,3 +108,5 @@ Consequently:
 The production fix is a Nano 3 transport that speaks its evidenced `/dev/ttyS1`
 Avalon protocol, not concurrent access to the stock miner's hardware or a
 guessed SysV queue.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

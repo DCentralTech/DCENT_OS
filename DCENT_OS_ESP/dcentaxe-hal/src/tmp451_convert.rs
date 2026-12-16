@@ -80,11 +80,12 @@ pub mod reg {
     pub const NFACTOR: u8 = 0x23;
 }
 
-/// STATUS bit: a conversion is in flight.
-///
-/// The ONLY status bit this module interprets — see the module-level "Known
-/// gap" note. Confirmed by upstream's one-shot poll loop.
+/// STATUS bit 7 (`0x80`): a conversion is in flight.
 pub const STATUS_BUSY: u8 = 0x80;
+
+/// STATUS bit 2 (`0x04`): remote thermal diode open-circuit fault (`OPEN`,
+/// TI TMP451 datasheet SLOS782 §7.6.1.3).
+pub const STATUS_REMOTE_OPEN: u8 = 0x04;
 
 /// CONFIG bit: standby / shutdown, required for one-shot operation.
 ///
@@ -217,9 +218,30 @@ pub fn decode_available_temp(range: TempRange, msb: u8, lsb: u8) -> Option<f32> 
     Some(temp)
 }
 
-/// True while a conversion is still in flight.
+/// True while a conversion is still in flight (`STATUS` bit 7).
 pub fn conversion_busy(status: u8) -> bool {
     status & STATUS_BUSY != 0
+}
+
+/// True when the TMP451 reports a remote diode open-circuit fault (`STATUS` bit 2).
+pub fn remote_diode_open(status: u8) -> bool {
+    status & STATUS_REMOTE_OPEN != 0
+}
+
+/// Decode a remote diode reading gated on TMP451 `STATUS` (`BUSY` and `REMOTE_OPEN`).
+///
+/// Returns `None` if a conversion is still in flight, if the remote diode is
+/// flagged open-circuit, or if the value is below [`OPEN_CIRCUIT_MIN_C`].
+pub fn decode_remote_with_status(
+    range: TempRange,
+    status: u8,
+    msb: u8,
+    lsb: u8,
+) -> Option<f32> {
+    if conversion_busy(status) || remote_diode_open(status) {
+        return None;
+    }
+    decode_available_temp(range, msb, lsb)
 }
 
 /// The CONFIG byte written at init to enter one-shot (standby) mode.
@@ -752,5 +774,39 @@ mod tests {
         let s = Settling::default();
         assert!(s.poll_interval_ms > 0);
         assert!(s.poll_interval_ms < s.one_shot_timeout_ms);
+    }
+
+    #[test]
+    fn tmp451_status_busy_and_remote_open_reject_remote_reading() {
+        assert!(!conversion_busy(0x00));
+        assert!(conversion_busy(STATUS_BUSY));
+        assert!(!remote_diode_open(0x00));
+        assert!(remote_diode_open(STATUS_REMOTE_OPEN));
+
+        // Clean status decodes valid remote reading.
+        assert_eq!(
+            decode_remote_with_status(TempRange::Standard, 0x00, 0x3C, 0x80),
+            Some(60.5)
+        );
+        // BUSY rejects even a plausible temperature byte pair.
+        assert_eq!(
+            decode_remote_with_status(TempRange::Standard, STATUS_BUSY, 0x3C, 0x80),
+            None
+        );
+        // REMOTE_OPEN rejects even a plausible temperature byte pair.
+        assert_eq!(
+            decode_remote_with_status(TempRange::Standard, STATUS_REMOTE_OPEN, 0x3C, 0x80),
+            None
+        );
+        // Combined BUSY | REMOTE_OPEN rejects.
+        assert_eq!(
+            decode_remote_with_status(
+                TempRange::Standard,
+                STATUS_BUSY | STATUS_REMOTE_OPEN,
+                0x3C,
+                0x80,
+            ),
+            None
+        );
     }
 }

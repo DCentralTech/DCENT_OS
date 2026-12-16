@@ -784,6 +784,7 @@ pub fn spawn_proxy_health_publisher(
                     let last_seen_s = stats.bosminer_last_seen_s.load(Ordering::Relaxed);
                     let last_poll_s = stats.bosminer_last_poll_s.load(Ordering::Relaxed);
                     let snapshot = RuntimeHealthSnapshot {
+                        mining_admission: None,
                         mode: RuntimeHealthMode::Proxy,
                         bosminer: RuntimeBosminerHealth {
                             alive: stats.bosminer_alive.load(Ordering::Relaxed),

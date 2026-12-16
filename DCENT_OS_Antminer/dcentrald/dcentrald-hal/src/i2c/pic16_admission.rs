@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::{
-    execute_disable_voltage, execute_heartbeat, execute_pic16_enable_only, execute_pic16_jump_only,
+    execute_pic16_cut, execute_heartbeat, execute_pic16_enable_only, execute_pic16_jump_only,
     execute_pic16_set_voltage_only, read_pic16_raw_exact_worker, HalError, I2cBus,
     I2cOperationIntent, I2cPicFirmware, I2cSafetyAuthority, I2cSafetyPermit, I2cServiceHandle,
     Result, PIC16_ADMISSION_ACTIVE_BIT, PIC16_ADMISSION_IDLE, PIC16_ADMISSION_TOKEN_MAX,
@@ -42,6 +42,18 @@ pub enum Pic16ApplicationEvidence {
     BraiinsOs,
     /// Raw application-state marker (`0x60`) without a revision transaction.
     ApplicationModeUnknown,
+}
+
+impl Pic16ApplicationEvidence {
+    /// Preserve the known application-state admission set without attributing
+    /// a revision to a bare read. Its last-command selector may still name
+    /// GET_VOLTAGE, whose returned value can alias a firmware version.
+    pub const fn from_raw_state(raw: u8) -> Option<Self> {
+        match raw {
+            0x03 | 0x56 | 0x5A | 0x5E | 0x60 => Some(Self::ApplicationModeUnknown),
+            _ => None,
+        }
+    }
 }
 
 /// Per-endpoint action performed after shared PIC16 liveness qualification.
@@ -796,7 +808,10 @@ impl Pic16BatchAuthority {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pic16CompensationStatus {
+    /// A drained dispatcher and independent post-write power-down observation.
     Disabled,
+    /// All command bytes were written. Electrical power-down is unresolved.
+    WriteCompleted,
     OutcomeUnknown { detail: String },
 }
 
@@ -1562,7 +1577,7 @@ impl Pic16AdmissionState {
                 );
             }
             Ok(raw) => {
-                if let Some(evidence) = classify_application(raw) {
+                if let Some(evidence) = Pic16ApplicationEvidence::from_raw_state(raw) {
                     self.endpoints[index].evidence = Some(evidence);
                 } else {
                     self.fail(
@@ -1645,7 +1660,7 @@ impl Pic16AdmissionState {
             "PIC16 admission exact post-JUMP read",
         ) {
             Ok(raw) => {
-                if let Some(evidence) = classify_application(raw) {
+                if let Some(evidence) = Pic16ApplicationEvidence::from_raw_state(raw) {
                     self.endpoints[index].evidence = Some(evidence);
                 } else {
                     self.fail(
@@ -2003,11 +2018,8 @@ impl Pic16AdmissionState {
             .compensation_permit
             .as_ref()
             .expect("compensation permit is installed");
-        match execute_disable_voltage(i2c, address, I2cPicFirmware::Unknown, permit) {
-            Ok(()) => self.compensation.push(Pic16CompensationOutcome {
-                address,
-                status: Pic16CompensationStatus::Disabled,
-            }),
+        match execute_pic16_cut(i2c, address, I2cPicFirmware::Unknown, permit) {
+            Ok(status) => self.compensation.push(Pic16CompensationOutcome { address, status }),
             Err(error) if !retry && is_transport_fault(&error) => {
                 step.transport_fault = is_transport_fault(&error);
                 self.phase = AdmissionPhase::Compensate { index, retry: true };
@@ -2123,10 +2135,7 @@ impl Pic16AdmissionState {
             return;
         }
         let unresolved = self.compensation.iter().any(|outcome| {
-            matches!(
-                outcome.status,
-                Pic16CompensationStatus::OutcomeUnknown { .. }
-            )
+            outcome.status != Pic16CompensationStatus::Disabled
         });
         if unresolved {
             self.permit.authority.mark_pic16_shutdown_unresolved();
@@ -2284,15 +2293,6 @@ impl Drop for Pic16AdmissionState {
             );
         }
         self.release_active_state();
-    }
-}
-
-fn classify_application(raw: u8) -> Option<Pic16ApplicationEvidence> {
-    match raw {
-        0x56 | 0x5A | 0x5E => Some(Pic16ApplicationEvidence::Stock { version: raw }),
-        0x03 => Some(Pic16ApplicationEvidence::BraiinsOs),
-        0x60 => Some(Pic16ApplicationEvidence::ApplicationModeUnknown),
-        _ => None,
     }
 }
 

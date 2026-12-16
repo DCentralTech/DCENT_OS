@@ -5,10 +5,13 @@ hostname = "dcentos-s19xp"
 log_level = "info"
 
 [mining]
-enabled = false
+enabled = true
 model = "s19xp"
 frequency_mhz = 400
-voltage_mv = 12800
+# 12760, not 12800 (round-5 MODEL-MATRIX-DIFF): the held stock merge
+# (s19-xp-merge-20241111) factory idle is 400 MHz / 12.76 V — never ship an idle
+# rail above the stock factory value without a citing law.
+voltage_mv = 12760
 version_rolling = true
 passthrough = false
 suggest_difficulty = 8192
@@ -39,6 +42,10 @@ enabled = true
 timeout_s = 30
 kick_interval_s = 5
 
+[donation]
+enabled = false
+fallback_enabled = false
+
 [hash_on_disconnect]
 enabled = false
 
@@ -47,7 +54,7 @@ active = "home"
 
 [autotuner]
 # Runtime requires the exact board envelope before each tuning step.
-enabled = true
+enabled = false
 
 [api]
 # Read-only LAN monitoring; remote control requires separate explicit opt-in.

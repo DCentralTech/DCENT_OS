@@ -96,12 +96,12 @@ describe('Notification settings', () => {
       });
 
     cy.wait('@saveWebhook');
-    cy.window().then(win => {
+    cy.contains('Webhook settings saved. Restart daemon to use them.').should('be.visible');
+    cy.window().should(win => {
       const raw = win.localStorage.getItem('dcentos-notifications');
       expect(raw).to.be.a('string');
       expect(JSON.parse(raw ?? '{}').channels.webhook.enabled).to.equal(true);
     });
-    cy.contains('Webhook settings saved. Restart daemon to use them.').should('be.visible');
   });
 
   it('renders daemon save errors without pretending delivery is configured', () => {

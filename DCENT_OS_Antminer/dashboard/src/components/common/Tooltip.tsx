@@ -1,5 +1,5 @@
 /* ────────────────────────────────────────────────────────────────────────────
- * DCENT_OS — Tooltip primitive   ( keystone / Agent F1, 2026-05-17)
+ * DCENT_OS — Tooltip primitive (2026-05-17)
  *
  * The  mandate is "meaningful hover explanations / tooltips EVERYWHERE".
  * This file is the ONLY tooltip infrastructure. No external deps (project
@@ -33,7 +33,7 @@
  *      traps focus, auto-flips to stay in viewport, no layout shift
  *      (portaled, fixed-positioned), respects prefers-reduced-motion.
  *
- * Phase-3 agents: do NOT invent another tooltip. Use one of the two paths.
+ * Phase-engineering review: do NOT invent another tooltip. Use one of the two paths.
  * ──────────────────────────────────────────────────────────────────────────── */
 
 import {

@@ -239,12 +239,11 @@ impl BbClosedController {
     pub fn board_target_name(&self) -> &str {
         self.original.board_target_name()
     }
-    pub fn management_receipts(&self) -> (&I2cServiceCloseReceipt, &I2cServiceCloseReceipt) {
+    pub fn management_receipts(
+        &self,
+    ) -> Option<(&I2cServiceCloseReceipt, &I2cServiceCloseReceipt)> {
         let (bus0, bus1) = self.original.controller.management.close_receipts();
-        (
-            bus0.expect("original bus0 receipt retained by closed controller"),
-            bus1.expect("original bus1 receipt retained by closed controller"),
-        )
+        Some((bus0?, bus1?))
     }
 }
 

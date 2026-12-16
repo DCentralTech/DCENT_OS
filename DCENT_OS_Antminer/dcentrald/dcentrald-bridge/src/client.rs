@@ -696,6 +696,19 @@ mod tests {
     }
 
     #[test]
+    fn omitted_wire_temperature_or_age_is_unavailable_and_real_zero_is_valid() {
+        for (temperature, expected) in [
+            (r#"{"present":true,"status":"ok","last_sample_age_ms":0}"#, None),
+            (r#"{"present":true,"status":"ok","external_temperature_c":0}"#, None),
+            (r#"{"present":true,"status":"ok","last_sample_age_ms":0,"external_temperature_c":0}"#, Some(0.0)),
+        ] {
+            let mut telemetry = BridgeTelemetry::default();
+            telemetry.temperature = serde_json::from_str(temperature).unwrap();
+            assert_eq!(usable_temperature(&telemetry), expected);
+        }
+    }
+
+    #[test]
     fn ota_inputs_fail_closed_before_networking() {
         assert!(validate_ota_upload_image(&[0xE9]).is_ok());
         assert!(matches!(

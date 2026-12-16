@@ -1,0 +1,3 @@
+board:am2-s19j
+jobs:command_completed
+jobs:scheduled

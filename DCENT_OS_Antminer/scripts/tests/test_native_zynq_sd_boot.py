@@ -28,16 +28,21 @@ def s9_inputs():
         "mtd2_fpga1.bin": "mtd2_fpga1.bin",
     }
     return {
-        name: (ROOT / "" / path).read_bytes()
+        name: (ROOT / "vendor-inputs/extractions/s9" / path).read_bytes()
         for name, path in names.items()
     }
 
 
 @pytest.fixture(scope="module")
-def am2_inputs():
-    directory = Path("/root/dcent-seven-boot-source-v2/am2-boot")
-    if os.name != "posix" or not directory.is_dir():
-        pytest.skip("requires actual independently joined AM2 donor component fixture")
+def am2_inputs(tmp_path_factory):
+    donor = ROOT / "vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img"
+    mkimage = ROOT / "toolchain-cache/u-boot-2026.04-mkimage/mkimage"
+    if os.name != "posix" or not donor.is_file() or not mkimage.is_file():
+        pytest.skip("requires exact independently pinned AM2 donor and mkimage")
+    from prepare_release_am2_boot import prepare
+
+    directory = tmp_path_factory.mktemp("am2-current-boot") / "boot"
+    prepare(donor, directory, mkimage=str(mkimage))
     return {name: (directory / name).read_bytes() for name in boot.AM2_BOOT_PINS}
 
 
@@ -80,7 +85,13 @@ def test_actual_s9_changed_component_refused(name, s9_inputs):
     "target", ("am2-s17p", "am2-s17plus", "am2-t17", "am2-t17plus", "am2-s19pro")
 )
 def test_actual_am2_held_boot_components(target, am2_inputs):
-    assert boot.am2_boot_assets(target, am2_inputs) == am2_inputs
+    composed = boot.am2_boot_assets(target, am2_inputs)
+    assert {name: data for name, data in composed.items() if name != "uEnv.txt"} == {
+        name: data for name, data in am2_inputs.items() if name != "uEnv.txt"
+    }
+    expected = boot.AM2_CURRENT_UENV_PIN if target == "am2-s19pro" else boot.AM2_S17_UENV_PIN
+    assert (len(composed["uEnv.txt"]), hashlib.sha256(composed["uEnv.txt"]).hexdigest()) == expected
+    assert boot.am2_boot_assets(target, composed) == composed
 
 
 @pytest.mark.parametrize("name", sorted(boot.AM2_BOOT_PINS))

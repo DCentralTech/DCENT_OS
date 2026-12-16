@@ -1,0 +1,12 @@
+{
+   "blockdevices": [
+      {
+         "name": "loop0", "type": "loop", "size": "209M", "model": null,
+         "rm": "0", "ro": "0", "mountpoints": null,
+         "children": [
+            {"name": "loop0p1", "type": "part", "size": "96M", "model": null, "rm": "0", "ro": "0", "mountpoints": [null]},
+            {"name": "loop0p2", "type": "part", "size": "48M", "model": null, "rm": "0", "ro": "0", "mountpoints": [null]}
+         ]
+      }
+   ]
+}

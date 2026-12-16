@@ -1,5 +1,35 @@
 //! BM1366 ASIC driver (Antminer S19 XP, S19k Pro, BitAxe Ultra).
 //!
+//! ## FastUART (reg 0x28) policy ownership per chip family — S1
+//! (competitor-diff 2026-11-01, follow-up 4)
+//!
+//! Two lanes can write reg 0x28 in this tree and they are NOT
+//! interchangeable — each owns its (constant, serializer, host-baud)
+//! pairing end-to-end:
+//!
+//! - **BM1362** (am2 / am3-bb S19j Pro): the daemon **serial engine** owns
+//!   policy — `dcentrald/src/serial_mining.rs` broadcasts `0x0000_3011`
+//!   then switches the host UART to 3.125 M (Zynq) / 3.0 M (Amlogic),
+//!   matching Bitmain stock, LuxOS and Braiins exactly (live-proven on the
+//!   `a lab unit`). This crate's `bm1362` driver is the plan/data lane and
+//!   mirrors the same word (`BM1362_INIT_PLAN.fast_uart_value`).
+//! - **BM1366** (am3-aml S19k Pro): the s19k production path pins the
+//!   ESP-Miner pairing `0x1130_0200` @ ~1 Mbps
+//!   (`dcentrald_common::s19k_bm1366_wire_b::PUBLIC_FASTUART_VALUE`); THIS
+//!   driver (used by `sim_runtime`/examples, NOT the production serial
+//!   engine) compiles the same 1 Mbps value. Braiins stock writes the
+//!   `0x0000_3011` form @ 3.125 M + `B3000000` instead — a different
+//!   (serializer, host-baud) pairing for the same chip.
+//! - **BM1368** (S21): the serial engine pins `0x0000_3001` @ `B3000000`
+//!   (the public-bible 3.125 M form); the `bm1368` driver compiles the
+//!   ESP 1 Mbps pairing with a default-OFF `0x1130_0000` 3 M opt-in.
+//!
+//! Migration trap (the report's S1): swapping the production serial engine
+//! onto any driver's `init` would silently change the 0x28 word AND the
+//! host baud class. FastUART constants are lane-owned; see the bitfield
+//! decode on [`init_values::FAST_UART_1MBPS`] — never cross-copy a constant
+//! between lanes.
+//!
 //! The BM1366 is a 5nm SHA-256 ASIC with hardware version rolling (AsicBoost).
 //! Unlike the BM1387 which requires host-computed midstates, the BM1366 accepts
 //! full block header components and computes midstates internally while rolling
@@ -170,6 +200,50 @@ mod init_values {
     pub const HASH_COUNTING_S19XP_LUXOS: u32 = 0x0000_1446;
 
     /// Fast UART config for 1 Mbps baud.
+    ///
+    /// **S1 bitfield decode (competitor-diff 2026-11-01, follow-up 4).**
+    ///
+    /// Community layout (
+    /// "Fast UART Configuration", reset `0x0130_1A00`): bits 31..29 unknown
+    /// · 28 EN · 27..26 BCLK_SEL (0 = CLKI external 25 MHz, 1 = PLL1) ·
+    /// 25 reserved · 24 unknown · 23..20 PLL1_DIV4 · 19..16 unknown ·
+    /// 15..8 **BT8D** (8-bit baud divider) · 7..0 CLKO_DIV.
+    ///
+    /// Baud = **25 MHz / ((BT8D + 1) × 8)** — two independent held sources:
+    /// the Bitmain Z9-mini `single-board-test` decompile `baud2bt8d`
+    /// (115200→26, 460800→6, 921600→2, 1500000→1, 3000000→0) and the
+    /// ESP-Miner `bm1366.c` comment ("Baud formula = 25M/((denominator+1)*8)",
+    /// default divider 26 → 115,749). The reset value's BT8D = 0x1A = 26
+    /// reproduces the 115200-class boot rate exactly.
+    ///
+    /// Decoding the two constants this tree carries (every writer here
+    /// serializes u32 register values MSB-first, payload bytes after
+    /// `55 AA 51 09 00 28`):
+    ///
+    /// - **`0x1130_0200`** (this lane; wire `11 30 02 00`; ESP-Miner
+    ///   `BM1366_set_max_baud` prebuilt frame; host ~1.0417 M):
+    ///   EN(bit 28)=1 · bit 24=1 · PLL1_DIV4=3 · BCLK_SEL=0 (CLKI) ·
+    ///   **BT8D = 0x02 → 25M/3/8 = 1,041,667 bps** ("1 Mbps class" — the
+    ///   FPGA divider 0x0B in `init()` lands on the same 1,041,666) ·
+    ///   CLKO_DIV = 0.
+    /// - **`0x0000_3011`** (Bitmain stock BM1362 live `a lab unit` capture, LuxOS
+    ///   BM1362, and Braiins stock BM1366 static reconstruction
+    ///   `S19K_PRO_BOSMINER_INIT_RE.md:212-221`; wire `00 00 30 11`; host
+    ///   `B3000000`): read naively against the same layout it decodes
+    ///   BT8D = 0x30 = 48 → 63.8 kbaud, which CONTRADICTS its field-proven
+    ///   3.125 Mbaud operation. The only bitfield reading consistent with
+    ///   the observed rate is BT8D = 0 (25M/1/8 = 3,125,000 — Bitmain's
+    ///   own table maps 3000000→0) with EN/PLL1_DIV4 set, i.e. the
+    ///   byte-mirrored word **`0x1130_0000`** — the value this tree already
+    ///   ships as `bm1362::FAST_UART_VALUE_RE018` / `bm1368::FAST_UART_VALUE_3M`
+    ///   (the report's S1 "byte-order trap": `0x00003011` serialized
+    ///   little-endian IS `0x11300000` serialized big-endian).
+    ///
+    /// Honest status: both pairings are field-proven only in their own
+    /// (serializer, host-baud) combination; no held readback proves which
+    /// byte order the silicon applies to this one register. Practical rule:
+    /// never copy a FastUART constant across lanes (see the module-level
+    /// ownership note).
     pub const FAST_UART_1MBPS: u32 = 0x1130_0200;
 
     /// Ticket mask for difficulty 256.
@@ -303,6 +377,43 @@ impl Bm1366Driver {
             }
         }
     }
+
+    /// Encode register `0xA4` for a pool's live BIP-320 version mask.
+    #[inline]
+    pub const fn version_mask_reg_for_job(job_version_mask: u32) -> u32 {
+        dcentrald_common::version_rolling_reg_value(
+            job_version_mask & crate::drivers::bm139x::BIP320_VERSION_MASK,
+        )
+    }
+
+    /// Broadcast a dynamic `0xA4` rewrite when the pool's BIP-320 version mask
+    /// changes or disables mid-session.
+    pub fn rewrite_version_mask_if_changed(
+        tracker: &mut crate::drivers::bm139x::VersionMaskTracker,
+        chain: &mut FpgaChain,
+        job_version_mask: u32,
+    ) -> Option<u32> {
+        tracker.apply_to_chain(chain, job_version_mask)
+    }
+
+    /// Dynamic `HashCountingNumber` (`0x10`) for BM1366 (preserving exact stock
+    /// S19 XP `0x151C` and S19k Pro `0x115A` at nominal counts/485 MHz, and
+    /// dynamically recomputing for degraded/custom chains).
+    #[inline]
+    pub const fn dynamic_hash_counting_number(chip_count: u8, target_pll_mhz: u16) -> u32 {
+        if chip_count == DEFAULT_CHIPS_PER_CHAIN_S19XP && target_pll_mhz == 485 {
+            init_values::HASH_COUNTING_S19XP
+        } else if chip_count == DEFAULT_CHIPS_PER_CHAIN_S19K && target_pll_mhz == 485 {
+            init_values::HASH_COUNTING_S19K
+        } else {
+            crate::drivers::bm139x::hash_counting_number(
+                chip_count,
+                NUM_CORES_ON_CHIP,
+                25,
+                target_pll_mhz,
+            )
+        }
+    }
 }
 
 impl ChipDriver for Bm1366Driver {
@@ -424,13 +535,23 @@ impl ChipDriver for Bm1366Driver {
         std::thread::sleep(std::time::Duration::from_millis(5));
         tracing::info!("Core registers configured (0x3C: 0x80008540, 0x80008020)");
 
-        // Step 7: Ticket Mask (difficulty 256).
-        let mask = self.ticket_mask(256);
+        // Step 7: Ticket Mask — engine default difficulty 256 (MinerProfile
+        // SSOT), resolvable by the adaptive share-difficulty policy (M-01;
+        // `DCENT_ADAPTIVE_TICKET*` lab env, default OFF = difficulty 256
+        // byte-identical to the pre-policy hardcode).
+        let ticket_difficulty = dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+            &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+            MinerProfile::for_chip(CHIP_ID)
+                .map(|profile| profile.hardware_difficulty)
+                .unwrap_or(256),
+        );
+        let mask = self.ticket_mask(ticket_difficulty);
         Self::write_reg_broadcast(chain, regs::TICKET_MASK, mask);
         std::thread::sleep(std::time::Duration::from_millis(5));
         tracing::info!(
             mask = format_args!("0x{:08X}", mask),
-            "TicketMask set for difficulty 256",
+            difficulty = ticket_difficulty,
+            "TicketMask set (adaptive-policy resolved difficulty)",
         );
 
         // Step 8: Analog Mux Control = 0x00000003 (enable temp diode).
@@ -819,6 +940,13 @@ impl ChipDriver for Bm1366Driver {
         )
     }
 
+    fn write_runtime_ticket_mask(&self, chain: &mut FpgaChain, mask: u32) -> Result<()> {
+        // M-01 adaptive policy hook: same broadcast write class init_chain's
+        // Step 7 uses and set_frequency uses at runtime (CMD FIFO).
+        Self::write_reg_broadcast(chain, regs::TICKET_MASK, mask);
+        Ok(())
+    }
+
     fn pll_params(&self, freq_mhz: u16) -> PllConfig {
         let (reg_value, _actual_freq) = bm1366_pll_calc(freq_mhz);
 
@@ -912,7 +1040,7 @@ mod tests {
     fn bm1366_matches_clean_room_re_reference() {
         // RE 2026-06-02 cross-check (no live hardware / no Ghidra): confirm DCENT's BM1366 init
         // values agree with the independent open-source clean-room RE register map
-        //. Hardens S19k Pro / S19 XP (BM1366)
+        // (). Hardens S19k Pro / S19 XP (BM1366)
         // coverage by pinning the driver to the open reference.
         assert_eq!(CHIP_ID, 0x1366); // clean ref: CHIP_ID = 0x1366
         assert_eq!(regs::MISC_CONTROL, 0x18); // clean ref: Misc Control addr 0x18 (reset 0x0000_C100)
@@ -959,5 +1087,21 @@ mod tests {
         }
         // Unknown register → None (verify_frequency surfaces an error, not OK).
         assert_eq!(Bm1366Driver::pll_register_to_freq(0x0000_0000), None);
+    }
+
+    #[test]
+    fn dynamic_version_mask_and_hash_counting_preserve_stock_and_scale_degraded() {
+        assert_eq!(Bm1366Driver::version_mask_reg_for_job(0x1FFF_E000), 0x9000_FFFF);
+        assert_eq!(Bm1366Driver::version_mask_reg_for_job(0), 0x9000_0000);
+        assert_eq!(
+            Bm1366Driver::dynamic_hash_counting_number(DEFAULT_CHIPS_PER_CHAIN_S19XP, 485),
+            init_values::HASH_COUNTING_S19XP
+        );
+        assert_eq!(
+            Bm1366Driver::dynamic_hash_counting_number(DEFAULT_CHIPS_PER_CHAIN_S19K, 485),
+            init_values::HASH_COUNTING_S19K
+        );
+        let degraded = Bm1366Driver::dynamic_hash_counting_number(40, 485);
+        assert!(degraded >= 1 && degraded < init_values::HASH_COUNTING_S19K);
     }
 }

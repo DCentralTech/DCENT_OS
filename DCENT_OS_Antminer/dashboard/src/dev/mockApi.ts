@@ -65,6 +65,7 @@ const OVERRIDES: Record<string, unknown> = {
   '/api/thermal/supervisor': {
     enabled: true, uptime_secs: 18432, secs_since_last_step: 12, board_states: [],
     fan_max_pwm: 100, chip_imbalance_threshold_c: 8, worst_chip_imbalance_c: 3.4, hydro_configured: false,
+    hydro: null, // round-5 L-O: mock pinned None until a bench hydro unit exists
   },
   '/api/metrics/rolling': {
     now_ms: Date.now(),

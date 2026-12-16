@@ -799,19 +799,35 @@ fn standard_pic16_discovery(
     board_target: Option<&str>,
     subtype: Option<&str>,
 ) -> VoltageControllerDiscovery {
+    // The standard PIC16 topology authority is the SAME predicate the
+    // daemon's standard composition admission uses
+    // (`admits_standard_bm1387_runtime`): the exact registered
+    // `am1-s9`/`am1-s9i`/`am1-s9j` rows with their BM1387 + PIC16F1704 +
+    // FpgaUio composition. Until the full-journeys lane (2026-10-15) this
+    // matched the literal string `am1-s9` only, while the composition
+    // admission already accepted all three targets — so the SHIPPED drop-1
+    // XIL1 S9i/S9j release images structurally failed hardware bring-up on
+    // their own board_target ("no discovery-bound PIC16 endpoint session
+    // for I2C address 0x55"; twin-proven on the signed
+    // DCENTOS_XIL1_S9i_beta20261002.img —
+    // ). One authority, no literals.
     let exact_board_target = board_target
         .map(str::trim)
-        .is_some_and(|value| value.eq_ignore_ascii_case("am1-s9"));
+        .filter(|value| !value.is_empty())
+        .is_some_and(|target| {
+            dcentrald_common::BoardDesc::lookup(target)
+                .is_some_and(|desc| desc.admits_standard_bm1387_runtime())
+        });
     if !exact_board_target {
         return VoltageControllerDiscovery::unknown(
-            "exact DCENT_OS am1-s9 board target is missing",
+            "exact DCENT_OS standard BM1387 board target (am1-s9 family) is missing",
         );
     }
 
     match subtype.map(str::trim).filter(|value| !value.is_empty()) {
         None => VoltageControllerDiscovery::confirmed(
             VoltageControllerKind::Pic16f1704,
-            "exact am1-s9 board target identifies the standard PIC16 topology",
+            "exact am1-s9-family board target identifies the standard PIC16 topology",
         ),
         Some(value)
             if matches!(
@@ -821,11 +837,11 @@ fn standard_pic16_discovery(
         {
             VoltageControllerDiscovery::confirmed(
                 VoltageControllerKind::Pic16f1704,
-                "exact am1-s9 board target and S9 subtype agree",
+                "exact am1-s9-family board target and S9 subtype agree",
             )
         }
         Some(_) => VoltageControllerDiscovery::contradictory(
-            "exact am1-s9 board target conflicts with the observed subtype",
+            "exact am1-s9-family board target conflicts with the observed subtype",
         ),
     }
 }
@@ -1195,12 +1211,22 @@ mod tests {
 
     #[test]
     fn standard_pic16_endpoint_consumes_exact_identity_and_topology() {
-        for subtype in [None, Some("S9"), Some("S9J"), Some("S9_BHB09001")] {
-            let endpoint = bind_standard_pic16_endpoint(Some("am1-s9"), subtype, 0, 0x56)
-                .expect("exact S9 identity and topology should issue a capability");
-            assert_eq!(endpoint.kind(), VoltageControllerKind::Pic16f1704);
-            assert_eq!(endpoint.bus(), 0);
-            assert_eq!(endpoint.address(), 0x56);
+        // The full-journeys fix (2026-10-15): the standard PIC16 topology
+        // authority is the registry's `admits_standard_bm1387_runtime()`
+        // composition predicate — am1-s9 AND its S9i/S9j siblings (the
+        // daemon's own composition admission already accepted all three;
+        // the literal here made the shipped S9i/S9j images refuse hardware
+        // bring-up on their own board_target).
+        for board_target in ["am1-s9", "am1-s9i", "am1-s9j"] {
+            for subtype in [None, Some("S9"), Some("S9J"), Some("S9_BHB09001")] {
+                let endpoint = bind_standard_pic16_endpoint(Some(board_target), subtype, 0, 0x56)
+                    .unwrap_or_else(|e| {
+                        panic!("exact {board_target} identity and topology should issue a capability: {e}")
+                    });
+                assert_eq!(endpoint.kind(), VoltageControllerKind::Pic16f1704);
+                assert_eq!(endpoint.bus(), 0);
+                assert_eq!(endpoint.address(), 0x56);
+            }
         }
     }
 
@@ -1210,11 +1236,15 @@ mod tests {
             (None, None, 0, 0x55),
             (Some(""), None, 0, 0x55),
             (Some("am1-s9-extra"), None, 0, 0x55),
+            (Some("am1-s9se"), None, 0, 0x55),
             (Some("am2-s19j"), Some("S9"), 0, 0x55),
             (Some("am1-s9"), Some("AMLCtrl_BHB56902"), 0, 0x55),
+            (Some("am1-s9i"), Some("AMLCtrl_BHB56902"), 0, 0x55),
+            (Some("am1-s9j"), Some("CVCtrl_BHB42XXX"), 0, 0x55),
             (Some("am1-s9"), None, 1, 0x55),
+            (Some("am1-s9i"), None, 1, 0x55),
             (Some("am1-s9"), None, 0, 0x20),
-            (Some("am1-s9"), None, 0, 0x58),
+            (Some("am1-s9j"), None, 0, 0x58),
         ] {
             assert!(
                 bind_standard_pic16_endpoint(board_target, subtype, bus, address).is_err(),

@@ -4,9 +4,75 @@
 //! channel. Each snapshot contains per-chip nonce and error counts for one
 //! measurement window on one chain.
 
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 pub const BOARD_TEMP_STALE_TIMEOUT_S: u64 = 30;
+
+/// Per-chip nonce attribution for one chain over one measurement window
+/// (A2 / lane 2026-10-11: `Am2SerialAttribution` consumption).
+///
+/// Produced by nonce-division attribution decoders (the BM1362 serial path's
+/// `Am2SerialAttribution`, E6 §4.4) and carried on
+/// [`ChipStatsSnapshot::attribution`] so the tuner-side stack (chip health,
+/// chain field guard, telemetry export) can see the PER-CHIP view without the
+/// freq-only tuning input changing: `chip_nonces`/`chip_errors` on the
+/// snapshot itself remain the chain-aggregate synthetic single-slot stream the
+/// proven frequency-only tuner consumes. Attribution is observability, not a
+/// tuning decision (V/f actuation posture unchanged, default OFF).
+///
+/// Bins are DENSE chip indexes (address / runtime address interval). Garbage
+/// or misframed nonce fields that decode past the live chip count land in
+/// `out_of_range` — a chain-level HW-error signal, never a chip sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainAttributionView {
+    /// Runtime address interval the dense indexes were divided by
+    /// (`floor(256/N)` SSOT — NOT necessarily the 126-nominal stride 2;
+    /// non-126 FPGA populations thread their own interval).
+    pub addr_interval: u8,
+    /// Live enumerated chip count the view is bound to (dense bin count).
+    pub chip_count: u8,
+    /// Per-chip valid nonces this window (dense index order).
+    pub chip_nonces: Vec<u64>,
+    /// Per-chip HW-error samples this window (dense index order).
+    pub chip_hw_errors: Vec<u64>,
+    /// Decoded frames whose chip field landed past `chip_count`
+    /// (chain-level corruption signal).
+    pub out_of_range: u64,
+    /// Events that could not be attributed at all (unconfigured decode,
+    /// undecodable frame, non-job-response).
+    pub unattributed: u64,
+}
+
+impl ChainAttributionView {
+    /// Total frames that landed in a real chip bin this window.
+    pub fn total_attributed(&self) -> u64 {
+        self.chip_nonces.iter().sum::<u64>() + self.chip_hw_errors.iter().sum::<u64>()
+    }
+
+    /// Dense indexes of chips that produced ZERO attributed events this
+    /// window. Under sufficient chain volume these are dead / field-corrupted
+    /// chip candidates (the input signal for the chain field guard).
+    pub fn zero_event_chip_indexes(&self) -> Vec<u8> {
+        let nonces = self.chip_nonces.len().min(self.chip_hw_errors.len());
+        (0..nonces)
+            .filter(|&i| self.chip_nonces[i] == 0 && self.chip_hw_errors[i] == 0)
+            .map(|i| i as u8)
+            .collect()
+    }
+
+    /// Fraction of decoded-and-decidable frames whose chip field was out of
+    /// range (0.0 when nothing was decoded). Sustained high values indicate
+    /// corrupted nonce fields or a wrong runtime address interval.
+    pub fn out_of_range_rate(&self) -> f64 {
+        let decodable = self.total_attributed().saturating_add(self.out_of_range);
+        if decodable == 0 {
+            0.0
+        } else {
+            self.out_of_range as f64 / decodable as f64
+        }
+    }
+}
 
 /// A snapshot of per-chip statistics for one chain over one measurement window.
 #[derive(Debug, Clone)]
@@ -47,11 +113,19 @@ pub struct ChipStatsSnapshot {
     /// when pool changes difficulty.
     #[allow(dead_code)]
     pub current_difficulty: u32,
-    /// Per-chip temperature readings (degrees C) from BM1387 on-die thermal diode.
+    /// Per-chip die temperature readings (degrees C) — MEASURED values only.
     ///
-    /// Accessed via ASIC register 0x20 I2C passthrough to TMP451/ADT7461/NCT218.
-    /// Enables per-chip thermal derating instead of board-level approximation.
-    /// None if per-chip temp sensing is not available or not yet implemented.
+    /// Populated exclusively by the serial-runtime die-temp poll (BM1362-class
+    /// Synopsys reg-0xB4 readback, `dcentrald-hal/src/bm13xx_die_temp.rs`),
+    /// merged in via [`ChipStatsSnapshot::accumulate_from`]. The BM1387 FPGA
+    /// tracker (`ChipNonceTracker::try_snapshot`) has NO per-chip source —
+    /// BM1387 has no Synopsys PVT macro (competitor-diff W4 sweep) — and must
+    /// keep this channel `None`; its single board sensor (register 0x20 I2C
+    /// passthrough, TMP451/ADT7461/NCT218) is published ONLY on the honest
+    /// `board_temp_c` channel above. Cloning one board scalar into a
+    /// per-chip vector here was the T2-class fabrication removed in the
+    /// 2026-11-01 competitor-diff round 2 (REPORT.md T2 / THERMAL_FIX_NOTES
+    /// adjacent debt) — do not reintroduce it.
     pub chip_temps_c: Option<Vec<f32>>,
     /// Actual PSU power reading from PMBus READ_POUT (watts).
     ///
@@ -63,6 +137,14 @@ pub struct ChipStatsSnapshot {
     /// Never assign a V²f / C_eff / APW12-framed estimate here. The watt PID
     /// treats `Some` as `PowerAuthorityKind::Pmbus` via `pmbus_power_sample`.
     pub psu_power_w: Option<f64>,
+    /// Per-chip nonce attribution view for this window (A2, 2026-10-11).
+    ///
+    /// `None` on paths without a nonce-division attribution decoder (the
+    /// FPGA per-chip path fills the dense `chip_nonces` directly). When
+    /// present, this is the twin-validated per-chip/per-domain view from the
+    /// serial attribution channel — observability only; the freq-only tuner
+    /// keeps consuming the chain-aggregate slots above.
+    pub attribution: Option<ChainAttributionView>,
 }
 
 /// Per-chip nonce tracker maintained by the work dispatcher.
@@ -241,11 +323,17 @@ impl ChipNonceTracker {
     /// Set the ASIC hardware difficulty (TicketMask + 1).
     ///
     /// This is the difficulty used in autotuner nonce rate calculations.
-    /// Default is 256 (BM1387 initial TicketMask). Must be set at construction
-    /// or early init — it should NOT change during operation.
+    /// Default is 256 (BM1387 initial TicketMask). A different confirmed mask
+    /// invalidates every in-progress window.
     pub fn set_hw_difficulty(&mut self, difficulty: u32) {
-        if difficulty > 0 {
+        if difficulty > 0 && difficulty != self.hw_difficulty {
             self.hw_difficulty = difficulty;
+            let now = Instant::now();
+            for chain_idx in 0..self.chain_ids.len() {
+                self.measurement_epochs[chain_idx] = self.measurement_epochs[chain_idx].saturating_add(1);
+                self.reset_chain_counters(chain_idx);
+                self.window_starts[chain_idx] = now;
+            }
         }
     }
 
@@ -295,7 +383,6 @@ impl ChipNonceTracker {
 
             let duration_s = elapsed.as_secs_f64();
             let now = Instant::now();
-            let chip_count = self.chip_nonces[idx].len();
 
             // Populate per-chip HW errors if any were recorded in this window.
             // Use None (not Some(vec![0; N])) when all zeros to avoid wasting
@@ -318,8 +405,13 @@ impl ChipNonceTracker {
 
             // Board temp: use per-chain reading if available.
             // When board_temp_c is set on the snapshot, the autotuner uses it
-            // for thermal compensation. Per-chip temps (chip_temps_c) approximate
-            // from the single board sensor — one sensor per board, not per chip.
+            // for thermal compensation. The per-chip channel stays None on
+            // this tracker — the FPGA path has ONE board sensor and no
+            // per-chip die source (BM1387 has no Synopsys PVT macro), so
+            // cloning the board scalar to all chips would fabricate data
+            // (T2-class defect, REPORT.md competitor-diff round 2). Measured
+            // per-chip values arrive only via accumulate_from merges from the
+            // serial die-temp poll.
             let board_temp = match (
                 self.board_temps.get(idx).copied().flatten(),
                 self.board_temp_seen_at.get(idx).copied().flatten(),
@@ -331,7 +423,6 @@ impl ChipNonceTracker {
                 }
                 _ => None,
             };
-            let chip_temps = board_temp.map(|t| vec![t; chip_count]);
 
             snapshots.push(ChipStatsSnapshot {
                 chain_id,
@@ -345,8 +436,9 @@ impl ChipNonceTracker {
                 chip_timeouts: timeouts,
                 chip_duplicates: duplicates,
                 current_difficulty: self.hw_difficulty,
-                chip_temps_c: chip_temps,
+                chip_temps_c: None,
                 psu_power_w: None,
+                attribution: None,
             });
 
             self.reset_chain_counters(idx);
@@ -411,10 +503,15 @@ impl ChipStatsSnapshot {
         self.timeout_count(chip_idx) + self.duplicate_count(chip_idx)
     }
 
-    /// Merge another snapshot from the same chain/measurement epoch.
-    pub fn accumulate_from(&mut self, other: &Self) {
-        debug_assert_eq!(self.chain_id, other.chain_id);
-        debug_assert_eq!(self.measurement_epoch, other.measurement_epoch);
+    /// Append a snapshot only within the same chain, epoch, and ASIC difficulty.
+    pub fn accumulate_from(&mut self, other: &Self) -> bool {
+        if self.chain_id != other.chain_id
+            || self.measurement_epoch != other.measurement_epoch
+            || self.current_difficulty == 0
+            || self.current_difficulty != other.current_difficulty
+        {
+            return false;
+        }
 
         fn add_vec(dst: &mut Vec<u64>, src: &[u64]) {
             if dst.len() < src.len() {
@@ -441,15 +538,28 @@ impl ChipStatsSnapshot {
 
         self.window_duration_s += other.window_duration_s;
         self.timestamp = other.timestamp;
-        self.board_temp_c = other.board_temp_c.or(self.board_temp_c);
-        self.chip_temps_c = other
-            .chip_temps_c
-            .clone()
-            .or_else(|| self.chip_temps_c.clone());
+        // Temperatures describe the latest window, including sensor loss.
+        self.board_temp_c = other.board_temp_c;
+        self.chip_temps_c.clone_from(&other.chip_temps_c);
         self.psu_power_w = other.psu_power_w.or(self.psu_power_w);
-        if other.current_difficulty != 0 {
-            self.current_difficulty = other.current_difficulty;
+        if let Some(other_att) = &other.attribution {
+            let mut merged = self.attribution.take().unwrap_or_else(|| ChainAttributionView {
+                addr_interval: other_att.addr_interval,
+                chip_count: other_att.chip_count,
+                chip_nonces: Vec::new(),
+                chip_hw_errors: Vec::new(),
+                out_of_range: 0,
+                unattributed: 0,
+            });
+            add_vec(&mut merged.chip_nonces, &other_att.chip_nonces);
+            add_vec(&mut merged.chip_hw_errors, &other_att.chip_hw_errors);
+            merged.out_of_range = merged.out_of_range.saturating_add(other_att.out_of_range);
+            merged.unattributed = merged.unattributed.saturating_add(other_att.unattributed);
+            merged.addr_interval = other_att.addr_interval;
+            merged.chip_count = other_att.chip_count;
+            self.attribution = Some(merged);
         }
+        true
     }
 }
 
@@ -549,14 +659,94 @@ mod tests {
         tracker.record_nonce(0, 0);
         let snapshots = tracker.try_snapshot();
         assert!(!snapshots.is_empty());
-        assert_eq!(snapshots[0].measurement_epoch, 0);
+        assert_eq!(snapshots[0].measurement_epoch, 1);
         assert_eq!(snapshots[0].current_difficulty, 512);
         assert_eq!(snapshots[0].board_temp_c, Some(55.0));
-        assert!(snapshots[0].chip_temps_c.is_some());
-        assert_eq!(snapshots[0].chip_temps_c.as_ref().unwrap().len(), 3);
+        // The per-chip channel must stay None even with a fresh board sensor
+        // (T2-class fabrication removed, competitor-diff round 2).
+        assert!(snapshots[0].chip_temps_c.is_none());
         // Chain 1 should have no temp
         assert_eq!(snapshots[1].board_temp_c, None);
         assert!(snapshots[1].chip_temps_c.is_none());
+    }
+
+    /// T2-class regression (competitor-diff REPORT.md round 2): the FPGA
+    /// tracker must NEVER publish a board-derived clone as "per-chip" temps.
+    /// Before the round-2 repair `try_snapshot` mapped
+    /// `board_temp.map(|t| vec![t; chip_count])` into `chip_temps_c` — one
+    /// board scalar cloned to every chip (the same defect the S19j hybrid
+    /// fix removed; see THERMAL_FIX_NOTES.md T2 and its adjacent-debt note).
+    /// Consumers with a real per-chip feed (the serial die-temp poll) merge
+    /// measured values via `accumulate_from`; a stale merge must not
+    /// resurrect the clone either.
+    #[test]
+    fn tracker_never_fabricates_chip_temps_from_the_board_sensor() {
+        let chains = vec![(6, 63)];
+        let mut tracker = ChipNonceTracker::new(&chains, 0);
+
+        // With a fresh board sensor: board value on its honest channel only.
+        tracker.set_board_temp(0, 52.0);
+        tracker.record_nonce(0, 9);
+        let snapshots = tracker.try_snapshot();
+        assert_eq!(snapshots[0].board_temp_c, Some(52.0));
+        assert!(
+            snapshots[0].chip_temps_c.is_none(),
+            "one board sensor must never become 63 per-chip temps"
+        );
+
+        // With the sensor gone stale / cleared: both channels absent.
+        tracker.clear_board_temp(0);
+        let snapshots = tracker.try_snapshot();
+        assert_eq!(snapshots[0].board_temp_c, None);
+        assert!(snapshots[0].chip_temps_c.is_none());
+
+        // Merge path: None-into-None stays None (no fabrication on merge).
+        let mut base = snapshots[0].clone();
+        let mut other = snapshots[0].clone();
+        other.board_temp_c = Some(48.0);
+        base.accumulate_from(&other);
+        assert_eq!(base.board_temp_c, Some(48.0));
+        assert!(
+            base.chip_temps_c.is_none(),
+            "accumulate_from must only pass through MEASURED per-chip values"
+        );
+
+        // And a measured feed (the serial die-temp poll shape) survives the
+        // merge untouched — the honest channel is not being suppressed.
+        let mut measured = other.clone();
+        measured.chip_temps_c = Some(vec![50.0, 51.0]);
+        let mut dst = snapshots[0].clone();
+        dst.accumulate_from(&measured);
+        assert_eq!(dst.chip_temps_c.as_deref(), Some(&[50.0, 51.0][..]));
+    }
+
+    #[test]
+    fn accumulated_snapshots_withdraw_missing_temperatures() {
+        let mut tracker = ChipNonceTracker::new(&[(6, 2)], 0);
+        tracker.set_board_temp(0, 45.0);
+        tracker.record_nonce(0, 0);
+        let mut accumulated = tracker.try_snapshot().remove(0);
+        accumulated.chip_temps_c = Some(vec![95.0, 60.0]);
+        assert_eq!(accumulated.board_temp_c, Some(45.0));
+
+        tracker.clear_board_temp(0);
+        tracker.record_nonce(0, 1);
+        let missing = tracker.try_snapshot().remove(0);
+        accumulated.accumulate_from(&missing);
+        assert_eq!(accumulated.timestamp, missing.timestamp);
+        assert_eq!(accumulated.board_temp_c, None);
+        assert_eq!(accumulated.chip_temps_c, None);
+        assert_eq!(accumulated.chip_nonces, [1, 1]);
+
+        tracker.set_board_temp(0, 52.0);
+        tracker.record_nonce(0, 0);
+        let mut recovered = tracker.try_snapshot().remove(0);
+        recovered.chip_temps_c = Some(vec![56.0]);
+        accumulated.accumulate_from(&recovered);
+        assert_eq!(accumulated.timestamp, recovered.timestamp);
+        assert_eq!(accumulated.board_temp_c, Some(52.0));
+        assert_eq!(accumulated.chip_temps_c, Some(vec![56.0]));
+        assert_eq!(accumulated.chip_nonces, [2, 1]);
     }
 
     #[test]
@@ -629,6 +819,25 @@ mod tests {
     }
 
     #[test]
+    fn hardware_difficulty_change_excludes_old_window_counters() {
+        let mut tracker = ChipNonceTracker::new(&[(6, 1)], 0);
+        tracker.record_nonce(0, 0);
+        let mut old = tracker.try_snapshot().pop().unwrap();
+        tracker.record_nonce(0, 0);
+        tracker.set_hw_difficulty(512);
+        tracker.record_nonce(0, 0);
+        tracker.record_nonce(0, 0);
+        let new = tracker.try_snapshot().pop().unwrap();
+
+        assert_eq!(old.current_difficulty, 256);
+        assert_eq!(new.current_difficulty, 512);
+        assert!(new.measurement_epoch > old.measurement_epoch);
+        assert_eq!(new.chip_nonces, [2]);
+        assert!(!old.accumulate_from(&new));
+        assert_eq!(old.chip_nonces, [1]);
+    }
+
+    #[test]
     fn test_stability_error_count_prefers_hw_errors() {
         let snapshot = ChipStatsSnapshot {
             chain_id: 6,
@@ -644,6 +853,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
 
         assert_eq!(snapshot.stability_error_count(0), 2);
@@ -666,6 +876,7 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
 
         assert_eq!(snapshot.stability_error_count(0), 0);
@@ -688,8 +899,132 @@ mod tests {
             current_difficulty: 256,
             chip_temps_c: None,
             psu_power_w: None,
+            attribution: None,
         };
 
         assert_eq!(snapshot.stability_error_count(0), 5);
+    }
+
+    fn synthetic_attribution_stream() -> ChainAttributionView {
+        // Synthetic 4-chip stream, runtime interval 2 (floor(256/126) class).
+        ChainAttributionView {
+            addr_interval: 2,
+            chip_count: 4,
+            chip_nonces: vec![10, 12, 0, 9],
+            chip_hw_errors: vec![0, 1, 0, 2],
+            out_of_range: 3,
+            unattributed: 5,
+        }
+    }
+
+    #[test]
+    fn attribution_view_derived_counters_are_pinned() {
+        let view = synthetic_attribution_stream();
+        // Total attributed = nonces + hw errors = (10+12+0+9) + (0+1+0+2) = 34.
+        assert_eq!(view.total_attributed(), 34);
+        // Chip 2 produced no events at all — the dead/field-corrupted candidate.
+        assert_eq!(view.zero_event_chip_indexes(), vec![2]);
+        // out-of-range rate = 3 / (34 + 3).
+        assert!((view.out_of_range_rate() - 3.0 / 37.0).abs() < 1e-12);
+        // Empty view degenerates safely.
+        let empty = ChainAttributionView {
+            addr_interval: 2,
+            chip_count: 0,
+            chip_nonces: vec![],
+            chip_hw_errors: vec![],
+            out_of_range: 0,
+            unattributed: 0,
+        };
+        assert_eq!(empty.out_of_range_rate(), 0.0);
+        assert!(empty.zero_event_chip_indexes().is_empty());
+    }
+
+    #[test]
+    fn snapshot_accumulate_merges_attribution_views() {
+        let mut base = ChipStatsSnapshot {
+            chain_id: 0,
+            measurement_epoch: 7,
+            chip_nonces: vec![100],
+            chip_errors: vec![3],
+            window_duration_s: 10.0,
+            timestamp: Instant::now(),
+            board_temp_c: None,
+            chip_hw_errors: None,
+            chip_timeouts: None,
+            chip_duplicates: None,
+            current_difficulty: 256,
+            chip_temps_c: None,
+            psu_power_w: None,
+            attribution: Some(synthetic_attribution_stream()),
+        };
+        let other = ChipStatsSnapshot {
+            chain_id: 0,
+            measurement_epoch: 7,
+            chip_nonces: vec![50],
+            chip_errors: vec![1],
+            window_duration_s: 10.0,
+            timestamp: Instant::now(),
+            board_temp_c: None,
+            chip_hw_errors: None,
+            chip_timeouts: None,
+            chip_duplicates: None,
+            current_difficulty: 256,
+            chip_temps_c: None,
+            psu_power_w: None,
+            attribution: Some(ChainAttributionView {
+                addr_interval: 2,
+                chip_count: 4,
+                chip_nonces: vec![5, 5, 5, 5],
+                chip_hw_errors: vec![0, 0, 0, 0],
+                out_of_range: 1,
+                unattributed: 2,
+            }),
+        };
+        base.accumulate_from(&other);
+        let merged = base.attribution.expect("attribution survives merge");
+        assert_eq!(merged.chip_nonces, vec![15, 17, 5, 14]);
+        assert_eq!(merged.chip_hw_errors, vec![0, 1, 0, 2]);
+        assert_eq!(merged.out_of_range, 4);
+        assert_eq!(merged.unattributed, 7);
+        // After the merged events, no chip is eventless.
+        assert!(merged.zero_event_chip_indexes().is_empty());
+    }
+
+    #[test]
+    fn snapshot_without_attribution_stays_none_on_accumulate() {
+        let mut base = ChipStatsSnapshot {
+            chain_id: 0,
+            measurement_epoch: 1,
+            chip_nonces: vec![1],
+            chip_errors: vec![0],
+            window_duration_s: 1.0,
+            timestamp: Instant::now(),
+            board_temp_c: None,
+            chip_hw_errors: None,
+            chip_timeouts: None,
+            chip_duplicates: None,
+            current_difficulty: 256,
+            chip_temps_c: None,
+            psu_power_w: None,
+            attribution: None,
+        };
+        let other = ChipStatsSnapshot {
+            chain_id: 0,
+            measurement_epoch: 1,
+            chip_nonces: vec![1],
+            chip_errors: vec![0],
+            window_duration_s: 1.0,
+            timestamp: Instant::now(),
+            board_temp_c: None,
+            chip_hw_errors: None,
+            chip_timeouts: None,
+            chip_duplicates: None,
+            current_difficulty: 256,
+            chip_temps_c: None,
+            psu_power_w: None,
+            attribution: None,
+        };
+        base.accumulate_from(&other);
+        assert!(base.attribution.is_none());
     }
 }

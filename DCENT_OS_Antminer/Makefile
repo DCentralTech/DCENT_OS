@@ -33,10 +33,16 @@ NPROC := $(shell nproc 2>/dev/null || echo 4)
 # Using same commit as mujina-xilinx-platform (Nov 2025, post-2025.08.2)
 BUILDROOT_REPO := https://github.com/buildroot/buildroot.git
 BUILDROOT_COMMIT := 7c8edc1b402efcd7bba2dabfe0b3be877adaed7a
+BUILDROOT_MAINTENANCE := $(CURDIR)/scripts/buildroot_maintenance.py
+.DEFAULT_GOAL := all
 
-.PHONY: all setup defconfig merge-defconfig menuconfig busybox-menuconfig clean distclean help sd-image sd-image-standalone sd-image-piggyback sd-disk-image sd-disk-image-piggyback am3-bb-sd-disk-image flash-braiinsos release dev test test-host test-api test-waves test-clippy-input test-dashboard test-python-safety verify install-hooks
+.PHONY: buildroot-maintenance
+buildroot-maintenance:
+	python3 $(BUILDROOT_MAINTENANCE) apply --buildroot-root "$(BUILDROOT_DIR)" --profile openssl-3.6.5-ncurses-6.5-20250720
 
-all:
+.PHONY: all setup defconfig merge-defconfig menuconfig busybox-menuconfig clean distclean help sd-image sd-image-standalone sd-image-piggyback sd-disk-image sd-disk-image-piggyback am3-bb-sd-disk-image flash-braiinsos release dev test test-host test-api test-waves test-clippy-input test-dashboard test-python-safety verify install-hooks bench
+
+all: buildroot-maintenance
 	@if [ ! -d "$(BUILDROOT_DIR)" ]; then \
 		echo "ERROR: Buildroot not found. Run 'make setup' first."; \
 		exit 1; \
@@ -83,6 +89,7 @@ setup: merge-defconfig
 	else \
 		echo "Buildroot already present."; \
 	fi
+	python3 $(BUILDROOT_MAINTENANCE) apply --buildroot-root "$(BUILDROOT_DIR)" --profile openssl-3.6.5-ncurses-6.5-20250720
 	@echo "Applying merged defconfig $(DEFCONFIG_FULL)..."
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) $(DEFCONFIG_FULL)
 	@echo ""
@@ -90,21 +97,21 @@ setup: merge-defconfig
 	@echo "Run 'make' to build the firmware image."
 	@echo "Output: buildroot/output/images/ramdisk.itb"
 
-defconfig: merge-defconfig
+defconfig: merge-defconfig buildroot-maintenance
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) $(DEFCONFIG_FULL)
 
-menuconfig:
+menuconfig: buildroot-maintenance
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) menuconfig
 
-busybox-menuconfig:
+busybox-menuconfig: buildroot-maintenance
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) busybox-menuconfig
 
-savedefconfig:
+savedefconfig: buildroot-maintenance
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) savedefconfig \
 		BR2_DEFCONFIG=$(BR2_EXTERNAL)/configs/$(DEFCONFIG)
 
 # Rebuild just our tools package (fast iteration)
-tools-rebuild:
+tools-rebuild: buildroot-maintenance
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) dcentos-tools-rebuild
 
 # Build standalone SD card image (current primary S9 path)
@@ -291,6 +298,15 @@ test-python-safety:
 	"$$PYTHON_BIN" "$(CURDIR)/scripts/test_python_safety_gate_wiring.py" && \
 	"$$PYTHON_BIN" "$(CURDIR)/scripts/run_python_safety_tests.py"
 
+# Desk hot-path microbenchmark suite (lane prod-ready/bench-harness-20261013).
+# Manual / nightly tier ONLY — deliberately NOT part of `verify` or the
+# blocking battery: benchmark runs are too slow and too host-noise-sensitive
+# for a commit gate. All results are desk code-path measurements of our own
+# code (no hardware-efficiency claims). Baseline + invocation docs:
+#
+bench:
+	@bash "$(CURDIR)/scripts/bench_hotpaths.sh"
+
 # Full offline verification loop: static offline gates + workspace test
 # compile-gate. This is what a CI runner / pre-push hook SHOULD run. The repo
 # has no git remote today, so the committed .github workflows never fire (SB-2);
@@ -349,6 +365,7 @@ help:
 	@echo "  test-waves         - RUN the wave48/54/55 host regression suite"
 	@echo "  test-dashboard     - Build the dashboard and RUN its Vitest suite"
 	@echo "  test-python-safety - RUN explicitly owned DCENTos Python safety suites"
+	@echo "  bench              - Desk hot-path microbenchmarks (manual/nightly tier; NOT in gates)"
 	@echo "  verify             - Release gate: offline + Python/dashboard/Rust tests + compile-gate"
 	@echo "  install-hooks      - Install local pre-commit/pre-push verification hooks"
 	@echo "  clean              - Clean build artifacts"

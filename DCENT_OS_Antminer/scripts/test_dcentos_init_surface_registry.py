@@ -15,6 +15,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DCENTOS_ROOT = REPO_ROOT / "projects" / "dcentos"
 CRATE_ROOT = DCENTOS_ROOT / "dcentrald" / "dcentos-init"
 SOURCE_PATH = CRATE_ROOT / "src" / "main.rs"
+CHILD_PATH = CRATE_ROOT / "src" / "child_wait.rs"
+CONTRACT_PATH = CRATE_ROOT / "tests" / "shutdown_contract.rs"
+PID1_FIXTURE = CRATE_ROOT / "tests" / "pid1_shutdown_fixture.py"
+ROOT_ONLY_TESTS = [
+    "failed_external_gate_gets_cleanup_only",
+    "interrupted_start_settles_before_stop_pass",
+    "residual_owner_gets_remaining_grace",
+    "stop_never_overlaps_live_start_pid",
+]
 REGISTRY_PATH = (
     DCENTOS_ROOT / "docs" / "architecture" / "dcentos_init_surface_registry.json"
 )
@@ -66,6 +75,7 @@ EXPECTED_FUNCTION_GROUPS = {
         "select_and_order_scripts",
         "service_posture",
     ],
+    "child_wait": ["status", "wait_pid1_children", "settle_start", "pending_start_name", "reap_detached"],
     "lifecycle_entry": ["main"],
     "signal_and_process_control": [
         "alarm_handler",
@@ -78,6 +88,19 @@ EXPECTED_FUNCTION_GROUPS = {
         "do_shutdown",
         "emergency_kernel_action",
         "external_shutdown_scripts",
+        "external_cleanup_services",
+        "stop_external_services",
+        "shutdown_requested",
+        "shutdown_deadline",
+        "shutdown_if_requested",
+        "set_stop_budget",
+        "wait_for_residual_owner",
+        "residual_owner_may_execute",
+        "long_residual_grace",
+        "published_daemon",
+        "term_published_daemon",
+        "notify_published_daemon",
+        "live_supervisor",
         "shutdown_action_for_signal",
         "unmount_all",
         "write_kernel_control_byte",
@@ -94,6 +117,15 @@ EXPECTED_FUNCTION_GROUPS = {
 
 EXPECTED_TESTS = {
     "exact_bm1362_aml_uses_kernel_console_without_naming_an_asic_uart",
+    # wave-8 docket (d8d8878c4): amlogic getty UART selection.
+    "adopted_descendant_is_reaped_before_service_exit",
+    "non_pid1_status_preserves_sibling_wait_ownership",
+    "exact_service_signal_status_is_preserved",
+    "interrupted_wait_retains_exact_service_status",
+    "startup_shutdown_interrupts_a_stalled_owned_script",
+    "missing_wait_ownership_is_an_error",
+    "amlogic_a113d_targets_get_the_axg_ao_uart_never_a_zynq_name",
+    "amlogic_uart_does_not_leak_into_non_amlogic_defaults",
     "absolute_deadline_wait_retries_every_eintr",
     "console_only_posture_admits_no_start_or_stop_scripts",
     "emergency_path_has_no_blocking_userspace_work_before_reboot",
@@ -125,6 +157,8 @@ EXPECTED_TESTS = {
 }
 
 EXPECTED_LIBC_CALLS = {
+    "WIFEXITED",
+    "WIFSIGNALED",
     "_exit",
     "access",
     "alarm",
@@ -133,6 +167,7 @@ EXPECTED_LIBC_CALLS = {
     "close",
     "dup2",
     "execvp",
+    "fcntl",
     "fork",
     "getpid",
     "ioctl",
@@ -150,7 +185,9 @@ EXPECTED_LIBC_CALLS = {
     "sigemptyset",
     "signal",
     "sync",
+    "syscall",
     "umount2",
+    "waitid",
     "waitpid",
     "write",
 }
@@ -162,22 +199,28 @@ EXPECTED_ARTIFACT_CONSUMERS = [
     "DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s21pro/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s21xp/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-t21/post-build.sh",
-    # 2026-08-27 armada (C1): B2 shipped the three 17-series sibling board
-    # dirs; their post-build.sh scripts stamp the same staged dcentrald
-    # artifact consumer surface as am2-s17pro. (List stays generator-sorted.)
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-hydro-common/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17e/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17plus/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17pro/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19a/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19apro/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19j-classic/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19jpro/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19plus/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19pro/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t17/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t17e/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t17plus/post-build.sh",
+    "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t19/post-build.sh",
     "DCENT_OS_Antminer/br2_external_dcentos/board/zynq/post-build.sh",
 ]
 
 ACTION_SURFACES = [
     {
         "surface": "pid1_and_signal_ownership",
-        "functions": ["main", "install_signal_handlers", "install_one_handler"],
+        "functions": ["main", "install_signal_handlers", "install_one_handler", "status", "wait_pid1_children", "settle_start"],
         "authority": "Requires PID 1 and installs process-global signal disposition before boot mutation.",
     },
     {
@@ -197,8 +240,8 @@ ACTION_SURFACES = [
     },
     {
         "surface": "shutdown_and_process_sweep",
-        "functions": ["do_shutdown", "unmount_all"],
-        "authority": "Runs root stop scripts, signals all residual processes, syncs, unmounts filesystems, and remounts root read-only.",
+        "functions": ["do_shutdown", "notify_published_daemon", "term_published_daemon", "wait_for_residual_owner", "stop_external_services", "unmount_all"],
+        "authority": "Runs root stop scripts, sends TERM to a published daemon using a pinned kernel PID, signals residual processes, syncs, unmounts filesystems, and remounts root read-only.",
     },
     {
         "surface": "terminal_kernel_action",
@@ -224,7 +267,7 @@ def dependency_names(manifest: str) -> list[str]:
 
 
 def production_source(source: str) -> str:
-    return source.split("#[cfg(test)]", 1)[0]
+    return re.split(r"(?m)^#\[cfg\((?:all\()?test\b", source, maxsplit=1)[0]
 
 
 def artifact_consumers() -> list[str]:
@@ -267,23 +310,35 @@ def fixed_policy(source: str) -> dict[str, object]:
     }
 
 
+def source_functions(production: str) -> list[str]:
+    return sorted(re.findall(r'^(?:pub\(super\) )?(?:extern "C" )?fn (\w+)', production, re.M))
+
+
+def rust_test_names(source: str) -> list[str]:
+    return sorted(re.findall(r"#\[test\]\s*(?:#\[ignore[^\]]*\]\s*)?fn\s+(\w+)\s*\(", source))
+
+
 def build_registry() -> dict[str, object]:
     source_bytes = SOURCE_PATH.read_bytes()
     source = source_bytes.decode("utf-8")
-    production = production_source(source)
+    child = CHILD_PATH.read_text(encoding="utf-8")
+    production = production_source(source) + production_source(child)
+    integration = rust_test_names(CONTRACT_PATH.read_text(encoding="utf-8"))
     manifest = (CRATE_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    functions = sorted(
-        re.findall(r'^(?:extern "C" )?fn ([A-Za-z0-9_]+)', production, re.M)
-    )
-    tests = sorted(re.findall(r"#\[test\]\s*fn\s+([A-Za-z0-9_]+)\s*\(", source))
+    functions = source_functions(production)
+    tests = rust_test_names(source + child)
     libc_calls = sorted(set(re.findall(r"libc::([A-Za-z0-9_]+)\s*\(", production)))
     return {
-        "schema_version": 1,
-        "generated": "2026-08-20",
+        "schema_version": 2,
+        "generated": "2026-12-02",
         "crate": "dcentos-init",
         "crate_root": relative(SOURCE_PATH),
         "source_bytes": len(source_bytes),
         "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "source_files": {
+            relative(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (SOURCE_PATH, CHILD_PATH, CONTRACT_PATH, PID1_FIXTURE)
+        },
         "binary_kind": "private-surface-pid1",
         "public_items": 0,
         "private_types": {
@@ -292,9 +347,10 @@ def build_registry() -> dict[str, object]:
                 "ServicePosture": ["Normal", "ExternalRestricted", "ConsoleOnly"],
             },
             "structs": {
-                "ServicePassResult": ["succeeded: Vec<String>", "external_gate_admitted: bool"]
+                "ConsoleProfile": ["tty: &'static str", "baud: &'static str"],
+                "ServicePassResult": ["succeeded: Vec<String>", "attempted: Vec<String>", "deferred: Vec<String>", "external_gate_admitted: bool"]
             },
-            "statics": ["SHUTDOWN_REQUESTED", "SHUTDOWN_SIGNAL"],
+            "statics": ["SHUTDOWN_REQUESTED", "SHUTDOWN_SIGNAL", "SHUTDOWN_DEADLINE", "WATCHDOG_RELEASE", "PENDING_START"],
             "constants": [
                 "CONSOLE_DEV",
                 "EARLY_INIT",
@@ -302,7 +358,9 @@ def build_registry() -> dict[str, object]:
                 "EXTERNAL_MEDIA_SERVICES",
                 "GETTY_BAUD",
                 "GETTY_TTY",
+                "AML_GETTY_TTY",
                 "INIT_D",
+                "SHUTDOWN_RESERVE",
                 "SHUTDOWN_WATCHDOG_MS",
             ],
         },
@@ -314,26 +372,34 @@ def build_registry() -> dict[str, object]:
             "unsafe_blocks": len(re.findall(r"\bunsafe\s*\{", production)),
             "libc_call_census": libc_calls,
             "unsafe_op_in_unsafe_fn": "denied",
-            "host_executed": False,
+            "terminal_kernel_actions_host_executed": False,
+            "isolated_subreaper_syscalls": ["getpid", "kill", "waitid", "waitpid"],
         },
         "compile_profiles": [
             {
                 "profile": "default",
                 "features": [],
                 "unit_tests": len(tests),
-                "integration_tests": 0,
+                "integration_tests": len(integration),
                 "doc_tests": 0,
-                "package_tests": len(tests),
+                "package_tests": len(tests) + len(integration),
             }
         ],
         "tests": tests,
+        "integration_tests": integration,
+        "root_only_integration_tests": ROOT_ONLY_TESTS,
         "test_boundary": {
             "temporary_shell_fixture_tests": [
                 "external_nonzero_readiness_gate_bars_every_later_service",
                 "external_readiness_gate_runs_first_before_remaining_services",
             ],
-            "production_action_functions_executed": [],
-            "device_or_kernel_contact": False,
+            "production_action_functions_executed": [
+                "execute_init_scripts", "install_signal_handlers", "run_init_scripts_from",
+                "residual_owner_may_execute", "settle_start", "signal_handler", "status",
+                "stop_external_services", "wait_for_residual_owner", "wait_pid1_children",
+            ],
+            "isolated_process_scope": "Default tests exercise private subprocesses. Four ignored tests run the real binary only inside a separately verified root namespace. Target shutdown requires its own guest receipt.",
+            "device_or_terminal_kernel_contact": False,
         },
         "direct_dependencies": dependency_names(manifest),
         "direct_rust_consumers": [],
@@ -360,12 +426,15 @@ class DcentosInitSurfaceRegistryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.source = SOURCE_PATH.read_text(encoding="utf-8")
-        cls.production = production_source(cls.source)
+        cls.child = CHILD_PATH.read_text(encoding="utf-8")
+        cls.production = production_source(cls.source) + production_source(cls.child)
         cls.manifest = (CRATE_ROOT / "Cargo.toml").read_text(encoding="utf-8")
         cls.registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
 
     def test_registry_is_exactly_reproducible(self) -> None:
         self.assertEqual(self.registry, build_registry())
+        expected = json.dumps(build_registry(), indent=2, sort_keys=True) + "\n"
+        self.assertEqual(REGISTRY_PATH.read_bytes(), expected.encode("utf-8"))
 
     def test_manifest_binary_and_private_root_surface_are_exact(self) -> None:
         self.assertIn('name = "dcentos-init"', self.manifest)
@@ -384,44 +453,59 @@ class DcentosInitSurfaceRegistryTests(unittest.TestCase):
         self.assertEqual(self.registry["binary_kind"], "private-surface-pid1")
 
     def test_private_function_and_type_inventory_is_exhaustive(self) -> None:
-        functions = set(
-            re.findall(
-                r'^(?:extern "C" )?fn ([A-Za-z0-9_]+)', self.production, re.M
-            )
-        )
+        functions = set(source_functions(self.production))
         grouped = {
             name
             for names in EXPECTED_FUNCTION_GROUPS.values()
             for name in names
         }
         self.assertEqual(functions, grouped)
-        self.assertEqual(len(functions), 39)
-        self.assertEqual(self.registry["private_function_count"], 39)
+        self.assertEqual(len(functions), 57)
+        self.assertEqual(self.registry["private_function_count"], 57)
         for needle in (
             "enum ExternalMediaMarkerState",
             "enum ServicePosture",
             "struct ServicePassResult",
             "static SHUTDOWN_REQUESTED",
             "static SHUTDOWN_SIGNAL",
+            "static SHUTDOWN_DEADLINE",
+            "struct ConsoleProfile",
         ):
             self.assertIn(needle, self.production)
+
+        types = self.registry["private_types"]
+        for kind in ("struct", "enum"):
+            declarations = re.findall(rf"^{kind} (\w+) \{{\n([^}}]+)\}}", self.production, re.M)
+            fields = {
+                name: [line.strip().rstrip(",") for line in body.splitlines() if line.strip()]
+                for name, body in declarations
+            }
+            self.assertEqual(fields, types[kind + "s"])
+        self.assertEqual(sorted(re.findall(r"^static (\w+):", self.production, re.M)), sorted(types["statics"]))
+        self.assertEqual(sorted(re.findall(r"^const (\w+):", self.production, re.M)), sorted(types["constants"]))
+        self.assertEqual(sorted(CRATE_ROOT.glob("src/*.rs")), sorted([SOURCE_PATH, CHILD_PATH]))
+        self.assertEqual(list(CRATE_ROOT.glob("tests/*.rs")), [CONTRACT_PATH])
 
     def test_fixed_paths_service_order_console_and_watchdog_are_exact(self) -> None:
         self.assertEqual(fixed_policy(self.production), EXPECTED_FIXED_POLICY)
         self.assertEqual(self.registry["fixed_policy"], EXPECTED_FIXED_POLICY)
 
     def test_unit_test_accounting_and_host_boundary_are_exact(self) -> None:
-        tests = set(
-            re.findall(r"#\[test\]\s*fn\s+([A-Za-z0-9_]+)\s*\(", self.source)
-        )
+        tests = set(rust_test_names(self.source + self.child))
         self.assertEqual(tests, EXPECTED_TESTS)
-        self.assertEqual(self.registry["compile_profiles"][0]["unit_tests"], 29)
-        self.assertEqual(self.registry["compile_profiles"][0]["package_tests"], 29)
+        self.assertEqual(self.registry["compile_profiles"][0]["unit_tests"], 37)
+        self.assertEqual(self.registry["compile_profiles"][0]["integration_tests"], 6)
+        self.assertEqual(self.registry["integration_tests"], sorted(ROOT_ONLY_TESTS + ["meson_residual_grace_stays_bounded_after_custody_stop", "stop_budget"]))
+        ignored = re.findall(r'#\[ignore = "real PID 1, requires release_root.sh and private Linux PID/mount namespaces"\]\s*fn (\w+)', CONTRACT_PATH.read_text())
+        self.assertEqual(sorted(ignored), ROOT_ONLY_TESTS)
+        self.assertEqual(self.registry["compile_profiles"][0]["package_tests"], 43)
         self.assertEqual(
             self.registry["test_boundary"]["production_action_functions_executed"],
-            [],
+            ["execute_init_scripts", "install_signal_handlers", "run_init_scripts_from",
+             "residual_owner_may_execute", "settle_start", "signal_handler", "status",
+             "stop_external_services", "wait_for_residual_owner", "wait_pid1_children"],
         )
-        self.assertFalse(self.registry["test_boundary"]["device_or_kernel_contact"])
+        self.assertFalse(self.registry["test_boundary"]["device_or_terminal_kernel_contact"])
         test_source = self.source.split("#[cfg(test)]", 1)[1]
         for forbidden in (
             "arm_emergency_watchdog",
@@ -437,15 +521,20 @@ class DcentosInitSurfaceRegistryTests(unittest.TestCase):
             "mount_virtual_fs",
             "run_early_init",
             "spawn_getty",
+            "shutdown_deadline",
+            "shutdown_if_requested",
             "unmount_all",
             "write_kernel_control_byte",
         ):
             self.assertNotRegex(test_source, rf"(?m)^\s*{forbidden}\s*\(")
+            if forbidden != "install_signal_handlers":
+                child_tests = self.child[len(production_source(self.child)):]
+                self.assertNotRegex(child_tests, rf"(?m)^\s*(?:super::)*{forbidden}\s*\(")
         self.assertNotRegex(test_source, r"(?m)^\s*unsafe\s*\{")
 
     def test_unsafe_libc_and_action_authority_are_exact(self) -> None:
         self.assertIn("#![deny(unsafe_op_in_unsafe_fn)]", self.source)
-        self.assertEqual(len(re.findall(r"\bunsafe\s*\{", self.production)), 35)
+        self.assertEqual(len(re.findall(r"\bunsafe\s*\{", self.production)), 49)
         calls = set(re.findall(r"libc::([A-Za-z0-9_]+)\s*\(", self.production))
         self.assertEqual(calls, EXPECTED_LIBC_CALLS)
         self.assertEqual(

@@ -6,6 +6,34 @@
 # on the same rootfs window. These values are evidence-scoped to the am3-aml
 # S19K/S21 Amlogic layout; AM335x BB NAND remains unvalidated and must not use
 # these constants.
+#
+# ── Per-board registration verdicts (wave-20 aml-geometry, 2026-10-17) ──────
+# Comment-only block: no constant below changes. The registration bar is a
+# REAL per-board map (live capture or unsealed first-party mtd map); the
+# verdicts are pinned here so no future install/lab/revert workflow silently
+# widens the constants' scope onto a board whose layout was never registered.
+#
+#   REGISTERED (this file's scope, live-captured):
+#     am3-s19k        live stock .78 unit (six-entry map below; atlas bhb56)
+#     am3-s21         live .76/.135 probes (same six-entry map; atlas bhb68)
+#   PARKED — sealed-stock sources without a registered live layout:
+#     am3-s21xp       sealed ANDROID! 15,948,288 B sha 09b6d0b9…867c
+#                     (S21XP_AIR_SEALED_AML, s21_family_stock_topol.rs)
+#     am3-t21         merge AMLCtrl partition sealed (t21_stock_topol.rs;
+#                     merge sha f9dcf13a…9905)
+#     am3-s19xp       merge AMLCtrl sealed 15,104,512 B sha 16cea614…
+#                     (Gauntlet B8 §1.1, s19-xp-merge-20241111)
+#     am3-s19jxp      merge AMLCtrl sealed 15,086,080 B sha cf51e322…
+#                     (Gauntlet B8 §1.2, s19j-xp-merge-20241014)
+#     am3-s19jproa    merge AMLCtrl_BHB42XXX/42601/42601_A named, bytes
+#                     removed + payload class sealed (acquisition-20261014
+#                     F9; atlas android-NAME-set only — no sizes)
+#   The twin's synthesized .78 map for a parked board is a TWIN-SCOPE
+#   replay medium, never evidence about that board's real layout; family
+#   or class inference is below the bar (the BHB42 boards run the
+#   android-style name set, not this six-entry map — the counterexample
+#   that forbids projecting the S21-class map onto sibling skus).
+# ────────────────────────────────────────────────────────────────────────────
 
 DCENT_AM3_ROOTFS_MTD="${DCENT_AM3_ROOTFS_MTD:-/dev/mtd5}"
 # Physical mtd5 = size-sum(mtd0-4) + 6MiB hole (system.sh / .78 dmesg).

@@ -10,6 +10,7 @@ import { api } from '../api/client';
 import { useMinerStore } from '../store/miner';
 import { formatHashrate } from '../utils/format';
 import { getLiveWallWatts, getPowerTelemetryLabel } from '../utils/power';
+import { heaterTargetFeedback } from '../utils/heaterTarget';
 import type { ToolSpec } from './llm';
 
 export interface ToolDef {
@@ -75,10 +76,10 @@ export const TOOLS: ToolDef[] = [
   {
     spec: {
       name: 'lower_noise',
-      description: 'Make the miner quieter by enabling quiet/night mode with a low fan cap. Use this for requests like "lower the noise", "make it quiet", "too loud", "night mode". Optionally pass a fan PWM cap (0-30, lower = quieter).',
+      description: 'Request quiet/night mode with a low fan cap. Use this for requests like "lower the noise", "make it quiet", "too loud", "night mode". Optionally request a fan PWM cap (0-30).',
       parameters: {
         type: 'object',
-        properties: { max_fan_pwm: { type: 'number', description: 'Fan PWM cap 0-30 (default 15). Lower is quieter.' } },
+        properties: { max_fan_pwm: { type: 'number', description: 'Requested fan PWM cap from 0 to 30 (default 15).' } },
         additionalProperties: false,
       },
     },
@@ -89,8 +90,8 @@ export const TOOLS: ToolDef[] = [
     },
     run: async (a) => {
       const cap = clamp(Math.round(num(a.max_fan_pwm, 15)), 0, 30);
-      await api.setNightMode({ enabled: true, max_fan_pwm: cap });
-      return `Quiet mode ON, fan capped at PWM ${cap}. The miner cuts hash before raising fan noise, so it should get noticeably quieter.`;
+      const result = await api.setNightMode({ enabled: true, max_fan_pwm: cap });
+      return result.message || `Quiet-hours settings saved with a PWM ${cap} cap.`;
     },
   },
   {
@@ -107,35 +108,14 @@ export const TOOLS: ToolDef[] = [
     preview: (a) => `Turn quiet/night mode ${a.enabled ? 'ON' : 'OFF'}.`,
     run: async (a) => {
       const on = Boolean(a.enabled);
-      await api.setNightMode({ enabled: on });
-      return `Quiet/night mode is now ${on ? 'ON' : 'OFF'}.`;
-    },
-  },
-  {
-    spec: {
-      name: 'set_room_temperature',
-      description: 'Set the target ROOM temperature (Celsius) for space-heater mode. The miner modulates heat output toward this.',
-      parameters: {
-        type: 'object',
-        properties: { temp_c: { type: 'number', description: 'Target room temperature in Celsius (15-30).' } },
-        required: ['temp_c'], additionalProperties: false,
-      },
-    },
-    hardware: true,
-    preview: (a) => {
-      const t = clamp(num(a.temp_c, 21), 15, 30);
-      return `Set the target room temperature to ${t.toFixed(0)}°C.`;
-    },
-    run: async (a) => {
-      const t = clamp(num(a.temp_c, 21), 15, 30);
-      await api.setRoomTemp({ temp_c: t });
-      return `Target room temperature set to ${t.toFixed(0)}°C.`;
+      const result = await api.setNightMode({ enabled: on });
+      return result.message || `Quiet-hours settings saved as ${on ? 'enabled' : 'disabled'}.`;
     },
   },
   {
     spec: {
       name: 'set_heat_output',
-      description: 'Set the heater power target in watts (controls how much heat/hash the miner produces).',
+      description: 'Save a heater power target in watts and report whether the runtime adopted it.',
       parameters: {
         type: 'object',
         properties: { watts: { type: 'number', description: 'Target wall power in watts.' } },
@@ -149,8 +129,11 @@ export const TOOLS: ToolDef[] = [
     },
     run: async (a) => {
       const w = Math.max(0, Math.round(num(a.watts, 1000)));
-      await api.setHeaterTarget({ watts: w });
-      return `Heat output target set to ${w} W.`;
+      const result = await api.setHeaterTarget({ watts: w });
+      if (result.status === 'ok' && result.saved && !result.applied_runtime && result.runtime?.message) {
+        return `Power target saved. ${result.runtime.message}`;
+      }
+      return heaterTargetFeedback(result).message;
     },
   },
 ];
@@ -164,11 +147,12 @@ export const COMPANION_SYSTEM_PROMPT =
   "You are the DCENT_OS miner companion — a friendly, concise assistant living inside D-Central's " +
   "open-source mining firmware dashboard. You help the operator understand and control their Bitcoin " +
   "miner (a home space heater that mines Bitcoin). You can read the miner's status and take a few " +
-  "actions via tools (make it quieter, set the room temperature, set heat output). " +
+  "actions via lower_noise, set_quiet_mode and set_heat_output. Explain that room temperature control is unavailable. " +
   "Rules: (1) Call get_miner_status before stating facts about the miner — never invent numbers. " +
-  "(2) For any request that changes the hardware (noise, temperature, heat), call the matching tool; " +
-  "the dashboard will ask the operator to confirm before it runs. (3) If get_miner_status returns " +
+  "(2) For a supported hardware change, call the matching tool. " +
+  "The dashboard will ask the operator to confirm before it runs. (3) If get_miner_status returns " +
   "power_w:null, say live power telemetry is unavailable and do not estimate current watts from " +
   "modeled/source fields. (4) Keep replies short and clear. (5) Prioritize safety and quiet home " +
-  "operation — the firmware cuts hash before raising fan noise. Never claim an action succeeded unless the tool " +
+  "operation. The cooling policy prioritizes reducing hash before increasing fan noise. " +
+  "Report quiet settings as requested and use fan feedback to assess the result. Never claim an action succeeded unless the tool " +
   "result says so.";

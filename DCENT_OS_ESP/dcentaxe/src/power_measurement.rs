@@ -38,7 +38,7 @@ pub const WINDOW_SIZE: usize = 8;
 pub struct PowerSample {
     pub timestamp_ms: u64,
     pub power_w: f32,
-    pub voltage_mv: f32,
+    pub voltage_mv: Option<f32>,
     pub current_ma: f32,
 }
 
@@ -66,7 +66,7 @@ impl PowerWindow {
             samples: [PowerSample {
                 timestamp_ms: 0,
                 power_w: 0.0,
-                voltage_mv: 0.0,
+                voltage_mv: None,
                 current_ma: 0.0,
             }; WINDOW_SIZE],
             next_slot: 0,
@@ -100,6 +100,14 @@ impl PowerWindow {
             sum += self.samples[i].power_w;
         }
         sum / self.count as f32
+    }
+
+    /// A settled window needs a new operating point when measured input watts
+    /// differ from the requested target by at least one percent.
+    pub fn watts_requiring_adjustment(&self, target: f32) -> Option<f32> {
+        let measured = self.mean_power_w();
+        (self.is_full() && measured.is_finite()
+            && (measured - target).abs() / target.max(0.001) >= 0.01).then_some(measured)
     }
 
     /// Standard deviation (sample stddev, n-1 denominator). Returns 0.0
@@ -160,7 +168,7 @@ mod tests {
         PowerSample {
             timestamp_ms: ts,
             power_w: power,
-            voltage_mv: 5000.0,
+            voltage_mv: Some(5000.0),
             current_ma: 1000.0,
         }
     }

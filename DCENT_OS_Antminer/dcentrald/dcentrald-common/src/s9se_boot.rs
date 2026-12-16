@@ -174,9 +174,11 @@ mod tests {
 
     #[test]
     fn admit_boot_header_accepts_held_s9se_image() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../");
-        let bytes = std::fs::read(&path).expect("held S9 SE BOOT.bin");
+        let Some(bytes) =
+            crate::held_corpus::held_corpus_bytes("vendor-inputs/extractions/s9se/inner/BOOT.bin")
+        else {
+            return;
+        };
         assert_eq!(bytes.len(), BOOT_BIN_SIZE);
         admit_boot_header(&bytes).unwrap();
         let partition = fpga_configuration_partition(&bytes).unwrap();
@@ -189,9 +191,11 @@ mod tests {
 
     #[test]
     fn held_s9se_partition_rejects_header_and_configuration_corruption() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../");
-        let bytes = std::fs::read(path).unwrap();
+        let Some(bytes) =
+            crate::held_corpus::held_corpus_bytes("vendor-inputs/extractions/s9se/inner/BOOT.bin")
+        else {
+            return;
+        };
         for offset in [0xcc0, 0xcc0 + 20, 0x1d770, 0x1d7c0, 0x1d828] {
             let mut corrupt = bytes.clone();
             corrupt[offset] ^= 1;

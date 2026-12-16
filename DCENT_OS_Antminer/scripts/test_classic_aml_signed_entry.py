@@ -56,7 +56,7 @@ class SignedClassicEntryTest(unittest.TestCase):
             cls.key = key
         package_fixture.SevenMtdPackageTest().build(
             entry.TARGET, 's19jpro', rootfs=package_fixture.cpio_fixture(rootfs_entries()), inspect=retain)
-        held = Path(os.environ.get('DCENT_HELD_ASSETS', str(Path(__file__).resolve().parents[3] / 'knowledge-base')))
+        held = Path(os.environ.get('DCENT_HELD_ASSETS', str(Path(__file__).resolve().parents[3] / 'vendor-inputs')))
         sd = (held / 'extractions/vnish-farm/s19jpro/vnishfarm-1.2.6-rc5-aml-sd-install'
               / 'aml_upgrade_package_enc.img').read_bytes()
         # Decode the exact held container directly; no campaign research output.
@@ -184,6 +184,26 @@ int main(int argc, char **argv) {
             self.compose(target='am3-s19jproa')
         with self.assertRaisesRegex(ValueError, 'provenance'):
             self.compose(self.signed(manifest_change=lambda item: item['provenance'].update(source_tree_state='dirty')))
+
+    def test_exact_default_defconfig_and_board_target_provenance(self):
+        for target in (entry.TARGET, 'dcentos_am3_s19jpro_aml_defconfig'):
+            with self.subTest(accepted=target):
+                package = self.signed(manifest_change=lambda item, target=target: item['provenance'].update(build_target=target))
+                files, manifest = self.compose(package)
+                self.assertEqual(files['Image'], self.members['kernel'])
+                self.assertEqual(manifest['provenance']['build_target'], target)
+        for target in ('dcentos_am2_s19jpro_defconfig', 'dcentos_am3_s19jproa_defconfig',
+                       'dcentos_am3_s19jproplus_defconfig', 'dcentos_am3_s21_defconfig',
+                       'dcentos_am3_s19jpro_aml_full_defconfig', 'DCENTOS_AM3_S19JPRO_AML_DEFCONFIG',
+                       'dcentos_am3_s19jpro_aml_defconfig ', None, True):
+            with self.subTest(refused=target), self.assertRaisesRegex(ValueError, 'exact source build target'):
+                self.compose(self.signed(manifest_change=lambda item, target=target: item['provenance'].update(build_target=target)))
+        for field in ('board', 'board_target'):
+            def foreign(item, field=field):
+                item['provenance']['build_target'] = 'dcentos_am3_s19jpro_aml_defconfig'
+                item[field] = 'am3-s19jproa'
+            with self.subTest(foreign_field=field), self.assertRaisesRegex(ValueError, 'signed package ' + field):
+                self.compose(self.signed(manifest_change=foreign))
 
     def test_payload_tamper_and_signed_wrong_kernel_refused(self):
         members = dict(self.members, kernel=b'wrong')

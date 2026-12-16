@@ -26,9 +26,10 @@
 # Modelled after `build_am3_bb_sd_disk_image.sh`. Per the DevOps Q1 report
 # ( finding #1), the per-SoC
 # stage list is:
-#   FSBL  -> BraiinsOS am1-s9 BOOT.bin (carries the proven s9-io-am2
-#            bitstream — same chain UART register layout exercised by the
-#            2026-05-15 first-accepted-shares milestone on .109)
+#   FSBL  -> exact held AM2 Braiins 78,039-byte SPL (BOOT.bin)
+#   U-Boot -> its required exact 572,780-byte u-boot.img second stage
+#   FPGA   -> exact native AM2 raw fabric, normalized from held encoding,
+#             verified against its pinned SHA256 FIT before fpga loadb
 #   uImage -> BraiinsOS kernel 4.4.92 (Cortex-A9 + xilinx ABI)
 #   DTB    -> S19j Pro Zynq am2 device tree
 #   squashfs rootfs -> DCENT_OS rootfs, RAW as partition 2 (root device)
@@ -39,8 +40,9 @@
 #,
 # the stock XIL `BOOT.bin` is RSA-2048 signed and eFuse-gated. Swapping the
 # kernel/DTB/initrd inside the signed BOOT.bin payload will be rejected by
-# the XIL loader. DCENT_OS SD boot must use the BraiinsOS `boot.bin` +
-# `u-boot.img` chain (which load BEFORE the stock signature gate arms).
+# the XIL loader. This route uses the exact held Braiins unsigned SPL +
+# U-Boot tuple. Actual boot depends on the unit's fuse state and selected
+# boot path; these bytes do not bypass BootROM authentication or alter fuses.
 #
 # Inputs:
 #   --payload-tar <tar>      DCENT_OS am2-s19jpro sysupgrade tarball, e.g.
@@ -51,12 +53,12 @@
 #                            directory, including target manifest and hashes.
 #   --artifacts <dir>        Required unless --allow-incomplete. Exact output
 #                            of stage_am2_sd_artifacts.py: artifacts.manifest.json,
-#                            BOOT.bin, uImage, system.bit, and devicetree.dtb.
+#                            BOOT.bin, u-boot.img, uImage, system.bit, and DTB.
 #   --bitstream <file>       Optional explicit bitstream override. Defaults
-#                            to
-#                            (the proven 2026-05-15 path). The file is staged
-#                            into the rootfs (legacy compat) AND onto the boot
-#                            partition for U-Boot fpga load.
+#                            to vendor-inputs/extractions/s19j/fpga_bitstream.bit
+#                            (the padded held GZIP capture). Only exact held
+#                            padded/gzip/raw encodings are admitted. Normalized
+#                            raw and verified FIT go onto FAT; root is unchanged.
 #   --xil-config <toml>      Optional idle-first TOML override, staged on the
 #                            SD data partition. Defaults to the baked-safe
 #                            dcentrald_s19jpro_xil_baked_default.toml.
@@ -102,7 +104,7 @@ Options:
                       Required unless --allow-incomplete.
   --payload-tar <tar> Exact DCENT_OS am2-s19jpro sysupgrade tarball.
   --payload-dir <dir> Exact target-bound sysupgrade-am2-s19j payload directory.
-  --bitstream <file>  FPGA bitstream override (default: knowledge-base
+  --bitstream <file>  FPGA bitstream override (default: vendor-inputs
                       s9-io-am2 .bit). NEVER substitute the stock XIL
                       Anthill bitstream — the dcentrald chain UART register
                       offsets target the BraiinsOS s9-io-am2 IP.
@@ -283,7 +285,10 @@ assert_idle_first_config() {
         echo "ERROR: a regular non-symlink XIL config is required for idle-first media" >&2
         exit 1
     }
-    require_toml_value "$config_file" mining enabled false
+    # A7 idle-first contract: mining is armed (`enabled = true`) while the owner
+    # pool (`[pool] url = ""`, `worker = ""`) is blank, so the unit boots idle
+    # until the operator configures a pool (and starts immediately once configured).
+    require_toml_value "$config_file" mining enabled true
     # The generic override still supports retained handoff configurations.
     # Check an explicitly declared origin without inventing a cold recipe.
     config_boot_origin=$(extract_toml_value "$config_file" mining am2_boot_origin)
@@ -417,7 +422,7 @@ for key, value in expected.items():
 artifacts = document.get("artifacts")
 if not isinstance(artifacts, dict):
     raise SystemExit("ERROR: artifacts.manifest.json has no artifact inventory")
-names = ["BOOT.bin", "uImage", "devicetree.dtb"]
+names = ["BOOT.bin", "u-boot.img", "uImage", "devicetree.dtb"]
 if bitstream is not None:
     expected_bitstream = root / "system.bit"
     if bitstream.resolve() != expected_bitstream.resolve():
@@ -457,6 +462,7 @@ json_bool_int() {
 write_am2_sd_manifest() {
     manifest_file="$IMG_FILE.manifest.json"
     manifest_boot_bin=$(json_bool_file "$BOOT_BIN_SRC")
+    manifest_uboot=$(json_bool_file "$UBOOT_SRC")
     manifest_uimage=$(json_bool_file "$UIMAGE_SRC")
     manifest_dtb=$(json_bool_file "$DTB_SRC")
     manifest_bitstream=$(json_bool_file "$BITSTREAM_SRC")
@@ -471,6 +477,8 @@ write_am2_sd_manifest() {
     manifest_payload_source_sha=$(file_sha256_or_empty "$PAYLOAD_SOURCE_MANIFEST")
     manifest_boot_size=$(total_bytes "$BOOT_BIN_SRC")
     manifest_boot_sha=$(file_sha256_or_empty "$BOOT_BIN_SRC")
+    manifest_uboot_size=$(total_bytes "$UBOOT_SRC")
+    manifest_uboot_sha=$(file_sha256_or_empty "$UBOOT_SRC")
     manifest_uimage_size=$(total_bytes "$UIMAGE_SRC")
     manifest_uimage_sha=$(file_sha256_or_empty "$UIMAGE_SRC")
     manifest_dtb_size=$(total_bytes "$DTB_SRC")
@@ -482,13 +490,20 @@ write_am2_sd_manifest() {
     manifest_config_size=$(total_bytes "$XIL_CONFIG_SRC")
     manifest_config_sha=$(file_sha256_or_empty "$XIL_CONFIG_SRC")
     manifest_idle_first=$(json_bool_int "$IDLE_FIRST_VALIDATED")
+    manifest_fabric_fit=$(json_bool_file "$FABRIC_FIT_SRC")
+    manifest_fabric_receipt=null
+    if [ -n "$FABRIC_RECEIPT_SRC" ]; then
+        manifest_fabric_receipt=$(cat "$FABRIC_RECEIPT_SRC")
+    fi
 
     manifest_complete=false
-    if [ "$manifest_boot_bin" = true ] && \
+    if [ "$ALLOW_INCOMPLETE" -ne 1 ] && [ "$manifest_boot_bin" = true ] && \
+       [ "$manifest_uboot" = true ] && \
        [ "$manifest_uimage" = true ] && \
        [ "$manifest_dtb" = true ] && \
        [ "$manifest_uenv" = true ] && \
        [ "$manifest_bitstream" = true ] && \
+       [ "$manifest_fabric_fit" = true ] && \
        [ "$manifest_rootfs" = true ]; then
         manifest_complete=true
     fi
@@ -510,17 +525,23 @@ write_am2_sd_manifest() {
   "created_utc": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
   "allow_incomplete": $manifest_allow_incomplete,
   "boot_artifacts_complete": $manifest_complete,
+  "boot_artifacts_complete_scope": "required-local-components-and-exact-fabric-only",
+  "runtime_data_path_verified": false,
+  "runtime_root_nand_isolation_verified": false,
   "idle_first": {
     "config_validated": $manifest_idle_first,
     "mining_enabled": false,
     "pool_url_empty": true,
     "pool_worker_empty": true
   },
+  "data_partition": {"runtime_mount_provided": false, "scope": "legacy-inspection-and-staging-only"},
+  "fabric_normalization": $manifest_fabric_receipt,
   "artifact_provenance": {
     "trust_scope": "local-input-integrity-only",
     "boot_artifact_manifest": {"size_bytes": $manifest_stage_size, "sha256": "$manifest_stage_sha"},
     "rootfs_source_manifest": {"size_bytes": $manifest_payload_source_size, "sha256": "$manifest_payload_source_sha"},
     "BOOT.bin": {"size_bytes": $manifest_boot_size, "sha256": "$manifest_boot_sha"},
+    "u-boot.img": {"size_bytes": $manifest_uboot_size, "sha256": "$manifest_uboot_sha"},
     "uImage": {"size_bytes": $manifest_uimage_size, "sha256": "$manifest_uimage_sha"},
     "devicetree.dtb": {"size_bytes": $manifest_dtb_size, "sha256": "$manifest_dtb_sha"},
     "system.bit": {"size_bytes": $manifest_bitstream_size, "sha256": "$manifest_bitstream_sha"},
@@ -529,10 +550,12 @@ write_am2_sd_manifest() {
   },
   "artifacts": {
     "BOOT.bin": $manifest_boot_bin,
+    "u-boot.img": $manifest_uboot,
     "uImage": $manifest_uimage,
     "devicetree.dtb": $manifest_dtb,
     "uEnv.txt": $manifest_uenv,
     "bitstream": $manifest_bitstream,
+    "am2-fabric.itb": $manifest_fabric_fit,
     "rootfs": $manifest_rootfs
   }
 }
@@ -542,7 +565,7 @@ EOF
 }
 
 # Default bitstream: the 2026-05-15 first-accepted-shares milestone path.
-DEFAULT_BITSTREAM="$REPO_ROOT/knowledge-base/extractions/s19j/fpga_bitstream.bit"
+DEFAULT_BITSTREAM="$REPO_ROOT/vendor-inputs/extractions/s19j/fpga_bitstream.bit"
 BITSTREAM_SRC=""
 if [ -n "$BITSTREAM_OVERRIDE" ]; then
     BITSTREAM_SRC="$BITSTREAM_OVERRIDE"
@@ -673,6 +696,8 @@ acb2fcdbcebfcbb71b02f3d0614363ae|6bc79007d45c3b623756523c6ab903ba)
                 ;;
         esac
 
+        # Preliminary shape guard only; complete builds below require the exact
+        # held split SPL plus U-Boot hashes, not a guessed combined BOOT class.
         # SPL/BOOT-header-aware validity guard (pass-2 P2-4): a wrong/truncated
         # --artifacts BOOT.bin otherwise ships a silently-dead card. Accept the
         # proven ~78 KB am1-s9 SPL AND a full ~2.5 MB BOOT.BIN; reject empty /
@@ -691,6 +716,7 @@ fi
 if [ "$ALLOW_INCOMPLETE" -ne 1 ]; then
     missing=""
     [ -n "$BOOT_BIN_SRC" ] || missing="$missing BOOT.bin"
+    [ -n "$UBOOT_SRC" ] || missing="$missing u-boot.img"
     [ -n "$UIMAGE_SRC" ] || missing="$missing uImage"
     [ -n "$DTB_SRC" ] || missing="$missing DTB"
     [ -n "$BITSTREAM_SRC" ] || missing="$missing system.bit"
@@ -716,6 +742,31 @@ if [ "$ALLOW_INCOMPLETE" -ne 1 ]; then
     fi
 fi
 
+# The captured default is a GZIP member padded to an entire NAND partition,
+# not an FPGA-loadable .bit. Normalize only exact admitted source encodings.
+# Keep original input paths in alias guards even after replacing BITSTREAM_SRC.
+BITSTREAM_INPUT_SRC="$BITSTREAM_SRC"
+FABRIC_FIT_SRC=""
+FABRIC_RECEIPT_SRC=""
+FABRIC_UENV_SRC=""
+if [ -n "$BITSTREAM_SRC" ]; then
+    ensure_python
+    FABRIC_WORKSPACE="$(mktemp -d)"
+    CLEANUP_PATHS+=("$FABRIC_WORKSPACE")
+    if [ "$ALLOW_INCOMPLETE" -ne 1 ]; then
+        "$PYTHON" "$SCRIPT_DIR/prepare_am2_s19j_sd_boot.py" \
+            --source "$BITSTREAM_INPUT_SRC" --output-dir "$FABRIC_WORKSPACE" \
+            --boot-bin "$BOOT_BIN_SRC" --u-boot "$UBOOT_SRC"
+    else
+        "$PYTHON" "$SCRIPT_DIR/prepare_am2_s19j_sd_boot.py" \
+            --source "$BITSTREAM_INPUT_SRC" --output-dir "$FABRIC_WORKSPACE"
+    fi
+    BITSTREAM_SRC="$FABRIC_WORKSPACE/system.bit"
+    FABRIC_FIT_SRC="$FABRIC_WORKSPACE/am2-fabric.itb"
+    FABRIC_RECEIPT_SRC="$FABRIC_WORKSPACE/fabric-normalization.json"
+    FABRIC_UENV_SRC="$FABRIC_WORKSPACE/uEnv.txt"
+fi
+
 if [ "$VALIDATE_INPUTS_ONLY" -eq 1 ]; then
     echo "AM2_S19JPRO_SD_INPUTS_READY board_target=am2-s19j media_target=am2-s19jpro-sd idle_first=true"
     sd_common::cleanup || true
@@ -736,10 +787,10 @@ IMG_FILE="$SD_OUTPUT_DIR/dcentos-am2-s19jpro.img"
 # either the image or its manifest.
 sd_common::refuse_unsafe_output_alias "$IMG_FILE" \
     "$ROOTFS_SQUASHFS" "$BOOT_BIN_SRC" "$UBOOT_SRC" "$UIMAGE_SRC" \
-    "$DTB_SRC" "$BITSTREAM_SRC" "$XIL_CONFIG_SRC"
+    "$DTB_SRC" "$BITSTREAM_SRC" "$BITSTREAM_INPUT_SRC" "$XIL_CONFIG_SRC"
 sd_common::refuse_unsafe_output_alias "$IMG_FILE.manifest.json" \
     "$IMG_FILE" "$ROOTFS_SQUASHFS" "$BOOT_BIN_SRC" "$UBOOT_SRC" \
-    "$UIMAGE_SRC" "$DTB_SRC" "$BITSTREAM_SRC" "$XIL_CONFIG_SRC"
+    "$UIMAGE_SRC" "$DTB_SRC" "$BITSTREAM_SRC" "$BITSTREAM_INPUT_SRC" "$XIL_CONFIG_SRC"
 if [ -e "$IMG_FILE.sig" ] || [ -L "$IMG_FILE.sig" ]; then
     echo "ERROR: refusing to rewrite an AM2 image beside stale signature: $IMG_FILE.sig" >&2
     echo "       Remove the signature explicitly before rebuilding." >&2
@@ -759,7 +810,7 @@ P3_SIZE_MB=16
 
 # Boot artifacts must fit inside the fixed 64 MiB FAT p1.
 BOOT_BYTES=0
-for f in "$BOOT_BIN_SRC" "$UBOOT_SRC" "$UIMAGE_SRC" "$DTB_SRC" "$BITSTREAM_SRC"; do
+for f in "$BOOT_BIN_SRC" "$UBOOT_SRC" "$UIMAGE_SRC" "$DTB_SRC" "$BITSTREAM_SRC" "$FABRIC_FIT_SRC"; do
     [ -n "$f" ] && [ -f "$f" ] && BOOT_BYTES=$((BOOT_BYTES + $(total_bytes "$f")))
 done
 if [ "$BOOT_BYTES" -gt $(( (P1_SIZE_MB - 4) * 1024 * 1024 )) ]; then
@@ -824,14 +875,10 @@ sd_common::write_squashfs_root_partition "$IMG_FILE" "$ROOTFS_SQUASHFS" "$P2_OFF
 #       exact name S82dcentrald prefers when p3 is mounted on /data
 #       (S82dcentrald: CONFIG="/data/dcentrald.toml" when present).
 #   /dcentos/…                  — same content under a labelled dir + helpers.
-# Runtime delivery: dcentos-early-init.sh tries `mount -t ubifs
-# ubi0:rootfs_data /data` which FAILS gracefully on SD (no ubi0) and boot
-# continues on the tmpfs /etc overlay fallback — boot does NOT break. To
-# activate the quiet config on an SD boot, mount p3 over /data
-# (`mount -t ext2 /dev/mmcblk0p3 /data`) before S82dcentrald starts — either
-# manually from the rescue shell, or via a future SD-aware early-init
-# fallback (out of scope for this builder; tracked in the 2026-06-10 SD
-# boot defect session docs).
+# The generic root's UBI data path does not admit this SD partition. This
+# builder leaves p3 as inspection/staging data; it does not grant a writable
+# hardware-session path. A functional persistent route must use the dedicated
+# native SD owner with its immutable profile, exact SD identity and data UUID.
 DATA_STAGE="$(mktemp -d)"
 CLEANUP_PATHS+=("$DATA_STAGE")
 mkdir -p "$DATA_STAGE/dcentos"
@@ -862,16 +909,16 @@ Layout:
   /dcentrald.toml              - XIL quiet config (psu_override + PWM cap);
                                  picked up by S82dcentrald automatically IF
                                  this partition is mounted on /data:
-                                   mount -t ext2 /dev/mmcblk0p3 /data
+                                   (not mounted by this legacy root)
   /dcentos/dcentrald_s19jpro_xil.toml - same config, labelled copy
   /dcentos/fpga_bitstream.bit  - BraiinsOS s9-io-am2 bitstream (proven)
   /dcentos/xil_*.sh            - quiet handoff helpers
 Safety:
-  - No NAND writes; SD-card-only boot.
-  - Without the /data mount, boot still completes (early-init's ubifs /data
-    mount fails gracefully; /etc overlay falls back to tmpfs) but dcentrald
-    uses the baked /etc/dcentrald.toml defaults, NOT the XIL quiet config.
-  - bitstream is the proven s9-io-am2 path (2026-05-15 milestone).
+  - The host builder writes regular files only, not device paths.
+  - The generic legacy root does not mount this p3; it is a staging copy.
+  - Writable SD storage requires a separately composed native root and its
+    exact partition/UUID admission. Do not bypass its identity checks.
+  - No hardware, mining or physical-boot qualification is claimed here.
 EOF
 mkfs.ext2 -L "DCENTDATA" -d "$DATA_STAGE" "$DATA_PART_TMP" >/dev/null
 
@@ -881,7 +928,7 @@ export MTOOLS_SKIP_CHECK=1
 # churning every site. Equivalent to sd_common::copy_one_to_fat.
 copy_in() { sd_common::copy_one_to_fat "$@"; }
 
-# Boot partition: FSBL + U-Boot + bitstream + kernel + DTB + uEnv.txt.
+# Boot partition: FSBL + U-Boot + raw bitstream + verified FPGA FIT + kernel + DTB + uEnv.txt.
 # BOOT.bin MUST be first to satisfy the Zynq BootROM SD-boot contract
 # (BootROM scans FAT16 root for BOOT.bin at offset 0).
 copy_in "$BOOT_PART_TMP" "$BOOT_BIN_SRC" "BOOT.bin"
@@ -889,47 +936,15 @@ copy_in "$BOOT_PART_TMP" "$UBOOT_SRC" "u-boot.img"
 copy_in "$BOOT_PART_TMP" "$UIMAGE_SRC" "uImage"
 copy_in "$BOOT_PART_TMP" "$DTB_SRC" "devicetree.dtb"
 copy_in "$BOOT_PART_TMP" "$BITSTREAM_SRC" "system.bit"
+copy_in "$BOOT_PART_TMP" "$FABRIC_FIT_SRC" "am2-fabric.itb"
+copy_in "$BOOT_PART_TMP" "$FABRIC_RECEIPT_SRC" "fabric-normalization.json"
 # Convenience copy of the XIL quiet config on the FAT boot partition so the
 # operator can inspect/edit it from any PC. The runtime-preferred copy lives
 # on p3 (ext2 /data) — see the p3 staging block above.
 copy_in "$BOOT_PART_TMP" "$XIL_CONFIG_SRC" "dcentrald_s19jpro_xil.toml"
 
-if [ -n "$ARTIFACT_DIR" ]; then
-    UENV_TMP="$(mktemp)"
-    CLEANUP_PATHS+=("$UENV_TMP")
-    cat > "$UENV_TMP" <<'EOF'
-# DCENT_OS am2-s19jpro SD-boot uEnv.txt
-# Loaded by BraiinsOS U-Boot from FAT16 partition 1.
-dcent_bootfile=uImage
-dcent_fdtfile=devicetree.dtb
-dcent_bitfile=system.bit
-dcent_rootpart=2
-kloadaddr=0x2080000
-fdtaddr=0x2000000
-bitaddr=0x100000
-# Partition 2 IS the DCENT_OS root filesystem: a RAW squashfs, mounted
-# read-only by the kernel (the proven .25/.109 NAND runtime model). No
-# initramfs (`bootm kernel - fdt`); /sbin/init comes from the squashfs and
-# dcentos-early-init.sh sets up the writable tmpfs/data areas.
-# Plain bootargs= so BraiinsOS sdboot's `test -n ${bootargs}` is satisfied and
-# the default root=/dev/ram0 is overridden even before sd_uenvcmd runs. The
-# sd_uenvcmd path re-runs bootargs_dcent (identical value) right before bootm.
-bootargs=console=ttyPS0,115200 earlyprintk root=/dev/mmcblk0p2 rootfstype=squashfs ro rootwait dcent.platform=zynq-bm3-am2 dcent.sd_lab=1
-bootargs_dcent=setenv bootargs console=ttyPS0,115200 earlyprintk root=/dev/mmcblk0p2 rootfstype=squashfs ro rootwait dcent.platform=zynq-bm3-am2 dcent.sd_lab=1
-loadbit_dcent=load mmc 0:1 ${bitaddr} ${dcent_bitfile}
-fpgaload_dcent=fpga loadb 0 ${bitaddr} ${filesize}
-loaduimage_dcent=load mmc 0:1 ${kloadaddr} ${dcent_bootfile}
-loadfdt_dcent=load mmc 0:1 ${fdtaddr} ${dcent_fdtfile}
-# CRITICAL: the hook MUST be sd_uenvcmd, NOT uenvcmd. The BraiinsOS am2 U-Boot
-# `sdboot` command runs `uenv_load` (load+import this file) then
-# `if test -n ${sd_uenvcmd}; then run sd_uenvcmd; fi` — it NEVER runs a key
-# named `uenvcmd` (decoded from the donor u-boot.img default env AND the live
-# .139 saved env). A key named `uenvcmd` is imported but never executed → the
-# card drops to the U-Boot prompt / does nothing. See team-A-uboot-chain.md +
-# team-E-dtb-data-adversarial.md (2026-06-10 SD boot defect session).
-sd_uenvcmd=echo DCENT_OS am2-s19jpro SD boot; if run loadbit_dcent; then run fpgaload_dcent; fi; if run loaduimage_dcent loadfdt_dcent bootargs_dcent; then bootm ${kloadaddr} - ${fdtaddr}; else echo DCENT_OS SD load failed; fi
-EOF
-    copy_in "$BOOT_PART_TMP" "$UENV_TMP" "uEnv.txt"
+if [ -n "$ARTIFACT_DIR" ] && [ -n "$FABRIC_UENV_SRC" ]; then
+    copy_in "$BOOT_PART_TMP" "$FABRIC_UENV_SRC" "uEnv.txt"
     UENV_STAGED=1
 fi
 
@@ -939,14 +954,16 @@ CLEANUP_PATHS+=("$README_TMP")
 cat > "$README_TMP" <<EOF
 DCENT_OS am2-s19jpro SD-card boot image
 Created: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
-Layout:  p1 (this FAT): BOOT.bin + uImage + devicetree.dtb + system.bit
+Layout:  p1 (this FAT): BOOT.bin + uImage + devicetree.dtb + system.bit + am2-fabric.itb
          + uEnv.txt + dcentrald_s19jpro_xil.toml (inspection copy)
          p2: RAW DCENT_OS root squashfs (kernel mounts it read-only:
          root=/dev/mmcblk0p2 rootfstype=squashfs ro rootwait)
-         p3: ext2 /data (XIL quiet config + handoff helpers)
-Safety:  no NAND writes; SD-card-only boot. Reboot without SD returns to
-         the unit's previous firmware (BraiinsOS / stock XIL / etc.).
-Bitstream: BraiinsOS s9-io-am2 (proven 2026-05-15 first-accepted-shares).
+         p3: ext2 config/helper staging; this legacy root does not mount p3.
+         Writable SD data admission requires the separate native storage owner.
+Safety:  this host builder writes regular files only. Runtime NAND isolation,
+         persistent SD data and physical boot are not qualified by this image.
+         Recovery: power off, remove SD and restore original NAND boot selection.
+Bitstream: exact native AM2 raw payload, verified by FIT hash before programming.
            NEVER substitute the stock XIL Anthill bitstream.
 EOF
 copy_in "$BOOT_PART_TMP" "$README_TMP" "README.txt"

@@ -61,6 +61,7 @@ pub(super) fn oracle_work(index: usize) -> MiningWork {
             session: 0,
             job: index as u64,
         },
+        pool_target_difficulty: 1.0,
         midstates: vec![dcentrald_stratum::work::compute_midstate_from_prefix(
             &bytes[..64].try_into().unwrap(),
         )],
@@ -293,6 +294,7 @@ impl Ledger {
         }
         Some(ValidShare {
             work_generation: work.work_generation,
+            pool_target_difficulty: work.pool_target_difficulty,
             worker_name: worker.into(),
             job_id: work.job_id.clone(),
             extranonce2: work.extranonce2.clone(),

@@ -1,0 +1,294 @@
+[
+  {
+    "selector": "BHB56801",
+    "target": "am3-bb-s19xp",
+    "raw_sha256": "ad2cc6b47b466fa4a2d5419b806aee03fb6cda2c9f9fefbbed9cfb63370f6709",
+    "gzip_sha256": "c1298f48b3a88fe42ff9fe31029d9054dacc5b08a0ee0bc21935eb96576fa36f",
+    "marker": {
+      "profile": "am3-bb-s19xp",
+      "hashboard": "BHB56801",
+      "asic": "BM1366",
+      "expected_chains": 3,
+      "expected_asics_per_chain": 110,
+      "detected_chains": 0,
+      "hashrate_hs": 0,
+      "state": "volatile_idle"
+    },
+    "source_receipt_sha256": "feaffb45f679eac6df6da3c1eac74ac064b4de4c4862b1be4901c009dd14b424",
+    "profile_evidence": {
+      "hashboard": "BHB56801",
+      "observation": {
+        "bytes": 9976,
+        "sha256": "0af3024fb12e4d2b2f5489116c9c3964628771a8d4c8b2917590e335f816c17e"
+      },
+      "scope": "compiled model descriptor and corroborating compatible-carrier publications",
+      "topology": {
+        "address_interval": 2,
+        "asic": "BM1366",
+        "asics_per_chain": 110,
+        "chains": 3,
+        "psu": "APW12"
+      }
+    },
+    "source": "ePIC 1.28.4 shared model declaration in AM335x distribution; its table also declares ZYNQ7007",
+    "nand_labels": {
+      "epic": 13,
+      "braiins": 11,
+      "oem": null
+    },
+    "controller": "AM335x BBCtrl model",
+    "deployed_protocol": "unknown",
+    "missing": [
+      "OEM BBCtrl boot roles and geometry",
+      "board-specific UART and cooling topology",
+      "PSU identity and confirmed cutoff",
+      "job and nonce vector"
+    ]
+  },
+  {
+    "selector": "BHB56802",
+    "target": "am3-bb-s19xp",
+    "raw_sha256": "cce9209ac169e86f73321f52d5036c3bde6077bef4a866bda7d16e5e1731f9b4",
+    "gzip_sha256": "8d45f4329d0e7c25fe69e591a0134c6e396d1c19f600e06958532d0556eddf7c",
+    "marker": {
+      "profile": "am3-bb-s19xp",
+      "hashboard": "BHB56802",
+      "asic": "BM1366",
+      "expected_chains": 3,
+      "expected_asics_per_chain": 110,
+      "detected_chains": 0,
+      "hashrate_hs": 0,
+      "state": "volatile_idle"
+    },
+    "source_receipt_sha256": "f7b45f43ff570541f6e00b5d75036fb87febbb1e0c6a8d08820e918518b31ac8",
+    "profile_evidence": {
+      "hashboard": "BHB56802",
+      "observation": {
+        "bytes": 9976,
+        "sha256": "0af3024fb12e4d2b2f5489116c9c3964628771a8d4c8b2917590e335f816c17e"
+      },
+      "scope": "compiled model descriptor and corroborating compatible-carrier publications",
+      "topology": {
+        "address_interval": 2,
+        "asic": "BM1366",
+        "asics_per_chain": 110,
+        "chains": 3,
+        "psu": "APW12"
+      }
+    },
+    "source": "ePIC 1.28.4 shared model declaration in AM335x distribution; its table also declares ZYNQ7007",
+    "nand_labels": {
+      "epic": 13,
+      "braiins": 11,
+      "oem": null
+    },
+    "controller": "AM335x BBCtrl model",
+    "deployed_protocol": "unknown",
+    "missing": [
+      "OEM BBCtrl boot roles and geometry",
+      "board-specific UART and cooling topology",
+      "PSU identity and confirmed cutoff",
+      "job and nonce vector"
+    ]
+  },
+  {
+    "selector": "BHB56902",
+    "target": "am3-bb-s19kpro",
+    "raw_sha256": "4d8ab9f870b69fb7c8fbeaa590a988f55e33e479a055e94f7c57471251c3662f",
+    "gzip_sha256": "527fcde36f5fd0978b810ac1883a32f897321a0b02268151df0f50b6a7922055",
+    "marker": {
+      "profile": "am3-bb-s19kpro",
+      "hashboard": "BHB56902",
+      "asic": "BM1366",
+      "expected_chains": 3,
+      "expected_asics_per_chain": 77,
+      "detected_chains": 0,
+      "hashrate_hs": 0,
+      "state": "volatile_idle"
+    },
+    "source_receipt_sha256": "682e76bd80250692f671f16de7680d75edcf8e455c9b11a6a6a51df2df86c485",
+    "profile_evidence": {
+      "hashboard": "BHB56902",
+      "observation": {
+        "bytes": 9976,
+        "sha256": "0af3024fb12e4d2b2f5489116c9c3964628771a8d4c8b2917590e335f816c17e"
+      },
+      "scope": "compiled model descriptor and corroborating compatible-carrier publications",
+      "topology": {
+        "address_interval": 2,
+        "asic": "BM1366",
+        "asics_per_chain": 77,
+        "chains": 3,
+        "psu": "APW12"
+      }
+    },
+    "source": "ePIC 1.28.4 shared model declaration in AM335x distribution; its table also declares ZYNQ7007",
+    "nand_labels": {
+      "epic": 13,
+      "braiins": 11,
+      "oem": null
+    },
+    "controller": "AM335x BBCtrl model",
+    "deployed_protocol": "requires corroborating G marking",
+    "missing": [
+      "OEM BBCtrl boot roles and geometry",
+      "board-specific UART and cooling topology",
+      "PSU identity and confirmed cutoff",
+      "job and nonce vector"
+    ]
+  },
+  {
+    "selector": "BHB56903",
+    "target": "am3-bb-s19kpro",
+    "raw_sha256": "afac11ed404d93b41406786fdcc33b740321618e82c58e0f451b3ee2da4aef42",
+    "gzip_sha256": "a92b8eb9f66386e35cac26a1edbec604b3a0c9067dc19793f8d1aef23a56c81b",
+    "marker": {
+      "profile": "am3-bb-s19kpro",
+      "hashboard": "BHB56903",
+      "asic": "BM1366",
+      "expected_chains": 3,
+      "expected_asics_per_chain": 77,
+      "detected_chains": 0,
+      "hashrate_hs": 0,
+      "state": "volatile_idle"
+    },
+    "source_receipt_sha256": "d0a48dbf6bc4ef5bce4eed3fa4ae00da43d10e7afc7fa028c60b62240fd93fff",
+    "profile_evidence": {
+      "hashboard": "BHB56903",
+      "observation": {
+        "bytes": 9976,
+        "sha256": "0af3024fb12e4d2b2f5489116c9c3964628771a8d4c8b2917590e335f816c17e"
+      },
+      "scope": "compiled model descriptor and corroborating compatible-carrier publications",
+      "sources": {
+        "epic_beagleboard_archive_sha256": "b78f00a408d7b0bf81d2a830bb2a7c6fdaed3c0acbfbd669753dbc03f7dda9ef",
+        "epic_shared_model_table_sha256": "0c8f8e22eb1c5975aa7e700bbc05cc535ea6048aecd17d729461ed73159c6ae0",
+        "luxos_miner_sha256": "386b88490154b1007ca15d0f529749664ec641743d7f132127ec078c196df1df"
+      },
+      "topology": {
+        "address_interval": 2,
+        "asic": "BM1366",
+        "asics_per_chain": 77,
+        "chains": 3,
+        "psu": "APW12"
+      }
+    },
+    "source": "ePIC 1.28.4 shared model declaration in AM335x distribution; its table also declares ZYNQ7007",
+    "nand_labels": {
+      "epic": 13,
+      "braiins": 11,
+      "oem": null
+    },
+    "controller": "AM335x BBCtrl model",
+    "deployed_protocol": "requires corroborating G marking",
+    "missing": [
+      "OEM BBCtrl boot roles and geometry",
+      "board-specific UART and cooling topology",
+      "PSU identity and confirmed cutoff",
+      "job and nonce vector"
+    ]
+  },
+  {
+    "selector": "BHB56907",
+    "target": "am3-bb-s19kpro",
+    "raw_sha256": "9e80f540028b25bb0e34479f22a5d3d7cdebccbdc61c81adae961e472ca0c6e9",
+    "gzip_sha256": "955b35886927810bf41d05c7c97bcdb776afe4b948e968e1332f6aaa685b7bdd",
+    "marker": {
+      "profile": "am3-bb-s19kpro",
+      "hashboard": "BHB56907",
+      "asic": "BM1366",
+      "expected_chains": 3,
+      "expected_asics_per_chain": 77,
+      "detected_chains": 0,
+      "hashrate_hs": 0,
+      "state": "volatile_idle"
+    },
+    "source_receipt_sha256": "7881ca2e9547dd51b571ae954b12df820b117d5dfbd874a165afdaa6b2a0c3fa",
+    "profile_evidence": {
+      "hashboard": "BHB56907",
+      "observation": {
+        "bytes": 9976,
+        "sha256": "0af3024fb12e4d2b2f5489116c9c3964628771a8d4c8b2917590e335f816c17e"
+      },
+      "scope": "compiled model descriptor and corroborating compatible-carrier publications",
+      "sources": {
+        "epic_beagleboard_archive_sha256": "b78f00a408d7b0bf81d2a830bb2a7c6fdaed3c0acbfbd669753dbc03f7dda9ef",
+        "epic_shared_model_table_sha256": "0c8f8e22eb1c5975aa7e700bbc05cc535ea6048aecd17d729461ed73159c6ae0",
+        "luxos_miner_sha256": "386b88490154b1007ca15d0f529749664ec641743d7f132127ec078c196df1df"
+      },
+      "topology": {
+        "address_interval": 2,
+        "asic": "BM1366",
+        "asics_per_chain": 77,
+        "chains": 3,
+        "psu": "APW12"
+      }
+    },
+    "source": "ePIC 1.28.4 shared model declaration in AM335x distribution; its table also declares ZYNQ7007",
+    "nand_labels": {
+      "epic": 13,
+      "braiins": 11,
+      "oem": null
+    },
+    "controller": "AM335x BBCtrl model",
+    "deployed_protocol": "requires corroborating G marking",
+    "missing": [
+      "OEM BBCtrl boot roles and geometry",
+      "board-specific UART and cooling topology",
+      "PSU identity and confirmed cutoff",
+      "job and nonce vector"
+    ]
+  },
+  {
+    "selector": "BHB56902-",
+    "target": "am3-bb-s19kpro",
+    "raw_sha256": "abab58d374c1246e13b8faf444dfe0029a26e2296b43c0bb353ae05126472a98",
+    "gzip_sha256": "fcfa6545228fd0af884786ebce6116dfa67a8bc847cdf95da24d9ba511696de6",
+    "marker": {
+      "profile": "am3-bb-s19kpro",
+      "hashboard": "BHB56902-",
+      "asic": "BM1366",
+      "expected_chains": 3,
+      "expected_asics_per_chain": 77,
+      "detected_chains": 0,
+      "hashrate_hs": 0,
+      "state": "volatile_idle"
+    },
+    "source_receipt_sha256": "c337f6ac14cde0fea2e838f1d7abe37119b760b9e55564e7c5b0a7b4b9f47d08",
+    "profile_evidence": {
+      "hashboard": "BHB56902-",
+      "observation": {
+        "bytes": 12382,
+        "sha256": "e05b7d8e70220d93702c0945e226f3b008ae394b2616321e3e3a50f24389bfff"
+      },
+      "scope": "Braiins publishes exact S19k Pro NoPIC BeagleBone selectors. Held Braiins and VNish profiles share model settings. The plain reference topology witnesses the idle model only.",
+      "sources": {
+        "braiins_selector_elf_sha256": "554514df963dacb04bdd895bab7d9918efe0763d6f027e57feab06651012b075",
+        "selector_group_receipt_sha256": "5f8dcf43bca453e0d69e0f3a109ccfd71dd59dc4985e5ade1de4fe6db2ec969f",
+        "vnish_descriptor_sha256": "4e065ebd7605fbeb88a3aa04f6124ed9230eed40d48409de33685854f8b7a1f4"
+      },
+      "topology": {
+        "address_interval": 2,
+        "asic": "BM1366",
+        "asics_per_chain": 77,
+        "chains": 3,
+        "psu": "APW12"
+      },
+      "topology_reference_hashboard": "BHB56902"
+    },
+    "source": "ePIC 1.28.4 shared model declaration in AM335x distribution; its table also declares ZYNQ7007",
+    "nand_labels": {
+      "epic": 13,
+      "braiins": 11,
+      "oem": null
+    },
+    "controller": "AM335x BBCtrl model",
+    "deployed_protocol": "unknown",
+    "missing": [
+      "OEM BBCtrl boot roles and geometry",
+      "board-specific UART and cooling topology",
+      "PSU identity and confirmed cutoff",
+      "job and nonce vector"
+    ]
+  }
+]

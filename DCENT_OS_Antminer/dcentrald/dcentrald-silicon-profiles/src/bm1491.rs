@@ -3,7 +3,7 @@
 //! `[GAP]` markers throughout: every numeric field below is `Reconstructed`
 //! placeholder pending live-unit acquisition. BM1491 is the **most
 //! universal** of the wave-6-surfaced new chip names â€” it appears in
-//! **64/64** unique decoded VNish cgminer ELFs (vs BM1360's 36/64).
+//! **64/64** unique decoded VNish cgminer ELFs (BM1360 appears in 36/64).
 //! Universality across binaries from ALL platforms (S19/S19j/S19jPro/
 //! S19kPro/S19xp/S21/S21Pro/S21Plus/S21XP/T19/T21/L7/L9) suggests
 //! BM1491 is a reserved chip-name slot in the VNish chip-name enum

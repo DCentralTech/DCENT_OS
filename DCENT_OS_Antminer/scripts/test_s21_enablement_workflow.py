@@ -204,10 +204,10 @@ class S21WorkflowTests(unittest.TestCase):
         self.assertFalse(report["complete"])
         self.assertEqual(set(report["frontier"]), EXPECTED_FRONTIER)
 
-    def test_agent_wave_has_bounded_owner_review_and_separate_operator_gates(self) -> None:
+    def test_lane_wave_has_bounded_owner_review_and_separate_operator_gates(self) -> None:
         report = self.evaluate_in_temp()
-        wave = workflow.emit_agent_tasks(self.manifest, report)
-        self.assertEqual(wave["max_parallel_agents"], 3)
+        wave = workflow.emit_lane_tasks(self.manifest, report)
+        self.assertEqual(wave["max_parallel_lanes"], 3)
         self.assertEqual(wave["campaign_id"], self.manifest["campaign_id"])
         owner_tasks = {task["task_id"] for task in wave["tasks"]}
         self.assertIn("variant-matrix-closure-owner", owner_tasks)

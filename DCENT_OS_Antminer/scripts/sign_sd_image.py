@@ -40,6 +40,55 @@ MANIFEST_POLICIES = {
         "dcentos.am2_s19jpro_sd_image_manifest.v2",
         "am2-s19jpro-sd",
     ): COMMON_ZYNQ_ARTIFACTS,
+    # AM2 X17/X19 native SD class (wave-13 sd-zynq lane, 2026-10-15):
+    # build_sd_image.sh's am2 route (DCENTOS_AM2_BOARD_TARGET) emits the
+    # three-partition XIL2/XIL3-geometry image; the manifest carries the
+    # COMMON_ZYNQ_ARTIFACTS booleans plus the am2 extras (am2-fabric.itb,
+    # u-boot.img, system_bm.bit.gz, miner.btm, miner.btm.sig) and the exact
+    # input pins under "pins".
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-s17p-sd",
+    ): COMMON_ZYNQ_ARTIFACTS,
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-s19-sd",
+    ): COMMON_ZYNQ_ARTIFACTS,
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-t19-sd",
+    ): COMMON_ZYNQ_ARTIFACTS,
+    # AM2 install modes beyond standalone (wave-14 sd-piggyback-swap lane,
+    # 2026-10-15): --sd-swap is the atlas sd-swap channel product (the full
+    # ten-file card — same required artifacts as the default target), and
+    # --piggyback is the S9-piggyback stock-NAND-coexistence pattern on am2
+    # (nine files, NO boot.bin — the stock NAND u-boot chain-loads the card
+    # via the pinned uenvcmd; zero NAND writes). The piggyback policy drops
+    # exactly BOOT.bin, the same law as the am1-s9-sd-piggyback row below.
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-s17p-sd-swap",
+    ): COMMON_ZYNQ_ARTIFACTS,
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-s19-sd-swap",
+    ): COMMON_ZYNQ_ARTIFACTS,
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-t19-sd-swap",
+    ): COMMON_ZYNQ_ARTIFACTS,
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-s17p-sd-piggyback",
+    ): frozenset(COMMON_ZYNQ_ARTIFACTS - {"BOOT.bin"}),
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-s19-sd-piggyback",
+    ): frozenset(COMMON_ZYNQ_ARTIFACTS - {"BOOT.bin"}),
+    (
+        "dcentos.am2_sd_image_manifest.v1",
+        "am2-t19-sd-piggyback",
+    ): frozenset(COMMON_ZYNQ_ARTIFACTS - {"BOOT.bin"}),
     (
         "dcentos.am1_s9_sd_image_manifest.v1",
         "am1-s9-sd-standalone",

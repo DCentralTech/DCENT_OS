@@ -220,15 +220,16 @@ impl Tmp451 {
         &self.cal
     }
 
-    /// Trigger a one-shot conversion and wait for BUSY to clear.
-    fn one_shot(&self, i2c: &mut I2cBus) -> Result<(), Tmp451Error> {
+    /// Trigger a one-shot conversion, wait for `STATUS_BUSY` to clear, and
+    /// return the final `STATUS` byte so callers can inspect `STATUS_REMOTE_OPEN`.
+    fn one_shot(&self, i2c: &mut I2cBus) -> Result<u8, Tmp451Error> {
         i2c.write_reg_u8(self.addr, reg::ONE_SHOT, ONE_SHOT_TRIGGER)?;
 
         let mut waited = 0u32;
         loop {
             let status = i2c.read_reg_u8(self.addr, reg::STATUS)?;
             if !conv::conversion_busy(status) {
-                return Ok(());
+                return Ok(status);
             }
             if waited >= self.settling.one_shot_timeout_ms {
                 warn!(
@@ -247,7 +248,7 @@ impl Tmp451 {
     /// This is board temperature near the sensor, NOT an ASIC junction
     /// temperature — never substitute it for a per-chip reading.
     pub fn read_local(&self, i2c: &mut I2cBus) -> Result<Option<f32>, Tmp451Error> {
-        self.one_shot(i2c)?;
+        let _status = self.one_shot(i2c)?;
         // MSB first: reading the integer register latches the fraction.
         let msb = i2c.read_reg_u8(self.addr, reg::LOCAL_MSB)?;
         let lsb = i2c.read_reg_u8(self.addr, reg::LOCAL_LSB)?;
@@ -260,13 +261,21 @@ impl Tmp451 {
     /// mux. Call [`MuxSelect::select`] first — see [`read_muxed_channel`] for
     /// the sequenced version.
     ///
-    /// Returns `Ok(None)` when the diode reads as an open circuit.
+    /// Returns `Ok(None)` when `STATUS_REMOTE_OPEN` is set or when the diode
+    /// reads as an open circuit.
     pub fn read_remote(
         &self,
         i2c: &mut I2cBus,
         channel: u8,
     ) -> Result<Option<Reading>, Tmp451Error> {
-        self.one_shot(i2c)?;
+        let status = self.one_shot(i2c)?;
+        if conv::remote_diode_open(status) {
+            warn!(
+                "TMP451 0x{:02X} ch{channel}: REMOTE_OPEN fault set (status=0x{status:02X})",
+                self.addr
+            );
+            return Ok(None);
+        }
         let msb = i2c.read_reg_u8(self.addr, reg::REMOTE_MSB)?;
         let lsb = i2c.read_reg_u8(self.addr, reg::REMOTE_LSB)?;
         Ok(Reading::decode(self.range, &self.cal, channel, msb, lsb)?)

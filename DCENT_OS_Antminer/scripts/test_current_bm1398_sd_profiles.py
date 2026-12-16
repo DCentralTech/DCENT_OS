@@ -88,7 +88,7 @@ class ConfigRoot:
 def reader_config_boundary(target, raw):
     return current_native_release._root_policy(
         ConfigRoot(target, raw), target, "test",
-        {"board_family": "am2", "platform": "zynq-bm3-am2"}, required_startup=())
+        {"board_family": "am2", "platform": "zynq-bm3-am2"}, required_startup=(), a7=True)
 
 
 class CurrentBm1398Tests(unittest.TestCase):
@@ -102,7 +102,7 @@ class CurrentBm1398Tests(unittest.TestCase):
                     (model, chips, mhz, native_mv))
                 self.assertEqual(decoded["psu"]["voltage_mv"], generic_mv)
                 current_release.validate_bm1398_config(target, raw)
-                current_am2_sd_layout.validate_bm1398_config(target, decoded)
+                current_am2_sd_layout.validate_bm1398_config(target, decoded, mining_enabled=True)
                 with self.assertRaises(RemainingRootChecks):
                     reader_config_boundary(target, raw)
                 plan = current_release.source_assets(SOURCE_ROOT, target)
@@ -149,12 +149,12 @@ class CurrentBm1398Tests(unittest.TestCase):
             malformed = copy.deepcopy(assets.tomllib.loads(config_source(model)))
             malformed["thermal"]["supervisor"] = True
             with self.assertRaises(ValueError):
-                current_am2_sd_layout.validate_bm1398_config(target, malformed)
+                current_am2_sd_layout.validate_bm1398_config(target, malformed, mining_enabled=True)
         for alias in ("am2-s19+", "s19pro", "am2-s19j", "am2-s19i"):
             with self.assertRaises(ValueError):
                 current_release.validate_bm1398_config(alias, b"")
             with self.assertRaises(ValueError):
-                current_am2_sd_layout.validate_bm1398_config(alias, {})
+                current_am2_sd_layout.validate_bm1398_config(alias, {}, mining_enabled=True)
 
     def test_current_composer_and_assembler_recheck_config_before_output(self):
         original = assets.normalized_asset
@@ -211,7 +211,7 @@ class CurrentBm1398Tests(unittest.TestCase):
                 config = assets.tomllib.loads(plan["etc/dcentrald.toml"].content.decode())
                 self.assertEqual(config["mining"]["model"], current_release.profile(target)["model"])
                 self.assertEqual(config["mining"]["serial_chip_type"], "BM1398")
-                self.assertFalse(config["mining"]["enabled"])
+                self.assertIs(config["mining"]["enabled"], True)
                 self.assertEqual(config["pool"]["url"], "")
                 self.assertIn("etc/init.d/S12fpga_identity", plan)
                 self.assertEqual(source_closure.TARGET_BUILD_INPUTS[target], (source_closure.AM2_S17_DONOR_RELATIVE_PATH,))
@@ -222,7 +222,7 @@ class CurrentBm1398Tests(unittest.TestCase):
         target = "am2-s19a"
         name = assets.CONFIGS + "dcentrald_s19a_am2_baked_default.toml"
         source = (SOURCE_ROOT / name).read_text(encoding="utf-8")
-        for before, after in [('model = "s19a"', 'model = "s19"'), ('serial_chip_count = 72', 'serial_chip_count = 76'), ('[mining]\nenabled = false', '[mining]\nenabled = true')]:
+        for before, after in [('model = "s19a"', 'model = "s19"'), ('serial_chip_count = 72', 'serial_chip_count = 76'), ('[mining]\nenabled = true', '[mining]\nenabled = false')]:
             self.assertEqual(source.count(before), 1)
             with self.subTest(mutation=before), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)

@@ -1,3 +1,4 @@
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import type { OperatingMode } from '../../api/types';
@@ -7,19 +8,22 @@ import { getSubPage } from '../../utils/router';
 import { startIdleMining } from '../../utils/startIdleMining';
 import { ActionButton } from '../common/ActionButton';
 import { NextStepsPanel } from '../common/NextStepsPanel';
+import { heatingAvailability } from '../../utils/platformCapabilities';
 import { OverlayDialog } from '../common/OverlayDialog';
 import { AppearanceTab } from './settings/AppearanceTab';
 import { BackupTab } from './settings/BackupTab';
 import { GeneralTab } from './settings/GeneralTab';
 import { NetworkTab } from './settings/NetworkTab';
 import { SecurityTab } from './settings/SecurityTab';
+import { TelemetryConsentTab } from './settings/TelemetryConsentTab';
 import { ReportProblem } from '../common/ReportProblem';
 
-type SystemTab = 'general' | 'security' | 'network' | 'backup' | 'appearance';
+type SystemTab = 'general' | 'security' | 'telemetry' | 'network' | 'backup' | 'appearance';
 
 const SYSTEM_TABS: Array<[SystemTab, string]> = [
   ['general', 'General'],
   ['security', 'Security'],
+  ['telemetry', 'Telemetry'],
   ['network', 'Network'],
   ['backup', 'Backup & restore'],
   ['appearance', 'Appearance'],
@@ -65,7 +69,7 @@ export function SettingsPage() {
   useEffect(() => {
     let mounted = true;
     void api.getConfig().then(config => {
-      if (mounted) setCanStartMining(config.initial_idle_activation_available === true);
+      if (mounted) setCanStartMining(config.initial_idle_activation_available === true && config.saved_mining_enabled !== true);
     }).catch(() => { /* The status page retains connection diagnostics. */ });
     return () => { mounted = false; };
   }, []);
@@ -110,8 +114,8 @@ export function SettingsPage() {
     if (!pendingMode) return;
     const success = await switchMode(pendingMode);
     if (success) {
-      addAlert('info', `Switched dashboard to ${pendingMode} mode.`);
-    } else {
+      addAlert('info', `${MODE_DESCRIPTIONS[pendingMode].title} dashboard selected. Saved operating mode changes apply after a daemon restart.`);
+    } else if (pendingMode !== 'heater' || heatingAvailability(useMinerStore.getState()) === 'available') {
       addAlert('warning', 'Failed to switch mode');
     }
     setPendingMode(null);
@@ -150,6 +154,8 @@ export function SettingsPage() {
     switch (systemTab) {
       case 'security':
         return <SecurityTab />;
+      case 'telemetry':
+        return <TelemetryConsentTab />;
       case 'network':
         return <NetworkTab />;
       case 'backup':
@@ -213,7 +219,7 @@ export function SettingsPage() {
           <div ref={modeDialogRef} onKeyDown={handleModeDialogKeyDown} style={{ padding: 24 }}>
             <div style={{ fontWeight: 700, marginBottom: 12 }}>Switch Mode?</div>
             <div style={{ color: 'var(--text-secondary)', marginBottom: 20, fontSize: '0.9rem' }}>
-              Switch the dashboard to <strong>{pendingMode}</strong> mode now?
+              Switch the dashboard to <strong>{MODE_DESCRIPTIONS[pendingMode].title}</strong> mode now?
               Your current page memory is preserved, and you can switch back anytime.
             </div>
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>

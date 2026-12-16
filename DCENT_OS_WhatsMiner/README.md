@@ -5,8 +5,8 @@ first-class target on the DCENT_OS roadmap. There is no production WhatsMiner fi
 
 ## Why it's here
 
-DCENT_OS is built as one firmware family for the whole fleet. The Antminer (`../antminer/`) and ESP32
-Bitaxe-class (`../esp/`) platforms are supported and mining-proven; WhatsMiner and Avalon are the next two
+DCENT_OS is built as one firmware family for the whole fleet. The Antminer (`../DCENT_OS_Antminer/`) and ESP32
+Bitaxe-class (`../DCENT_OS_ESP/`) platforms are supported and mining-proven; WhatsMiner and Avalon are the next two
 families we are bringing up, and we commit to that structure publicly rather than hiding it.
 
 ## Planned scope
@@ -26,5 +26,6 @@ families we are bringing up, and we commit to that structure publicly rather tha
 ## Get involved
 
 WhatsMiner hardware, control-board captures, and contributors are welcome — see the repo root
-[`CONTRIBUTING.md`](../../CONTRIBUTING.md). Built by the Mining Hackers at
+[`CONTRIBUTING.md`](../CONTRIBUTING.md). If this work is useful to you, you can support it at
+[d-central.tech/fund](https://d-central.tech/fund/). Built by the Mining Hackers at
 [D-Central Technologies](https://d-central.tech/).

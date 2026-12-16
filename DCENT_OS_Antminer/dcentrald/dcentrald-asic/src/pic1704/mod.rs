@@ -83,13 +83,14 @@ pub mod programmer;
 #[cfg(feature = "recovery-tool")]
 pub mod programmer_v2;
 
-/// PIC1704 stock bmminer reflash protocol (W15.B, GHIDRA-EXTRACTED).
-/// Decoded byte-exact from `_bitmain_pic_seek_1704.c`,
-/// `_bitmain_pic_erase_1704.c`, `_bitmain_pic_write_1704.c`,
-/// `_update_pic_app_program_1704.c`. Wire format:
-/// `0x55` magic + additive-sum checksum + 2-phase write + 300 ms wait.
-/// Distinct from W14.C V2 which uses REG_CMD 0x10-0x15 + CRC-ITU-T V.41
-/// + single-phase write. Research/test-only behind `recovery-tool`; no
+/// PIC1704 stock bmminer reflash protocol (W15.B, envelope corrected
+/// 2026-10-11 by lane E7 multi-artifact RE). Framed wire format:
+/// `55 AA | LEN | CMD | payload | CK16-BE` (LEN counts itself through the
+/// checksum; CK = 16-bit BE additive sum of LEN+CMD+payload), ACKs are
+/// `[cmd_echo, 0x01]`, single-shot ERASE, 2-phase write, 300 ms wait,
+/// app region 0x600..=0xF7F (2432 words / 304 16-byte blocks). Distinct
+/// from W14.C V2 which uses REG_CMD 0x10-0x15 + CRC-ITU-T V.41 +
+/// single-phase write. Research/test-only behind `recovery-tool`; no
 /// shipped package enables the feature. Coexists with `programmer_v2`;
 /// routing research lives in [`reflash`].
 #[cfg(feature = "recovery-tool")]

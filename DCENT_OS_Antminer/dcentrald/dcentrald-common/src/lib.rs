@@ -35,14 +35,24 @@ pub mod am2_topology;
 pub mod artifact_producer;
 /// Transport-neutral ASIC protocol pure admission + init program seed (ADR-0010 / P1-3).
 pub mod asic_protocol;
+/// Adaptive share-difficulty (ticket-mask) policy core — pure, clock-injected (M-01).
+pub mod adaptive_ticket;
 pub mod at3_rail;
 pub mod atomic_file;
 pub mod release_channel;
+pub mod mining_activation_policy;
+/// 7-MTD Amlogic NAND (`mtd6` `ubi0:nvdada_log` A/B UBIFS slots + `/dev/nand_env` rollback).
+pub mod aml_7mtd_install;
 pub mod amlogic_gpio437;
 pub mod lab_env;
 pub mod runtime_hardware_recipe;
 pub mod runtime_policy;
 pub use release_channel::ReleaseChannel;
+/// Producer-side `nonce[3:0] = chain` law (E15 §9.6) for the BM1362-generation
+/// serial families: per-chain nonce-space allocation, the chain-tag decode the
+/// stock production consumers run, and the accounting cross-check ledger.
+/// Pure and no-I/O (producer-chain lane, 2026-10-13).
+pub mod chain_nonce_space;
 /// Per-platform parameters for the BM1366 direct-serial runtime (Gauntlet B8):
 /// dispatch-admitted rows for am3-s19k (77) and the XP pair (110 each).
 pub mod bm1366_serial_platform;
@@ -89,6 +99,7 @@ pub mod bm1393_native;
 pub mod bm1396_auto_adapt_voltage;
 /// Exact stock-module and userspace-mapping BM1396 carrier preflight facts.
 pub mod bm1396_carrier_preflight;
+pub mod bm1396_config;
 /// Exact signed-firmware BM1396 identity and per-present-chain geometry contract.
 pub mod bm1396_contract;
 pub mod bm1396_domain_voltage;
@@ -161,6 +172,12 @@ pub mod bm1491_l9_submission;
 pub mod bm1491_l9_work;
 /// Declarative control-board composition identity (ADR-0011). Scaffold registry.
 pub mod board_desc;
+/// Control-board atlas — one row per physical control-board class of the
+/// S9→S23 era (XIL am1/C43/BM1391/am2, AML BHB42/56/68, BB, CV, BCB100),
+/// the `board_desc` skus each serves, and the evidence tier behind every
+/// claim (BOARD-ATLAS lane, 2026-10-13). Coverage of all 68 registry skus
+/// is test-enforced.
+pub mod control_board_desc;
 /// Pure chain-transport op language + host recorder (ADR-0010 / P1-3 I/O seed).
 pub mod chain_transport;
 pub mod chain_voltage;
@@ -183,6 +200,12 @@ pub mod s19_bm1398_runtime;
 pub mod s19k_am3_gpio437;
 /// Amlogic NAND install architecture + SKU-scoped GPIO437 SafeOff. FLASH NOT_YET.
 pub mod s19k_am3_install;
+/// S17/BM1398 SD trial-boot admission primitives (design-stage, k230_install
+/// pattern): five-card evidence registry with the E6-§9 decode-generation
+/// guard, the `dcentos.sd_boot_media_manifest.v1` parser, MBR/squashfs image
+/// preflight, the zero-NAND-write uEnv preflight (class-C guard), and the
+/// C1-style flip pin. No I/O, no authority.
+pub mod s17_sd_trial;
 /// LuxOS-captured `axg_s400_antminer.dtb` NAND plats (`nand device 1` / nvdata).
 pub mod s19k_aml_dtb;
 /// Exact held-stock APW121215f lifecycle/profile facts and SafeOff evidence boundary.
@@ -202,6 +225,9 @@ pub mod s19k_bm1366_wire_b;
 /// FR-1.28 `.bmu` payload-protection scheme evidence (Gap-3 Track-2;
 /// signature-only BMU layer, AML inner bodies stay opaque; zero install authority).
 pub mod s19k_bmu_payload_evidence;
+/// Stock BMU miner-type identity strings — registry-side detection seeds
+/// (C9, 2026-10-12; evidence: the E15 preimage doc cited in the module).
+pub mod stock_miner_type_identities;
 /// `a lab unit` bosminer `read_register(reg=0x0)` enum shortfall (77 expected).
 pub mod s19k_bosminer_enum;
 /// Gap-4 desk RE: bosminer TYPE_JOB pack chain, work-id math, HCN divider
@@ -311,6 +337,17 @@ pub mod hydro_cooling_feedback;
 pub mod hydro_immersion_profiles;
 /// Pure hashrate-from-geometry math (P2-9).
 pub mod hashrate_geometry;
+/// Boot-time hardware-watchdog custody protocol (B-02): the shared marker
+/// paths, timing policy and source-contract pins that bind the S13 init
+/// custodian and the daemon's engine-admission watchdog open into one
+/// single-open handoff law. Pure, no-I/O.
+pub mod init_watchdog_custody;
+/// Install-evidence ledger: every `first_install_supported` bit tied to
+/// dated in-repo evidence, with the readout the install wizard and public
+/// docs consume (`install_support_report` +
+/// `format_install_support_report`). The lane-C1 "no silent flips" law as
+/// mechanism (wave-9 install-evidence lane, 2026-10-13). Pure, no-I/O.
+pub mod install_evidence;
 /// Install/packaging matrix from BoardDesc (toolbox/CI/docs generators).
 pub mod install_matrix;
 /// Corpus-backed hashboard↔control-board connector/pinout/plug-detect data
@@ -553,6 +590,13 @@ pub use board_desc::{
     AsicCatalogIdentity, AsicProtocolAdmission, AsicProtocolIdentity, BoardDesc, BoardFamily,
     ChainTransportKind, SlotPolicy, VoltageControllerClass, WorkEngineKind,
 };
+pub use control_board_desc::{
+    summary_line, BootMedia, ControlBoardDesc, EvidenceTier, InstallChannels, RamClass,
+};
+pub use control_board_desc::{
+    BootMediumKind, BootOrderEntry, BootRailDesc, BootSelection, InstallRails, PartitionLayout,
+    RecoveryEntry, RecoveryKind,
+};
 pub use chain_transport::{
     admit_transport_op, am2_misc_ctrl_pre_baud_from_bosminer_cold_opt_in,
     am2_misc_ctrl_pre_baud_policy_from_bosminer_cold_opt_in, am2_misc_ctrl_pre_baud_value,
@@ -766,6 +810,15 @@ pub use stock_fpga_policy::{
     STOCK_TIME_OUT_CONTROL_ENABLE, STOCK_TIME_OUT_CONTROL_MASK, STOCK_VIL_CHAIN_INACTIVE_HDR,
     STOCK_VIL_SET_ADDRESS_HDR, STOCK_VIL_SHORT_CMD_LEN,
 };
+pub use adaptive_ticket::{
+    adaptive_ticket_enabled_from_env, adaptive_ticket_initial_difficulty_from_env,
+    adaptive_ticket_raise_enabled_from_env, adaptive_ticket_target_from_env,
+    clamp_target_shares_per_sec, resolve_initial_ticket_difficulty,
+    AdaptiveTicketPolicy, AdaptiveTicketSwitches, TicketAdjustment, TicketHoldReason,
+    ADAPTIVE_TICKET_ENV, ADAPTIVE_TICKET_INITIAL_DIFFICULTY_ENV, ADAPTIVE_TICKET_RAISE_ENV,
+    ADAPTIVE_TICKET_TARGET_ENV, DEFAULT_TARGET_SHARES_PER_SEC, FLOOD_CAP_SHARES_PER_SEC,
+    MAX_TICKET_DIFFICULTY, MEASUREMENT_FLOOR_SHARES_PER_SEC, MIN_TICKET_DIFFICULTY,
+};
 pub use ticket_mask::{
     bit_reverse_u32_bytewise, compute_ticket_mask_policy, largest_power_of_two_le,
     resolve_ticket_mask, ticket_mask_encoding_for_chip_id, ticket_mask_esp_miner_pow2_floor,
@@ -822,3 +875,9 @@ pub fn set_mask_logs(enabled: bool) {
 pub fn mask_logs_enabled() -> bool {
     MASK_LOGS_ENABLED.load(Ordering::Relaxed)
 }
+
+/// Shared held-corpus fixture access for the lib tests that pin exact bytes
+/// of gitignored RE corpus binaries (the twelve documented fixture reads;
+/// see the module docs for the narrow self-skip contract).
+#[cfg(test)]
+mod held_corpus;

@@ -46,7 +46,7 @@
 #   1. Build an invocation-tagged image from the authenticated Dockerfile.
 #   2. Create a fresh, exactly labelled invocation Buildroot volume.
 #   3. Stage Git-object source bytes without CRLF/mode/version rewrites.
-#   4. Stage  into the volume at the path
+#   4. Stage vendor-inputs/extractions/s9/ into the volume at the path
 #      package_sysupgrade.sh probes ($FIRMWARE_DIR/extractions/s9).
 #   5. Stage receipt-bound ARM binaries from the sealed result stage into the
 #      same layout so the Buildroot overlay picks it up.
@@ -57,6 +57,17 @@
 #
 
 set -euo pipefail
+
+# This mode consumes the reviewed WP-33 input set. It never enters the legacy
+# Buildroot path which mounts the release signer in its invocation volume.
+case "${1:-}" in
+    --prepare|--finish)
+        drop_phase=${1#--}
+        shift
+        drop_scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+        exec python3 -I -B "$drop_scripts/release_preparation.py" "$drop_phase" "$@"
+        ;;
+esac
 
 # On Windows/Git-Bash, MSYS rewrites /-prefixed paths before they reach docker,
 # which breaks `-v "C:/path:/container"`. Disable conversion for the whole run.
@@ -179,19 +190,28 @@ export DCENT_RELEASE_IMAGE
 # When a key is declared more than once, the LAST occurrence wins because
 # `make defconfig` processes the merged file top-to-bottom and a later
 # `KEY=value` line overrides an earlier one.
-if [ "$TARGET" = "cv1835-s19jpro" ]; then
-    echo "ERROR: cv1835-s19jpro has no firmware, sysupgrade, or supported artifact build lane" >&2
-    echo "       the evidence-only target remains quarantined pending exact toolchain and containment proof" >&2
-    exit 78
-fi
 case "$TARGET" in
-    am1-s9i|am1-s9j|am1-s15|am1-t15|am2-t17e|am2-s17e)
+    am1-s9i|am1-s9j|am1-t9plus|am1-s15|am1-t15|am2-t17e|am2-s17e)
         # Fresh S9 userspace is the common ARM base. The final native hook
         # applies and verifies the exact target's overlays and boot contract.
         BR_DEFCONFIG="dcentos_s9_defconfig"
         BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
         BOARD_PKG_NAME="$TARGET"
         TARBALL_NAME="dcentos-sd.img"
+        BOARD_POST_IMAGE="native-sd"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am1-s9-native-sd)
+        [ "$PRODUCER" = "am1-s9-sd" ] && [ "$PRODUCER_ARTIFACT_KIND" = native-sd-image ] || {
+            echo "ERROR: native S9 SD requires its explicit am1-s9-sd producer" >&2
+            exit 2
+        }
+        BR_DEFCONFIG="dcentos_s9_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am1-s9"
+        TARBALL_NAME="dcentos-s9-native-sd.img"
         BOARD_POST_IMAGE="native-sd"
         BUILD_ARCH="armv7-unknown-linux-musleabihf"
         TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
@@ -241,6 +261,20 @@ case "$TARGET" in
         # For am2, post-image.sh inside the board dir produces the tarball
         # directly (sysupgrade-am2-s19j/ prefix). Phase 7 copies it out.
         BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19j-native-sd)
+        [ "$PRODUCER" = "am2-s19j-sd" ] && [ "$PRODUCER_ARTIFACT_KIND" = native-sd-image ] || {
+            echo "ERROR: native S19j SD requires its explicit am2-s19j-sd producer" >&2
+            exit 2
+        }
+        BR_DEFCONFIG="dcentos_am2_s19jpro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19j"
+        TARBALL_NAME="dcentos-s19jpro-native-sd.img"
+        BOARD_POST_IMAGE="native-sd"
         BUILD_ARCH="armv7-unknown-linux-musleabihf"
         TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
         TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
@@ -305,9 +339,11 @@ case "$TARGET" in
     am2-s17pro)
         # S17 / S17 Pro Zynq am2-s17, BM1397. The exact held Braiins SD donor
         # is selected by source_closure.py, copied into the private build-input
-        # snapshot, and passed read-only to post-image.sh. The resulting
-        # artifact remains package_only_denied/installable=false: this lane is
-        # not stock first-install, Toolbox routing, or device/flash authority.
+        # snapshot, and passed read-only to post-image.sh.
+        # bcb100-verdict: the artifact now carries the INSTALLABLE
+        # target_sysupgrade route contract (registration only — the same
+        # am2-s19pro-mirror class as the wave-19 siblings; NOT stock
+        # first-install, and device/flash authority stays lab-gated).
         # BOARD_PKG_NAME is "am2-s17p" (NOT "am2-s17pro") to match the board
         # post-image.sh BOARD_NAME and the sysupgrade-am2-s17p/ prefix.
         # F-2 (Sweep-v3 PR-079): the canonical defconfig file is
@@ -324,7 +360,7 @@ case "$TARGET" in
         TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
         TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
         ;;
-    # 2026-08-27 Antminer 17-Series Complete Unlock Armada (agent B2): the
+    # 2026-08-27 Antminer 17-Series Complete Unlock Armada: the
     # remaining BM1397 17-series targets get their own board dirs + defconfigs
     # (clones of am2-s17pro; only board_target + baked geometry differ). The
     # SAME held Braiins am2-s17 SD donor serves the family (A2 section 3), so
@@ -359,6 +395,290 @@ case "$TARGET" in
         TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
         TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
         ;;
+    am2-s19apro)
+        BR_DEFCONFIG="dcentos_am2_s19apro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19apro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19apro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19j-classic)
+        BR_DEFCONFIG="dcentos_am2_s19j_classic_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19j-classic"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19j-classic.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19-sysupgrade)
+        BR_DEFCONFIG="dcentos_am2_s19_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-t19-sysupgrade)
+        BR_DEFCONFIG="dcentos_am2_t19_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-t19"
+        TARBALL_NAME="dcentos-sysupgrade-am2-t19.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19a-sysupgrade)
+        BR_DEFCONFIG="dcentos_am2_s19a_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19a"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19a.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19plus-sysupgrade)
+        BR_DEFCONFIG="dcentos_am2_s19plus_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19plus"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19plus.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s17e-sysupgrade)
+        BR_DEFCONFIG="dcentos_am2_s17e_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s17e"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s17e.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-t17e-sysupgrade)
+        BR_DEFCONFIG="dcentos_am2_t17e_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-t17e"
+        TARBALL_NAME="dcentos-sysupgrade-am2-t17e.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19-hydro)
+        BR_DEFCONFIG="dcentos_am2_s19_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-t19-hydro)
+        BR_DEFCONFIG="dcentos_am2_t19_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-t19-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-t19-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19pro-hydro)
+        BR_DEFCONFIG="dcentos_am2_s19pro_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19pro-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19pro-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19pro-plus-hydro)
+        BR_DEFCONFIG="dcentos_am2_s19pro_plus_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19pro-plus-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19pro-plus-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19xp-hydro)
+        BR_DEFCONFIG="dcentos_am2_s19xp_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19xp-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19xp-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s19exp-hydro)
+        BR_DEFCONFIG="dcentos_am2_s19exp_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s19exp-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s19exp-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-t19pro-hydro)
+        BR_DEFCONFIG="dcentos_am2_t19pro_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-t19pro-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-t19pro-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s21-hydro)
+        BR_DEFCONFIG="dcentos_am2_s21_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s21-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s21-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s21xp-hydro)
+        BR_DEFCONFIG="dcentos_am2_s21xp_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s21xp-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s21xp-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s21xp-hydro-hv)
+        BR_DEFCONFIG="dcentos_am2_s21xp_hv_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s21xp-hydro-hv"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s21xp-hydro-hv.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s21plus-hydro)
+        BR_DEFCONFIG="dcentos_am2_s21plus_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s21plus-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s21plus-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s21plus-hydro-hv)
+        BR_DEFCONFIG="dcentos_am2_s21plus_hv_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s21plus-hydro-hv"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s21plus-hydro-hv.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s21e-hydro)
+        BR_DEFCONFIG="dcentos_am2_s21e_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s21e-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s21e-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    am2-s21e-xp-hydro)
+        BR_DEFCONFIG="dcentos_am2_s21e_xp_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="am2-s21e-xp-hydro"
+        TARBALL_NAME="dcentos-sysupgrade-am2-s21e-xp-hydro.tar"
+        BOARD_POST_IMAGE="board-script"
+        BUILD_ARCH="armv7-unknown-linux-musleabihf"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_arm-linux-gnueabihf.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/arm-linux-gnueabihf/$TOOLCHAIN_FILE"
+        ;;
+    cv1835-s19jpro)
+        BR_DEFCONFIG="dcentos_cv1835_s19jpro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="cv1835-s19jpro"
+        TARBALL_NAME="dcentos-cv1835-s19jpro-p3-overlay.cpio.gz"
+        BOARD_POST_IMAGE="cv1835-overlay"
+        BUILD_ARCH="aarch64-unknown-linux-musl"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_aarch64-linux-gnu.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/aarch64-linux-gnu/$TOOLCHAIN_FILE"
+        ;;
+    cv1835-s19kpro)
+        BR_DEFCONFIG="dcentos_cv1835_s19kpro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="cv1835-s19kpro"
+        TARBALL_NAME="dcentos-cv1835-s19kpro-p3-overlay.cpio.gz"
+        BOARD_POST_IMAGE="cv1835-overlay"
+        BUILD_ARCH="aarch64-unknown-linux-musl"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_aarch64-linux-gnu.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/aarch64-linux-gnu/$TOOLCHAIN_FILE"
+        ;;
+    cv1835-s19xp)
+        BR_DEFCONFIG="dcentos_cv1835_s19xp_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="cv1835-s19xp"
+        TARBALL_NAME="dcentos-cv1835-s19xp-p3-overlay.cpio.gz"
+        BOARD_POST_IMAGE="cv1835-overlay"
+        BUILD_ARCH="aarch64-unknown-linux-musl"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_aarch64-linux-gnu.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/aarch64-linux-gnu/$TOOLCHAIN_FILE"
+        ;;
+    cv1835-s19jxp)
+        BR_DEFCONFIG="dcentos_cv1835_s19jxp_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="cv1835-s19jxp"
+        TARBALL_NAME="dcentos-cv1835-s19jxp-p3-overlay.cpio.gz"
+        BOARD_POST_IMAGE="cv1835-overlay"
+        BUILD_ARCH="aarch64-unknown-linux-musl"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_aarch64-linux-gnu.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/aarch64-linux-gnu/$TOOLCHAIN_FILE"
+        ;;
+    cv1835-t21)
+        BR_DEFCONFIG="dcentos_cv1835_t21_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="cv1835-t21"
+        TARBALL_NAME="dcentos-cv1835-t21-p3-overlay.cpio.gz"
+        BOARD_POST_IMAGE="cv1835-overlay"
+        BUILD_ARCH="aarch64-unknown-linux-musl"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_aarch64-linux-gnu.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/aarch64-linux-gnu/$TOOLCHAIN_FILE"
+        ;;
+    cv1835-s21plus-hydro)
+        BR_DEFCONFIG="dcentos_cv1835_s21plus_hydro_defconfig"
+        BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
+        BOARD_PKG_NAME="cv1835-s21plus-hydro"
+        TARBALL_NAME="dcentos-cv1835-s21plus-hydro-p3-overlay.cpio.gz"
+        BOARD_POST_IMAGE="cv1835-overlay"
+        BUILD_ARCH="aarch64-unknown-linux-musl"
+        TOOLCHAIN_FILE="gcc-linaro-7.2.1-2017.11-x86_64_aarch64-linux-gnu.tar.xz"
+        TOOLCHAIN_URL="https://releases.linaro.org/components/toolchain/binaries/7.2-2017.11/aarch64-linux-gnu/$TOOLCHAIN_FILE"
+        ;;
+    cv1835*)
+        echo "ERROR: $TARGET has no firmware, sysupgrade, or supported artifact build lane." >&2
+        exit 78
+        ;;
     # End Phase 2K
     am3-s19kpro|am3-s19kpro-nopic)
         BR_DEFCONFIG="dcentos_am3_s19kpro_defconfig"
@@ -367,11 +687,10 @@ case "$TARGET" in
         TARBALL_NAME="dcentos-sysupgrade-am3-s19kpro.tar"
         if [ "$TARGET" = am3-s19kpro-nopic ]; then
             BR_DEFCONFIG="dcentos_am3_s19kpro_nopic_defconfig"
-            # The nopic board's overlay/post-build/post-image all emit the
-            # am3-s19kpro board identity (its post-image denies install in
-            # every mode); the artifact name follows the emitted identity.
+            # Distinct artifact filename prevents collision with am3-s19kpro
+            # (am3-s19k) while preserving the am3-s19kpro board identity.
             BOARD_PKG_NAME="am3-s19kpro"
-            TARBALL_NAME="dcentos-sysupgrade-am3-s19kpro.tar"
+            TARBALL_NAME="dcentos-sysupgrade-am3-s19kpro-nopic.tar"
         fi
         # am3-aml uses board-script post-image (mkimage uImage CPIO + tar
         # with sysupgrade-am3-s19k/ prefix). Phase H.9 board script.
@@ -499,7 +818,7 @@ case "$TARGET" in
         ;;
     am3-bb-s19jpro|am3-bb-s19jpro-payload)
         # W10.11 ( closure): NEW S19j Pro AM335x BB carrier variant
-        # per agent B3. NAND install/revert disabled until live /proc/mtd
+        # per board bring-up spec. NAND install/revert disabled until live /proc/mtd
         # evidence captured (see B3 commit msg). Same A8 toolchain as am3-bb.
         BR_DEFCONFIG="dcentos_am3_bb_s19jpro_defconfig"
         BR_DEFCONFIG_FRAGMENTS="dcentos-common.fragment"
@@ -548,7 +867,7 @@ BUILDROOT_COMMIT="7c8edc1b402efcd7bba2dabfe0b3be877adaed7a"
 
 dcent_target_requires_dcentos_init() {
     case "$1" in
-        s9|am1-s9i|am1-s9j|am1-s9se|am1-s9k|am1-s15|am1-t15|am2-s19jpro|am2-s19jpro-sd|am2-s19pro|am2-s19|am2-t19|am2-s19a|am2-s19plus|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-t17e|am2-s17e|am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21)
+        s9|am1-s9-native-sd|am1-s9i|am1-s9j|am1-t9plus|am1-s9se|am1-s9k|am1-s15|am1-t15|am2-s19jpro|am2-s19jpro-sd|am2-s19j-native-sd|am2-s19pro|am2-s19|am2-t19|am2-s19a|am2-s19plus|am2-s19apro|am2-s19j-classic|am2-s19-sysupgrade|am2-t19-sysupgrade|am2-s19a-sysupgrade|am2-s19plus-sysupgrade|am2-s17e-sysupgrade|am2-t17e-sysupgrade|am2-s19-hydro|am2-t19-hydro|am2-s19pro-hydro|am2-s19pro-plus-hydro|am2-s19xp-hydro|am2-s19exp-hydro|am2-t19pro-hydro|am2-s21-hydro|am2-s21xp-hydro|am2-s21xp-hydro-hv|am2-s21plus-hydro|am2-s21plus-hydro-hv|am2-s21e-hydro|am2-s21e-xp-hydro|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-t17e|am2-s17e|am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21)
             return 0
             ;;
     esac
@@ -557,7 +876,7 @@ dcent_target_requires_dcentos_init() {
 
 dcent_target_requires_dcentos_discovery() {
     case "$1" in
-        am1-s9i|am1-s9j|am1-s9se|am1-s9k|am1-s15|am1-t15|am2-s19pro|am2-s19|am2-t19|am2-s19a|am2-s19plus|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-t17e|am2-s17e)
+        am1-s9-native-sd|am1-s9i|am1-s9j|am1-t9plus|am1-s9se|am1-s9k|am1-s15|am1-t15|am2-s19j-native-sd|am2-s19pro|am2-s19|am2-t19|am2-s19a|am2-s19plus|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-t17e|am2-s17e)
             return 0
             ;;
         am3-bb|am3-bb-s19jpro|am3-bb-s19jpro-payload|am3-bb-s19jpro-vnish)
@@ -625,8 +944,8 @@ dcent_required_prebuilt_binaries() {
 
 dcent_expected_build_variant() {
     case "$1" in
-        s9|am1-s9i|am1-s9j|am1-s9se|am1-s9k|am1-s15|am1-t15|am2-s19jpro|am2-s19jpro-sd|am2-s19pro|am2-s19|am2-t19|am2-s19a|am2-s19plus|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-t17e|am2-s17e) printf '%s\n' zynq ;;
-        am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21) printf '%s\n' amlogic ;;
+        s9|am1-s9-native-sd|am1-s9i|am1-s9j|am1-t9plus|am1-s9se|am1-s9k|am1-s15|am1-t15|am2-s19jpro|am2-s19jpro-sd|am2-s19j-native-sd|am2-s19pro|am2-s19|am2-t19|am2-s19a|am2-s19plus|am2-s19apro|am2-s19j-classic|am2-s19-sysupgrade|am2-t19-sysupgrade|am2-s19a-sysupgrade|am2-s19plus-sysupgrade|am2-s17e-sysupgrade|am2-t17e-sysupgrade|am2-s19-hydro|am2-t19-hydro|am2-s19pro-hydro|am2-s19pro-plus-hydro|am2-s19xp-hydro|am2-s19exp-hydro|am2-t19pro-hydro|am2-s21-hydro|am2-s21xp-hydro|am2-s21xp-hydro-hv|am2-s21plus-hydro|am2-s21plus-hydro-hv|am2-s21e-hydro|am2-s21e-xp-hydro|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-t17e|am2-s17e) printf '%s\n' zynq ;;
+        am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21|cv1835-s19jpro|cv1835-s19kpro|cv1835-s19xp|cv1835-s19jxp|cv1835-t21|cv1835-s21plus-hydro) printf '%s\n' amlogic ;;
         # BB packaging currently stages the static musl ARMv7 artifact emitted
         # by the zynq build lane (the standalone `beaglebone` builder targets
         # glibc armv7-unknown-linux-gnueabihf and cannot satisfy BUILD_ARCH).
@@ -839,22 +1158,71 @@ if [ -n "${DCENT_MANIFEST_PUBLIC_KEY_HEX:-}" ]; then
     # Light shape validation (length + hex). The Rust verifier will reject
     # anything that doesn't decode to 32 bytes, but failing here gives the
     # operator a much clearer error than a Buildroot mid-pipeline crash.
-    case "${#DCENT_MANIFEST_PUBLIC_KEY_HEX}" in
-        64) ;;
-        *)
-            echo "ERROR: DCENT_MANIFEST_PUBLIC_KEY_HEX must be exactly 64 hex chars" >&2
-            echo "       (raw 32-byte ed25519 verifying key). Got ${#DCENT_MANIFEST_PUBLIC_KEY_HEX}." >&2
-            exit 1
-            ;;
-    esac
-    if ! printf '%s' "$DCENT_MANIFEST_PUBLIC_KEY_HEX" | grep -qE '^[0-9a-fA-F]{64}$'; then
-        echo "ERROR: DCENT_MANIFEST_PUBLIC_KEY_HEX must be 64 hex chars (0-9a-fA-F)." >&2
+    # S22-1 (ADV-OTA-1 producer close, wave-23): the pin may also be the
+    # bounded ordered rotation try-list "current,previous" — at most two
+    # 64-lowercase-hex keys, comma-separated, current first — exactly the
+    # shape the device-side manifest pin consumer parses
+    # (dcentrald-api split_bounded_key_hex_list). No other spelling admits;
+    # the release capsule derives the list from the one key registry.
+    if ! printf '%s' "$DCENT_MANIFEST_PUBLIC_KEY_HEX" | grep -qE '^[0-9a-f]{64}(,[0-9a-f]{64})?$'; then
+        echo "ERROR: DCENT_MANIFEST_PUBLIC_KEY_HEX must be 64 lowercase hex chars (raw 32-byte" >&2
+        echo "       ed25519 verifying key) or the bounded rotation try-list current,previous" >&2
+        echo "       (at most two 64-hex keys, current first). Got length ${#DCENT_MANIFEST_PUBLIC_KEY_HEX}." >&2
         exit 1
     fi
     export DCENT_MANIFEST_PUBLIC_KEY_HEX
 fi
 if [ -n "${DCENT_MANIFEST_KEY_ID:-}" ]; then
     export DCENT_MANIFEST_KEY_ID
+fi
+# ADV-S20-07 (2026-11-07): the `a lab unit` unit-identity stamp operator key pin
+# (option_env! in dcentrald/src/wave55a_recipe_guard.rs). Same two-step law
+# as the manifest pin above: the key is baked into the PREBUILT dcentrald
+# at cargo time (build-dcentrald.sh), this script's Phase 5 then proves the
+# staged binary embeds every pinned key. A `a lab unit`-fleet image (producer
+# board am2-s19j, or the legacy am2-s19jpro target spellings) built keyless
+# silently flips the grandfathered unit to the declared-variant refusal
+# after upgrade, so the pin is REQUIRED here unless the same documented
+# lab escape hatch that waives the manifest pin is set. Dev images for
+# other boards stay keyless by default. Exported-but-EMPTY is a typo or a
+# broken derivation, never the keyless-by-design posture: fail loudly.
+if [ -n "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX+set}" ] \
+    && [ -z "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}" ]; then
+    echo "ERROR: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX is exported but EMPTY —" >&2
+    echo "       a typo or broken derivation, not the keyless-by-design choice." >&2
+    echo "       Unset it (keyless dev build) or export the printed PUBLIC hex:" >&2
+    echo "       DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX=<hex64[,hex64]>" >&2
+    exit 1
+fi
+if [ -n "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" ]; then
+    if ! printf '%s' "$DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX" \
+        | grep -qE '^[0-9a-f]{64}(,[0-9a-f]{64})?$'; then
+        echo "ERROR: DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX must be one or two" >&2
+        echo "       comma-separated 64-lowercase-hex Ed25519 public keys." >&2
+        echo "       Got: ${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX}" >&2
+        exit 1
+    fi
+    export DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX
+fi
+XIL25_FLEET_BUILD=0
+if [ "${PRODUCER_BOARD:-}" = "am2-s19j" ]; then
+    XIL25_FLEET_BUILD=1
+fi
+case "$TARGET" in
+    am2-s19jpro|am2-s19jpro-sd) XIL25_FLEET_BUILD=1 ;;
+esac
+if [ "$XIL25_FLEET_BUILD" = 1 ] \
+    && [ -z "${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" ] \
+    && ! is_truthy "$DCENT_ALLOW_UNSIGNED_SYSUPGRADE"; then
+    echo "ERROR: .25-fleet builds (am2-s19j) require" >&2
+    echo "       DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX (64 hex chars, raw" >&2
+    echo "       32-byte ed25519 operator public key, or current,previous) so the" >&2
+    echo "       unit-identity stamp verifier is baked into dcentrald." >&2
+    echo "       Mint it offline: dcent xil25-stamp keygen --output-private-key <path>;" >&2
+    echo "       export the printed PUBLIC hex. A keyless .25 image grandfathers" >&2
+    echo "       no unit — the capsule refuses it, and so does this gate." >&2
+    echo "       Dev opt-out: DCENT_ALLOW_UNSIGNED_SYSUPGRADE=1 (or --lab-unsigned)." >&2
+    exit 1
 fi
 export DCENT_ALLOW_UNSIGNED_SYSUPGRADE DCENT_PACKAGE_STATUS
 
@@ -1057,9 +1425,14 @@ if dcent_release_provenance_required; then
         echo "ERROR: release build requires DCENT_RELEASE_PUBKEY_FILE" >&2
         exit 1
     }
+    # S22-1: the keypair must be the manifest pin's CURRENT (first) key and,
+    # when the pin is the bounded rotation try-list, every listed key must
+    # parse with the keypair current-first — the ceremony's three-site
+    # agreement proof (EXPECT_TRY_LIST is the script's 4th argument).
     bash "$SCRIPT_DIR/verify_release_keypair.sh" \
         "$DCENT_RELEASE_SIGNING_KEY" \
         "$DCENT_RELEASE_PUBKEY_FILE" \
+        "${DCENT_MANIFEST_PUBLIC_KEY_HEX%%,*}" \
         "$DCENT_MANIFEST_PUBLIC_KEY_HEX" >/dev/null
 fi
 if [ -n "$OUTPUT_DIR_OVERRIDE" ]; then
@@ -1312,7 +1685,7 @@ BUILD_INPUT_MOUNT_ARGS=(
 # (A2 section 3): S17/S17 Pro/S17+/T17/T17+ share its boot chain.
 case "$TARGET" in
     am2-s17pro|am2-s17plus|am2-t17|am2-t17plus)
-        AM2_S17_DONOR_RELATIVE_PATH="knowledge-base/firmware-archive/braiins-os_am2-s17_sd.img"
+        AM2_S17_DONOR_RELATIVE_PATH="vendor-inputs/firmware-archive/braiins-os_am2-s17_sd.img"
         AM2_S17_DONOR_SNAPSHOT_PATH="${BUILD_INPUT_STAGE}/files/${AM2_S17_DONOR_RELATIVE_PATH}"
         [ -f "$AM2_S17_DONOR_SNAPSHOT_PATH" ] && [ ! -L "$AM2_S17_DONOR_SNAPSHOT_PATH" ] || {
             echo "ERROR: admitted AM2 S17 donor is absent from the private build-input snapshot" >&2
@@ -1697,6 +2070,15 @@ docker run --rm \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19jpro/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19pro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19apro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19j-classic/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t19/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19a/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19plus/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17e/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t17e/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-hydro-common/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17pro/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17plus/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t17/rootfs-overlay/etc/dcentos-version \
@@ -1705,6 +2087,7 @@ docker run --rm \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am1-s9k/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19kpro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19kpro-nopic/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19xp/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19jxp/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19jproa/rootfs-overlay/etc/dcentos-version \
@@ -1715,7 +2098,8 @@ docker run --rm \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19jpro-aml/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-t21/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/beaglebone/am3-bb/rootfs-overlay/etc/dcentos-version \
-                /build/DCENT_OS_Antminer/br2_external_dcentos/board/beaglebone/am3-bb-s19jpro/rootfs-overlay/etc/dcentos-version
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/beaglebone/am3-bb-s19jpro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/cvitek/cv1835-common/rootfs-overlay/etc/dcentos-version
             do
                 mkdir -p "$(dirname "$version_path")"
                 printf "%s\n" "$DCENTOS_VERSION" > "$version_path"
@@ -1726,6 +2110,15 @@ docker run --rm \
             for version_path in \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19jpro/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19pro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19apro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19j-classic/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t19/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19a/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s19plus/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17e/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t17e/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-hydro-common/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17pro/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-s17plus/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am2-t17/rootfs-overlay/etc/dcentos-version \
@@ -1733,6 +2126,7 @@ docker run --rm \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am1-s9se/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/zynq/am1-s9k/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19kpro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19kpro-nopic/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19xp/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19jxp/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19jproa/rootfs-overlay/etc/dcentos-version \
@@ -1743,7 +2137,8 @@ docker run --rm \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-s19jpro-aml/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/amlogic/am3-t21/rootfs-overlay/etc/dcentos-version \
                 /build/DCENT_OS_Antminer/br2_external_dcentos/board/beaglebone/am3-bb/rootfs-overlay/etc/dcentos-version \
-                /build/DCENT_OS_Antminer/br2_external_dcentos/board/beaglebone/am3-bb-s19jpro/rootfs-overlay/etc/dcentos-version
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/beaglebone/am3-bb-s19jpro/rootfs-overlay/etc/dcentos-version \
+                /build/DCENT_OS_Antminer/br2_external_dcentos/board/cvitek/cv1835-common/rootfs-overlay/etc/dcentos-version
             do
                 stamped_version="$(sed -n "s/^[[:space:]]*//;s/[[:space:]]*$//;/^$/!{p;q;}" "$version_path")"
                 [ "$stamped_version" = "$DCENTOS_VERSION" ] || {
@@ -1779,10 +2174,10 @@ case "$TARGET" in
 esac
 AMLOGIC_EXACT_CONTAINER_ROOT=""
 if [ -n "$AMLOGIC_EXACT_MODEL" ]; then
-    AMLOGIC_EXACT_CONTAINER_ROOT="/dcent-inputs/files/knowledge-base/extractions/vnish-farm/${AMLOGIC_EXACT_MODEL}/vnishfarm-1.2.6-rc5-aml-nand-install"
+    AMLOGIC_EXACT_CONTAINER_ROOT="/dcent-inputs/files/vendor-inputs/extractions/vnish-farm/${AMLOGIC_EXACT_MODEL}/vnishfarm-1.2.6-rc5-aml-nand-install"
 fi
 if [ "$TARGET" = am3-s19kpro-nopic ]; then
-    AMLOGIC_EXACT_CONTAINER_ROOT="/dcent-inputs/files/knowledge-base/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install"
+    AMLOGIC_EXACT_CONTAINER_ROOT="/dcent-inputs/files/vendor-inputs/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install"
 fi
 # Pinned mkimage for the native AM2 fabric FIT pin (drop1-20260919-4f5h9mgl
 # latent): the pin bytes were built by u-boot 2026.04 commit 5a998ab00758
@@ -1851,15 +2246,15 @@ docker run --rm \
             s9)
                 mkdir -p /build/DCENT_OS_Antminer/extractions/s9
                 rsync -a --delete \
-                    /dcent-inputs/files/knowledge-base/extractions/s9/ \
+                    /dcent-inputs/files/vendor-inputs/extractions/s9/ \
                     /build/DCENT_OS_Antminer/extractions/s9/
                 echo "Staged s9: $(du -sh /build/DCENT_OS_Antminer/extractions/s9 | cut -f1)"
                 ls -la /build/DCENT_OS_Antminer/extractions/s9/kernel.bin
                 ;;
-            am2-s19jpro|am2-s19jpro-sd|am2-s19pro)
+            am2-s19jpro|am2-s19jpro-sd|am2-s19j-native-sd|am2-s19pro|am2-s19apro|am2-s19j-classic|am2-s19-sysupgrade|am2-t19-sysupgrade|am2-s19a-sysupgrade|am2-s19plus-sysupgrade|am2-s17e-sysupgrade|am2-t17e-sysupgrade|am2-s19-hydro|am2-t19-hydro|am2-s19pro-hydro|am2-s19pro-plus-hydro|am2-s19xp-hydro|am2-s19exp-hydro|am2-t19pro-hydro|am2-s21-hydro|am2-s21xp-hydro|am2-s21xp-hydro-hv|am2-s21plus-hydro|am2-s21plus-hydro-hv|am2-s21e-hydro|am2-s21e-xp-hydro)
                 mkdir -p /build/DCENT_OS_Antminer/extractions/s19j
                 rsync -a --delete \
-                    /dcent-inputs/files/knowledge-base/extractions/s19j/ \
+                    /dcent-inputs/files/vendor-inputs/extractions/s19j/ \
                     /build/DCENT_OS_Antminer/extractions/s19j/
                 echo "Staged s19j: $(du -sh /build/DCENT_OS_Antminer/extractions/s19j | cut -f1)"
                 ;;
@@ -1870,6 +2265,9 @@ docker run --rm \
                 ;;
             am3-bb-s19jpro-payload)
                 echo "BeagleBone userspace payload consumes no external boot components"
+                ;;
+            cv1835-s19jpro|cv1835-s19kpro|cv1835-s19xp|cv1835-s19jxp|cv1835-t21|cv1835-s21plus-hydro)
+                echo "CV1835 reversible overlay consumes no external boot-chain components (stock FIP/GPT/p1 untouched)"
                 ;;
             *)
                 echo "ERROR: target $TARGET reached Phase 4 without an exact build-input staging policy" >&2
@@ -1897,6 +2295,7 @@ MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
     -e DISCOVERY_EXPORT_PATH="$BINARY_EXPORT_DISCOVERY_PATH" \
     -e DISCOVERY_EXPORT_SHA256="$BINARY_EXPORT_DISCOVERY_SHA256" \
     -e DCENT_MANIFEST_PUBLIC_KEY_HEX="${DCENT_MANIFEST_PUBLIC_KEY_HEX:-}" \
+    -e DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX="${DCENT_XIL25_UNIT_IDENTITY_PUBLIC_KEY_HEX:-}" \
     -e DCENT_ALLOW_UNSIGNED_SYSUPGRADE="$DCENT_ALLOW_UNSIGNED_SYSUPGRADE" \
     "${BINARY_EXPORT_MOUNT_ARGS[@]}" \
     -v "${VOLUME_NAME}:/build" \
@@ -2213,11 +2612,18 @@ phase6_docker_args+=(-e DCENT_PROVENANCE_HELPER="/build/DCENT_OS_Antminer/script
 phase6_docker_args+=(-e TOOLCHAIN_SHA256_MANDATORY="$TOOLCHAIN_SHA256_MANDATORY")
 phase6_docker_args+=(-e DCENT_RELEASE_SIGNING_KEY="$CONTAINER_RELEASE_SIGNING_KEY")
 phase6_docker_args+=(-e DCENT_RELEASE_PUBKEY_FILE="$CONTAINER_RELEASE_PUBKEY_FILE")
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "$DCENT_RELEASE_ANCHOR_FILE" ]; then
+    phase6_docker_args+=(-v "${DCENT_RELEASE_ANCHOR_FILE}:/dcent-release-anchor/release_ed25519.pub:ro")
+    phase6_docker_args+=(-e DCENT_RELEASE_ANCHOR_FILE="/dcent-release-anchor/release_ed25519.pub")
+fi
+if [ "${DCENT_RELEASE_IMAGE:-0}" = "1" ]; then
+    phase6_docker_args+=(-e DCENT_UPDATE_FEED_BASE_URL="${DCENT_UPDATE_FEED_BASE_URL:-https://github.com/DCentralTech/DCENT_OS/releases/download}")
+fi
 phase6_docker_args+=(-e DCENT_REQUIRE_RELEASE_KEY="${DCENT_REQUIRE_RELEASE_KEY:-0}")
-phase6_docker_args+=(-e DCENT_AM2_S19J_KERNEL="/dcent-inputs/files/knowledge-base/extractions/s19j/kernel.bin")
-phase6_docker_args+=(-e DCENT_AM2_S19J_BITSTREAM="/dcent-inputs/files/knowledge-base/extractions/s19j/fpga_bitstream.bit")
-phase6_docker_args+=(-e DCENT_AM2_S19PRO_KERNEL="/dcent-inputs/files/knowledge-base/extractions/s19j/kernel.bin")
-phase6_docker_args+=(-e DCENT_AM2_S19PRO_BITSTREAM="/dcent-inputs/files/knowledge-base/extractions/s19j/fpga_bitstream.bit")
+phase6_docker_args+=(-e DCENT_AM2_S19J_KERNEL="/dcent-inputs/files/vendor-inputs/extractions/s19j/kernel.bin")
+phase6_docker_args+=(-e DCENT_AM2_S19J_BITSTREAM="/dcent-inputs/files/vendor-inputs/extractions/s19j/fpga_bitstream.bit")
+phase6_docker_args+=(-e DCENT_AM2_S19PRO_KERNEL="/dcent-inputs/files/vendor-inputs/extractions/s19j/kernel.bin")
+phase6_docker_args+=(-e DCENT_AM2_S19PRO_BITSTREAM="/dcent-inputs/files/vendor-inputs/extractions/s19j/fpga_bitstream.bit")
 phase6_docker_args+=(-e DCENT_AM3_AML_KERNEL="${AMLOGIC_EXACT_CONTAINER_ROOT:+${AMLOGIC_EXACT_CONTAINER_ROOT}/vmlinux.bin}")
 phase6_docker_args+=(-e DCENT_AM3_AML_DTB="${AMLOGIC_EXACT_CONTAINER_ROOT:+${AMLOGIC_EXACT_CONTAINER_ROOT}/devicetree.dtb}")
 phase6_docker_args+=(-e DCENT_AM3_AML_FW_INFO="${AMLOGIC_EXACT_CONTAINER_ROOT:+${AMLOGIC_EXACT_CONTAINER_ROOT}/rootfs/etc/fw-info}")
@@ -2342,10 +2748,11 @@ docker run "${phase6_docker_args[@]}" "$BUILD_CONTAINER_ID" bash -c '
             echo "  actual:   $ACTUAL_BUILDROOT_COMMIT" >&2
             exit 1
         }
-        if [ -n "$(git -C buildroot status --porcelain --untracked-files=normal)" ]; then
-            echo "ERROR: Buildroot source tree has modified, staged, or untracked inputs; refusing unbound release input" >&2
-            exit 1
-        fi
+        # Retain the exact upstream HEAD; admit only the tracked, authenticated
+        # OpenSSL maintenance delta. All other staged/unstaged/untracked source
+        # still refuses. This is an effective patched tree, not clean upstream.
+        python3 scripts/buildroot_maintenance.py apply --buildroot-root "$PWD/buildroot" --profile openssl-3.6.5-ncurses-6.5-20250720
+        python3 scripts/buildroot_maintenance.py verify --buildroot-root "$PWD/buildroot" --profile openssl-3.6.5-ncurses-6.5-20250720
 
         # BUG-5 (2026-07-09): (re)stage the persistent dl-cache into
         # buildroot/dl — the location Buildroot actually reads (default
@@ -2378,6 +2785,9 @@ docker run "${phase6_docker_args[@]}" "$BUILD_CONTAINER_ID" bash -c '
         DESIRED_STAMP="${DESIRED_STAMP}|br2_external_sha256=$BR2_EXTERNAL_SOURCE_SHA256"
         DESIRED_STAMP="${DESIRED_STAMP}|build_driver_sha256=$BUILD_DRIVER_SHA256"
         DESIRED_STAMP="${DESIRED_STAMP}|source_digest_tool_sha256=$SOURCE_DIGEST_TOOL_SHA256"
+        MAINTENANCE_SHA256="$(sha256sum scripts/buildroot-maintenance/openssl-3.6.5-ncurses-6.5-20250720/manifest.json | awk '\''{ print $1 }'\'')"
+        MAINTENANCE_HELPER_SHA256="$(sha256sum scripts/buildroot_maintenance.py | awk '\''{ print $1 }'\'')"
+        DESIRED_STAMP="${DESIRED_STAMP}|buildroot_maintenance_sha256=$MAINTENANCE_SHA256|buildroot_maintenance_helper_sha256=$MAINTENANCE_HELPER_SHA256"
         NEED_CLEAN=0
         if [ -f "$STAMP_FILE" ]; then
             CURRENT_STAMP="$(cat "$STAMP_FILE" 2>/dev/null || true)"
@@ -2447,6 +2857,7 @@ docker run "${phase6_docker_args[@]}" "$BUILD_CONTAINER_ID" bash -c '
             rm -rf buildroot/output/legal-info
             make -C buildroot BR2_EXTERNAL=/build/DCENT_OS_Antminer/br2_external_dcentos legal-info
         fi
+        python3 scripts/buildroot_maintenance.py verify --buildroot-root "$PWD/buildroot" --profile openssl-3.6.5-ncurses-6.5-20250720
     '
 echo ""
 
@@ -2546,6 +2957,23 @@ elif [ "$BOARD_POST_IMAGE" = native-sd ]; then
             done
             cp /build/DCENT_OS_Antminer/buildroot/output/images/TESTER_README.txt /build/TESTER_README.txt
         '
+elif [ "$BOARD_POST_IMAGE" = "cv1835-overlay" ]; then
+    echo "--- Phase 7: collecting $TARGET reversible CV1835 p3 overlay from Buildroot output ---"
+    docker run --rm \
+        -v "${VOLUME_NAME}:/build" \
+        "$BUILD_CONTAINER_ID" bash -c '
+            set -e
+            SRC="/build/DCENT_OS_Antminer/buildroot/output/images/'"$TARBALL_NAME"'"
+            MAN="/build/DCENT_OS_Antminer/buildroot/output/images/dcentos-'"$BOARD_PKG_NAME"'-p3-overlay-manifest.json"
+            if [ ! -f "$SRC" ] || [ ! -f "$MAN" ]; then
+                echo "ERROR: expected CV1835 overlay/manifest not produced by post-image.sh: $SRC" >&2
+                ls -la /build/DCENT_OS_Antminer/buildroot/output/images/ >&2 || true
+                exit 1
+            fi
+            cp "$SRC" "/build/'"$TARBALL_NAME"'"
+            cp "$MAN" "/build/dcentos-'"$BOARD_PKG_NAME"'-p3-overlay-manifest.json"
+            ls -la "/build/'"$TARBALL_NAME"'" "/build/dcentos-'"$BOARD_PKG_NAME"'-p3-overlay-manifest.json"
+        '
 elif [ "$BOARD_POST_IMAGE" = "board-script" ]; then
     # am2-s19jpro / AM3 Amlogic / am3-bb: the board's post-image.sh already produced
     # the tarball inside the Buildroot output/images dir. Copy it to /build/
@@ -2586,10 +3014,13 @@ else
         -e DCENT_PROVENANCE_SOURCE_SNAPSHOT="/dcentos-source-snapshot-release/snapshot.json" \
         -e DCENT_PROVENANCE_GIT_OBJECT_REPO="/dcent-git-object-repo" \
         -e DCENT_PROVENANCE_HELPER="/build/DCENT_OS_Antminer/scripts/source_snapshot.py" \
-        -e DCENT_EXTRACTIONS_DIR="/dcent-inputs/files/knowledge-base/extractions/s9" \
+        -e DCENT_EXTRACTIONS_DIR="/dcent-inputs/files/vendor-inputs/extractions/s9" \
         -e DCENT_RELEASE_SIGNING_KEY="$CONTAINER_RELEASE_SIGNING_KEY" \
         -e DCENT_RELEASE_PUBKEY_FILE="$CONTAINER_RELEASE_PUBKEY_FILE" \
         -e DCENT_REQUIRE_RELEASE_KEY="${DCENT_REQUIRE_RELEASE_KEY:-0}" \
+        -e DCENT_S9_STORAGE_PROFILE="${DCENT_S9_STORAGE_PROFILE:-}" \
+        -e DCENT_S9_STOCK95_FPGA="${DCENT_S9_STOCK95_FPGA:-}" \
+        -e DCENT_S9_STOCK95_RECOVERY_FIT="${DCENT_S9_STOCK95_RECOVERY_FIT:-}" \
         -e BOARD_PKG_NAME="$BOARD_PKG_NAME" \
         "${SIGNING_MOUNT_ARGS[@]}" \
         "${BUILD_INPUT_MOUNT_ARGS[@]}" \
@@ -2598,9 +3029,41 @@ else
         "$BUILD_CONTAINER_ID" bash -c '
             set -e
             cd /build/DCENT_OS_Antminer
-            bash scripts/package_sysupgrade.sh \
-                --board "$BOARD_PKG_NAME" \
-                --output "/build/'"$TARBALL_NAME"'"
+            PKG_ARGS=(--board "$BOARD_PKG_NAME" --output "/build/'"$TARBALL_NAME"'")
+            if [ "$BOARD_PKG_NAME" = "am1-s9" ]; then
+                STOCK95_FPGA="${DCENT_S9_STOCK95_FPGA:-}"
+                if [ -z "$STOCK95_FPGA" ]; then
+                    for cand in \
+                        /dcent-inputs/files/vendor-inputs/extractions/s9/system.bit.gz \
+                        /build/DCENT_OS_Antminer/buildroot/output/images/system.bit.gz; do
+                        if [ -f "$cand" ]; then
+                            STOCK95_FPGA="$cand"
+                            break
+                        fi
+                    done
+                fi
+                WANT_PROFILE="${DCENT_S9_STORAGE_PROFILE:-auto}"
+                if [ "$WANT_PROFILE" = "am1-s9-stock95-v1" ] || {
+                    [ "$WANT_PROFILE" = "auto" ] &&
+                    [ -n "$STOCK95_FPGA" ] && [ -f "$STOCK95_FPGA" ] &&
+                    [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ] && [ -f "${DCENT_RELEASE_PUBKEY_FILE}" ] &&
+                    { [ -n "${DCENT_RELEASE_SIGNING_KEY:-}" ] || [ "${DCENT_DROP2_PREPARE:-0}" = "1" ]; }
+                }; then
+                    PKG_ARGS+=(--storage-profile am1-s9-stock95-v1)
+                    if [ -n "$STOCK95_FPGA" ]; then
+                        PKG_ARGS+=(--stock95-fpga "$STOCK95_FPGA")
+                    fi
+                    if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
+                        PKG_ARGS+=(--verify-pubkey "$DCENT_RELEASE_PUBKEY_FILE")
+                    fi
+                    if [ -n "${DCENT_S9_STOCK95_RECOVERY_FIT:-}" ]; then
+                        PKG_ARGS+=(--stock95-recovery-fit "$DCENT_S9_STOCK95_RECOVERY_FIT")
+                    fi
+                elif [ "$WANT_PROFILE" != "auto" ]; then
+                    PKG_ARGS+=(--storage-profile "$WANT_PROFILE")
+                fi
+            fi
+            bash scripts/package_sysupgrade.sh "${PKG_ARGS[@]}"
         '
 fi
 
@@ -2675,58 +3138,29 @@ docker run --rm \
             cp /build/'"$TARBALL_NAME"'.manifest.json /out/
             echo "Manifest:"
             cat /out/'"$TARBALL_NAME"'.manifest.json
+        elif [ "$BOARD_POST_IMAGE" = "cv1835-overlay" ]; then
+            echo "CV1835 reversible p3 overlay archive (fip.bin/gpt.img/p1 untouched):"
+            cp /build/dcentos-'"$BOARD_PKG_NAME"'-p3-overlay-manifest.json /out/
+            cat /out/dcentos-'"$BOARD_PKG_NAME"'-p3-overlay-manifest.json
         else
             echo "Contents:"
             tar tf /out/'"$TARBALL_NAME"' | head -20
         fi
-        if [ "$BOARD_POST_IMAGE" != native-sd ]; then
+        if [ "$BOARD_POST_IMAGE" != native-sd ] && [ "$BOARD_POST_IMAGE" != "cv1835-overlay" ]; then
         case "'"$TARGET"'" in
-            am2-s17pro|am2-s17plus|am2-t17|am2-t17plus)
-            echo ""
-            echo "Package-only non-installable validation:"
-            cd /build/DCENT_OS_Antminer
-            PACKAGE_ONLY_TMP="$(mktemp -d)"
-            trap "rm -rf -- \"$PACKAGE_ONLY_TMP\"" EXIT HUP INT TERM
-            # shellcheck source=/dev/null
-            . ./scripts/lib/sysupgrade_archive_admission.sh
-            dcent_sysupgrade_archive_admit \
-                /out/'"$TARBALL_NAME"' '"$BOARD_PKG_NAME"' "$PACKAGE_ONLY_TMP"
-            tar xf /out/'"$TARBALL_NAME"' -C "$PACKAGE_ONLY_TMP"
-            MANIFEST="$PACKAGE_ONLY_TMP/sysupgrade-'"$BOARD_PKG_NAME"'/MANIFEST.json"
-            python3 ./scripts/lib/sysupgrade_manifest_json.py validate "$MANIFEST"
-            python3 - "$PACKAGE_ONLY_TMP" "$MANIFEST" <<PY
-import hashlib
-import json
-from pathlib import Path
-import sys
-
-root = Path(sys.argv[1])
-manifest = json.loads(Path(sys.argv[2]).read_text(encoding="ascii"))
-if manifest.get("board_target") != "'"$BOARD_PKG_NAME"'":
-    raise SystemExit("S17 package-only manifest has the wrong board target")
-if manifest.get("installable") is not False:
-    raise SystemExit("S17 package-only manifest must declare installable=false")
-toolbox = manifest.get("toolbox")
-if not isinstance(toolbox, dict) or toolbox.get("install_mode") != "package_only_denied":
-    raise SystemExit("S17 package-only manifest must retain package_only_denied")
-if toolbox.get("install_command") is not None or toolbox.get("update_command") is not None:
-    raise SystemExit("S17 package-only manifest must not advertise Toolbox commands")
-for kind in ("kernel", "rootfs", "metadata"):
-    payload = manifest["payloads"][kind]
-    path = root / payload["path"]
-    raw = path.read_bytes()
-    if len(raw) != payload["size"] or hashlib.sha256(raw).hexdigest() != payload["sha256"]:
-        raise SystemExit(f"S17 package-only {kind} payload binding mismatch")
-PY
-            python3 ./scripts/extract_am2_s17_kernel.py verify-fit \
-                --fit "$PACKAGE_ONLY_TMP/sysupgrade-'"$BOARD_PKG_NAME"'/kernel" >/dev/null
-            rm -rf -- "$PACKAGE_ONLY_TMP"
-            trap - EXIT HUP INT TERM
-            ;;
+            #  bcb100-verdict (2026-10-17): am2-s17pro joins the
+            # pre_flash_validate.sh --package-only lane below — its artifact
+            # contract is now the installable target_sysupgrade route (the
+            # wave-19 lane documentation: one-step integrator note). The
+            # standalone package-only non-installable validation lane is
+            # RETIRED: no 17-family board emits package_only_denied any more.
+            #
             # Added by Phase 4B: am3-s19jpro-aml + am3-t21 share structural
-            # tarball validation. The typed manifest helper separately admits
-            # T21 only as package_only_denied; it receives no flash geometry.
-            s9|am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21|am2-s19jpro|am2-s19pro)
+            # tarball validation.
+            #  s17-update: am2-s17plus/am2-t17/am2-t17plus joined this
+            # lane (their manifests are installable target_sysupgrade now,
+            # admitted by the pre-flash Zynq payload profile).
+            s9|am1-s9se|am1-s9k|am3-s19kpro|am3-s19kpro-nopic|am3-s19xp|am3-s19jxp|am3-s19jproa|am3-s19jproplus|am3-s21|am3-s21pro|am3-s21xp|am3-s19jpro-aml|am3-t21|am2-s19jpro|am2-s19pro|am2-s19apro|am2-s19j-classic|am2-s19-sysupgrade|am2-t19-sysupgrade|am2-s19a-sysupgrade|am2-s19plus-sysupgrade|am2-s17e-sysupgrade|am2-t17e-sysupgrade|am2-s19-hydro|am2-t19-hydro|am2-s19pro-hydro|am2-s19pro-plus-hydro|am2-s19xp-hydro|am2-s19exp-hydro|am2-t19pro-hydro|am2-s21-hydro|am2-s21xp-hydro|am2-s21xp-hydro-hv|am2-s21plus-hydro|am2-s21plus-hydro-hv|am2-s21e-hydro|am2-s21e-xp-hydro|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus)
             # End Phase 4B
             # DevOps Q1 finding 4I (2026-05-15): wire pre_flash_validate.sh
             # --package-only for am2-s19jpro so the AM2 signing flow mirrors
@@ -2917,12 +3351,52 @@ if [ "$TOOLCHAIN_SHA256_MANDATORY" = "1" ]; then
                 --artifact-dir /out \
                 --legal-info-dir /build/DCENT_OS_Antminer/buildroot/output/legal-info \
                 "$INVENTORY" >/dev/null
+            # WP-35 / RG-26: deterministically retain the exact verified Buildroot
+            # legal-info tree in per-build evidence BEFORE any later build cleans
+            # or reuses the volume. Raw captures stay private until reviewed.
+            LEGAL_ARCHIVE="/out/${ARTIFACT_NAME}.legal-info.tar.gz"
+            tar --sort=name \
+                --mtime="@${SOURCE_DATE_EPOCH}" \
+                --owner=0 --group=0 --numeric-owner \
+                -C /build/DCENT_OS_Antminer/buildroot/output \
+                -cf - legal-info | gzip -n > "${LEGAL_ARCHIVE}.tmp"
+            mv -f "${LEGAL_ARCHIVE}.tmp" "$LEGAL_ARCHIVE"
+            python3 - "$LEGAL_ARCHIVE" "$INVENTORY" "/out/${ARTIFACT_NAME}.legal-info.meta.json" \
+                "$TARGET" "$BUILD_ARCH" "$BUILDROOT_REPOSITORY" "$BUILDROOT_COMMIT" "$SOURCE_DATE_EPOCH" <<'PYMETA'
+import hashlib, json, os, sys
+arc, inv, out, target, arch, repo, commit, epoch = sys.argv[1:9]
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+meta = {
+    "schema": "org.dcentral.dcentos.legal-info-retention.v1",
+    "target": target,
+    "arch": arch,
+    "buildroot_repository": repo,
+    "buildroot_commit": commit,
+    "source_date_epoch": int(epoch),
+    "inventory_sha256": sha(inv),
+    "archive": {"path": os.path.basename(arc), "size": os.path.getsize(arc), "sha256": sha(arc)},
+    "review_state": "private-unreviewed",
+}
+with open(out, "w", encoding="utf-8", newline="\n") as fh:
+    json.dump(meta, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+PYMETA
         '
     [ -f "$BUILDROOT_LEGAL_INVENTORY_PATH" ] || {
         echo "ERROR: Buildroot legal-info inventory was not emitted" >&2
         exit 1
     }
+    [ -f "$OUTPUT_DIR/${TARBALL_NAME}.legal-info.tar.gz" ] || {
+        echo "ERROR: Buildroot legal-info archive was not retained (WP-35)" >&2
+        exit 1
+    }
     echo "Buildroot legal-info inventory: $BUILDROOT_LEGAL_INVENTORY_PATH"
+    echo "Buildroot legal-info archive:   $OUTPUT_DIR/${TARBALL_NAME}.legal-info.tar.gz"
 
     RUST_INVENTORY_PATH="$OUTPUT_DIR/${TARBALL_NAME}.rust-dependencies.json"
     python3 "$SCRIPT_DIR/rust_dependency_inventory.py" generate \
@@ -2975,6 +3449,7 @@ if [ "$TOOLCHAIN_SHA256_MANDATORY" = "1" ]; then
         --cargo-build-script "$SCRIPT_DIR/build-dcentrald.sh" \
         --buildroot-repository "$BUILDROOT_REPOSITORY" \
         --buildroot-commit "$BUILDROOT_COMMIT" \
+        --buildroot-maintenance --buildroot-maintenance-profile openssl-3.6.5-ncurses-6.5-20250720 \
         "${SOURCE_CLOSURE_CONFIG_ARGS[@]}" \
         --external-tree "$PROJECT_DIR/br2_external_dcentos" \
         --toolchain-id "$DCENT_TOOLCHAIN_ID" \
@@ -3267,6 +3742,7 @@ if [ -n "$PRODUCER" ]; then
     # exact primary bytes. Companions are byte copies of its in-image pair.
     python3 "$SCRIPT_DIR/release_runtime_exports.py" export \
         --artifact "$OUTPUT_DIR/$TARBALL_NAME" --board-target "$PRODUCER_BOARD" \
+        --artifact-kind "$PRODUCER_ARTIFACT_KIND" \
         --channel "${DCENT_RELEASE_CHANNEL:-beta}" --version "$FW_VERSION" \
         --hardware-recipe "${DCENT_RELEASE_HARDWARE_RECIPE:-board-default}" \
         --pubkey "$DCENT_RELEASE_PUBKEY_FILE" >/dev/null
@@ -3323,12 +3799,12 @@ fi
 
 echo ""
 if [ "$TARGET" = "am2-s19jpro" ]; then
-    echo "Next (Phase 3 — S19j Pro .139):"
-    echo "  scp -O \"$OUTPUT_DIR/$TARBALL_NAME\" root@203.0.113.139:/data/"
-    echo "  ssh root@203.0.113.139 'sysupgrade --test /data/$TARBALL_NAME'"
+    echo "Next (Phase 3 — S19j Pro):"
+    echo "  scp -O \"$OUTPUT_DIR/$TARBALL_NAME\" root@MINER_IP:/data/"
+    echo "  ssh root@MINER_IP 'sysupgrade --test /data/$TARBALL_NAME'"
     echo "  DO NOT flash until: (a) am2-s19j kernel extracted, (b) dcentrald config"
-    echo "                      finalized by Agent C, (c) inactive UBI slot volume"
-    echo "                      counts verified (see feedback_ubi_inactive_slot_volume_mismatch.md)."
+    echo "                      finalized, (c) inactive UBI slot volume"
+    echo "                      counts verified."
 elif [ "$TARGET" = "am3-s19xp" ]; then
     echo "Management-only package-format artifact ready for $TARGET:"
     echo "  $OUTPUT_DIR/$TARBALL_NAME"
@@ -3350,8 +3826,8 @@ elif [ "$TARGET" = "am3-s19jproplus" ]; then
     echo "Use dcent amlogic-route with exact observed PCB, lock epoch, geometry,"
     echo "MAC, package, backup, and restore proof. Model-only installation remains denied."
 elif [ "$TARGET" = "am3-s21" ]; then
-    echo "Next (Wave 0c — S21 .135 dry-run):"
-    echo "  dcent install 203.0.113.135 -f \"$OUTPUT_DIR/$TARBALL_NAME\" --artifact-dir <restore_verified_dir> --plan"
+    echo "Next (Wave 0c — S21 dry-run):"
+    echo "  dcent install MINER_IP -f \"$OUTPUT_DIR/$TARBALL_NAME\" --artifact-dir <restore_verified_dir> --plan"
     echo ""
     echo "Then native NAND write is DESTRUCTIVE and operator-gated:"
     echo "  scripts/build_amlogic_native_install.sh --variant s21"
@@ -3363,11 +3839,11 @@ elif [ "$TARGET" = "am3-s21pro" ] || [ "$TARGET" = "am3-s21xp" ]; then
     echo "No live write is authorized: exact EEPROM geometry, backup/readback,"
     echo "physical recovery, and an operator-approved bench plan remain required."
 elif [ "$TARGET" = "am3-s19kpro" ]; then
-    echo "Next (Phase K — S19k Pro .78 dry-run):"
-    echo "  dcent install 203.0.113.78 -f \"$OUTPUT_DIR/$TARBALL_NAME\" --artifact-dir <restore_verified_dir> --plan"
+    echo "Next (Phase K — S19k Pro dry-run):"
+    echo "  dcent install MINER_IP -f \"$OUTPUT_DIR/$TARBALL_NAME\" --artifact-dir <restore_verified_dir> --plan"
     echo ""
     echo "Then Phase L (live install, DESTRUCTIVE — operator-gated):"
-    echo "  dcent install 203.0.113.78 -f \"$OUTPUT_DIR/$TARBALL_NAME\" --artifact-dir <restore_verified_dir>"
+    echo "  dcent install MINER_IP -f \"$OUTPUT_DIR/$TARBALL_NAME\" --artifact-dir <restore_verified_dir>"
     echo "  Add --accept-vnish-aml-rootfs-window only when the detected source is VNish"
     echo "  and the operator has separately acknowledged that source-specific route."
     echo ""
@@ -3393,7 +3869,7 @@ elif [ "$TARGET" = "am3-t21" ]; then
     echo "Pending: Phase 4C revert-to-stock + bench unit acquisition."
 # End Phase 4B
 elif [ "$TARGET" = "am3-bb" ] || [ "$TARGET" = "am3-bb-s19jpro" ] || [ "$TARGET" = "am3-bb-s19jpro-payload" ]; then
-    echo "Next (AM3 BB .79 SD-card first boot):"
+    echo "Next (AM3 BB SD-card first boot):"
     echo "  Inspect \"$OUTPUT_DIR/$TARBALL_NAME\""
     if [ -f "$OUTPUT_DIR/${TARBALL_NAME}.sig" ]; then
         echo "  Signature:    $OUTPUT_DIR/${TARBALL_NAME}.sig (ed25519)"
@@ -3411,7 +3887,7 @@ elif [ "$TARGET" = "am3-bb" ] || [ "$TARGET" = "am3-bb-s19jpro" ] || [ "$TARGET"
     fi
     echo "JTAG + serial recovery: see br2_external_dcentos/board/beaglebone/am3-bb/README.md"
 elif [ "$TARGET" = "am3-bb-s19jpro-vnish" ]; then
-    echo "Next (AM3 BB .79 VNish boot.bin SD prototype — Phase 1B):"
+    echo "Next (AM3 BB VNish boot.bin SD prototype — Phase 1B):"
     echo "  Image:    $OUTPUT_DIR/$TARBALL_NAME"
     echo "  Manifest: $OUTPUT_DIR/dcentos-am3-bb-s19jpro-vnish-bootbin.manifest.json"
     echo ""
@@ -3427,11 +3903,11 @@ elif [ "$TARGET" = "am3-bb-s19jpro-vnish" ]; then
     echo "Flash:  dd if=\"$OUTPUT_DIR/$TARBALL_NAME\" of=/dev/sdX bs=4M status=progress"
     echo "        (or DCENT_OS_Antminer/scripts/write_am3_bb_sd_physical_windows.ps1 as Administrator)"
     echo ""
-    echo "DO NOT call this image cold-boot-proven until .79 boots it, exposes"
+    echo "DO NOT call this image cold-boot-proven until the unit boots it, exposes"
     echo "SSH/MCP/dashboard, and submits accepted shares from S82dcentrald."
 else
-    echo "Next (from runbook $PROJECT_DIR/docs/reviews/2026-04-16_flash_runbook_203.0.113.118.md):"
-    echo "  scp -O \"$OUTPUT_DIR/$TARBALL_NAME\" root@203.0.113.118:/data/"
-    echo "  ssh root@203.0.113.118 'sysupgrade --test /data/$TARBALL_NAME'"
+    echo "Check the install guide for your model before continuing:"
+    echo "  scp -O \"$OUTPUT_DIR/$TARBALL_NAME\" root@MINER_IP:/data/"
+    echo "  ssh root@MINER_IP 'sysupgrade --test /data/$TARBALL_NAME'"
 fi
 echo "==================================================================="

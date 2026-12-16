@@ -34,7 +34,7 @@ class ReleaseAm2BootTests(unittest.TestCase):
     def test_template_is_existing_literal_sd_path_without_nand_mutation(self):
         source = boot.source_environment().decode()
         self.assertIn("root=/dev/mmcblk0p2 rootfstype=squashfs ro", source)
-        self.assertIn("uenvcmd=load mmc 0 0x3FFFFC0 u-boot.img && go 0x4000000", source)
+        self.assertIn("uenvcmd=load mmc 0 0x3FFFFC0 u-boot.img && dcache flush && icache flush && go 0x4000000", source)
         for mutation in ("nand write", "nand erase", "saveenv", "fw_setenv"):
             self.assertNotIn(mutation, source)
 

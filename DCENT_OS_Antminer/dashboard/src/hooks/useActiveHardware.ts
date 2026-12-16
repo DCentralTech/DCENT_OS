@@ -1,5 +1,5 @@
 // Shared chain/chip context for advanced mode components
-// Uses React context (NOT Zustand) to avoid conflicts with other sprint agents modifying the store
+// Uses React context (NOT Zustand) to avoid conflicts with parallel feature branches modifying the store
 
 import React, { createContext, useContext, useState, useCallback } from 'react';
 

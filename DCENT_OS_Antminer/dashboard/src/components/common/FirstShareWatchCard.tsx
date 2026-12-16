@@ -156,11 +156,21 @@ function buildSteps(
   const authFailed = normalizePoolStatus(poolStatus) === 'auth_failed';
   const baselineAccepted = baseline?.accepted ?? 0;
   const baselineRejected = baseline?.rejected ?? 0;
-  const hasRecentShareEvent = history.length > 0 || (posture?.shares.recent_events?.length ?? 0) > 0;
-  const submitted = sharesUnresolved(status) > 0
-    || accepted > baselineAccepted
+  // An unresolved write can have sent zero bytes. Only a pool verdict or
+  // a counter delta proves submission; old/local history cannot arm this step.
+  const hasRecentPoolVerdict = baseline !== null && [
+    ...history,
+    ...(posture?.shares.recent_events ?? []),
+  ].some(event => {
+    const result = String(event.result ?? '').toLowerCase();
+    return (result === 'accepted' || result === 'rejected')
+      && Number.isFinite(event.timestamp_ms)
+      && event.timestamp_ms >= baseline.capturedAt;
+  });
+  const submitted = accepted > baselineAccepted
     || rejected > baselineRejected
-    || hasRecentShareEvent;
+    || hasRecentPoolVerdict;
+  const unresolved = sharesUnresolved(status);
 
   return [
     {
@@ -199,9 +209,11 @@ function buildSteps(
       id: 'submitted',
       label: 'First share submitted',
       done: submitted,
-      detail: sharesUnresolved(status) > 0
-        ? `${sharesUnresolved(status)} share submission awaiting pool response.`
-        : 'Waiting for a real share result or pending submission counter.',
+      detail: submitted
+        ? 'A pool verdict confirms that a share reached the pool.'
+        : unresolved > 0
+          ? `${unresolved} unresolved share write attempt${unresolved === 1 ? '' : 's'}; pool receipt is not confirmed.`
+          : 'Waiting for a pool verdict to confirm submission.',
     },
     {
       id: 'accepted',

@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import struct
+import subprocess
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
@@ -61,3 +62,63 @@ def test_plan_retains_public_transport_identity_and_no_key_material(tmp_path, mo
     assert receipt["device_contact"] == "none"
     assert not (tmp_path/"card.img").exists()
     assert "private" not in repr(receipt["transport"])
+
+
+# --- the ext4 epoch determinism law (ADVERSARIAL-S22 S22-3) -------------------
+#
+# The am3-bb recovery-media mke2fs call carried NO epoch pin: the ext4
+# s_wtime family floated with the wall clock run-to-run — the exact
+# SD-ADV-M1 defect class, one producer left behind. The law here matches
+# release_native_sd.py: BOTH env names pinned to one epoch, and the pin
+# overrides anything inherited from os.environ (a leaked SOURCE_DATE_EPOCH
+# must never silently move the "pinned" epoch on mke2fs >=1.47).
+
+
+def test_mke2fs_epoch_pin_is_both_names_one_epoch():
+    assert producer.EPOCH_PIN_ENV == {
+        "E2FSPROGS_FAKE_TIME": "1700000000",
+        "SOURCE_DATE_EPOCH": "1700000000",
+    }
+
+
+def test_mke2fs_call_site_carries_the_epoch_pin():
+    source = SOURCE.read_text(encoding="utf-8")
+    start = source.index('run(["mke2fs')
+    end = source.index("run(", start + 1)  # the next tool call after mke2fs
+    call_site = source[start:end]
+    assert "env_extra=dict(EPOCH_PIN_ENV)" in call_site, (
+        "the mke2fs invocation must pass the both-names epoch pin — "
+        "S22-3 regressed if this call site lost it"
+    )
+    # The law's other half: the random directory hash seed must be bound to
+    # the capsule-derived identity (live-proven on mke2fs 1.47.2: without
+    # hash_seed, 16 superblock bytes at s_hash_seed float across builds even
+    # with both epoch names pinned — release_native_sd.py binds it too).
+    assert "hash_seed=" in call_site and "-U" in call_site, (
+        "the mke2fs invocation must bind the directory hash seed to the "
+        "same capsule-derived identity as the UUID"
+    )
+
+
+def test_epoch_pin_overrides_a_leaked_source_date_epoch(tmp_path, monkeypatch):
+    seen = {}
+
+    class FakeResult:
+        returncode = 0
+        stdout = ""
+
+    def fake_run(argv, *, cwd, text, stdout, stderr, check, env):
+        seen["argv"] = argv
+        seen["env"] = env
+        return FakeResult()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    # A hostile inherited epoch (the Buildroot recipe-export shape): the
+    # call-site pin must win over it, and LC_ALL stays pinned too.
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "9999999999")
+    monkeypatch.setenv("E2FSPROGS_FAKE_TIME", "9999999999")
+    producer.run(["mke2fs", "-q"], cwd=tmp_path, env_extra=dict(producer.EPOCH_PIN_ENV))
+    assert seen["argv"] == ["mke2fs", "-q"]
+    assert seen["env"]["E2FSPROGS_FAKE_TIME"] == "1700000000"
+    assert seen["env"]["SOURCE_DATE_EPOCH"] == "1700000000"
+    assert seen["env"]["LC_ALL"] == "C"

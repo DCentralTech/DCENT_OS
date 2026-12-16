@@ -1,4 +1,5 @@
 import { DCENT_DOCS_URL } from '../../utils/links';
+import { MODE_DESCRIPTIONS } from '../../utils/constants';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useMinerStore } from '../../store/miner';
 import { api } from '../../api/client';
@@ -63,6 +64,8 @@ import {
   isHardwareToolVisible,
   type PlatformCapabilities,
   type PlatformTier,
+  heatingAvailability,
+  nextDashboardMode,
 } from '../../utils/platformCapabilities';
 import type { OperatingMode } from '../../api/types';
 import type { DeviceCapabilityDescriptor } from '../../api/generated/capability';
@@ -87,7 +90,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Overview', icon: <IconOverview />, section: 'instruments', blurb: 'live anomalies + chain truth' },
   { id: 'console', label: 'Console', icon: <IconTerminal />, section: 'instruments', shortcut: ADVANCED_SHORTCUT_KEYS.console, blurb: 'daemon logs · run diagnostics' },
   { id: 'chipmap', label: 'Chip Map', icon: <IconChipMap />, section: 'instruments', shortcut: ADVANCED_SHORTCUT_KEYS.chipmap, blurb: 'per-chip health · hotspots' },
-  { id: 'sv2', label: 'Protocol', icon: <IconProtocol />, section: 'instruments', shortcut: ADVANCED_SHORTCUT_KEYS.sv2, blurb: 'stratum · job templates · sv2' },
+  { id: 'templates', label: 'Own Templates', icon: <IconProtocol />, section: 'instruments', shortcut: ADVANCED_SHORTCUT_KEYS.templates, blurb: 'job declaration and template status' },
   { id: 'beatlab', label: 'Beat Lab', icon: <IconAsic />, section: 'instruments', blurb: 'turn ASIC nonces into music' },
   // Hardware — the bench
   { id: 'fpga', label: 'FPGA Regs', icon: <IconFpga />, section: 'hardware', shortcut: ADVANCED_SHORTCUT_KEYS.fpga, blurb: 'mmio register inspector' },
@@ -129,9 +132,9 @@ const PAGE_META: Record<string, { title: string; description: string }> = {
     title: 'Chip Map',
     description: 'Per-chip health, hotspots, and which die is dragging the chain down.',
   },
-  sv2: {
-    title: 'Protocol Inspector',
-    description: 'Stratum frames on the wire — V1, V2, version-rolling, share submissions.',
+  templates: {
+    title: 'Own Templates',
+    description: 'Job declaration and template status.',
   },
   fpga: {
     title: 'FPGA Registers',
@@ -353,6 +356,7 @@ function AdvancedPage({
   caps: PlatformCapabilities;
   tier: PlatformTier;
 }) {
+  const liveSv2 = useMinerStore(s => Boolean(s.status?.pool?.sv2_session));
   const primaryPage = getPrimaryPage(page);
 
   // A gated-out hardware tool must not be reachable even if `currentPage`
@@ -391,15 +395,15 @@ function AdvancedPage({
       case 'session': return <SessionShareExportPanel />;
       case 'audit': return <AuditLogPanel />;
       case 'debug': return <SystemDebug />;
-      case 'sv2':
+      case 'templates':
         return (
           <HackerTabbedPage
-            pageId="sv2"
+            pageId="templates"
             currentPage={page}
             onSelectPage={setCurrentPage}
             tabs={[
-              { label: 'Inspector', content: <Sv2ProtocolInspector /> },
-              { id: 'templates', label: 'Own Templates', content: <JobDeclarationPanel /> },
+              { label: 'Own Templates', content: <JobDeclarationPanel /> },
+              ...(liveSv2 ? [{ id: 'inspector', label: 'Inspector', content: <Sv2ProtocolInspector /> }] : []),
             ]}
           />
         );
@@ -446,7 +450,7 @@ function DiagnosticsTabs({ currentPage, setCurrentPage }: { currentPage: string;
  * AnomalyPanel + companion card sit at the top because they're load-bearing
  * "is anything on fire" signals.
  *
- *  Agent D: Adds a phone-mode disclaimer + tool search/filter input
+ *  Adds a phone-mode disclaimer + tool search/filter input
  * to make the 32-tool grid usable on small viewports.
  */
 function AdvancedOverview({
@@ -701,6 +705,7 @@ function AdvancedDashboardInner() {
   const toggleSidebar = useMinerStore(s => s.toggleSidebar);
   const systemInfo = useMinerStore(s => s.systemInfo);
   const mode = useMinerStore(s => s.mode);
+  const heating = useMinerStore(heatingAvailability);
   const status = useMinerStore(s => s.status);
   const { switchMode } = useModeNavigation();
   const liveTopbarWallWatts = getLiveWallWatts(status?.power);
@@ -845,18 +850,20 @@ function AdvancedDashboardInner() {
         description: 'Return to the standard operations dashboard.',
         keywords: ['standard', 'mining mode'],
       },
-      {
+    ];
+    if (heating === 'available') {
+      actions.push({
         id: 'action-heater',
-        label: 'Switch to Space Heater Mode',
+        label: 'Switch to Heating Mode',
         category: 'Mode',
         action: () => { void switchMode('heater'); },
         description: 'Switch to the simplified heater-first dashboard.',
         keywords: ['heater', 'simple mode'],
-      },
-    ];
+      });
+    }
 
     return [...navItems, ...subtools, ...actions];
-  }, [setCurrentPage, switchMode, gatedNavItems, isToolVisible]);
+  }, [setCurrentPage, switchMode, gatedNavItems, isToolVisible, heating]);
 
   const version = systemInfo?.version || status?.firmware_version || '---';
   const ipDisplay = hostname;
@@ -985,16 +992,13 @@ function AdvancedDashboardInner() {
             {collapsed && (
               <button
                 className="nav-item"
-                onClick={async () => {
-                  const newMode = mode === 'hacker' ? 'standard' : mode === 'standard' ? 'heater' : 'hacker';
-                  void switchMode(newMode);
-                }}
-                title={`Mode: ${mode} (click to cycle)`}
-                aria-label={`Current mode: ${mode}. Click to cycle mode.`}
+                onClick={() => { void switchMode(nextDashboardMode(useMinerStore.getState())); }}
+                title={`Mode: ${MODE_DESCRIPTIONS[mode].title} (click to cycle)`}
+                aria-label={`Current mode: ${MODE_DESCRIPTIONS[mode].title}. Click to cycle mode.`}
                 style={{ justifyContent: 'center', marginBottom: 4 }}
               >
                 <span className="nav-icon adv-mode-cycle-glyph">
-                  {mode === 'heater' ? 'HTR' : mode === 'standard' ? 'STD' : 'ADV'}
+                  {MODE_DESCRIPTIONS[mode].shortTitle}
                 </span>
               </button>
             )}
@@ -1077,7 +1081,7 @@ function AdvancedDashboardInner() {
               Wave-9 ZONE-E: the duplicate tabbar search input was dropped — the
               sidebar filter is the single canonical entry; these tabs still
               react to `navQuery` so the two nav surfaces stay in lock-step. */}
-          <div className="hacker-tool-tabbar" role="tablist" aria-label="Hacker tools">
+          <div className="hacker-tool-tabbar" role="tablist" aria-label="Advanced tools">
             {gatedNavItems.filter(navMatches).map(item => {
               const isActive = activePage === item.id;
               return (

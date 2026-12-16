@@ -80,6 +80,20 @@ const MIDSTATE_CNT_LOG2: u32 = 2;
 /// ASIC Register Bible: CORE_NUM=0x18 (24), multiply by 28 = 672 actual cores.
 const NUM_CORES_ON_CHIP: u32 = 672;
 
+/// Raw BM1397 chip address field from the big-endian nonce word: nonce bits
+/// `[21:14]` — the S17-era nonce-space division law
+/// (`(uint8)(nonce >> 14) & 0xFF`, divided by the chain address interval by
+/// the caller). Corpus evidence (adjudication
+///  §9 "Adjudication (2026-10-11)"`):
+/// stock T17/T17e/S17e cgminer `get_asic_id@23378.c`, S17 factory jigs
+/// `BHB07601_check_nonce@20DC4.c` / `single_BM1397_check_nonce@28910.c`, and
+/// the in-repo `dcentrald-common::bm1397_s17_bhb07601::nonce_asic_index`.
+/// NOT the S19-generation `[24:17]` field (that law belongs to
+/// BM1362/66/68/70; BM1398 is `[23:16]`).
+pub const fn bm1397_chip_addr_from_nonce(nonce: u32) -> u8 {
+    ((nonce >> 14) & 0xFF) as u8
+}
+
 /// BM1397 register addresses.
 ///
 /// IMPORTANT: These are DIFFERENT from BM1387 register addresses!
@@ -446,7 +460,15 @@ impl ChipDriver for Bm1397Driver {
 
         // --- Step 7: Set Ticket Mask (difficulty filter) ---
         // ESP-Miner Step 9. Set before frequency ramp.
-        let difficulty = 256;
+        // M-01: engine default difficulty 256 (MinerProfile SSOT), resolvable
+        // by the adaptive share-difficulty policy (default OFF = 256
+        // byte-identical).
+        let difficulty = dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+            &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+            MinerProfile::for_chip(CHIP_ID)
+                .map(|profile| profile.hardware_difficulty)
+                .unwrap_or(256),
+        );
         let mask = self.ticket_mask(difficulty);
         let (w0, w1) = fifo_bm1397_write_reg_bcast(regs::TICKET_MASK, mask);
         tracing::info!(
@@ -845,28 +867,53 @@ impl ChipDriver for Bm1397Driver {
         //
         // BM1397 NONCE DECODING DIFFERENCE from BM1387:
         //   BM1387: chip_index = (nonce >> 2) & 0x3F  (nonce bits [7:2], 6 bits)
-        //   BM1397: chip_addr  = (nonce >> 17) & 0xFF  (nonce bits [24:17], 8 bits)
+        //   BM1397: chip_addr  = (nonce >> 14) & 0xFF (nonce bits [21:14], 8 bits)
         //           chip_index = chip_addr / address_interval
         //
-        // The address_interval = 256 / chip_count. For 48 chips: interval = 5.
-        // We return chip_addr raw; the caller divides by address_interval.
+        // The address_interval = 256 / chip_count (S17 jig: 48 -> 5). We return
+        // chip_addr raw; the caller divides by address_interval (the dispatcher
+        // does it via `LinearAddressPlan::dense_index`, mirroring stock's
+        // `(uint8)(nonce >> 14) / addrInterval`).
+        //
+        // FIELD POSITION — S17-era law `[21:14]`, corrected 2026-10-11
+        // (lane `prod-ready/bm1397-decode-20261011`; this code previously read
+        // the S19-generation `[24:17]` field). Verified corpus evidence, all
+        // re-read from the held `.dec` trees (adjudication:
+        //  §9 "Adjudication (2026-10-11)"`):
+        //   - T17/T17e/S17e stock cgminer `get_asic_id@23378.c` (byte-identical
+        //     across all three trees):
+        //     `get_asic_id(nonce) = (uint8)(nonce.v >> 14) / addrInterval`
+        //     (stock default 4 when the config value is 0; S17e
+        //     `software_set_address@26D1C.c` sets `dev->addrInterval = 5`).
+        //   - S17 factory jig `BHB07601_check_nonce@20DC4.c` (48-ASIC BM1397
+        //     board, 672 cores): `which_asic = (uint8)(buf[1] >> 14) /
+        //     gChain_Asic_Interval`, `buf[1]` = the nonce word.
+        //   - S17 jig `single_BM1397_check_nonce@28910.c`: identical
+        //     `(uint8)(v2 >> 14) / gChain_Asic_Interval`.
+        //   - Same law already pinned in-repo by
+        //     `dcentrald-common::bm1397_s17_bhb07601::nonce_asic_index`
+        //     (`(nonce>>14)/interval`, from the same jig evidence).
+        // Generation table (house Bible §"Nonce Space Partitioning", corrected):
+        //   BM1396/1397 (S17/T17 family): chip = nonce[21:14] / interval
+        //   BM1398 (S19/S19 Pro):         chip = nonce[23:16] / interval
+        //   BM1362/66/68/70 (S19j+/S21):  chip = nonce[24:17] / interval
+        // The core field (10-bit small core `{nonce[30:22]<<1, LSB}`) is NOT
+        // decoded into NonceResult; stock and the factory jig disagree on the
+        // LSB source (cgminer `get_core_id@23338.c` uses nonce bit 15 via
+        // `HIBYTE>>7`; the jig `BM1397_get_core_id@2622C.c` uses bit 31) —
+        // documented in the adjudication; no production consumer today.
         //
         // RESOLVED 2026-06-10 (goldmine ranks-40-50, live Ghidra bridge):
-        // `gChain_Asic_Interval` is a config-driven address STRIDE set in the S17 jig's
-        // `read_config@183E4` per hashboard type (`.bss` global @ 0x00230f84). For the
-        // BM1397 board (BHB07601, AsicType 0x1397 = 5015, 672 cores) it is hardcoded to 5
-        // for a 48-ASIC chain; other boards: BHB91601 (BM1391) = 3, BHB91603 = 2. The jig
-        // nonce decode `BHB07601_check_nonce@20DC4` computes
-        // `which_asic = (uint8)(buf[1] >> 14) / gChain_Asic_Interval` — confirming DCENT's
-        // existing `nonce_word2 >> 14` field. The stride is simply `256 / chips_per_chain`
-        // (48 -> 5, matching the hardcode). Per-model BM1397 chip counts
+        // `gChain_Asic_Interval` is a config-driven address STRIDE set in the S17
+        // jig's `read_config@183E4` per hashboard type (`.bss` global @
+        // 0x00230f84). For the BM1397 board (BHB07601, AsicType 0x1397 = 5015,
+        // 672 cores) it is hardcoded to 5 for a 48-ASIC chain; other boards:
+        // BHB91601 (BM1391) = 3, BHB91603 = 2. Per-model BM1397 chip counts
         // (stock-RE 2026-08-27, A1 §V2): T17 = 30/chain -> interval 8,
         // T17+ = 44 -> 5 (44, not 45: stock `07702_pattern_44.txt` + VNish 3.0.5
         // factory tables; see the pinned test below), S17 jig BHB07601 = 48
-        // -> 5, S17+ = 65 -> 3. So DCENT's `address_interval = 256 / chip_count`
-        // formula is CORRECT and chip-count-general — the on-binary constant is
-        // just the 48-chip instance, NOT a hidden permutation. No behavior
-        // change; gap closed.
+        // -> 5, S17+ = 65 -> 3. So the `address_interval = 256 / chip_count`
+        // formula is CORRECT and chip-count-general.
         // Source: goldmine `deliverables/RANKS_40_50_DESK_RE.md` (rank 49 / C02).
         //
         // BM1397 job_id extraction: byte7 & 0xFC (upper 6 bits = job_id).
@@ -881,9 +928,10 @@ impl ChipDriver for Bm1397Driver {
         // Midstate slot index: low 2 bits of hw_work_id.
         let midstate_idx = (hw_work_id & ((1 << MIDSTATE_CNT_LOG2) - 1)) as u8;
 
-        // BM1397 chip address in nonce bits [24:17] (8 bits).
-        // Contrast: BM1387 uses nonce bits [7:2] (6 bits).
-        let chip_addr = ((nonce >> 17) & 0xFF) as u8;
+        // BM1397 chip address in nonce bits [21:14] (8 bits) — the S17-era
+        // nonce-space division law (see the corpus citations above).
+        // Contrast: BM1387 uses nonce bits [7:2]; the S19+ family uses [24:17].
+        let chip_addr = bm1397_chip_addr_from_nonce(nonce);
 
         Ok(NonceResult {
             nonce,
@@ -924,6 +972,15 @@ impl ChipDriver for Bm1397Driver {
             dcentrald_common::TicketMaskEncoding::BitReversed,
             difficulty,
         )
+    }
+
+    fn write_runtime_ticket_mask(&self, chain: &mut FpgaChain, mask: u32) -> Result<()> {
+        // M-01 adaptive policy hook: same FIFO broadcast write class
+        // init_chain's Step 7 uses.
+        let (w0, w1) = fifo_bm1397_write_reg_bcast(regs::TICKET_MASK, mask);
+        chain.write_cmd(w0);
+        chain.write_cmd(w1);
+        Ok(())
     }
 
     fn pll_params(&self, freq_mhz: u16) -> PllConfig {
@@ -1060,5 +1117,108 @@ mod ranks_40_50_desk_re_tests {
         // but no held stock/VNish artifact declares a 45-chip T17+ chain. Keep the
         // correct chip count pinned so the old operator note cannot silently return.
         assert_ne!(interval(45), 8, "45-chip T17+ note is retired; use 44");
+    }
+}
+
+#[cfg(test)]
+mod s17_era_nonce_field_tests {
+    //! Constant-regression pins for the S17-era nonce-space division law,
+    //! corrected 2026-10-11 (lane `prod-ready/bm1397-decode-20261011`).
+    //! Every literal below is the corpus law re-verified from the held
+    //! pre-decompilations — adjudication:
+    //!  §9 "Adjudication (2026-10-11)"`.
+    //!
+    //! - chip field = `(uint8)(nonce >> 14)` — nonce bits **[21:14]**:
+    //!   stock T17/T17e/S17e cgminer `get_asic_id@23378.c` (byte-identical in
+    //!   all three trees), S17 factory jigs `BHB07601_check_nonce@20DC4.c`
+    //!   and `single_BM1397_check_nonce@28910.c`.
+    //! - dense chip = chip field ÷ address interval (stock default 4 when the
+    //!   config value is 0; BHB07601 hardcodes 5 for its 48-ASIC chain).
+    //! - the 10-bit small-core field (`BM1397_get_core_id@2622C.c`
+    //!   `(nonce>>31) | 2*((nonce>>22)&0x1FF)`) is NOT decoded here; see the
+    //!   adjudication for the stock-vs-jig core-LSB divergence.
+    use super::*;
+
+    /// The chip byte is bits [21:14] and NOTHING else leaks in: bit [22]
+    /// (core field LSB-adjacent) and bits [13:0] (free) must not shift the
+    /// value. The pin also proves the old wrong `[24:17]` field genuinely
+    /// disagrees on the same vector, so this test can never pass vacuously.
+    #[test]
+    fn bm1397_chip_field_is_nonce_bits_21_14() {
+        let nonce = (0x1FFu32 << 22) | (0x2Au32 << 14) | 0x3FFF;
+        assert_eq!(
+            bm1397_chip_addr_from_nonce(nonce),
+            0x2A,
+            "chip field must read nonce bits [21:14]"
+        );
+        // Same nonce through the retired S19-generation [24:17] window reads
+        // different bits — the two layouts disagree on this vector.
+        assert_ne!(((nonce >> 17) & 0xFF) as u8, 0x2A);
+        // Boundary values of the 8-bit field.
+        assert_eq!(bm1397_chip_addr_from_nonce(0x0000_3FFF), 0x00);
+        assert_eq!(bm1397_chip_addr_from_nonce((0xFFu32 << 14) | 0x00FF), 0xFF);
+    }
+
+    /// Division law `chip_addr / addr_interval` via the generation-shared
+    /// SSOT helper, with the stock default interval 4 (`get_asic_id@23378.c`
+    /// substitutes 4 when `dev->addrInterval == 0`) and the BHB07601
+    /// hardcode 5. Zero interval fails safe (`None`), never divides by zero.
+    #[test]
+    fn bm1397_chip_index_division_matches_stock_get_asic_id() {
+        use crate::drivers::bm139x::chip_index_for_addr_interval;
+        assert_eq!(chip_index_for_addr_interval(0x2A, 4), Some(10), "42/4 stock default");
+        assert_eq!(chip_index_for_addr_interval(0x2A, 5), Some(8), "42/5 BHB07601");
+        assert_eq!(chip_index_for_addr_interval(0x2A, 0), None, "zero interval fails safe");
+        // Max on-ladder address of the 48-chip BHB07601 chain: 47*5 = 235.
+        assert_eq!(chip_index_for_addr_interval(235, 5), Some(47));
+        // An off-ladder address (S17 stock tolerates the sub-address residue
+        // because the division drops it; the host-side guard is elsewhere).
+        assert_eq!(chip_index_for_addr_interval(236, 5), Some(47));
+    }
+
+    /// End-to-end `decode_nonce` contract: `chip_index` carries the RAW
+    /// hardware address (the caller divides — the dispatcher does it via
+    /// `LinearAddressPlan::dense_index`, mirroring stock). Walk the full
+    /// BHB07601 ladder 0,5,...,235 and assert every ordinal round-trips,
+    /// with core-field bits [30:22] and free bits [13:0] set.
+    #[test]
+    fn bm1397_decode_nonce_returns_raw_bhb07601_ladder_address() {
+        let drv = Bm1397Driver;
+        for ordinal in 0u16..48 {
+            let addr = (ordinal * 5) as u8;
+            let nonce = (0x055u32 << 22) | ((addr as u32) << 14) | 0x2A5A;
+            let w1 = (0x0157u32 << 8) | 0x5a;
+            let res = drv.decode_nonce(&[nonce, w1]).expect("decode_nonce");
+            assert_eq!(res.nonce, nonce);
+            assert_eq!(res.chip_index, addr, "raw wire address, ordinal {ordinal}");
+            assert_eq!(
+                crate::drivers::bm139x::chip_index_for_addr_interval(res.chip_index, 5),
+                Some(ordinal as u8),
+                "dense ordinal {ordinal}"
+            );
+        }
+    }
+
+    /// In-repo SSOT agreement: the S17 jig replay module
+    /// (`dcentrald-common::bm1397_s17_bhb07601::nonce_asic_index`, pinned
+    /// from the same `BHB07601_check_nonce` evidence) and this driver must
+    /// agree on the field position and the division — the two laws
+    /// contradicted each other on main before the 2026-10-11 correction.
+    #[test]
+    fn bm1397_driver_agrees_with_s17_jig_replay_module() {
+        for nonce in [
+            0x0000_0000u32,
+            (0x2A << 14) | 0x1234,
+            (0x1FF << 22) | (0xEF << 14) | 0x00FF,
+            0xDEAD_BEEF,
+        ] {
+            let ours = bm1397_chip_addr_from_nonce(nonce);
+            let jig = dcentrald_common::bm1397_s17_bhb07601::nonce_asic_index(nonce, 5);
+            assert_eq!(
+                jig,
+                crate::drivers::bm139x::chip_index_for_addr_interval(ours, 5).unwrap_or(u8::MAX),
+                "nonce {nonce:#010x}: driver field vs jig replay module disagree"
+            );
+        }
     }
 }

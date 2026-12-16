@@ -1,6 +1,6 @@
 //! S17-family (BM1397) hybrid desk-promotion contract.
 //!
-//! Campaign `2026-08-27-antminer17-unlock-armada`, agent B1 (2026-08-27).
+//! Campaign `2026-08-27-antminer17-unlock-armada` (2026-08-27).
 //! DESK-ONLY promotion: this pins the registry/admission/recipe surfaces that
 //! replace the management-only wall for `am2-s17p`, `am2-s17plus`, `am2-t17`,
 //! `am2-t17plus`. LIVE bring-up (first energized S17 under DCENT_OS) is the
@@ -94,13 +94,13 @@ fn s17_board_desc_snapshot_pins_the_promoted_facet_tuples() {
             d.runtime_status.permits_mining_lane(),
             "{target}: the promotion must name an executable lane"
         );
-        // Promotion is a runtime lane, never an install affordance.
-        assert!(!d.public_beta_install(), "{target}");
-        assert!(!d.mining_default_enabled, "{target}");
+        // 0.11.0  promotion: all four BM1397 S17-family Zynq targets are PublicBeta.
+        assert!(d.public_beta_install(), "{target}");
+        assert!(d.mining_default_enabled, "{target}");
         let authorization = format!("{:?}", d.enablement.install_authorization);
         assert!(
-            !authorization.contains("PublicBeta"),
-            "{target}: enablement unchanged by the runtime promotion (got {authorization})"
+            authorization.contains("PublicBeta"),
+            "{target}: expected PublicBeta authorization (got {authorization})"
         );
     }
 }

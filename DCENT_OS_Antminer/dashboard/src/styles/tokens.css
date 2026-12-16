@@ -97,7 +97,7 @@
   /* ── Text scale ── */
   --fg-primary:    #f5f5f7;   /* was #F0F0F0; global.css cascade-winner (via var(--text)=#f5f5f7) */
   --fg-secondary:  #b7b7c6;  /* was #8B8B9E; global.css cascade-winner (via var(--text-secondary)=#b7b7c6) */
-  --fg-dim:        #6E6E80;    /* WCAG AA on --bg-base (Agent 8 H-1) */
+  --fg-dim:        #6E6E80;    /* WCAG AA on --bg-base */
   --fg-accent:     var(--accent);
 
   /* Text on warm surface */
@@ -166,7 +166,7 @@
   --blur-lg: 20px;
 
   /* ──  blur scale (additive — extends --blur-sm/md/lg, never renames) ──
-     A fuller backdrop-filter scale so Phase-3 agents pick a tier by intent
+     A fuller backdrop-filter scale so Phase-engineering review pick a tier by intent
      instead of hardcoding px. Constrained-hardware note: blur is the most
      expensive backdrop-filter; the .ds-glass* utilities below also ship a
      no-backdrop fallback so a WebView that can't blur still reads correctly. */
@@ -177,7 +177,7 @@
      Named accent halos for hover / live / hero / focus states. 'soft' is the
      resting halo, 'strong' the active/hover halo. Neon-green is the
      Advanced/hacker identity. Used by the glow utilities + Tooltip + glass
-     tiers below; Phase-3 agents reference these, never re-derive the rgba. */
+     tiers below; Phase-engineering review reference these, never re-derive the rgba. */
   --glow-orange:        0 0 18px rgba(250, 165, 0, 0.18);
   --glow-orange-strong: 0 0 30px rgba(250, 165, 0, 0.34);
   --glow-gold:          0 0 18px rgba(255, 201, 77, 0.20);
@@ -313,6 +313,18 @@
   --bp-md: 768px;   /* tablets */
   --bp-lg: 1024px;  /* small laptops */
   --bp-xl: 1280px;  /* desktops */
+
+  /* Industrial Cypherpunk Precision tokens (additive, UI-1) */
+  --cyan: #22D3EE;
+  --cyan-dim: rgba(34, 211, 238, 0.14);
+  --surface-solid-panel: rgba(12, 12, 20, 0.96);
+  --surface-solid-card: rgba(18, 18, 29, 0.96);
+  --surface-solid-raised: rgba(26, 26, 40, 0.98);
+  --border-arch: rgba(255, 255, 255, 0.09);
+  --border-arch-active: rgba(250, 165, 0, 0.44);
+  --rail-width: 2px;
+  --chamfer-8: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+  --chamfer-6: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 }
 
 /* ─── Keyframes used across the system ─── */

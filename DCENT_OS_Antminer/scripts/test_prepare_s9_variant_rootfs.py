@@ -14,6 +14,9 @@ SPEC = importlib.util.spec_from_file_location("prepare_s9_variant", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
+# Architecture-header-only ELF32/LE/EM_ARM40 fixture, not a runnable executable.
+ARM32_METADATA_HEADER = b"\x7fELF\x01\x01" + b"\x00" * 12 + b"\x28\x00" + b"\x00" * 44
+
 
 class PrepareVariantTests(unittest.TestCase):
     def setUp(self):
@@ -25,26 +28,33 @@ class PrepareVariantTests(unittest.TestCase):
         (self.root / "etc/dcentos/board_target").write_text("am1-s9\n")
         (self.root / "etc/dcentrald.toml").write_text("original config")
         daemon = self.root / "usr/bin/dcentrald"
-        daemon.write_bytes(b"unchanged current daemon fixture")
+        daemon.write_bytes(ARM32_METADATA_HEADER)
         daemon.chmod(0o755)
 
-    def test_installs_actual_exact_policy_and_idle_config_preserving_daemon(self):
+    def test_installs_exact_idle_config_preserving_daemon_without_legacy_policy_file(self):
+        # Since 26213c6be ("admit signed beta engines and restore typed clean
+        # restart", 2026-09-13) the variant stager no longer writes
+        # etc/dcentrald-experimental.toml: that commit deleted every
+        # dcentrald/configs/beta/*-experimental.toml source, the rootfs
+        # overlays' copies and dcentrald/src/experimental.rs, moving
+        # experimental chip-driver admission into the daemon's immutable boot
+        # policy (admit_serial_driver_execution / ChipRegistry in
+        # serial_mining.rs). This pins the current documented behavior.
         for target in MODULE.TARGETS:
             with self.subTest(target=target):
                 (self.root / "etc/dcentos/board_target").write_text("am1-s9\n")
                 MODULE.prepare(self.root, target)
                 config = tomllib.loads((self.root / "etc/dcentrald.toml").read_text(encoding="utf-8"))
-                policy = tomllib.loads((self.root / "etc/dcentrald-experimental.toml").read_text(encoding="utf-8"))
                 self.assertEqual((self.root / "etc/dcentos/board_target").read_text(), target + "\n")
                 self.assertEqual(config["mining"]["model"], target.removeprefix("am1-"))
                 self.assertFalse(config["mining"]["enabled"])
                 self.assertFalse(config["mining"]["passthrough"])
                 self.assertEqual(config["pool"]["url"], "")
                 self.assertEqual(config["thermal"]["fan_max_pwm"], 30)
-                self.assertEqual(policy["executable_asic_chip_ids"], [0x1387])
-                self.assertEqual(policy["admission"]["experimental_opt_in_targets"], [target])
-                self.assertTrue(policy["admission"]["acknowledge_experimental_hardware_risk"])
-                self.assertEqual((self.root / "usr/bin/dcentrald").read_bytes(), b"unchanged current daemon fixture")
+                # The legacy experimental policy file must NOT be (re)introduced
+                # by the variant stager; admission lives in the daemon now.
+                self.assertFalse((self.root / "etc/dcentrald-experimental.toml").exists())
+                self.assertEqual((self.root / "usr/bin/dcentrald").read_bytes(), ARM32_METADATA_HEADER)
 
     def test_wrong_variant_refuses_before_config_write(self):
         for target in ("am1-s9", "am1-s9se", "am1-s9k", "am1-t9plus", "am2-s17p"):

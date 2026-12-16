@@ -5,7 +5,9 @@
 //! mapping in one no-HAL place so dashboard fields are either real stratum
 //! evidence or explicit honest defaults.
 
-use crate::types::{HashrateSplitStatus, PoolFailoverStatus, StratumState, StratumStatus};
+use crate::types::{
+    DonationMetrics, HashrateSplitStatus, PoolFailoverStatus, StratumState, StratumStatus,
+};
 
 pub const REJECT_REASON_BUCKETS: usize = 6;
 pub const ROLLING_ACCEPTANCE_EMPTY_PCT: f64 = 100.0;
@@ -50,6 +52,7 @@ pub struct PoolQualitySources {
     pub encrypted: &'static str,
     pub sv2_session: &'static str,
     pub donating: &'static str,
+    pub donation_metrics: &'static str,
     pub auto_fallback: &'static str,
     pub failover: &'static str,
     pub hashrate_split: &'static str,
@@ -64,6 +67,7 @@ impl Default for PoolQualitySources {
             encrypted: PoolQualitySource::HONEST_DEFAULT,
             sv2_session: PoolQualitySource::HONEST_DEFAULT,
             donating: PoolQualitySource::HONEST_DEFAULT,
+            donation_metrics: PoolQualitySource::HONEST_DEFAULT,
             auto_fallback: PoolQualitySource::HONEST_DEFAULT,
             failover: PoolQualitySource::HONEST_DEFAULT,
             hashrate_split: PoolQualitySource::HONEST_DEFAULT,
@@ -88,6 +92,11 @@ pub struct PoolQualitySnapshot {
     pub auto_fallback_active: bool,
     pub auto_retry_sv2_after_s: Option<u64>,
     pub auto_fallback_reason: Option<String>,
+    /// Donation-observability lane (wave 11): cumulative counters, phase
+    /// gauge, and last-transition/reason state mirrored from the client
+    /// that owns the donation time-slicing. `None` until the first
+    /// `DonationMetricsUpdated` event (honest — no config-guessed metrics).
+    pub donation_metrics: Option<DonationMetrics>,
     pub failover: PoolFailoverStatus,
     pub hashrate_split: HashrateSplitStatus,
     pub latency_ms: u64,
@@ -120,6 +129,7 @@ impl Default for PoolQualitySnapshot {
             auto_fallback_active: false,
             auto_retry_sv2_after_s: None,
             auto_fallback_reason: None,
+            donation_metrics: None,
             failover: PoolFailoverStatus::default(),
             hashrate_split: HashrateSplitStatus::default(),
             latency_ms: 0,
@@ -194,6 +204,13 @@ pub fn apply_stratum_status(snapshot: &mut PoolQualitySnapshot, status: &Stratum
                 snapshot.sources.sv2_session = PoolQualitySource::STRATUM_STATUS;
             }
             snapshot.sources.auto_fallback = PoolQualitySource::STRATUM_STATUS;
+        }
+        StratumStatus::DonationMetricsUpdated(metrics) => {
+            // Donation-observability lane: verbatim snapshot from the client
+            // that owns the donation time-slicing (counters, phase gauge,
+            // last transition + reason). Pure mirror — no derivation.
+            snapshot.donation_metrics = Some(metrics.clone());
+            snapshot.sources.donation_metrics = PoolQualitySource::STRATUM_STATUS;
         }
         StratumStatus::RollingAcceptanceUpdated {
             pct,
@@ -322,6 +339,9 @@ mod tests {
         assert!(!snap.auto_fallback_active);
         assert_eq!(snap.auto_retry_sv2_after_s, None);
         assert_eq!(snap.auto_fallback_reason, None);
+        // Donation-observability lane: honest None until the first real
+        // metrics event — never a config-guessed snapshot.
+        assert_eq!(snap.donation_metrics, None);
         assert!(!snap.failover.enabled);
         assert!(!snap.hashrate_split.enabled);
         assert_eq!(snap.latency_ms, 0);
@@ -526,6 +546,46 @@ mod tests {
         assert_eq!(
             snap.sources.rolling_acceptance,
             PoolQualitySource::LOCAL_ACCOUNTING
+        );
+    }
+
+    #[test]
+    fn donation_metrics_event_mirrors_snapshot_verbatim() {
+        // Donation-observability lane: the reducer must store the client's
+        // snapshot VERBATIM (counters, phase, last transition + reason) and
+        // tag the source — no field is derived or clamped here.
+        let mut snap = PoolQualitySnapshot::default();
+        let metrics = crate::types::DonationMetrics {
+            enabled: true,
+            percent: 2.0,
+            cycle_duration_s: 3600,
+            phase: "user".to_string(),
+            windows: 3,
+            donated_time_s: 216,
+            shares_submitted: 7,
+            shares_accepted: 6,
+            shares_rejected: 1,
+            user_to_donation_switches: 3,
+            donation_to_user_switches: 3,
+            transitions_total: 6,
+            fallback_switches: 1,
+            on_fallback: false,
+            last_fallback_reason: Some("donation_connect_error".to_string()),
+            last_transition_from: Some("donation".to_string()),
+            last_transition_to: Some("user".to_string()),
+            last_transition_reason: Some("cycle_complete".to_string()),
+            telemetry_source: "stratum_v2_client".to_string(),
+        };
+
+        apply_stratum_status(
+            &mut snap,
+            &StratumStatus::DonationMetricsUpdated(metrics.clone()),
+        );
+
+        assert_eq!(snap.donation_metrics, Some(metrics));
+        assert_eq!(
+            snap.sources.donation_metrics,
+            PoolQualitySource::STRATUM_STATUS
         );
     }
 

@@ -351,6 +351,27 @@ class BoundedTranscriptVerifyTests(unittest.TestCase):
         self.assertEqual(result["rx_count"], 2)
         self.assertRegex(str(result["verification_id"]), r"^[0-9a-f]{64}$")
 
+    def test_accepts_distinct_submissions_with_the_same_nonce(self) -> None:
+        temporary, fixture = self.fixture()
+        self.addCleanup(temporary.cleanup)
+        source = fixture.transcript.read_text(encoding="utf-8")
+        source = source.replace(rx_wire(0x22), rx_wire(0x11)).replace("22222222", "11111111")
+        fixture.transcript.write_text(source, encoding="utf-8", newline="")
+        fixture.write_receipt()
+        result = verifier.verify(fixture.plan, fixture.trial)
+        self.assertEqual(result["accepted_paths"], list(PATHS))
+
+    def test_rejects_one_accepted_submission_attributed_to_two_uarts(self) -> None:
+        temporary, fixture = self.fixture()
+        self.addCleanup(temporary.cleanup)
+        source = fixture.transcript.read_text(encoding="utf-8")
+        source = source.replace(rx_wire(0x22), rx_wire(0x11)).replace("22222222", "11111111")
+        source = source.replace("extranonce2=00000002", "extranonce2=00000001")
+        fixture.transcript.write_text(source, encoding="utf-8", newline="")
+        fixture.write_receipt()
+        with self.assertRaisesRegex(verifier.VerificationError, "duplicate accepted submission"):
+            verifier.verify(fixture.plan, fixture.trial)
+
     def test_rejects_transcript_changed_after_wrapper_receipt(self) -> None:
         temporary, fixture = self.fixture()
         self.addCleanup(temporary.cleanup)

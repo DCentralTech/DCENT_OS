@@ -924,7 +924,7 @@ mod tests {
     fn device_id_from_mac_derivation() {
         assert_eq!(device_id_from_mac("aa:bb:cc:dd:ee:ff"), "dcentaxe_27F6AB");
         // Lowercase + no-separator input yields the same id (case/format robust).
-        assert_eq!(device_id_from_mac("32304127f6ab"), "dcentaxe_27F6AB");
+        assert_eq!(device_id_from_mac("aabbccddeeff"), "dcentaxe_27F6AB");
         // Short MAC: uses whatever hex is available, never panics on the slice.
         assert_eq!(device_id_from_mac("ab"), "dcentaxe_AB");
         // Empty / hex-less MAC: deterministic fallback, no panic.

@@ -48,7 +48,7 @@
 // All 8 industrial firmwares share the same K210 OTP-fused AES key + IV (proven
 // by byte-identical first 224 B of ciphertext across the corpus). Authenticity
 // gates entirely on the OTP fuses — NO RSA, NO asymmetric signature.
-// §1-3.
+// See  §1-3.
 //
 //: this is a clean translation from
 // the Apache-2.0 fms-core schema, not the BUSL-1.1 Avalon_mm source.

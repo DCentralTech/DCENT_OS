@@ -146,8 +146,13 @@ FEATURE_PROFILES = [
         "authority": "Passes rustls transport support to dcentrald-api; it does not provision roots, broker identity, or command authorization.",
     },
     {
+        "profile": "datum",
+        "features": ["datum"],
+        "authority": "Z4 DATUM daemon wiring (2026-11-08): compiles the sim-proven, opt-in OCEAN DATUM client (forwards to dcentrald-stratum/datum) and the [datum] TOML startup gate; the live ocean.xyz round-trip remains the D5 operator ceremony, not a shipped-runtime claim.",
+    },
+    {
         "profile": "all-features",
-        "features": ["lab", "mqtt-tls", "sim-hal"],
+        "features": ["datum", "lab", "mqtt-tls", "sim-hal"],
         "authority": "Compilation/test union only; it is not a shipped runtime profile or hardware receipt.",
     },
 ]
@@ -395,6 +400,9 @@ def build_registry() -> dict[str, object]:
             "Bm1396Native",
             "Bm1391Native",
             "C43Native",
+            "T9PlusNative",
+            "ZynqHydro",
+            "Cv1835Serial",
             "Am3BeagleBone",
             "StratumProxy",
             "Tap",
@@ -513,18 +521,31 @@ class DcentraldDaemonSurfaceRegistryTests(unittest.TestCase):
         self.assertIn("#![forbid(unsafe_code)]", self.discovery)
         # Lexical census includes exact private host-test sources; this does
         # not execute those blocks or confer hardware/production admission.
-        self.assertEqual(self.registry["source_totals"]["unsafe_blocks"], 89)
+        #  repin (2026-10-14, from the 2026-09-13 pin at c3ac8b95d):
+        # total 89 -> 99. serial_mining.rs 58 -> 66 (fbd2ce438, amlogic
+        # chain-tag multi-UART split + RX nibble ledger), classic_aml_proof
+        # 1 -> 2 and libc getuid (5bcb2d956, daemon-bin red clearances),
+        # modern_native_population_tests 6 -> 7 (567b9e813, beta spine).
+        # Per-delta decision table:
+        #
+        # The S23e procfs reader adds fstatfs and its initialized f_type read.
+        # WP-15a test-only PTY capture fixture adds openpty + from_raw_fd (2 blocks).
+        # Track B B3 test-only PTY capture fixture (am3_bb_relay_capture_tests.rs) adds 2 blocks.
+        self.assertEqual(self.registry["source_totals"]["unsafe_blocks"], 110)
         self.assertEqual(
             self.registry["unsafe_surface"]["files"],
             {
+                "DCENT_OS_Antminer/dcentrald/dcentrald/src/am2_relay_register_log_fixture.rs": 2,
                 "DCENT_OS_Antminer/dcentrald/dcentrald/src/am3_bb_mining.rs": 9,
                 "DCENT_OS_Antminer/dcentrald/dcentrald/src/am3_bb_pre_power_run_tests.rs": 3,
+                "DCENT_OS_Antminer/dcentrald/dcentrald/src/am3_bb_relay_capture_tests.rs": 2,
                 "DCENT_OS_Antminer/dcentrald/dcentrald/src/fpga.rs": 2,
                 "DCENT_OS_Antminer/dcentrald/dcentrald/src/s19k_endurance.rs": 6,
-                "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining.rs": 58,
-                "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining/classic_aml_proof.rs": 1,
+                "DCENT_OS_Antminer/dcentrald/dcentrald/src/s23e_u2h_memory_evidence.rs": 2,
+                "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining.rs": 70,
+                "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining/classic_aml_proof.rs": 2,
                 "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining/classic_aml_runtime.rs": 4,
-                "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining/modern_native_population_tests.rs": 6,
+                "DCENT_OS_Antminer/dcentrald/dcentrald/src/serial_mining/modern_native_population_tests.rs": 8,  # REA campaign +1 (new population test)
             },
         )
 
@@ -541,6 +562,17 @@ class DcentraldDaemonSurfaceRegistryTests(unittest.TestCase):
         self.assertNotIn("std::path::Path::new(&config_path).exists()", self.main)
         for name in self.registry["wave512_hardening_tests"]:
             self.assertIn(f"fn {name}(", self.config)
+
+    def test_active_thermal_poll_leaves_acquisition_timestamp_with_the_producer(self) -> None:
+        source = (SOURCE_ROOT / "daemon.rs").read_text(encoding="utf-8")
+        _, start, remaining = source.partition("// Per-chain board temperatures from BM1387")
+        active_poll, end, _ = remaining.partition("let had_board_temp_proof")
+        self.assertTrue(start and end)
+        self.assertIn("read_fresh_runtime_board_temperature(", active_poll)
+        self.assertNotRegex(
+            active_poll,
+            r"\bthermal_board_(?:temps|temp_seen_at)\s*\[[^\]]+\]\s*\.store\s*\(",
+        )
 
     def test_discovery_boundary_is_read_only_and_network_explicit(self) -> None:
         for token in [

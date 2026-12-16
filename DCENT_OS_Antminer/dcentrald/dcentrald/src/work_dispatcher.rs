@@ -35,9 +35,7 @@ use dcentrald_asic::drivers::{
     ChipDriverAdmission, ChipRegistry, FpgaNonceDecodeContext, MinerProfile,
     MiningWork as AsicWork, PicType,
 };
-use dcentrald_autotuner::chip_stats::{
-    ChipNonceTracker, ChipStatsSnapshot, BOARD_TEMP_STALE_TIMEOUT_S,
-};
+use dcentrald_autotuner::chip_stats::{ChipNonceTracker, ChipStatsSnapshot};
 use dcentrald_autotuner::power_budget::DispatcherChainLimit;
 use dcentrald_autotuner::power_budget::PowerModel;
 use dcentrald_autotuner::power_budget::RuntimeWattCapState;
@@ -57,10 +55,15 @@ use dcentrald_stratum::types::{JobTemplate, ValidShare};
 use crate::asic_identity_publication::{
     ActiveCompositionSession, MeasuredDispatcherExecutionAdmission,
 };
+use crate::daemon::{fresh_xadc_proxy, XadcProxyMeasurement};
 use crate::runtime::task_guard::RuntimeTaskGuard;
 use crate::runtime_execution::RuntimeExecutionCommitPort;
 use crate::voltage_mailbox::{VoltageCommandSender, VoltageTrySendError};
-use crate::work_ledger::{ChainWorkLedger, LedgerLookup};
+use crate::work_ledger::ChainWorkLedger;
+
+#[path = "work_dispatcher_rx.rs"]
+mod rx;
+use self::rx::WorkEntry;
 
 const MIN_RUNTIME_FREQ_MHZ: u16 = 200;
 const RECENT_WORK_ID_SLOT_GUARD: Duration = Duration::from_secs(5);
@@ -143,45 +146,16 @@ impl TryFrom<u16> for DispatchWriteChip {
     }
 }
 
-/// Work tracking entry for matching nonces back to jobs.
-#[derive(Clone)]
-struct WorkEntry {
-    /// Exact V1 subscription/job generation that allocated this work.
-    work_generation: dcentrald_stratum::WorkGeneration,
-    /// Job ID from the pool (for share submission).
-    job_id: String,
-    /// Extranonce2 used for this work unit (hex string).
-    extranonce2: String,
-    /// ntime used for this work unit.
-    ntime: u32,
-    /// Base block version (before any rolling). Used to compute full rolled version
-    /// for SV2 share submission.
-    version: u32,
-    /// Share target from the pool (big-endian, 32 bytes).
-    share_target: [u8; 32],
-    /// Per-midstate version bits for version rolling (hex string).
-    /// Index 0 = original version, 1-3 = rolled versions.
-    version_bits_per_midstate: Vec<Option<String>>,
-    /// Pool-advertised version-rolling mask for this work item.
-    /// Used to fail safe on chip families whose FPGA nonce path cannot
-    /// reconstruct the rolled header version during share submission.
-    pool_version_mask: u32,
-    /// SHA-256 midstates — one per version-rolled variant.
-    /// The FPGA cycles through these; nonce response includes solution_id
-    /// indicating which midstate was used. Must validate against the CORRECT one.
-    midstates: Vec<[u8; 32]>,
-    /// Full merkle root for dispatcher-side full-header validation on BM1398.
-    merkle_root: [u8; 32],
-    /// Previous block hash in header byte order.
-    prev_block_hash: [u8; 32],
-    /// Last 12 bytes of block header before nonce: merkle4(4) + ntime(4) + nbits(4).
-    header_tail: [u8; 12],
-}
-
 #[derive(Debug, Clone)]
 pub enum VoltageCommandReply {
     Applied(u16),
     Verified(Option<u16>),
+    /// Worker receipt for the S9 PIC16 write. Consumers requiring an OFF
+    /// observation keep that endpoint unresolved.
+    Pic16DisableWritten {
+        operation_started_at: std::time::Instant,
+        operation_completed_at: std::time::Instant,
+    },
     /// Physical controller command timing captured by the worker that executes
     /// the I/O, rather than by the async caller that merely queues it.
     Disabled {
@@ -331,6 +305,36 @@ impl HashrateTracker {
                 self.chain_window_start[i] = Instant::now();
             }
         }
+    }
+}
+
+/// Project a full-chain row onto the mining-only hashrate tracker.
+/// The daemon preserves all chains in API row order; inactive chains have no
+/// tracker slot. Missing rows/samples publish zero rather than an old rate.
+fn project_mining_chain_hashrate(
+    raw_chain_index: usize,
+    chain_idx_to_tracker: &[Option<usize>],
+    mining_chain_hashrates: &[f64],
+) -> f64 {
+    chain_idx_to_tracker
+        .get(raw_chain_index)
+        .and_then(|tracker_index| *tracker_index)
+        .and_then(|tracker_index| mining_chain_hashrates.get(tracker_index))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+/// Assign only rate fields; chain identities, CRC counters and temperatures
+/// remain indexed by their existing full-chain row.
+fn publish_mining_chain_hashrates(
+    chain_states: &mut [dcentrald_api::ChainState],
+    chain_idx_to_tracker: &[Option<usize>],
+    mining_chain_hashrates: &[f64],
+) {
+    for (raw_chain_index, chain_state) in chain_states.iter_mut().enumerate() {
+        chain_state.hashrate_ghs = project_mining_chain_hashrate(
+            raw_chain_index, chain_idx_to_tracker, mining_chain_hashrates,
+        );
     }
 }
 
@@ -485,6 +489,39 @@ impl ChainFrequencyLimits {
     }
 }
 
+/// Publish one observed board temperature into its retained dispatch slot.
+/// Both FPGA reads and PIC heartbeat reads use this same raw-slot boundary.
+/// The two independent bounds and Release stores preserve the prior writers.
+pub(crate) fn publish_board_temperature_sample(
+    board_temps: &[Arc<AtomicU32>],
+    board_temp_seen_at: &[Arc<AtomicU32>],
+    raw_chain_slot: usize,
+    temp_c: f32,
+    now_s: u32,
+) {
+    if let Some(slot) = board_temps.get(raw_chain_slot) {
+        slot.store(temp_c.to_bits(), Ordering::Release);
+    }
+    if let Some(slot) = board_temp_seen_at.get(raw_chain_slot) {
+        slot.store(now_s.max(1), Ordering::Release);
+    }
+}
+
+fn fresh_board_temperature(
+    board_temps: &[Arc<AtomicU32>],
+    board_temp_seen_at: &[Arc<AtomicU32>],
+    raw_slot: usize,
+    now_s: u32,
+) -> Option<f32> {
+    let (temperature, seen_at) = board_temps.get(raw_slot).zip(board_temp_seen_at.get(raw_slot))?;
+    crate::daemon::read_fresh_runtime_board_temperature(
+        || seen_at.load(Ordering::Acquire),
+        || temperature.load(Ordering::Acquire),
+        now_s,
+    )
+    .map(|(_, temperature)| temperature)
+}
+
 /// Work dispatch state machine.
 ///
 /// Owns the ASIC chains and drives the complete mining pipeline:
@@ -517,6 +554,10 @@ pub struct WorkDispatcher {
     /// thermal revoke → this hot loop). Fail-closed: no work commit without
     /// a live green publication for this generation.
     work_dispatch_admission: std::sync::Arc<dcentrald_common::WorkDispatchAdmissionPublication>,
+    /// Hydro water-permit join (round-5 lane L-O §4.1 site 5): `None` on
+    /// air units (no join — byte-identical); `Some` on hydro platforms,
+    /// where work additionally requires the owner's granted water permit.
+    hydro_water_permit: Option<std::sync::Arc<crate::thermal_hydro::HydroWaterPermit>>,
     /// Move-only executable-driver authority inherited from the measured
     /// composition. `run()` consumes it into one exact non-reminting registry.
     driver_admission: Option<ChipDriverAdmission>,
@@ -531,7 +572,7 @@ pub struct WorkDispatcher {
     /// Safety-prioritized mailbox for platform-aware runtime voltage commands.
     voltage_cmd_tx: Option<VoltageCommandSender>,
     /// Gap 2: Shared XADC die temperature from thermal loop (f32 bits).
-    xadc_temp: Option<Arc<AtomicU32>>,
+    xadc_temp: watch::Receiver<Option<XadcProxyMeasurement>>,
     /// Per-chain board temperatures (f32 bits) via BM1387 I2C passthrough.
     /// Written by the dispatcher every 5s, read by the thermal loop.
     /// Vec index matches self.chains index. Value 0 = no reading yet.
@@ -566,9 +607,9 @@ pub struct WorkDispatcher {
     /// When Some, the dispatcher throttles frequency to keep wall power under this limit.
     /// None = no enforcement (default). Set via [autotuner] circuit_capacity_watts in config.
     circuit_capacity_watts: Option<u32>,
-    /// Shared runtime curtailment state. When true, dispatch and nonce polling pause
-    /// and the dispatcher publishes a low-power snapshot instead of mining telemetry.
-    curtailment_sleeping: Arc<AtomicBool>,
+    /// Work and nonce polling pause throughout curtailment. Only a confirmed
+    /// sleep suspends temperature acquisition and publishes low-power telemetry.
+    curtailment: dcentrald_thermal::curtailment::CurtailmentDispatchGate,
     /// Diagnostic: skip board temperature reads via BM1387 I2C passthrough.
     skip_board_temp: bool,
     ///  W1 — optional shared ring buffer that captures the last
@@ -592,6 +633,48 @@ pub struct WorkDispatcher {
     identity_composition_session: ActiveCompositionSession,
     /// Exact measured-generation port for final mining hardware commits.
     runtime_execution_commit_port: RuntimeExecutionCommitPort,
+}
+
+/// Production consumer busy gate; the callback preserves the original lazy
+/// Acquire load, including no load for commands that do not touch the FPGA.
+pub(crate) fn retain_frequency_command_unless_i2c_busy(
+    cmd: FreqCommand,
+    i2c_active: impl FnOnce() -> bool,
+) -> Option<FreqCommand> {
+    // Gate FPGA-touching freq commands on i2c_active to prevent
+    // AXI bus contention with PIC heartbeat thread. Same pattern
+    // as work dispatch (line 1372) and nonce polling (line 1661).
+    let needs_fpga = matches!(&cmd,
+        FreqCommand::SetChipFreq { .. }
+        | FreqCommand::SetChainFreq { .. }
+        | FreqCommand::SetFrequencyLimit { .. }
+        | FreqCommand::SetChipFrequencyLimit { .. }
+        | FreqCommand::UpdateWorkTime { .. }
+    );
+    if needs_fpga && i2c_active() {
+        match cmd {
+            FreqCommand::SetChipFreq {
+                ack_tx: Some(tx), ..
+            } => {
+                let _ = tx.send(Err("i2c_active: FPGA bus busy, retry".into()));
+            }
+            FreqCommand::SetChainFreq { ack_tx, .. }
+            | FreqCommand::SetFrequencyLimit { ack_tx, .. } => {
+                if let Some(tx) = ack_tx {
+                    let _ = tx.send(Err("i2c_active: FPGA bus busy, retry".into()));
+                }
+            }
+            FreqCommand::SetChipFrequencyLimit {
+                ack_tx: Some(tx), ..
+            } => {
+                let _ = tx.send(Err("i2c_active: FPGA bus busy, retry".into()));
+            }
+            FreqCommand::UpdateWorkTime { .. } => {}
+            _ => {}
+        }
+        return None;
+    }
+    Some(cmd)
 }
 
 impl WorkDispatcher {
@@ -641,7 +724,7 @@ impl WorkDispatcher {
         freq_cmd_rx: Option<mpsc::Receiver<FreqCommand>>,
         autotune_window_s: u64,
         voltage_cmd_tx: Option<VoltageCommandSender>,
-        xadc_temp: Arc<AtomicU32>,
+        xadc_temp: watch::Receiver<Option<XadcProxyMeasurement>>,
         i2c_active: Arc<AtomicBool>,
         board_temps: Vec<Arc<AtomicU32>>,
         board_temp_seen_at: Vec<Arc<AtomicU32>>,
@@ -650,7 +733,7 @@ impl WorkDispatcher {
         power_tx: watch::Sender<LivePowerEstimate>,
         psu_efficiency: f64,
         power_calibration: Arc<std::sync::RwLock<PowerCalibration>>,
-        curtailment_sleeping: Arc<AtomicBool>,
+        curtailment: dcentrald_thermal::curtailment::CurtailmentDispatchGate,
         skip_board_temp: bool,
     ) -> std::result::Result<Self, DispatchWriteIdentityError> {
         let chip_id = execution_admission.chip_id();
@@ -690,13 +773,14 @@ impl WorkDispatcher {
             chains,
             chip_id,
             work_dispatch_admission,
+            hydro_water_permit: None,
             driver_admission: Some(driver_admission),
             hw_difficulty,
             autotune_stats_tx,
             freq_cmd_rx,
             autotune_window_s,
             voltage_cmd_tx,
-            xadc_temp: Some(xadc_temp),
+            xadc_temp,
             board_temps,
             board_temp_seen_at,
             board_temp_time_base,
@@ -710,7 +794,7 @@ impl WorkDispatcher {
             psu_efficiency,
             power_calibration,
             circuit_capacity_watts: None,
-            curtailment_sleeping,
+            curtailment,
             skip_board_temp,
             local_reject_ring: None,
             //  W1 default — legacy behavior preserved unless the
@@ -752,7 +836,7 @@ impl WorkDispatcher {
         };
         let mut hashes_per_second = 0.0;
         if self.work_dispatch_admission.allow_work_commit()
-            && !self.curtailment_sleeping.load(Ordering::Acquire)
+            && !self.curtailment.work_inhibited()
             && !self.shutdown.is_cancelled()
         {
             for (index, chain) in self
@@ -792,6 +876,25 @@ impl WorkDispatcher {
 
     pub fn set_fpga_status_tx(&mut self, tx: watch::Sender<Option<RuntimeOwnedFpgaTelemetry>>) {
         self.fpga_status_tx = Some(tx);
+    }
+
+    /// Admitted hydro platforms also check the actual cooling owner before
+    /// work commits. Air platforms have no hydro permit requirement.
+    pub fn set_hydro_water_permit(
+        &mut self,
+        permit: Option<std::sync::Arc<crate::thermal_hydro::HydroWaterPermit>>,
+    ) {
+        self.hydro_water_permit = permit;
+    }
+
+    /// The hydro join half of "may work be committed right now": true on
+    /// air units (no publication installed) and on hydro units only while
+    /// the owner's water permit holds.
+    fn hydro_water_permit_allows_work(&self) -> bool {
+        self.hydro_water_permit
+            .as_ref()
+            .map(|permit| permit.allows_work_commit())
+            .unwrap_or(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -949,6 +1052,7 @@ impl WorkDispatcher {
                     intensity: intensity.map(|value| value.clamp(0.0, 1.0)),
                     error_code,
                     error_msg,
+                    block_hash: None,
                 },
                 extra_fields,
             ),
@@ -962,12 +1066,6 @@ impl WorkDispatcher {
     ) -> std::result::Result<(), String> {
         work_ledgers.iter_mut().for_each(ChainWorkLedger::clear);
         let flush_result = self.flush_mining_fifos(true, "curtailment-sleep FPGA work FIFO flush");
-        for temp in &self.board_temps {
-            temp.store(0, Ordering::Release);
-        }
-        for seen_at in &self.board_temp_seen_at {
-            seen_at.store(0, Ordering::Release);
-        }
         *hashrate = HashrateTracker::new(hashrate.chain_hashrate.len());
         flush_result
     }
@@ -1050,8 +1148,19 @@ impl WorkDispatcher {
             // in chain totals, but never feed guessed chip identities to the
             // per-chip tuner or health tracker without a range witness.
             0x1370 => return dcentrald_common::bm1370_work_geometry::bm1370_physical_chip_index(),
-            0x1387 | 0x1362 => raw_chip_index,
-            0x1397 | 0x1398 | 0x1366 | 0x1368 => address_plan?.dense_index(raw_chip_index)? as u8,
+            0x1387 => raw_chip_index,
+            // BM1362 joins the strided-division arm (E6 §6.3 + E15 §5.3,
+            // 2026-10-12): the driver's decode_nonce now returns the RAW
+            // wire address (same convention as BM1366/BM1368), and the
+            // dense index is derived HERE under the runtime population's
+            // retained plan (interval = floor(256/N) of the OBSERVED chip
+            // count: 126→2 and 88→2 S19j Pro populations, interval-1 hydro
+            // populations 160–216 chips). Dividing in the driver with the
+            // fixed 126-chip default mis-attributed every non-default
+            // FPGA population.
+            0x1397 | 0x1398 | 0x1362 | 0x1366 | 0x1368 => {
+                address_plan?.dense_index(raw_chip_index)? as u8
+            }
             _ => raw_chip_index,
         };
 
@@ -1063,7 +1172,7 @@ impl WorkDispatcher {
     }
 
     fn supports_host_version_bits(chip_id: u16) -> bool {
-        matches!(chip_id, 0x1387 | 0x1397 | 0x1398)
+        rx::supports_host_version_bits(chip_id)
     }
 
     fn requires_negotiated_version_mask(chip_id: u16) -> bool {
@@ -1082,7 +1191,7 @@ impl WorkDispatcher {
     }
 
     fn uses_8bit_fpga_work_id(chip_id: u16) -> bool {
-        matches!(chip_id, 0x1387 | 0x1397 | 0x1398)
+        rx::uses_8bit_fpga_work_id(chip_id)
     }
 
     fn supports_fpga_version_rolling_submission(chip_id: u16) -> bool {
@@ -1110,25 +1219,7 @@ impl WorkDispatcher {
         hw_work_id: u16,
         fpga_midstate_cnt: u8,
     ) -> Option<(u16, u8)> {
-        if chip_id == 0x1398 {
-            let mode = match fpga_midstate_cnt {
-                2 => dcentrald_api_types::bm1398_protocol::Bm1398FpgaMidstateMode::Four,
-                3 => dcentrald_api_types::bm1398_protocol::Bm1398FpgaMidstateMode::Eight,
-                _ => return None,
-            };
-            return dcentrald_api_types::bm1398_protocol::BM1398_FPGA_FIFO_SPEC
-                .decode_work_id(mode, hw_work_id);
-        }
-        let ms_shift = fpga_midstate_cnt.min(3) as u16;
-        let ms_mask = (1u16 << ms_shift) - 1;
-        let decoded_work_id = hw_work_id >> ms_shift;
-        let work_id = if Self::uses_8bit_fpga_work_id(chip_id) {
-            decoded_work_id & 0x00FF
-        } else {
-            decoded_work_id
-        };
-
-        Some((work_id, (hw_work_id & ms_mask) as u8))
+        rx::normalize_fpga_work_id(chip_id, hw_work_id, fpga_midstate_cnt)
     }
 
     fn version_bits_per_midstate(
@@ -1137,20 +1228,7 @@ impl WorkDispatcher {
         version_mask: u32,
         midstate_count: usize,
     ) -> Vec<Option<String>> {
-        if Self::supports_host_version_bits(chip_id) && version_mask != 0 {
-            let mut rolled = base_version;
-            let mut version_bits = Vec::with_capacity(midstate_count);
-            for _ in 0..midstate_count {
-                version_bits.push(dcentrald_stratum::work::bip310_version_bits(
-                    rolled,
-                    version_mask,
-                ));
-                rolled = dcentrald_stratum::work::increment_bitmask_pub(rolled, version_mask);
-            }
-            version_bits
-        } else {
-            vec![None; midstate_count]
-        }
+        rx::version_bits_per_midstate(chip_id, base_version, version_mask, midstate_count)
     }
 
     fn rolled_version_from_bits(
@@ -1158,13 +1236,7 @@ impl WorkDispatcher {
         version_mask: u32,
         version_bits: Option<&str>,
     ) -> u32 {
-        match version_bits {
-            Some(vb) => {
-                (base_version & !version_mask)
-                    | (u32::from_str_radix(vb, 16).unwrap_or(base_version) & version_mask)
-            }
-            None => base_version,
-        }
+        rx::rolled_version_from_bits(base_version, version_mask, version_bits)
     }
 
     fn min_supported_freq(chip: DispatchWriteChip) -> u16 {
@@ -1878,6 +1950,36 @@ impl WorkDispatcher {
         let mut clean_job_flushes: u64 = 0;
         let mut current_pool_difficulty: f64 = 0.0;
 
+        // FIX-M01 (adversarial campaign wave 3): adaptive share-difficulty
+        // (ticket-mask) policy for this dispatcher's FPGA chains. Lab env
+        // gated (`DCENT_ADAPTIVE_TICKET*`, default OFF — production builds
+        // never read the environment, so the policy is compiled out of
+        // behavior there). When enabled, the dispatcher's aggregate candidate
+        // rate (every mining chain's ticket-passing nonces) drives bounded
+        // power-of-two ticket-difficulty steps toward 5 candidates/s
+        // (Mujina 1..=10 clamp), with the engine default as the raise-off
+        // ceiling and the pool difficulty as the raise-on bound.
+        let adaptive_ticket_switches =
+            dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env();
+        if adaptive_ticket_switches.enabled && chip_tracker.is_some() {
+            warn!("Adaptive ticket changes require a separate run from autotuning");
+        }
+        let mut adaptive_ticket = (adaptive_ticket_switches.enabled && chip_tracker.is_none()).then(|| {
+            let policy = dcentrald_common::adaptive_ticket::AdaptiveTicketPolicy::from_switches(
+                &adaptive_ticket_switches,
+                u32::try_from(self.hw_difficulty).unwrap_or(u32::MAX),
+            );
+            info!(
+                initial_difficulty = policy.current_difficulty(),
+                target_shares_per_sec = policy.target_shares_per_sec(),
+                raise_armed = adaptive_ticket_switches.raise_above_engine_default,
+                "Adaptive ticket policy armed (M-01)"
+            );
+            policy
+        });
+        let adaptive_ticket_clock = std::time::Instant::now();
+        let mut adaptive_ticket_hold_tick: u64 = 0;
+
         // Diagnostic counters for enhanced first-hash logging
         let mut total_work_dispatched: u64 = 0;
         let mut total_nonces_received: u64 = 0;
@@ -1957,7 +2059,10 @@ impl WorkDispatcher {
         );
 
         let mut capacity_tick = tokio::time::interval(Duration::from_secs(1));
-        let mut dispatcher_sleeping = self.curtailment_sleeping.load(Ordering::Acquire);
+        let mut dispatcher_sleeping = false; // First inhibited dispatch flushes any old FIFO work.
+        // Hydro water-permit refusal transition latch (log on the edge
+        // only; see the dispatch-loop join).
+        let mut dispatcher_hydro_permit_refused = false;
         let mut pending_dispatches = 0u32;
         let mut pending_nonces = 0u32;
         let mut dispatch_chain_counts = vec![0u32; self.chains.len()];
@@ -2017,6 +2122,9 @@ impl WorkDispatcher {
 
                     if job.is_flush_only() {
                         current_job = None;
+                        self.state_tx.send_modify(|state| {
+                            state.pool_work_warning = None;
+                        });
                         self.emit_sync_event(
                             dcentrald_api::websocket::WsMiningSyncEventKind::CleanJob,
                             None,
@@ -2099,6 +2207,26 @@ impl WorkDispatcher {
                         ) {
                             warn!(error = %error, "BM1387 incompatible-job FIFO flush refused");
                         }
+                        self.state_tx.send_modify(|state| {
+                            let should_update = state.pool_work_warning.as_ref().is_none_or(|prev| {
+                                prev.session_generation < job.work_generation.session
+                                    || (prev.session_generation == job.work_generation.session
+                                        && prev.job_generation <= job.work_generation.job)
+                            });
+                            if should_update {
+                                state.pool_work_warning = Some(dcentrald_api::PoolWorkWarning {
+                                    reason: dcentrald_api::POOL_WORK_WARNING_BM1387_REQUIRES_VERSION_MASK
+                                        .to_string(),
+                                    message: "Hashing paused: BM1387 (Antminer S9) four-midstate/MMEN runtime requires a negotiated BIP310 AsicBoost version mask."
+                                        .to_string(),
+                                    recovery_action: "Enable BIP310 version rolling on this pool or switch to an AsicBoost-compatible pool."
+                                        .to_string(),
+                                    session_generation: job.work_generation.session,
+                                    job_generation: job.work_generation.job,
+                                    job_id: Some(job.job_id.clone()),
+                                });
+                            }
+                        });
                         self.emit_sync_event(
                             dcentrald_api::websocket::WsMiningSyncEventKind::CleanJob,
                             None,
@@ -2124,6 +2252,16 @@ impl WorkDispatcher {
                         continue;
                     }
                     bm1387_missing_version_mask_logged = false;
+                    self.state_tx.send_modify(|state| {
+                        let should_clear = state.pool_work_warning.as_ref().is_some_and(|prev| {
+                            prev.session_generation < job.work_generation.session
+                                || (prev.session_generation == job.work_generation.session
+                                    && prev.job_generation <= job.work_generation.job)
+                        });
+                        if should_clear {
+                            state.pool_work_warning = None;
+                        }
+                    });
 
                     let unsupported_pool_version_rolling = job.version_mask != 0
                         && self.chains.iter().any(|chain| {
@@ -2196,7 +2334,23 @@ impl WorkDispatcher {
                     if !self.work_dispatch_admission.allow_work_commit() {
                         continue;
                     }
-                    let sleeping_now = self.curtailment_sleeping.load(Ordering::Acquire);
+                    // Hydro water-permit join (§4.1 site 5): on a hydro
+                    // platform, no dispatch without the owner's granted
+                    // water permit. Log only transitions.
+                    if !self.hydro_water_permit_allows_work() {
+                        if !dispatcher_hydro_permit_refused {
+                            dispatcher_hydro_permit_refused = true;
+                            warn!(
+                                "hydro water permit REFUSED: work dispatch paused until the \
+                                 cooling owner has a fresh passing evaluation"
+                            );
+                        }
+                        continue;
+                    } else if dispatcher_hydro_permit_refused {
+                        dispatcher_hydro_permit_refused = false;
+                        info!("hydro water permit granted — work dispatch resumed");
+                    }
+                    let sleeping_now = self.curtailment.work_inhibited();
                     if sleeping_now {
                         if !dispatcher_sleeping {
                             info!("Curtailment sleep active — pausing work dispatch and flushing FPGA FIFOs");
@@ -2378,20 +2532,8 @@ impl WorkDispatcher {
                         // the owning chain ledger yet.
                         // Commit only after send_work() succeeds. If send_work fails, the
                         // slot would point to work that never reached hardware.
-                        let pending_first_entry = Arc::new(WorkEntry {
-                            work_generation: stratum_work.work_generation,
-                            job_id: stratum_work.job_id.clone(),
-                            extranonce2: stratum_work.extranonce2.clone(),
-                            ntime: stratum_work.ntime,
-                            version: stratum_work.version,
-                            share_target: stratum_work.share_target,
-                            version_bits_per_midstate: version_bits_per_ms,
-                            pool_version_mask: stratum_work.version_mask,
-                            midstates: stratum_work.midstates.clone(),
-                            merkle_root: stratum_work.merkle_root,
-                            prev_block_hash: stratum_work.prev_block_hash,
-                            header_tail,
-                        });
+                        let pending_first_entry =
+                            Arc::new(rx::entry_from_work(&stratum_work, version_bits_per_ms));
 
                         // Dispatch UNIQUE work to each active chain via FPGA WORK_TX_FIFO
                         //
@@ -2401,6 +2543,7 @@ impl WorkDispatcher {
                         // First chain uses work generated above. Subsequent chains get fresh work.
                         let mut first_chain_done = false;
                         let work_commit_port = self.runtime_execution_commit_port.clone();
+                        let hydro_permit = self.hydro_water_permit.as_deref();
                         for (chain_idx, chain) in self.chains.iter_mut().enumerate() {
                             if !chain.mining {
                                 continue;
@@ -2462,33 +2605,20 @@ impl WorkDispatcher {
                                     sw.version_mask,
                                     sw.midstates.len(),
                                 );
-                                let mut ht = [0u8; 12];
-                                ht[0..4].copy_from_slice(&sw.merkle4);
-                                ht[4..8].copy_from_slice(&sw.ntime.to_le_bytes());
-                                ht[8..12].copy_from_slice(&sw.nbits.to_le_bytes());
                                 // FIX (2026-04-12): Commit the chain-ledger entry
                                 // only after send_work succeeds.
                                 // succeeds. If send_work fails, the slot would point to work
                                 // that never reached hardware — stale nonces could match it.
-                                let pending_entry = Arc::new(WorkEntry {
-                                    work_generation: sw.work_generation,
-                                    job_id: sw.job_id.clone(),
-                                    extranonce2: sw.extranonce2.clone(),
-                                    ntime: sw.ntime,
-                                    version: sw.version,
-                                    share_target: sw.share_target,
-                                    version_bits_per_midstate: vb,
-                                    pool_version_mask: sw.version_mask,
-                                    midstates: sw.midstates.clone(),
-                                    merkle_root: sw.merkle_root,
-                                    prev_block_hash: sw.prev_block_hash,
-                                    header_tail: ht,
-                                });
+                                let pending_entry = Arc::new(rx::entry_from_work(&sw, vb));
                                 match work_commit_port.commit(
                                     "FPGA/ASIC work send",
-                                    || drv.send_work(&mut chain.fpga, &aw),
+                                    || self.curtailment.with_work_commit(|| {
+                                        crate::thermal_hydro::HydroWaterPermit::gate_work_commit(
+                                            hydro_permit, || drv.send_work(&mut chain.fpga, &aw),
+                                        )
+                                    }),
                                 ) {
-                                    Ok(_) => {
+                                    Ok(Some(_)) => {
                                         work_ledgers[chain_idx]
                                             .commit(pending_reservation, pending_entry)
                                             .expect("reservation must commit to its owning chain ledger");
@@ -2497,6 +2627,7 @@ impl WorkDispatcher {
                                         dispatch_chain_counts[chain_idx] =
                                             dispatch_chain_counts[chain_idx].saturating_add(1);
                                     }
+                                    Ok(None) => break,
                                     Err(e) => {
                                         warn!(chain_id = chain.chain_id, error = %e, "Work dispatch failed");
                                     }
@@ -2508,9 +2639,13 @@ impl WorkDispatcher {
                             // Write first chain's work (generated above)
                             match work_commit_port.commit(
                                 "FPGA/ASIC work send",
-                                || drv.send_work(&mut chain.fpga, &asic_work),
+                                || self.curtailment.with_work_commit(|| {
+                                    crate::thermal_hydro::HydroWaterPermit::gate_work_commit(
+                                        hydro_permit, || drv.send_work(&mut chain.fpga, &asic_work),
+                                    )
+                                }),
                             ) {
-                                Ok(wid) => {
+                                Ok(Some(wid)) => {
                                     work_ledgers[chain_idx]
                                         .commit(
                                             pending_first_reservation
@@ -2553,6 +2688,7 @@ impl WorkDispatcher {
                                         );
                                     }
                                 }
+                                Ok(None) => break,
                                 Err(e) => {
                                     warn!(
                                         chain_id = chain.chain_id,
@@ -2672,7 +2808,7 @@ impl WorkDispatcher {
 
                 // High-frequency nonce polling — collect results from WORK_RX_FIFO
                 _ = nonce_poll_timer.tick() => {
-                    if self.curtailment_sleeping.load(Ordering::Acquire) {
+                    if self.curtailment.work_inhibited() {
                         continue;
                     }
 
@@ -2789,9 +2925,12 @@ impl WorkDispatcher {
                             nonce_chain_counts[chain_idx] =
                                 nonce_chain_counts[chain_idx].saturating_add(1);
                             last_nonce_time = Some(Instant::now());
-                            // Use mining-only index for hashrate tracker (same as chip_tracker)
-                            if let Some(Some(tracker_idx)) = chain_idx_to_tracker.get(chain_idx) {
-                                hashrate.record_nonce(*tracker_idx, self.hw_difficulty);
+                            // Adaptive runs count only live ledger entries so late replies
+                            // from before the ticket boundary cannot enter the new window.
+                            if adaptive_ticket.is_none() {
+                                if let Some(Some(tracker_idx)) = chain_idx_to_tracker.get(chain_idx) {
+                                    hashrate.record_nonce(*tracker_idx, self.hw_difficulty);
+                                }
                             }
 
                             // Per-chip nonce attribution for auto-tuning is deferred
@@ -2833,49 +2972,30 @@ impl WorkDispatcher {
                             // — and with `panic=abort` that crashes the daemon on attacker- or
                             // glitch-controlled wire data. Use a checked `.get()` and treat an
                             // out-of-range id as a stale/garbage nonce (same as an empty slot).
-                            let work_record = match work_ledgers
-                                .get(chain_idx)
-                                .map(|ledger| ledger.lookup(nonce_result.work_id))
-                            {
-                                Some(LedgerLookup::Found(record)) => {
-                                    let age = bookkeeping
-                                        .dispatch_generation()
-                                        .saturating_sub(record.dispatch_serial);
-                                    //  W1: tighten the stale-age
-                                    // eviction threshold from
-                                    // `work_id_space` (256 for BM1387's
-                                    // 8-bit ring) to
-                                    // `work_id_space / stale_age_divisor`
-                                    // (= 64 with the default divisor 4).
-                                    //  capture on .39 confirmed
-                                    // ~95% of nonces with age in [64..256]
-                                    // were aliasing against the wrong
-                                    // midstate and producing hashes
-                                    // uniformly above target. Tightening
-                                    // here reclassifies them as stale
-                                    // (cheap reject) instead of running
-                                    // SHA-256d against the wrong midstate
-                                    // (expensive false-negative).
-                                    let stale_threshold = (work_id_space as u64)
-                                        .saturating_div(self.stale_age_divisor.max(1) as u64)
-                                        .max(1);
-                                    if age >= stale_threshold {
-                                        stale_nonces += 1;
-                                        stale_overwrite_nonces += 1;
-                                        if let Some(ref mut tracker) = chip_tracker {
-                                            if let Some(Some(tracker_idx)) = chain_idx_to_tracker.get(chain_idx) {
-                                                if let Some(chip_idx) = tracker_chip_index {
-                                                    tracker.record_error(*tracker_idx, chip_idx);
-                                                }
+                            let work_record = match rx::lookup_fresh_record(
+                                &work_ledgers,
+                                chain_idx,
+                                nonce_result.work_id,
+                                bookkeeping.dispatch_generation(),
+                                work_id_space,
+                                self.stale_age_divisor,
+                            ) {
+                                Ok(record) => record,
+                                Err(rx::RxLookupReject::Stale { .. }) => {
+                                    stale_nonces += 1;
+                                    stale_overwrite_nonces += 1;
+                                    if let Some(ref mut tracker) = chip_tracker {
+                                        if let Some(Some(tracker_idx)) = chain_idx_to_tracker.get(chain_idx) {
+                                            if let Some(chip_idx) = tracker_chip_index {
+                                                tracker.record_error(*tracker_idx, chip_idx);
                                             }
                                         }
-                                        continue;
                                     }
-                                    record
+                                    continue;
                                 }
-                                Some(LedgerLookup::Empty)
-                                | Some(LedgerLookup::OutOfRange { .. })
-                                | None => {
+                                Err(rx::RxLookupReject::MissingChain)
+                                | Err(rx::RxLookupReject::Empty)
+                                | Err(rx::RxLookupReject::OutOfRange { .. }) => {
                                     stale_nonces += 1;
                                     stale_empty_slot_nonces += 1;
                                     // Report stale (empty slot) to autotuner.
@@ -2890,7 +3010,7 @@ impl WorkDispatcher {
                                 }
                             };
                             let work_dispatch_serial = work_record.dispatch_serial;
-                            let work_entry = work_record.payload;
+                            let work_entry = &work_record.payload;
 
                             // Deduplicate nonces across chains and midstate slots.
                             //
@@ -2914,23 +3034,10 @@ impl WorkDispatcher {
                             {
                                 // Only include midstate_idx in dedup key when midstates are
                                 // actually distinct (version rolling active with >1 midstate).
-                                let has_distinct_midstates = work_entry.midstates.len() > 1
-                                    && work_entry.version_bits_per_midstate.iter().any(|vb| {
-                                        matches!(vb, Some(s) if s != "00000000")
-                                    });
-                                let dedup_ms_idx = if has_distinct_midstates {
-                                    nonce_result.midstate_idx
-                                } else {
-                                    0 // Collapse all slots to same key
-                                };
-                                // Combine generation + work_id for a unique job-scoped key.
-                                // Generation is monotonic, so even after work_id wraps, the
-                                // combination is unique for the lifetime of the daemon.
-                                // P1-1 pure SerialMiningEngineBookkeeping: generation-keyed admit.
-                                if !bookkeeping.admit_share(
-                                    work_dispatch_serial,
-                                    nonce_result.nonce,
-                                    dedup_ms_idx,
+                                if !rx::admit_unique_nonce(
+                                    &mut bookkeeping,
+                                    &work_record,
+                                    &nonce_result,
                                 ) {
                                     dedup_discarded += 1;
                                     // Report duplicate to autotuner for error rate tracking.
@@ -2942,6 +3049,12 @@ impl WorkDispatcher {
                                         }
                                     }
                                     continue;
+                                }
+                            }
+
+                            if adaptive_ticket.is_some() {
+                                if let Some(Some(tracker_idx)) = chain_idx_to_tracker.get(chain_idx) {
+                                    hashrate.record_nonce(*tracker_idx, self.hw_difficulty);
                                 }
                             }
 
@@ -2964,29 +3077,15 @@ impl WorkDispatcher {
                             // for rolled version selection. NOT solution_id (ASIC internal byte).
                             // FIX (2026-04-13, swarm #1): On BM1398, solution_id != midstate_idx.
                             // Wrong midstate → wrong version_bits → pool rejects share.
-                            let ms_idx = (nonce_result.midstate_idx as usize)
-                                .min(work_entry.midstates.len().saturating_sub(1));
-                            // Defensive: an empty midstates vec makes ms_idx == 0 index
-                            // out of bounds below (panic=abort → daemon crash). The
-                            // WorkBuilder always emits >= 1 midstate and entries commit
-                            // only after send_work, so this is expected-unreachable — but
-                            // fail-soft (skip the nonce) rather than risk a crash.
-                            if work_entry.midstates.is_empty() {
+                            let Some(rx::SelectedShareFields {
+                                midstate_index: ms_idx,
+                                version_bits: share_version_bits,
+                                version: full_version,
+                            }) = rx::select_share_fields(&work_entry, nonce_result.midstate_idx) else {
                                 discarded_nonces += 1;
                                 continue;
-                            }
+                            };
                             let chain_chip_id = chain.chip_id;
-                            let share_version_bits = work_entry.version_bits_per_midstate
-                                .get(ms_idx)
-                                .cloned()
-                                .flatten();
-
-                            // Apply the BIP310 pool reconstruction rule to recover the actual header.
-                            let full_version = Self::rolled_version_from_bits(
-                                work_entry.version,
-                                work_entry.pool_version_mask,
-                                share_version_bits.as_deref(),
-                            );
 
                             let mut achieved_difficulty = None;
 
@@ -3198,17 +3297,17 @@ impl WorkDispatcher {
                             // in dcentrald-stratum crate to avoid this .to_string() allocation
                             // on every share. Shares are rare (~1/min at pool diff 8192),
                             // so this is low priority but a clean optimization.
-                            let share = ValidShare {
-                                work_generation: work_entry.work_generation,
-                                worker_name: self.worker_name.to_string(),
-                                job_id: work_entry.job_id.clone(),
-                                extranonce2: work_entry.extranonce2.clone(),
-                                ntime: ntime_to_hex(work_entry.ntime),
-                                nonce: nonce_to_hex(nonce_result.nonce),
-                                version_bits: share_version_bits,
-                                version: full_version,
+                            let share = rx::build_valid_share(
+                                &work_entry,
+                                self.worker_name.as_ref(),
+                                nonce_result.nonce,
+                                rx::SelectedShareFields {
+                                    midstate_index: ms_idx,
+                                    version_bits: share_version_bits,
+                                    version: full_version,
+                                },
                                 achieved_difficulty,
-                            };
+                            );
 
                             // DIAGNOSTIC: Log first 3 shares with full detail
                             // for offline verification of the Stratum submission format.
@@ -3303,31 +3402,17 @@ impl WorkDispatcher {
                 // Autotuner snapshot tick — dedicated timer for measurement windows
                 _ = autotune_timer.tick() => {
                     if let (Some(ref mut tracker), Some(ref tx)) = (&mut chip_tracker, &self.autotune_stats_tx) {
-                        if let Some(ref xadc_temp) = self.xadc_temp {
-                            let die_temp_c = f32::from_bits(xadc_temp.load(Ordering::Acquire));
-                            if die_temp_c > 0.0 && die_temp_c < 125.0 {
-                                let now_s = self.board_temp_time_base.elapsed().as_secs() as u32;
-                                for (chain_idx, chain) in self.chains.iter().enumerate().filter(|(_, c)| c.mining) {
-                                    let board_temp_stale = if chain_idx < self.board_temp_seen_at.len() {
-                                        let seen_at_s = self.board_temp_seen_at[chain_idx].load(Ordering::Acquire);
-                                        seen_at_s == 0
-                                            || now_s.saturating_sub(seen_at_s)
-                                                > BOARD_TEMP_STALE_TIMEOUT_S as u32
-                                    } else {
-                                        true
-                                    };
-
-                                    if board_temp_stale {
-                                        if let Some(Some(tracker_idx)) = chain_idx_to_tracker.get(chain_idx) {
-                                            tracker.set_board_temp(*tracker_idx, die_temp_c);
-                                            debug!(
-                                                chain_id = chain.chain_id,
-                                                die_temp_c = format_args!("{:.1}", die_temp_c),
-                                                "Autotuner snapshot using XADC die-temp fallback"
-                                            );
-                                        }
-                                    }
-                                }
+                        let now_s = self.board_temp_time_base.elapsed().as_secs() as u32;
+                        let measured_die_temp = fresh_xadc_proxy(&self.xadc_temp, Instant::now());
+                        for (raw_slot, tracker_idx) in chain_idx_to_tracker.iter().enumerate() {
+                            let Some(tracker_idx) = tracker_idx else { continue };
+                            let board_temp = fresh_board_temperature(
+                                &self.board_temps, &self.board_temp_seen_at, raw_slot, now_s,
+                            );
+                            if let Some(temp) = board_temp.or(measured_die_temp) {
+                                tracker.set_board_temp(*tracker_idx, temp);
+                            } else {
+                                tracker.clear_board_temp(*tracker_idx);
                             }
                         }
                         let snapshots = tracker.try_snapshot();
@@ -3467,39 +3552,11 @@ impl WorkDispatcher {
                         if completed_reply_tasks.any_panicked() {
                             warn!("A voltage reply task panicked; command acknowledgement may have been lost");
                         }
-                        // Gate FPGA-touching freq commands on i2c_active to prevent
-                        // AXI bus contention with PIC heartbeat thread. Same pattern
-                        // as work dispatch (line 1372) and nonce polling (line 1661).
-                        let needs_fpga = matches!(&cmd,
-                            FreqCommand::SetChipFreq { .. }
-                            | FreqCommand::SetChainFreq { .. }
-                            | FreqCommand::SetFrequencyLimit { .. }
-                            | FreqCommand::SetChipFrequencyLimit { .. }
-                            | FreqCommand::UpdateWorkTime { .. }
-                        );
-                        if needs_fpga && self.i2c_active.load(Ordering::Acquire) {
-                            match cmd {
-                                FreqCommand::SetChipFreq {
-                                    ack_tx: Some(tx), ..
-                                } => {
-                                    let _ = tx.send(Err("i2c_active: FPGA bus busy, retry".into()));
-                                }
-                                FreqCommand::SetChainFreq { ack_tx, .. }
-                                | FreqCommand::SetFrequencyLimit { ack_tx, .. } => {
-                                    if let Some(tx) = ack_tx {
-                                        let _ = tx.send(Err("i2c_active: FPGA bus busy, retry".into()));
-                                    }
-                                }
-                                FreqCommand::SetChipFrequencyLimit {
-                                    ack_tx: Some(tx), ..
-                                } => {
-                                    let _ = tx.send(Err("i2c_active: FPGA bus busy, retry".into()));
-                                }
-                                FreqCommand::UpdateWorkTime { .. } => {}
-                                _ => {}
-                            }
+                        let Some(cmd) = retain_frequency_command_unless_i2c_busy(
+                            cmd, || self.i2c_active.load(Ordering::Acquire),
+                        ) else {
                             continue;
-                        }
+                        };
                         let drv = match driver {
                             Some(ref d) => d,
                             None => continue,
@@ -3796,6 +3853,12 @@ impl WorkDispatcher {
                                     let chain_chip_id = self.chains[idx].chip_id;
                                     let pic_addr = self.chains[idx].pic_address;
                                     let pic_type = Self::chain_pic_type(&self.chains[idx]);
+                                    if chain_chip_id == 0x1387 && pic_type == PicType::Pic16F1704 {
+                                        if let Some(ack_tx) = ack_tx {
+                                            let _ = ack_tx.send(Err("S9 PIC16 tuning is frequency-only".into()));
+                                        }
+                                        continue;
+                                    }
                                     if let Some(pic_addr) = pic_addr {
                                         if let Some(ref tx) = self.voltage_cmd_tx {
                                             if pic_type == PicType::NoPic {
@@ -3812,7 +3875,12 @@ impl WorkDispatcher {
                                                     reply_tx: Some(reply_tx),
                                                 };
 
-                                                if let Err(e) = tx.try_send(cmd) {
+                                                let submitted = self.curtailment.with_work_commit(|| tx.try_send(cmd).map(Some));
+                                                if matches!(submitted, Ok(None)) {
+                                                    if let Some(ack) = ack_tx {
+                                                        let _ = ack.send(Err("voltage changes are inhibited during curtailment".into()));
+                                                    }
+                                                } else if let Err(e) = submitted {
                                                     match &e {
                                                         VoltageTrySendError::Full(_) => warn!(chain_id, "voltage mailbox full, rejecting SetVoltage from autotuner"),
                                                         VoltageTrySendError::Disconnected => error!(chain_id, "voltage worker thread dead — daemon shutdown imminent (autotuner SetVoltage)"),
@@ -3981,7 +4049,7 @@ impl WorkDispatcher {
                 // 3 hash boards at high frequency on a 15A circuit (1,800W max, ~1,350W
                 // safe with other loads) needs firmware-level enforcement.
                 _ = power_check_timer.tick() => {
-                    if self.curtailment_sleeping.load(Ordering::Acquire) {
+                    if self.curtailment.state() == dcentrald_thermal::curtailment::CurtailmentState::Sleeping {
                         continue;
                     }
 
@@ -4192,9 +4260,9 @@ impl WorkDispatcher {
 
                 // Hashrate update tick — compute rates and update MinerState
                 _ = hashrate_timer.tick() => {
-                    if self.curtailment_sleeping.load(Ordering::Acquire) {
+                    if self.curtailment.work_inhibited() {
                         if !dispatcher_sleeping {
-                            info!("Curtailment sleep active — publishing low-power dispatcher snapshot");
+                            info!("Curtailment requested — retiring outstanding FPGA work");
                             if let Err(error) =
                                 self.enter_curtailment_sleep(&mut work_ledgers, &mut hashrate)
                             {
@@ -4202,17 +4270,139 @@ impl WorkDispatcher {
                             }
                             dispatcher_sleeping = true;
                         }
-                        self.publish_curtailment_sleep_snapshot();
-                        continue;
+                        if self.curtailment.with_confirmed_sleep(|| self.publish_curtailment_sleep_snapshot()) {
+                            continue;
+                        }
                     } else if dispatcher_sleeping {
                         info!("Curtailment wake detected — resetting hashrate tracker for clean resume");
                         if let Err(error) = self.exit_curtailment_sleep(&mut hashrate) {
                             warn!(error = %error, "Curtailment-wake FIFO flush refused");
                         }
                         dispatcher_sleeping = false;
+                        // FIX-M01: events during curtailment sleep are not
+                        // mining; restart the measurement at the current
+                        // difficulty (the wire mask is unchanged by sleep).
+                        if let Some(policy) = adaptive_ticket.as_mut() {
+                            let current = policy.current_difficulty();
+                            *policy =
+                                dcentrald_common::adaptive_ticket::AdaptiveTicketPolicy::from_switches(
+                                    &adaptive_ticket_switches,
+                                    current,
+                                );
+                        }
                     }
 
+                    // Close the elapsed window under the difficulty that admitted
+                    // its nonce events before considering a new hardware mask.
+                    let tick_events = hashrate.window_nonces;
+                    let tick_started = hashrate.window_start;
                     hashrate.update(self.hw_difficulty);
+                    let closed_window = hashrate.window_start != tick_started;
+                    if let Some(policy) = adaptive_ticket.as_mut().filter(|_| closed_window)
+                        .filter(|_| !self.curtailment.work_inhibited()) {
+                        let now_secs = adaptive_ticket_clock.elapsed().as_secs_f64();
+                        let interval_start = tick_started
+                            .saturating_duration_since(adaptive_ticket_clock)
+                            .as_secs_f64();
+                        policy.record_events(interval_start, tick_events);
+                        let pool_bound =
+                            (current_pool_difficulty > 0.0).then_some(current_pool_difficulty);
+                        match policy.evaluate(now_secs, pool_bound) {
+                            dcentrald_common::adaptive_ticket::TicketAdjustment::Adjust {
+                                from_difficulty,
+                                to_difficulty,
+                                measured_shares_per_sec,
+                            } => {
+                                if let Some(driver) = driver {
+                                    let new_mask = driver.ticket_mask(to_difficulty);
+                                    let old_mask = driver.ticket_mask(from_difficulty);
+                                    let mut attempted = Vec::new();
+                                    let mut write_failed = false;
+                                    for (index, chain) in self.chains.iter_mut().enumerate() {
+                                        if !chain.mining {
+                                            continue;
+                                        }
+                                        attempted.push(index);
+                                        if let Err(error) = driver.write_runtime_ticket_mask(&mut chain.fpga, new_mask) {
+                                            error!(chain_id = chain.chain_id, %error,
+                                                "Adaptive ticket-mask write failed; restoring prior masks");
+                                            write_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    let mut uncertain = false;
+                                    if write_failed {
+                                        for &index in &attempted {
+                                            let chain = &mut self.chains[index];
+                                            if let Err(error) = driver.write_runtime_ticket_mask(&mut chain.fpga, old_mask) {
+                                                error!(chain_id = chain.chain_id, %error,
+                                                    "Adaptive ticket-mask restore failed");
+                                                uncertain = true;
+                                            }
+                                        }
+                                    }
+                                    if !attempted.is_empty() {
+                                        work_ledgers.iter_mut().for_each(ChainWorkLedger::clear);
+                                        if let Err(error) = self.flush_mining_fifos(true, "adaptive ticket-mask boundary FIFO flush") {
+                                            error!(%error, "Adaptive ticket-mask boundary could not drain old work");
+                                            uncertain = true;
+                                        }
+                                    }
+                                    if uncertain {
+                                        error!("Adaptive ticket-mask state is unresolved; stopping mining to prevent invalid work attribution");
+                                        self.state_tx.send_modify(|state| {
+                                            state.hashrate_ghs = 0.0;
+                                            state.hashrate_5s_ghs = 0.0;
+                                            for chain in &mut state.chains {
+                                                chain.hashrate_ghs = 0.0;
+                                            }
+                                        });
+                                        self.shutdown.cancel();
+                                        break;
+                                    }
+                                    if write_failed {
+                                        policy.set_difficulty(from_difficulty);
+                                    } else if !attempted.is_empty() {
+                                        self.hw_difficulty = u64::from(to_difficulty);
+                                        info!(
+                                            from_difficulty,
+                                            to_difficulty,
+                                            mask = format_args!("0x{:08X}", new_mask),
+                                            chains = attempted.len(),
+                                            measured_shares_per_sec,
+                                            pool_difficulty = current_pool_difficulty,
+                                            "Adaptive ticket policy adjusted difficulty (M-01)"
+                                        );
+                                    } else {
+                                        // No mining chains: nothing on the wire
+                                        // changed; roll the policy back.
+                                        policy.set_difficulty(from_difficulty);
+                                    }
+                                } else {
+                                    policy.set_difficulty(from_difficulty);
+                                }
+                            }
+                            dcentrald_common::adaptive_ticket::TicketAdjustment::Hold {
+                                difficulty,
+                                measured_shares_per_sec,
+                                ..
+                            } => {
+                                // Periodic telemetry: chosen mask + measured rate
+                                // in the existing dispatcher log stream (every
+                                // 12th tick = 60 s) — no new API surface.
+                                adaptive_ticket_hold_tick =
+                                    adaptive_ticket_hold_tick.wrapping_add(1);
+                                if adaptive_ticket_hold_tick % 12 == 0 {
+                                    info!(
+                                        difficulty,
+                                        measured_shares_per_sec =
+                                            format_args!("{measured_shares_per_sec:?}"),
+                                        "Adaptive ticket policy holding (M-01 telemetry)"
+                                    );
+                                }
+                            }
+                        }
+                    }
 
                     // Nonce stall detector: nonces were flowing, then stopped
                     if let Some(last_time) = last_nonce_time {
@@ -4296,31 +4486,13 @@ impl WorkDispatcher {
                                     }
                                     let chain = &mut self.chains[target];
                                     if let Some(temp) = driver.read_board_temp(&mut chain.fpga) {
-                                        if target < self.board_temps.len() {
-                                            self.board_temps[target].store(
-                                                temp.to_bits(),
-                                                Ordering::Release,
-                                            );
-                                        }
-                                        if target < self.board_temp_seen_at.len() {
-                                            self.board_temp_seen_at[target].store(
-                                                now_s.max(1),
-                                                Ordering::Release,
-                                            );
-                                        }
-                                        // Also update the chain's temp in MinerState
-                                        self.state_tx.send_modify(|state| {
-                                            if target < state.chains.len() {
-                                                state.chains[target].temp_c = temp;
-                                            }
-                                        });
-                                        // Wire board temp to chip tracker for autotuner.
-                                        // Use mining-only tracker index (not raw chain index).
-                                        if let Some(ref mut tracker) = chip_tracker {
-                                            if let Some(Some(tracker_idx)) = chain_idx_to_tracker.get(target) {
-                                                tracker.set_board_temp(*tracker_idx, temp);
-                                            }
-                                        }
+                                        publish_board_temperature_sample(
+                                            &self.board_temps,
+                                            &self.board_temp_seen_at,
+                                            target,
+                                            temp,
+                                            now_s,
+                                        );
                                     } else {
                                         debug!(chain_id = chain.chain_id, "Board temperature read failed — preserving last good sample until stale timeout");
                                     }
@@ -4330,29 +4502,30 @@ impl WorkDispatcher {
                     }
 
                     let current_temp_now_s = self.board_temp_time_base.elapsed().as_secs() as u32;
+                    let measured_die_temp = fresh_xadc_proxy(&self.xadc_temp, Instant::now());
 
                     // Update MinerState with current hashrate and per-chain stats
                     self.state_tx.send_modify(|state| {
                         state.hashrate_ghs = hashrate.hashrate_avg;
                         state.hashrate_5s_ghs = hashrate.hashrate_5s;
 
-                        // Update per-chain hashrate
+                        // Tracker slots are mining-only; API rows retain all chains.
+                        publish_mining_chain_hashrates(
+                            &mut state.chains, &chain_idx_to_tracker, &hashrate.chain_hashrate,
+                        );
                         for (i, chain_state) in state.chains.iter_mut().enumerate() {
-                            if i < hashrate.chain_hashrate.len() {
-                                chain_state.hashrate_ghs = hashrate.chain_hashrate[i];
-                            }
                             if i < self.chains.len() && !self.i2c_active.load(Ordering::Acquire) {
                                 chain_state.errors = self.chains[i].crc_errors();
                             }
-                            if i < self.board_temp_seen_at.len() {
-                                let seen_at_s = self.board_temp_seen_at[i].load(Ordering::Acquire);
-                                let temp_is_stale = seen_at_s == 0
-                                    || current_temp_now_s.saturating_sub(seen_at_s)
-                                        > BOARD_TEMP_STALE_TIMEOUT_S as u32;
-                                if temp_is_stale {
-                                    chain_state.temp_c = 0.0;
-                                }
-                            }
+                            let board_temp = fresh_board_temperature(
+                                &self.board_temps, &self.board_temp_seen_at, i, current_temp_now_s,
+                            );
+                            let (temp_c, source) =
+                                dcentrald_api_types::thermal_model::assemble_chain_published_temp(
+                                    board_temp, measured_die_temp.unwrap_or_default(),
+                                );
+                            chain_state.temp_c = temp_c;
+                            chain_state.temp_source = source.map(str::to_string);
                         }
                     });
 
@@ -4503,21 +4676,24 @@ impl WorkDispatcher {
 
                         // Per-chain hashrate breakdown
                         for (i, chain) in self.chains.iter().enumerate() {
-                            if i < hashrate.chain_hashrate.len() && chain.mining {
-                                let chain_ths = hashrate.chain_hashrate[i] / 1000.0;
+                            if chain.mining {
+                                let chain_hashrate = project_mining_chain_hashrate(
+                                    i, &chain_idx_to_tracker, &hashrate.chain_hashrate,
+                                );
+                                let chain_ths = chain_hashrate / 1000.0;
                                 debug!(
                                     chain_id = chain.chain_id,
-                                    hashrate_ghs = format_args!("{:.2}", hashrate.chain_hashrate[i]),
+                                    hashrate_ghs = format_args!("{:.2}", chain_hashrate),
                                     hashrate_ths = format_args!("{:.3}", chain_ths),
                                     crc_errors = chain.crc_errors(),
                                     "  Chain {}: {:.2} GH/s, {} CRC errors",
-                                    chain.chain_id, hashrate.chain_hashrate[i], chain.crc_errors(),
+                                    chain.chain_id, chain_hashrate, chain.crc_errors(),
                                 );
                             }
                         }
                     } else if current_job.is_some() && total_work_dispatched > 0 && total_nonces_received == 0 {
                         let elapsed = dispatch_start.elapsed();
-                        // Zero-nonce watchdog (swarm review 2026-03-26): alert after 60s of zero nonces
+                        // Zero-nonce watchdog (engineering review 2026-03-26): alert after 60s of zero nonces
                         if !zero_nonce_alarm_fired && elapsed.as_secs() >= 60 {
                             error!(
                                 work_dispatched = total_work_dispatched,
@@ -4620,11 +4796,7 @@ impl WorkDispatcher {
 /// The pool parses this as a value and places nonce.to_le_bytes() into the
 /// block header at offset 76.
 fn nonce_to_hex(nonce: u32) -> String {
-    // Stratum V1: nonce as VALUE hex. Python verification proved:
-    // ckpool(flip32+flip80) == our_standard_path for all header bytes.
-    // The nonce format doesn't matter for matching — what matters is
-    // that the ASIC finds VALID nonces (which it currently doesn't).
-    format!("{:08x}", nonce)
+    rx::nonce_to_hex(nonce)
 }
 
 /// Convert an ntime value to its hex string representation (for share submission).
@@ -4633,45 +4805,20 @@ fn nonce_to_hex(nonce: u32) -> String {
 /// This is the same format the pool sends in mining.notify.
 /// Example: ntime 0x504E86ED → "504e86ed"
 fn ntime_to_hex(ntime: u32) -> String {
-    // Stratum V1: ntime is VALUE hex (same format pool sends in mining.notify).
-    // LE bytes causes "Ntime out of range" rejection from ckpool.
-    format!("{:08x}", ntime)
+    rx::ntime_to_hex(ntime)
 }
 
 /// G22: thin-wrap stratum pure SSOT; nbits lives in header_tail[8..12] on this path.
 fn dispatcher_build_header(entry: &WorkEntry, rolled_version: u32, nonce: u32) -> [u8; 80] {
-    let nbits = u32::from_le_bytes(
-        entry.header_tail[8..12]
-            .try_into()
-            .expect("header_tail nbits is 4 bytes"),
-    );
-    dcentrald_stratum::v1::job::build_block_header(
-        rolled_version,
-        &entry.prev_block_hash,
-        &entry.merkle_root,
-        entry.ntime,
-        nbits,
-        nonce,
-    )
+    rx::dispatcher_build_header(entry, rolled_version, nonce)
 }
 
 fn full_header_hash_be(header: &[u8; 80]) -> [u8; 32] {
-    let hash = dcentrald_stratum::work::double_sha256(header);
-    let mut hash_be = [0u8; 32];
-    for i in 0..32 {
-        hash_be[i] = hash[31 - i];
-    }
-    hash_be
+    rx::full_header_hash_be(header)
 }
 
 fn achieved_difficulty_from_header(header: &[u8; 80]) -> Option<f64> {
-    let hash_be = full_header_hash_be(header);
-    let difficulty = dcentrald_stratum::v1::difficulty::hash_to_difficulty(&hash_be);
-    if difficulty.is_finite() && difficulty > 0.0 {
-        Some(difficulty)
-    } else {
-        None
-    }
+    rx::achieved_difficulty_from_header(header)
 }
 
 fn hex_prefix(bytes: &[u8], prefix_bytes: usize) -> String {
@@ -4704,6 +4851,18 @@ fn hex_char_to_nibble(c: char) -> u8 {
 }
 
 #[cfg(test)]
+#[path = "hashrate_projection_regression_cases.rs"]
+mod hashrate_projection_regression_cases;
+
+// Desk code-path microbenchmarks (lane prod-ready/bench-harness-20261013):
+// #[ignore]d timed tests over this module's PRIVATE normalize path (criterion
+// cannot link a binary crate). Run via bench_hotpaths.sh, never part of the
+// blocking battery.
+#[cfg(test)]
+#[path = "work_dispatcher_hotpath_bench_tests.rs"]
+mod hotpath_bench_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4717,6 +4876,7 @@ mod tests {
 
         WorkEntry {
             work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             job_id: "job-1".to_string(),
             extranonce2: "abcd1234".to_string(),
             ntime: 0x1122_3344,
@@ -4795,9 +4955,48 @@ mod tests {
             WorkDispatcher::normalize_tracker_chip_index(0x1387, 63, None, 12),
             Some(12)
         );
+        // BM1362 is a strided family (E6 §6.3 + E15 §5.3, 2026-10-12): the
+        // driver returns the RAW wire address; the dense index comes from
+        // the retained runtime plan. Without a plan, attribution fails
+        // closed (no silent hardware-address binning).
+        let bm1362_plan_126 =
+            dcentrald_api_types::asic_command::LinearAddressPlan::from_truncated_byte_space(126)
+                .unwrap();
+        let bm1362_plan_88 =
+            dcentrald_api_types::asic_command::LinearAddressPlan::from_truncated_byte_space(88)
+                .unwrap();
+        let bm1362_plan_180 =
+            dcentrald_api_types::asic_command::LinearAddressPlan::from_truncated_byte_space(180)
+                .unwrap();
+        assert_eq!(
+            WorkDispatcher::normalize_tracker_chip_index(0x1362, 126, Some(bm1362_plan_126), 0x42),
+            Some(33),
+            "126-chip S19j Pro: raw 0x42 / interval 2 = dense 33"
+        );
+        assert_eq!(
+            WorkDispatcher::normalize_tracker_chip_index(0x1362, 126, Some(bm1362_plan_126), 0x43),
+            None,
+            "odd (unassigned) addresses must not alias chip 33's neighbor"
+        );
+        assert_eq!(
+            WorkDispatcher::normalize_tracker_chip_index(0x1362, 88, Some(bm1362_plan_88), 0x42),
+            Some(33),
+            "88-chip 2-domain S19j Pro population: same stride-2 ladder"
+        );
+        assert_eq!(
+            WorkDispatcher::normalize_tracker_chip_index(0x1362, 88, Some(bm1362_plan_88), 0xB7),
+            None,
+            "odd address on an interval-2 ladder is out of plan"
+        );
+        assert_eq!(
+            WorkDispatcher::normalize_tracker_chip_index(0x1362, 180, Some(bm1362_plan_180), 0xA8),
+            Some(168),
+            "hydro BM1362 (S19 Pro Hydro, 180/chain, stock asic_addr_interval 1): raw address IS the dense index"
+        );
         assert_eq!(
             WorkDispatcher::normalize_tracker_chip_index(0x1362, 126, None, 42),
-            Some(42)
+            None,
+            "strided families fail closed without retained address authority"
         );
 
         // BM1397 uses strided hardware addresses (256 / 48 = 5).
@@ -5080,13 +5279,124 @@ mod tests {
         let production = &source[..source
             .find("#[cfg(test)]")
             .expect("work-dispatcher test boundary missing")];
+        // DELIBERATELY UPDATED (FIX-M01, adversarial campaign wave 3): the
+        // G24-era ban on `set_ticket_mask` held while the dispatcher had no
+        // runtime mask path at all. The dispatcher now writes ticket masks
+        // through the adaptive share-difficulty policy — but ONLY via the
+        // ChipDriver trait hook (`write_runtime_ticket_mask`) inside the
+        // lab-gated (default-OFF) adaptive block. Direct FPGA mask writes
+        // and the old raw name stay banned.
         assert!(
             !production.contains("set_ticket_mask"),
-            "dispatcher must not write ticket-mask hardware this campaign"
+            "dispatcher must never use the raw stock-FPGA mask API"
         );
         assert!(
             production.contains("compute_ticket_mask_policy"),
             "dispatcher ticket-mask helper must call the compute-only policy fn"
+        );
+        let adaptive_writes = production.matches(".write_runtime_ticket_mask(").count();
+        assert_eq!(
+            adaptive_writes, 2,
+            "exactly the gated adaptive apply + its rollback may write the mask"
+        );
+    }
+
+    #[test]
+    fn fix_m01_adaptive_ticket_block_is_gated_bounded_and_reverting() {
+        let source = include_str!("work_dispatcher.rs");
+        let production = &source[..source
+            .find("#[cfg(test)]")
+            .expect("work-dispatcher test boundary missing")];
+        // Both conditions belong to the actual policy construction gate.
+        assert!(production.contains("AdaptiveTicketSwitches::from_lab_env()"));
+        let gate = production
+            .split_once("let mut adaptive_ticket =")
+            .and_then(|(_, assignment)| assignment.split_once(".then("))
+            .map(|(guard, _)| guard.trim())
+            .and_then(|guard| guard.strip_prefix('(')?.strip_suffix(')'))
+            .expect("adaptive ticket policy construction requires a grouped guard");
+        let (enabled, tracker) = gate
+            .split_once("&&")
+            .expect("adaptive tickets require both admission conditions");
+        assert_eq!(enabled.trim(), "adaptive_ticket_switches.enabled");
+        assert_eq!(tracker.trim(), "chip_tracker.is_none()");
+
+        // Capture the completed interval before closing it under the old
+        // difficulty. Consider a new mask only after that close.
+        let (_, tick) = production
+            .split_once("let tick_events = hashrate.window_nonces;")
+            .expect("capture nonce events");
+        let (before_close, after_close) = tick
+            .split_once("hashrate.update(self.hw_difficulty);")
+            .expect("close the old hashrate window");
+        assert!(before_close.contains("let tick_started = hashrate.window_start;"));
+        let (closed_gate, evaluation) = after_close
+            .split_once("policy.record_events(interval_start, tick_events);")
+            .expect("adaptive evaluation must feed the captured events");
+        assert!(
+            closed_gate.contains("let closed_window = hashrate.window_start != tick_started;")
+                && closed_gate.contains("adaptive_ticket.as_mut().filter(|_| closed_window)"),
+            "adaptive evaluation must require a newly closed window"
+        );
+
+        assert!(closed_gate.contains(".filter(|_| !self.curtailment.work_inhibited())"));
+
+        // Wire and bookkeeping move together, or not at all.
+        let (before_publish, published) = evaluation
+            .split_once("else if !attempted.is_empty() {")
+            .expect("publishing the difficulty requires a successful write to a mining chain");
+        assert!(
+            before_publish.contains("policy.set_difficulty(from_difficulty);"),
+            "a failed write must roll the policy back to the wire difficulty"
+        );
+        assert!(
+            published.trim_start().starts_with("self.hw_difficulty = u64::from(to_difficulty);"),
+            "successful wire apply must update dispatcher difficulty"
+        );
+        let (_, no_chain) = published
+            .split_once("} else {")
+            .expect("no mining chain wrote the new mask");
+        assert!(
+            no_chain.split_once('}').is_some_and(|(branch, _)| {
+                branch.contains("policy.set_difficulty(from_difficulty);")
+            }),
+            "an apply without a mining chain must keep the old difficulty"
+        );
+        // Pool difficulty bounds the raise path.
+        assert!(evaluation.contains(".then_some(current_pool_difficulty)"));
+    }
+
+    #[test]
+    fn fix_m01_bringup_engines_route_ticket_masks_through_the_policy() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // s17: one resolver shared by the init wire write and the WorkLedger
+        // software ticket gate.
+        let s17_wire = std::fs::read_to_string(root.join("s17_wire.rs")).expect("s17_wire");
+        assert!(s17_wire.contains("pub fn s17_ticket_difficulty()"));
+        let s17_init =
+            std::fs::read_to_string(root.join("s17_native_chain_init.rs")).expect("s17 init");
+        assert!(
+            s17_init.contains("driver.ticket_mask(s17_ticket_difficulty())"),
+            "S17 init must resolve through the shared ticket difficulty"
+        );
+        // am3-bb BM1362 register block.
+        let am3bb = std::fs::read_to_string(root.join("am3_bb_mining.rs")).expect("am3bb");
+        assert!(am3bb.contains("am3bb_ticket_mask"));
+        assert!(am3bb.contains("resolve_initial_ticket_difficulty"));
+        // s19j hybrid cold init + RE-018 rewrite use the resolver.
+        let hybrid =
+            std::fs::read_to_string(root.join("s19j_hybrid_mining.rs")).expect("hybrid");
+        assert!(hybrid.contains("hybrid_ticket_mask"));
+        assert!(hybrid.contains("re018_ticket_mask"));
+        // stock passthrough FPGA mask + its bookkeeping pair resolve together.
+        let stock = std::fs::read_to_string(root.join("stock_mining.rs")).expect("stock");
+        assert!(stock.contains("stock_ticket_difficulty"));
+        // The daemon dispatcher hw_difficulty resolves through the same
+        // policy so bookkeeping equals the driver init write.
+        let daemon = std::fs::read_to_string(root.join("daemon.rs")).expect("daemon");
+        assert!(
+            daemon.contains("profile_hw_difficulty"),
+            "daemon hw_difficulty must resolve through the adaptive policy (FIX-M01)"
         );
     }
 
@@ -5719,6 +6029,12 @@ mod tests {
                     prefix.contains(".commit("),
                     "dispatcher write {needle} at byte {position} is outside the measured execution commit port"
                 );
+                if needle == "drv.send_work(" {
+                    assert!(
+                        prefix.rsplit_once(".commit(").unwrap().1.contains("HydroWaterPermit::gate_work_commit("),
+                        "dispatcher work send at byte {position} has no hydro permit check inside the commit fence"
+                    );
+                }
             }
         }
     }

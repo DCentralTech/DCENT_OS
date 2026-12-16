@@ -8,7 +8,6 @@ Start with the [one-page quickstart](../BETA_QUICKSTART.md). Obtain the signed b
 - [S15/T15, S17/T17 and S19 native Zynq SD trials](AM2_NATIVE.md)
 - [S19j Pro with a Xilinx/Zynq controller](S19J_PRO_XILINX.md)
 - [S19j Pro with a BeagleBone controller](BEAGLEBONE.md)
-- [S19 and S21 families with Amlogic controllers](AMLOGIC.md)
 
 CVitek, S11, S23, T21 and other models outside the supplied release roster need a separate supported package and procedure. Discovery of a device is not an install method. Do not select a similarly named package when the exact model or controller is missing.
 
@@ -37,3 +36,5 @@ An accepted upload, a verified storage write, a successful reboot and accepted p
 ## Recovery and updates
 
 Keep the original firmware and board-specific recovery media. Failed-boot recovery depends on the controller and install method; automatic rollback is not universal. SD trials run from the card. A DCENT_OS self-update package does not automatically provide a first-install route from stock firmware. Use the signed update selected for the running board, then verify the displayed version and complete the [first-start checks](../BETA_QUICKSTART.md).
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

@@ -39,6 +39,8 @@ pub struct GpioController<'d> {
     buck_enable: Option<PinDriver<'d, Output>>,
     /// True if buck enable is active-low (Max/Ultra DS4432U boards)
     buck_active_low: bool,
+    rail_inhibited: bool,
+    buck_off_only: bool,
     /// Status LED pin — high = on (polarity may vary by board)
     led: PinDriver<'d, Output>,
     /// ASIC LDO enable pin — ACTIVE-HIGH, `None` on boards with no LDO rail.
@@ -49,30 +51,44 @@ pub struct GpioController<'d> {
     ldo_enable: Option<PinDriver<'d, Output>>,
 }
 
+/// Load the output latch before switching direction. In particular an
+/// active-low EN must never see the reset-default LOW during GPIO binding.
+pub fn output_at_level<'d>(
+    pin: impl OutputPin + 'd,
+    high: bool,
+) -> Result<PinDriver<'d, Output>, GpioError> {
+    // SAFETY: the caller owns this output-capable pin, still in input mode.
+    let rc = unsafe { esp_idf_hal::sys::gpio_set_level(pin.pin().into(), u32::from(high)) };
+    if rc != 0 {
+        return Err(GpioError::SetLevelFailed(format!(
+            "preload GPIO{}: {}",
+            pin.pin(),
+            rc
+        )));
+    }
+    PinDriver::output(pin).map_err(|e| GpioError::ConfigFailed(format!("GPIO output: {e}")))
+}
+
 impl<'d> GpioController<'d> {
     /// Initialize GPIO controller with the given pins.
     ///
     /// All pins are configured as push-pull outputs with initial safe states:
-    /// - ASIC reset: HIGH (not in reset)
-    /// - Buck enable: LOW (regulator off until explicitly enabled)
+    /// - ASIC reset: held LOW while electrical acknowledgement is pending
+    /// - Buck enable: OFF for the configured polarity
     /// - LED: LOW (off)
     pub fn new(
         asic_reset_pin: impl OutputPin + 'd,
         buck_enable_pin: impl OutputPin + 'd,
         led_pin: impl OutputPin + 'd,
         buck_active_low: bool,
+        rail_inhibited: bool,
     ) -> Result<Self, GpioError> {
-        let mut asic_reset = PinDriver::output(asic_reset_pin)
-            .map_err(|e| GpioError::ConfigFailed(format!("asic_reset: {:?}", e)))?;
-        let mut buck_enable = PinDriver::output(buck_enable_pin)
-            .map_err(|e| GpioError::ConfigFailed(format!("buck_enable: {:?}", e)))?;
+        let asic_reset = output_at_level(asic_reset_pin, !rail_inhibited)?;
+        let mut buck_enable = output_at_level(buck_enable_pin, buck_active_low)?;
         let mut led = PinDriver::output(led_pin)
             .map_err(|e| GpioError::ConfigFailed(format!("led: {:?}", e)))?;
 
         // Safe initial states
-        asic_reset
-            .set_high()
-            .map_err(|e| GpioError::SetLevelFailed(format!("asic_reset high: {:?}", e)))?;
         // Buck off: active-low means HIGH=off, active-high means LOW=off
         if buck_active_low {
             buck_enable.set_high().map_err(|e| {
@@ -87,7 +103,7 @@ impl<'d> GpioController<'d> {
             .map_err(|e| GpioError::SetLevelFailed(format!("led low: {:?}", e)))?;
 
         info!(
-            "GPIO controller initialized (reset=HIGH, buck=OFF, led=OFF, active_low={})",
+            "GPIO controller initialized (reset bound, buck=OFF, led=OFF, active_low={})",
             buck_active_low
         );
 
@@ -95,6 +111,8 @@ impl<'d> GpioController<'d> {
             asic_reset,
             buck_enable: Some(buck_enable),
             buck_active_low,
+            rail_inhibited,
+            buck_off_only: false,
             led,
             ldo_enable: None,
         })
@@ -113,8 +131,15 @@ impl<'d> GpioController<'d> {
         led_pin: impl OutputPin + 'd,
         ldo_enable_pin: impl OutputPin + 'd,
         buck_active_low: bool,
+        rail_inhibited: bool,
     ) -> Result<Self, GpioError> {
-        let mut ctrl = Self::new(asic_reset_pin, buck_enable_pin, led_pin, buck_active_low)?;
+        let mut ctrl = Self::new(
+            asic_reset_pin,
+            buck_enable_pin,
+            led_pin,
+            buck_active_low,
+            rail_inhibited,
+        )?;
         let mut ldo = PinDriver::output(ldo_enable_pin)
             .map_err(|e| GpioError::ConfigFailed(format!("ldo_enable: {:?}", e)))?;
         ldo.set_low()
@@ -133,26 +158,51 @@ impl<'d> GpioController<'d> {
     pub fn new_without_buck(
         asic_reset_pin: impl OutputPin + 'd,
         led_pin: impl OutputPin + 'd,
+        rail_inhibited: bool,
     ) -> Result<Self, GpioError> {
-        let mut asic_reset = PinDriver::output(asic_reset_pin)
-            .map_err(|e| GpioError::ConfigFailed(format!("asic_reset: {:?}", e)))?;
+        let asic_reset = output_at_level(asic_reset_pin, !rail_inhibited)?;
         let mut led = PinDriver::output(led_pin)
             .map_err(|e| GpioError::ConfigFailed(format!("led: {:?}", e)))?;
 
-        asic_reset
-            .set_high()
-            .map_err(|e| GpioError::SetLevelFailed(format!("asic_reset high: {:?}", e)))?;
         led.set_low()
             .map_err(|e| GpioError::SetLevelFailed(format!("led low: {:?}", e)))?;
 
-        info!("GPIO controller initialized (reset=HIGH, buck=ABSENT, led=OFF)");
+        info!("GPIO controller initialized (reset bound, buck=ABSENT, led=OFF)");
         Ok(Self {
             asic_reset,
             buck_enable: None,
             buck_active_low: false,
+            rail_inhibited,
+            buck_off_only: false,
             led,
             ldo_enable: None,
         })
+    }
+
+    /// Release the software inhibit after boot interlocks. ASIC reset stays LOW
+    /// until the normal sequencer explicitly pulses it after voltage setup.
+    pub fn permit_acknowledged_rail(&mut self) {
+        self.rail_inhibited = false;
+    }
+
+    /// Whether the software inhibit latch and every bound rail/reset actuator
+    /// currently report their commanded-off/inhibited output state.
+    pub fn commanded_inhibited(&self) -> bool {
+        self.rail_inhibited
+            && !self.asic_reset.is_set_high()
+            && self
+                .buck_enable
+                .as_ref()
+                .map_or(true, |b| b.is_set_high() == self.buck_active_low)
+            && self
+                .ldo_enable
+                .as_ref()
+                .map_or(true, |l| !l.is_set_high())
+    }
+
+    /// Ultra 204 has no verified EN. Keep the bound pin available to every OFF path.
+    pub fn preserve_off_only(&mut self) {
+        self.buck_off_only = true;
     }
 
     /// Whether this board has a discrete ASIC LDO enable bound.
@@ -192,6 +242,11 @@ impl<'d> GpioController<'d> {
     /// site turned that same sentinel into a permanent mining refusal for three
     /// boards.
     pub fn enable_ldo(&mut self, on: bool) -> Result<(), GpioError> {
+        if on && self.rail_inhibited {
+            return Err(GpioError::ConfigFailed(
+                "DS4432U electrical acknowledgement required".into(),
+            ));
+        }
         let ldo = self.ldo_enable.as_mut().ok_or_else(|| {
             GpioError::ConfigFailed("board has no ASIC LDO enable pin".to_string())
         })?;
@@ -206,6 +261,14 @@ impl<'d> GpioController<'d> {
         Ok(())
     }
 
+    /// A later discovery can tighten the boot decision for the rest of this boot.
+    pub fn inhibit_rail(&mut self) -> Result<(), GpioError> {
+        self.rail_inhibited = true;
+        self.asic_reset
+            .set_low()
+            .map_err(|e| GpioError::SetLevelFailed(format!("hold ASIC reset: {e}")))
+    }
+
     /// Reset the ASIC chain by pulsing the reset pin low for 100 ms.
     ///
     /// The ASIC reset is active-low: pulling the pin LOW resets all ASICs
@@ -215,6 +278,11 @@ impl<'d> GpioController<'d> {
     /// A 100 ms delay after releasing reset allows the ASICs to complete
     /// their internal power-on sequence before UART communication begins.
     pub fn reset_asic(&mut self) -> Result<(), GpioError> {
+        if self.rail_inhibited {
+            return Err(GpioError::ConfigFailed(
+                "DS4432U reset release inhibited".into(),
+            ));
+        }
         info!("Resetting ASIC chain (100ms low pulse)");
 
         // Drive reset LOW
@@ -240,7 +308,7 @@ impl<'d> GpioController<'d> {
     /// Bring the ASIC rail up in the correct order: buck-enable → settle →
     /// reset-pulse, in a single place.
     ///
-    /// HALT-8: `new()` releases ASIC reset HIGH and forces the buck OFF, so the
+    /// HALT-8: An admitted board starts with reset HIGH and the buck OFF, so the
     /// power-on *ordering* (rail up before the reset pulse, per BM136x/BM1370
     /// expectations) was previously the caller's responsibility, spread across
     /// `main.rs`, with nothing in the type coupling power-up and reset. A future
@@ -286,6 +354,14 @@ impl<'d> GpioController<'d> {
     /// # Arguments
     /// * `on` - `true` to enable the buck converter, `false` to disable
     pub fn enable_buck(&mut self, on: bool) -> Result<(), GpioError> {
+        if on && self.rail_inhibited {
+            return Err(GpioError::ConfigFailed(
+                "DS4432U electrical acknowledgement required".into(),
+            ));
+        }
+        if on && self.buck_off_only {
+            return Err(GpioError::ConfigFailed("Ultra 204 has no verified buck EN".into()));
+        }
         let buck_enable = self.buck_enable.as_mut().ok_or_else(|| {
             GpioError::ConfigFailed(format!(
                 "buck-enable GPIO is not bound; refusing request to turn rail {}",

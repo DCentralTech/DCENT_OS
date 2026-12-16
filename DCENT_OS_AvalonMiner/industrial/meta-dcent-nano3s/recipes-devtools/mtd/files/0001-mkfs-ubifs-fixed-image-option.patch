@@ -1,0 +1,193 @@
+Subject: [PATCH] mkfs.ubifs: add opt-in fixed image metadata and entry order
+
+Upstream-Status: Inappropriate [Nano 3S release producer]
+
+--- a/ubifs-utils/mkfs.ubifs/mkfs.ubifs.c
++++ b/ubifs-utils/mkfs.ubifs/mkfs.ubifs.c
+@@ -138,6 +138,10 @@
+ static int out_fd;
+ static int out_ubi;
+ static int squash_owner;
++/* Active only when the Nano 3S two-phase packer supplies --fixed-image. */
++static time_t fixed_epoch;
++static uuid_t fixed_uuid;
++static int fixed_image;
+ static int do_create_inum_attr;
+ static char *context;
+ static int context_len;
+@@ -168,11 +172,13 @@
+ 
+ enum {
+ 	HASH_ALGO_OPTION = CHAR_MAX + 1,
++	FIXED_IMAGE_OPTION,
+ 	AUTH_KEY_OPTION,
+ 	AUTH_CERT_OPTION,
+ };
+ 
+ static const struct option longopts[] = {
++	{"fixed-image",        1, NULL, FIXED_IMAGE_OPTION},
+ 	{"root",               1, NULL, 'r'},
+ 	{"min-io-size",        1, NULL, 'm'},
+ 	{"leb-size",           1, NULL, 'e'},
+@@ -578,6 +584,18 @@
+ 		if (opt == -1)
+ 			break;
+ 		switch (opt) {
++		case FIXED_IMAGE_OPTION: {
++			unsigned long long epoch;
++			errno = 0;
++			epoch = strtoull(optarg, &endp, 10);
++			if (!isdigit((unsigned char)*optarg) || errno || *endp != ':' ||
++			    (time_t)epoch < 0 || (unsigned long long)(time_t)epoch != epoch ||
++			    uuid_parse(endp + 1, fixed_uuid) < 0)
++				return err_msg("expected --fixed-image EPOCH:UUID");
++			fixed_epoch = (time_t)epoch;
++			fixed_image = 1;
++			break;
++		}
+ 		case 'r':
+ 		case 'd':
+ 			free(root);
+@@ -1257,9 +1275,9 @@
+ 	 * The time fields are updated assuming the default time granularity
+ 	 * of 1 second. To support finer granularities, utime() would be needed.
+ 	 */
+-	ino->atime_sec  = cpu_to_le64(st->st_atime);
+-	ino->ctime_sec  = cpu_to_le64(st->st_ctime);
+-	ino->mtime_sec  = cpu_to_le64(st->st_mtime);
++	ino->atime_sec  = cpu_to_le64(fixed_image ? fixed_epoch : st->st_atime);
++	ino->ctime_sec  = cpu_to_le64(fixed_image ? fixed_epoch : st->st_ctime);
++	ino->mtime_sec  = cpu_to_le64(fixed_image ? fixed_epoch : st->st_mtime);
+ 	ino->atime_nsec = 0;
+ 	ino->ctime_nsec = 0;
+ 	ino->mtime_nsec = 0;
+@@ -1565,9 +1583,9 @@
+ 	 * The time fields are updated assuming the default time granularity
+ 	 * of 1 second. To support finer granularities, utime() would be needed.
+ 	 */
+-	ino->atime_sec  = cpu_to_le64(st->st_atime);
+-	ino->ctime_sec  = cpu_to_le64(st->st_ctime);
+-	ino->mtime_sec  = cpu_to_le64(st->st_mtime);
++	ino->atime_sec  = cpu_to_le64(fixed_image ? fixed_epoch : st->st_atime);
++	ino->ctime_sec  = cpu_to_le64(fixed_image ? fixed_epoch : st->st_ctime);
++	ino->mtime_sec  = cpu_to_le64(fixed_image ? fixed_epoch : st->st_mtime);
+ 	ino->atime_nsec = 0;
+ 	ino->ctime_nsec = 0;
+ 	ino->mtime_nsec = 0;
+@@ -1994,10 +2012,16 @@
+  *            does not exist on the host file-system and it is being
+  *            created because it is defined in the device table file.
+  */
++static int by_name(const struct dirent **left, const struct dirent **right)
++{
++	return strcmp((*left)->d_name, (*right)->d_name);
++}
++
+ static int add_directory(const char *dir_name, ino_t dir_inum, struct stat *st,
+ 			 int existing, struct fscrypt_context *fctx)
+ {
+-	struct dirent *entry;
++	struct dirent *entry, **ordered = NULL;
++	int entries = 0, next = 0;
+ 	DIR *dir = NULL;
+ 	int err = 0;
+ 	loff_t size = UBIFS_INO_NODE_SZ;
+@@ -2018,6 +2042,14 @@
+ 					   dir_name);
+ 	}
+ 
++	if (existing && fixed_image) {
++		entries = scandir(dir_name, &ordered, NULL, by_name);
++		if (entries < 0) {
++			closedir(dir);
++			return sys_err_msg("cannot sort directory '%s'", dir_name);
++		}
++	}
++
+ 	/*
+ 	 * Check whether this directory contains files which should be
+ 	 * added/changed because they were specified in the device table.
+@@ -2034,7 +2066,7 @@
+ 		struct fscrypt_context *new_fctx = NULL;
+ 
+ 		errno = 0;
+-		entry = readdir(dir);
++		entry = fixed_image ? (next < entries ? ordered[next++] : NULL) : readdir(dir);
+ 		if (!entry) {
+ 			if (errno == 0)
+ 				break;
+@@ -2203,6 +2235,9 @@
+ 	if (err)
+ 		goto out_free;
+ 
++	while (entries > 0)
++		free(ordered[--entries]);
++	free(ordered);
+ 	free(name);
+ 	if (existing && closedir(dir) == -1)
+ 		return sys_err_msg("error closing directory '%s'", dir_name);
+@@ -2211,6 +2246,9 @@
+ 
+ out_free:
+ 	free(itr);
++	while (entries > 0)
++		free(ordered[--entries]);
++	free(ordered);
+ 	free(name);
+ 	if (existing)
+ 		closedir(dir);
+@@ -2220,9 +2258,42 @@
+ /**
+  * add_multi_linked_files - write all the files for which we counted links.
+  */
++static int by_path(const void *left, const void *right)
++{
++	const struct inum_mapping *const *a = left, *const *b = right;
++	return strcmp((*a)->path_name, (*b)->path_name);
++}
++
+ static int add_multi_linked_files(void)
+ {
+ 	int i, err;
++
++	/* Host inode numbers choose hash buckets. Emit fixed-image hardlinks in
++	 * pathname order independently of those host allocations. */
++	if (fixed_image) {
++		struct inum_mapping **ordered, *im;
++		size_t count = 0, n = 0;
++		unsigned char type;
++
++		for (i = 0; i < HASH_TABLE_SIZE; i++)
++			for (im = hash_table[i]; im; im = im->next)
++				count++;
++		if (!count)
++			return 0;
++		ordered = xmalloc(count * sizeof(*ordered));
++		for (i = 0; i < HASH_TABLE_SIZE; i++)
++			for (im = hash_table[i]; im; im = im->next)
++				ordered[n++] = im;
++		qsort(ordered, count, sizeof(*ordered), by_path);
++		err = 0;
++		for (n = 0; n < count && !err; n++) {
++			im = ordered[n];
++			err = add_non_dir(im->path_name, &im->use_inum,
++					  im->use_nlink, &type, &im->st, NULL);
++		}
++		free(ordered);
++		return err;
++	}
+ 
+ 	for (i = 0; i < HASH_TABLE_SIZE; i++) {
+ 		struct inum_mapping *im;
+@@ -2611,7 +2682,10 @@
+ 	sup->rp_size       = cpu_to_le64(c->rp_size);
+ 	sup->time_gran     = cpu_to_le32(DEFAULT_TIME_GRAN);
+ 	sup->hash_algo     = cpu_to_le16(c->hash_algo);
+-	uuid_generate_random(sup->uuid);
++	if (fixed_image)
++		uuid_copy(sup->uuid, fixed_uuid);
++	else
++		uuid_generate_random(sup->uuid);
+ 
+ 	if (verbose) {
+ 		char s[40];

@@ -142,7 +142,7 @@ def validate_output_name(
         fail("release output name must be a string")
     match = re.fullmatch(
         re.escape(target_policy.release_stem)
-        + r"_(beta|dev|rc|stable)([0-9]{8})",
+        + r"_(beta|dev|rc|stable|experimental|lab-preview)([0-9]{8})",
         output_name,
     )
     if match is None:

@@ -11,6 +11,20 @@ use dcentrald_hal::platform::sim::{
     SimModel, SimPic16Fault, SimPic16Operation, SimPlatform, TraceEvent,
 };
 
+// These legacy positive controls require independent cut observations. The
+// uninstrumented simulator deliberately has no such evidence.
+fn s9_with_cut_probes() -> SimPlatform {
+    use dcentrald_hal::platform::sim::SimPic16CutProbe;
+    let platform = SimPlatform::new(SimModel::S9);
+    for address in [0x55, 0x56, 0x57] {
+        platform.configure_pic16_cut_probe(0, address, Some(SimPic16CutProbe {
+            dispatch_stopped: true,
+            rail_powered: false,
+        })).unwrap();
+    }
+    platform
+}
+
 fn drain_until(
     platform: &SimPlatform,
     events: &mut Vec<TraceEvent>,
@@ -122,7 +136,7 @@ fn drive_qualification(platform: &SimPlatform, events: &mut Vec<TraceEvent>, end
 
 #[test]
 fn batch_runtime_setpoint_is_set_only_and_cannot_recover_a_watchdog_reset() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let mut admitted = admit_single_pic16(&platform, &service, 0x55);
     let endpoint_id = admitted.endpoints()[0].id();
@@ -189,7 +203,7 @@ fn batch_runtime_setpoint_is_set_only_and_cannot_recover_a_watchdog_reset() {
 
 #[test]
 fn runtime_endpoint_id_cannot_cross_admitted_batch_identity() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let mut first = admit_single_pic16(&platform, &service, 0x55);
     let stale_id = first.endpoints()[0].id();
@@ -226,7 +240,7 @@ fn runtime_endpoint_id_cannot_cross_admitted_batch_identity() {
 
 #[test]
 fn mixed_batch_preserves_proven_running_endpoint_and_programs_only_cold_targets() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let hot_setup = platform.pic16_endpoint(0, 0x56).expect("hot endpoint");
     service
@@ -356,7 +370,7 @@ fn mixed_batch_preserves_proven_running_endpoint_and_programs_only_cold_targets(
 
 #[test]
 fn stale_running_evidence_is_compensated_under_worker_ownership() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let setup = platform.pic16_endpoint(0, 0x55).expect("setup endpoint");
     service
@@ -407,7 +421,7 @@ fn stale_running_evidence_is_compensated_under_worker_ownership() {
 
 #[test]
 fn running_evidence_loss_during_admission_fails_the_whole_batch() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let hot_setup = platform.pic16_endpoint(0, 0x56).expect("hot endpoint");
     service
@@ -459,7 +473,7 @@ fn running_evidence_loss_during_admission_fails_the_whole_batch() {
 
 #[test]
 fn pre_worker_generation_rejection_safes_off_the_provisional_live_batch() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let hot_setup = platform.pic16_endpoint(0, 0x55).expect("hot endpoint");
     service
@@ -534,7 +548,7 @@ fn pre_worker_generation_rejection_safes_off_the_provisional_live_batch() {
 
 #[test]
 fn committed_pre_management_safe_off_precedes_published_admission() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let endpoint = platform.pic16_endpoint(0, 0x55).expect("endpoint 55");
     platform
@@ -607,7 +621,7 @@ fn committed_pre_management_safe_off_precedes_published_admission() {
 
 #[test]
 fn queued_continue_heartbeat_revalidates_live_chain_lease_in_worker() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let hot_setup = platform.pic16_endpoint(0, 0x56).expect("hot endpoint");
     service
@@ -707,7 +721,7 @@ fn queued_continue_heartbeat_revalidates_live_chain_lease_in_worker() {
 
 #[test]
 fn reserved_safe_off_preempts_heartbeat_round_before_sibling_frame() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let endpoints =
         [0x55, 0x56].map(|address| platform.pic16_endpoint(0, address).expect("batch endpoint"));
@@ -775,7 +789,7 @@ fn reserved_safe_off_preempts_heartbeat_round_before_sibling_frame() {
 
 #[test]
 fn batch_admission_is_round_robin_exclusive_and_batch_bound() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform
         .open_i2c_service(0)
         .expect("open simulated I2C service");
@@ -973,8 +987,9 @@ fn batch_admission_is_round_robin_exclusive_and_batch_bound() {
 }
 
 #[test]
-fn final_heartbeat_failure_compensates_every_activation_attempt() {
-    let platform = SimPlatform::new(SimModel::S9);
+fn final_heartbeat_fault_disables_peers_and_leaves_the_affected_endpoint_to_watchdog() {
+    let platform = s9_with_cut_probes();
+    platform.configure_controller_watchdog(Duration::from_secs(10)).unwrap();
     platform
         .schedule_pic16_fault(
             0,
@@ -1009,15 +1024,16 @@ fn final_heartbeat_failure_compensates_every_activation_attempt() {
         failure
             .compensation()
             .iter()
-            .map(|outcome| (outcome.address(), outcome.status()))
+            .map(|outcome| outcome.address())
             .collect::<Vec<_>>(),
-        [
-            (0x57, &Pic16CompensationStatus::Disabled),
-            (0x56, &Pic16CompensationStatus::Disabled),
-            (0x55, &Pic16CompensationStatus::Disabled),
-        ]
+        [0x57, 0x56, 0x55]
     );
-    for address in 0x55..=0x57 {
+    assert!(matches!(failure.compensation()[1].status(), Pic16CompensationStatus::OutcomeUnknown { .. }));
+    for peer in [0, 2] {
+        assert_eq!(failure.compensation()[peer].status(), &Pic16CompensationStatus::Disabled);
+    }
+    assert!(service.terminal_safe_off_is_latched());
+    for address in [0x55, 0x57] {
         let snapshot = platform
             .pic16_snapshot(0, address)
             .expect("PIC16 endpoint snapshot");
@@ -1034,12 +1050,17 @@ fn final_heartbeat_failure_compensates_every_activation_attempt() {
             _ => None,
         })
         .collect();
-    assert_eq!(disables, [0x57, 0x56, 0x55]);
+    assert_eq!(disables, [0x57, 0x55]);
+    assert!(platform.pic16_snapshot(0, 0x56).unwrap().voltage_enabled());
+    platform.advance_i2c_time(Duration::from_secs(11)).unwrap();
+    let expired = platform.pic16_snapshot(0, 0x56).unwrap();
+    assert!(expired.watchdog_expired());
+    assert!(!expired.voltage_enabled());
 }
 
 #[test]
 fn reserved_safe_off_preempts_post_jump_settle() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     platform
         .configure_pic16_raw_state(0, 0x55, 0xCC)
         .expect("put endpoint in exact bootloader state");
@@ -1075,7 +1096,7 @@ fn reserved_safe_off_preempts_post_jump_settle() {
 
 #[test]
 fn unadopted_batch_expires_and_is_compensated() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let endpoint = platform.pic16_endpoint(0, 0x55).expect("endpoint 55");
     let job = service
@@ -1125,8 +1146,9 @@ fn unadopted_batch_expires_and_is_compensated() {
 }
 
 #[test]
-fn one_unknown_qualification_failure_fails_closed_and_disables_every_requested_endpoint() {
-    let platform = SimPlatform::new(SimModel::S9);
+fn unknown_qualification_write_fences_only_the_affected_endpoint() {
+    let platform = s9_with_cut_probes();
+    platform.configure_controller_watchdog(Duration::from_secs(10)).unwrap();
     platform
         .schedule_pic16_fault(
             0,
@@ -1162,21 +1184,26 @@ fn one_unknown_qualification_failure_fails_closed_and_disables_every_requested_e
     platform
         .advance_i2c_time(Duration::from_secs(1))
         .expect("advance failing round");
-    drain_until(&platform, &mut events, "whole-batch cleanup", |events| {
-        accepted_count(events, SimPic16Operation::DisableVoltage) == 3
-    });
     let failure = job
         .wait()
         .expect_err("unknown rail state cannot produce a partial admitted batch");
+    events.extend(platform.drain_i2c_trace().expect("drain qualification-failure trace"));
     assert_eq!(failure.address(), Some(0x56));
     assert_eq!(failure.stage(), Pic16AdmissionStage::QualificationHeartbeat);
     assert_eq!(failure.compensation().len(), 3);
     assert!(failure
         .compensation()
         .iter()
-        .all(|endpoint| endpoint.status() == &Pic16CompensationStatus::Disabled));
+        .all(|endpoint| if endpoint.address() == 0x56 {
+            matches!(endpoint.status(), Pic16CompensationStatus::OutcomeUnknown { .. })
+        } else {
+            endpoint.status() == &Pic16CompensationStatus::Disabled
+        }));
+    assert_eq!(accepted_count(&events, SimPic16Operation::DisableVoltage), 2);
     assert_eq!(accepted_count(&events, SimPic16Operation::SetVoltage), 1);
     assert_eq!(accepted_count(&events, SimPic16Operation::EnableVoltage), 1);
+    assert!(platform.pic16_snapshot(0, 0x56).unwrap().voltage_enabled());
+    platform.advance_i2c_time(Duration::from_secs(11)).unwrap();
     for address in 0x55..=0x57 {
         assert!(!platform
             .pic16_snapshot(0, address)
@@ -1186,8 +1213,8 @@ fn one_unknown_qualification_failure_fails_closed_and_disables_every_requested_e
 }
 
 #[test]
-fn set_failure_compensates_whole_batch_and_retries_disable_once() {
-    let platform = SimPlatform::new(SimModel::S9);
+fn ambiguous_set_and_disable_frames_keep_batch_custody_unknown() {
+    let platform = s9_with_cut_probes();
     platform
         .schedule_pic16_fault(
             0,
@@ -1197,17 +1224,9 @@ fn set_failure_compensates_whole_batch_and_retries_disable_once() {
             SimPic16Fault::TransportError,
         )
         .expect("schedule SET failure");
-    for _ in 0..2 {
-        platform
-            .schedule_pic16_fault(
-                0,
-                0x56,
-                SimPic16Operation::DisableVoltage,
-                0,
-                SimPic16Fault::TransportError,
-            )
-            .expect("schedule disable failure");
-    }
+    platform
+        .schedule_pic16_fault(0, 0x56, SimPic16Operation::DisableVoltage, 0, SimPic16Fault::TransportError)
+        .expect("schedule disable failure");
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let endpoints = [0x55, 0x56, 0x57]
         .map(|address| platform.pic16_endpoint(0, address).expect("PIC16 endpoint"));
@@ -1232,6 +1251,7 @@ fn set_failure_compensates_whole_batch_and_retries_disable_once() {
         failure.compensation()[1].status(),
         Pic16CompensationStatus::OutcomeUnknown { .. }
     ));
+    assert!(matches!(failure.compensation()[2].status(), Pic16CompensationStatus::OutcomeUnknown { .. }));
     assert!(service.terminal_safe_off_is_latched());
     let accepted_disables: Vec<u8> = events
         .iter()
@@ -1244,35 +1264,35 @@ fn set_failure_compensates_whole_batch_and_retries_disable_once() {
             _ => None,
         })
         .collect();
-    assert_eq!(accepted_disables, [0x57, 0x55]);
+    assert_eq!(accepted_disables, [0x57]);
 
     let recovery = service
         .pic16_safe_off_active_batch()
         .expect("retry retained pre-adoption batch SafeOff")
         .expect("failed admission must retain shutdown authority");
-    assert!(recovery.all_disabled());
-    assert!(service
-        .pic16_safe_off_active_batch()
-        .expect("inspect released recovery batch")
-        .is_none());
+    assert!(!recovery.all_disabled());
+    let retained = service.pic16_safe_off_active_batch().unwrap()
+        .expect("reconciliation must retain the unresolved epoch");
+    assert_eq!(retained.batch_epoch(), recovery.batch_epoch());
+    assert!(!retained.all_disabled());
+    let retry_events = platform.drain_i2c_trace().expect("drain retry trace");
+    assert!(!retry_events.iter().any(|event| matches!(event, TraceEvent::I2cWrite { addr: 0x55 | 0x56, .. })));
 
     drop(service);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match platform.open_i2c_service(0) {
-            Ok(replacement) => {
-                drop(replacement);
-                break;
-            }
+            Ok(_) => panic!("unresolved PIC16 endpoint allowed replacement"),
+            Err(error) if error.to_string().contains("quarantined") => break,
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => panic!("proven recovery remained quarantined: {error}"),
+            Err(error) => panic!("worker did not publish quarantine: {error}"),
         }
     }
 }
 
 #[test]
 fn post_jump_read_waits_for_exact_virtual_settle_boundary() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     platform
         .configure_pic16_raw_state(0, 0x55, 0xCC)
         .expect("configure bootloader state");
@@ -1363,7 +1383,7 @@ fn generic_terminal_lifecycle_does_not_quarantine_clean_replacement() {
 
 #[test]
 fn provisional_batch_safe_off_is_reconciled_without_false_quarantine() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let endpoint = platform.pic16_endpoint(0, 0x55).expect("endpoint 55");
     let job = service
@@ -1443,11 +1463,37 @@ fn provisional_batch_safe_off_is_reconciled_without_false_quarantine() {
             Err(error) => panic!("proven provisional SafeOff quarantined replacement: {error}"),
         }
     }
+
+    // A stale sample and another address's live probe cannot discharge this
+    // worker epoch. Restore both independent inputs before accepting OFF.
+    use dcentrald_hal::platform::sim::SimPic16CutProbe;
+    let platform = SimPlatform::new(SimModel::S9);
+    let service = platform.open_i2c_service(0).unwrap();
+    let mut admitted = admit_single_pic16(&platform, &service, 0x55);
+    let probe = |dispatch_stopped, rail_powered| Some(SimPic16CutProbe {
+        dispatch_stopped, rail_powered,
+    });
+    platform.set_pic16_rail_feedback(0, 0x55, Some(false)).unwrap();
+    platform.configure_pic16_cut_probe(0, 0x56, probe(true, false)).unwrap();
+    let pending = service.pic16_safe_off_admitted_batch(&mut admitted).unwrap();
+    assert!(!pending.all_disabled());
+    for (stopped, powered) in [(false, false), (true, true)] {
+        platform.configure_pic16_cut_probe(0, 0x55, probe(stopped, powered)).unwrap();
+        let outcome = service.pic16_safe_off_active_batch().unwrap().unwrap();
+        assert_eq!(outcome.batch_epoch(), pending.batch_epoch());
+        assert!(!outcome.all_disabled());
+        assert_eq!(outcome.endpoints()[0].status(), &Pic16CompensationStatus::WriteCompleted);
+    }
+    platform.configure_pic16_cut_probe(0, 0x55, probe(true, false)).unwrap();
+    let confirmed = service.pic16_safe_off_active_batch().unwrap().unwrap();
+    assert_eq!(confirmed.batch_epoch(), pending.batch_epoch());
+    assert!(confirmed.all_disabled());
+    assert!(service.pic16_safe_off_active_batch().unwrap().is_none());
 }
 
 #[test]
 fn stale_released_epoch_cannot_claim_a_newer_active_batch_is_off() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let first = admit_single_pic16(&platform, &service, 0x55);
     let stale = first.safe_off_handle();
@@ -1473,7 +1519,7 @@ fn stale_released_epoch_cannot_claim_a_newer_active_batch_is_off() {
 
 #[test]
 fn dropping_admitted_batch_safes_off_while_service_remains_live() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let legacy_endpoint = platform
         .pic16_endpoint(0, 0x55)
@@ -1541,7 +1587,7 @@ fn dropping_admitted_batch_safes_off_while_service_remains_live() {
 
 #[test]
 fn worker_disconnect_safes_off_retained_batch_before_registry_release() {
-    let platform = SimPlatform::new(SimModel::S9);
+    let platform = s9_with_cut_probes();
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let outcome = admit_single_pic16(&platform, &service, 0x55);
     drop(outcome);
@@ -1572,19 +1618,9 @@ fn unresolved_disconnect_quarantines_virtual_fabric_replacement() {
     let platform = SimPlatform::new(SimModel::S9);
     let service = platform.open_i2c_service(0).expect("sim I2C service");
     let outcome = admit_single_pic16(&platform, &service, 0x55);
-    for ordinal in 1..=4 {
-        platform
-            .schedule_pic16_fault(
-                0,
-                0x55,
-                SimPic16Operation::DisableVoltage,
-                0,
-                SimPic16Fault::TransportError,
-            )
-            .unwrap_or_else(|error| {
-                panic!("schedule unresolved SafeOff failure {ordinal}: {error}")
-            });
-    }
+    platform
+        .schedule_pic16_fault(0, 0x55, SimPic16Operation::DisableVoltage, 0, SimPic16Fault::TransportError)
+        .expect("schedule unresolved SafeOff failure");
     let _ = platform
         .drain_i2c_trace()
         .expect("clear pre-disconnect trace");
@@ -1595,16 +1631,18 @@ fn unresolved_disconnect_quarantines_virtual_fabric_replacement() {
     drain_until(
         &platform,
         &mut events,
-        "drop and disconnect SafeOff retries",
+        "transport recovery after the first failed SafeOff frame",
         |events| {
             events
                 .iter()
                 .filter(|event| matches!(event, TraceEvent::I2cRecovery { .. }))
                 .count()
-                == 2
+                == 1
         },
     );
     std::thread::sleep(Duration::from_millis(20));
+    events.extend(platform.drain_i2c_trace().expect("drain disconnect trace"));
+    assert_eq!(events.iter().filter(|event| matches!(event, TraceEvent::I2cWrite { addr: 0x55, .. })).count(), 4);
     let error = match platform.open_i2c_service(0) {
         Ok(_) => panic!("unresolved live batch must quarantine replacement"),
         Err(error) => error,
@@ -1615,3 +1653,6 @@ fn unresolved_disconnect_quarantines_virtual_fabric_replacement() {
         .expect("unresolved disconnect snapshot")
         .voltage_enabled());
 }
+
+// The release selector and standalone base overlay exercise the same contract.
+include!("pic16_cut_evidence.rs");

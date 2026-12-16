@@ -303,3 +303,62 @@ fn actual_pty_hangup_write_error_does_not_become_successful_empty_write() {
     assert!(result.status.flags_restored);
     assert_eq!(flags(&serial), original_flags);
 }
+
+/// FIX-H / H-01 (2026-11-03): `read_buffered_nonce_response` takes frames
+/// already staged in the RX assembler WITHOUT any wire read. Four complete
+/// BM1366 11-byte frames are staged directly into `rx_buf` (the same
+/// injection surface the raw-io tests above use); four buffered takes must
+/// surface them in order and the fifth must return `None` immediately.
+/// `rx_wire_bytes == 0` across the whole sequence is the proof that the
+/// buffered take never issued a `read_bytes` call (a wire-polling
+/// `read_nonce_response` would have counted wire bytes or blocked on the
+/// quiet PTY for the VTIME window).
+#[test]
+fn buffered_nonce_take_drains_staged_frames_without_any_wire_read() {
+    let (serial, _master, _slave) = pty();
+    serial.set_response_len(BM1366_UART_RESP_BODY_LEN);
+    let frame = [
+        0xAA, 0x55, 0x13, 0x66, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x10,
+    ];
+    {
+        let mut rx = serial.rx_buf.lock().unwrap();
+        let mut staged = Vec::new();
+        for _ in 0..4 {
+            staged.extend_from_slice(&frame);
+        }
+        rx.push(&staged);
+    }
+    let start = Instant::now();
+    for _ in 0..4 {
+        let body = serial
+            .read_buffered_nonce_response()
+            .expect("buffered take must not error")
+            .expect("staged frame must be extracted");
+        assert_eq!(
+            body,
+            frame[2..].to_vec(),
+            "buffered take returns the 9-byte body without preamble"
+        );
+    }
+    assert!(
+        serial
+            .read_buffered_nonce_response()
+            .expect("buffered take must not error")
+            .is_none(),
+        "empty assembler must yield None, not an error"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "five buffered takes are pure memory work and must stay in the µs class"
+    );
+    assert_eq!(
+        serial.rx_wire_bytes.load(Ordering::Relaxed),
+        0,
+        "PROOF of buffered-only semantics: zero wire bytes were read"
+    );
+    assert_eq!(
+        serial.rx_framed_responses.load(Ordering::Relaxed),
+        4,
+        "each extracted frame is counted exactly like a wire-read frame"
+    );
+}

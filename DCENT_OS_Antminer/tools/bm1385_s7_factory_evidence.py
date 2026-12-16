@@ -117,7 +117,7 @@ def _make_inspector() -> Callable[..., Bm1385S7EvidenceReceipt]:
             "S7-45",
             2_055,
             "632abf407d5ea7f527f219322d3470ab9a1e2756b33dc0471ed1e01cc2b361c2",
-            "",
+            "vendor-inputs/extractions/amtc-testing/s9/Config.ini-S7-45",
             "tools/fixtures/bm1385_s7/Config.ini-S7-45",
         ),
         (
@@ -125,7 +125,7 @@ def _make_inspector() -> Callable[..., Bm1385S7EvidenceReceipt]:
             "S7-54",
             2_066,
             "7df112aef6246d376f6c02088ad1e9baeac72d8bbfd8b351232f56704baa1177",
-            "",
+            "vendor-inputs/extractions/amtc-testing/s9/Config.ini-S7-54",
             "tools/fixtures/bm1385_s7/Config.ini-S7-54",
         ),
     )

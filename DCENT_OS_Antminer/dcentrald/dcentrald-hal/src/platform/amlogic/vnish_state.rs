@@ -1,4 +1,4 @@
-//! VNish vs stock-Bitmain firmware-state detection on am3-aml platform (W15.D1).
+//! Detection of VNish and stock-Bitmain firmware state on am3-aml platform (W15.D1).
 //!
 //! Same A113D silicon — DCENT_OS does NOT register a 4th `Platform` enum
 //! variant.

@@ -196,6 +196,30 @@ impl<H: Hardware> WorkCustody<H> {
     }
 }
 
+impl FixedWorkInbox {
+    // Keep both channel ends in the counted worker until its reason is visible.
+    // The terminal guard also fences the transport if the backend unwinds.
+    fn terminal_worker<H: Hardware>(
+        mut self,
+        serve: impl FnOnce(&Arc<Transport<H>>, &mut Self) -> Result<(), String>,
+    ) -> impl FnOnce(&Arc<Transport<H>>) -> Result<(), String> {
+        move |owner| {
+            struct TerminalOnExit<'a, T: Hardware>(&'a Arc<Transport<T>>);
+            impl<T: Hardware> Drop for TerminalOnExit<'_, T> {
+                fn drop(&mut self) {
+                    self.0.begin_terminal();
+                }
+            }
+            let _terminal = TerminalOnExit(owner);
+            let result = serve(owner, &mut self);
+            if let Err(error) = &result {
+                let _ = self.health.terminal_cause.set(error.clone());
+            }
+            result
+        }
+    }
+}
+
 impl<H: Hardware> PicApplication<H> {
     /// The deadline bounds entry/DMA admission only. Once admitted, this one
     /// counted worker continuously serves bounded operations until cancellation,
@@ -206,19 +230,12 @@ impl<H: Hardware> PicApplication<H> {
     pub async fn serve_fixed_work(
         self: &Arc<Self>,
         line: Arc<PowerLine<H>>,
-        mut inbox: FixedWorkInbox,
+        inbox: FixedWorkInbox,
         entry_deadline: Instant,
     ) -> Result<(), String> {
         let app = self.clone();
         self.owner
-            .worker(entry_deadline, false, move |owner| {
-                struct TerminalOnExit<'a, T: Hardware>(&'a Arc<Transport<T>>);
-                impl<T: Hardware> Drop for TerminalOnExit<'_, T> {
-                    fn drop(&mut self) {
-                        self.0.begin_terminal();
-                    }
-                }
-                let _terminal = TerminalOnExit(owner);
+            .worker(entry_deadline, false, inbox.terminal_worker(move |owner, inbox| {
                 if !Arc::ptr_eq(&inbox.owner, &owner.identity) {
                     return Err("BM1396 work inbox belongs to another transport".into());
                 }
@@ -274,14 +291,14 @@ impl<H: Hardware> PicApplication<H> {
                     publication_pending: None,
                 };
                 let lease = app.voltage_lease_serviced(entry_deadline, || {
-                    custody.service(&mut state, entry_deadline, &inbox)
+                    custody.service(&mut state, entry_deadline, inbox)
                 })?;
                 PllTransaction::native(&app).final_voltage_completion(&lease)?;
-                custody.guard(&state, entry_deadline, &inbox)?;
+                custody.guard(&state, entry_deadline, inbox)?;
                 // The real final receipt/current voltage lease precede every DMA
                 // address write. No pool request can bypass this one-shot admission.
                 owner.initialize_dma_locked(&mut state, entry_deadline, |state| {
-                    custody.service(state, entry_deadline, &inbox)
+                    custody.service(state, entry_deadline, inbox)
                 })?;
                 loop {
                     let service_deadline = Instant::now()
@@ -290,9 +307,9 @@ impl<H: Hardware> PicApplication<H> {
                     if inbox.events.is_closed() || inbox.requests.is_closed() {
                         return Err("BM1396 work channel owner closed".into());
                     }
-                    custody.service(&mut state, service_deadline, &inbox)?;
+                    custody.service(&mut state, service_deadline, inbox)?;
                     custody.offer_returns(&state)?;
-                    custody.flush(&inbox)?;
+                    custody.flush(inbox)?;
                     match inbox.requests.try_recv() {
                         Ok(FixedWorkRequest::Publication { packet, deadline }) => {
                             let deadline = deadline.min(service_deadline);
@@ -313,7 +330,7 @@ impl<H: Hardware> PicApplication<H> {
                                     .timeout_base()
                                     .ok_or("BM1396 actual timeout absent")?,
                                 deadline,
-                                |state| custody.service(state, deadline, &inbox),
+                                |state| custody.service(state, deadline, inbox),
                             )?;
                             // New-job raw data is retained by service, but is not
                             // offered until the actual completed publication precedes
@@ -367,10 +384,10 @@ impl<H: Hardware> PicApplication<H> {
                             return Err("BM1396 work request owner closed".into())
                         }
                     }
-                    custody.flush(&inbox)?;
+                    custody.flush(inbox)?;
                     owner.delay(Duration::from_millis(1), service_deadline, false)?;
                 }
-            })
+            }))
             .await
     }
 }

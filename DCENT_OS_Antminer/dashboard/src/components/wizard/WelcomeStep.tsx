@@ -81,7 +81,7 @@ export function WelcomeStep({ onQuickStart, onGuidedStart, onSkipAll }: WelcomeS
       </div>
 
       <p className="wiz-lede" style={{ marginTop: 4, fontSize: '.78rem' }}>
-        Quick Start asks for pool and password, then saves Standard mode. Power,
+        Quick Start asks for pool and password. You can review the operating mode before saving. Power,
         circuit, calibration, miner name, and home comfort are deferred. Donation
         settings stay at the miner default until you change them. Skipping uses
         safe defaults - no owner password and no circuit check.

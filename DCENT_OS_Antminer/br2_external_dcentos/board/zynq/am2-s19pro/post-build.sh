@@ -106,7 +106,7 @@ else
 fi
 
 # Restore-to-stock manifest parity with the shared zynq/amlogic images.
-MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../knowledge-base/firmware-archive/stock-bitmain-manifest.json"
+MANIFEST_SRC="${BR2_EXTERNAL_DCENTOS_PATH}/../../../vendor-inputs/firmware-archive/stock-bitmain-manifest.json"
 if [ -f "$MANIFEST_SRC" ]; then
     cp "$MANIFEST_SRC" "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json"
     chmod 644 "${TARGET_DIR}/etc/dcentos/stock-bitmain-manifest.json" 2>/dev/null || true
@@ -278,7 +278,14 @@ if [ -f "$BAKED_RUNTIME_CFG" ]; then
         exit 1
     fi
 
-    # fan_max_pwm MUST NOT exceed 30 (home-quiet ceiling).
+    # Baked Home/Quiet default fan_max_pwm MUST NOT exceed 30; Standard/Advanced
+    # runtime modes may scale up to PWM_INDUSTRIAL_MAX (80) on-device, and an
+    # explicit industrial opt-in build (`DCENT_BUILD_COOLING_MODE=industrial`)
+    # allows baked fan_max_pwm up to 80.
+    BAKED_FAN_MAX_LIMIT=30
+    if [ "${DCENT_BUILD_COOLING_MODE:-home}" = "industrial" ]; then
+        BAKED_FAN_MAX_LIMIT=80
+    fi
     BAKED_FAN_MAX=$(awk '
         /^\[/ { in_thermal = ($0 == "[thermal]") ? 1 : 0; next }
         in_thermal && /^[[:space:]]*fan_max_pwm[[:space:]]*=/ {
@@ -286,10 +293,9 @@ if [ -f "$BAKED_RUNTIME_CFG" ]; then
             print $0; exit
         }
     ' "$BAKED_RUNTIME_CFG")
-    if [ -n "$BAKED_FAN_MAX" ] && [ "$BAKED_FAN_MAX" -gt 30 ] 2>/dev/null; then
-        echo "DCENTos post-build (am2-s19pro): ERROR: baked dcentrald.toml has thermal.fan_max_pwm=${BAKED_FAN_MAX} > 30" >&2
-        echo "  Home/baked-default fan ceiling is 30 (feedback_fan_max_30pwm.md / feedback_fan_never_blast.md)." >&2
-        echo "  Operator may opt into a higher cap via /data/dcentrald.toml or a hacker-mode toggle." >&2
+    if [ -n "$BAKED_FAN_MAX" ] && [ "$BAKED_FAN_MAX" -gt "$BAKED_FAN_MAX_LIMIT" ] 2>/dev/null; then
+        echo "DCENTos post-build (am2-s19pro): ERROR: baked dcentrald.toml has thermal.fan_max_pwm=${BAKED_FAN_MAX} > ${BAKED_FAN_MAX_LIMIT}" >&2
+        echo "  Home/baked-default fan ceiling is 30 (Standard/Advanced runtime scales up to 80)." >&2
         exit 1
     fi
 
@@ -324,7 +330,13 @@ if [ -n "${DCENT_RELEASE_PUBKEY_FILE:-}" ]; then
         echo "DCENTos post-build (am2-s19pro): ERROR: release public key not found at ${DCENT_RELEASE_PUBKEY_FILE}" >&2
         exit 1
     fi
+    # A2 (round-5 v2 revision): the anchor prefers the registry-derived
+# multi-block PEM (all listed keys, current first) when composed.
+if [ -n "${DCENT_RELEASE_ANCHOR_FILE:-}" ] && [ -f "${DCENT_RELEASE_ANCHOR_FILE}" ]; then
+    cp "${DCENT_RELEASE_ANCHOR_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+else
     cp "${DCENT_RELEASE_PUBKEY_FILE}" "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
+fi
     chmod 644 "${TARGET_DIR}/etc/dcentos/release_ed25519.pub"
     echo "DCENTos post-build (am2-s19pro): embedded release public key"
 elif [ "${DCENT_REQUIRE_RELEASE_KEY:-0}" = "1" ]; then

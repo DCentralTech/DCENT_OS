@@ -23,6 +23,13 @@ impl VerifiedChannelFeed {
         &self.sha256
     }
 
+    /// OTA-8: the OPTIONAL publish timestamp, exposed for FORENSIC LOGGING
+    /// only. No selection, replay or downgrade decision may read this — the
+    /// monotone version floor is and remains the freshness oracle.
+    pub(crate) fn published_at(&self) -> Option<&str> {
+        self.payload.published_at.as_deref()
+    }
+
     pub(crate) fn select_update(
         &self,
         board: &str,
@@ -61,17 +68,42 @@ impl VerifiedChannelFeed {
                 "The installed version is older than this release's minimum update version.".into(),
             );
         }
-        if !version(&target.version)?.cmp_precedence(&current).is_gt() {
-            return Err("No newer release is available for this board.".into());
+        match version(&target.version)?.cmp_precedence(&current) {
+            // A signature-valid but OLDER feed is a replay, not an update: the
+            // distinct refusal separates "replayed channel cannot downgrade"
+            // from "already up to date" (same sentence shape as the media-
+            // route refusal above; the write path re-checks via
+            // assess_rollback with allow_downgrade=false).
+            std::cmp::Ordering::Less => {
+                return Err(
+                    "This signed release is older than the installed version; a replayed channel cannot downgrade. Use first-install media to change versions deliberately."
+                        .into(),
+                );
+            }
+            std::cmp::Ordering::Equal => {
+                return Err("No newer release is available for this board.".into());
+            }
+            std::cmp::Ordering::Greater => {}
         }
         Ok(target)
     }
 }
 
 pub(crate) fn verify(raw: &[u8], channel: UpdateChannel) -> Result<VerifiedChannelFeed, String> {
-    let key = crate::ota_signature::compiled_manifest_public_key_hex()
+    // A2: try-list verify (ordered, first success) over the bounded
+    // compiled key list — the rotation overlap window. Single-key pins
+    // behave exactly as before.
+    let keys = crate::ota_signature::compiled_manifest_public_key_hexes()
         .ok_or("This image has no trusted release key for channel updates.")?;
-    verify_with_key(raw, channel, &decode_hex::<32>(key)?)
+    let mut last_error =
+        String::from("This image has no trusted release key for channel updates.");
+    for key in keys {
+        match verify_with_key(raw, channel, &decode_hex::<32>(key)?) {
+            Ok(feed) => return Ok(feed),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 pub(crate) fn check_package_identity(
@@ -86,7 +118,7 @@ pub(crate) fn check_package_identity(
     Ok(())
 }
 
-fn verify_with_key(
+pub(crate) fn verify_with_key(
     raw: &[u8],
     channel: UpdateChannel,
     key: &[u8; 32],
@@ -119,6 +151,20 @@ fn verify_with_key(
     }
     if !matches!(payload.source_commit.len(), 40 | 64) || !lower_hex(&payload.source_commit) {
         return Err("Channel feed requires an exact source commit.".into());
+    }
+    // OTA-8 (2026-11-05): the optional publish timestamp is SIGNED content,
+    // so its shape is admitted here (bounded printable ASCII — this is not a
+    // trust decision, it is the same signed-field hygiene every other field
+    // gets). Consumers only LOG it; the version floor stays the oracle.
+    if let Some(published_at) = &payload.published_at {
+        if published_at.is_empty()
+            || published_at.len() > 64
+            || !published_at
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        {
+            return Err("Channel feed published_at must be bounded printable text.".into());
+        }
     }
     let mut boards = BTreeSet::new();
     for target in &payload.targets {
@@ -187,6 +233,29 @@ pub(crate) fn artifact_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
+/// Deadness probe for the retained-stage sweep (OTA-ADV A3b): the pinned
+/// board row of a retained stage, WITHOUT select_update's side-refusals —
+/// route/recipe mismatches are not proof of deadness, only version order is.
+pub(crate) fn pinned_board_version<'a>(
+    feed: &'a VerifiedChannelFeed,
+    board: &str,
+) -> Option<&'a str> {
+    feed.payload
+        .targets
+        .iter()
+        .find(|row| row.board_target == board)
+        .map(|row| row.version.as_str())
+}
+
+/// A3b deadness order: pinned strictly older than the running version.
+/// Parse failures are "not older" (fail-closed for the sweep).
+pub(crate) fn pinned_older_than(pinned: &str, running: &str) -> bool {
+    match (version(pinned), version(running)) {
+        (Ok(pinned), Ok(running)) => pinned.cmp_precedence(&running).is_lt(),
+        _ => false,
+    }
+}
+
 fn version(raw: &str) -> Result<Version, String> {
     if raw.is_empty() || raw.len() > 128 {
         return Err("Release version exceeds the input bound.".into());
@@ -214,7 +283,7 @@ fn lower_hex(raw: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn decode_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
+pub(crate) fn decode_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
     if raw.len() != N * 2 || !lower_hex(raw) {
         return Err(
             "Channel signature, key or digest has an invalid lowercase hex encoding.".into(),
@@ -234,9 +303,9 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     const FIXTURE: &[u8] =
-        include_bytes!("../../../../dcent-schema/tests/fixtures/channel_feed.json");
+        include_bytes!("../../../../shared/dcent-schema/tests/fixtures/channel_feed.json");
     const PUBLIC_KEY: &str =
-        include_str!("../../../../dcent-schema/tests/fixtures/channel_feed_public_key.txt");
+        include_str!("../../../../shared/dcent-schema/tests/fixtures/channel_feed_public_key.txt");
 
     fn fixture() -> VerifiedChannelFeed {
         verify_with_key(
@@ -282,6 +351,41 @@ mod tests {
         ] {
             assert!(feed.select_update(board, version, recipe).is_err());
         }
+    }
+
+    /// Replay-freshness refusals carry DISTINCT, operator-actionable messages
+    /// (E5 design §2.2): a replayed older channel, an up-to-date board, and a
+    /// too-old installed floor must never share one error string.
+    #[test]
+    fn replayed_older_equal_and_floor_selections_refuse_with_exact_messages() {
+        let feed = fixture();
+        // Fixture offers am1-s9 0.10.0 with minimum_version 0.9.0.
+        // Older: a correctly signed feed replaying release 0.10.0 against an
+        // installed 0.11.0 cannot downgrade — exact refusal message.
+        assert_eq!(
+            feed.select_update("am1-s9", "0.11.0", "board-default")
+                .unwrap_err(),
+            "This signed release is older than the installed version; a replayed channel cannot downgrade. Use first-install media to change versions deliberately."
+        );
+        // Equal: no-op, "already up to date" stays its own message.
+        assert_eq!(
+            feed.select_update("am1-s9", "0.10.0", "board-default")
+                .unwrap_err(),
+            "No newer release is available for this board."
+        );
+        // Floor: installed older than minimum_version refuses before any offer.
+        assert_eq!(
+            feed.select_update("am1-s9", "0.8.0", "board-default")
+                .unwrap_err(),
+            "The installed version is older than this release's minimum update version."
+        );
+        // Newer installed version eligible: the offer still selects.
+        assert_eq!(
+            feed.select_update("am1-s9", "0.9.0", "board-default")
+                .unwrap()
+                .version,
+            "0.10.0"
+        );
     }
 
     #[test]
@@ -357,5 +461,108 @@ mod tests {
         assert!(feed
             .select_update("am1-s9", "0.10.0+build.1", "board-default")
             .is_err());
+    }
+
+    #[test]
+    fn rg_v_release_chain_selects_only_strictly_newer_versions() {
+        let ordered = [
+            "0.9.0-beta.1",
+            "0.9.0-beta.2",
+            "0.9.0-beta.10",
+            "0.9.0",
+            "0.10.0",
+            "0.11.0-rc.1",
+            "0.11.0",
+        ];
+        let key = decode_hex(PUBLIC_KEY.trim()).unwrap();
+        for (idx, lower) in ordered.iter().enumerate() {
+            for higher in &ordered[idx + 1..] {
+                let raw = signed_change(|payload| {
+                    payload["targets"][0]["version"] = serde_json::json!(higher);
+                    payload["targets"][0]["minimum_version"] = serde_json::json!("0.9.0-beta.1");
+                });
+                let feed = verify_with_key(&raw, UpdateChannel::Beta, &key).unwrap();
+                assert!(
+                    feed.select_update("am1-s9", lower, "board-default").is_ok(),
+                    "RG-V expected {lower} -> {higher} to be selected"
+                );
+                assert!(
+                    feed.select_update("am1-s9", higher, "board-default")
+                        .is_err(),
+                    "RG-V expected equal {higher} -> {higher} to be refused"
+                );
+                let replay = signed_change(|payload| {
+                    payload["targets"][0]["version"] = serde_json::json!(lower);
+                    payload["targets"][0]["minimum_version"] = serde_json::json!("0.9.0-beta.1");
+                });
+                let replay_feed = verify_with_key(&replay, UpdateChannel::Beta, &key).unwrap();
+                assert!(
+                    replay_feed
+                        .select_update("am1-s9", higher, "board-default")
+                        .is_err(),
+                    "RG-V expected replay {higher} -> {lower} to be refused"
+                );
+            }
+        }
+    }
+
+    /// OTA-8: the optional publish timestamp is read tolerantly (absent on
+    /// every existing feed), surfaced for forensic logging only, shape-checked
+    /// as signed content, and NEVER a selection input — a stamp claiming any
+    /// age leaves the monotone version floor exactly as decisive as before.
+    #[test]
+    fn published_at_is_read_tolerantly_and_never_trusted() {
+        use ed25519_dalek::Signer;
+
+        // The deployed fixture carries no published_at: absent must verify
+        // and read back as None.
+        let feed = fixture();
+        assert_eq!(feed.published_at(), None);
+
+        // A present, well-formed stamp must verify under the SAME law and be
+        // exposed for logging — signed here with a fresh keypair (the fixture
+        // private key is not shipped, by design).
+        let signing = SigningKey::from_bytes(&[42; 32]);
+        let public = decode_hex(&hex::encode(signing.verifying_key().as_bytes())).unwrap();        let stamp = |value: serde_json::Value| -> Vec<u8> {
+            let mut envelope: ChannelFeed = serde_json::from_slice(FIXTURE).unwrap();
+            let mut payload: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+            payload["published_at"] = value;
+            envelope.payload = serde_json::to_string(&payload).unwrap();
+            envelope.signature = signing
+                .sign(envelope.payload.as_bytes())
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            serde_json::to_vec(&envelope).unwrap()
+        };
+        let stamped = match verify_with_key(
+            &stamp(serde_json::json!("2026-11-05T12:00:00Z")),
+            UpdateChannel::Beta,
+            &public,
+        ) {
+            Ok(feed) => feed,
+            Err(error) => panic!("a validly signed feed with a well-formed stamp must verify: {error}"),
+        };
+        assert_eq!(stamped.published_at(), Some("2026-11-05T12:00:00Z"));
+        // Never a trust input: selection decisions are unchanged by it.
+        assert!(stamped
+            .select_update("am1-s9", "0.10.0", "board-default")
+            .is_err());
+
+        // Signed-content shape law: an oversized stamp is a producer defect
+        // and refuses (bounded printable text, exactly like every other
+        // signed field's hygiene). (VerifiedChannelFeed is deliberately not
+        // Debug — it is an unforgeable authority type — so these branches
+        // match instead of unwrapping.)
+        let refusal = |raw: Vec<u8>| -> String {
+            match verify_with_key(&raw, UpdateChannel::Beta, &public) {
+                Err(error) => error,
+                Ok(_) => panic!("a malformed published_at must refuse the feed"),
+            }
+        };
+        let oversized = "x".repeat(65);
+        assert!(refusal(stamp(serde_json::json!(oversized))).contains("published_at"));
+        assert!(refusal(stamp(serde_json::json!(""))).contains("published_at"));
     }
 }

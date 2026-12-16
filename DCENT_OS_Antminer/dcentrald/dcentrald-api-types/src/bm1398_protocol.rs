@@ -345,13 +345,39 @@ pub const S19_PLUS_BHB28701_BOARD_GEOMETRY: Bm1398BoardGeometry = Bm1398BoardGeo
     },
 };
 
+/// Exact S19a Pro stock topology, from official Bitmain
+/// `Antminer-S19a-Pro-release-202212061831.bmu` (sha256
+/// `72eef8eaaacbb1ef327a336ae0a8965d6773d2feee118a54dadb12083d7b983f`,
+/// acquisition F1): machine `BHB28501`, ZYNQ7007, `asic_id "BM1398S"` @
+/// `0x1398` (156 big + 623 small cores, 4 internal domains), 100 chips per
+/// chain (10 domains × 10), address interval 2, `PIC1704 @ 0x20`,
+/// `4× LM75A @ 0x48..0x4B`, `AT24C02D @ 0x50`, `AWP12` versions
+/// `[67,113,116,117,118]` @ `0x10`, `GPIO907`. Corroborated by VNish 1.3.5 +
+/// awesome 1.2.6 hwscan decodes. Distinct from S19a `BHB28611` (72/chain,
+/// interval 3). Software topology evidence only, not a measured physical run.
+pub const S19A_PRO_BHB28501_BOARD_GEOMETRY: Bm1398BoardGeometry = Bm1398BoardGeometry {
+    board_name: "BHB28501",
+    model: "S19a Pro",
+    expected_chip_count: 100,
+    chain_row: 10,
+    chain_column: 10,
+    voltage_domain_count: 10,
+    chips_per_voltage_domain: 10,
+    address_interval: 2,
+    address_plan: match LinearAddressPlan::try_new(0, 100, 2) {
+        Ok(plan) => plan,
+        Err(_) => panic!("invalid BHB28501 address plan"),
+    },
+};
+
 /// Exact vendor topology rows. These data alone grant no energization.
-pub const BM1398_AIR_BOARD_GEOMETRIES: [Bm1398BoardGeometry; 5] = [
+pub const BM1398_AIR_BOARD_GEOMETRIES: [Bm1398BoardGeometry; 6] = [
     S19_NBS1902_BOARD_GEOMETRY,
     S19_PRO_NBP1901_BOARD_GEOMETRY,
     T19_NBT1903_BOARD_GEOMETRY,
     S19A_BHB28611_BOARD_GEOMETRY,
     S19_PLUS_BHB28701_BOARD_GEOMETRY,
+    S19A_PRO_BHB28501_BOARD_GEOMETRY,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1203,5 +1229,27 @@ mod tests {
             unsupported_mode.decode_work_id(Bm1398FpgaMidstateMode::Eight, 1),
             None
         );
+    }
+
+    #[test]
+    fn s19apro_bhb28501_geometry_pins_100_chips_at_interval_2() {
+        let g = S19A_PRO_BHB28501_BOARD_GEOMETRY;
+        assert_eq!(g.board_name, "BHB28501");
+        assert_eq!(g.model, "S19a Pro");
+        assert_eq!(g.expected_chip_count, 100);
+        assert_eq!(g.voltage_domain_count, 10);
+        assert_eq!(g.chips_per_voltage_domain, 10);
+        assert_eq!(
+            u16::from(g.voltage_domain_count) * u16::from(g.chips_per_voltage_domain),
+            g.expected_chip_count
+        );
+        assert_eq!(g.address_interval, 2);
+        assert_eq!(g.address_plan.first_address(), 0);
+        assert_eq!(g.address_plan.last_address(), 198);
+        assert_eq!(g.address_plan.hardware_address(99), Some(198));
+        assert_eq!(g.address_plan.dense_index(198), Some(99));
+        assert_eq!(g.address_plan.dense_index(199), None);
+        assert_eq!(g.address_plan.dense_index(200), None);
+        assert!(BM1398_AIR_BOARD_GEOMETRIES.contains(&g));
     }
 }

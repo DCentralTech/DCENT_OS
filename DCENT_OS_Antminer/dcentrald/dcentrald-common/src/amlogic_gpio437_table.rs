@@ -329,6 +329,48 @@ const PROFILES: &[BoardPolarityProfile] = &[
             },
         ],
     },
+    BoardPolarityProfile {
+        board_target: "am3-t21",
+        hashboard_names: &["BHB68701", "BHB68703"],
+        evidence: &[
+            // Source: braiins-am3-production (see the JSON authority for exact joins).
+            Evidence {
+                board_target: "am3-t21",
+                hashboard_names: &["BHB68701", "BHB68703"],
+                vendor: Vendor::Braiins,
+                kind: EvidenceKind::CompleteModelTrace,
+                on_raw: Some(0),
+                off_raw: Some(1),
+            },
+            // Source: vnish-t21-1-2-6-startup (see the JSON authority for exact joins).
+            Evidence {
+                board_target: "am3-t21",
+                hashboard_names: &[],
+                vendor: Vendor::Vnish,
+                kind: EvidenceKind::StartupOnly,
+                on_raw: None,
+                off_raw: None,
+            },
+            // Source: vnish-t21-1-2-7-startup (see the JSON authority for exact joins).
+            Evidence {
+                board_target: "am3-t21",
+                hashboard_names: &[],
+                vendor: Vendor::Vnish,
+                kind: EvidenceKind::StartupOnly,
+                on_raw: None,
+                off_raw: None,
+            },
+            // Source: vnish-t21-1-2-7-cgminer (see the JSON authority for exact joins).
+            Evidence {
+                board_target: "am3-t21",
+                hashboard_names: &["BHB68701", "BHB68703"],
+                vendor: Vendor::Vnish,
+                kind: EvidenceKind::CompleteModelTrace,
+                on_raw: Some(0),
+                off_raw: Some(1),
+            },
+        ],
+    },
 ];
 
 #[cfg(test)]
@@ -369,4 +411,7 @@ fn generated_decisions_match_runtime_validation() {
     assert_eq!(resolve_identity_recipe("am3-s19jpro-aml", "BHB42601"), Ok(Gpio437DriveRecipe { board_target: "am3-s19jpro-aml", on_raw: 0, off_raw: 1 }));
     assert_eq!(resolve_identity_recipe("am3-s19jpro-aml", "BHB42621"), Ok(Gpio437DriveRecipe { board_target: "am3-s19jpro-aml", on_raw: 0, off_raw: 1 }));
     assert_eq!(resolve_identity_recipe("am3-s19jpro-aml", "BHB42641"), Ok(Gpio437DriveRecipe { board_target: "am3-s19jpro-aml", on_raw: 0, off_raw: 1 }));
+    assert_eq!(resolve_drive_recipe("am3-t21"), Ok(Gpio437DriveRecipe { board_target: "am3-t21", on_raw: 0, off_raw: 1 }));
+    assert_eq!(resolve_identity_recipe("am3-t21", "BHB68701"), Ok(Gpio437DriveRecipe { board_target: "am3-t21", on_raw: 0, off_raw: 1 }));
+    assert_eq!(resolve_identity_recipe("am3-t21", "BHB68703"), Ok(Gpio437DriveRecipe { board_target: "am3-t21", on_raw: 0, off_raw: 1 }));
 }

@@ -205,6 +205,167 @@ pub fn bad_chip_actuation_armed(enabled: bool, actuate: bool) -> bool {
     enabled && actuate
 }
 
+/// VNish-beating per-chip throttle compensation policy (WS-W3-2).
+///
+/// When a hot or weak chip is downclocked, optionally redistributes recoverable
+/// MHz headroom to cooler, healthy neighbors on the same board strictly bounded
+/// by PVT envelope, voltage-domain ceiling, PSU headroom, and Home PWM-30 caps.
+/// Opt-in (`enabled = false` by default).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeighborCompensationPolicy {
+    /// Master opt-in switch.
+    pub enabled: bool,
+    /// Maximum temperature (°C) a neighbor chip may have to be eligible for boost.
+    pub max_boost_temp_c: f32,
+    /// Maximum single-step MHz increase per neighbor chip.
+    pub max_step_per_chip_mhz: u16,
+    /// Remaining PSU DC power headroom in watts across the unit (must be > 0).
+    pub psu_headroom_watts: f64,
+    /// Approximate dynamic watts per MHz per chip at current chain rail (`c_eff * V^2`).
+    pub watts_per_mhz_per_chip: f64,
+    /// When true, Home quiet PWM-30 acoustic/thermal cap is active and upward
+    /// neighbor boosting is strictly refused.
+    pub home_pwm_30_cap_active: bool,
+}
+
+impl Default for NeighborCompensationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_boost_temp_c: 68.0,
+            max_step_per_chip_mhz: 25,
+            psu_headroom_watts: 0.0,
+            watts_per_mhz_per_chip: 0.015,
+            home_pwm_30_cap_active: false,
+        }
+    }
+}
+
+/// Candidate cooler neighbor chip on the same board for throttle compensation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeighborChipCandidate {
+    pub chain_id: u8,
+    pub chip_index: u8,
+    pub voltage_domain: u8,
+    pub current_mhz: u16,
+    /// Characterized per-chip stability ceiling.
+    pub max_stable_mhz: u16,
+    /// SKU PVT envelope ceiling for this chip.
+    pub pvt_max_mhz: u16,
+    /// Voltage-domain frequency ceiling at current rail.
+    pub domain_max_mhz: u16,
+    /// Measured chip/local temperature in °C (unknown = `None`, ineligible).
+    pub temp_c: Option<f32>,
+    /// True only for healthy, non-throttled, non-blacklisted chips.
+    pub healthy: bool,
+}
+
+/// Planned bounded frequency boost for one cooler neighbor chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeighborBoostIntent {
+    pub chain_id: u8,
+    pub chip_index: u8,
+    pub target_mhz: u16,
+    pub delta_mhz: u16,
+}
+
+/// Plan VNish-beating per-chip throttle compensation (WS-W3-2).
+///
+/// Redistributes up to `freed_mhz` from `throttled_chip_index` to cooler healthy
+/// neighbors on the same board, preferring the coolest chips first. Every boost
+/// is strictly bounded by:
+/// - `policy.enabled` (opt-in)
+/// - `!policy.home_pwm_30_cap_active` (Home quiet PWM-30 cap forbids boosts)
+/// - `candidate.max_stable_mhz`, `candidate.pvt_max_mhz`, `candidate.domain_max_mhz`
+/// - `throttled_domain` exclusion when a voltage domain is thermally/electrically stressed
+/// - `policy.psu_headroom_watts` (never exceeds PSU DC headroom)
+/// - `candidate.temp_c <= policy.max_boost_temp_c`
+pub fn plan_throttle_neighbor_compensation(
+    throttled_chip_index: u8,
+    throttled_domain: Option<u8>,
+    freed_mhz: u16,
+    candidates: &[NeighborChipCandidate],
+    policy: &NeighborCompensationPolicy,
+) -> Vec<NeighborBoostIntent> {
+    if !policy.enabled
+        || policy.home_pwm_30_cap_active
+        || freed_mhz == 0
+        || policy.max_step_per_chip_mhz == 0
+        || !policy.psu_headroom_watts.is_finite()
+        || policy.psu_headroom_watts <= 0.0
+        || !policy.watts_per_mhz_per_chip.is_finite()
+        || policy.watts_per_mhz_per_chip <= 0.0
+    {
+        return Vec::new();
+    }
+
+    let mut eligible: Vec<(&NeighborChipCandidate, f32, u16)> = candidates
+        .iter()
+        .filter_map(|c| {
+            if !c.healthy || c.chip_index == throttled_chip_index {
+                return None;
+            }
+            if throttled_domain.is_some_and(|dom| dom == c.voltage_domain) {
+                return None;
+            }
+            let temp = c.temp_c?;
+            if !temp.is_finite() || temp > policy.max_boost_temp_c {
+                return None;
+            }
+            let hard_cap = c
+                .max_stable_mhz
+                .min(c.pvt_max_mhz)
+                .min(c.domain_max_mhz);
+            let headroom = hard_cap.saturating_sub(c.current_mhz);
+            if headroom == 0 {
+                return None;
+            }
+            Some((c, temp, headroom))
+        })
+        .collect();
+
+    // Coolest healthy neighbors receive recoverable MHz headroom first.
+    eligible.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.0.chip_index.cmp(&b.0.chip_index))
+    });
+
+    let mut remaining_mhz = freed_mhz;
+    let mut remaining_watts = policy.psu_headroom_watts;
+    let mut intents = Vec::new();
+
+    for (cand, _temp, headroom_mhz) in eligible {
+        if remaining_mhz == 0 {
+            break;
+        }
+        let max_mhz_by_psu = (remaining_watts / policy.watts_per_mhz_per_chip).floor() as u16;
+        if max_mhz_by_psu == 0 {
+            break;
+        }
+        let delta = headroom_mhz
+            .min(policy.max_step_per_chip_mhz)
+            .min(remaining_mhz)
+            .min(max_mhz_by_psu);
+        if delta == 0 {
+            continue;
+        }
+        let cost_w = f64::from(delta) * policy.watts_per_mhz_per_chip;
+        if cost_w > remaining_watts {
+            continue;
+        }
+        remaining_watts -= cost_w;
+        remaining_mhz = remaining_mhz.saturating_sub(delta);
+        intents.push(NeighborBoostIntent {
+            chain_id: cand.chain_id,
+            chip_index: cand.chip_index,
+            target_mhz: cand.current_mhz.saturating_add(delta),
+            delta_mhz: delta,
+        });
+    }
+
+    intents
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +592,109 @@ mod tests {
         assert!(
             !body.contains("SetVoltage"),
             "apply_bad_chip_actuation must not send SetVoltage"
+        );
+    }
+
+    #[test]
+    fn throttle_neighbor_compensation_respects_pvt_domain_psu_and_home_pwm30_caps() {
+        let candidates = [
+            // Same voltage domain as throttled chip (domain 1) => must NOT be boosted.
+            NeighborChipCandidate {
+                chain_id: 6,
+                chip_index: 1,
+                voltage_domain: 1,
+                current_mhz: 500,
+                max_stable_mhz: 560,
+                pvt_max_mhz: 545,
+                domain_max_mhz: 545,
+                temp_c: Some(55.0),
+                healthy: true,
+            },
+            // Cool healthy neighbor in domain 2, capped by PVT at 520 MHz (+20 max).
+            NeighborChipCandidate {
+                chain_id: 6,
+                chip_index: 2,
+                voltage_domain: 2,
+                current_mhz: 500,
+                max_stable_mhz: 560,
+                pvt_max_mhz: 520,
+                domain_max_mhz: 545,
+                temp_c: Some(58.0),
+                healthy: true,
+            },
+            // Hot neighbor in domain 3 (> 68°C) => ineligible.
+            NeighborChipCandidate {
+                chain_id: 6,
+                chip_index: 3,
+                voltage_domain: 3,
+                current_mhz: 500,
+                max_stable_mhz: 560,
+                pvt_max_mhz: 545,
+                domain_max_mhz: 545,
+                temp_c: Some(74.0),
+                healthy: true,
+            },
+            // Cooler healthy neighbor in domain 4, capped by domain_max at 515 MHz (+15 max).
+            NeighborChipCandidate {
+                chain_id: 6,
+                chip_index: 4,
+                voltage_domain: 4,
+                current_mhz: 500,
+                max_stable_mhz: 560,
+                pvt_max_mhz: 545,
+                domain_max_mhz: 515,
+                temp_c: Some(54.0),
+                healthy: true,
+            },
+        ];
+
+        // Default OFF produces zero boosts.
+        assert!(plan_throttle_neighbor_compensation(
+            0,
+            Some(1),
+            50,
+            &candidates,
+            &NeighborCompensationPolicy::default()
+        )
+        .is_empty());
+
+        // Home quiet PWM-30 cap forbids all upward boosts.
+        let home_pwm30 = NeighborCompensationPolicy {
+            enabled: true,
+            psu_headroom_watts: 100.0,
+            home_pwm_30_cap_active: true,
+            ..NeighborCompensationPolicy::default()
+        };
+        assert!(plan_throttle_neighbor_compensation(0, Some(1), 50, &candidates, &home_pwm30)
+            .is_empty());
+
+        // Enabled with PSU headroom = 0.30 W @ 0.01 W/MHz => 30 MHz max total PSU budget.
+        let active = NeighborCompensationPolicy {
+            enabled: true,
+            max_boost_temp_c: 68.0,
+            max_step_per_chip_mhz: 25,
+            psu_headroom_watts: 0.30,
+            watts_per_mhz_per_chip: 0.01,
+            home_pwm_30_cap_active: false,
+        };
+        let boosts = plan_throttle_neighbor_compensation(0, Some(1), 50, &candidates, &active);
+        // Chip 4 (54°C, domain cap +15) goes first, then chip 2 (58°C, PVT cap +20, PSU left +15).
+        assert_eq!(
+            boosts,
+            vec![
+                NeighborBoostIntent {
+                    chain_id: 6,
+                    chip_index: 4,
+                    target_mhz: 515,
+                    delta_mhz: 15,
+                },
+                NeighborBoostIntent {
+                    chain_id: 6,
+                    chip_index: 2,
+                    target_mhz: 515,
+                    delta_mhz: 15,
+                },
+            ]
         );
     }
 }

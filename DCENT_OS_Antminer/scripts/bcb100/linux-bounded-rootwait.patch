@@ -1,0 +1,59 @@
+--- a/init/do_mounts.c
++++ b/init/do_mounts.c
+@@ -19,6 +19,8 @@
+ #include <linux/slab.h>
+ #include <linux/ramfs.h>
+ #include <linux/shmem_fs.h>
++#include <linux/ktime.h>
++#include <linux/overflow.h>
+ 
+ #include <linux/nfs_fs.h>
+ #include <linux/nfs_fs_sb.h>
+@@ -328,11 +330,27 @@
+ {
+ 	if (*str)
+ 		return 0;
+-	root_wait = 1;
++	root_wait = -1;
+ 	return 1;
+ }
+ 
+ __setup("rootwait", rootwait_setup);
++
++/* rootwait= is in seconds. Bare rootwait preserves the legacy unbounded mode. */
++static int __init rootwait_timeout_setup(char *str)
++{
++	int seconds;
++
++	if (kstrtoint(str, 10, &seconds) || seconds < 0 ||
++	    check_mul_overflow(seconds, (int)MSEC_PER_SEC, &root_wait)) {
++		pr_warn("invalid rootwait deadline, using indefinite wait\n");
++		root_wait = -1;
++	}
++
++	return 1;
++}
++
++__setup("rootwait=", rootwait_timeout_setup);
+ 
+ static char * __initdata root_mount_data;
+ static int __init root_data_setup(char *str)
+@@ -617,11 +635,17 @@
+ 
+ 	/* wait for any asynchronous scanning to complete */
+ 	if ((ROOT_DEV == 0) && root_wait) {
++		ktime_t end = ktime_add_ms(ktime_get(), root_wait > 0 ? root_wait : 0);
++
+ 		printk(KERN_INFO "Waiting for root device %s...\n",
+ 			saved_root_name);
+ 		while (driver_probe_done() != 0 ||
+-			(ROOT_DEV = name_to_dev_t(saved_root_name)) == 0)
++			(ROOT_DEV = name_to_dev_t(saved_root_name)) == 0) {
++			if (root_wait > 0 && ktime_compare(ktime_get(), end) >= 0)
++				panic("VFS: Root device %s did not appear within %d seconds",
++				      saved_root_name, root_wait / (int)MSEC_PER_SEC);
+ 			msleep(5);
++		}
+ 		async_synchronize_full();
+ 	}
+ 

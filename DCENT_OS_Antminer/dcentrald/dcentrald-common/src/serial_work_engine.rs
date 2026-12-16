@@ -290,9 +290,20 @@ impl SeenShareSet {
     }
 }
 
+/// Identity within one dispatch generation. Legacy FPGA/midstate callers keep
+/// their original domain; native BM1368/BM1370 full-header callers use the
+/// effective version after header validation, without truncating it to a byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GenerationShareIdentity {
+    Midstate(u8),
+    HeaderVersion(u32),
+}
+
 /// Generation-keyed share dedup (serial_mining + FPGA work_dispatcher).
 ///
-/// Key: `(dispatch_generation, nonce, midstate_idx)`. Unlike [`SeenShareSet`],
+/// Legacy key: `(dispatch_generation, nonce, midstate_idx)`; explicit header
+/// admission uses `(dispatch_generation, nonce, effective_version)` in a distinct
+/// identity domain. Unlike [`SeenShareSet`],
 /// over-cap eviction **retains** recent generations so nonces still in the UART
 /// pipeline are not re-admitted as "new" after a wholesale wipe.
 ///
@@ -300,7 +311,7 @@ impl SeenShareSet {
 /// identical multi-slot FPGA/serial copies map to one key.
 #[derive(Debug, Clone)]
 pub struct GenerationSeenShareSet {
-    inner: HashSet<(u64, u32, u8)>,
+    inner: HashSet<(u64, u32, GenerationShareIdentity)>,
     soft_cap: usize,
     retain_window: u64,
 }
@@ -364,7 +375,35 @@ impl GenerationSeenShareSet {
         midstate_idx: u8,
         current_dispatch_generation: u64,
     ) -> bool {
-        let key = generation_share_dedup_key(generation, nonce, midstate_idx);
+        let (generation, nonce, midstate_idx) =
+            generation_share_dedup_key(generation, nonce, midstate_idx);
+        self.insert_key(
+            (generation, nonce, GenerationShareIdentity::Midstate(midstate_idx)),
+            current_dispatch_generation,
+        )
+    }
+
+    /// Admit a full-header share only when the caller has established that the
+    /// dispatch generation fixes every header field except nonce and version.
+    /// Use the reconstructed effective version, not raw ASIC metadata.
+    pub fn insert_header_version(
+        &mut self,
+        generation: u64,
+        nonce: u32,
+        effective_version: u32,
+        current_dispatch_generation: u64,
+    ) -> bool {
+        self.insert_key(
+            (generation, nonce, GenerationShareIdentity::HeaderVersion(effective_version)),
+            current_dispatch_generation,
+        )
+    }
+
+    fn insert_key(
+        &mut self,
+        key: (u64, u32, GenerationShareIdentity),
+        current_dispatch_generation: u64,
+    ) -> bool {
         if !self.inner.insert(key) {
             return false;
         }
@@ -376,8 +415,13 @@ impl GenerationSeenShareSet {
     }
 
     pub fn contains(&self, generation: u64, nonce: u32, midstate_idx: u8) -> bool {
-        self.inner
-            .contains(&generation_share_dedup_key(generation, nonce, midstate_idx))
+        let (generation, nonce, midstate_idx) =
+            generation_share_dedup_key(generation, nonce, midstate_idx);
+        self.inner.contains(&(
+            generation,
+            nonce,
+            GenerationShareIdentity::Midstate(midstate_idx),
+        ))
     }
 
     pub fn clear(&mut self) {
@@ -619,6 +663,22 @@ impl SerialMiningEngineBookkeeping {
             work_generation,
             nonce,
             midstate_idx,
+            self.dispatch_generation,
+        )
+    }
+
+    /// Full-header admission for callers whose dispatch generation fixes the
+    /// remaining header fields. Legacy [`Self::admit_share`] behavior is unchanged.
+    pub fn admit_share_header_version(
+        &mut self,
+        work_generation: u64,
+        nonce: u32,
+        effective_version: u32,
+    ) -> bool {
+        self.seen.insert_header_version(
+            work_generation,
+            nonce,
+            effective_version,
             self.dispatch_generation,
         )
     }
@@ -1276,7 +1336,9 @@ pub fn plan_serial_bring_up(
 
     // Full-population address ladder when chip_count known.
     if params.chip_count > 0 {
-        if plugin == SerialBringUpPluginKind::AmlogicBm1366 {
+        if plugin == SerialBringUpPluginKind::AmlogicBm1366
+            && transport == crate::board_desc::ChainTransportKind::Serial
+        {
             ops.extend(plan_bm1397plus_set_address_ladder(
                 params.chip_count,
                 crate::s19k_bm1366_wire_b::S19K_AML_ADDR_INTERVAL,
@@ -1416,15 +1478,21 @@ pub fn admit_serial_bring_up_plugin(
         }
         (
             AsicProtocolIdentity::Bm1366,
-            ChainTransportKind::Serial | ChainTransportKind::UartTrans,
+            ChainTransportKind::Serial
+            | ChainTransportKind::ZynqHybrid
+            | ChainTransportKind::UartTrans,
         ) => Ok(SerialBringUpPluginKind::AmlogicBm1366),
         (
             AsicProtocolIdentity::Bm1368,
-            ChainTransportKind::Serial | ChainTransportKind::UartTrans,
+            ChainTransportKind::Serial
+            | ChainTransportKind::ZynqHybrid
+            | ChainTransportKind::UartTrans,
         ) => Ok(SerialBringUpPluginKind::AmlogicBm1368),
         (
             AsicProtocolIdentity::Bm1370,
-            ChainTransportKind::Serial | ChainTransportKind::UartTrans,
+            ChainTransportKind::Serial
+            | ChainTransportKind::ZynqHybrid
+            | ChainTransportKind::UartTrans,
         ) => Ok(SerialBringUpPluginKind::AmlogicBm1370),
         (
             AsicProtocolIdentity::Bm1398,
@@ -1433,7 +1501,7 @@ pub fn admit_serial_bring_up_plugin(
             | ChainTransportKind::UartTrans,
         ) => Ok(SerialBringUpPluginKind::SerialBm1398),
         // 2026-08-27 S17 hybrid promotion (`2026-08-27-antminer17-unlock-armada`,
-        // agent B1): BM1397 on the Zynq hybrid carrier gets its own plugin kind.
+        // hardware promotion): BM1397 on the Zynq hybrid carrier gets its own plugin kind.
         // The pure plan is the shared BM1397+ surface (ChainInactive burst →
         // GetAddress → floor(256/N) SetAddress ladder); the family recipe
         // (MiscCtrl 0x18 baud ladder, 4-midstate job codec) lives in the
@@ -2786,3 +2854,7 @@ mod tests {
         assert_eq!(ring.slot_len(2), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "generation_header_dedup_tests.rs"]
+mod generation_header_dedup_tests;

@@ -1,10 +1,11 @@
-# Verify a DCENT_OS Release in 3 Commands
+# Verify a DCENT_OS Release
 
 You should not have to trust us — you should be able to check us. Every DCENT_OS
 release image is built from a pinned public commit, signed with an Ed25519
 release key, and published with a per-drop manifest that binds every file's
-SHA-256. These three commands turn that architecture into proof on your own
-machine, with no special trust in the download channel.
+SHA-256. You can check the signatures and digests locally after downloading the assets.
+
+> **Transitional signing key (binding notice).** Current release signatures use the TRANSITIONAL development beta key (published fingerprint — see `KEY_CEREMONY_TEMPLATE.md`); the production multi-custodian ceremony runbook is public. This notice rotates off in one publish when the ceremony completes.
 
 **Fund / support DCENT_:** https://d-central.tech/fund/
 
@@ -15,51 +16,50 @@ machine, with no special trust in the download channel.
 * `verify_release.py` from
   [DCENT_OS — tools/trust](https://github.com/DCentralTech/DCENT_OS) (mirror
   path `tools/trust/verify_release.py`),
-* the release **public key** `release-<channel>.pub.pem`, its SHA-256
-  fingerprint pinned inside the script.
+* the independently retained Drop-1 **public key**. The verifier also checks its pinned SHA-256 fingerprint.
 
-## The 3 commands
+## Verify the v0.11.0 GitHub prerelease on Linux
 
-### 1. Download the drop's manifest, its signature, and the public key
-
-```bash
-BASE="https://releases.d-central.tech/dcentos/beta"
-curl -fLO "$BASE/MANIFEST_DROP1_20261002.json" \
-     -O "$BASE/MANIFEST_DROP1_20261002.json.sig" \
-     -O "$BASE/release-beta.pub.pem"
-```
-
-Fetch the key over **HTTPS** and treat the fingerprint as pinned: the script
-refuses any key whose SHA-256 fingerprint is not the one compiled in. After a
-key rotation we announce the new fingerprint here, on the HTTPS release page,
-and in the release notes — confirm it in at least two channels before
-accepting a new key.
-
-### 2. Verify signatures and every file digest
+Download every asset into a new directory. Keep your verifier and your independently verified Drop-1 public key outside that directory. The tag names the public mirror commit D. The public manifest records the binary freeze commit F in `source_commit`. The tag's `PROVENANCE.txt` records both commits.
 
 ```bash
-py -3 verify_release.py \
-    --root <directory-with-the-downloaded-beta-tree> \
-    --manifest MANIFEST_DROP1_20261002.json \
-    --pubkey release-beta.pub.pem \
-    --feed beta.json
+gh release download v0.11.0 --repo DCentralTech/DCENT_OS --dir download-0.11.0
+cd download-0.11.0
 ```
 
-This fail-closed check proves, in one pass:
+Read `KEY-ADVISORY-0.11.0.md` for the transitional signing key's exposure history and rotation plan. D1 retains the Drop-1 public key for verification. Set `DROP1_PEM` to your independently verified copy and compare its exact bytes before using the downloaded key.
 
-* the **public key fingerprint** matches the pinned value,
-* the **manifest signature** (Ed25519 over the raw manifest bytes) is valid,
-* **every file** the manifest lists is present with the exact size and SHA-256,
-* **every per-artifact signature** (image tar, runtime-image descriptor,
-  source-closure, producer result) is a valid Ed25519 signature by the same key,
-* the signed **channel feed** (`beta.json`, profile
-  `dcentos.signed-channel-feed/v1`) signature is valid and every one of its
-  targets agrees with the manifest on sha256/size/URL/source commit.
+```bash
+set -eu
+key=DCENTOS_BETA_RELEASE_ED25519.pub.pem
+cmp "$key" "${DROP1_PEM:?set DROP1_PEM to the verified Drop-1 public key}"
+openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+sha256sum --strict --check SHA256SUMS
+```
+
+Run the verifier from the tagged public source tree. Set `VERIFIER` to the path of its `tools/trust/verify_release.py`.
+
+```bash
+python3 -I "$VERIFIER" --root . --manifest MANIFEST_0.11.0.json --pubkey "$key"
+```
+
+The signed manifest binds each flat asset name, its original producer filename, size and digest. Each firmware file has an adjacent detached signature. A `.runtime-image.sig` authenticates the corresponding `.runtime-image.json`. The CycloneDX and SPDX files each have their own signature. The verifier also compares the signed checksum list with the entire download. Save any verification report outside the download directory.
+
+Use Toolbox with the verified local files for offline OTA. The signed `beta.json` channel feed belongs to the historical Drop-1 procedure.
+
+### Verify a historical Drop-1 download
+
+Keep the original `beta/<board>/<digest>/` directory layout. With the dated manifest, its adjacent signature and the signed feed from that drop, run:
+
+```bash
+python3 -I "$VERIFIER" --root "$DROP1_TREE" --manifest "$DROP1_RUN/MANIFEST_DROP1_20261002.json" \
+    --pubkey "$DROP1_PEM" --feed "$DROP1_RUN/beta.json"
+```
 
 Exit code `0` + `PASS` means every claim held. Anything else — stop, do not
 flash, and tell us (see report below).
 
-### 3. (Optional, strongest) Reproduce the build
+### Reproduce a historical Drop-1 build
 
 The manifest pins `source_commit` (drop 1:
 `c0c78663092cb7830fc0e9248c3b452aa4d326dd`, tag

@@ -173,12 +173,8 @@ mod unix_impl {
             // it from the mtype the kernel stamped on the message; fail closed
             // on any mtype this transport never sends.
             let codec_direction = match buf.mtype {
-                x if x == Direction::HostToAsic as c_long => {
-                    crate::mm_pkg::Direction::HostToMm
-                }
-                x if x == Direction::AsicToHost as c_long => {
-                    crate::mm_pkg::Direction::MmToHost
-                }
+                x if x == Direction::HostToAsic as c_long => crate::mm_pkg::Direction::HostToMm,
+                x if x == Direction::AsicToHost as c_long => crate::mm_pkg::Direction::MmToHost,
                 other => return Err(TransportError::UnexpectedMtype(other as i64)),
             };
             Ok(MmPkg::decode(&buf.mtext, codec_direction)?)
@@ -220,12 +216,8 @@ mod unix_impl {
             // SAFETY: msgrcv wrote exactly MM_PKG_SIZE bytes.
             let buf = unsafe { buf.assume_init() };
             let codec_direction = match buf.mtype {
-                x if x == Direction::HostToAsic as c_long => {
-                    crate::mm_pkg::Direction::HostToMm
-                }
-                x if x == Direction::AsicToHost as c_long => {
-                    crate::mm_pkg::Direction::MmToHost
-                }
+                x if x == Direction::HostToAsic as c_long => crate::mm_pkg::Direction::HostToMm,
+                x if x == Direction::AsicToHost as c_long => crate::mm_pkg::Direction::MmToHost,
                 other => return Err(TransportError::UnexpectedMtype(other as i64)),
             };
             Ok(Some(MmPkg::decode(&buf.mtext, codec_direction)?))

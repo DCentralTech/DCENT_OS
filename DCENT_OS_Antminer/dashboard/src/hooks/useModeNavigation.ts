@@ -2,9 +2,19 @@ import { useCallback, useState } from 'react';
 import { api } from '../api/client';
 import type { OperatingMode } from '../api/types';
 import { useMinerStore } from '../store/miner';
+import { effectiveMode, heatingAvailability, heatingBlockReason } from '../utils/platformCapabilities';
+
+function canSelectMode(mode: OperatingMode) {
+  if (mode !== 'heater') return true;
+  const current = useMinerStore.getState();
+  const heating = heatingAvailability(current);
+  const reason = heatingBlockReason(current);
+  if (reason) current.addToast(reason, 'warning');
+  return heating === 'available';
+}
 
 export function useModeNavigation() {
-  const mode = useMinerStore(s => s.mode);
+  const mode = useMinerStore(effectiveMode);
   const currentPage = useMinerStore(s => s.currentPage);
   const taskHandoff = useMinerStore(s => s.taskHandoff);
   const [switchingMode, setSwitchingMode] = useState<OperatingMode | null>(null);
@@ -14,7 +24,9 @@ export function useModeNavigation() {
       return false;
     }
 
-    if (mode === nextMode) {
+    const current = useMinerStore.getState();
+    if (!canSelectMode(nextMode)) return false;
+    if (current.mode === nextMode) {
       if (!targetPage) {
         useMinerStore.getState().clearTaskHandoff();
       }
@@ -27,6 +39,7 @@ export function useModeNavigation() {
     setSwitchingMode(nextMode);
     try {
       await api.updateConfig({ mode: { active: nextMode } });
+      if (useMinerStore.getState().statusEpoch !== current.statusEpoch || !canSelectMode(nextMode)) return false;
       useMinerStore.getState().setMode(nextMode);
       if (!targetPage) {
         useMinerStore.getState().clearTaskHandoff();
@@ -41,7 +54,7 @@ export function useModeNavigation() {
     } finally {
       setSwitchingMode(null);
     }
-  }, [mode, switchingMode]);
+  }, [switchingMode]);
 
   const startTaskHandoff = useCallback(async (
     nextMode: OperatingMode,
@@ -68,6 +81,14 @@ export function useModeNavigation() {
       return false;
     }
 
+    const state = useMinerStore.getState();
+    if (effectiveMode({ ...state, mode: taskHandoff.fromMode }) !== taskHandoff.fromMode) {
+      const reason = heatingBlockReason(state);
+      if (reason) state.addToast(reason, 'warning');
+      state.setCurrentPage(state.navState[effectiveMode(state)]);
+      state.clearTaskHandoff();
+      return true;
+    }
     const success = await switchMode(taskHandoff.fromMode, taskHandoff.fromPage);
     if (success) {
       useMinerStore.getState().clearTaskHandoff();

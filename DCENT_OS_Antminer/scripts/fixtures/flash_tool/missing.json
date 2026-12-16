@@ -1,0 +1,8 @@
+{
+   "blockdevices": [
+      {
+         "name": "sda", "type": "disk", "size": "476.9G", "model": "Samsung SSD 860",
+         "rm": "0", "ro": "0", "mountpoints": null
+      }
+   ]
+}

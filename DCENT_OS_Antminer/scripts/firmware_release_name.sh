@@ -62,10 +62,12 @@ esac
 # build_in_docker.sh's target list and the memory rule's mapping table.
 case "$target" in
     s9|am1-s9)             stem="DCENTOS_XIL1_S9" ;;
+    am1-s9-native-sd)     stem="DCENTOS_XIL1_S9_SD" ;;
     am1-s9i)              stem="DCENTOS_XIL1_S9i" ;;
     am1-s9j)              stem="DCENTOS_XIL1_S9j" ;;
     am1-s9se)             stem="DCENTOS_XIL1_S9SE" ;;
     am1-s9k)              stem="DCENTOS_XIL1_S9k" ;;
+    am1-t9plus)           stem="DCENTOS_XIL1_T9Plus" ;;
     am1-s15)               stem="DCENTOS_XIL1_S15" ;;
     am1-t15)               stem="DCENTOS_XIL1_T15" ;;
     am2-s17p|am2-s17pro)   stem="DCENTOS_XIL2_S17" ;;
@@ -78,14 +80,32 @@ case "$target" in
     x17-t17e-pic16-planned) stem="DCENTOS_XIL2_T17e" ;;
     am2-s19)               stem="DCENTOS_XIL3_S19" ;;
     am2-s19a)              stem="DCENTOS_XIL3_S19a" ;;
+    am2-s19apro)           stem="DCENTOS_XIL3_S19aPro" ;;
     am2-s19plus)           stem="DCENTOS_XIL3_S19Plus" ;;
     am2-s19pro)            stem="DCENTOS_XIL3_S19Pro" ;;   # BM1398. GEN=3 (S19-era); operator to confirm 2 vs 3.
     am2-s19j)              stem="DCENTOS_XIL3_S19j" ;;
+    am2-s19j-classic)      stem="DCENTOS_XIL3_S19jClassic" ;;
+    am2-s19j-native-sd)    stem="DCENTOS_XIL3_S19jPro_SD" ;;
     am2-s19jpro|am2-s19jpro-zynq|am2-s19jpro-sd) stem="DCENTOS_XIL3_S19jPro" ;;
     am2-t19)               stem="DCENTOS_XIL3_T19" ;;
+    am2-s19-hydro)         stem="DCENTOS_XIL3_S19Hydro" ;;
+    am2-t19-hydro)         stem="DCENTOS_XIL3_T19Hydro" ;;
+    am2-s19pro-hydro)      stem="DCENTOS_XIL3_S19ProHydro" ;;
+    am2-s19pro-plus-hydro) stem="DCENTOS_XIL3_S19ProPlusHydro" ;;
+    am2-s19xp-hydro)       stem="DCENTOS_XIL3_S19XPHydro" ;;
+    am2-s19exp-hydro)      stem="DCENTOS_XIL3_S19eXPHydro" ;;
+    am2-t19pro-hydro)      stem="DCENTOS_XIL3_T19ProHydro" ;;
+    am2-s21-hydro)         stem="DCENTOS_XIL3_S21Hydro" ;;
+    am2-s21xp-hydro)       stem="DCENTOS_XIL3_S21XPHydro" ;;
+    am2-s21xp-hydro-hv)    stem="DCENTOS_XIL3_S21XPHydroHV" ;;
+    am2-s21plus-hydro)     stem="DCENTOS_XIL3_S21PlusHydro" ;;
+    am2-s21plus-hydro-hv)  stem="DCENTOS_XIL3_S21PlusHydroHV" ;;
+    am2-s21e-hydro)        stem="DCENTOS_XIL3_S21eHydro" ;;
+    am2-s21e-xp-hydro)     stem="DCENTOS_XIL3_S21eXPHydro" ;;
     am3-bb|am3-bb-s19jpro|am3-bb-s19jpro-vnish|am3-bb-s19jpro-payload) stem="DCENTOS_BB3_S19jPro" ;;
     am3-s21)               stem="DCENTOS_AML3_S21" ;;
     am3-s19k|am3-s19kpro|am3-aml-s19kpro)  stem="DCENTOS_AML3_S19kPro" ;;
+    am3-s19kpro-nopic)     stem="DCENTOS_AML3_S19kProNoPic" ;;
     am3-s19xp)             stem="DCENTOS_AML3_S19XP" ;;
     am3-s19jxp)            stem="DCENTOS_AML3_S19jXP" ;;
     am3-s19jproa)          stem="DCENTOS_AML3_S19jProA" ;;
@@ -94,6 +114,12 @@ case "$target" in
     am3-t21)               stem="DCENTOS_AML3_T21" ;;
     am3-s21pro)            stem="DCENTOS_AML3_S21Pro" ;;
     am3-s21xp)             stem="DCENTOS_AML3_S21XP" ;;
+    cv1835-s19jpro)        stem="DCENTOS_CV1835_S19jPro" ;;
+    cv1835-s19kpro)        stem="DCENTOS_CV1835_S19kPro" ;;
+    cv1835-s19xp)          stem="DCENTOS_CV1835_S19XP" ;;
+    cv1835-s19jxp)         stem="DCENTOS_CV1835_S19jXP" ;;
+    cv1835-t21)            stem="DCENTOS_CV1835_T21" ;;
+    cv1835-s21plus-hydro)  stem="DCENTOS_CV1835_S21PlusHydro" ;;
     bitaxe-max|esp-bitaxe-max)             stem="DCENTOS_ESP2_BitaxeMax" ;;
     bitaxe-ultra|esp-bitaxe-ultra)         stem="DCENTOS_ESP3_BitaxeUltra" ;;
     bitaxe-supra|esp-bitaxe-supra)         stem="DCENTOS_ESP3_BitaxeSupra" ;;

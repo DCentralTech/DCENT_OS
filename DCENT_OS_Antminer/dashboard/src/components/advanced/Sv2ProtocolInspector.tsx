@@ -160,7 +160,7 @@ export function Sv2ProtocolInspector() {
               SV2 PROTOCOL INSPECTOR
             </div>
             <div className="advanced-page-copy">
-              Inspect Stratum V2 session state, transport metadata, and recent wire messages once an SV2 pool is configured.
+              Inspect Stratum V2 session state, transport metadata, and recent wire messages during an active SV2 session.
             </div>
           </div>
         </div>
@@ -169,8 +169,7 @@ export function Sv2ProtocolInspector() {
             SV2 NOT ACTIVE
           </div>
           <div className="sv2-inactive-body">
-            Stratum V2 is not currently in use. Configure a SV2 pool in your pool settings to enable
-            the protocol inspector.
+            The inspector shows wire messages during an active experimental SV2 session.
           </div>
           <div className="sv2-inactive-action">
             <button

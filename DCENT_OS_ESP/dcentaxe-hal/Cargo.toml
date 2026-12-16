@@ -38,11 +38,18 @@ pins-lora = []
 eth-w5500 = []
 # Display hardware
 display-ssd1306 = []   # 128x32 I2C OLED (BitAxe)
-display-none = []      # Headless (NerdNOS, or web-dashboard-only)
+display-st7789 = []    # 170x320 i80 parallel ST7789V LCD (Lilygo T-Display S3 Nerd boards)
+display-none = []      # Headless (NerdNOS, Hammer, or web-dashboard-only)
 # Power IC
 power-tps546 = []      # TPS546 PMBus DC-DC
 power-ds4432u = []     # DS4432U I2C DAC (BitAxe Max)
 power-fixed = []       # Fixed voltage regulator, no I2C control (NerdNOS)
+# WP-26b: default-off lab feature for schematic-backed DS4432U encoder & VCORE ADC readback.
+# Refused by public package-firmware.{sh,ps1} via DCENTAXE-RAIL-V1 stamp.
+upstream-math = []
+ds4432u-upstream-math = ["upstream-math"]
+# B7 host-recording harness feature (host tests only, never in firmware bundles).
+host-recording = []
 # TPS53647/TPS53667 multi-phase PMBus VRM — the Nerd family's multi-ASIC boards
 # (NerdQAxe+, NerdQAxe++ pre-rev7, NerdOCTAXE+, NerdOCTAXE-γ) carry one of these
 # instead of a TPS546. The two parts share a register map but differ in device

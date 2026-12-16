@@ -1,0 +1,38 @@
+{
+  "license": "GPL-3.0-only",
+  "source": "bm1396_mining_probe_vectors.json#cases[0], public Bitcoin block 400001. Body, job id 24, synthetic chain inventory and nonce return are modeled.",
+  "height": 400001,
+  "header": "040000006f3f6e272452ff8f324bedc2dd1cedf1e62f73e46c46ec04000000000000000045a538470243362a5ff6ce322196179b9644cc8668ffcad329eed5637ea49430bb32cf569fb906187d9e951c",
+  "hash": "000000000000000005421b1b2ee6d06d037557d7f5ec96852542413cfed40c22",
+  "body": "21561801000000009fb90618bb32cf567ea4943029eed56368ffcad39644cc862196179b5ff6ce320243362a45a5384700000000000000006c46ec04e62f73e4dd1cedf1324bedc22452ff8f6f3f6e2704000000",
+  "members": [
+    {
+      "target": "amlogic-s21plus",
+      "date": "20250422",
+      "member": "d2a511bacb9ae8817706bd4ce9a2298b084f9d82b29495288e28b03cfa95a548",
+      "selector": "A3HB70701",
+      "chips": 55
+    },
+    {
+      "target": "amlogic-s21plusplus",
+      "date": "20260630",
+      "member": "c0ab12a69d15de5cc4f1743d6aca946806f0a209e88ca660954e0440d02abfeb",
+      "selector": "A3HB70705",
+      "chips": 55
+    },
+    {
+      "target": "amlogic-s21proplus",
+      "date": "20261109",
+      "member": "fd73468963458ee99d5bcdef62a6783f3533e33dbf05acaf6efb5f9d0bc9645d",
+      "selector": "A3HB70606",
+      "chips": 65
+    },
+    {
+      "target": "amlogic-s21proplus",
+      "date": "20260814",
+      "member": "e60fbd13e9c40e2a649a2667ef1ac3aaf98c2e96d8a4213671590fafe3a474ed",
+      "selector": "A3HB70606",
+      "chips": 65
+    }
+  ]
+}

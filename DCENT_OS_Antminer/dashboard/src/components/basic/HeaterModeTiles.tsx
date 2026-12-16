@@ -129,7 +129,7 @@ export function HeaterModeTiles() {
       maxFanPwm: nextFanPwm,
       maxFrequencyMhz: nextFrequencyMhz,
     });
-    await api.setNightMode(body);
+    const result = await api.setNightMode(body);
     setNightMode({
       enabled: nextEnabled,
       start_hour: nightMode?.start_hour ?? 22,
@@ -137,8 +137,9 @@ export function HeaterModeTiles() {
       max_fan_pwm: body.max_fan_pwm ?? NIGHT_FAN_PWM_SAFETY_CAP,
       max_frequency_mhz: body.max_frequency_mhz,
       power_reduction_pct: nightMode?.power_reduction_pct ?? 50,
-      active: nightMode?.active ?? false,
+      active: false,
     });
+    if (result.savedOnly && result.message) addToast(result.message, 'info');
   };
 
   const toggleQuiet = async () => {

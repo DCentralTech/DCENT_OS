@@ -18,6 +18,10 @@ pub enum HardwareRecipeProfile {
     BoardDefault,
     /// Separate .25 Loki wiring; never inferred from the general am2-s19j row.
     Xil25Loki,
+    /// Explicit retail APW12 am2-s19j active-LOW wiring (0=ON, 1=OFF) matching
+    /// the AM2 Zynq-7007S carrier convention; not bench-DMM-measured yet
+    /// (`gpio907_dmm_verified() == false`).
+    Am2S19jRetailApw12,
 }
 
 impl HardwareRecipeProfile {
@@ -25,6 +29,7 @@ impl HardwareRecipeProfile {
         match self {
             Self::BoardDefault => "board-default",
             Self::Xil25Loki => "am2-s19j-xil-loki",
+            Self::Am2S19jRetailApw12 => "am2-s19j-retail-apw12",
         }
     }
 }
@@ -36,6 +41,7 @@ impl std::str::FromStr for HardwareRecipeProfile {
         match value {
             "board-default" => Ok(Self::BoardDefault),
             "am2-s19j-xil-loki" => Ok(Self::Xil25Loki),
+            "am2-s19j-retail-apw12" => Ok(Self::Am2S19jRetailApw12),
             _ => Err("unknown hardware recipe profile"),
         }
     }
@@ -72,8 +78,8 @@ pub fn resolve_power_control_polarity(
     }
 }
 
-/// Positive parameters from the shipped am2-s19jpro S82 and XIL defaults.
-/// Every lab override retains its own original parser at the call site.
+/// Flags recorded in the shipped am2-s19jpro S82 and XIL defaults.
+/// Use [`am2_default`] for the effective setting. Bm1362UartRelay is capture-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Am2HardwareFlag {
     SafeI2cSlave,
@@ -133,7 +139,7 @@ impl RuntimeHardwareRecipe {
         if registered != board {
             return Err("hardware recipe descriptor contradicts the registered composition".into());
         }
-        let am2_bm1362 = board.board_target == "am2-s19j"
+        let am2_bm1362 = matches!(board.board_target, "am2-s19j" | "am2-s19j-classic")
             && board.family == BoardFamily::Zynq
             && board.chain_transport == ChainTransportKind::ZynqHybrid
             && board.work_engine == WorkEngineKind::SerialWork
@@ -145,7 +151,7 @@ impl RuntimeHardwareRecipe {
         );
         let am2_bm1398 = matches!(
             board.board_target,
-            "am2-s19pro" | "am2-s19" | "am2-t19" | "am2-s19a" | "am2-s19plus"
+            "am2-s19pro" | "am2-s19" | "am2-t19" | "am2-s19a" | "am2-s19plus" | "am2-s19apro"
         ) && board.family == BoardFamily::Zynq
             && board.chain_transport == ChainTransportKind::FpgaUio
             && board.work_engine == WorkEngineKind::FpgaWorkFifo
@@ -166,8 +172,17 @@ impl RuntimeHardwareRecipe {
                 return Err("AM2 hardware recipe contradicts the selected native route".into());
             }
         }
-        if profile == HardwareRecipeProfile::Xil25Loki && !am2_bm1362 {
-            return Err("XIL .25 Loki recipe belongs only to exact am2-s19j/BM1362".into());
+        if matches!(profile, HardwareRecipeProfile::Xil25Loki)
+            && !(am2_bm1362 && board.board_target == "am2-s19j")
+        {
+            return Err(
+                "am2-s19j hardware recipe profile belongs only to exact am2-s19j/BM1362".into(),
+            );
+        }
+        if matches!(profile, HardwareRecipeProfile::Am2S19jRetailApw12) && !am2_bm1362 {
+            return Err(
+                "am2-s19j retail hardware recipe profile belongs only to exact am2-s19j/am2-s19j-classic BM1362".into(),
+            );
         }
         // S17 native set_psu_gpio_at follows stock power_api.c: 0=ON, 1=OFF.
         // The old S82 active-high declaration conflicts with that retained
@@ -189,7 +204,12 @@ impl RuntimeHardwareRecipe {
         // The held Bitmain DTBs identify xlnx,zynq-gpio-1.0 at e000a000. The native
         // owner separately requires that observed controller to own 906..1023
         // and checks raw active_low=0 before touching the retained pin.
-        let gpio907_polarity = if s17 || am2_bm1398 || profile == HardwareRecipeProfile::Xil25Loki {
+        let gpio907_polarity = if s17
+            || am2_bm1398
+            || matches!(
+                profile,
+                HardwareRecipeProfile::Xil25Loki | HardwareRecipeProfile::Am2S19jRetailApw12
+            ) {
             Some(PowerControlPolarity::ActiveLow)
         } else {
             None
@@ -212,6 +232,15 @@ impl RuntimeHardwareRecipe {
         self.gpio907_polarity
     }
 
+    /// Honest provenance flag: true ONLY where gpio907 polarity has been
+    /// directly measured on physical bench hardware with a DMM (`a lab unit` Loki
+    /// unit). Retail APW12, S17, and BM1398 active-LOW entries are software-
+    /// observed carrier conventions and stay `false` until bench DMM capture.
+    pub const fn gpio907_dmm_verified(self) -> bool {
+        matches!(self.profile, HardwareRecipeProfile::Xil25Loki)
+    }
+
+    /// Raw shipped launcher setting, including the BM1362 lab capture request.
     pub const fn am2_flag(self, flag: Am2HardwareFlag) -> bool {
         // The shipped positive transport defaults all belong to this one exact
         // BM1362 composition. S17's MiscCtrl/FPGA path must not inherit them.
@@ -246,12 +275,19 @@ pub fn installed() -> Option<&'static RuntimeHardwareRecipe> {
 }
 
 pub fn am2_default(flag: Am2HardwareFlag) -> bool {
-    installed().is_some_and(|recipe| recipe.am2_flag(flag))
+    // PF-03b: only an explicit lab capture may write BM1362 registers 0x2C/0x34.
+    !matches!(flag, Am2HardwareFlag::Bm1362UartRelay)
+        && installed().is_some_and(|recipe| recipe.am2_flag(flag))
 }
 
 /// The admitted startup session's captured polarity. Unknown stays unknown.
 pub fn gpio907_polarity() -> Option<PowerControlPolarity> {
     installed().and_then(|recipe| recipe.gpio907_polarity())
+}
+
+/// Whether the installed recipe's gpio907 polarity has physical DMM bench proof.
+pub fn gpio907_dmm_verified() -> bool {
+    installed().is_some_and(|recipe| recipe.gpio907_dmm_verified())
 }
 
 #[cfg(test)]
@@ -311,5 +347,47 @@ mod bm1398_recipe_tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn retail_apw12_s19j_recipe_provides_active_low_with_honest_dmm_provenance() {
+        let s19j = BoardDesc::lookup("am2-s19j").unwrap();
+        let retail = RuntimeHardwareRecipe::resolve(
+            s19j,
+            "Zynq am2",
+            "s19j-hybrid",
+            HardwareRecipeProfile::Am2S19jRetailApw12,
+        )
+        .unwrap();
+        assert_eq!(retail.gpio907_polarity(), Some(PowerControlPolarity::ActiveLow));
+        assert!(
+            !retail.gpio907_dmm_verified(),
+            "retail APW12 polarity must stay honestly marked unverified until bench DMM capture"
+        );
+        let loki = RuntimeHardwareRecipe::resolve(
+            s19j,
+            "Zynq am2",
+            "s19j-hybrid",
+            HardwareRecipeProfile::Xil25Loki,
+        )
+        .unwrap();
+        assert!(loki.gpio907_dmm_verified());
+        let generic = RuntimeHardwareRecipe::resolve(
+            s19j,
+            "Zynq am2",
+            "s19j-hybrid",
+            HardwareRecipeProfile::BoardDefault,
+        )
+        .unwrap();
+        assert_eq!(generic.gpio907_polarity(), None);
+        assert!(!generic.gpio907_dmm_verified());
+        let s17 = BoardDesc::lookup("am2-s17p").unwrap();
+        assert!(RuntimeHardwareRecipe::resolve(
+            s17,
+            "Zynq am2",
+            "s17-hybrid",
+            HardwareRecipeProfile::Am2S19jRetailApw12,
+        )
+        .is_err());
     }
 }

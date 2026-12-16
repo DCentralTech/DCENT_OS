@@ -230,7 +230,7 @@ fn wait(
     check(stop, deadline)?;
     delays
         .last_mut()
-        .expect("reserved actual delay")
+        .ok_or("missing reserved actual delay")?
         .completed_at = Some(Instant::now());
     Ok(())
 }
@@ -257,7 +257,7 @@ fn baseline(
     let result = output
         .baseline
         .as_mut()
-        .expect("reserved baseline observation");
+        .ok_or("missing reserved baseline observation")?;
     let started = Instant::now();
     let end = started + Duration::from_millis(100);
     result.window_started_at = Some(started);

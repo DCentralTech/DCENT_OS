@@ -28,28 +28,18 @@ const DEFAULT_HA_ENTITIES: HaEntity[] = [
   { entityId: 'homeassistant/binary_sensor/dcentrald_<miner>/pool/config', name: 'Pool Connected', type: 'binary_sensor', unit: '', icon: 'mdi:lan-connect' },
 ];
 
-// Writable command entities. The firmware only advertises these when the
-// optional discovery+commands subscribe path is active (a validated-setter
-// sink is wired) \u2014 so they are listed separately and clearly marked
-// conditional, to keep the preview honest. See `commands_enabled` in
-// build_ha_discovery_entities (mqtt.rs).
-const COMMAND_HA_ENTITIES: HaEntity[] = [
-  { entityId: 'homeassistant/number/dcentrald_<miner>/fan_pwm_set/config', name: 'Fan PWM', type: 'sensor', unit: '%', icon: 'mdi:fan' },
-  { entityId: 'homeassistant/number/dcentrald_<miner>/target_watts_set/config', name: 'Target Power', type: 'sensor', unit: 'W', icon: 'mdi:flash' },
-  { entityId: 'homeassistant/climate/dcentrald_<miner>/heater/config', name: 'Space Heater', type: 'sensor', unit: '\u00B0C', icon: 'mdi:radiator' },
-];
-
 const DEFAULT_CONFIG: MqttConfigType = {
   enabled: false,
   broker: 'mqtt://localhost:1883',
-  topicPrefix: 'dcentrald',
+  topicPrefix: '',
   discovery: true,
   username: '',
   password: '',
   publishIntervalS: 5,
-  restartRequired: true,
+  restartRequired: false,
+  tlsSupported: false,
   runtimeMessage:
-    'MQTT settings are saved to dcentrald.toml immediately. The running daemon picks up broker changes after restart.',
+    'MQTT settings are saved in dcentrald.toml. Some daemon modes require a restart to apply them.',
 };
 
 type BrokerParts = {
@@ -59,17 +49,15 @@ type BrokerParts = {
 };
 
 function parseBroker(broker: string): BrokerParts {
-  try {
-    const parsed = new URL(broker.includes('://') ? broker : `mqtt://${broker}`);
-    const tls = parsed.protocol === 'mqtts:';
-    return {
-      host: parsed.hostname,
-      port: Number(parsed.port || (tls ? 8883 : 1883)),
-      tls,
-    };
-  } catch {
-    return { host: '', port: 1883, tls: false };
-  }
+  const scheme = /^(\w+):\/\//.exec(broker);
+  const tls = !!scheme && ['mqtts', 'ssl', 'tls'].includes(scheme[1].toLowerCase());
+  const authority = broker.slice(scheme?.[0].length ?? 0);
+  const match = /^(?:\[([^\]]*)\]|([^:]*))(?::(\d*))?$/.exec(authority);
+  return {
+    host: match?.[1] ?? match?.[2] ?? authority,
+    port: Number(match?.[3] || (tls ? 8883 : 1883)),
+    tls,
+  };
 }
 
 // Resolve the publisher's last-publish age in seconds from whatever the daemon
@@ -171,9 +159,10 @@ export function MqttConfig() {
   const setBroker = (partial: Partial<BrokerParts>) => {
     const next = { ...brokerParts, ...partial };
     const protocol = next.tls ? 'mqtts' : 'mqtt';
-    const defaultPort = next.tls ? 8883 : 1883;
-    const broker = next.host.trim()
-      ? `${protocol}://${next.host.trim()}:${next.port || defaultPort}`
+    const host = next.host.trim();
+    const authority = host.includes(':') ? `[${host.replace(/^\[|\]$/g, '')}]` : host;
+    const broker = host
+      ? `${protocol}://${authority}:${next.port}`
       : '';
     update({ broker });
   };
@@ -185,8 +174,8 @@ export function MqttConfig() {
       const result = await api.testMqttConfig(config);
       setTestResult(result);
       addToast(result.message, result.ok ? 'success' : 'warning');
-    } catch {
-      addToast('Failed to test MQTT connection', 'error');
+    } catch (error) {
+      addToast(error instanceof Error ? error.message : 'Failed to test MQTT connection', 'error');
     } finally {
       setTesting(false);
     }
@@ -205,8 +194,8 @@ export function MqttConfig() {
         // refresh the health snapshot so the card reflects the new state.
         void refreshStatus();
       }
-    } catch {
-      addToast('Failed to save MQTT configuration', 'error');
+    } catch (error) {
+      addToast(error instanceof Error ? error.message : 'Failed to save MQTT configuration', 'error');
     } finally {
       setSaving(false);
     }
@@ -229,22 +218,29 @@ export function MqttConfig() {
       : 'var(--feat-red)';
 
   // Live publisher-health derived values (honest: never invents a connection).
-  const publisherEnabled = status?.enabled ?? false;
-  const publisherConnected = status?.connected ?? false;
+  const publisherEnabled = status?.phase !== 'disabled' && (status?.enabled || status?.connected === true);
+  const publisherConnected = status?.connected === true;
   const publisherStatusText = !publisherEnabled
     ? 'Publisher disabled'
     : publisherConnected
       ? t('common.connected')
-      : 'Not connected';
+      : status?.phase === 'retrying'
+        ? 'Retrying'
+        : status?.phase === 'connecting'
+          ? 'Connecting'
+          : status?.connected === false
+            ? 'Not connected'
+            : 'Connection unknown';
   const publisherDotColor = !publisherEnabled
     ? 'var(--feat-red)'
     : publisherConnected
       ? 'var(--feat-green)'
       : 'var(--feat-orange)';
-  const lastPublishText = formatPublishAge(resolveLastPublishAgeS(status));
-  const entityCountText =
-    status && typeof status.entity_count === 'number' ? String(status.entity_count) : '—';
-  const publisherBrokerText = status?.broker && status.broker.trim() ? status.broker : '—';
+  const lastAck = status?.last_broker_ack_ms;
+  const lastAckText = formatPublishAge(typeof lastAck === 'number' ? (Date.now() - lastAck) / 1000 : null);
+  const legacyPublishAge = resolveLastPublishAgeS(status);
+  const publisherBrokerText = status?.active_broker || status?.broker || '—';
+  const topicPrefix = status?.active_topic_prefix || config.topicPrefix || 'dcentrald/<device-mac>';
 
   const mqttEnabledLabelId = 'mqtt-enabled-label';
   const mqttHostId = 'mqtt-host';
@@ -342,13 +338,15 @@ export function MqttConfig() {
             </div>
             <div className="feat-form-grid" style={{ marginTop: 12 }}>
               <div className="feat-input-group">
-                <span className="feat-label">Last publish</span>
-                <span style={{ fontSize: '0.85rem' }}>{lastPublishText}</span>
+                <span className="feat-label">{legacyPublishAge == null ? 'Last broker acknowledgement' : 'Last publish'}</span>
+                <span style={{ fontSize: '0.85rem' }}>{legacyPublishAge == null ? lastAckText : formatPublishAge(legacyPublishAge)}</span>
               </div>
-              <div className="feat-input-group">
-                <span className="feat-label">Entities published</span>
-                <span style={{ fontSize: '0.85rem' }}>{entityCountText}</span>
-              </div>
+              {typeof status.entity_count === 'number' && (
+                <div className="feat-input-group">
+                  <span className="feat-label">Entities published</span>
+                  <span style={{ fontSize: '0.85rem' }}>{status.entity_count}</span>
+                </div>
+              )}
               <div className="feat-input-group feat-span-2">
                 <span className="feat-label">Broker</span>
                 <span className="mono" style={{ fontSize: '0.8rem' }}>{publisherBrokerText}</span>
@@ -356,7 +354,7 @@ export function MqttConfig() {
             </div>
             {status.commands_enabled != null && (
               <div style={{ marginTop: 10, fontSize: '0.72rem', color: 'var(--text-dim)' }}>
-                Writable command entities: {status.commands_enabled ? 'advertised' : 'not advertised (read-only)'}.
+                Home Assistant access {status.commands_enabled ? 'includes writable controls' : 'is read-only'}.
               </div>
             )}
             {status.error && (
@@ -431,7 +429,7 @@ export function MqttConfig() {
                   type="text"
                   value={config.topicPrefix}
                   onChange={e => update({ topicPrefix: e.target.value })}
-                  placeholder="dcentrald"
+                  placeholder="Automatic per-device prefix"
                   className="feat-input"
                 />
               </div>
@@ -452,12 +450,15 @@ export function MqttConfig() {
 
             <div className="feat-row" style={{ marginTop: 16 }}>
               <label className="feat-toggle-row" style={{ flex: 1 }}>
-                <span className="feat-toggle-label" id={mqttTlsLabelId}>{t('mqtt.tls')}</span>
+                <span className="feat-toggle-label" id={mqttTlsLabelId}>
+                  {config.tlsSupported ? t('mqtt.tls') : 'TLS unavailable on this build'}
+                </span>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={brokerParts.tls}
                   aria-labelledby={mqttTlsLabelId}
+                  disabled={!config.tlsSupported && !brokerParts.tls}
                   className={`feat-toggle ${brokerParts.tls ? 'active' : ''}`}
                   onClick={() => setBroker({ tls: !brokerParts.tls, port: brokerParts.tls ? 1883 : 8883 })}
                 >
@@ -505,24 +506,10 @@ export function MqttConfig() {
                   ))}
                 </div>
 
-                <h4 className="feat-card-subtitle" style={{ marginTop: 16 }}>Writable controls (conditional)</h4>
-                <div style={{ marginBottom: 8, fontSize: '0.72rem', color: 'var(--text-dim)', lineHeight: 1.5 }}>
-                  These command entities are only advertised when the optional discovery+commands path is enabled on
-                  the daemon. Until then they do not appear in Home Assistant. Fan PWM stays clamped to the home safety cap.
-                </div>
-                <div className="feat-entity-list">
-                  {COMMAND_HA_ENTITIES.map(entity => (
-                    <div key={entity.entityId} className="feat-entity-row">
-                      <span className="feat-entity-type">command</span>
-                      <span className="feat-entity-name">{entity.name}</span>
-                      <span className="feat-entity-id mono">{entity.entityId}</span>
-                      {entity.unit && <span className="feat-entity-unit">{entity.unit}</span>}
-                    </div>
-                  ))}
-                </div>
-
                 <div style={{ marginTop: 12, fontSize: '0.72rem', color: 'var(--text-dim)', lineHeight: 1.5 }}>
-                  Runtime publishes miner state to <span className="mono">{config.topicPrefix || 'dcentrald'}/state</span> and availability to <span className="mono">{config.topicPrefix || 'dcentrald'}/availability</span>.
+                  Home Assistant discovery publishes read-only telemetry. The Drop-1 fan PWM, target watts and heater controls are no longer published. Update automations that used those controls.
+                  {' '}
+                  Runtime publishes miner state to <span className="mono">{topicPrefix}/state</span> and availability to <span className="mono">{topicPrefix}/availability</span>.
                   Power, BTU/h, and Efficiency sensors stay unavailable until live wall-power telemetry is present.
                 </div>
               </>

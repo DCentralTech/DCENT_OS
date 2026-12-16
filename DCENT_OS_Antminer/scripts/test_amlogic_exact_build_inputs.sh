@@ -62,7 +62,7 @@ fw_info_hashes = set()
 for target, model in expected_models.items():
     inputs = source_closure.TARGET_BUILD_INPUTS[target]
     prefix = (
-        f"knowledge-base/extractions/vnish-farm/{model}/"
+        f"vendor-inputs/extractions/vnish-farm/{model}/"
         "vnishfarm-1.2.6-rc5-aml-nand-install/"
     )
     assert inputs == (
@@ -82,7 +82,7 @@ for target, model in expected_models.items():
     )
     assert source_closure.PREBUILT_RUST_VARIANT_BY_TARGET[target] == "amlogic"
 
-    kernel, dtb, fw_info = (assets / pathlib.PurePosixPath(name).relative_to("knowledge-base") for name in inputs)
+    kernel, dtb, fw_info = (assets / pathlib.PurePosixPath(name).relative_to("vendor-inputs") for name in inputs)
     identity = json.loads(fw_info.read_text(encoding="utf-8"))
     assert identity["model"] == model
     assert identity["platform"] == "aml"
@@ -97,11 +97,11 @@ for target, model in expected_models.items():
     assert summary["model"] == model
     assert summary["container_type"] == "tar.gz"
     assert summary["source"] == (
-        "knowledge-base/firmware-archive/vnish-farm-2026-05-01/antminer/"
+        "vendor-inputs/firmware-archive/vnish-farm-2026-05-01/antminer/"
         f"v1.2.6-rc5/{model}/vnishfarm-{model}-aml-nand-v1.2.6-rc5-install.tar.gz"
     )
     assert summary["source_sha256"] == expected_archive_sha256[model]
-    source_archive = assets / pathlib.PurePosixPath(summary["source"]).relative_to("knowledge-base")
+    source_archive = assets / pathlib.PurePosixPath(summary["source"]).relative_to("vendor-inputs")
     assert source_archive.is_file()
     assert hashlib.sha256(source_archive.read_bytes()).hexdigest() == expected_archive_sha256[model]
 
@@ -117,7 +117,7 @@ assert len(fw_info_hashes) == len(expected_models)
 # extraction has no _summary.json; retain its three independently pinned
 # inputs and exact fw-info identity rather than inventing summary provenance.
 nopic = "am3-s19kpro-nopic"
-prefix = "knowledge-base/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install/"
+prefix = "vendor-inputs/extractions/re-armada/vnish-1.2.7-s19kpro-aml-nand-v1.2.7-install/"
 inputs = tuple(prefix + name for name in ("vmlinux.bin", "devicetree.dtb", "rootfs/etc/fw-info"))
 assert source_closure.TARGET_BUILD_INPUTS[nopic] == inputs
 assert nopic not in source_closure.BLOCKED_BUILD_INPUT_TARGETS
@@ -128,8 +128,8 @@ expected = ("d5013ac9f545df3b0792ea2cd8902b51e323bbb6f73ff0fea17bbee9f6157fe6",
             "e9a976cef48abced73e240afbd70d7c15310f7fe65c1d83b9910d1545b0bec0a")
 for name, digest in zip(inputs, expected):
     assert manifest[name] == digest
-    assert hashlib.sha256((assets / pathlib.PurePosixPath(name).relative_to("knowledge-base")).read_bytes()).hexdigest() == digest
-identity = json.loads((assets / pathlib.PurePosixPath(inputs[-1]).relative_to("knowledge-base")).read_text(encoding="utf-8"))
+    assert hashlib.sha256((assets / pathlib.PurePosixPath(name).relative_to("vendor-inputs")).read_bytes()).hexdigest() == digest
+identity = json.loads((assets / pathlib.PurePosixPath(inputs[-1]).relative_to("vendor-inputs")).read_text(encoding="utf-8"))
 assert (identity["model"], identity["platform"], identity["install_type"], identity["fw_version"], identity["build_name"]) == (
     "s19kpro", "aml", "nand", "1.2.7", "vnishfirmwarecom")
 assert source_closure.BUILD_TARGET_POLICIES[nopic]["configs"][-1].endswith("dcentos_am3_s19kpro_nopic_defconfig")
@@ -214,6 +214,35 @@ if (
     echo "ERROR: exact Amlogic gate accepted a missing DTB" >&2
     exit 1
 fi
+
+# Public donor selection is restricted to the exact S19j Pro target. Supplying
+# a same-size but edited identity must fail the real digest check before the
+# semantic checks can run.
+s19jpro_fixture="$HELD_ASSETS/extractions/vnish-farm/s19jpro/vnishfarm-1.2.6-rc5-aml-nand-install"
+(
+    public_probe=$(mktemp)
+    trap 'rm -f "$public_probe"' EXIT HUP INT TERM
+    head -c 299 /dev/zero >"$public_probe"
+    DCENT_AM3_AML_KERNEL="$s19jpro_fixture/vmlinux.bin"
+    DCENT_AM3_AML_DTB="$s19jpro_fixture/devicetree.dtb"
+    DCENT_AM3_AML_FW_INFO="$public_probe"
+    if result=$(dcent_require_exact_amlogic_build_inputs am3-s19jpro-aml 2>&1); then
+        echo "ERROR: exact Amlogic gate accepted edited 299-byte public fw-info" >&2
+        exit 1
+    fi
+    case "$result" in
+        *"Amlogic fw-info identity input SHA256 mismatch: expected 2fe5f1330c4da9f7"*) ;;
+        *) echo "ERROR: public donor digest gate did not select its exact pin" >&2; exit 1 ;;
+    esac
+    if result=$(dcent_require_exact_amlogic_build_inputs am3-s19jproa 2>&1); then
+        echo "ERROR: S19j Pro A gate accepted S19j Pro fw-info size" >&2
+        exit 1
+    fi
+    case "$result" in
+        *"Amlogic fw-info identity input size mismatch: expected 282, got 299"*) ;;
+        *) echo "ERROR: public donor was not isolated to the exact S19j Pro target" >&2; exit 1 ;;
+    esac
+)
 
 # Exercise the same private snapshot lifecycle used by build_in_docker.sh for
 # one representative exact target. The policy/data checks above cover all

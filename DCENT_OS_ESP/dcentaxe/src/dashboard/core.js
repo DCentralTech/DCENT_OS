@@ -84,20 +84,20 @@
 
   function render(props) {
     var d = (props && props.info) || window._lastInfo || {};
-    /* Hero is captioned "10m Average" — bind the firmware's 600-sample
-       hashRate_10m window, falling back to 1m / instantaneous so a chip that
-       hasn't filled the 10m buffer yet still shows a number. */
-    var hrGH = d.hashRate_10m || d.hashRate_1m || d.hashRate || 0;
+    /* A zero rolling average is a real sample. Only older responses with a
+       missing 10-minute field fall back to shorter windows. */
+    var liveHr = d.hashRate_1m != null ? d.hashRate_1m : (d.hashRate || 0);
+    var hrGH = d.hashRate_10m != null ? d.hashRate_10m : liveHr;
     var hr = fmtHr(hrGH);
     var w = d.power || 0;
-    var jth = (hrGH > 0 && w > 0) ? (w / (hrGH / 1000)).toFixed(1) : '--';
+    var jth = (liveHr > 0 && w > 0) ? (w / (liveHr / 1000)).toFixed(1) : '--';
     var pt = (d.dcentaxe && d.dcentaxe.poolTruth) || {};
     var a = pt.sharesAccepted != null ? pt.sharesAccepted : (d.sharesAccepted || 0);
     var best = d.bestSessionDiff || d.bestDiff || 0;
     var telemetryReady = !!(d && Object.keys(d).length);
     /* miningEnabled is the operator permit; mining = enabled AND positive hashrate. */
-    var miningEnabled = telemetryReady ? (d.dcentaxe ? d.dcentaxe.miningEnabled !== false : hrGH > 0) : false;
-    var mining = miningEnabled && hrGH > 0;
+    var miningEnabled = telemetryReady && (d.dcentaxe ? d.dcentaxe.miningEnabled !== false : liveHr > 0);
+    var mining = miningEnabled && liveHr > 0;
     /* Status truth-ladder (COMP-PILL §1 / TERM-2): first paint MUST be telemetry_pending,
        never mining. PENDING (pre-telemetry) → MINING (enabled+hr>0) → READY (rung-2:
        permitted but hr==0) → STANDBY (rung-3: mining disabled). STANDBY is neutral, not a
@@ -120,7 +120,7 @@
        render so a screen reader announces the LIVE hashrate (the readout text is
        also visible). role="img" makes AT treat the SVG as a single labeled image
        and ignore its animated internals (was aria-hidden, i.e. invisible to AT). */
-    var coreAria = 'Mining core, live hashrate ' + hr.v + ' ' + hr.u
+    var coreAria = 'Mining core, average hashrate ' + hr.v + ' ' + hr.u
       + (mining ? ', mining' : miningEnabled ? ', ready' : telemetryReady ? ', standby' : ', telemetry pending')
       + (capPct ? ', core at ' + capPct + '% capacity' : '');
 

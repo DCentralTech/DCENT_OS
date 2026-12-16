@@ -116,7 +116,7 @@ EVIDENCE_PATHS = {
     / "docs"
     / "dev"
     / "2026-08-23-nano3-full-enablement"
-    / "agent-products"
+    / "build-products"
     / "image-wright-w1.md",
 }
 

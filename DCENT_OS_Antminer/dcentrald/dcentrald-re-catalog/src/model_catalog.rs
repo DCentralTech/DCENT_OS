@@ -25,9 +25,9 @@ pub struct ModelEvidence {
 
 const MASTER_MODELS: &str = "";
 const MASTER_PLL: &str = "";
-const S17_JIG: &str = "";
-const S19_JIG: &str = "";
-const S21_PRO_JIG: &str = "";
+const S17_JIG: &str = "vendor-inputs/repos/bitmain-antminer-binaries/S17/single-board-test";
+const S19_JIG: &str = "vendor-inputs/repos/amtc-s19pro-jig/single_board_test_bm1398";
+const S21_PRO_JIG: &str = "vendor-inputs/repos/bitmain-antminer-binaries/S21pro/single_board_test";
 
 macro_rules! model {
     ($slug:literal, $chip:literal, $chains:literal, $count:expr, $baud:literal,
@@ -51,16 +51,16 @@ macro_rules! model {
 /// S9 through S23 coverage rows used by the simulator and tier-honesty gate.
 /// Unknown geometry remains `None`; it is never filled from projections.
 pub static ANTMINER_MODELS: &[ModelEvidence] = &[
-    model!("s9", 0x1387, 3, Some(63), 115_200, 7, Some(650), Some(8_000), Some(9_000), Exact, &[MASTER_MODELS, MASTER_PLL, ""]),
+    model!("s9", 0x1387, 3, Some(63), 115_200, 7, Some(650), Some(8_000), Some(9_000), Exact, &[MASTER_MODELS, MASTER_PLL, "vendor-inputs/extractions/s9/logs/bosminer_init_sequence.log"]),
     // Evidence-only marketing variant. This records held identity/geometry; it
     // does not alias S9i into the callable am1-s9 runtime or install route.
-    model!("s9i", 0x1387, 3, Some(63), 115_200, 7, Some(500), None, None, Exact, &[MASTER_MODELS, ""]),
-    model!("s9j", 0x1387, 3, Some(63), 115_200, 7, None, None, None, Exact, &[MASTER_MODELS, ""]),
+    model!("s9i", 0x1387, 3, Some(63), 115_200, 7, Some(500), None, None, Exact, &[MASTER_MODELS, "vendor-inputs/extractions/_re_walk/antminer-stock/s9i/sd-recovery-stock"]),
+    model!("s9j", 0x1387, 3, Some(63), 115_200, 7, None, None, None, Exact, &[MASTER_MODELS, "vendor-inputs/extractions/_re_walk/antminer-stock/s9j/sd-card-recovery-stock"]),
     // The S9k's unstripped miner proves this ASIC/population tuple. This is
     // evidence coverage only: `BoardDesc::am1_s9k` deliberately keeps carrier,
     // voltage and install authority closed.
-    model!("s9k", 0x1393, 3, Some(60), 115_200, 9, None, None, None, Exact, &[MASTER_MODELS, ""]),
-    model!("s11", 0x1391, 3, None, 115_200, 7, None, None, None, Structural, &[MASTER_MODELS, ""]),
+    model!("s9k", 0x1393, 3, Some(60), 115_200, 9, None, None, None, Exact, &[MASTER_MODELS, "vendor-inputs/repos/bitmain-antminer-binaries/S9k/cgminer"]),
+    model!("s11", 0x1391, 3, None, 115_200, 7, None, None, None, Structural, &[MASTER_MODELS, "vendor-inputs/repos/bitmain-antminer-binaries/S11/bmminer"]),
     model!("s15", 0x1391, 3, None, 115_200, 7, None, None, None, Scaffold, &[MASTER_MODELS]),
     model!("t15", 0x1391, 3, None, 115_200, 7, None, None, None, Scaffold, &[MASTER_MODELS]),
     model!("s17", 0x1397, 3, Some(48), 115_740, 7, Some(650), None, None, Exact, &[MASTER_MODELS, MASTER_PLL, S17_JIG]),
@@ -73,12 +73,19 @@ pub static ANTMINER_MODELS: &[ModelEvidence] = &[
     // that document's correction banner. Chip COUNTS are unchanged.
     model!("s17plus", 0x1397, 3, Some(65), 115_740, 7, None, None, None, Structural, &[MASTER_MODELS, ""]),
     model!("t17plus", 0x1397, 3, Some(44), 115_740, 7, None, None, None, Structural, &[MASTER_MODELS, ""]),
-    model!("s17e", 0x1396, 3, None, 115_740, 7, None, None, None, Structural, &[MASTER_MODELS, "", ""]),
+    model!("s17e", 0x1396, 3, None, 115_740, 7, None, None, None, Structural, &[MASTER_MODELS, "vendor-inputs/repos/bitmain-antminer-binaries/S17e/cgminer", ""]),
     model!("t17e", 0x1396, 3, Some(78), 115_740, 7, None, None, None, Structural, &[MASTER_MODELS, ""]),
     model!("s19", 0x1398, 3, None, 115_740, 7, Some(650), None, None, Structural, &[MASTER_MODELS, MASTER_PLL, S19_JIG]),
     model!("s19pro", 0x1398, 3, Some(114), 115_740, 7, Some(675), Some(13_000), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, S19_JIG, ""]),
     model!("s19a", 0x1398, 3, Some(114), 115_740, 7, None, None, None, Exact, &[MASTER_MODELS]),
-    model!("s19apro", 0x1398, 3, Some(114), 115_740, 7, None, None, None, Exact, &[MASTER_MODELS]),
+    // chips_per_chain corrected 114 -> 100 (registry-proposals lane,
+    // 2026-10-15): Bitmain's own S19a-Pro stock topol (firmware-acquisition
+    // F1; archive sha256 pinned in
+    // MANIFEST.tsv row [s19apro]) declares BHB28501 = BM1398S with
+    // chain_asic_num 100 — the 114 was the MASTER_MODEL_CATALOG's S19 Pro
+    // copy-across. The s19a row above keeps its legacy 114 pending its own
+    // adjudication (the registry's S19A_PROFILE stock topol says 72/chain).
+    model!("s19apro", 0x1398, 3, Some(100), 115_740, 7, None, None, None, Exact, &[MASTER_MODELS]),
     // Gauntlet B5b (2026-09-02) — identity corrected from the refuted
     // "0x1398 Exact" row (which claimed S19 Pro geometry): Bitmain's own
     // s19i-20210427 stock topol states machine NBS2003 = BM1360
@@ -88,7 +95,7 @@ pub static ANTMINER_MODELS: &[ModelEvidence] = &[
     // below remain the inherited placeholders, not evidence — B-lane Ghidra
     // owns the stripped s19i bmminer). Adjudication: PHASE_A_EVIDENCE_REPORT.md
     // §2.3/§3.5; roster evidence note row 29 (BETA_ROSTER.md).
-    model!("s19i", 0x1360, 3, Some(80), 115_740, 7, None, None, None, Structural, &[MASTER_MODELS, ""]),
+    model!("s19i", 0x1360, 3, Some(80), 115_740, 7, None, None, None, Structural, &[MASTER_MODELS, "vendor-inputs/extractions/asicminingsupplies/s19i-20210427/components/minerfs.image.gz.tree/etc/topol.conf"]),
     // Gauntlet B5b (2026-09-02) — identity corrected from the refuted
     // "0x1398 Structural" row: Bitmain's own S19j-merge topology DB states
     // BHB42701 = BM1362 (asic_addr "0x1362"), 108 ASICs/chain (12x9 grid),
@@ -96,13 +103,13 @@ pub static ANTMINER_MODELS: &[ModelEvidence] = &[
     // transcription `dcentrald-silicon-profiles/src/s19_family_stock_topol.rs`
     // (topol sha256 61a6404b...). Same BM1362 probe-baud/response family as
     // the sibling s19jpro row. Adjudication: PHASE_A_EVIDENCE_REPORT.md §3.6.
-    model!("s19j", 0x1362, 3, Some(108), 115_200, 9, None, None, None, Exact, &[MASTER_MODELS, ""]),
-    model!("s19jpro", 0x1362, 3, Some(126), 115_200, 9, Some(545), None, None, Exact, &[MASTER_MODELS, MASTER_PLL, ""]),
+    model!("s19j", 0x1362, 3, Some(108), 115_200, 9, None, None, None, Exact, &[MASTER_MODELS, "vendor-inputs/extractions/asicminingsupplies/s19j-merge-20221226/02_Antminer_S19j_zynq7007/components/minerfs.image.gz.tree/etc/topol.conf"]),
+    model!("s19jpro", 0x1362, 3, Some(126), 115_200, 9, Some(545), None, None, Exact, &[MASTER_MODELS, MASTER_PLL, "vendor-inputs/extractions/bitmain-stock-s19jpro-20221226/unpacked/inner/BB_extracted/usr/bin/bmminer"]),
     model!("s19jplus", 0x1362, 3, Some(110), 115_200, 9, None, None, None, Exact, &[MASTER_MODELS]),
-    model!("s19xp", 0x1366, 3, Some(110), 115_200, 9, Some(675), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, ""]),
-    model!("s19jxp", 0x1366, 3, Some(110), 115_200, 9, Some(675), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, "DCENT_OS_Antminer/dcentrald/dcentrald-silicon-profiles/src/hashboard_catalog.rs:462", ""]),
-    model!("s19kpro", 0x1366, 3, Some(77), 115_200, 9, Some(670), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, ""]),
-    model!("s21", 0x1368, 3, Some(108), 115_200, 9, Some(525), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, ""]),
+    model!("s19xp", 0x1366, 3, Some(110), 115_200, 9, Some(675), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked"]),
+    model!("s19jxp", 0x1366, 3, Some(110), 115_200, 9, Some(675), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, "DCENT_OS_Antminer/dcentrald/dcentrald-silicon-profiles/src/hashboard_catalog.rs:462", "vendor-inputs/extractions/vnish-farm/s19j-xp/vnishfarm-1.2.6-rc5-aml-nand-install/rootfs/etc/fw-info"]),
+    model!("s19kpro", 0x1366, 3, Some(77), 115_200, 9, Some(670), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked"]),
+    model!("s21", 0x1368, 3, Some(108), 115_200, 9, Some(525), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, "vendor-inputs/research/live-captures"]),
     model!("s21pro", 0x1370, 3, Some(65), 115_200, 9, Some(525), Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, S21_PRO_JIG]),
     model!("s21xp", 0x1370, 3, Some(91), 115_200, 9, None, Some(13_400), Some(14_200), Exact, &[MASTER_MODELS, MASTER_PLL, S21_PRO_JIG, "DCENT_OS_Antminer/dcentrald/dcentrald-silicon-profiles/src/hashboard_catalog.rs"]),
     model!("s23", 0x1372, 4, None, 115_200, 9, None, None, None, Scaffold, &[""]),

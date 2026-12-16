@@ -19,7 +19,10 @@ UBI_SYSFS_ROOT=/sys/class/ubi
 UPDATE_LOCK_DIR=/run/dcentos-sysupgrade.lock
 PARENT_DEATH_HELPER=/usr/libexec/dcentos/dcentos-deploy-lock
 CLOSEOUT_VALIDATOR=/usr/local/bin/dcentrald
+NATIVE_IDLE_OWNER_FILE=$STATE_DIR/dcentrald-native-sd-idle-owner-v1
+NATIVE_IDLE_RECEIPT_FILE=$STATE_DIR/dcentrald-native-sd-idle-closeout-v1
 CENSUS_EXPECTED_EXIT=0
+START_SIGNAL_DIR=/var/run
 
 log() {
     printf 'dcentrald-session-latch: %s\n' "$*" >&2
@@ -210,6 +213,8 @@ admit_update_window() {
     UNRESOLVED_FILE=$STATE_DIR/dcentrald-hardware-session.unresolved
     CRASH_LATCH_FILE=$STATE_DIR/dcentrald-hardware-session.crash-latched
     LOCK_DIR=$STATE_DIR/.dcentrald-session-latch.lock
+    NATIVE_IDLE_OWNER_FILE=$STATE_DIR/dcentrald-native-sd-idle-owner-v1
+    NATIVE_IDLE_RECEIPT_FILE=$STATE_DIR/dcentrald-native-sd-idle-closeout-v1
 
     [ -n "$PERSISTENCE_PATH" ] && [ -n "$UPDATE_LOCK_DIR" ] && \
         [ -n "$CURRENT_MTD" ] || {
@@ -364,6 +369,28 @@ normalize_expected_stop_reason() {
     esac
 }
 
+# Only the distinct, protected exact-child initial-idle receipt can bypass an
+# emergency command. It proves THIS child never acquired hardware, not rails
+# off across prior firmware/boots. Invalid/foreign/activated evidence retains
+# the existing emergency-first path; ordinary V1 receipts cannot select this.
+clear_native_initial_idle_session() {
+    [ "$EXIT_CODE" -eq 0 ] && [ "$EXPECTED_PID" = "$CHILD_PID" ] \
+        && [ "$EXPECTED_STOP_REASON" = requested-stop ] || return 1
+    path_exists "$NATIVE_IDLE_OWNER_FILE" && path_exists "$NATIVE_IDLE_RECEIPT_FILE" || return 1
+    acquire_lock "$ADMISSION_TOKEN" || return 1
+    CLEAR_RESULT=1
+    if path_exists "$UNRESOLVED_FILE" && ! path_exists "$CRASH_LATCH_FILE" \
+        && "$CLOSEOUT_VALIDATOR" --check-native-sd-idle-closeout \
+            "$CHILD_PID" "$CHILD_START_TICKS" "$CHILD_BOOT_ID" "$ADMISSION_TOKEN"; then
+        if rm -f "$UNRESOLVED_FILE" && sync_state; then
+            CLEAR_RESULT=0
+            log 'exact native SD initial-idle child closeout admitted restart; physical rail state remains unmeasured'
+        fi
+    fi
+    release_lock || CLEAR_RESULT=1
+    return "$CLEAR_RESULT"
+}
+
 clear_orderly_software_session() {
     [ "$EXIT_CODE" -eq 0 ] && [ "$EXPECTED_PID" = "$CHILD_PID" ] \
         && [ "$EXPECTED_STOP_REASON" = requested-stop ] && [ "$SAFETY_OK" -eq 1 ] \
@@ -438,6 +465,7 @@ prepare_session() {
     prepare_state_dir || return 1
     BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf unknown)
     ADMISSION_TOKEN=$BOOT_ID.$$
+    [ ! -e "$START_SIGNAL_DIR/dcentos-pid1-shutdown.$BOOT_ID" ] || return 1
     acquire_lock "$ADMISSION_TOKEN" || return 1
 
     if ! update_transaction_is_absent; then
@@ -457,6 +485,12 @@ prepare_session() {
         return 1
     fi
 
+    # prepare owns the lock and proved that no earlier session is admitted.
+    # PID-based tokens can repeat after wrap within a boot.
+    if ! rm -f "$START_SIGNAL_DIR/dcentrald-start-term.$ADMISSION_TOKEN"; then
+        release_lock || true
+        return 1
+    fi
     if write_marker "$UNRESOLVED_FILE" unresolved; then
         log 'persistent unresolved-session marker synchronized before launch'
         printf '%s\n' "$ADMISSION_TOKEN"
@@ -466,7 +500,56 @@ prepare_session() {
     return 1
 }
 
+# The launching S82 has passed the fork boundary and can no longer abandon
+# the lock. Leave an exact-session request for the supervisor to consume after
+# publication. If it has already published, wake that same supervisor now.
+interrupt_start() {
+    INTERRUPT_TOKEN=$1
+    case "$INTERRUPT_TOKEN" in ''|*[!A-Za-z0-9.-]*) return 1 ;; esac
+    grep -Fxq "session_token=$INTERRUPT_TOKEN" "$UNRESOLVED_FILE" || return 1
+    umask 077
+    : > "$START_SIGNAL_DIR/dcentrald-start-term.$INTERRUPT_TOKEN" || return 1
+    [ -s "$2" ] || return 0
+    read -r CHILD_PID CHILD_START_TICKS INTERRUPT_SESSION INTERRUPT_BOOT EXTRA < "$2" || return 0
+    [ -z "$EXTRA" ] && [ "$INTERRUPT_SESSION" = "$INTERRUPT_TOKEN" ] \
+        && [ "$INTERRUPT_BOOT" = "$(cat /proc/sys/kernel/random/boot_id)" ] || return 0
+    case "$CHILD_PID:$CHILD_START_TICKS" in *[!0-9:]*|:*|*:) return 0 ;; esac
+    IFS= read -r CHILD_STAT < "/proc/$CHILD_PID/stat" || return 0
+    set -- ${CHILD_STAT##*) }
+    SUPERVISOR_PID=$2
+    [ "${20:-}" = "$CHILD_START_TICKS" ] && [ "$SUPERVISOR_PID" -gt 1 ] || return 0
+    tr '\000' '\n' < "/proc/$SUPERVISOR_PID/cmdline" | awk -v script="$0" -v token="$INTERRUPT_TOKEN" '
+        prev2 == script && prev ~ /^(supervise|supervise-firstlight-work|supervise-census)$/ && $0 == token { ok = 1 }
+        { prev2 = prev; prev = $0 }
+        END { exit !ok }
+    ' || return 0
+    [ "$(supervised_child_start_ticks 2>/dev/null)" = "$CHILD_START_TICKS" ] || return 0
+    kill -TERM "$SUPERVISOR_PID"
+}
+
+# Only the original direct child may receive the forwarded signal. comm in
+# /proc/PID/stat may contain spaces and closing parentheses.
+supervised_child_start_ticks() {
+    IFS= read -r CHILD_STAT < "/proc/$CHILD_PID/stat" || return 1
+    set -- ${CHILD_STAT##*) }
+    [ "$2" = "$SUPERVISOR_PID" ] || return 1
+    case "${20:-}" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "${20}"
+}
+
+forward_supervisor_term() {
+    [ "$TERM_PENDING" -eq 1 ] && [ "$TERM_FORWARDED" -eq 0 ] \
+        && [ -n "$CHILD_START_TICKS" ] || return 0
+    [ "$(supervised_child_start_ticks 2>/dev/null)" = "$CHILD_START_TICKS" ] || return 0
+    TERM_FORWARDED=1
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+}
+
 supervise_session() {
+    TERM_PENDING=0
+    TERM_FORWARDED=0
+    CHILD_START_TICKS=
+    trap 'TERM_PENDING=1; WAIT_INTERRUPTED=1; forward_supervisor_term' TERM
     ADMISSION_TOKEN=$1
     SAFETY_SCRIPT=$2
     LOGFILE=$3
@@ -543,6 +626,13 @@ supervise_session() {
         unset DCENTOS_SESSION_WRAPPER_PIDFILE
     fi
 
+    START_TERM_FILE=$START_SIGNAL_DIR/dcentrald-start-term.$ADMISSION_TOKEN
+    BOOT_SHUTDOWN_FILE=$START_SIGNAL_DIR/dcentos-pid1-shutdown.${ADMISSION_TOKEN%.*}
+    if [ "$TERM_PENDING" -eq 1 ] || [ -e "$START_TERM_FILE" ] || [ -e "$BOOT_SHUTDOWN_FILE" ]; then
+        rm -f "$START_TERM_FILE"
+        abandon_session "$ADMISSION_TOKEN" interrupted-before-launch || return 1
+        return 143
+    fi
     if [ -n "$DEPLOY_LOCK_READY_FD" ]; then
         (
             eval "exec ${DEPLOY_LOCK_READY_FD}>&-"
@@ -562,12 +652,13 @@ supervise_session() {
         "$@" >> "$LOGFILE" 2>&1 &
     fi
     CHILD_PID=$!
-    CHILD_START_TICKS=$(awk '{print $22}' "/proc/$CHILD_PID/stat" 2>/dev/null) || {
+    CHILD_START_TICKS=$(supervised_child_start_ticks 2>/dev/null) || {
         contain_unpublished_child_failure "$CHILD_PID" "$SAFETY_SCRIPT" \
             child-identity-unavailable || true
         log 'daemon launched but /proc start-time identity is unavailable'
         return 1
     }
+    forward_supervisor_term
     CHILD_BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || {
         contain_unpublished_child_failure "$CHILD_PID" "$SAFETY_SCRIPT" \
             child-boot-identity-unavailable || true
@@ -590,6 +681,12 @@ supervise_session() {
         log 'daemon launched but child identity publication failed'
         return 1
     }
+    # interrupt_start writes the request before reading the child record.
+    # Reading in the opposite order here closes the fork/publication window.
+    if [ -e "$START_TERM_FILE" ] || [ -e "$BOOT_SHUTDOWN_FILE" ]; then
+        TERM_PENDING=1
+        forward_supervisor_term
+    fi
     # The daemon child closed the admission descriptors before exec. Its
     # compiled launch boundary also armed PR_SET_PDEATHSIG(SIGKILL), so loss of
     # this supervisor cannot leave a stalled hardware owner alive. The already-
@@ -598,8 +695,15 @@ supervise_session() {
     if ! release_lock; then
         log 'daemon launched but admission lock release failed; future admission remains blocked'
     fi
-    wait "$CHILD_PID"
-    EXIT_CODE=$?
+    # POSIX wait returns >128 on a caught signal, before the child exits.
+    # Only classify the status from a completed wait for the owned PID.
+    while :; do
+        WAIT_INTERRUPTED=0
+        wait "$CHILD_PID"
+        EXIT_CODE=$?
+        [ "$WAIT_INTERRUPTED" -eq 1 ] && [ "$EXIT_CODE" -gt 128 ] || break
+    done
+    trap ':' TERM
     EXPECTED_RECORD=$(cat "$EXPECTFILE" 2>/dev/null || true)
     EXPECTED_PID=$(printf '%s\n' "$EXPECTED_RECORD" | awk 'NR == 1 {print $1}')
     EXPECTED_STOP_REASON=$(printf '%s\n' "$EXPECTED_RECORD" | awk 'NR == 1 {print $2}')
@@ -631,6 +735,14 @@ supervise_session() {
 
     rm -f "$EXPECTFILE"
 
+    # A matching typed child-never-started closeout is a separate software
+    # custody path. Every unknown or hardware-owning disposition still reaches
+    # the original immediate emergency cut below, before crash-journal work.
+    if clear_native_initial_idle_session >> "$LOGFILE" 2>&1; then
+        rm -f "$CHILD_PIDFILE" "$START_TERM_FILE"
+        return 0
+    fi
+
     # The unresolved marker was durably published before the daemon launched.
     # After wait(2) observes owner death, execute the platform's monotonic
     # emergency cut before any additional filesystem sync or crash-journal
@@ -645,7 +757,7 @@ supervise_session() {
     fi
 
     if clear_orderly_software_session >> "$LOGFILE" 2>&1; then
-        rm -f "$CHILD_PIDFILE"
+        rm -f "$CHILD_PIDFILE" "$START_TERM_FILE"
         return 0
     fi
 
@@ -657,7 +769,7 @@ supervise_session() {
         log 'could not promote the unresolved marker; admission remains blocked by unresolved state' >> "$LOGFILE"
     fi
     log 'no valid exact-session software closeout receipt; operator resolution is required before another start' >> "$LOGFILE"
-    rm -f "$CHILD_PIDFILE"
+    rm -f "$CHILD_PIDFILE" "$START_TERM_FILE"
 
     [ "$CENSUS_EXPECTED_EXIT" -eq 0 ] || return 1
     [ "$SAFETY_OK" -eq 1 ] || return 1
@@ -716,9 +828,12 @@ self_test() {
     UNRESOLVED_FILE=$STATE_DIR/dcentrald-hardware-session.unresolved
     CRASH_LATCH_FILE=$STATE_DIR/dcentrald-hardware-session.crash-latched
     LOCK_DIR=$STATE_DIR/.dcentrald-session-latch.lock
+    NATIVE_IDLE_OWNER_FILE=$STATE_DIR/dcentrald-native-sd-idle-owner-v1
+    NATIVE_IDLE_RECEIPT_FILE=$STATE_DIR/dcentrald-native-sd-idle-closeout-v1
     MOUNTS_FILE=$TEST_ROOT/mounts
     MOUNTINFO_FILE=$TEST_ROOT/mountinfo
     UBI_SYSFS_ROOT=$TEST_ROOT/sys/class/ubi
+    START_SIGNAL_DIR=$TEST_ROOT/run
     UPDATE_LOCK_DIR=$TEST_ROOT/run/dcentos-sysupgrade.lock
     mkdir -p "$PERSISTENCE_PATH" "$TEST_ROOT/run" "$UBI_SYSFS_ROOT/ubi0"
     printf 'ubi0:rootfs_data %s ubifs rw,relatime 0 0\n' \
@@ -797,6 +912,33 @@ self_test() {
         default) ;;
         *) TEST_FAILURES=$((TEST_FAILURES + 1)) ;;
     esac
+
+    rm -f "$UNRESOLVED_FILE" "$CRASH_LATCH_FILE"
+    rm -rf "$LOCK_DIR"
+    TOKEN=$(prepare_session 2>/dev/null) || TEST_FAILURES=$((TEST_FAILURES + 1))
+    # The child signals only its own supervisor. Its distinct exit status
+    # proves that an interrupted wait did not become the terminal disposition.
+    TERM_RESULT=0
+    supervise_session "$TOKEN" /bin/true "$TEST_ROOT/term.log" \
+        "$TEST_ROOT/term.pid" "$TEST_ROOT/term.expected" /bin/sh -c '
+            trap "exit 23" TERM
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                [ -s "$1" ] && break
+                sleep 0.1
+            done
+            [ -s "$1" ] && [ "$PPID" -gt 1 ] || exit 98
+            kill -TERM "$PPID"
+            for _ in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done
+            exit 99
+        ' sh "$TEST_ROOT/term.pid" || TERM_RESULT=$?
+    if [ "$TERM_RESULT" -eq 23 ] && grep -Fq "session-$TOKEN-" "$CRASH_LATCH_FILE" \
+        && grep -Eq 'unexpected-exit-23$' "$CRASH_LATCH_FILE"; then
+        printf 'PASS: supervisor_term_forwards_and_classifies\n'
+    else
+        printf 'FAIL: supervisor_term_forwards_and_classifies\n' >&2
+        TEST_FAILURES=$((TEST_FAILURES + 1))
+    fi
+    trap - TERM
 
     rm -f "$UNRESOLVED_FILE" "$CRASH_LATCH_FILE"
     rm -rf "$LOCK_DIR"
@@ -929,11 +1071,12 @@ self_test() {
         log "self-test failed ($TEST_FAILURES assertion(s))"
         return 1
     fi
-    printf 'dcentrald session latch self-test passed\n'
+    printf 'dcentrald session latch self-test passed\nPASS\n'
 }
 
 case "${1:-}" in
     prepare) prepare_session ;;
+    interrupt-start) interrupt_start "${2:-}" "${3:-}" ;;
     admit-update) admit_update_window "${2:-}" "${3:-}" "${4:-}" ;;
     latch) promote_unresolved "${2:-abnormal-exit}" ;;
     abandon) abandon_session "${2:-}" "${3:-supervisor-launch-failed}" ;;
@@ -954,7 +1097,7 @@ case "${1:-}" in
     status) show_status ;;
     self-test) self_test ;;
     *)
-        echo "Usage: $0 {prepare|admit-update persistence-root update-lock current-mtd|latch [reason]|abandon token [reason]|supervise ...|status|self-test}" >&2
+        echo "Usage: $0 {prepare|interrupt-start token child-pidfile|admit-update persistence-root update-lock current-mtd|latch [reason]|abandon token [reason]|supervise ...|status|self-test}" >&2
         exit 64
         ;;
 esac

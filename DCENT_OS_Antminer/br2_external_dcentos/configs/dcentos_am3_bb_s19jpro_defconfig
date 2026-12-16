@@ -2,7 +2,7 @@
 # (am3-bb-s19jpro variant). D-Central Technologies, 2026.
 #
 # Provenance: cloned from `dcentos_am3_bb_defconfig`. Wave reference:
-# AGENT B3 wave W10.x (2026-05-09). Cross-validated against
+# am3-bb-s19jpro board bring-up (2026-05-09). Cross-validated against
 # DCENT_OS_DEVELOPMENT_KIT_FROMRE1/PORTING_PLAN.md sections 2.2 + 4 +
 # the fuller DTS in section 1.5.
 #
@@ -110,6 +110,14 @@ BR2_TARGET_GENERIC_ISSUE="DCENTos for S19j Pro AM335x BeagleBone (am3-bb-s19jpro
 #      board_target=am3-bb-s19jpro, dcentrald.toml override,
 #      hostname/platform stamps, S82dcentrald copy.
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_DCENTOS_PATH)/board/common/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/amlogic/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/beaglebone/am3-bb/rootfs-overlay $(BR2_EXTERNAL_DCENTOS_PATH)/board/beaglebone/am3-bb-s19jpro/rootfs-overlay"
+
+# BusyBox applet fragment (DIFF vs am3-bb base only in wording — both BB
+# defconfigs carry it): the shared common + amlogic overlays' fail-closed
+# helpers (mutation-policy.sh, dcentrald-deploy-recovery.sh, ...) shell out
+# to `stat -c`, and BB inherits Buildroot's DEFAULT busybox config, which
+# ships `# CONFIG_STAT is not set` (wave-8 M1 capsule defect D1). Purely
+# additive; see board/common/busybox-stat.fragment.
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_DCENTOS_PATH)/board/common/busybox-stat.fragment"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/beaglebone/am3-bb-s19jpro/post-build.sh $(BR2_EXTERNAL_DCENTOS_PATH)/board/common/prune-runtime-research-tools.sh"
 BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_DCENTOS_PATH)/board/beaglebone/am3-bb-s19jpro/post-image.sh"
 

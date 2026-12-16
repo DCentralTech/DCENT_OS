@@ -1,0 +1,20 @@
+{
+  "board_target": "bitaxe-gamma",
+  "body_recipe": "e901 followed by 65534 ASCII U bytes from test_esp_signed_flash_gate.py",
+  "bundle_signature": "38443559ada6d407b3e58724a6d8266ffa9ab8a496eeb17a8c4ee9790ba587e3b74e3576050d467e2f4f6960fdb78163da400510c6bde0ac6264c6c48b662005",
+  "device_model": "gamma",
+  "factory_sha256": "799a530d9e07d60142bb28f5fd587d8bdc3b5d2760df056b5e1792a89536f2a8",
+  "factory_size": 196608,
+  "key_id": "test-key",
+  "public": "386fe040b89ae9fd669e262db819530fcc2bfe5da487353f92dacdb6c497437d",
+  "update_sha256": "fc0196bf39d19ddec54467e08430e2793b66c4b05e438b9f95638ed66f1bf6b1",
+  "update_signature": "6f268914f478cc33cc52ebb18cb588eb1ed33031be91bda81ea6ac4e13ae809c58e6d740b696d599a6dd276dfdc60104518761a09b7f66395e0729433b89a907",
+  "update_size": 65536,
+  "version": "0.3.0",
+  "provenance": {
+    "kind": "Disposable synthetic ESP bundle with distinct signatures on the same public test identity",
+    "job": "b7-0110b-1796316919122918-5",
+    "helper": "projects/dcent-toolbox/tests/test_esp_signed_flash_gate.py::_write_signed_bundle",
+    "helper_sha256": "eeae284306f014a1d67b5a5c90689426c08cba8b8d816c0b4efe47a0339f3659"
+  }
+}

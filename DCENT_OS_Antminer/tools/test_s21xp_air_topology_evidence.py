@@ -18,13 +18,13 @@ from s21xp_air_topology_evidence import (
 _WORKSPACE = Path(__file__).resolve().parents[3]
 _PATHS = {
     "bosminer_model_list": _WORKSPACE
-    / "",
+    / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/03-bosminer/model-list.json",
     "bosminer_unpacked": _WORKSPACE
-    / "",
+    / "vendor-inputs/extractions/s19k/live-probe-78-2026-04-29/04-binaries/bosminer.unpacked",
     "vnish_devicetree": _WORKSPACE
-    / "",
+    / "vendor-inputs/extractions/re-armada/vnish-1.2.7-s21xp-aml-nand-v1.2.7-install/devicetree.dtb",
     "vnish_s11board": _WORKSPACE
-    / "",
+    / "vendor-inputs/extractions/re-armada/vnish-1.2.7-s21xp-aml-nand-v1.2.7-install/rootfs/etc/init.d/S11board",
     "bitmain_single_board_test": Path.home()
     / "Downloads/bitmain_antminer_binaries-main/bitmain_antminer_binaries-main/S21xp/single_board_test",
     "epic_hashboard_topology": _WORKSPACE

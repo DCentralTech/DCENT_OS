@@ -26,12 +26,12 @@ SPEC.loader.exec_module(MODULE)
 
 
 def _fixture(root: Path) -> None:
-    bcb = root / ""
+    bcb = root / "vendor-inputs/repos/BCB100"
     ipc = bcb / (
         "FAB-BRR_CB_P03_REV_A1_1-STM32MP157-A.3/IPC-2581 Files/"
         "BRR_CB_P03_REV_A1_1-STM32MP157.cvg"
     )
-    bos = root / ""
+    bos = root / "vendor-inputs/repos/bos-build"
     (bos / "scripts").mkdir(parents=True)
     (bos / "defaults").mkdir()
     (bos / ".git/refs/heads").mkdir(parents=True)
@@ -181,7 +181,7 @@ class Bcb100OfflineBootInputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _fixture(root)
-            dependency = root / ""
+            dependency = root / "vendor-inputs/repos/u-boot-stm"
             (dependency / ".git/refs/heads").mkdir(parents=True)
             (dependency / ".git/HEAD").write_text(
                 "ref: refs/heads/main\n", encoding="ascii"
@@ -220,7 +220,7 @@ class Bcb100OfflineBootInputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _fixture(root)
-            source = root / ""
+            source = root / "vendor-inputs/repos/bos-build/flake.nix"
             backing = root / "backing"
             source.replace(backing)
             try:
@@ -236,7 +236,7 @@ class Bcb100OfflineBootInputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _fixture(root)
-            source = root / ""
+            source = root / "vendor-inputs/repos/bos-build/flake.nix"
             other = root / "other"
             try:
                 os.link(source, other)

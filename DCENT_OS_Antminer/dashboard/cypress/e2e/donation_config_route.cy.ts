@@ -50,7 +50,7 @@ describe('donation config route', () => {
     cy.contains('Donation percent', { timeout: 10_000 }).scrollIntoView().should('be.visible');
     cy.contains('does not expose donation settings yet').should('not.exist');
 
-    cy.contains('button', 'Disable').scrollIntoView().click();
+    cy.contains('button', 'Turn off').scrollIntoView().click();
     cy.wait('@postDonationConfig').its('request.body.enabled').should('eq', false);
     cy.contains('does not expose donation settings yet').should('not.exist');
   });

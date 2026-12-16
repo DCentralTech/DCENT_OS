@@ -120,3 +120,5 @@ held kernel tuple produces all exact receipts, the artifact hashes match the off
 build receipt, the complete logs are collected, and an independent reviewer accepts
 the results. Physical reset/rails, watchdog custody, UART endurance, accepted shares,
 fault injection, cold initialization, and NAND boot/recovery remain separate live debts.
+
+[Support D-Central's open-source mining work](https://d-central.tech/fund/)

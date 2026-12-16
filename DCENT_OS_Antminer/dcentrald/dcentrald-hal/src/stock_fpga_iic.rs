@@ -15,7 +15,7 @@
 //! Bit 25      = IIC_READ (0=write to PIC, 1=read from PIC)
 //! Bit 24      = IIC_REG_ADDR_VALID (unused for S9 PIC protocol)
 //! Bits [23:20] = IIC_ADDR_HIGH_4_BIT = 0x0A (fixed for S9)
-//! Bits [19:16] = IIC_CHAIN_NUMBER (physical chain: 5, 6, 7, or 8)
+//! Bits [19:16] = IIC_CHAIN_NUMBER (logical selector 0..15; connector mapping is model-specific)
 //! Bits [15:8]  = IIC_REG_ADDR (unused for S9 PIC, set to 0)
 //! Bits [7:0]   = data byte
 //! ```
@@ -59,10 +59,26 @@ const IIC_DONE: u32 = 0x8000_0000;
 #[allow(dead_code)]
 const IIC_NACK_DATA: u8 = 0x03;
 
-/// Encode chain number into bits [19:16].
-#[inline]
-fn iic_chain_number(chain: u8) -> u32 {
-    ((chain as u32) & 0x0F) << 16
+#[derive(Clone, Copy)]
+enum PicIicDirection {
+    Write,
+    Read,
+}
+
+/// Encode one stock-fabric transaction without aliasing an invalid selector.
+/// Recovered S9D a3be9cd0… at 0x45690/0x4593c uses these four selector
+/// bits; 0x488a8 discovers indices 0..15. This does not identify connectors.
+fn pic_iic_command(chain: u8, direction: PicIicDirection, data: u8) -> Result<u32> {
+    if chain >= 16 {
+        return Err(HalError::Platform(format!(
+            "stock FPGA PIC selector {chain} is outside the encoded range 0..15"
+        )));
+    }
+    let read = match direction {
+        PicIicDirection::Write => 0,
+        PicIicDirection::Read => IIC_READ,
+    };
+    Ok(read | IIC_ADDR_HIGH_S9 | (u32::from(chain) << 16) | u32::from(data))
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +184,7 @@ fn set_pic_iic(fpga: &StockFpga, data: u32) -> Result<u8> {
 ///
 /// Equivalent to bmminer's `write_pic_iic(false, false, 0, chain, data)`.
 fn write_pic_iic_byte(fpga: &StockFpga, chain: u8, data: u8) -> Result<u8> {
-    let value = IIC_ADDR_HIGH_S9 | iic_chain_number(chain) | (data as u32);
+    let value = pic_iic_command(chain, PicIicDirection::Write, data)?;
     set_pic_iic(fpga, value)
 }
 
@@ -179,7 +195,7 @@ fn write_pic_iic_byte(fpga: &StockFpga, chain: u8, data: u8) -> Result<u8> {
 ///
 /// Equivalent to bmminer's `write_pic_iic(true, false, 0, chain, 0)`.
 fn read_pic_iic_byte(fpga: &StockFpga, chain: u8) -> Result<u8> {
-    let value = IIC_READ | IIC_ADDR_HIGH_S9 | iic_chain_number(chain);
+    let value = pic_iic_command(chain, PicIicDirection::Read, 0)?;
     set_pic_iic(fpga, value)
 }
 
@@ -203,8 +219,8 @@ fn send_pic_preamble(fpga: &StockFpga, chain: u8) -> Result<()> {
 /// stock Bitmain FPGA's IIC_COMMAND register. This replaces the Linux /dev/i2c-*
 /// and AXI IIC approaches used by BraiinsOS.
 ///
-/// **Important**: Methods take a `chain` number (5-8 for S9), NOT a 7-bit I2C
-/// address. The FPGA routes to the correct physical I2C bus based on chain number.
+/// Methods take a logical selector in 0..15, NOT a 7-bit I2C address.
+/// A model-specific route must bind that selector to its physical connector.
 /// The IIC_ADDR_HIGH_4_BIT (0x0A) is fixed for all S9 chains.
 ///
 /// # Usage
@@ -248,7 +264,7 @@ impl<'a> StockFpgaI2c<'a> {
     /// Protocol: 0x55, 0xAA, 0x10, <dac_value> + 100ms settling.
     ///
     /// # Arguments
-    /// * `chain` - Physical chain number (5-8)
+    /// * `chain` - Logical selector in 0..15, bound to a connector by the target
     /// * `dac_value` - DAC value (0=9.44V, 6=9.4V init, 57=9.10V, 255=7.94V)
     pub fn set_voltage(&self, chain: u8, dac_value: u8) -> Result<()> {
         send_pic_preamble(self.fpga, chain)?;
@@ -354,5 +370,85 @@ impl<'a> StockFpgaI2c<'a> {
 
         tracing::info!(chain, "PIC RESET sent on chain {}", chain);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_pic_words_retain_native_fields_and_standard_s9_selectors() {
+        for (selector, direction, byte, expected) in [
+            (0, PicIicDirection::Write, 0x55, 0x00a0_0055),
+            (5, PicIicDirection::Write, 0x55, 0x00a5_0055),
+            (6, PicIicDirection::Write, 0xaa, 0x00a6_00aa),
+            (7, PicIicDirection::Write, 0x10, 0x00a7_0010),
+            (15, PicIicDirection::Write, 0xff, 0x00af_00ff),
+            (6, PicIicDirection::Read, 0, 0x02a6_0000),
+            (15, PicIicDirection::Read, 0, 0x02af_0000),
+        ] {
+            assert_eq!(
+                pic_iic_command(selector, direction, byte).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn stock_pic_encoder_accepts_all_sixteen_selectors_without_aliases() {
+        let expected = [
+            0x00a0_0055,
+            0x00a1_0055,
+            0x00a2_0055,
+            0x00a3_0055,
+            0x00a4_0055,
+            0x00a5_0055,
+            0x00a6_0055,
+            0x00a7_0055,
+            0x00a8_0055,
+            0x00a9_0055,
+            0x00aa_0055,
+            0x00ab_0055,
+            0x00ac_0055,
+            0x00ad_0055,
+            0x00ae_0055,
+            0x00af_0055,
+        ];
+        for (selector, word) in expected.into_iter().enumerate() {
+            assert_eq!(
+                pic_iic_command(selector as u8, PicIicDirection::Write, 0x55).unwrap(),
+                word
+            );
+        }
+        for selector in 16..=255 {
+            assert!(pic_iic_command(selector, PicIicDirection::Write, 0x55).is_err());
+            assert!(pic_iic_command(selector, PicIicDirection::Read, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_stock_pic_selector_never_writes_first_preamble() {
+        for selector in [16, 31, 255] {
+            let mut registers = [0x1234_5678; crate::stock_fpga::FPGA_REGS_SIZE / 4];
+            let before = registers;
+            StockFpga::with_test_registers(&mut registers, |fpga| {
+                assert!(StockFpgaI2c::new(fpga).send_heartbeat(selector).is_err());
+            });
+            assert_eq!(
+                registers, before,
+                "selector {selector} must fail before any MMIO write"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_stock_pic_raw_read_never_writes_iic_command() {
+        let mut registers = [0x1234_5678; crate::stock_fpga::FPGA_REGS_SIZE / 4];
+        let before = registers;
+        StockFpga::with_test_registers(&mut registers, |fpga| {
+            assert!(StockFpgaI2c::new(fpga).raw_read(16).is_err());
+        });
+        assert_eq!(registers, before);
     }
 }

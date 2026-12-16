@@ -86,31 +86,31 @@ pub const DEV_AXI_FPGA: &str = "/dev/axi_fpga_dev";
 ///
 /// Source: `bitmain_axi_am335x.h::AXI_FPGA_MAPPING_SIZE` (`0x1400`).
 ///
-/// ** Q7 cross-reference (2026-05-10)** —
-/// `RE_TEAM_WAVE5B_HANDOFF.md` §Q7 reports that on the **S9k Pro Zynq**
-/// variant of `bitmain_axi.ko`, the kernel's `axi_fpga_dev_mmap` maps
-/// `0x40000` bytes (256 KiB) as uncached/VM_IO. The AM335x build of the
-/// same module maps the smaller 5 KiB region pinned here. We keep the
-/// AM335x value because (a) the existing W12 cross-compile + test contract
-/// is built around `0x1400`, (b) only AM335x is on the active platform
-/// list for `bitmain_axi.ko` mmap (Zynq fleets always have `/dev/uio0`
-/// present and thus defer to the UIO path per `try_open()`'s gating
-/// rule), and (c) RE3 explicitly cites `bitmain_axi_am335x.h` as the
-/// authoritative header. The Zynq 256 KiB variant is documented in the
-/// [`AXI_FPGA_MAPPING_SIZE_ZYNQ_S9K`] sibling const for future use.
+/// **2026-10-11 correction ( Q7 retired)** — the earlier claim that
+/// the S9k Pro Zynq variant maps `0x40000` bytes (256 KiB) was a misread of
+/// the module constant: full disassembly of all 9 `bitmain_axi.ko` /
+/// `fpga_mem_driver.ko` variants
+/// (
+/// F2/F7) shows `0x40000` is the **page-frame number** of `0x4000_0000`
+/// (`mov r2, #0x40000` feeding `remap_pfn_range`), not a length. The mmap
+/// length is `vma->vm_end − vma->vm_start` — the user-chosen request,
+/// unclamped by the module — and the requested register region is `0x1400`
+/// on every 4.6-kernel variant (A4/A5). The pfn fact is pinned in the
+/// [`AXI_FPGA_ZYNQ_MMAP_BASE_PFN`] sibling const; there is no 256 KiB
+/// window anywhere.
 pub const AXI_FPGA_MAPPING_SIZE: usize = 0x1400;
 
-/// `bitmain_axi.ko` mmap window size on **S9k Pro Zynq** variant, in bytes.
+/// Page-frame number that the S9k-Pro-class Zynq builds of `bitmain_axi.ko`
+/// (module variants A4/A5, kernel 4.6) hard-wire into `remap_pfn_range`.
 ///
-/// `256 KiB` per  Q7
-/// (`Handoffs/DCENT_OS_FULL_HANDOFF/DCENT_OS_HANDOFF/RE_TEAM_WAVE5B_HANDOFF.md`
-/// §Q7, 2026-05-10): the S9k Pro Zynq build of `axi_fpga_dev_mmap` maps
-/// `0x40000` of I/O memory as uncached (VM_IO). NOT the active backend
-/// today — Zynq fleets always defer to `/dev/uio0` per `try_open()`'s
-/// gating rule — but pinned here so a future Zynq-mmap port (W15+)
-/// references a single source-of-truth constant rather than re-inferring
-/// the size from the kernel module.
-pub const AXI_FPGA_MAPPING_SIZE_ZYNQ_S9K: usize = 0x40000;
+/// This is `0x4000_0000 >> 12 = 0x4_0000` — the pfn of the physical
+/// register base ([`AXI_FPGA_PHYS_BASE_AM335X`], same numeric window on the
+/// A4/A5 generation) — NOT a byte length and NOT a mapping size. The
+/// module's mmap derives its length from the caller's vma, so a "Zynq
+/// mapping size" does not exist; see the 2026-10-11 correction on
+/// [`AXI_FPGA_MAPPING_SIZE`]. Typed `u64` (physical-address domain) so a
+/// future Zynq-mmap port cannot silently use it as a `usize` byte length.
+pub const AXI_FPGA_ZYNQ_MMAP_BASE_PFN: u64 = AXI_FPGA_PHYS_BASE_AM335X >> 12;
 
 /// AM335x physical base address (informational; userspace never names this
 /// because the kernel module owns the mapping).
@@ -130,6 +130,10 @@ pub const AXI_FPGA_MMAP_REQUEST_SIZE: usize = 0x2000;
 const _: () = {
     assert!(AXI_FPGA_MAPPING_SIZE == 0x1400);
     assert!(AXI_FPGA_PHYS_BASE_AM335X == 0x4000_0000);
+    // The Zynq mmap pfn must reconstruct the physical base exactly
+    // (0x4_0000 << 12 == 0x4000_0000) — it is a pfn, never a length.
+    assert!(AXI_FPGA_ZYNQ_MMAP_BASE_PFN == 0x4_0000);
+    assert!((AXI_FPGA_ZYNQ_MMAP_BASE_PFN << 12) == AXI_FPGA_PHYS_BASE_AM335X);
 };
 
 // ---------------------------------------------------------------------------
@@ -697,13 +701,17 @@ mod tests {
         // means try_open returns None (covered by the absence test).
     }
 
-    /// W15.A2 ( Q7 confirmation): pin both the AM335x mapping size
-    /// (`0x1400` = 5 KiB, the active backend's region) and the Zynq S9k
-    /// Pro mapping size (`0x40000` = 256 KiB, captured for future port).
+    /// W15.A2 (retimed 2026-10-11): pin the AM335x mapping size
+    /// (`0x1400` = 5 KiB, the active backend's region — also the region of
+    /// every 4.6-kernel A4/A5 variant) and the Zynq `remap_pfn_range`
+    /// argument (`0x4_0000` = pfn of `0x4000_0000`, NOT a byte length).
     ///
-    /// If either value silently changes, this test fires loud — both
-    /// values are RE-derived from the actual kernel module's
-    /// `axi_fpga_dev_mmap` per RE3 (AM335x) and  Q7 (Zynq S9k Pro).
+    ///  Q7's "S9k Pro Zynq maps 0x40000 bytes (256 KiB)" record was
+    /// a pfn/size confusion retired by the full-module disassembly in
+    ///
+    /// (F2/F7): the module takes its mmap length from the caller's vma and
+    /// never clamps it, so no Zynq mapping-size constant exists. If either
+    /// pinned value silently changes, this test fires loud.
     #[test]
     fn mmap_sizes_match_re_findings() {
         // RE3 / W12 — AM335x bitmain_axi.ko mmap region.
@@ -711,10 +719,22 @@ mod tests {
             AXI_FPGA_MAPPING_SIZE, 0x1400,
             "AM335x mapping must be 5 KiB"
         );
-        //  Q7 — Zynq S9k Pro bitmain_axi.ko mmap region.
+        // 2026-10-11 RE — Zynq A4/A5 remap_pfn_range argument: the pfn of
+        // the physical base, and it must reconstruct that base exactly.
         assert_eq!(
-            AXI_FPGA_MAPPING_SIZE_ZYNQ_S9K, 0x40000,
-            "Zynq S9k Pro mapping must be 256 KiB per Wave 5b Q7"
+            AXI_FPGA_ZYNQ_MMAP_BASE_PFN, 0x4_0000,
+            "Zynq mmap pfn must be 0x40000000 >> 12"
+        );
+        assert_eq!(
+            AXI_FPGA_ZYNQ_MMAP_BASE_PFN << 12,
+            AXI_FPGA_PHYS_BASE_AM335X,
+            "pfn shifted back must rebuild the physical base, proving it is not a length"
+        );
+        // The pfn and the region size are different quantities; if they are
+        // ever conflated (one reused as the other) this fires.
+        assert_ne!(
+            AXI_FPGA_ZYNQ_MMAP_BASE_PFN as usize, AXI_FPGA_MAPPING_SIZE,
+            "pfn and mapping size are different quantities; a merge is a regression"
         );
         // Page-rounded request size still ≥ region and a page multiple.
         assert!(AXI_FPGA_MMAP_REQUEST_SIZE >= AXI_FPGA_MAPPING_SIZE);

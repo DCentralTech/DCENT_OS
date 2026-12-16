@@ -214,11 +214,12 @@ describe('Setup wizard — BUG 6: reconnect poll never infinite-loops', () => {
 
     cy.contains('.wiz-h2', 'Review', { timeout: 10000 }).should('be.visible');
     cy.get('.wiz-review-ack input[type="checkbox"]').check();
-    cy.contains('button', /Save idle setup & reboot|Start mining|Apply & restart/).click();
+    cy.contains('button', /^(Save idle setup|Apply configuration)$/).click();
 
     // The honest "Applying configuration" overlay appears…
     cy.contains('Applying configuration', { timeout: 10000 }).should('be.visible');
     cy.wait('@complete');
+    cy.get('@reboot.all').should('have.length', 0);
 
     // …and within the bounded window the wizard hands off to the dashboard
     // (the overlay disappears — onComplete unmounted the wizard).
@@ -240,10 +241,11 @@ describe('Setup wizard — BUG 6: reconnect poll never infinite-loops', () => {
 
     cy.contains('.wiz-h2', 'Review', { timeout: 10000 }).should('be.visible');
     cy.get('.wiz-review-ack input[type="checkbox"]').check();
-    cy.contains('button', /Save idle setup & reboot|Start mining|Apply & restart/).click();
+    cy.contains('button', /^(Save idle setup|Apply configuration)$/).click();
 
     cy.contains('Applying configuration', { timeout: 10000 }).should('be.visible');
     cy.wait('@complete');
+    cy.get('@reboot.all').should('have.length', 0);
 
     // HARD BOUND: failed-fetch browser cadence is roughly five seconds in
     // Electron, so 12 checks keeps the handoff around one minute. Give the bound

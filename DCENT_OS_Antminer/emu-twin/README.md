@@ -4,7 +4,7 @@ A host-side BM1362 hashboard-chain emulator that **really mines**: one TCP
 port per chain, N simulated chips speaking the byte-true BM13xx serial wire
 protocol, with a genuine double-SHA256 nonce search behind every returned
 share, physics-driven per-chip temperature/power, and a sigmoid HW-error
-cliff. This is the first piece (implementer I1) of the DCENT_OS emulation
+cliff. This is the first piece of the DCENT_OS emulation
 twin described in
 
 (layer 2 of the four-layer twin).
@@ -69,9 +69,15 @@ bytes][trailer]`, trailer bits 4:0 = response CRC5 (modified state machine,
 init `0x03`), bit 7 = job-response marker. Register read layout is pinned by
 `assigned_address.rs` (`value BE(4) | responder_addr | reg | 00 00`).
 Nonce response: `nonce LE(4) | midstate_idx | result | vbits BE(2) | flags`,
-where `result` high nibble carries job-id bits `[6:3]` (echo
+where the local `0x56` model's `result` high nibble carries job-id bits `[6:3]` (echo
 `(result & 0xF0) >> 1`; dispatch steps by `JOB_ID_INCREMENT = 24`), low
 nibble = small core; `flags = 0x80 | CRC5`.
+
+In the stock S19j Pro `0x36` dialect, the upper five result bits echo the sent
+job ID in place. Six captured jobs from December 6, 2023 have matching TX
+CRC16, zero full-body RX CRC5 remainder and a qualifying SHA256d for the
+returned nonce and version. The fixture records both UART sample offsets and
+the Saleae archive digest. This evidence covers the factory BM1362 dialect.
 
 **Configuration**: `--chips`, `--difficulty` (fractional OK — the twin
 mines a LOW target for found-share rate, not terahash), `--rail-v`, `--pwm`,
@@ -99,7 +105,7 @@ volts, and none was invented.
 
 ## Oracle-class / fixture policy
 
-- Byte-truth is pinned ONLY against in-tree oracle fixtures
+- The local dialect is pinned against in-tree oracle fixtures
   ([DCENT-in-tree], citing the Rust file/test each vector came from: the
   retained response-CRC5 contract vectors in `protocol.rs`, the pinned
   frame-builder bytes in `bm1362/mod.rs`, the response geometry in
@@ -113,10 +119,61 @@ volts, and none was invented.
 - Known inference (flagged, not hidden): the generic register-read response
   layout for `reg != 0x00` extends the pinned reg-0 layout
   (`value BE(4)|addr|reg|00 00`); only reg-0 parsing is pinned by in-tree
-  tests. The nonce-frame trailer CRC5 is computed with the command init
+  tests. The local `0x56` nonce-frame trailer CRC5 is computed with the command init
   `0x03` for cross-consistency — the proven daemon path does not validate
   that trailer (TicketMask gates returns), and the RTL's distinct
   job-response init (`0x1B`) is explicitly NOT claimed as covered.
+
+## Replaying candidate-bound S9 mining
+
+The historical S9 work journey uses a pdiff-1 scanner and a pinned Drop-1
+capsule. The qualification profile selects an explicit capsule path and an
+independently recorded SHA256. It boots the extracted kernel and root in a
+fresh directory under the QEMU lock, with loopback in a private network
+namespace. A temporary firstlight configuration selects SV1 and honors the
+pool's fractional difficulty for the bounded trial.
+
+The validating stub accepts `--validate --diff1 bdiff|pdiff --ledger PATH`.
+It snapshots the exact decimal target and negotiated BIP320 mask for each job
+on each connection. The journal includes delivered replies, clean jobs,
+rejections and duplicates. The S9 profile uses bdiff at 0.001 and challenges
+the same pool with an above-target submission on a separate connection.
+
+The verifier joins eight observations for each accepted share. These are the
+pool's job, assembled header, dispatched four-midstate frame, searched lane,
+returned nonce event, daemon's host check, wire submit and delivered pool
+reply. At least three distinct headers must pass, including a nonzero roll.
+The guest daemon digest, board, configuration digest, bounded report and
+closeout must agree with the run. A difficulty-1 control records the observed
+yield over its own search window. Both runs produce **simulated** evidence.
+
+The source pins and expected bytes for block 881423 (Mujina), the 13-branch
+share (ESP-Miner), the published SV2 header, four extranonce2 widths and the
+six BM1362 pairs live in `../scripts/fixtures/mining_kat_vectors.json`.
+The ESP share at difficulty 683.515 passes pdiff and fails bdiff.
+
+From the worktree root, use the independently built ARM ELF, the WP-02
+`arm` record directory, the pinned Drop-1 S9 tar and fresh output paths.
+The rehearsal builder needs one CPU and SquashFS tools. It writes an unsigned
+tar and prints its build record. The host scanner uses the existing
+`qemu/s19_fifo_scan.c` build recipe.
+
+```sh
+SC=DCENT_OS_Antminer/scripts
+Q=DCENT_OS_Antminer/emu-twin/qemu
+python3 -I -B "$SC/mining_kat_oracle.py" --check
+python3 -I -B "$Q/build_s9_rehearsal.py" "$DONOR" "$INTEGRATION_ELF" "$WP02_ARM" "$REHEARSAL_TAR" > "$BUILD_RECORD"
+bash "$SC/release_root.sh" env WORK=1 S9J_STUB_DIFF=0.001 CAPSULE_SRC="$REHEARSAL_TAR" CAPSULE_SHA256="$REHEARSAL_SHA" S9J_INTEGRATION_ELF="$INTEGRATION_ELF" S9J_REHEARSAL_RECORD="$BUILD_RECORD" S19_SCAN_SO="$SCANNER" S9J_TRACE_DIR="$PILOT" bash "$Q/run_s9_journey.sh" pilot
+python3 -I -B "$SC/verify_mining_trace.py" --integration-elf "$INTEGRATION_ELF" --rehearsal-record "$BUILD_RECORD" --trace "$PILOT/trace.json"
+```
+
+For the control use `S9J_STUB_DIFF=1.0` and a fresh directory. Replay
+`difficulty-1-control.json` with `--control`. For RG-16 rerun the journey
+on the signed tar at its receipted digest using the signed profile (omit the
+two integration inputs). The verifier accepts
+`--candidate "$SIGNED_TAR" --trace "$ML/WP-23/trace.json"`. It checks the
+signed manifest, guest ELF and the external WP-33s signing receipt, which
+defaults to `$ML/WP-33s/signing-receipt.json`.
 
 ## Safety
 

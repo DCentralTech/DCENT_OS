@@ -38,6 +38,7 @@ pub enum SoloError {
     BadAddress,
     BadHeight,
     BadNbits,
+    ExtranonceExhausted,
     TipRejected(&'static str),
     BlockRejected(&'static str),
 }
@@ -48,6 +49,7 @@ impl core::fmt::Display for SoloError {
             SoloError::BadAddress => write!(f, "unrecognized payout address"),
             SoloError::BadHeight => write!(f, "invalid block height"),
             SoloError::BadNbits => write!(f, "invalid compact nBits"),
+            SoloError::ExtranonceExhausted => write!(f, "extranonce2 space exhausted"),
             SoloError::TipRejected(s) => write!(f, "tip rejected: {s}"),
             SoloError::BlockRejected(s) => write!(f, "block rejected: {s}"),
         }
@@ -276,6 +278,7 @@ impl SoloTemplateBuilder {
         let pool_prev = header_prev_to_pool_hex(&tip.prev_hash);
 
         Ok(StratumJob {
+            v1_work_epoch: None,
             // Honest label: solo empty-block mesh work (not a pool job).
             job_id: format!(
                 "solo-{}-{}",
@@ -302,7 +305,7 @@ impl SoloTemplateBuilder {
         let mut wb = WorkBuilder::new(&self.extranonce1_hex, self.extranonce2_size);
         wb.set_version_mask(BIP320_VERSION_MASK);
         wb.set_difficulty(1.0); // placeholder; overwritten below
-        let mut work = wb.next_work(&job);
+        let mut work = wb.next_work(&job).ok_or(SoloError::ExtranonceExhausted)?;
         work.share_target = target;
         Ok((job, work))
     }
@@ -709,7 +712,7 @@ mod tests {
         assert!(full.len() > nw.len());
         // txid of nonwitness still the merkle leaf
         let mut wb = WorkBuilder::new("", 4);
-        let work = wb.next_work(&job);
+        let work = wb.next_work(&job).unwrap();
         assert_eq!(work.merkle_root, coinbase_txid(&nw));
     }
 
@@ -745,7 +748,7 @@ mod tests {
 
         let mut wb = WorkBuilder::new("", SOLO_EXTRANONCE2_SIZE);
         wb.set_version_mask(BIP320_VERSION_MASK);
-        let work = wb.next_work(&job);
+        let work = wb.next_work(&job).unwrap();
         assert_eq!(work.version_mask, BIP320_VERSION_MASK);
 
         let decoded = wb.decode_coinbase(&job, 0).expect("decode");

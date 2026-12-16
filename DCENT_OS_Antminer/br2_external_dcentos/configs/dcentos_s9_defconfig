@@ -1,4 +1,5 @@
 # DCENTos Hacker Shell - Buildroot defconfig for Antminer S9 (Zynq 7010).
+BR2_PACKAGE_S9_NAND_WINDOW=y
 # D-Central Technologies, 2026.
 #
 # Target: Xilinx Zynq-7010 (ARM Cortex-A9, dual core).

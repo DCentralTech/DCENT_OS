@@ -5,7 +5,7 @@
 #
 # Provenance: cloned from
 # `DCENT_OS_Antminer/scripts/revert_to_stock_am335x_bb.sh`. Wave
-# reference: AGENT B3 wave W10.x (2026-05-09).
+# reference: am3-bb-s19jpro board bring-up (2026-05-09).
 #
 # Diffs vs the am3-bb base revert script:
 #   1. Hardcoded product family string is "am3-bb-s19jpro" (vs "am3-bb").

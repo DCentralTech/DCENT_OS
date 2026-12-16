@@ -368,7 +368,7 @@ mod tests {
     #[ignore = "requires the held 23.9 MB Bosminer extraction"]
     fn held_bosminer_binary_pins_complete_nonce_code_path() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../../../\
+            "../../../../vendor-inputs/extractions/s19k/\
              live-probe-78-2026-04-29/04-binaries/bosminer.unpacked",
         );
         let mut blob = std::fs::read(path).expect("held .78 bosminer.unpacked");

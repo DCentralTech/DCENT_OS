@@ -7,7 +7,7 @@ mod bitcoin_oracle;
 use bitcoin_oracle::{stratum_coinbase_hash, BlockHeader};
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -79,6 +79,7 @@ pub struct OraclePool {
     accepted: Arc<AtomicU64>,
     requests: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
+    ended_by_eof: Arc<AtomicBool>,
 }
 
 impl OraclePool {
@@ -93,6 +94,7 @@ impl OraclePool {
         Self::spawn_with_options(worker, lifetime, None).await
     }
 
+    #[allow(dead_code)]
     pub async fn spawn_version_rolling(worker: &str) -> (std::net::SocketAddr, Self) {
         Self::spawn_with_options(
             worker,
@@ -100,6 +102,14 @@ impl OraclePool {
             Some(VERSION_MASK),
         )
         .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn spawn_rolling_with_timeout(
+        worker: &str,
+        lifetime: std::time::Duration,
+    ) -> (std::net::SocketAddr, Self) {
+        Self::spawn_with_options(worker, lifetime, Some(VERSION_MASK)).await
     }
 
     async fn spawn_with_options(
@@ -116,6 +126,8 @@ impl OraclePool {
         let addr = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicU64::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let ended_by_eof = Arc::new(AtomicBool::new(false));
+        let eof_observed = ended_by_eof.clone();
         let count = accepted.clone();
         let captured = requests.clone();
         let worker = worker.to_string();
@@ -165,6 +177,8 @@ impl OraclePool {
                             .unwrap();
                     }
                 }
+                // Inspect the actual Take counter; Lines may strip CRLF.
+                eof_observed.store(lines.into_inner().into_inner().limit() > 0, Ordering::SeqCst);
             };
             let _ = tokio::time::timeout(lifetime, serving).await;
         });
@@ -174,8 +188,19 @@ impl OraclePool {
                 accepted,
                 requests,
                 task,
+                ended_by_eof,
             },
         )
+    }
+
+    /// Normal server join after the actual client closes; a lifetime cutoff,
+    /// panic, or exhausted Take budget must not masquerade as real socket EOF.
+    pub async fn finish_after_client_eof(mut self) -> bool {
+        let normal = match tokio::time::timeout(std::time::Duration::from_secs(1), &mut self.task).await {
+            Ok(result) => result.is_ok(),
+            Err(_) => { self.task.abort(); let _ = (&mut self.task).await; false }
+        };
+        normal && self.ended_by_eof.load(Ordering::SeqCst)
     }
 
     pub fn accepted_shares(&self) -> u64 {
@@ -192,8 +217,14 @@ impl Drop for OraclePool {
     }
 }
 
+#[allow(dead_code)]
 pub fn accepts_submission(message: &Value, worker: &str) -> bool {
     accepts_submission_with_mask(message, worker, None)
+}
+
+#[allow(dead_code)]
+pub fn accepts_guest_submission(message: &Value, worker: &str) -> bool {
+    accepts_submission_with_mask(message, worker, Some(VERSION_MASK))
 }
 
 fn accepts_submission_with_mask(message: &Value, worker: &str, version_mask: Option<u32>) -> bool {

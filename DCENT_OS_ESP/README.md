@@ -162,10 +162,37 @@ The firmware is a multi-crate Rust workspace targeting `xtensa-esp32s3-espidf`:
 - **Stratum V1, with optional Stratum V2 builds.** Non-V2 builds fail closed if
   a V2 pool is configured. SV2 is implemented and unit-tested; live delivery
   remains pending and the API reports that maturity explicitly.
-- **Signed OTA release path.** Public release packages are Ed25519-signed;
-  ad hoc local packaging emits signatures only when the signing environment is
-  configured. Manifest-checked update slot fit is always part of the package
-  gate.
+- **Signed OTA release path & A/B bootloader rollback (WP-28).** Public release
+  packages are Ed25519-signed and require `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`
+  in the matching IDF `sdkconfig`. Newly flashed OTA images boot in
+  `ESP_OTA_IMG_PENDING_VERIFY` state, must prove 120 s of continuous healthy
+  local Wi-Fi + ASIC operation before calling
+  `esp_ota_mark_app_valid_cancel_rollback` (and only then advancing the NVS
+  anti-rollback floor), and cut power + roll back automatically on hard safety
+  faults or failed bring-up. Repeated crash resets (`TASK_WDT`, `INT_WDT`,
+  `PANIC`, or `BROWNOUT` — 3 within a 300 s window) latch **Safe Mode** with
+  ASIC reset held and mining disabled while keeping the dashboard and
+  `POST /api/system/clear-safe-mode` (durably verified before reboot) reachable.
+  Manifest-checked update slot fit and single-build rollback provenance are
+  enforced by `scripts/package-firmware.{sh,ps1}` and `scripts/rollback_build_inputs.py`.
+- **AxeOS crossgrade & pool migration (Experimental).** Crossgrading a running
+  stock AxeOS / ESP-Miner device to DCENT_axe via OTA preserves the stock `"main"`
+  NVS namespace and migrates pool settings on first boot, whereas a full USB
+  serial flash with NVS erase starts from blank setup. On first boot without an
+  existing DCENT `"dcentaxe"` config blob, the importer reads typed AxeOS v2.15.1
+  pool slots (`pool_1`..`pool_8`) with `primary_pool` / `secondary_pool`
+  selectors first (mapping the secondary slot to `fallback_pool`, never
+  `split_pool`), falling back to legacy global `stratum*` keys only on genuine
+  legacy-only stock units. Unsupported TLS/SSL Stratum endpoints
+  (`stratum+ssl://`, `stratum+tls://`, `ssl://`, `tls://`, or stock `tls: true`)
+  are rejected with a redacted transport error before normalization, persistence,
+  DNS, or TCP connect. Any reserved factory/placeholder payout address, corrupt
+  selector, unsafe primary pool, or unverified flash save routes the device to
+  owner provisioning before mining (retaining safe board identity and leaving
+  stock NVS intact). *Evidence limits: pool migration, TLS rejection, and
+  Stratum V1 cursor/epoch rules are host-tested with in-memory NVS doubles;
+  physical AxeOS-to-DCENT_axe crossgrade, retained NVS across OTA, boot, and
+  rollback on hardware remain unverified and Experimental.*
 - **Local-first.** All dashboard assets ship with the firmware. No CDN
   fonts, no telemetry phone-home, no remote-management backdoor.
 - **Transparent donation, default ON at 2%.** No mandatory fee and no pool
@@ -192,10 +219,33 @@ a topology beyond the 6-chip Hex boards — on **one** voltage domain with chips
 in parallel at ~1.2 V. Support is registration-level and experimental: images
 build and pass host tests, and nothing more has been demonstrated.
 
-The public Toolbox-installable Bitaxe-class variants are Max, Ultra, Supra,
+Toolbox recognizes six public Bitaxe-class family identities: Max, Ultra, Supra,
 Gamma, Hex Ultra, and Hex Supra. They run from the same Rust workspace with a
 build feature per board (`--features bitaxe-gamma` etc.) for the right fan
 controller and ASIC count.
+
+**DS4432U electrical risk (source builders).** Max 2.2/102, Ultra 0.11/201–205,
+Supra 400/401 and NerdAxe 4004 are Experimental Lab previews. Older sources map a 1200 mV
+request to DAC code 0x80. Depending on the fitted feedback resistors, the
+calculated nominal rail is 1.46–1.50 V and can be present even with reset held. Ultra 204 has no verified rail-enable
+actuator. The actual VCORE field stays null until a measured sample exists.
+
+On first setup, enter the revision printed on the PCB. On the running image,
+review the dashboard electrical warning and the displayed
+device MAC, PCB revision, mining route and image SHA-256. Check the PCB marking,
+sign in as owner and select `--accept-ds4432u-risk`. Firmware saves that binding
+and reboots. A configured pool can then mine subject to the normal interlocks.
+Select `--revoke-ds4432u-risk` to withdraw consent and reboot with the rail
+inhibited. Revision, route or image changes require fresh consent. USB, OTA and
+pool setup grant no mining consent. Ultra 207, Supra 402/403 and both Hex
+families use TPS546. DCENT_OS 0.11.0 distributes ESP source only. ESP-line
+packages for all four DS-capable families await verification in the exact image.
+Hold the next ESP release tag until independent review verifies the consent gate
+in the release candidate.
+
+For a historical bundle, use the verifier and registry from its recorded source
+revision to check its payload and signatures. New package admission checks the
+current registry and the policy stamp in the compiled image.
 
 LoRa mesh support is wired behind the optional `lora` feature and remains
 default-OFF. A LoRa build may select gateway-solo or mesh-solo during first
@@ -296,7 +346,7 @@ Selected milestones from the engineering log:
 - **Block-tile rich modal** — AGE / TXS / REWARD / DIFF / hash preview,
   LIVE pill, "Hashrate · 10m Average" caption.
 
-Per-board live soak for the six public Toolbox-installable targets is still
+Per-board live soak for the six public family identities is still
 pending and is operator/hardware-gated; it is not yet shipped as evidence in
 this repository.
 
@@ -330,7 +380,7 @@ cargo build --release -p dcentaxe \
 
 | Board | ASIC | Build feature | OTA payload | Factory payload | Status |
 | --- | --- | --- | --- | --- | --- |
-| Bitaxe Max | BM1397 | `bitaxe-max` | `dcentaxe-bitaxe-max-<version>-update.bin` | `dcentaxe-bitaxe-max-<version>-factory.bin` | Driver proven / host-tested |
+| Bitaxe Max | BM1397 | `bitaxe-max` | — | — | Both revisions lab-only, compile coverage only |
 | Bitaxe Ultra | BM1366 | `bitaxe-ultra` | `dcentaxe-bitaxe-ultra-<version>-update.bin` | `dcentaxe-bitaxe-ultra-<version>-factory.bin` | Driver proven / host-tested |
 | Bitaxe Supra | BM1368 | `bitaxe-supra` | `dcentaxe-bitaxe-supra-<version>-update.bin` | `dcentaxe-bitaxe-supra-<version>-factory.bin` | Driver proven / host-tested |
 | Bitaxe Gamma | BM1370 | `bitaxe-gamma` | `dcentaxe-bitaxe-gamma-<version>-update.bin` | `dcentaxe-bitaxe-gamma-<version>-factory.bin` | Driver proven / host-tested; Gamma live bring-up confirmed (sustained soak pending); legacy BM1370 lab evidence is internal context |
@@ -384,12 +434,18 @@ update image fits the OTA app slot, and writes a manifest with
 uploads when the manifest is dishonest.
 
 `scripts/build-matrix.sh` and `scripts/build-matrix.ps1` default to the same six
-public Toolbox-installable targets. Internal/lab targets are opt-in so a public
-release run does not emit packages that Toolbox correctly refuses.
+public build targets. Max and NerdAxe receive compile coverage only. Internal targets are opt-in.
 
 All 37 compiled board identities and their release/evidence policies now come
 from `esp-targets.json`; packaging and CI no longer maintain parallel target
-lists. Run `python scripts/target_matrix.py readiness --scope all` for the honest
+lists. Within the Nerd family, `nerdaxe` (row `4004`) is the 1×BM1366
+Ultra-equivalent board (DS4432U + TPS40305), `nerdaxe-gamma` (row `4005`) is
+the 1×BM1370 TPS546 board, and `nerdqaxe-pp` supports both pre-rev7 (row
+`4007`, 3-phase TPS53647 1-domain 100 W) and Rev 7 (row `502`, TPS546
+`0x24`/`0x6b` 2-series-domain ~2.3 V 120 W, auto-detected at boot via
+`probe_nerdqaxe_pp_rev7_buck`). The legacy 4×BM1366 `QAxe` is an end-of-life
+STM32L072CB USB-DFU board — not an ESP32-S3 — and is intentionally excluded
+from the ESP32 target registry. Run `python scripts/target_matrix.py readiness --scope all` for the honest
 per-model support view, or use the retrying offline workflow documented in
 [`docs/ESP_PRODUCTION_GAUNTLET.md`](docs/ESP_PRODUCTION_GAUNTLET.md). A green
 compile/package ledger is code readiness only—Lucky remains lab-only without

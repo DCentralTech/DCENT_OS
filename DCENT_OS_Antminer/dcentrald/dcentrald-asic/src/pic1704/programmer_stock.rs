@@ -1,49 +1,73 @@
-//! PIC1704 stock bmminer reflash protocol — GHIDRA-EXTRACTED (W15.B).
+//! PIC1704 stock bmminer reflash protocol — framed `55 AA` envelope (W15.B,
+//! corrected 2026-10-11 by lane E7).
 //!
-//! Implements the wire format extracted from Ghidra-decompiled stock
-//! bmminer source for the PIC1704 reflash sequence. This research module is
-//! retained alongside [`super::programmer_v2`] (W14.C V2
-//! theoretical/inferred REG_CMD 0x10-0x15 framed protocol); host tests compare
-//! their routing through [`super::reflash::route_by_seek_ack`].
+//! Implements the wire format decoded from the stock bmminer PIC1704 reflash
+//! sequence. This research module is retained alongside [`super::programmer_v2`]
+//! (W14.C V2 theoretical/inferred REG_CMD 0x10-0x15 framed protocol); host
+//! tests compare their routing through [`super::reflash::route_by_seek_ack`].
 //!
 //! ## Source of truth
 //!
-//! Decoded from:
+//! Corrected envelope, erase model and geometry per the multi-artifact RE
 //!
-//! - `Handoffs/DCENT_OS_GHIDRA_OUTPUTS/_bitmain_pic_seek_1704.c`
-//! - `Handoffs/DCENT_OS_GHIDRA_OUTPUTS/_bitmain_pic_erase_1704.c`
-//! - `Handoffs/DCENT_OS_GHIDRA_OUTPUTS/_bitmain_pic_write_1704.c`
-//! - `Handoffs/DCENT_OS_GHIDRA_OUTPUTS/_update_pic_app_program_1704.c`
-//! - `Handoffs/DCENT_OS_FULL_HANDOFF/DCENT_OS_HANDOFF/RE_TEAM_WAVE5B_HANDOFF.md` Q4
+//! (lane E7): five S21-family jig decompiles + instruction-level disassembly
+//! of the stock S19j Pro CVCtrl `bmminer` + three independently verified jig
+//! seek frames. Supersedes the W15.B zero-padded envelope decoded from the
+//! older Ghidra handoff dumps (`Handoffs/DCENT_OS_GHIDRA_OUTPUTS/
+//! _bitmain_pic_{seek,erase,write}_1704.c`, `_update_pic_app_program_1704.c`)
+//! — same opcode numbers and checksum arithmetic, but bytes 1-3 of every
+//! frame were mis-read as zero padding.
 //!
 //! ## Wire format vs W14.C V2
 //!
 //! | Aspect            | W14.C V2 (programmer_v2)        | Stock (programmer_stock)        |
 //! |-------------------|---------------------------------|---------------------------------|
-//! | Magic             | none (REG_CMD prefix only)      | `0x55` first byte               |
-//! | Address layout    | 24-bit LE (3 bytes after 0x10)  | 16-bit address packed in packet |
-//! | Erase marker      | REG_CMD 0x11                    | `0xAA` second byte              |
+//! | Magic             | none (REG_CMD prefix only)      | `55 AA` sync pair               |
+//! | Envelope          | none                             | `55 AA LEN CMD payload CK16-BE` |
+//! | Address layout    | 24-bit LE (3 bytes after 0x10)  | 16-bit BE words in SEEK payload |
+//! | Erase             | REG_CMD 0x11, per page           | CMD 0x04, single-shot bulk      |
 //! | Write phases      | single phase (`0x12 + count + data`) | TWO phases (data + commit) |
-//! | Checksum          | CRC-ITU-T V.41 (poly 0x1021)    | Additive sum over payload       |
+//! | Checksum          | CRC-ITU-T V.41 (poly 0x1021)    | Additive 16-bit BE sum over LEN+CMD+payload |
 //! | Inter-phase delay | 5 ms                            | **300 ms** (NOT 300 µs)         |
-//! | Erase batch       | 512-word page                   | 32 words at a time              |
 //! | Write batch       | up to 16 words (3 bytes each)   | 16 BYTES at a time              |
-//! | ACK signature     | 2 bytes pattern-specific        | 2 bytes pattern-specific        |
+//! | ACK signature     | 2 bytes pattern-specific        | `[cmd_echo, 0x01]`              |
 //!
-//! ## Critical errata
+//! ## Critical constraints
 //!
-//! 1. `usleep(300000)` is **300 milliseconds**, NOT 300 microseconds.
-//!    The W4 handoff `dspic_framed_reflash_protocol.md` was wrong on
-//!    this point — the Ghidra source is ground truth.
-//! 2. WRITE phase 1 transfers **16 BYTES** (not 16 words). Each outer
-//!    iteration of `_update_pic_app_program_1704` packs 256 bytes
-//!    (16 batches × 16 bytes) — see Q4 errata in W5b handoff.
-//! 3. Stock SEEK address is in **WORDS** (per Ghidra start address `0x600`
-//!    in `_update_pic_app_program_1704` mapped to a 1536-word firmware
-//!    region).
-//! 4. Each 16-bit firmware word is packed **MSB-first** as 2 bytes
-//!    (NOT 24-bit / 3 bytes) in the program-memory buffer
-//!    (`uStack_13b8`), per `_update_pic_app_program_1704.c` lines 64-65.
+//! 1. `LEN` counts every byte from the LEN byte itself through the trailing
+//!    checksum: `LEN = 1 (LEN) + 1 (CMD) + payload + 2 (CK)`. A payloadless
+//!    frame therefore has LEN=4; a SEEK has LEN=6; a 16-byte WRITE has
+//!    LEN=0x14.
+//! 2. `CK` is the 16-bit BIG-ENDIAN additive sum of (LEN + CMD + payload):
+//!    wrapping add, no XOR-out, no CRC.
+//! 3. Every ACK is `[cmd_echo, status]` with status `0x01` = OK, read after
+//!    a delay. A read that returns fewer than 2 bytes is an error (stock
+//!    checks this; do not imitate stock's log-and-continue on ACK mismatch —
+//!    fail closed instead).
+//! 4. `usleep(300000)` is **300 milliseconds** after every TX and before every
+//!    read, NOT 300 microseconds. RESET adds a trailing 500 ms.
+//! 5. WRITE phase 1 transfers **16 BYTES** (not 16 words); each 16-bit
+//!    firmware word is packed **MSB-first** as 2 bytes.
+//! 6. ERASE (`55 AA 04 04 00 08`) is single-shot and bulk-erases the whole
+//!    app region. There is no per-page iteration in the S19/S21 stock
+//!    sequence (the S9-era unframed dialect looped 100 pages — different
+//!    generation, not modeled here).
+//! 7. App region geometry: **0x0600..=0x0F7F words = 2432 words = 4864
+//!    bytes = 304 16-byte blocks** (`pic_flash_length = 2432` in stock
+//!    `upgrade_pic`; CV computes `0xF7F - 0x600 + 1`).
+//!
+//! ## Stock master sequence
+//!
+//! `reset(0x07) → erase(0x04, single) → seek(0x01, 0x0600) → 304 ×
+//! [write(0x02, 16 bytes) ; commit(0x05)] → reset(0x07)` — modeled by
+//! [`stock_reflash_sequence`].
+//!
+//! ## Dead-path note
+//!
+//! The pre-2026-10-11 zero-padded envelope could never draw the `[01, 01]`
+//! SEEK ACK, so [`super::reflash::route_by_seek_ack`] always fell through to
+//! V2: the stock path was dead on arrival, and this fix strictly repairs that
+//! dead path. It grants no new authority (see below).
 //!
 //! ## Research-only boundary
 //!
@@ -51,7 +75,11 @@
 //! 2. No shipped package enables `recovery-tool`; the diagnostic-only
 //!    `pic-recovery` package is not a consumer.
 //! 3. The historical CLI gates are not deployment authority. Any future
-//!    executor requires the separate controller-recovery authority contract.
+//!    executor requires the separate controller-recovery authority contract,
+//!    and MUST pre-read the version register and gate by mode before sending
+//!    anything mutating (same byte values mean different commands in
+//!    bootloader vs app mode: `0x04` is ERASE here but GET-VERSION in the
+//!    S9-stock app dialect).
 //!
 //! ## REG_VOLTAGE_L collision guard
 //!
@@ -65,64 +93,55 @@
 
 use std::path::Path;
 
-// === Magic bytes + framing constants ===
+// === Frame sync + opcode constants ===
+
+/// Stock-protocol frame sync bytes (first two bytes of EVERY frame).
+pub const STOCK_FRAME_SYNC: [u8; 2] = [0x55, 0xAA];
 
 /// Stock-protocol magic byte (first byte of every packet).
 pub const STOCK_MAGIC: u8 = 0x55;
 
-/// ERASE marker byte (second byte of ERASE packet).
-pub const STOCK_ERASE_MARKER: u8 = 0xAA;
+/// Stock-protocol magic byte (second byte of every packet).
+pub const STOCK_MAGIC2: u8 = 0xAA;
 
-/// WRITE phase 2 commit trailer byte (also acts as the additive-sum
-/// initial value for phase 2: `local_e = 9` per Ghidra
-/// `_bitmain_pic_write_1704.c:59`).
-pub const STOCK_WRITE_PHASE2_TRAILER: u8 = 0x09;
+/// SEEK / set app-flash pointer (word address) opcode.
+pub const STOCK_CMD_SEEK: u8 = 0x01;
 
-/// Inter-phase wait between every TX and the response read.
+/// WRITE phase 1 (16 raw data bytes) opcode.
+pub const STOCK_CMD_WRITE_PHASE1: u8 = 0x02;
+
+/// ERASE app region (single-shot bulk) opcode.
+pub const STOCK_CMD_ERASE: u8 = 0x04;
+
+/// WRITE phase 2 commit opcode.
+pub const STOCK_CMD_COMMIT: u8 = 0x05;
+
+/// RESET / re-enter from common opcode. Its response is a 5-byte frame
+/// whose first three bytes stock checks as [`RESET_RESPONSE_PREFIX`].
+pub const STOCK_CMD_RESET: u8 = 0x07;
+
+/// ACK status byte meaning OK.
+pub const ACK_STATUS_OK: u8 = 0x01;
+
+/// Inter-phase wait after every TX and before every read.
 ///
 /// **CRITICAL**: this is 300 milliseconds, NOT 300 microseconds.
-/// Source: every Ghidra `usleep(300000)` call across SEEK / ERASE /
-/// WRITE in the stock bmminer 1704 reflash sequence. The W4 handoff
-/// `dspic_framed_reflash_protocol.md` doc had this wrong.
+/// Source: every `usleep(300000)` call across SEEK / ERASE / WRITE / COMMIT
+/// in the stock bmminer 1704 reflash sequence (E7 doc, confirmed in both the
+/// S21 jig decompiles and the S19j Pro CV disassembly).
 pub const STOCK_INTER_PHASE_MS: u64 = 300;
 
-/// ERASE outer-loop stride: each ERASE iteration covers 32 words of
-/// program memory (`local_828 -= 0x20` per Ghidra
-/// `_bitmain_pic_erase_1704.c:69`).
-pub const STOCK_ERASE_BATCH_WORDS: u32 = 32;
-
 /// WRITE phase 1 batch size in **BYTES** (NOT words). Each phase 1
-/// packet carries 16 raw bytes (`local_14 < 0x10` per Ghidra
-/// `_bitmain_pic_write_1704.c:41`).
-///
-/// W4 handoff erratum: the stock protocol uses 16 BYTES, not 16 words
-/// like the W14.C V2 framed protocol. Q4 errata in W5b handoff confirms.
+/// packet carries 16 raw bytes.
 pub const STOCK_WRITE_BATCH_BYTES: usize = 16;
 
-/// SEEK initial additive-sum offset.
-/// Source: `local_e = (ushort)local_12 + (ushort)local_13 + 7;` in
-/// `_bitmain_pic_seek_1704.c:30`. The literal `+ 7` corresponds to the
-/// number of zero bytes in the packet skeleton plus the magic.
-pub const STOCK_SEEK_CK_INIT: u16 = 7;
-
-/// ERASE per-iteration additive-sum increment offset.
-/// Source: `local_12 = local_13 + 4;` in `_bitmain_pic_erase_1704.c:29`.
-pub const STOCK_ERASE_CK_INC: u8 = 4;
-
-/// ERASE first-iteration `local_13` constant.
-/// Source: `local_13 = 4;` in `_bitmain_pic_erase_1704.c:19`.
-pub const STOCK_ERASE_LOCAL_13_INIT: u8 = 4;
-
-/// WRITE phase 1 initial additive-sum value.
-/// Source: `local_e = 0x16;` in `_bitmain_pic_write_1704.c:36`.
-/// `0x16` (= 22) corresponds to the total packet length (1 magic + 3
-/// zero + 16 data + 2 ck = 22 bytes).
-pub const STOCK_WRITE_PHASE1_CK_INIT: u16 = 0x16;
+/// Words per WRITE phase 1 batch (16 bytes / 2 bytes per word, MSB-first).
+pub const STOCK_WRITE_BATCH_WORDS: usize = 8;
 
 /// WRITE phase 1 packet total length in bytes.
 pub const STOCK_WRITE_PHASE1_BYTES: usize = 22;
 
-/// WRITE phase 2 packet total length in bytes.
+/// WRITE phase 2 (commit) packet total length in bytes.
 pub const STOCK_WRITE_PHASE2_BYTES: usize = 6;
 
 /// SEEK packet total length in bytes.
@@ -131,39 +150,62 @@ pub const STOCK_SEEK_BYTES: usize = 8;
 /// ERASE packet total length in bytes.
 pub const STOCK_ERASE_BYTES: usize = 6;
 
-// === ACK signatures ===
-//
-// All four come from the post-`usleep(300000)` 2-byte read-back checks
-// in the Ghidra source — see `_bitmain_pic_seek_1704.c:41`,
-// `_bitmain_pic_erase_1704.c:62`, and `_bitmain_pic_write_1704.c:57`
-// (phase 1) + `:70` (phase 2).
+/// RESET packet total length in bytes.
+pub const STOCK_RESET_BYTES: usize = 6;
 
-/// Expected SEEK ACK: `[0x01, 0x01]`.
-pub const ACK_SEEK: [u8; 2] = [0x01, 0x01];
-
-/// Expected ERASE ACK: `[0x04, 0x01]`.
-pub const ACK_ERASE: [u8; 2] = [0x04, 0x01];
-
-/// Expected WRITE phase 1 ACK: `[0x02, 0x01]`.
-pub const ACK_WRITE_PHASE1: [u8; 2] = [0x02, 0x01];
-
-/// Expected WRITE phase 2 ACK: `[0x05, 0x01]`.
-pub const ACK_WRITE_PHASE2: [u8; 2] = [0x05, 0x01];
-
-// === Geometry constants (mirror W14.C for cross-protocol agreement) ===
+// === Geometry (S19/S21 stock app region) ===
 
 /// Application start address (in WORDS, per stock SEEK semantics).
-/// `_update_pic_app_program_1704` sends `local_2c = 0x600` which is the
-/// stock app-region word index. Pinned here as a sanity reference; the
-/// host-side `seek_steps_stock` validator does NOT enforce it because
-/// the stock protocol's address space differs from W14.C V2 (which
-/// validates against [`super::programmer_v2::FLASH_APP_START`]).
+/// `_update_pic_app_program_1704` sends `local_2c = 0x600`.
 pub const STOCK_APP_START_WORDS: u32 = 0x0600;
 
+/// Application end address (in WORDS, inclusive). Stock CV computes the
+/// image length as `0xF7F - 0x600 + 1`.
+pub const STOCK_APP_END_WORDS: u32 = 0x0F7F;
+
+/// Application region word count: 2432 words = 4864 bytes.
+///
+/// The pre-E7 module carried a 1536-word cap — half the real S19/S21 image
+/// (provenance of that number unknown; superseded).
+pub const STOCK_APP_WORDS: usize = 2432;
+
+/// Number of 16-byte WRITE blocks in the stock sequence (4864 / 16).
+pub const STOCK_APP_BLOCK_COUNT: usize = 304;
+
 /// Maximum word value the stock SEEK can accept (16-bit unsigned cap).
-/// Stock packet only carries 16 bits of address (high byte at packet
-/// offset 4, low byte not separately stored — see `seek_steps_stock`).
+/// The stock packet only carries 16 bits of address.
 pub const STOCK_SEEK_MAX_WORDS: u32 = 0xFFFF;
+
+// === ACK signatures ===
+//
+// Every ACK is `[cmd_echo, 0x01]` (E7 doc §1/§2, confirmed at the ACK
+// compare sites in both the S21 jig decompiles and the CV disassembly).
+
+/// Expected SEEK ACK.
+pub const ACK_SEEK: [u8; 2] = [STOCK_CMD_SEEK, ACK_STATUS_OK];
+
+/// Expected ERASE ACK.
+pub const ACK_ERASE: [u8; 2] = [STOCK_CMD_ERASE, ACK_STATUS_OK];
+
+/// Expected WRITE phase 1 ACK.
+pub const ACK_WRITE_PHASE1: [u8; 2] = [STOCK_CMD_WRITE_PHASE1, ACK_STATUS_OK];
+
+/// Expected WRITE phase 2 (commit) ACK.
+pub const ACK_WRITE_PHASE2: [u8; 2] = [STOCK_CMD_COMMIT, ACK_STATUS_OK];
+
+/// Expected first three bytes of the 5-byte RESET response (`05 07 FE`).
+///
+/// Stock checks only these three; bytes [3..4] are never checked (presumably
+/// the checksum). CONFIRMED_STATIC (S21xp decompile + CV strings only).
+pub const RESET_RESPONSE_PREFIX: [u8; 3] = [0x05, 0x07, 0xFE];
+
+/// Parse a 2-byte ACK: OK iff it is `[cmd_echo, 0x01]`.
+///
+/// A read that returns fewer than 2 bytes is an error, not a mismatch —
+/// the caller's transport must treat short reads as failure.
+pub const fn stock_ack_ok(cmd: u8, ack: [u8; 2]) -> bool {
+    ack[0] == cmd && ack[1] == ACK_STATUS_OK
+}
 
 // === Errors ===
 
@@ -176,9 +218,6 @@ pub enum StockError {
     /// SEEK address exceeds the 16-bit address envelope the stock
     /// packet can carry.
     SeekAddressOutOfRange,
-    /// ERASE iteration index would overflow the per-iteration `local_13`
-    /// increment counter (8-bit unsigned).
-    EraseIterationOverflow,
     /// WRITE batch is not exactly 16 bytes long.
     WriteBatchWrongSize,
     /// Bootloader version pre-check returned a non-bootloader byte.
@@ -187,169 +226,108 @@ pub enum StockError {
     NotInBootloader,
     /// Hex application file failed to parse.
     HexParseError,
-    /// Hex application file exceeded the firmware-region word count
-    /// expected by `_update_pic_app_program_1704` (1536 words).
+    /// Hex application file exceeded the app-region word count
+    /// (`STOCK_APP_WORDS` = 2432).
     HexTooLarge,
+    /// Hex application file word count is not a multiple of
+    /// `STOCK_WRITE_BATCH_WORDS` (8) — the wire only carries whole
+    /// 16-byte blocks.
+    HexNotBlockAligned,
 }
 
 // === Wire-format helpers ===
 
-/// SEEK command bytes (8 bytes total).
+/// Build one stock frame: `55 AA | LEN | CMD | payload | CK_HI CK_LO`.
 ///
-/// Wire layout per Ghidra `_bitmain_pic_seek_1704.c`:
+/// - `LEN` counts every byte from LEN itself through the trailing checksum:
+///   `payload.len() + 4`.
+/// - `CK` is the 16-bit big-endian additive sum of `LEN + CMD + payload`
+///   (wrapping add, no XOR-out).
+///
+/// Canonical frames (all re-derivable from the E7 doc §1 worked examples):
 ///
 /// ```text
-/// byte 0: 0x55           (STOCK_MAGIC; line 32 `local_24._0_1_ = 0x55`)
-/// byte 1: 0              (zero from `local_24 = 0` init)
-/// byte 2: 0              (zero from `local_24 = 0` init)
-/// byte 3: 0              (zero from `local_24 = 0` init)
-/// byte 4: addr_hi        (line 34 `local_20._0_1_ = local_12 = addr>>8`)
-/// byte 5: 0              (zero from `local_20 = 0` init)
-/// byte 6: ck_hi          (additive-sum high byte)
-/// byte 7: ck_lo          (additive-sum low byte)
+/// build_stock_frame(0x01, &[0x06, 0x00]) -> 55 AA 06 01 06 00 00 0D  (SEEK 0x600)
+/// build_stock_frame(0x04, &[])           -> 55 AA 04 04 00 08        (ERASE)
+/// build_stock_frame(0x02, &data16)       -> 55 AA 14 02 ..data.. CK  (WRITE p1)
+/// build_stock_frame(0x05, &[])           -> 55 AA 04 05 00 09        (COMMIT)
+/// build_stock_frame(0x07, &[])           -> 55 AA 04 07 00 0B        (RESET)
 /// ```
+pub fn build_stock_frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
+    let len: u8 = (payload.len() + 4) as u8;
+    let mut ck: u16 = (len as u16).wrapping_add(cmd as u16);
+    for &b in payload {
+        ck = ck.wrapping_add(b as u16);
+    }
+    let mut frame = Vec::with_capacity(payload.len() + 6);
+    frame.extend_from_slice(&STOCK_FRAME_SYNC);
+    frame.push(len);
+    frame.push(cmd);
+    frame.extend_from_slice(payload);
+    frame.push((ck >> 8) as u8);
+    frame.push((ck & 0xFF) as u8);
+    frame
+}
+
+/// SEEK command bytes (8 bytes total): `55 AA 06 01 addr_hi addr_lo CK`.
 ///
-/// Checksum: `local_e = addr_hi + addr_lo + STOCK_SEEK_CK_INIT (7)`
-/// per Ghidra line 30. The Ghidra decompilation has WARNINGs about
-/// "Ignoring partial resolution of indirect" — the checksum store is
-/// elided in the C view but the W15.B task spec confirms ck lands at
-/// packet bytes 6-7 (the trailing 2 bytes of the 8-byte packet).
+/// The payload is the word address, **big-endian**. Canonical stock seek to
+/// the app base: `55 AA 06 01 06 00 00 0D` (LEN=6, CMD=01, payload `06 00`
+/// = 0x0600 words, CK=0x000D = 6+1+6+0+0). ACK: [`ACK_SEEK`] = `01 01`.
 pub fn seek_steps_stock(address: u32) -> Result<Vec<u8>, StockError> {
     if address > STOCK_SEEK_MAX_WORDS {
         return Err(StockError::SeekAddressOutOfRange);
     }
-    let addr_hi = ((address >> 8) & 0xFF) as u8;
-    let addr_lo = (address & 0xFF) as u8;
-    let ck = (addr_hi as u16)
-        .wrapping_add(addr_lo as u16)
-        .wrapping_add(STOCK_SEEK_CK_INIT);
-    let ck_hi = ((ck >> 8) & 0xFF) as u8;
-    let ck_lo = (ck & 0xFF) as u8;
-    Ok(vec![
-        STOCK_MAGIC, // byte 0
-        0,           // byte 1
-        0,           // byte 2
-        0,           // byte 3
-        addr_hi,     // byte 4 (per Ghidra line 34)
-        0,           // byte 5
-        ck_hi,       // byte 6
-        ck_lo,       // byte 7
-    ])
+    let payload = [(address >> 8) as u8, (address & 0xFF) as u8];
+    Ok(build_stock_frame(STOCK_CMD_SEEK, &payload))
 }
 
-/// ERASE command bytes for one outer-loop iteration (6 bytes total).
+/// ERASE command bytes (6 bytes, constant): `55 AA 04 04 00 08`.
 ///
-/// Wire layout per Ghidra `_bitmain_pic_erase_1704.c` (lines 32-47):
-///
-/// ```text
-/// byte 0: 0x55           (STOCK_MAGIC)
-/// byte 1: 0xAA           (STOCK_ERASE_MARKER)
-/// byte 2: local_13       (iteration counter; starts at 4, increments by 4)
-/// byte 3: 0x04           (literal `4` per line 41)
-/// byte 4: ck_hi          (high byte of `local_12 = local_13 + 4`)
-/// byte 5: ck_lo          (low byte of `local_12 = local_13 + 4`)
-/// ```
-///
-/// `iteration_index` is the 0-based outer-loop index (0, 1, 2, ...).
-/// The `local_13` byte placed at packet offset 2 is computed as
-/// `STOCK_ERASE_LOCAL_13_INIT (4) + iteration_index * STOCK_ERASE_CK_INC (4)`.
-pub fn erase_steps_stock(iteration_index: u8) -> Result<Vec<u8>, StockError> {
-    let local_13 = (STOCK_ERASE_LOCAL_13_INIT as u32)
-        .checked_add(
-            (iteration_index as u32)
-                .checked_mul(STOCK_ERASE_CK_INC as u32)
-                .ok_or(StockError::EraseIterationOverflow)?,
-        )
-        .ok_or(StockError::EraseIterationOverflow)?;
-    if local_13 > u8::MAX as u32 {
-        return Err(StockError::EraseIterationOverflow);
-    }
-    let local_13 = local_13 as u8;
-    let local_12 = (local_13 as u16).wrapping_add(STOCK_ERASE_CK_INC as u16);
-    let ck_hi = ((local_12 >> 8) & 0xFF) as u8;
-    let ck_lo = (local_12 & 0xFF) as u8;
-    Ok(vec![
-        STOCK_MAGIC,        // byte 0
-        STOCK_ERASE_MARKER, // byte 1
-        local_13,           // byte 2
-        0x04,               // byte 3 (literal `4` per Ghidra line 41)
-        ck_hi,              // byte 4
-        ck_lo,              // byte 5
-    ])
+/// Single-shot bulk erase of the whole app region — stock sends this frame
+/// exactly once (no per-page iteration; LEN is the constant 4, and
+/// CK = 4 + 4 = 8). ACK: [`ACK_ERASE`] = `04 01`.
+pub fn erase_steps_stock() -> Vec<u8> {
+    build_stock_frame(STOCK_CMD_ERASE, &[])
 }
 
-/// WRITE phase 1 command bytes (22 bytes total).
+/// WRITE phase 1 command bytes (22 bytes total):
+/// `55 AA 14 02 <16 data bytes> CK`.
 ///
-/// Wire layout per Ghidra `_bitmain_pic_write_1704.c` (lines 36-51):
-///
-/// ```text
-/// byte 0:  0x55          (STOCK_MAGIC; line 38)
-/// byte 1:  0             (cleared by memset line 40)
-/// byte 2:  0             (cleared by memset line 40)
-/// byte 3:  0             (cleared by memset line 40)
-/// byte 4:  data[0]       (loop line 41-45 copies 16 bytes from caller)
-/// byte 5:  data[1]
-/// ...
-/// byte 19: data[15]
-/// byte 20: ck_hi         (line 48: `local_e >> 8` at offset `local_16 + 0x10 = 0x14`)
-/// byte 21: ck_lo         (line 51: `local_e` at offset `local_16 + 1 = 0x15`)
-/// ```
-///
-/// Initial sum: `local_e = STOCK_WRITE_PHASE1_CK_INIT (0x16 = 22)`,
-/// then accumulate every data byte: `local_e = data[i] + local_e;`
-/// per line 44.
-pub fn write_phase1_steps_stock(data: &[u8; 16]) -> Result<Vec<u8>, StockError> {
+/// LEN=0x14=20 (1+1+16+2); CK = 0x16 + Σdata, where 0x16 = LEN+CMD = 22.
+/// ACK: [`ACK_WRITE_PHASE1`] = `02 01`.
+pub fn write_phase1_steps_stock(data: &[u8; STOCK_WRITE_BATCH_BYTES]) -> Result<Vec<u8>, StockError> {
     if data.len() != STOCK_WRITE_BATCH_BYTES {
         // Compile-time guarantee from `&[u8; 16]`, but defensive in
         // case caller has a mutable view.
         return Err(StockError::WriteBatchWrongSize);
     }
-    let mut packet = vec![0u8; STOCK_WRITE_PHASE1_BYTES];
-    packet[0] = STOCK_MAGIC;
-    // bytes 1..=3 stay zero (memset)
-    packet[4..20].copy_from_slice(data);
-    let mut ck: u16 = STOCK_WRITE_PHASE1_CK_INIT;
-    for &b in data.iter() {
-        ck = ck.wrapping_add(b as u16);
-    }
-    packet[20] = ((ck >> 8) & 0xFF) as u8;
-    packet[21] = (ck & 0xFF) as u8;
-    Ok(packet)
+    Ok(build_stock_frame(STOCK_CMD_WRITE_PHASE1, data))
 }
 
-/// WRITE phase 2 commit packet (6 bytes, fixed contents).
+/// WRITE phase 2 commit bytes (6 bytes, constant): `55 AA 04 05 00 09`.
 ///
-/// Wire layout per Ghidra `_bitmain_pic_write_1704.c` (lines 58-65):
-///
-/// ```text
-/// byte 0: 0x55                          (STOCK_MAGIC; line 61)
-/// byte 1: 0                             (line 63 `local_34._0_1_ = 0`)
-/// byte 2: 0                             (zero from prior memset)
-/// byte 3: 0                             (zero from prior memset)
-/// byte 4: 0                             (zero from prior memset)
-/// byte 5: STOCK_WRITE_PHASE2_TRAILER    (= 0x09; corresponds to `local_e = 9` initial per line 59,
-///                                        which the protocol places at the trailing byte)
-/// ```
-///
-/// Total packet length is 6 bytes (`local_16 = 6` line 64).
+/// LEN=4, CMD=05, CK = 4 + 5 = 0x09 (the pre-E7 module misread 0x09 as a
+/// raw trailer byte; it is the additive checksum of LEN+CMD).
+/// ACK: [`ACK_WRITE_PHASE2`] = `05 01`.
 pub fn write_phase2_steps_stock() -> Vec<u8> {
-    vec![
-        STOCK_MAGIC,                // byte 0
-        0,                          // byte 1
-        0,                          // byte 2
-        0,                          // byte 3
-        0,                          // byte 4
-        STOCK_WRITE_PHASE2_TRAILER, // byte 5
-    ]
+    build_stock_frame(STOCK_CMD_COMMIT, &[])
 }
 
-/// Compute the additive-sum checksum used by stock SEEK / ERASE /
-/// WRITE-phase-1 packets.
+/// RESET command bytes (6 bytes, constant): `55 AA 04 07 00 0B`.
 ///
-/// `initial` is the per-packet initial value (`STOCK_SEEK_CK_INIT` /
-/// `STOCK_ERASE_CK_INC` / `STOCK_WRITE_PHASE1_CK_INIT`). Returns the
-/// 16-bit additive sum (no XOR-out, wrapping addition). The high byte
-/// goes into the packet's `ck_hi` slot, low byte into `ck_lo`.
+/// Response is a 5-byte frame whose first three bytes must equal
+/// [`RESET_RESPONSE_PREFIX`] (`05 07 FE`); stock never checks the tail.
+/// Stock adds a trailing 500 ms wait after RESET. CK = 4 + 7 = 0x0B.
+pub fn reset_steps_stock() -> Vec<u8> {
+    build_stock_frame(STOCK_CMD_RESET, &[])
+}
+
+/// Compute the additive-sum checksum used by every stock frame.
+///
+/// `initial` is the per-frame `LEN + CMD` sum; each payload byte is then
+/// wrapping-added. Returns the 16-bit additive sum (no XOR-out). The high
+/// byte goes into the frame's `CK_HI` slot, low byte into `CK_LO`.
 pub fn compute_checksum_stock(payload: &[u8], initial: u16) -> u16 {
     let mut ck = initial;
     for &b in payload {
@@ -358,21 +336,81 @@ pub fn compute_checksum_stock(payload: &[u8], initial: u16) -> u16 {
     ck
 }
 
+/// One step of the stock master reflash sequence
+/// (`_update_pic_app_program_1704`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StockSequenceStep {
+    /// RESET (`0x07`) — first and last step of the master sequence.
+    Reset,
+    /// Single-shot bulk ERASE (`0x04`).
+    Erase,
+    /// SEEK (`0x01`) to the app-region base word address
+    /// ([`STOCK_APP_START_WORDS`]).
+    Seek(u32),
+    /// WRITE phase 1 (`0x02`) — one 16-byte block.
+    WritePhase1([u8; STOCK_WRITE_BATCH_BYTES]),
+    /// WRITE phase 2 commit (`0x05`).
+    Commit,
+}
+
+impl StockSequenceStep {
+    /// Wire bytes for this step (same output as the corresponding
+    /// `*_steps_stock` builder).
+    pub fn wire_bytes(&self) -> Vec<u8> {
+        match self {
+            StockSequenceStep::Reset => reset_steps_stock(),
+            StockSequenceStep::Erase => erase_steps_stock(),
+            StockSequenceStep::Seek(address) => {
+                // Sequence steps always seek inside the 16-bit envelope.
+                seek_steps_stock(*address).expect("sequence seek address is 16-bit")
+            }
+            StockSequenceStep::WritePhase1(data) => write_phase1_steps_stock(data)
+                .expect("sequence write block is exactly 16 bytes by construction"),
+            StockSequenceStep::Commit => write_phase2_steps_stock(),
+        }
+    }
+}
+
+/// Build the stock master reflash sequence for an app image:
+///
+/// ```text
+/// reset → erase (single) → seek(0x0600) → N × [write ; commit] → reset
+/// ```
+///
+/// `words` must be at most [`STOCK_APP_WORDS`] (2432) and a multiple of
+/// [`STOCK_WRITE_BATCH_WORDS`] (8) — the wire only carries whole 16-byte
+/// blocks. A full stock image (2432 words) yields exactly
+/// [`STOCK_APP_BLOCK_COUNT`] (304) write/commit pairs. Every TX is followed
+/// by (and every read preceded by) [`STOCK_INTER_PHASE_MS`]; RESET adds a
+/// trailing 500 ms. Host-side plan only — no transport consumes it.
+pub fn stock_reflash_sequence(words: &[u16]) -> Result<Vec<StockSequenceStep>, StockError> {
+    if words.len() > STOCK_APP_WORDS {
+        return Err(StockError::HexTooLarge);
+    }
+    if words.len() % STOCK_WRITE_BATCH_WORDS != 0 {
+        return Err(StockError::HexNotBlockAligned);
+    }
+    let mut steps = Vec::with_capacity(3 + 2 * (words.len() / STOCK_WRITE_BATCH_WORDS));
+    steps.push(StockSequenceStep::Reset);
+    steps.push(StockSequenceStep::Erase);
+    steps.push(StockSequenceStep::Seek(STOCK_APP_START_WORDS));
+    let packed = pack_words_msb_first(words);
+    for block in packed.chunks_exact(STOCK_WRITE_BATCH_BYTES) {
+        let mut data = [0u8; STOCK_WRITE_BATCH_BYTES];
+        data.copy_from_slice(block);
+        steps.push(StockSequenceStep::WritePhase1(data));
+        steps.push(StockSequenceStep::Commit);
+    }
+    steps.push(StockSequenceStep::Reset);
+    Ok(steps)
+}
+
 /// Pack a slice of 16-bit firmware words into a byte vector,
 /// MSB-first per word.
 ///
-/// Source: `_update_pic_app_program_1704.c` lines 64-65:
-///
-/// ```text
-/// *(char *)((int)&uStack_13b8 + local_10 * 2)     = (char)(local_20 >> 8);
-/// *(char *)((int)&uStack_13b8 + local_10 * 2 + 1) = (char)local_20;
-/// ```
-///
-/// Each 16-bit word `0xABCD` becomes the two bytes `[0xAB, 0xCD]`.
-/// Returns a vector of length `2 * words.len()` bytes.
-///
-/// **Errata**: this is 16-bit / 2-byte packing, NOT 24-bit / 3-byte
-/// packing as the W4 V2 protocol uses. Q4 of W5b handoff confirms.
+/// Each 16-bit word `0xABCD` becomes the two bytes `[0xAB, 0xCD]` (stock
+/// reads one hex word per text line via `fgets` + `strtoul(…,16)` and packs
+/// hi byte then lo byte). Returns a vector of length `2 * words.len()` bytes.
 pub fn pack_words_msb_first(words: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 * words.len());
     for &w in words {
@@ -386,8 +424,11 @@ pub fn pack_words_msb_first(words: &[u16]) -> Vec<u8> {
 /// line, blank and comment lines skipped). Retained as a host-side parser for
 /// protocol tests; no shipped controller-recovery CLI consumes it.
 ///
-/// Returns the raw 16-bit words in order. Caller is responsible for
-/// `pack_words_msb_first` to convert to wire bytes.
+/// Returns the raw 16-bit words in order, refusing any file larger than the
+/// S19/S21 app region ([`STOCK_APP_WORDS`] = 2432 words) with
+/// [`StockError::HexTooLarge`]. Caller is responsible for block alignment
+/// (checked by [`stock_reflash_sequence`]) and `pack_words_msb_first` to
+/// convert to wire bytes.
 pub fn parse_hex_app_file(path: &Path) -> Result<Vec<u16>, StockError> {
     let text = std::fs::read_to_string(path).map_err(|_| StockError::HexParseError)?;
     let mut words = Vec::new();
@@ -408,6 +449,9 @@ pub fn parse_hex_app_file(path: &Path) -> Result<Vec<u16>, StockError> {
         let w = u16::from_str_radix(&hex4, 16).map_err(|_| StockError::HexParseError)?;
         words.push(w);
     }
+    if words.len() > STOCK_APP_WORDS {
+        return Err(StockError::HexTooLarge);
+    }
     Ok(words)
 }
 
@@ -426,18 +470,14 @@ mod tests {
     // --- Magic + framing constants ---
 
     #[test]
-    fn stock_magic_pinned() {
+    fn stock_frame_sync_pinned() {
         assert_eq!(STOCK_MAGIC, 0x55);
-    }
-
-    #[test]
-    fn stock_erase_marker_pinned() {
-        assert_eq!(STOCK_ERASE_MARKER, 0xAA);
+        assert_eq!(STOCK_MAGIC2, 0xAA);
+        assert_eq!(STOCK_FRAME_SYNC, [0x55, 0xAA]);
     }
 
     #[test]
     fn inter_phase_delay_is_milliseconds_not_microseconds() {
-        // Sanity-check the const and document the W4 handoff erratum:
         // `usleep(300000)` is 300 ms, NOT 300 µs. Future refactor that
         // changes this to a Duration::from_micros call would silently
         // accelerate the protocol 1000×.
@@ -446,73 +486,78 @@ mod tests {
     }
 
     #[test]
-    fn erase_batch_size_is_32_words() {
-        assert_eq!(STOCK_ERASE_BATCH_WORDS, 32);
-    }
-
-    #[test]
     fn write_batch_size_is_16_bytes_not_words() {
-        // W4 handoff erratum (Q4 of W5b handoff): stock uses 16 BYTES,
-        // not 16 WORDS like the W14.C V2 framed protocol. Pinning this
-        // const to its byte-semantics catches a future drift to
-        // `BATCH_MAX (16 words = 48 bytes for V2)`.
+        // Stock uses 16 BYTES per WRITE phase 1 packet, not 16 WORDS like
+        // the W14.C V2 framed protocol (8 words = 16 bytes MSB-first).
         assert_eq!(STOCK_WRITE_BATCH_BYTES, 16);
+        assert_eq!(STOCK_WRITE_BATCH_WORDS, 8);
+    }
+
+    // --- Envelope builder ---
+
+    #[test]
+    fn build_stock_frame_len_counts_itself_through_the_checksum() {
+        // Payloadless frame: LEN = 1 (LEN) + 1 (CMD) + 0 + 2 (CK) = 4.
+        let f = build_stock_frame(0x04, &[]);
+        assert_eq!(&f[..3], &[0x55, 0xAA, 0x04]);
+        assert_eq!(f.len(), 6);
+        // 2-byte payload: LEN = 6 (SEEK shape).
+        let f = build_stock_frame(0x01, &[0x06, 0x00]);
+        assert_eq!(f[2], 0x06);
+        assert_eq!(f.len(), 8);
+        // 16-byte payload: LEN = 0x14 (WRITE phase 1 shape).
+        let f = build_stock_frame(0x02, &[0u8; 16]);
+        assert_eq!(f[2], 0x14);
+        assert_eq!(f.len(), 22);
     }
 
     #[test]
-    fn seek_address_in_words_not_bytes() {
-        // Stock SEEK accepts a word index. The chip multiplies internally
-        // (16-bit words → 2-byte stride). Validate here that 0x0600
-        // (the canonical _update_pic_app_program_1704 start) is below
-        // STOCK_SEEK_MAX_WORDS so the validator accepts it.
-        assert_eq!(STOCK_APP_START_WORDS, 0x0600);
-        assert!(STOCK_APP_START_WORDS <= STOCK_SEEK_MAX_WORDS);
-    }
-
-    // --- ACK signatures ---
-
-    #[test]
-    fn ack_signatures_pinned() {
-        assert_eq!(ACK_SEEK, [0x01, 0x01]);
-        assert_eq!(ACK_ERASE, [0x04, 0x01]);
-        assert_eq!(ACK_WRITE_PHASE1, [0x02, 0x01]);
-        assert_eq!(ACK_WRITE_PHASE2, [0x05, 0x01]);
+    fn build_stock_frame_checksum_is_be_additive_sum_of_len_cmd_payload() {
+        // Payload with a byte-sum that exceeds 0xFF proves the 16-bit width
+        // and the big-endian store: LEN=7 (3 payload + 4), CMD=0x3B,
+        // payload 0xFF*3 -> ck = 7 + 0x3B + 0x2FD = 0x33F -> CK_HI=0x03,
+        // CK_LO=0x3F (trailing two bytes of the 9-byte frame).
+        let f = build_stock_frame(0x3B, &[0xFF, 0xFF, 0xFF]);
+        assert_eq!(f.len(), 9);
+        let ck = ((f[7] as u16) << 8) | f[8] as u16;
+        assert_eq!(ck, 0x07 + 0x3B + 0xFF + 0xFF + 0xFF);
+        assert_eq!((f[7], f[8]), (0x03, 0x3F));
     }
 
     // --- SEEK ---
 
     #[test]
-    fn seek_steps_stock_for_0x600_matches_ghidra() {
-        // Per Ghidra _bitmain_pic_seek_1704.c with address = 0x600:
-        //   local_12 = 0x06 (high byte)
-        //   local_13 = 0x00 (low byte)
-        //   local_e  = 0x06 + 0x00 + 7 = 0x0D
-        //
-        // Packet:
-        //   byte 0: 0x55
-        //   byte 1-3: 0 (uninit)
-        //   byte 4: 0x06 (addr_hi at line 34 `local_20._0_1_ = local_12`)
-        //   byte 5: 0
-        //   byte 6: 0x00 (ck_hi)
-        //   byte 7: 0x0D (ck_lo)
+    fn seek_steps_stock_for_0x600_is_byte_exact() {
+        // Canonical stock seek to the app base (E7 doc worked example):
+        //   55 AA 06 01 06 00 00 0D
+        // LEN=6 (1+1+2+2), CMD=01, payload 06 00 = 0x0600 words (BE),
+        // CK=0x000D = 6+1+6+0+0.
         let bytes = seek_steps_stock(0x0600).expect("0x600 in range");
-        assert_eq!(bytes, vec![0x55, 0, 0, 0, 0x06, 0, 0x00, 0x0D]);
+        assert_eq!(bytes, vec![0x55, 0xAA, 0x06, 0x01, 0x06, 0x00, 0x00, 0x0D]);
         assert_eq!(bytes.len(), STOCK_SEEK_BYTES);
     }
 
     #[test]
-    fn seek_steps_stock_checksum_includes_offset_7() {
-        // Address 0x0000 → ck = 0 + 0 + 7 = 7. Pins the +7 offset.
-        let bytes = seek_steps_stock(0x0000).unwrap();
-        assert_eq!(bytes[6], 0x00);
-        assert_eq!(bytes[7], 0x07);
+    fn seek_steps_stock_envelope_bytes_are_sync_len_cmd() {
+        // The pre-E7 builder emitted zero padding in bytes 1-3
+        // (`55 00 00 00 ..`); those bytes are the sync pair + LEN + CMD.
+        // That dead envelope could never draw the `01 01` SEEK ACK, so
+        // route_by_seek_ack always fell through to V2.
+        let bytes = seek_steps_stock(0x1234).unwrap();
+        assert_eq!(bytes[0], 0x55);
+        assert_eq!(bytes[1], 0xAA);
+        assert_eq!(bytes[2], 0x06, "LEN");
+        assert_eq!(bytes[3], 0x01, "CMD");
+        assert_eq!(bytes[4], 0x12, "addr_hi");
+        assert_eq!(bytes[5], 0x34, "addr_lo");
+        // ck = 6 + 1 + 0x12 + 0x34 = 0x4D.
+        assert_eq!((bytes[6], bytes[7]), (0x00, 0x4D));
     }
 
     #[test]
-    fn seek_steps_stock_byte_0_is_magic_and_byte_4_is_addr_hi() {
-        let bytes = seek_steps_stock(0xAB12).unwrap();
-        assert_eq!(bytes[0], STOCK_MAGIC);
-        assert_eq!(bytes[4], 0xAB);
+    fn seek_steps_stock_address_is_big_endian_words() {
+        let bytes = seek_steps_stock(0xBEEF).unwrap();
+        assert_eq!((bytes[4], bytes[5]), (0xBE, 0xEF));
     }
 
     #[test]
@@ -528,42 +573,13 @@ mod tests {
     // --- ERASE ---
 
     #[test]
-    fn erase_steps_stock_first_iteration_matches_ghidra() {
-        // Iteration 0 → local_13 = 4, local_12 = 8. Packet:
-        //   byte 0: 0x55
-        //   byte 1: 0xAA
-        //   byte 2: 0x04 (local_13)
-        //   byte 3: 0x04 (literal)
-        //   byte 4: 0x00 (ck_hi)
-        //   byte 5: 0x08 (ck_lo)
-        let bytes = erase_steps_stock(0).expect("iter 0");
+    fn erase_steps_stock_is_single_shot_constant_frame() {
+        // E7 doc: ERASE is `55 AA 04 04 00 08` sent ONCE (LEN is the
+        // constant 4, not a per-iteration counter; CK = 4 + 4 = 8).
+        // The pre-E7 model treated byte 2 as `4 + 4*iteration`.
+        let bytes = erase_steps_stock();
         assert_eq!(bytes, vec![0x55, 0xAA, 0x04, 0x04, 0x00, 0x08]);
         assert_eq!(bytes.len(), STOCK_ERASE_BYTES);
-    }
-
-    #[test]
-    fn erase_steps_stock_increments_iteration_marker() {
-        // Iteration 1 → local_13 = 8, local_12 = 12 (0x0C).
-        let bytes = erase_steps_stock(1).expect("iter 1");
-        assert_eq!(bytes[2], 0x08, "byte 2 = local_13 = 4 + 1*4 = 8");
-        assert_eq!(bytes[5], 0x0C, "ck_lo = local_12 = 8 + 4 = 12");
-
-        // Iteration 5 → local_13 = 24 (0x18), local_12 = 28 (0x1C).
-        let bytes5 = erase_steps_stock(5).expect("iter 5");
-        assert_eq!(bytes5[2], 0x18);
-        assert_eq!(bytes5[5], 0x1C);
-    }
-
-    #[test]
-    fn erase_steps_stock_overflows_at_iteration_63() {
-        // local_13 = 4 + 63*4 = 256, which overflows u8. Refuse.
-        // (Stock bmminer never erases that many pages — 1536 words /
-        // 32-word batch = 48 outer iterations max — but the validator
-        // catches a future caller bug.)
-        assert_eq!(
-            erase_steps_stock(63),
-            Err(StockError::EraseIterationOverflow)
-        );
     }
 
     // --- WRITE phase 1 ---
@@ -578,69 +594,230 @@ mod tests {
 
     #[test]
     fn write_phase1_steps_stock_byte_layout() {
-        // Data = [0x10, 0x11, ..., 0x1F]. After the loop:
-        //   byte 0: 0x55
-        //   bytes 1-3: 0 (memset)
+        // Data = [0x10, 0x11, ..., 0x1F]:
+        //   byte 0-1: 55 AA sync
+        //   byte 2: LEN = 0x14
+        //   byte 3: CMD = 0x02
         //   bytes 4-19: data verbatim
-        //   bytes 20-21: ck (initial 0x16 + sum of data 0x10..0x1F)
+        //   bytes 20-21: ck = 0x16 (LEN+CMD) + Σdata
         let data: [u8; 16] = [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
             0x1E, 0x1F,
         ];
         let bytes = write_phase1_steps_stock(&data).unwrap();
         assert_eq!(bytes[0], 0x55);
-        assert_eq!(bytes[1], 0);
-        assert_eq!(bytes[2], 0);
-        assert_eq!(bytes[3], 0);
+        assert_eq!(bytes[1], 0xAA);
+        assert_eq!(bytes[2], 0x14);
+        assert_eq!(bytes[3], 0x02);
         assert_eq!(&bytes[4..20], &data[..]);
-        // Sum: 0x10 + 0x11 + ... + 0x1F = 16 bytes summing to 0x178.
-        // Plus initial 0x16. Total: 0x178 + 0x16 = 0x18E.
+        // Sum of 0x10..=0x1F = 0x178; ck = 0x178 + 0x16 = 0x18E.
         let expected_ck: u16 = data.iter().map(|&b| b as u16).sum::<u16>() + 0x16;
         assert_eq!(expected_ck, 0x018E);
-        assert_eq!(bytes[20], ((expected_ck >> 8) & 0xFF) as u8); // ck_hi
-        assert_eq!(bytes[21], (expected_ck & 0xFF) as u8); // ck_lo
-        assert_eq!(bytes[20], 0x01);
-        assert_eq!(bytes[21], 0x8E);
+        assert_eq!((bytes[20], bytes[21]), (0x01, 0x8E));
     }
 
     #[test]
-    fn write_phase1_steps_stock_checksum_initial_22() {
-        // All-zero data → ck = 0x16 (initial only).
+    fn write_phase1_steps_stock_checksum_is_len_plus_cmd_plus_data() {
+        // All-zero data → ck = LEN(0x14) + CMD(0x02) = 0x16.
         let data = [0u8; 16];
         let bytes = write_phase1_steps_stock(&data).unwrap();
-        assert_eq!(bytes[20], 0x00, "ck_hi for zero data + 0x16 init");
-        assert_eq!(bytes[21], 0x16, "ck_lo = STOCK_WRITE_PHASE1_CK_INIT");
-    }
-
-    #[test]
-    fn write_phase1_steps_stock_checksum_includes_data() {
+        assert_eq!((bytes[20], bytes[21]), (0x00, 0x16));
         // Single-bit data difference must shift ck by exactly 1.
-        let mut data = [0u8; 16];
-        let zero_bytes = write_phase1_steps_stock(&data).unwrap();
-        data[7] = 1; // flip one byte
-        let one_bytes = write_phase1_steps_stock(&data).unwrap();
-        let zero_ck = ((zero_bytes[20] as u16) << 8) | zero_bytes[21] as u16;
-        let one_ck = ((one_bytes[20] as u16) << 8) | one_bytes[21] as u16;
+        let mut data1 = data;
+        data1[7] = 1;
+        let bytes1 = write_phase1_steps_stock(&data1).unwrap();
+        let zero_ck = ((bytes[20] as u16) << 8) | bytes[21] as u16;
+        let one_ck = ((bytes1[20] as u16) << 8) | bytes1[21] as u16;
         assert_eq!(one_ck.wrapping_sub(zero_ck), 1);
     }
 
-    // --- WRITE phase 2 ---
+    // --- WRITE phase 2 (commit) ---
 
     #[test]
-    fn write_phase2_steps_stock_fixed_6_bytes() {
+    fn write_phase2_steps_stock_is_byte_exact_commit_frame() {
+        // `55 AA 04 05 00 09` — LEN=4, CMD=05, CK = 4 + 5 = 0x09.
+        // The pre-E7 builder emitted `55 00 00 00 00 09`, misreading the
+        // trailing 0x09 as a raw trailer byte instead of the checksum.
         let bytes = write_phase2_steps_stock();
-        assert_eq!(bytes, vec![0x55, 0, 0, 0, 0, 0x09]);
+        assert_eq!(bytes, vec![0x55, 0xAA, 0x04, 0x05, 0x00, 0x09]);
         assert_eq!(bytes.len(), STOCK_WRITE_PHASE2_BYTES);
     }
 
+    // --- RESET ---
+
     #[test]
-    fn write_phase2_steps_stock_trailer_is_local_e_initial() {
-        // Per Ghidra _bitmain_pic_write_1704.c:59 `local_e = 9;`. The
-        // 0x09 trailer corresponds to that initial sum value being
-        // committed at the packet's trailing byte position.
-        let bytes = write_phase2_steps_stock();
-        assert_eq!(bytes[5], STOCK_WRITE_PHASE2_TRAILER);
-        assert_eq!(STOCK_WRITE_PHASE2_TRAILER, 0x09);
+    fn reset_steps_stock_is_byte_exact_reset_frame() {
+        // `55 AA 04 07 00 0B` — CK = 4 + 7 = 0x0B. Response is a 5-byte
+        // frame whose first three bytes stock checks as `05 07 FE`.
+        let bytes = reset_steps_stock();
+        assert_eq!(bytes, vec![0x55, 0xAA, 0x04, 0x07, 0x00, 0x0B]);
+        assert_eq!(bytes.len(), STOCK_RESET_BYTES);
+        assert_eq!(RESET_RESPONSE_PREFIX, [0x05, 0x07, 0xFE]);
+    }
+
+    // --- ACK parsing ---
+
+    #[test]
+    fn ack_signatures_are_cmd_echo_plus_ok_status() {
+        assert_eq!(ACK_SEEK, [0x01, 0x01]);
+        assert_eq!(ACK_ERASE, [0x04, 0x01]);
+        assert_eq!(ACK_WRITE_PHASE1, [0x02, 0x01]);
+        assert_eq!(ACK_WRITE_PHASE2, [0x05, 0x01]);
+        for (cmd, ack) in [
+            (STOCK_CMD_SEEK, ACK_SEEK),
+            (STOCK_CMD_ERASE, ACK_ERASE),
+            (STOCK_CMD_WRITE_PHASE1, ACK_WRITE_PHASE1),
+            (STOCK_CMD_COMMIT, ACK_WRITE_PHASE2),
+        ] {
+            assert_eq!(ack, [cmd, ACK_STATUS_OK]);
+            assert!(stock_ack_ok(cmd, ack));
+        }
+    }
+
+    #[test]
+    fn stock_ack_ok_rejects_mismatches() {
+        // Wrong echo, wrong status, swapped bytes, garbage — all refuse.
+        assert!(!stock_ack_ok(STOCK_CMD_SEEK, [0x01, 0x00]));
+        assert!(!stock_ack_ok(STOCK_CMD_SEEK, [0x02, 0x01]));
+        assert!(!stock_ack_ok(STOCK_CMD_SEEK, [0x01, 0x01 + 1]));
+        assert!(!stock_ack_ok(STOCK_CMD_ERASE, [0x01, 0x01]));
+        assert!(!stock_ack_ok(STOCK_CMD_COMMIT, [0xFF, 0xFF]));
+        // Cross-phase ACK against the wrong probe must fail closed —
+        // mirrors route_by_seek_ack's V2 fallback rationale.
+        assert!(!stock_ack_ok(STOCK_CMD_SEEK, ACK_ERASE));
+        assert!(!stock_ack_ok(STOCK_CMD_SEEK, ACK_WRITE_PHASE1));
+    }
+
+    // --- Geometry ---
+
+    #[test]
+    fn app_region_is_2432_words_304_blocks() {
+        // E7 doc: app region 0x600..=0xF7F = 2432 words = 4864 bytes =
+        // 304 16-byte blocks. The pre-E7 cap of 1536 words was half the
+        // real S19/S21 image.
+        assert_eq!(STOCK_APP_START_WORDS, 0x0600);
+        assert_eq!(STOCK_APP_END_WORDS, 0x0F7F);
+        assert_eq!(
+            STOCK_APP_WORDS,
+            (STOCK_APP_END_WORDS - STOCK_APP_START_WORDS + 1) as usize
+        );
+        assert_eq!(STOCK_APP_WORDS, 2432);
+        assert_eq!(STOCK_APP_WORDS * 2, 4864);
+        assert_eq!(STOCK_APP_WORDS * 2 / STOCK_WRITE_BATCH_BYTES, 304);
+        assert_eq!(STOCK_APP_BLOCK_COUNT, 304);
+        assert!(STOCK_APP_START_WORDS <= STOCK_SEEK_MAX_WORDS);
+    }
+
+    #[test]
+    fn parse_hex_app_file_accepts_2432_words_and_refuses_one_more() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("e7_stock_hex_cap_{}.txt", std::process::id()));
+        let mut f = std::fs::File::create(&path).expect("create temp hex");
+        for _ in 0..STOCK_APP_WORDS {
+            writeln!(f, "ABCD").unwrap();
+        }
+        drop(f);
+        let words = parse_hex_app_file(&path).expect("2432 words fits the app region");
+        assert_eq!(words.len(), STOCK_APP_WORDS);
+        let _ = std::fs::remove_file(&path);
+
+        let path_over = dir.join(format!("e7_stock_hex_over_{}.txt", std::process::id()));
+        let mut f = std::fs::File::create(&path_over).expect("create temp hex");
+        for _ in 0..(STOCK_APP_WORDS + 1) {
+            writeln!(f, "0000").unwrap();
+        }
+        drop(f);
+        assert_eq!(
+            parse_hex_app_file(&path_over),
+            Err(StockError::HexTooLarge)
+        );
+        let _ = std::fs::remove_file(&path_over);
+    }
+
+    // --- Stock master sequence ---
+
+    #[test]
+    fn stock_reflash_sequence_order_matches_stock_master_sequence() {
+        // reset → erase (single) → seek(0x600) → N × [write ; commit] → reset.
+        let words = [0x1234u16; 8]; // one 16-byte block
+        let steps = stock_reflash_sequence(&words).unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                StockSequenceStep::Reset,
+                StockSequenceStep::Erase,
+                StockSequenceStep::Seek(STOCK_APP_START_WORDS),
+                StockSequenceStep::WritePhase1([0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34]),
+                StockSequenceStep::Commit,
+                StockSequenceStep::Reset,
+            ]
+        );
+    }
+
+    #[test]
+    fn stock_reflash_sequence_full_image_is_304_write_commit_pairs() {
+        let words = vec![0x00AAu16; STOCK_APP_WORDS];
+        let steps = stock_reflash_sequence(&words).unwrap();
+        // reset + erase + seek + 304×2 + reset = 612 steps.
+        assert_eq!(steps.len(), 3 + 2 * STOCK_APP_BLOCK_COUNT + 1);
+        assert_eq!(steps.len(), 612);
+        assert_eq!(steps[0], StockSequenceStep::Reset);
+        assert_eq!(steps[1], StockSequenceStep::Erase);
+        assert_eq!(steps[2], StockSequenceStep::Seek(0x0600));
+        // Write/commit strictly alternate through the body.
+        let body = &steps[3..3 + 2 * STOCK_APP_BLOCK_COUNT];
+        for (i, pair) in body.chunks_exact(2).enumerate() {
+            assert!(
+                matches!(pair[0], StockSequenceStep::WritePhase1(_)),
+                "step {} must be a write",
+                3 + 2 * i
+            );
+            assert_eq!(pair[1], StockSequenceStep::Commit);
+        }
+        assert_eq!(*steps.last().unwrap(), StockSequenceStep::Reset);
+        // Exactly one erase in the whole sequence (single-shot model).
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| **s == StockSequenceStep::Erase)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn stock_reflash_sequence_step_wire_bytes_match_builders() {
+        let words = [0xBEEFu16, 0x0000, 0x1234, 0x5678, 0x9ABC, 0x0DEF, 0x1111, 0x2222];
+        let steps = stock_reflash_sequence(&words).unwrap();
+        assert_eq!(steps[0].wire_bytes(), reset_steps_stock());
+        assert_eq!(steps[1].wire_bytes(), erase_steps_stock());
+        assert_eq!(
+            steps[2].wire_bytes(),
+            seek_steps_stock(STOCK_APP_START_WORDS).unwrap()
+        );
+        let expected_block: [u8; 16] = [
+            0xBE, 0xEF, 0x00, 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0x0D, 0xEF, 0x11, 0x11,
+            0x22, 0x22,
+        ];
+        assert_eq!(
+            steps[3].wire_bytes(),
+            write_phase1_steps_stock(&expected_block).unwrap()
+        );
+        assert_eq!(steps[4].wire_bytes(), write_phase2_steps_stock());
+        assert_eq!(steps[5].wire_bytes(), reset_steps_stock());
+    }
+
+    #[test]
+    fn stock_reflash_sequence_enforces_cap_and_block_alignment() {
+        assert_eq!(
+            stock_reflash_sequence(&vec![0u16; STOCK_APP_WORDS + 8]),
+            Err(StockError::HexTooLarge)
+        );
+        // 9 words is not a multiple of 8 (16-byte block).
+        assert_eq!(
+            stock_reflash_sequence(&[0u16; 9]),
+            Err(StockError::HexNotBlockAligned)
+        );
     }
 
     // --- compute_checksum_stock ---
@@ -659,8 +836,7 @@ mod tests {
 
     #[test]
     fn pack_words_msb_first_byte_order() {
-        // 0x1234 → [0x12, 0x34] (MSB first per Ghidra
-        // _update_pic_app_program_1704 lines 64-65).
+        // 0x1234 → [0x12, 0x34] (MSB first — stock packs hi then lo byte).
         assert_eq!(pack_words_msb_first(&[0x1234]), vec![0x12, 0x34]);
         assert_eq!(
             pack_words_msb_first(&[0xABCD, 0xEF01]),
@@ -671,8 +847,7 @@ mod tests {
 
     #[test]
     fn pack_words_msb_first_length_is_2x() {
-        // Pin the 2-byte stride. Q4 W5b handoff erratum: stock uses
-        // 16-bit words / 2 bytes per word, NOT 24-bit / 3 bytes per
+        // Pin the 2-byte stride: 16-bit words, NOT 24-bit / 3 bytes per
         // word like the W14.C V2 framed protocol.
         let words = vec![0u16; 1024];
         assert_eq!(pack_words_msb_first(&words).len(), 2048);
@@ -683,7 +858,7 @@ mod tests {
     #[test]
     fn parse_hex_app_file_basic() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("w15b_stock_hex_basic_{}.txt", std::process::id()));
+        let path = dir.join(format!("e7_stock_hex_basic_{}.txt", std::process::id()));
         let mut f = std::fs::File::create(&path).expect("create temp hex");
         writeln!(f, "1234").unwrap();
         writeln!(f, "ABCD").unwrap();
@@ -699,7 +874,7 @@ mod tests {
     #[test]
     fn parse_hex_app_file_rejects_invalid() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("w15b_stock_hex_invalid_{}.txt", std::process::id()));
+        let path = dir.join(format!("e7_stock_hex_invalid_{}.txt", std::process::id()));
         let mut f = std::fs::File::create(&path).expect("create temp hex");
         writeln!(f, "ZZZZ").unwrap();
         drop(f);
@@ -725,12 +900,13 @@ mod tests {
     #[test]
     fn packet_lengths_consistent_with_constants() {
         assert_eq!(seek_steps_stock(0).unwrap().len(), STOCK_SEEK_BYTES);
-        assert_eq!(erase_steps_stock(0).unwrap().len(), STOCK_ERASE_BYTES);
+        assert_eq!(erase_steps_stock().len(), STOCK_ERASE_BYTES);
         assert_eq!(
             write_phase1_steps_stock(&[0u8; 16]).unwrap().len(),
             STOCK_WRITE_PHASE1_BYTES
         );
         assert_eq!(write_phase2_steps_stock().len(), STOCK_WRITE_PHASE2_BYTES);
+        assert_eq!(reset_steps_stock().len(), STOCK_RESET_BYTES);
     }
 
     #[test]

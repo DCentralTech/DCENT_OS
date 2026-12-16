@@ -37,6 +37,19 @@
 //! unconfirmed). The S9/S9i/S9j bare PIC16 law (`55 AA 15 01` / `55 AA 16` at
 //! 0x55-0x57) likewise rides only the standard BM1387 PIC16 admission, never
 //! this module.
+//!
+//! §9.6 chain law on the Amlogic multi-UART path (wave-11; E15 §9.6,
+//! `dcentrald_common::chain_nonce_space`): on a native-exact multi-UART set
+//! each UART serves exactly one PROVEN chain index (S19k logical chains via
+//! `S19K_NATIVE_LOGICAL_CHAIN_ROUTES`; S21/modern-AML physical slots via
+//! `s21_routes`), so the historical one-frame broadcast SPLITS into per-UART
+//! work bodies whose starting nonce carries that chain's tag
+//! (`MultiChainTagLaw` + `chain_nonce_space::retag_serial_work_body`) and
+//! every returned job-response nonce nibble is cross-checked against its
+//! route's slot (`ChainTagLedger`) — an accounting observable, never a share
+//! gate. S19k Track-1 passthrough stays on the verbatim broadcast (its
+//! tty→board mapping is unproven); slot 0 is byte-identical to the proven
+//! zero-fill form everywhere.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString};
@@ -70,9 +83,16 @@ mod classic_aml_work;
 mod classic_aml_runtime;
 mod bm1366_xp_native;
 pub(crate) mod bm1366_native_no_work;
+pub mod cv1835;
+pub mod cv1835_enumeration;
 mod modern_native_population;
 mod s19k_native_identity;
+mod s21_board_temps;
 mod s21_native_identity;
+#[path = "serial_fan_io.rs"]
+mod serial_fan_io;
+use serial_fan_io::{FanIoClient, PreWatchdogFanIo, Operation as FanIoOperation,
+    CoolingContinuation, NoPicCommandFinish, FAN_IO_DEADLINE, FAN_IO_POLL};
 use s19k_native_identity::S19kNativeIdentityReceipt;
 
 use crate::s19k_endurance::{
@@ -240,7 +260,7 @@ use dcentrald_common::s19k_braiins_tmp_deploy::{
     classify_s19k_ephemeral_journal_destination, S19kEphemeralJournalDestination,
 };
 use dcentrald_common::{
-    apply_safety_action, bm1397plus_addr_interval, classify_s19k_post_clean_nonce,
+    bm1397plus_addr_interval, classify_s19k_post_clean_nonce,
     classify_serial_rx_interval, plan_bm1397plus_chain_inactive_burst,
     plan_bm1397plus_set_address_ladder, plan_misc_ctrl_triple_write_broadcast,
     plan_misc_ctrl_triple_write_chip, plan_serial_bring_up,
@@ -324,7 +344,7 @@ use dcentrald_common::{
     s19k_should_log_full_work_frame, s19k_track1_rx_death_parser_note,
     s19k_uart_trans_job::BRAIINS_TTYS_THIRD,
     safe_off_voltage_rail, ChainTransportKind, ControllerHeartbeatObservation,
-    DispatchRevocationCause, HeartbeatRequirement, PowerCut, S19kCleanFunnel,
+    DispatchRevocationCause, HeartbeatRequirement, S19kCleanFunnel,
     S19kPostCleanNonceClass, SafetyAction, SerialBringUpPlanParams, SerialBringUpPluginKind,
     SerialMiningEngineBookkeeping, SerialRxIntervalState, ThermalSafetyState, TransportOp,
     WatchdogSafetyState, WorkDispatchAdmissionReceipt, WorkDispatchLifecycle,
@@ -747,6 +767,50 @@ const BM1366_SERIAL_TX_BURST: usize = 1;
 /// live403: `for _ in 0..31` after the first nonce made 1 TX per ~32 RX
 /// (792 MULTI_RX / 25 UART work). BM1366 skips that follow-up drain.
 const BM1366_SERIAL_RX_FOLLOWUP_DRAIN: usize = 0;
+/// FIX-H / H-01 (2026-11-03): BM1366-only BUFFERED nonce drain — the honest
+/// partial while the live401-408 UART deaths stay un-root-caused (bench unit
+/// required). The wire-polling drain above stays 0; this drain only takes
+/// frames ALREADY buffered by the primary poll round (multi `pending_rx` +
+/// per-backend `rx_buf`), never issues a wire read, never issues a TX, and
+/// is time-boxed by `SERIAL_RX_BUFFERED_DRAIN_BUDGET`.
+///
+/// Rate math (adversarial campaign H-01): 21 TH/s at ticket difficulty 256
+/// produces 21e12 / (2^32 * 256) ≈ 19.1 nonce frames/s across the two UART
+/// paths. The actor loop is TX-paced at `BM1366_SERIAL_TX_MIN_INTERVAL_MS`
+/// = 120 ms (a live-death workaround that must STAY), so the consumer sees
+/// ≈ 8.33 loops/s and the previous 1-frame-per-loop pickup ceiling was
+/// 8.33 frames/s — a 2.3× deficit that backs up the nonce path. Demand is
+/// 19.1 / 8.33 ≈ 2.3 frames/loop. The primary read returns 1; this drain
+/// adds up to 8 ⇒ 9 frames/loop ≈ 74.9 frames/s ≈ 3.9× the diff-256 demand
+/// and ≈ 2× a diff-128 (38.2/s ⇒ 4.6/loop) or 27 TH/s demand. 8 (not 16)
+/// keeps the worst per-loop event burst at 9 against the 2048-deep
+/// `S19K_TRACK1_RX_CHANNEL` while holding ≥ 2× margin over every observed
+/// configuration. Loop-time cost: buffered takes are µs each, and the
+/// wall-clock box below bounds the whole drain even if a backend's frame
+/// assembler is pathologically large.
+const BM1366_SERIAL_RX_BUFFERED_DRAIN: usize = 8;
+/// Wall-clock box for the buffered follow-up drain. Buffered extraction is
+/// pure memory work (µs per frame), so 4 ms bounds the drain at ≥ 3× its
+/// worst realistic cost (16 frames × ~0.1 ms) while guaranteeing it can
+/// never approach, let alone extend, the 120 ms TX-pacing loop cadence.
+const SERIAL_RX_BUFFERED_DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// HP-02 (2026-11-03, hash-parity round 2): quiet-route probe interval for
+/// the multi-UART nonce round. A backend whose last wire visit returned no
+/// frame is skipped for this long before it is probed again; any returned
+/// frame or read error clears the quiet state immediately, and bytes that
+/// arrive during a skip buffer in the kernel tty (the probe's readiness
+/// poll returns instantly once bytes are pending), so nothing is lost.
+/// 100 ms is the VTIME=1 window this lane was originally tuned around:
+/// a silent route now waits out ITS OWN 100 ms window in one 10 ms bounded
+/// probe slot per interval, instead of imposing a ~100 ms blocking read on
+/// every sibling's round (HP-02 degraded math: pickup ~210 frames/s
+/// against the ~364 frames/s diff-128 demand at stock S21 200 TH/s —
+/// ~121 frames/s per chain, one frame every ~8.2 ms). With the poll gate
+/// (`read_response_timeout`) plus this probe interval, two live chains at
+/// full demand keep a pickup ceiling far above demand while one chain is
+/// RX-silent; a recovering chain is picked back up within one interval
+/// plus one nonce budget.
+const MULTI_UART_QUIET_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_SERIAL_RX_FOLLOWUP_DRAIN: usize = 31;
 /// live404 hashed 21 TH/s through T+25 after a one-shot discover re-arm, then
 /// both ports cliffed ~T+30. Refresh ticket+HCN on the actor (not GPIO / native).
@@ -758,6 +822,64 @@ const BM1366_SERIAL_TX_MIN_INTERVAL_MS: u64 = 120;
 const WORK_HISTORY_PER_ID: usize = dcentrald_common::DEFAULT_WORK_HISTORY_PER_ID;
 const BM1398_WORK_HISTORY_PER_ID: usize = dcentrald_common::BM1398_WORK_HISTORY_PER_ID;
 const AMLOGIC_TEMP_STARTUP_GRACE_S: u64 = 30;
+const AMLOGIC_STARTUP_TEMPERATURE_READ_BUDGET: Duration = Duration::from_millis(750);
+const AMLOGIC_STARTUP_TEMPERATURE_RETRY: Duration = Duration::from_secs(2);
+
+fn require_nopic_startup_thermal_window(
+    shutdown: &CancellationToken,
+    startup_deadline: Instant,
+    now: Instant,
+) -> Result<()> {
+    if shutdown.is_cancelled() || now >= startup_deadline {
+        anyhow::bail!(
+            "NoPic powered startup cancelled or deadline elapsed before ASIC initialization"
+        );
+    }
+    Ok(())
+}
+
+fn nopic_startup_thermal_ready(
+    shutdown: &CancellationToken,
+    startup_deadline: Instant,
+    required_coverage_complete: bool,
+) -> Result<bool> {
+    require_nopic_startup_thermal_window(shutdown, startup_deadline, Instant::now())?;
+    Ok(required_coverage_complete)
+}
+
+async fn wait_nopic_startup_temperature_retry(
+    shutdown: &CancellationToken,
+    startup_deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    require_nopic_startup_thermal_window(shutdown, startup_deadline, now)?;
+    let wake = startup_deadline.min(now + AMLOGIC_STARTUP_TEMPERATURE_RETRY);
+    tokio::select! {
+        _ = shutdown.cancelled() => {},
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => {},
+    }
+    require_nopic_startup_thermal_window(shutdown, startup_deadline, Instant::now())
+}
+
+async fn sample_nopic_startup_temperatures(
+    port: dcentrald_hal::platform::amlogic::AmlogicThermalPort,
+    shutdown: &CancellationToken,
+    startup_deadline: Instant,
+) -> Result<dcentrald_hal::platform::amlogic::AmlogicTemperatureSnapshot> {
+    require_nopic_startup_thermal_window(shutdown, startup_deadline, Instant::now())?;
+    let shutdown = shutdown.clone();
+    // Join the worker even after a shutdown request. It rechecks its admission
+    // after queueing and stops before submitting any additional endpoint query.
+    tokio::task::spawn_blocking(move || {
+        let now = Instant::now();
+        require_nopic_startup_thermal_window(&shutdown, startup_deadline, now)?;
+        let deadline = startup_deadline.min(now + AMLOGIC_STARTUP_TEMPERATURE_READ_BUDGET);
+        Ok(port.read_board_temperatures_while_active(deadline, || !shutdown.is_cancelled()))
+    })
+    .await
+    .context("NoPic startup thermal worker did not complete")?
+}
+
 const AMLOGIC_TEMP_MISS_LIMIT: u8 = 3;
 const AMLOGIC_THERMAL_RESTART_DELAY_S: u64 = 60;
 const AMLOGIC_FAN_SPINUP_ATTEMPTS: u32 = 3;
@@ -841,7 +963,7 @@ impl SerialActorTopology {
 /// watchdog compositions. Exact variants can be activated only once from the
 /// watchdog-issued actor owner; a pending legacy route is materialized lazily
 /// before its first registration.
-enum SerialRuntimeThreads {
+enum SerialRuntimeThreadRoster {
     Pending(Option<CancellationToken>),
     Legacy(RuntimeThreadGuard),
     NoPic(FixedThreadRosterGuard<NoPicSerialThreadSlot>),
@@ -869,14 +991,39 @@ enum ExactSerialActorCloseoutAdmission {
     Am2Runtime(ThreadRosterRuntimeAdmission<Am2SerialThreadSlot>),
 }
 
+struct SerialRuntimeThreads {
+    roster: SerialRuntimeThreadRoster,
+    // SAME one-shot pre-watchdog native owner, even after handle transfer.
+    fan_io: Option<PreWatchdogFanIo>,
+    track1_fan_sampler: bool,
+}
+
 impl SerialRuntimeThreads {
     fn new() -> Self {
-        Self::Pending(Some(CancellationToken::new()))
+        Self { roster: SerialRuntimeThreadRoster::Pending(Some(CancellationToken::new())), fan_io: None, track1_fan_sampler: false }
     }
 
+    fn bind_fan_io(&mut self, fan: Arc<dyn FanAccess>) -> Result<FanIoClient> {
+        if let Some(owner) = &self.fan_io {
+            anyhow::ensure!(owner.matches(&fan), "serial cooling attempted to substitute its fan owner");
+            return Ok(owner.client());
+        }
+        anyhow::ensure!(!self.track1_fan_sampler, "Track-1 retains its independent sampler");
+        let cancellation = match &self.roster {
+            SerialRuntimeThreadRoster::Pending(Some(token)) => token.clone(),
+            _ => anyhow::bail!("fan-I/O owner must be reserved before runtime roster activation"),
+        };
+        let owner = PreWatchdogFanIo::start(fan, cancellation)?;
+        let client = owner.client();
+        self.fan_io = Some(owner);
+        Ok(client)
+    }
+
+    fn fan_io_client(&self) -> Option<FanIoClient> { self.fan_io.as_ref().map(|owner| owner.client()) }
+
     fn activate_nopic(&mut self, owner: ThreadRosterOwner<NoPicSerialThreadSlot>) -> Result<()> {
-        let token = match self {
-            Self::Pending(token) => token
+        let token = match &mut self.roster {
+            SerialRuntimeThreadRoster::Pending(token) => token
                 .take()
                 .context("serial runtime cancellation owner was already consumed")?,
             _ => anyhow::bail!("NoPic serial actor roster was activated after registration began"),
@@ -887,7 +1034,10 @@ impl SerialRuntimeThreads {
             false,
             "native NoPic route has no inherited-rails Track-1 safety sampler",
         )?;
-        *self = Self::NoPic(guard);
+        let owner = self.fan_io.as_mut().context("native NoPic activation lacks pre-watchdog fan-I/O custody")?;
+        let slot = guard.reserve(NoPicSerialThreadSlot::FanIo)?;
+        slot.attach(owner.transfer()?);
+        self.roster = SerialRuntimeThreadRoster::NoPic(guard);
         Ok(())
     }
 
@@ -895,13 +1045,18 @@ impl SerialRuntimeThreads {
         &mut self,
         owner: ThreadRosterOwner<NoPicSerialThreadSlot>,
     ) -> Result<()> {
-        let token = match self {
-            Self::Pending(token) => token
+        let token = match &mut self.roster {
+            SerialRuntimeThreadRoster::Pending(token) => token
                 .take()
                 .context("serial runtime cancellation owner was already consumed")?,
             _ => anyhow::bail!("S19k Track-1 actor roster was activated after registration began"),
         };
-        *self = Self::NoPic(owner.activate(token));
+        anyhow::ensure!(self.fan_io.is_none(), "Track-1 cannot substitute a started serial fan-I/O owner");
+        let mut guard = owner.activate(token);
+        guard.resolve_conditional(NoPicSerialThreadSlot::FanIo, false,
+            "Track-1 retains its dedicated thermal/tach safety sampler")?;
+        self.track1_fan_sampler = true;
+        self.roster = SerialRuntimeThreadRoster::NoPic(guard);
         Ok(())
     }
 
@@ -909,8 +1064,8 @@ impl SerialRuntimeThreads {
         &mut self,
         spawn: impl FnOnce(CancellationToken) -> Result<std::thread::JoinHandle<()>>,
     ) -> Result<()> {
-        match self {
-            Self::NoPic(guard) => {
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::NoPic(guard) => {
                 let cancellation = guard.cancellation_token();
                 let slot = guard.reserve(NoPicSerialThreadSlot::Track1SafetySampler)?;
                 let handle = spawn(cancellation)?;
@@ -924,43 +1079,52 @@ impl SerialRuntimeThreads {
     }
 
     fn activate_am2(&mut self, owner: ThreadRosterOwner<Am2SerialThreadSlot>) -> Result<()> {
-        let token = match self {
-            Self::Pending(token) => token
+        let token = match &mut self.roster {
+            SerialRuntimeThreadRoster::Pending(token) => token
                 .take()
                 .context("serial runtime cancellation owner was already consumed")?,
             _ => anyhow::bail!("AM2 serial actor roster was activated after registration began"),
         };
-        *self = Self::Am2(owner.activate(token));
+        let mut guard = owner.activate(token);
+        let owner = self.fan_io.as_mut().context("AM2 activation lacks pre-watchdog fan-I/O custody")?;
+        let slot = guard.reserve(Am2SerialThreadSlot::FanIo)?;
+        slot.attach(owner.transfer()?);
+        self.roster = SerialRuntimeThreadRoster::Am2(guard);
         Ok(())
     }
 
     fn ensure_legacy(&mut self) -> Result<()> {
-        if let Self::Pending(token) = self {
+        if let SerialRuntimeThreadRoster::Pending(token) = &mut self.roster {
             let token = token
                 .take()
                 .context("serial runtime cancellation owner was already consumed")?;
-            *self = Self::Legacy(RuntimeThreadGuard::new(token));
+            let mut guard = RuntimeThreadGuard::new(token);
+            if let Some(owner) = self.fan_io.as_mut() {
+                guard.push(serial_fan_io::FAN_IO_NAME, owner.transfer()?);
+            }
+            self.roster = SerialRuntimeThreadRoster::Legacy(guard);
         }
         Ok(())
     }
 
     fn cancellation_token(&mut self) -> Result<CancellationToken> {
         self.ensure_legacy()?;
-        match self {
-            Self::Legacy(guard) => Ok(guard.cancellation_token()),
-            Self::NoPic(guard) => Ok(guard.cancellation_token()),
-            Self::Am2(guard) => Ok(guard.cancellation_token()),
-            Self::Pending(_) => unreachable!("legacy activation handled above"),
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::Legacy(guard) => Ok(guard.cancellation_token()),
+            SerialRuntimeThreadRoster::NoPic(guard) => Ok(guard.cancellation_token()),
+            SerialRuntimeThreadRoster::Am2(guard) => Ok(guard.cancellation_token()),
+            SerialRuntimeThreadRoster::Pending(_) => unreachable!("legacy activation handled above"),
         }
     }
 
     fn request_stop(&self) {
-        match self {
-            Self::Pending(Some(token)) => token.cancel(),
-            Self::Pending(None) => {}
-            Self::Legacy(guard) => guard.request_stop(),
-            Self::NoPic(guard) => guard.request_stop(),
-            Self::Am2(guard) => guard.request_stop(),
+        if let Some(owner) = &self.fan_io { owner.client().close_ordinary(); }
+        match &self.roster {
+            SerialRuntimeThreadRoster::Pending(Some(token)) => token.cancel(),
+            SerialRuntimeThreadRoster::Pending(None) => {}
+            SerialRuntimeThreadRoster::Legacy(guard) => guard.request_stop(),
+            SerialRuntimeThreadRoster::NoPic(guard) => guard.request_stop(),
+            SerialRuntimeThreadRoster::Am2(guard) => guard.request_stop(),
         }
     }
 
@@ -968,15 +1132,15 @@ impl SerialRuntimeThreads {
         &mut self,
         slot: Am2SerialThreadSlot,
     ) -> Result<ThreadSlotReservation<'_, Am2SerialThreadSlot>> {
-        match self {
-            Self::Am2(guard) => guard.reserve(slot),
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::Am2(guard) => guard.reserve(slot),
             _ => anyhow::bail!("AM2 serial actor reservation used outside the exact AM2 roster"),
         }
     }
 
     fn resolve_am2_apw(&mut self, smart_psu_present: bool) -> Result<()> {
-        match self {
-            Self::Am2(guard) => guard.resolve_conditional(
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::Am2(guard) => guard.resolve_conditional(
                 Am2SerialThreadSlot::ApwHeartbeat,
                 smart_psu_present,
                 "exact AM2 route uses an explicit non-smart PSU bypass",
@@ -987,9 +1151,9 @@ impl SerialRuntimeThreads {
 
     fn reserve_serial_io(&mut self, legacy_name: &'static str) -> Result<SerialIoReservation<'_>> {
         self.ensure_legacy()?;
-        match self {
-            Self::Legacy(guard) => Ok(SerialIoReservation::Legacy { guard, legacy_name }),
-            Self::NoPic(guard) => {
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::Legacy(guard) => Ok(SerialIoReservation::Legacy { guard, legacy_name }),
+            SerialRuntimeThreadRoster::NoPic(guard) => {
                 anyhow::ensure!(
                     legacy_name == NoPicSerialThreadSlot::SerialIo.name(),
                     "NoPic exact serial roster refuses alternate I/O actor {legacy_name}"
@@ -998,7 +1162,7 @@ impl SerialRuntimeThreads {
                     guard.reserve(NoPicSerialThreadSlot::SerialIo)?,
                 ))
             }
-            Self::Am2(guard) => {
+            SerialRuntimeThreadRoster::Am2(guard) => {
                 anyhow::ensure!(
                     legacy_name == Am2SerialThreadSlot::SerialIo.name(),
                     "AM2 exact serial roster refuses alternate I/O actor {legacy_name}"
@@ -1007,7 +1171,7 @@ impl SerialRuntimeThreads {
                     guard.reserve(Am2SerialThreadSlot::SerialIo)?,
                 ))
             }
-            Self::Pending(_) => unreachable!("legacy activation handled above"),
+            SerialRuntimeThreadRoster::Pending(_) => unreachable!("legacy activation handled above"),
         }
     }
 
@@ -1023,12 +1187,12 @@ impl SerialRuntimeThreads {
     }
 
     fn reserve_pic_heartbeat(&mut self) -> Result<ThreadSlotReservation<'_, Am2SerialThreadSlot>> {
-        match self {
-            Self::Am2(guard) => guard.reserve(Am2SerialThreadSlot::DspicHeartbeat),
-            Self::Pending(_) | Self::Legacy(_) => anyhow::bail!(
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::Am2(guard) => guard.reserve(Am2SerialThreadSlot::DspicHeartbeat),
+            SerialRuntimeThreadRoster::Pending(_) | SerialRuntimeThreadRoster::Legacy(_) => anyhow::bail!(
                 "legacy serial routes cannot register a PIC heartbeat; exact AM2 BM1362 actor authority is required"
             ),
-            Self::NoPic(_) => {
+            SerialRuntimeThreadRoster::NoPic(_) => {
                 anyhow::bail!("NoPic exact serial route cannot register a dsPIC heartbeat")
             }
         }
@@ -1048,20 +1212,28 @@ impl SerialRuntimeThreads {
         &mut self,
         am2_apw_topology: Option<Am2ApwActorTopology>,
     ) -> Result<ExactSerialRuntimeActorAdmission> {
-        match self {
-            Self::NoPic(guard) => {
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::NoPic(guard) => {
                 anyhow::ensure!(
                     am2_apw_topology.is_none(),
                     "NoPic actor admission cannot consume AM2 APW topology"
                 );
-                Ok(ExactSerialRuntimeActorAdmission::NoPic(
-                    guard.seal_runtime_admission()?,
-                ))
+                let roster = guard.seal_runtime_admission()?;
+                if self.track1_fan_sampler {
+                    anyhow::ensure!(roster.topology_not_applicable(NoPicSerialThreadSlot::FanIo),
+                        "Track-1 admission must exclude the separate fan-I/O slot");
+                } else {
+                    anyhow::ensure!(roster.running(NoPicSerialThreadSlot::FanIo),
+                        "native NoPic admission requires the exact running fan-I/O slot");
+                }
+                Ok(ExactSerialRuntimeActorAdmission::NoPic(roster))
             }
-            Self::Am2(guard) => {
+            SerialRuntimeThreadRoster::Am2(guard) => {
                 let apw_topology =
                     am2_apw_topology.context("AM2 actor admission requires typed APW topology")?;
                 let roster = guard.seal_runtime_admission()?;
+                anyhow::ensure!(roster.running(Am2SerialThreadSlot::FanIo),
+                    "AM2 admission requires the exact running fan-I/O slot");
                 match apw_topology {
                     Am2ApwActorTopology::SmartPsu => anyhow::ensure!(
                         roster.running(Am2SerialThreadSlot::ApwHeartbeat),
@@ -1077,7 +1249,7 @@ impl SerialRuntimeThreads {
                     apw_topology,
                 })
             }
-            Self::Pending(_) | Self::Legacy(_) => {
+            SerialRuntimeThreadRoster::Pending(_) | SerialRuntimeThreadRoster::Legacy(_) => {
                 anyhow::bail!("exact serial actor admission used outside an exact route roster")
             }
         }
@@ -1088,14 +1260,17 @@ impl SerialRuntimeThreads {
         timeout: Duration,
         closeout_admission: Option<ExactSerialActorCloseoutAdmission>,
     ) -> SerialRuntimeThreadStop {
+        // Every exact/legacy/startup closeout sends final native stop here.
+        // Shared cancellation alone closes ordinary work but allows no join lie.
+        if let Some(owner) = &self.fan_io { owner.final_stop(); }
         if let Err(error) = self.ensure_legacy() {
             return SerialRuntimeThreadStop::InitializationFailed(error);
         }
-        match self {
-            Self::Legacy(guard) => {
+        match &mut self.roster {
+            SerialRuntimeThreadRoster::Legacy(guard) => {
                 SerialRuntimeThreadStop::Legacy(guard.stop_and_join(timeout).await)
             }
-            Self::NoPic(guard) => {
+            SerialRuntimeThreadRoster::NoPic(guard) => {
                 let preparation = match closeout_admission {
                     Some(ExactSerialActorCloseoutAdmission::NoPicPreRuntime(admission)) => guard
                         .resolve_unstarted_conditionals_for_closeout(
@@ -1117,7 +1292,7 @@ impl SerialRuntimeThreads {
                 }
                 SerialRuntimeThreadStop::NoPic(guard.stop_and_join(timeout).await)
             }
-            Self::Am2(guard) => {
+            SerialRuntimeThreadRoster::Am2(guard) => {
                 let preparation = match closeout_admission {
                     Some(ExactSerialActorCloseoutAdmission::Am2PreRuntime(admission)) => guard
                         .resolve_unstarted_conditionals_for_closeout(
@@ -1139,8 +1314,14 @@ impl SerialRuntimeThreads {
                 }
                 SerialRuntimeThreadStop::Am2(guard.stop_and_join(timeout).await)
             }
-            Self::Pending(_) => unreachable!("legacy activation handled above"),
+            SerialRuntimeThreadRoster::Pending(_) => unreachable!("legacy activation handled above"),
         }
+    }
+}
+
+impl Drop for SerialRuntimeThreads {
+    fn drop(&mut self) {
+        if let Some(owner) = &self.fan_io { owner.final_stop(); }
     }
 }
 
@@ -1519,6 +1700,7 @@ where
     Ok(())
 }
 
+#[cfg(test)]
 async fn admit_fan_motion_at_pwm(
     fan: Arc<dyn FanAccess>,
     safety: &mut FanTachSafety,
@@ -1574,6 +1756,7 @@ async fn admit_fan_motion_at_pwm(
     anyhow::bail!("Amlogic {stage} pre-energize fan-motion admission did not complete")
 }
 
+#[cfg(test)]
 async fn admit_fan_airflow_envelope(
     fan: Arc<dyn FanAccess>,
     safety: &mut FanTachSafety,
@@ -1616,6 +1799,119 @@ async fn admit_fan_airflow_envelope(
     .context("Amlogic final pre-energize fan command/readback failed")
 }
 
+// Startup uses the same native owner later transferred into the exact roster.
+async fn set_fan_speed_owned(io: &FanIoClient, shutdown: &CancellationToken, pwm: u8, stage: &'static str) -> Result<FanCommandReceipt> {
+    io.request_startup(FanIoOperation::Command(pwm), shutdown).await
+        .with_context(|| format!("{stage}: owned fan-I/O failed"))?
+        .command.context("owned fan command completed without a readback receipt")
+}
+async fn sample_fan_tach_owned(io: &FanIoClient, shutdown: &CancellationToken) -> Result<FanTachSnapshot> {
+    io.request_startup(FanIoOperation::Sample, shutdown).await?
+        .sample.context("owned fan sample completed without a snapshot")
+}
+
+async fn admit_fan_motion_at_pwm_owned(
+    io: &FanIoClient,
+    shutdown: &CancellationToken,
+    safety: &mut FanTachSafety,
+    pwm: u8,
+    stage: &'static str,
+) -> Result<FanCommandReceipt> {
+    let receipt = set_fan_speed_owned(
+        io, shutdown,
+        pwm,
+        "Amlogic pre-energize fan command/readback",
+    )
+    .await
+    .with_context(|| format!("Amlogic {stage} fan command/readback failed"))?;
+    for attempt in 1..=AMLOGIC_FAN_SPINUP_ATTEMPTS {
+        let snapshot = sample_fan_tach_owned(io, shutdown).await?;
+        let rpms = snapshot.rpms();
+        let state = safety.observe_required_airflow(
+            snapshot.available,
+            receipt.observed_pwm(),
+            snapshot.expected_channels,
+            &rpms,
+        );
+        match state {
+            FanTachSafetyState::Healthy => {
+                info!(
+                    stage,
+                    attempt,
+                    pwm = receipt.observed_pwm(),
+                    readings = ?snapshot.readings,
+                    "Amlogic pre-energize fan-motion admission accepted"
+                );
+                return Ok(receipt);
+            }
+            FanTachSafetyState::AirflowNotCommanded
+            | FanTachSafetyState::EvidenceUnavailable { .. } => {
+                anyhow::bail!("Amlogic {stage} pre-energize tach evidence unavailable: {state:?}");
+            }
+            FanTachSafetyState::Debouncing { .. } | FanTachSafetyState::Failed { .. }
+                if attempt < AMLOGIC_FAN_SPINUP_ATTEMPTS =>
+            {
+                warn!(stage, attempt, ?state, readings = ?snapshot.readings, "Amlogic fans have not established motion; retrying before power admission");
+                tokio::select! {
+                    _ = shutdown.cancelled() => anyhow::bail!("shutdown during startup fan retry"),
+                    _ = tokio::time::sleep(AMLOGIC_FAN_SPINUP_RETRY_DELAY) => {}
+                }
+            }
+            _ => {
+                anyhow::bail!(
+                    "Amlogic {stage} pre-energize fan-motion admission refused after {} attempts: state={state:?}, readings={:?}",
+                    AMLOGIC_FAN_SPINUP_ATTEMPTS,
+                    snapshot.readings
+                );
+            }
+        }
+    }
+    anyhow::bail!("Amlogic {stage} pre-energize fan-motion admission did not complete")
+}
+
+async fn admit_fan_airflow_envelope_owned(
+    io: &FanIoClient,
+    shutdown: &CancellationToken,
+    safety: &mut FanTachSafety,
+    minimum_pwm: u8,
+    maximum_pwm: u8,
+) -> Result<FanCommandReceipt> {
+    admit_fan_motion_at_pwm_owned(io, shutdown, safety, maximum_pwm, "spin-up").await?;
+    if minimum_pwm != maximum_pwm {
+        if let Err(minimum_error) =
+            admit_fan_motion_at_pwm_owned(io, shutdown, safety, minimum_pwm, "energized minimum").await
+        {
+            match set_fan_speed_owned(
+                io, shutdown,
+                maximum_pwm,
+                "Amlogic pre-energize fan ceiling restoration",
+            )
+            .await
+            {
+                Ok(_) => {
+                    anyhow::bail!(
+                        "Amlogic energized-minimum motion proof failed; restored startup ceiling before refusing power: {minimum_error:#}"
+                    );
+                }
+                Err(restore_error) => {
+                    anyhow::bail!(
+                        "Amlogic energized-minimum motion proof failed and startup ceiling restoration also failed: motion={minimum_error:#}; restore={restore_error}"
+                    );
+                }
+            }
+        }
+    }
+    // Leave startup at the retained ceiling. The low-point observation above
+    // proves the later proportional controller may safely return to its floor.
+    set_fan_speed_owned(
+        io, shutdown,
+        maximum_pwm,
+        "Amlogic final pre-energize fan command/readback",
+    )
+    .await
+    .context("Amlogic final pre-energize fan command/readback failed")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum S19kNativeCoolingStage {
     PreWatchdog,
@@ -1628,6 +1924,23 @@ enum S19kNativeCoolingStage {
 /// plausibility floor (300 RPM) is intentionally not an energize admission.
 const S19K_NATIVE_MIN_FAN_RPM: u32 = 2_000;
 const S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE: Duration = Duration::from_secs(5);
+/// The S19k GPIO-PSU cold start (RegisterByteSum framing on the bit-banged
+/// AM3 wire) spends ~5.8 s of unconditional wire-law sleeps between the
+/// pre-watchdog evidence capture and power completion: 87 half-bit delays
+/// per write transaction and 60 per read at 1_001 µs each, 28 write + 32
+/// read transactions for the required discover/initialize command set, plus
+/// 4 × 350 ms PSU response waits (s21_psu.rs). The age bound must sit above
+/// that floor with margin for sysfs cost and PSU response retries; the
+/// class-D twin measured 13.1 s end to end under TCG
+/// (
+/// §7). The previous 5 s bound made the owner join unsatisfiable by
+/// construction on hardware and in emulation alike.
+const S19K_NATIVE_PRE_TO_POWER_COMPLETE_MAX: Duration = Duration::from_secs(15);
+
+fn s19k_native_observations_fresh(cooling: Instant, thermal: Instant, now: Instant) -> bool {
+    cooling.max(thermal) <= now
+        && now.duration_since(cooling.min(thermal)) <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE
+}
 
 fn s19k_native_four_fan_rpm_admitted(readings: &[(u8, u32)]) -> bool {
     dcentrald_silicon_profiles::s19k_nopic_admission::admit_bm1366_airflow(None, readings).is_ok()
@@ -1653,16 +1966,13 @@ fn s19k_native_receipt_timeline_admitted(
         && powered_thermal <= reset_release_completed
         && reset_release_completed <= post_cooling
         && reset_release_completed <= post_thermal
-        && power_completed.saturating_duration_since(pre_cooling)
-            <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE
-        && power_completed.saturating_duration_since(pre_thermal)
-            <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE
+        && power_completed.saturating_duration_since(pre_cooling.min(pre_thermal))
+            <= S19K_NATIVE_PRE_TO_POWER_COMPLETE_MAX
         && powered_cooling.saturating_duration_since(power_completed)
             <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE
         && powered_thermal.saturating_duration_since(power_completed)
             <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE
-        && now.saturating_duration_since(post_cooling) <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE
-        && now.saturating_duration_since(post_thermal) <= S19K_NATIVE_OWNER_EVIDENCE_MAX_AGE
+        && s19k_native_observations_fresh(post_cooling, post_thermal, now)
 }
 
 /// Fresh four-channel command/readback/tach evidence. Construction remains
@@ -1676,15 +1986,18 @@ struct S19kNativeCoolingAdmission {
 }
 
 async fn admit_s19k_native_cooling(
-    fan: Arc<dyn FanAccess>,
+    io: &FanIoClient,
+    shutdown: &CancellationToken,
     safety: &mut FanTachSafety,
     minimum_pwm: u8,
     maximum_pwm: u8,
     stage: S19kNativeCoolingStage,
 ) -> Result<S19kNativeCoolingAdmission> {
     let command =
-        admit_fan_airflow_envelope(Arc::clone(&fan), safety, minimum_pwm, maximum_pwm).await?;
-    let snapshot = sample_fan_tach(fan).await?;
+        admit_fan_airflow_envelope_owned(io, shutdown, safety, minimum_pwm, maximum_pwm).await?;
+    let completion = io.request_startup(FanIoOperation::Sample, shutdown).await?;
+    let observed_at = completion.ticket.issued_at;
+    let snapshot = completion.sample.context("native S19k owned tach result is absent")?;
     anyhow::ensure!(
         snapshot.available && snapshot.expected_channels == 4 && snapshot.readings.len() == 4,
         "native S19k cooling admission requires all four fresh tach channels"
@@ -1705,7 +2018,7 @@ async fn admit_s19k_native_cooling(
     );
     Ok(S19kNativeCoolingAdmission {
         stage,
-        observed_at: Instant::now(),
+        observed_at,
         _command: command,
         _readings: readings,
     })
@@ -1720,6 +2033,7 @@ struct S19kNativeThermalAdmission {
 
 fn admit_s19k_native_temperatures(
     snapshot: dcentrald_hal::platform::amlogic::AmlogicTemperatureSnapshot,
+    acquired_from: Instant,
     dangerous_temp_c: u8,
     stage: S19kNativeCoolingStage,
 ) -> Result<S19kNativeThermalAdmission> {
@@ -1736,7 +2050,7 @@ fn admit_s19k_native_temperatures(
     );
     Ok(S19kNativeThermalAdmission {
         stage,
-        observed_at: Instant::now(),
+        observed_at: acquired_from,
         _hottest_celsius: hottest,
     })
 }
@@ -2216,7 +2530,7 @@ fn checked_nopic_emergency_safe_off(guard: &mut NoPicPsuGuard) -> Result<NoPicEm
 
 /// Process-global flag, armed the moment a NoPic (am3-aml) run energizes the PSU.
 /// Release builds use `panic = "abort"`, which BYPASSES `NoPicPsuGuard::Drop`, and
-/// NoPic (TAS5782M DAC voltage) has NO PIC heartbeat watchdog â€” so without this a
+/// NoPic (APW12/APW17 GPIO PSU rail) has NO PIC heartbeat watchdog — so without this a
 /// panic leaves the hashboards energized indefinitely (fire risk). The `main()`
 /// crash panic hook reads this to cut PSU power. Mirrors the am2 `AM2_TEARDOWN_PARAMS`
 /// pattern (W24-CRASH-1). Stores the home fan cap, already clamped to PWM_SAFETY_MAX.
@@ -9130,6 +9444,7 @@ async fn checked_nopic_emergency_safe_off_blocking(
     .await
 }
 
+#[cfg(test)]
 async fn set_fan_speed_checked_blocking(
     fan: Arc<dyn FanAccess>,
     pwm: u8,
@@ -9189,6 +9504,8 @@ fn serial_live_night_fan_pwm(
 const SERIAL_NIGHT_PLL_SENTINEL0: u8 = 0xA5;
 const SERIAL_NIGHT_PLL_SENTINEL1: u8 = 0x5A;
 const SERIAL_NIGHT_PLL0_REG: u8 = 0x08;
+const SERIAL_VERSION_MASK_REG: u8 =
+    dcentrald_common::chain_transport::VERSION_ROLLING_REG_BM1397PLUS;
 
 fn serial_night_pll_queue_frame(pll_value: u32) -> Vec<u8> {
     let mut frame = vec![
@@ -9210,6 +9527,66 @@ fn serial_decode_night_pll_queue_frame(frame: &[u8]) -> Option<u32> {
         return None;
     }
     Some(u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]))
+}
+
+fn serial_version_mask_queue_frame(reg_value: u32) -> Vec<u8> {
+    let mut frame = vec![
+        SERIAL_NIGHT_PLL_SENTINEL0,
+        SERIAL_NIGHT_PLL_SENTINEL1,
+        SERIAL_VERSION_MASK_REG,
+        0,
+    ];
+    frame.extend_from_slice(&reg_value.to_be_bytes());
+    frame
+}
+
+fn serial_decode_version_mask_queue_frame(frame: &[u8]) -> Option<u32> {
+    if frame.len() != 8
+        || frame[0] != SERIAL_NIGHT_PLL_SENTINEL0
+        || frame[1] != SERIAL_NIGHT_PLL_SENTINEL1
+        || frame[2] != SERIAL_VERSION_MASK_REG
+    {
+        return None;
+    }
+    Some(u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]))
+}
+
+/// WP-22: Queue an ordered `0xA4` negotiated version-mask broadcast write on
+/// full-header serial routes AND native S19k BM1366 (`!is_bm1366_passthrough && !is_bm1398`).
+/// Drops stale queued work frames (`0x21...`) before inserting the register commands so queued
+/// work cannot cross a mask transition, and emits zero `0xA4` traffic on the
+/// Track-1 Braiins packed-ver0 passthrough (`is_bm1366_passthrough`) or BM1398 routes.
+fn serial_enqueue_version_mask_transition(
+    work_queue: &Mutex<VecDeque<SerialQueuedTx>>,
+    applied_reg: &mut Option<u32>,
+    chip_id: u16,
+    is_bm1366_passthrough: bool,
+    is_bm1398: bool,
+    stratum_version_mask: u32,
+) -> Option<u32> {
+    if is_bm1366_passthrough || is_bm1398 {
+        return None;
+    }
+    let desired_reg =
+        dcentrald_common::chain_transport::version_rolling_reg_value(stratum_version_mask);
+    if *applied_reg == Some(desired_reg) {
+        return None;
+    }
+    let repeat = if chip_id == 0x1368 {
+        dcentrald_common::chain_transport::VERSION_ROLLING_QUAD_COUNT
+    } else {
+        dcentrald_common::chain_transport::VERSION_ROLLING_TRIPLE_COUNT
+    };
+    let mut q = work_queue.lock().unwrap_or_else(|e| {
+        tracing::warn!("work_queue mutex poisoned");
+        e.into_inner()
+    });
+    q.retain(|item| item.frame.first().copied() != Some(0x21));
+    for _ in 0..repeat {
+        q.push_back(SerialQueuedTx::version_mask(desired_reg));
+    }
+    *applied_reg = Some(desired_reg);
+    Some(desired_reg)
 }
 
 fn serial_night_pll_solution(chip_id: u16, mhz: u16) -> Option<dcentrald_common::PllSolution> {
@@ -10079,8 +10456,8 @@ fn serial_chip_id(model_hint: Option<&str>, chip_count: u8) -> u16 {
     }
 }
 
-/// True when `chip_id` belongs to a NoPic (TAS5782M / LDO) voltage-control
-/// family â€” the S21-class chips that have ONLY ever shipped without a PIC /
+/// True when `chip_id` belongs to a NoPic (APW12/APW17 PSU-regulated) voltage-control
+/// family — the S21-class chips that have ONLY ever shipped without a PIC /
 /// dsPIC voltage controller. This is a chip-family regression helper, not
 /// board-level voltage authority: a T21 BM1368 identity does not establish its
 /// controller, rail, or cold-init contract. BM1373 (S23) is the pre-hardware
@@ -10151,13 +10528,39 @@ fn resolve_serial_chip_id(model_hint: Option<&str>, chip_count: u8, nopic: bool)
 }
 
 fn hardware_difficulty_for_serial_family(chip_id: u16) -> Result<u64> {
-    MinerProfile::for_chip(chip_id)
-        .map(|profile| profile.hardware_difficulty as u64)
+    let profile_difficulty = MinerProfile::for_chip(chip_id)
+        .map(|profile| profile.hardware_difficulty)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "native serial chip 0x{chip_id:04X} has no MinerProfile difficulty policy"
             )
-        })
+        })?;
+    // FIX-M01 (adversarial campaign wave 3): keep the bookkeeping difficulty
+    // equal to the mask the serial init actually writes. Families whose init
+    // frames are runtime-built (BM1362/BM1368/BM1370/BM1398) resolve through
+    // the adaptive ticket policy (default OFF = profile default,
+    // byte-identical). BM1366 is deliberately NOT resolved: its S19k cold
+    // init is the evidence-pinned typed program (`ticket_mask_diff256`,
+    // name-keyed in the passthrough re-arm invariants) and Track-1 inherits
+    // bosminer's mask — both stay at the profile default 256.
+    let resolved = match chip_id {
+        0x1362 | 0x1368 | 0x1370 | 0x1398 => {
+            dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+                &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+                profile_difficulty,
+            )
+        }
+        _ => profile_difficulty,
+    };
+    Ok(u64::from(resolved))
+}
+
+/// FIX-M01: initial serial ticket-mask register value for a runtime-built
+/// init family (encoding per chip via the pure ticket-mask SSOT).
+fn serial_initial_ticket_mask(chip_id: u16) -> u32 {
+    dcentrald_common::resolve_ticket_mask(chip_id, u32::try_from(
+        hardware_difficulty_for_serial_family(chip_id).unwrap_or(256),
+    ).unwrap_or(256))
 }
 
 fn validate_serial_model_voltage_identity(
@@ -10224,8 +10627,8 @@ fn resolve_native_serial_identity_and_geometry(
     Ok((chip_id, chip_count))
 }
 
-/// Check if we're on a NoPic miner (no PIC voltage controller â€” voltage is
-/// either kernel-managed via TAS5782M DTB or pre-set by hardware).
+/// Check if we're on a NoPic miner (no PIC voltage controller — rail voltage is
+/// owned by the APW12/APW17 PSU controller over GPIO476/477 @0x10 or pre-set by hardware).
 ///
 /// ## Declarative signals (always consulted, in order)
 /// 1. `model.pic_type_hint == NoPic` â€” per the static catalog
@@ -10307,8 +10710,7 @@ const BM13XX_CMD_RESP_BODY_LEN: usize = 9;
 const BM1362_JOB_ID_INC: u8 = 24;
 /// BM1366: job_id increments by 8, 9-byte response body.
 const BM1366_JOB_ID_INC: u8 = 8;
-/// Preserve S19 XP/BM1366's existing full-header +24 fallback at 1d3c9df9e:
-/// `is_bm1366` excludes XP. This is runtime preservation, not a verified XP law.
+/// The captured S19 XP full-header UART advances by 24 modulo 256.
 const BM1366_XP_JOB_ID_INC: u8 = 24;
 /// BM1368: ESP-Miner components/asic/bm1368.c:235 uses (id + 24) % 128.
 const BM1368_JOB_ID_INC: u8 = 24;
@@ -10317,6 +10719,66 @@ const BM1370_JOB_ID_INC: u8 = 24;
 /// BM1398: job_id increments by 4 (lower 2 bits = midstate index), 7-byte response body.
 const BM1398_JOB_ID_INC: u8 = 4;
 const JOB_ID_MASK: u8 = 0x7F;
+
+// Model metadata alone cannot select the carrier's voltage architecture.
+// The exact A126/Plus120 exception consumes the same typed route used by the
+// constructor and run; all other cases retain the strict generic resolver.
+fn resolve_native_serial_identity_and_geometry_for_route(
+    model_hint: Option<&str>,
+    configured_chip_count: Option<u8>,
+    admission: Option<&crate::SerialRuntimeDispatchAdmission>,
+) -> Result<(u16, u8)> {
+    use dcentrald_common::AsicProtocolIdentity;
+    use dcentrald_hal::platform::amlogic::AmlogicNoPicProfile;
+
+    let Some(admission) = admission else {
+        return resolve_native_serial_identity_and_geometry(model_hint, configured_chip_count);
+    };
+    // Classify the admitted route first: Classic metadata must not borrow a
+    // NoPic carrier merely because its generic voltage validation succeeds.
+    let exact = match admission.board_target() {
+        "am3-s19jproa" => Some(("s19jproa", AmlogicNoPicProfile::S19jProA)),
+        "am3-s19jproplus" => Some(("s19jproplus", AmlogicNoPicProfile::S19jProPlus)),
+        _ => None,
+    };
+    if let Some((expected_model_key, expected_profile)) = exact {
+        anyhow::ensure!(
+            admission.identity() == AsicProtocolIdentity::Bm1362
+                && modern_s21_profile(admission.board_target(), admission.identity())
+                    == Some(expected_profile),
+            "exact BM1362 AML model route has a mismatched admitted protocol/profile"
+        );
+        let spec = model_hint
+            .and_then(model::lookup_model)
+            .context("exact BM1362 AML NoPic route requires a recognized mining.model")?;
+        let (_, expected_count) = expected_profile
+            .modern_s21_geometry()
+            .context("exact BM1362 AML profile has no registered geometry")?;
+        anyhow::ensure!(
+            spec.model_key == expected_model_key
+                && spec.chip_id == Some(0x1362)
+                && spec.pic_type_hint == Some(model::ModelPicTypeHint::NoPic)
+                && spec.chips_per_chain_hint == Some(expected_count),
+            "mining.model {} does not match exact BM1362 AML route {}",
+            spec.model_key,
+            admission.board_target()
+        );
+        let count = configured_chip_count.unwrap_or(expected_count);
+        anyhow::ensure!(
+            count == expected_count,
+            "exact BM1362 AML route {} requires {expected_count} chips, configured {count}",
+            admission.board_target()
+        );
+        return Ok((0x1362, count));
+    }
+    let resolved =
+        resolve_native_serial_identity_and_geometry(model_hint, configured_chip_count)?;
+    anyhow::ensure!(
+        AsicProtocolIdentity::from_chip_id(resolved.0) == Some(admission.identity()),
+        "native serial catalog identity does not match the admitted route protocol"
+    );
+    Ok(resolved)
+}
 
 fn serial_job_id_increment(chip_id: u16, is_bm1366_xp: bool) -> Result<u8> {
     match (chip_id, is_bm1366_xp) {
@@ -10332,10 +10794,23 @@ fn serial_job_id_increment(chip_id: u16, is_bm1366_xp: bool) -> Result<u8> {
     }
 }
 
-/// Decode response IDs whose low nibble carries the small-core index.
-/// ESP-Miner components/asic/bm1368.c:284 and bm1370.c:361 use this expression.
-fn serial_small_core_job_id(id_byte: u8) -> u8 {
-    (id_byte & 0xF0) >> 1
+fn bm1366_xp_bookkeeping(job_id_step: u8) -> SerialMiningEngineBookkeeping {
+    let mut bookkeeping = SerialMiningEngineBookkeeping::serial_mining(job_id_step);
+    // BM1366 XP echoes all five job bits. Keep the cursor's high bit so
+    // the 32 full-header IDs each retain their own dispatch history.
+    bookkeeping.job_ids = dcentrald_common::AsicJobIdCursor::new(0, job_id_step);
+    bookkeeping
+}
+
+/// Recover the dispatched job byte from a full-header nonce response.
+fn serial_full_header_job_id(id_byte: u8, is_bm1366_xp: bool) -> u8 {
+    if is_bm1366_xp {
+        // ESP-Miner BM1366 preserves the transmitted upper five bits and
+        // reports the three-bit small-core index in the remaining bits.
+        id_byte & 0xF8
+    } else {
+        (id_byte & 0xF0) >> 1
+    }
 }
 
 const BM1362_RESP_BODY_LEN: usize = 9;
@@ -10424,6 +10899,8 @@ const BM1368_TICKET_MASK: u32 = BM1368_FIXTURE_TICKET_MASK;
 const BM1368_IO_DRIVER: u32 = 0x0211_1111;
 const BM1368_REG_A8_PER_CHIP: u32 = 0x0007_01F0;
 const BM1368_MISC_CTRL_PER_CHIP: u32 = 0xF000_C100;
+// BM1366 XP FastUART 1 Mbaud value (matches dcentrald-asic bm1366.rs init_values::FAST_UART_1MBPS).
+const BM1366_FAST_UART_1MBPS: u32 = 0x1130_0200;
 const BM1368_FAST_UART: u32 = 0x0000_3001; // 3.125M (BM1366+ value). Host B3000000 within tolerance.
                                            // ---------------------------------------------------------------------------
                                            // BM1366 ASIC init constants (from bm1366.rs + ESP-Miner)
@@ -10444,7 +10921,14 @@ const BM1370_CORE_REG_EXTRA: u32 = 0x8000_8DEE;
 const BM1370_MISC_SETTINGS_B9: u32 = 0x0000_4480;
 const BM1370_ANALOG_MUX: u32 = 0x0000_0002;
 const BM1370_IO_DRIVER: u32 = 0x0001_1111;
+#[allow(dead_code)]
 const BM1370_HASH_COUNTING: u32 = 0x0000_1EB5;
+/// BM1370 PLL1 (0x60) 400 MHz UART baud clock reclock required before >3 Mbaud
+/// (S21pro jig `set_chain_baud@CB3B0`: `(cache & 0xC088 | 0x111) | 0x5000_0000`, x2).
+const BM1370_PLL1_400MHZ_RECLOCK: u32 = 0x5000_0111;
+/// BM1370 FastUART (0x28) for 3.125 Mbaud sourced from 400 MHz PLL1:
+/// `0x8450_0000 | (400_000_000 / (3_125_000 << 3))` = `0x8450_0010` (host B3000000).
+const BM1370_FAST_UART_3M125: u32 = 0x8450_0010;
 const BM1370_TICKET_MASK: u32 = 0x0000_00FF;
 
 // ---------------------------------------------------------------------------
@@ -10487,6 +10971,7 @@ fn modern_s21_profile(
         ("am3-s19jproa", AsicProtocolIdentity::Bm1362) => Some(AmlogicNoPicProfile::S19jProA),
         ("am3-s19jproplus", AsicProtocolIdentity::Bm1362) => Some(AmlogicNoPicProfile::S19jProPlus),
         ("am3-s21", AsicProtocolIdentity::Bm1368) => Some(AmlogicNoPicProfile::S21),
+        ("am3-t21", AsicProtocolIdentity::Bm1368) => Some(AmlogicNoPicProfile::T21),
         ("am3-s21pro", AsicProtocolIdentity::Bm1370) => Some(AmlogicNoPicProfile::S21Pro),
         ("am3-s21xp", AsicProtocolIdentity::Bm1370) => Some(AmlogicNoPicProfile::S21Xp),
         ("am3-s19xp", AsicProtocolIdentity::Bm1366) => Some(AmlogicNoPicProfile::S19Xp),
@@ -10501,6 +10986,7 @@ enum IndustrialSerialPllPolicy {
     S19jProABm1362Native,
     S19jProPlusBm1362Native,
     S21Bm1368ShippedConfig,
+    T21Bm1368ShippedConfig,
     S21ProBm1370ShippedConfig,
     S21XpBm1370ShippedConfig,
     S19XpBm1366Native,
@@ -10530,6 +11016,9 @@ impl IndustrialSerialPllPolicy {
             ("am3-s21", dcentrald_common::AsicProtocolIdentity::Bm1368) => {
                 Ok(Self::S21Bm1368ShippedConfig)
             }
+            ("am3-t21", dcentrald_common::AsicProtocolIdentity::Bm1368) => {
+                Ok(Self::T21Bm1368ShippedConfig)
+            }
             ("am3-s21pro", dcentrald_common::AsicProtocolIdentity::Bm1370) => {
                 Ok(Self::S21ProBm1370ShippedConfig)
             }
@@ -10556,6 +11045,8 @@ impl IndustrialSerialPllPolicy {
             }
             // Shipped DCENT config: disabled tuner 200..=500, target 400.
             Self::S21Bm1368ShippedConfig => (200..=500).contains(&target_mhz),
+            // Shipped T21 DCENT config (default 525 MHz, stock ladder 350..=600 MHz).
+            Self::T21Bm1368ShippedConfig => (200..=600).contains(&target_mhz),
             // DCENT default400; held stock upper levels485/515. These bounds
             // are conservative software policy, not electrical qualification.
             Self::S19XpBm1366Native => (400..=485).contains(&target_mhz),
@@ -10579,7 +11070,10 @@ impl IndustrialSerialPllPolicy {
     }
 
     fn is_bm1368(self) -> bool {
-        matches!(self, Self::S21Bm1368ShippedConfig)
+        matches!(
+            self,
+            Self::S21Bm1368ShippedConfig | Self::T21Bm1368ShippedConfig
+        )
     }
 
     fn is_bm1370(self) -> bool {
@@ -14886,6 +15380,16 @@ impl ValidatedSerialBackend {
                 .map_err(anyhow::Error::from)
         })
     }
+
+    /// FIX-H / H-01: buffered-only nonce take through the same execution
+    /// fence as every other actor read on this backend. No wire read.
+    fn read_buffered_nonce(&self) -> Result<Option<Vec<u8>>> {
+        self.commit("serial buffered nonce take", || {
+            self.backend
+                .read_buffered_nonce_response()
+                .map_err(anyhow::Error::from)
+        })
+    }
 }
 
 /// Exact logical UART custody for native S19k BM1366 cold execution. Backends
@@ -14934,6 +15438,25 @@ impl ValidatedS19kBm1366NativeMultiBackend {
             .execution
             .clone();
         let backend_count = self.backends.len();
+        // §9.6 (wave-11): every selected route was just validated
+        // `chain_id == logical_chain`, so each UART serves exactly one
+        // PROVEN chain slot — bind the chain law (per-chain tagged work +
+        // RX nibble cross-check). Fail-closed if a slot escapes the
+        // runtime_chain[4] bound (unreachable through the route tables).
+        let chain_tag_law = Some(
+            MultiChainTagLaw::bind(
+                &self
+                    .backends
+                    .iter()
+                    .map(|validated| validated.backend.chain_id())
+                    .collect::<Vec<_>>(),
+                // The native S19k multi is the BM1366 population by
+                // construction (ValidatedS19kBm1366NativeMultiBackend).
+                dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1366,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("native S19k multi-UART chain-law bind refused")?,
+        );
         Ok(SerialWorkTransport::Multi(MultiTtyTransport {
             backends: self
                 .backends
@@ -14947,8 +15470,253 @@ impl ValidatedS19kBm1366NativeMultiBackend {
             next: AtomicUsize::new(0),
             last_rx: AtomicUsize::new(0),
             pending_rx: Mutex::new(VecDeque::new()),
+            quiet_probe_not_before: Mutex::new(Vec::new()),
             s21_full_unit: None,
+            chain_tag_law,
         }))
+    }
+}
+
+/// §9.6 producer-side chain-law binding for one native-exact multi-UART set
+/// (wave-11 Amlogic lane; E15 §9.6 — the stock accounting nibble in RESULT
+/// frames is the SOURCE CHAIN INDEX).
+///
+/// Bound ONLY where each UART serves exactly one PROVEN chain index:
+/// the S19k native multi (`S19K_NATIVE_LOGICAL_CHAIN_ROUTES`, validated
+/// `chain_id == logical_chain`) and the S21/modern-AML population
+/// (`s21_routes()`, validated `chain_id == physical slot`). Every other
+/// multi-UART shape — S19k Track-1 passthrough, whose tty→board mapping is
+/// explicitly unproven — stays UNBOUND and keeps the historical verbatim
+/// broadcast with no cross-check (documented degradation, not a silent
+/// skip).
+///
+/// While bound:
+/// * work bodies split per UART through
+///   `dcentrald_common::chain_nonce_space::retag_serial_work_body` so each
+///   chain searches its own tagged nonce space (slot 0 stays byte-identical
+///   to the proven zero-fill form), and
+/// * every returned job-response nonce nibble is cross-checked against the
+///   slot of the route it arrived on ([`Self::crosscheck_rx`]) — a
+///   HW-error-class accounting event, NEVER a share gate (full-header
+///   validation stays the sole gate; the wave-10 am2 law).
+struct MultiChainTagLaw {
+    /// Per-backend-index chain slot this UART serves (0..=3; the
+    /// `runtime_chain[4]` bound enforced at bind time).
+    slots: Vec<u8>,
+    /// Chip family of the bound population (wave-12 observability: keys the
+    /// per-generation retag counters; the S19k native multi is BM1366, the
+    /// modern-AML multi carries its selected identity).
+    generation: dcentrald_common::chain_nonce_space::SerialChainGeneration,
+    /// Shared §9.6 ledger (decoded nibble vs dispatching slot). The
+    /// transport (inside the serial actor) writes; the run() loop holds a
+    /// clone for its periodic summary.
+    ledger: Arc<Mutex<dcentrald_common::chain_nonce_space::ChainTagLedger>>,
+    /// Set once the first tagged work TX fully committed — gates the RX
+    /// cross-check so responses are only judged against a law the producer
+    /// actually applied on the wire.
+    tagged_tx_committed: AtomicBool,
+    /// One-shot latches: split-engagement info! and first-mismatch warn!.
+    split_logged: AtomicBool,
+    mismatch_warned: AtomicBool,
+}
+
+impl MultiChainTagLaw {
+    /// Bind the law to a backend roster: one chain id per backend index,
+    /// taken from each backend's validated `chain_id()`. Fail-closed on an
+    /// empty roster, a roster beyond the stock 3-UART/4-slot bound, or an
+    /// impossible chain (>= `RUNTIME_CHAIN_SLOTS`) — the transport
+    /// constructor refuses rather than mislabeling nonce spaces.
+    /// `generation` keys the wave-12 per-family retag counters.
+    fn bind(
+        chain_ids: &[u8],
+        generation: dcentrald_common::chain_nonce_space::SerialChainGeneration,
+    ) -> Result<Self, &'static str> {
+        if chain_ids.is_empty() || chain_ids.len() > 3 {
+            return Err("chain law roster outside the admitted 1..=3-UART bound");
+        }
+        if chain_ids
+            .iter()
+            .any(|slot| usize::from(*slot) >= dcentrald_common::chain_nonce_space::RUNTIME_CHAIN_SLOTS)
+        {
+            return Err("chain law refused a backend with an impossible chain slot (>= 4)");
+        }
+        Ok(Self {
+            slots: chain_ids.to_vec(),
+            generation,
+            ledger: Arc::new(Mutex::new(
+                dcentrald_common::chain_nonce_space::ChainTagLedger::default(),
+            )),
+            tagged_tx_committed: AtomicBool::new(false),
+            split_logged: AtomicBool::new(false),
+            mismatch_warned: AtomicBool::new(false),
+        })
+    }
+
+    /// Derive the per-UART work bodies for one queued base body. `Ok(None)`
+    /// = not a §9.6-taggable work body (control/register/foreign forms) —
+    /// the caller broadcasts the base verbatim. `Err` = taggable body but a
+    /// bound slot outside the law — fail-closed (unreachable on validated
+    /// transports; defense in depth mirroring the builder law).
+    fn split_bodies<'a>(
+        &self,
+        tx_required: &[bool],
+        paths: &[&'static str],
+        base: &'a [u8],
+    ) -> std::result::Result<Option<Vec<std::borrow::Cow<'a, [u8]>>>, &'static str> {
+        //  observability: every §9.6 decision on this path is booked
+        // in the shared ledger (tagged / slot-0 degenerate / not-taggable /
+        // refused) — LEDGER DECISIONS, never share verdicts.
+        let mut record = |decision: dcentrald_common::chain_nonce_space::ChainTagProducerPath,
+                          slot: Option<u8>| {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match slot {
+                Some(slot) => ledger.note_retag(
+                    decision,
+                    self.generation,
+                    slot,
+                ),
+                None => ledger.note_not_taggable(decision),
+            }
+        };
+        if dcentrald_common::chain_nonce_space::serial_work_body_shape(base).is_none()
+            || base[4..8] != [0, 0, 0, 0]
+        {
+            // Not an admitted work body (or a foreign producer's non-zero
+            // starting nonce): keep the historical verbatim broadcast.
+            record(
+                dcentrald_common::chain_nonce_space::ChainTagProducerPath::NativeMultiUart,
+                None,
+            );
+            return Ok(None);
+        }
+        let mut bodies = Vec::with_capacity(self.slots.len());
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !tx_required.get(idx).copied().unwrap_or(false) {
+                // Discover-only UART: never sent this frame.
+                bodies.push(std::borrow::Cow::Borrowed(base));
+                continue;
+            }
+            let mut owned = base.to_vec();
+            match dcentrald_common::chain_nonce_space::retag_serial_work_body(&mut owned, *slot) {
+                Ok(dcentrald_common::chain_nonce_space::ChainTagRetag::Tagged { .. }) => {
+                    record(
+                        dcentrald_common::chain_nonce_space::ChainTagProducerPath::NativeMultiUart,
+                        Some(*slot),
+                    );
+                    // Slot 0's retag writes the all-zero fill back — borrow
+                    // the base instead of holding the identical clone.
+                    if owned == base {
+                        bodies.push(std::borrow::Cow::Borrowed(base));
+                    } else {
+                        bodies.push(std::borrow::Cow::Owned(owned));
+                    }
+                }
+                Ok(dcentrald_common::chain_nonce_space::ChainTagRetag::NotTaggable) => {
+                    return Err("chain law admitted a body the SSOT then refused");
+                }
+                Err(()) => {
+                    let mut ledger = self
+                        .ledger
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    ledger.note_refused(
+                        dcentrald_common::chain_nonce_space::ChainTagProducerPath::NativeMultiUart,
+                    );
+                    return Err("chain law refused an impossible chain slot at TX (runtime_chain[4] bound)");
+                }
+            }
+        }
+        if !self.split_logged.swap(true, Ordering::Release) {
+            info!(
+                paths = ?paths,
+                slots = ?self.slots,
+                "§9.6 chain law engaged on native-exact multi-UART work TX: each UART's body carries its chain's starting-nonce tag (slot 0 byte-identical to the zero-fill broadcast; per-path CRC16 follows the tagged body)",
+            );
+        }
+        Ok(Some(bodies))
+    }
+
+    fn note_tx_committed(&self) {
+        self.tagged_tx_committed.store(true, Ordering::Release);
+    }
+
+    /// Test-only snapshot of the ledger counters (the production reader is
+    /// the run() summary via the shared handle).
+    #[cfg(test)]
+    fn ledger_snapshot(&self) -> dcentrald_common::chain_nonce_space::ChainTagLedger {
+        *self
+            .ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Test-only clone of the shared ledger handle (what `chain_tag_ledger()`
+    /// hands the run() summary).
+    #[cfg(test)]
+    fn ledger_handle_for_test(
+        &self,
+    ) -> Arc<Mutex<dcentrald_common::chain_nonce_space::ChainTagLedger>> {
+        Arc::clone(&self.ledger)
+    }
+
+    /// §9.6 RX cross-check: the returned job-response body's nonce nibble
+    /// (big-endian view of body[0..4], the division-law word) must name the
+    /// chain slot of the route (`idx`) that delivered it. Mismatch and
+    /// impossible-chain results are HW-error-class ACCOUNTING events
+    /// following the wave-10 am2 conventions — one-shot `warn!` then
+    /// `debug!` for cross-chain mismatches, `debug!` for the error bin —
+    /// counted in the ledger, and NEVER a share gate.
+    fn crosscheck_rx(&self, idx: usize, path: &'static str, body: &[u8]) {
+        if !self.tagged_tx_committed.load(Ordering::Acquire) {
+            return; // the law was never applied on TX for this transport
+        }
+        // Only job-response RESULT frames carry the nonce nibble (flags
+        // bit 7; register readbacks and echos do not).
+        if body.len() < 9 || body[8] & 0x80 == 0 {
+            return;
+        }
+        let Some(&dispatching) = self.slots.get(idx) else {
+            return;
+        };
+        let word = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let mut ledger = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        use dcentrald_common::chain_nonce_space::ChainTagCheck;
+        match ledger.check(word, dispatching) {
+            ChainTagCheck::Match { .. } => {}
+            ChainTagCheck::Mismatch { decoded, dispatching: expected } => {
+                if self.mismatch_warned.swap(true, Ordering::Release) {
+                    debug!(
+                        path,
+                        decoded_chain = decoded,
+                        dispatching_chain = expected,
+                        nonce_word = format_args!("0x{word:08X}"),
+                        "§9.6 chain-tag mismatch (counted; share validation unaffected)"
+                    );
+                } else {
+                    warn!(
+                        path,
+                        decoded_chain = decoded,
+                        dispatching_chain = expected,
+                        nonce_word = format_args!("0x{word:08X}"),
+                        "§9.6 chain-tag mismatch: RX nonce nibble names another chain (HW-error-class accounting; share validation unaffected; further mismatches at debug)"
+                    );
+                }
+            }
+            ChainTagCheck::OutOfRange { decoded } => {
+                debug!(
+                    path,
+                    decoded_chain = decoded,
+                    nonce_word = format_args!("0x{word:08X}"),
+                    "§9.6 chain-tag impossible chain (nibble >= 4; stock error bin)"
+                );
+            }
+        }
     }
 }
 
@@ -14956,6 +15724,11 @@ impl ValidatedS19kBm1366NativeMultiBackend {
 /// : `paths` is 1:1 with `backends` so Multi RX cannot drop the tty.
 /// : `last_rx` is path index+1 for the body just returned.
 /// : `pending_rx` holds sibling frames from a drain-all poll.
+///  (§9.6): on native-exact sets, `chain_tag_law` splits the work
+/// broadcast so each UART's frame carries its chain's nonce-space tag and
+/// every returned nonce nibble is cross-checked against its route's slot.
+/// Unbound (`None`) = the historical verbatim broadcast (Track-1, single
+/// UART, tests) — route attribution stays exact by construction everywhere.
 struct MultiTtyTransport {
     backends: Vec<SerialChainBackend>,
     paths: Vec<&'static str>,
@@ -14969,11 +15742,27 @@ struct MultiTtyTransport {
     next: AtomicUsize,
     last_rx: AtomicUsize,
     pending_rx: Mutex<VecDeque<(usize, Vec<u8>)>>,
+    /// HP-02 (2026-11-03): per-backend "quiet probe not before" deadlines.
+    /// A backend whose last wire visit returned no frame is skipped in the
+    /// round until its deadline passes (see `MULTI_UART_QUIET_PROBE_INTERVAL`),
+    /// so a silent sibling costs one bounded probe slot per interval
+    /// instead of one read-budget slot EVERY round. A required native UART
+    /// hangup stays terminal for this retained set of open ports.
+    quiet_probe_not_before: Mutex<Vec<SerialRxProbeState>>,
     /// R13 lane: exact base-S21 (am3-s21) full-unit BM1368 admission plus
     /// its per-route nonce ledger. Only the exact-S21 native arm carries a
     /// value; every other profile (including S19k Track-1) carries `None`
     /// and behaves identically to before.
     s21_full_unit: Option<dcentrald_common::bm1368_s21_board_profiles::S21FullUnitAccounting>,
+    /// §9.6 chain law (wave-11): `Some` only on native-exact sets.
+    chain_tag_law: Option<MultiChainTagLaw>,
+}
+
+#[derive(Clone, Copy)]
+enum SerialRxProbeState {
+    Ready,
+    QuietUntil(Instant),
+    Disconnected,
 }
 
 impl MultiTtyTransport {
@@ -15438,6 +16227,10 @@ impl SerialQueuedTx {
         }
     }
 
+    fn version_mask(reg_value: u32) -> Self {
+        Self::control(serial_version_mask_queue_frame(reg_value))
+    }
+
     fn s19k_work(frame: Vec<u8>, pending: S19kPendingDispatch) -> Self {
         Self {
             frame,
@@ -15454,9 +16247,76 @@ struct S19kPhysicalCommit {
 }
 
 enum SerialActorEvent {
-    Rx(S19kSerialRxHit),
+    /// Timestamp the framed response before it can wait in the async queue.
+    Rx(Instant, S19kSerialRxHit),
     RxSnapshot(Vec<SerialPathRxSnapshot>),
     S19kWorkCommitted(S19kPhysicalCommit),
+}
+
+const SERIAL_HASHRATE_WINDOW: Duration = Duration::from_secs(5);
+
+fn serial_set_pool_hashing_authority(
+    allowed_since: &mut Option<Instant>,
+    allowed: bool,
+    now: Instant,
+) {
+    if allowed {
+        allowed_since.get_or_insert(now);
+    } else {
+        *allowed_since = None;
+    }
+}
+
+#[derive(Default)]
+struct SerialHashrateWindow {
+    received_at: VecDeque<Instant>,
+}
+
+fn serial_ticket_counts_for_runtime(
+    native_s21: bool,
+    work_history: &WorkHistoryRing<WorkEntry>,
+    response_job_id: u8,
+) -> bool {
+    !native_s21 || !work_history.is_empty_slot(response_job_id)
+}
+
+impl SerialHashrateWindow {
+    fn record(&mut self, received_at: Instant) {
+        self.expire(received_at);
+        self.received_at.push_back(received_at);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self.received_at.front().is_some_and(|received_at| {
+            now.saturating_duration_since(*received_at) > SERIAL_HASHRATE_WINDOW
+        }) {
+            self.received_at.pop_front();
+        }
+    }
+
+    fn sample_ghs(
+        &mut self,
+        now: Instant,
+        started_at: Instant,
+        allowed_since: Option<Instant>,
+        hw_difficulty: u64,
+    ) -> f64 {
+        let Some(allowed_since) = allowed_since else {
+            self.received_at.clear();
+            return 0.0;
+        };
+        self.expire(now);
+        let cutoff = allowed_since.max(started_at);
+        while self.received_at.front().is_some_and(|at| *at < cutoff) {
+            self.received_at.pop_front();
+        }
+        let elapsed = now.saturating_duration_since(started_at);
+        let seconds = elapsed.min(SERIAL_HASHRATE_WINDOW).as_secs_f64();
+        if seconds == 0.0 {
+            return 0.0;
+        }
+        self.received_at.len() as f64 * hw_difficulty as f64 * 4.294967296 / seconds
+    }
 }
 
 #[derive(Debug)]
@@ -15549,12 +16409,12 @@ enum Am2NonceSafetyTrip {
 /// connection exists.  Terminal disconnect handling therefore requires both
 /// a previously observed pool-hashing state and at least one UART work commit.
 #[derive(Debug, Default)]
-struct Am2PoolDisconnectSafety {
+struct SerialPoolDisconnectSafety {
     pool_hashing_was_allowed: bool,
     terminal: bool,
 }
 
-impl Am2PoolDisconnectSafety {
+impl SerialPoolDisconnectSafety {
     fn observe(
         &mut self,
         pool_hashing_allowed: bool,
@@ -15571,6 +16431,54 @@ impl Am2PoolDisconnectSafety {
             return true;
         }
         false
+    }
+}
+
+fn serial_pool_disconnect_owner(
+    topology: SerialActorTopology,
+    is_bm1366_xp: bool,
+) -> Option<&'static str> {
+    match (topology, is_bm1366_xp) {
+        (SerialActorTopology::ExactAm2Bm1362, false) => Some("AM2 BM1362"),
+        (SerialActorTopology::ExactNoPic, true) => Some("native Amlogic BM1366 XP"),
+        _ => None,
+    }
+}
+
+/// Store at most one validated share outside the existing bounded Stratum
+/// channel so a full queue cannot suspend the serial safety owner.
+fn try_queue_native_serial_share(
+    sender: &mpsc::Sender<dcentrald_stratum::types::ValidShare>,
+    share: dcentrald_stratum::types::ValidShare,
+) -> std::result::Result<
+    Option<dcentrald_stratum::types::ValidShare>,
+    mpsc::error::SendError<dcentrald_stratum::types::ValidShare>,
+> {
+    match sender.try_send(share) {
+        Ok(()) => Ok(None),
+        Err(mpsc::error::TrySendError::Full(share)) => Ok(Some(share)),
+        Err(mpsc::error::TrySendError::Closed(share)) => Err(mpsc::error::SendError(share)),
+    }
+}
+
+fn serial_validated_submission(
+    entry: &WorkEntry,
+    worker_name: &str,
+    nonce: u32,
+    version: u32,
+    header: &[u8; 80],
+) -> dcentrald_stratum::types::ValidShare {
+    dcentrald_stratum::types::ValidShare {
+        work_generation: entry.work_generation,
+        pool_target_difficulty: entry.pool_target_difficulty,
+        worker_name: worker_name.into(),
+        job_id: entry.job_id.clone(),
+        extranonce2: entry.extranonce2.clone(),
+        ntime: format!("{:08x}", entry.ntime),
+        nonce: format!("{nonce:08x}"),
+        version_bits: dcentrald_stratum::work::bip310_version_bits(version, entry.version_mask),
+        version,
+        achieved_difficulty: serial_achieved_difficulty_from_header(header),
     }
 }
 
@@ -15816,19 +16724,63 @@ impl SerialWorkTransport {
         multi: &MultiTtyTransport,
         frame: &[u8],
     ) -> SerialWorkTxAttempt {
+        // §9.6 chain law (wave-11): on a native-exact multi-UART set each
+        // UART serves exactly one chain slot, so the historical broadcast
+        // splits into per-UART bodies whose starting nonce carries that
+        // chain's tag (`chain_nonce_space::retag_serial_work_body`; slot 0
+        // stays byte-identical to the zero-fill broadcast). Unbound
+        // transports (Track-1 passthrough, tests) and non-work bodies
+        // (control/register frames) keep the verbatim broadcast. A refusal
+        // from the law (impossible slot on a taggable body) fails the whole
+        // attempt closed — the same law as the frame builders.
+        let split = match multi.chain_tag_law.as_ref() {
+            Some(law) => match law.split_bodies(&multi.tx_required, &multi.paths, frame) {
+                Ok(bodies) => bodies,
+                Err(policy) => {
+                    let error = anyhow::anyhow!("{policy}");
+                    let detail = format!("{error:#}");
+                    return SerialWorkTxAttempt {
+                        receipt: SerialWorkTxReceipt {
+                            paths: multi
+                                .paths
+                                .iter()
+                                .zip(multi.tx_required.iter())
+                                .filter(|(_, required)| **required)
+                                .map(|(path, _)| SerialPathTxReceipt {
+                                    path: (*path).to_string(),
+                                    committed: false,
+                                    error: Some(detail.clone()),
+                                })
+                                .collect(),
+                        },
+                        error: Some(error),
+                    };
+                }
+            },
+            None => None,
+        };
         let mut ok = 0usize;
         let mut last_err: Option<anyhow::Error> = None;
         let mut paths = Vec::new();
-        for ((backend, path), tx_required) in multi
+        for (idx, ((backend, path), tx_required)) in multi
             .backends
             .iter()
             .zip(multi.paths.iter())
             .zip(multi.tx_required.iter())
+            .enumerate()
         {
             if !*tx_required {
                 continue;
             }
-            match backend.send_work(frame) {
+            // Tagged per-chain body where the law is bound; the base frame
+            // verbatim everywhere else (and for slot-0/untagged paths, the
+            // tagged body IS byte-identical to the base).
+            let body: &[u8] = split
+                .as_ref()
+                .and_then(|bodies| bodies.get(idx))
+                .map(std::borrow::Cow::as_ref)
+                .unwrap_or(frame);
+            match backend.send_work(body) {
                 Ok(()) => {
                     ok = ok.saturating_add(1);
                     paths.push(SerialPathTxReceipt {
@@ -15863,6 +16815,13 @@ impl SerialWorkTransport {
                 .err()
                 .map(|policy| anyhow::anyhow!("{policy}"))
         };
+        // The RX cross-check only judges responses against a law that
+        // actually reached the wire on every admitted path.
+        if error.is_none() && split.is_some() {
+            if let Some(law) = multi.chain_tag_law.as_ref() {
+                law.note_tx_committed();
+            }
+        }
         SerialWorkTxAttempt {
             receipt: SerialWorkTxReceipt { paths },
             error,
@@ -15964,6 +16923,163 @@ impl SerialWorkTransport {
                         if let Some((idx, data)) = pending.pop_front() {
                             let path = multi.paths.get(idx).copied().unwrap_or("");
                             info!(path, bytes = data.len(), "S19K_MULTI_RX");
+                            if let Some(law) = multi.chain_tag_law.as_ref() {
+                                law.crosscheck_rx(idx, path, &data);
+                            }
+                            multi
+                                .last_rx
+                                .store(idx.saturating_add(1), Ordering::Release);
+                            if let Some(accounting) = multi.s21_full_unit.as_ref() {
+                                accounting.credit_route_frame(idx).map_err(|error| {
+                                    anyhow::anyhow!(
+                                        "S21 per-route accounting refused route {idx}: {error:?}"
+                                    )
+                                })?;
+                            }
+                            return Ok(Some(data));
+                        }
+                    }
+                    let Some(start) =
+                        s19k_multi_rx_start(multi.next.fetch_add(1, Ordering::Relaxed), n)
+                    else {
+                        return Ok(None);
+                    };
+                    let mut collected: Vec<(usize, Vec<u8>)> = Vec::new();
+                    let mut last_err: Option<anyhow::Error> = None;
+                    // HP-02: quiet-sibling probe budgets. With n>1 routes a
+                    // backend whose last wire visit was empty is skipped
+                    // until its probe deadline; a single-route transport
+                    // never skips (nothing to unblock — its own budget
+                    // already bounds the slot).
+                    let mut quiet_probe = multi
+                        .quiet_probe_not_before
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if quiet_probe.len() != n {
+                        quiet_probe.resize(n, SerialRxProbeState::Ready);
+                    }
+                    // Already staged frames above retain their order. Once
+                    // they are drained, a confirmed hangup must reach the
+                    // actor's consecutive-error policy even if other UARTs
+                    // are ready with more frames.
+                    if let Some(idx) = quiet_probe
+                        .iter()
+                        .position(|state| matches!(state, SerialRxProbeState::Disconnected))
+                    {
+                        return Err(anyhow::anyhow!(
+                            "required native UART {} disconnected",
+                            multi.paths[idx]
+                        ));
+                    }
+                    let now = Instant::now();
+                    for i in 0..n {
+                        let idx = (start + i) % n;
+                        if n > 1
+                            && matches!(
+                                quiet_probe[idx],
+                                SerialRxProbeState::QuietUntil(not_before) if now < not_before
+                            )
+                        {
+                            continue;
+                        }
+                        let backend = &multi.backends[idx];
+                        let path = multi.paths.get(idx).copied().unwrap_or("");
+                        match backend.read_nonce_response() {
+                            Ok(Some(data)) => {
+                                quiet_probe[idx] = SerialRxProbeState::Ready;
+                                if let Err(policy) = admit_s19k_multi_rx_path(path) {
+                                    warn!(path, %policy, "S19K_MULTI_RX refused path");
+                                    last_err = Some(anyhow::anyhow!("{policy}"));
+                                    continue;
+                                }
+                                collected.push((idx, data));
+                            }
+                            Ok(None) => {
+                                quiet_probe[idx] = SerialRxProbeState::QuietUntil(
+                                    now + MULTI_UART_QUIET_PROBE_INTERVAL,
+                                );
+                            }
+                            Err(dcentrald_hal::HalError::Io(error))
+                                if multi.native_exact_mapping
+                                    && error.kind() == std::io::ErrorKind::BrokenPipe =>
+                            {
+                                quiet_probe[idx] = SerialRxProbeState::Disconnected;
+                                last_err =
+                                    Some(anyhow::Error::new(error).context(format!(
+                                        "required native UART {path} disconnected"
+                                    )));
+                                break;
+                            }
+                            Err(error) => {
+                                // Errors are never masked by the quiet skip:
+                                // clear it so the next round re-examines the
+                                // route immediately.
+                                quiet_probe[idx] = SerialRxProbeState::Ready;
+                                last_err = Some(error.into());
+                            }
+                        }
+                    }
+                    let mut collected = collected.into_iter();
+                    let Some((idx, data)) = collected.next() else {
+                        if let Some(error) = last_err {
+                            return Err(error);
+                        }
+                        return Ok(None);
+                    };
+                    {
+                        let mut pending =
+                            multi.pending_rx.lock().unwrap_or_else(|e| e.into_inner());
+                        pending.extend(collected);
+                    }
+                    let path = multi.paths.get(idx).copied().unwrap_or("");
+                    info!(path, bytes = data.len(), "S19K_MULTI_RX");
+                    if let Some(law) = multi.chain_tag_law.as_ref() {
+                        law.crosscheck_rx(idx, path, &data);
+                    }
+                    multi
+                        .last_rx
+                        .store(idx.saturating_add(1), Ordering::Release);
+                    if let Some(accounting) = multi.s21_full_unit.as_ref() {
+                        accounting.credit_route_frame(idx).map_err(|error| {
+                            anyhow::anyhow!(
+                                "S21 per-route accounting refused route {idx}: {error:?}"
+                            )
+                        })?;
+                    }
+                    Ok(Some(data))
+                })
+                .map_err(anyhow::Error::from),
+            Self::Validated(backend) => backend.read_nonce_response(),
+        }
+    }
+
+    /// FIX-H / H-01 (2026-11-03): buffered-only nonce take. Structurally the
+    /// twin of `read_nonce_response` above with ONE difference: when the
+    /// multi `pending_rx` queue is empty, the per-backend round calls
+    /// `read_buffered_nonce_response` (RX frame assembler extraction only)
+    /// instead of `read_nonce_response` (which polls the wire and can block
+    /// on a quiet UART for the VTIME window). Path admissibility, chain-tag
+    /// crosscheck, `last_rx` rotation and S21 per-route accounting are the
+    /// SAME calls in the SAME order as the wire path so downstream law and
+    /// accounting see identical events. Provably no wire read, no TX.
+    fn take_buffered_nonce(&self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Legacy(backend) => Ok(backend.read_buffered_nonce_response()?),
+            Self::Multi(multi) => multi
+                .execution
+                .commit("S19k Track-1 multi-UART buffered RX take", || {
+                    let n = multi.backends.len();
+                    if let Err(policy) = multi.admit_rx_tables() {
+                        return Err(anyhow::anyhow!("{policy}"));
+                    }
+                    {
+                        let mut pending =
+                            multi.pending_rx.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((idx, data)) = pending.pop_front() {
+                            let path = multi.paths.get(idx).copied().unwrap_or("");
+                            if let Some(law) = multi.chain_tag_law.as_ref() {
+                                law.crosscheck_rx(idx, path, &data);
+                            }
                             multi
                                 .last_rx
                                 .store(idx.saturating_add(1), Ordering::Release);
@@ -15988,7 +17104,7 @@ impl SerialWorkTransport {
                         let idx = (start + i) % n;
                         let backend = &multi.backends[idx];
                         let path = multi.paths.get(idx).copied().unwrap_or("");
-                        match backend.read_nonce_response() {
+                        match backend.read_buffered_nonce_response() {
                             Ok(Some(data)) => {
                                 if let Err(policy) = admit_s19k_multi_rx_path(path) {
                                     warn!(path, %policy, "S19K_MULTI_RX refused path");
@@ -16014,7 +17130,9 @@ impl SerialWorkTransport {
                         pending.extend(collected);
                     }
                     let path = multi.paths.get(idx).copied().unwrap_or("");
-                    info!(path, bytes = data.len(), "S19K_MULTI_RX");
+                    if let Some(law) = multi.chain_tag_law.as_ref() {
+                        law.crosscheck_rx(idx, path, &data);
+                    }
                     multi
                         .last_rx
                         .store(idx.saturating_add(1), Ordering::Release);
@@ -16028,7 +17146,7 @@ impl SerialWorkTransport {
                     Ok(Some(data))
                 })
                 .map_err(anyhow::Error::from),
-            Self::Validated(backend) => backend.read_nonce_response(),
+            Self::Validated(backend) => backend.read_buffered_nonce(),
         }
     }
 
@@ -16064,11 +17182,508 @@ impl SerialWorkTransport {
             _ => None,
         }
     }
+
+    /// Shared §9.6 chain-tag ledger handle for the run() loop summary
+    /// (wave-11). `None` on unbound transports (Track-1 passthrough, single
+    /// UART, legacy) — nothing to report.
+    fn chain_tag_ledger(
+        &self,
+    ) -> Option<Arc<Mutex<dcentrald_common::chain_nonce_space::ChainTagLedger>>> {
+        match self {
+            Self::Multi(multi) => multi
+                .chain_tag_law
+                .as_ref()
+                .map(|law| Arc::clone(&law.ledger)),
+            _ => None,
+        }
+    }
+
+    /// Physical chain slot of every backend this transport owns (used by the
+    /// gated die-temp poll arm to bind per-chain store keys).
+    fn chain_ids(&self) -> Vec<u8> {
+        match self {
+            Self::Legacy(backend) => vec![backend.chain_id()],
+            Self::Multi(multi) => multi.backends.iter().map(|b| b.chain_id()).collect(),
+            Self::Validated(validated) => vec![validated.backend.chain_id()],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T1/T3/W4 follow-up 1, S21 class (competitor-diff 2026-11-01 §5 residual 1):
+// REAL per-chip die-temperature readback host for the modern-native serial
+// runtime (BM1368 S21 / BM1370 S21 Pro/XP multi-UART populations).
+//
+// GATED, DEFAULT-OFF, one family per gate:
+//   * `DCENT_AM3_BM1368_CHIP_TEMP_READBACK=1` arms the BM1368 poll. The
+//     BM1368 evidence is COMPLETE (Bitmain AMTC S21 jig): data reg 0xB4 +
+//     ctrl reg 0xB0 with the exact 3-step enable (soft_rstn → cload → run_en,
+//     10 ms apart) and the `ts_pd` teardown. The poll issues that enable
+//     ONCE (broadcast, inside the first tick's bounded conversation), reads
+//     the rotating chip window each tick, and writes the jig `ts_pd`
+//     teardown when the serial actor exits.
+//   * `DCENT_AM3_BM1370_CHIP_TEMP_READBACK=1` is currently REFUSED at arm
+//     time: the data register 0xFF is pinned by two independent jigs, but
+//     their `set_chain_asic_synopsys_temp` decompilations are stubbed — the
+//     enable sequence is NOT pinned and none is guessed (the HAL family row
+//     keeps `ctrl_reg: None`, exactly like its refusal string says). Unlike
+//     the BM1362 hybrid lane (where the RUNNING LuxOS firmware already owns
+//     whatever enable exists, so a read-only poll can plausibly observe
+//     enabled sensors), on this NATIVE runtime nothing has ever enabled a
+//     BM1370 sensor and we cannot honestly fix that — so no poll runs. The
+//     arm gate below keys off the HAL `ctrl_reg` field: the moment held
+//     evidence pins the BM1370 enable, this same code path arms without
+//     further host changes.
+//
+// Host topology: the modern-native run loop does NOT own the chain UARTs —
+// the SerialWorkTransport is moved into the dedicated serial I/O actor
+// thread, which is therefore the ONLY owner able to run an exclusive
+// bounded register conversation. Each tick performs ONE bounded owner
+// conversation PER CHAIN (`with_bounded_response_io`, each on its own
+// physical UART): correlated unicast reads of the family die-temp data
+// register via `dcentrald_asic::register_transaction::read_register`
+// (chip+reg correlated, CRC-checked). Interleaved NONCES ARE RETAINED by
+// the conversation and re-enter the actor's normal RX path, so a poll can
+// never eat a share. Read misses and cleared data-ready flags are skipped,
+// never fabricated; fresh decodes publish to the `dcentrald_hal::
+// bm13xx_die_temp` store (per-chain, staleness-gated), the same seam the
+// BM1362 hybrid lane feeds and the daemon consumes at
+// `supervisor_board_sensors()`. No PLL, voltage, or work write is ever
+// issued by the poll.
+//
+// Implemented + desk-tested (PTY peer); live validation remains required,
+// exactly as for the BM1362 lane.
+// ---------------------------------------------------------------------------
+
+/// Opt-in env for the BM1368 die-temp poll (default OFF).
+const AM3_BM1368_CHIP_TEMP_READBACK_ENV: &str = "DCENT_AM3_BM1368_CHIP_TEMP_READBACK";
+/// BM1368 poll cadence (seconds); default 15, clamped 5..=300.
+const AM3_BM1368_CHIP_TEMP_INTERVAL_S_ENV: &str = "DCENT_AM3_BM1368_CHIP_TEMP_INTERVAL_S";
+/// BM1368 chips read per tick per chain (rotating); default 32.
+const AM3_BM1368_CHIP_TEMP_WINDOW_ENV: &str = "DCENT_AM3_BM1368_CHIP_TEMP_CHIPS_PER_TICK";
+/// BM1370 gate: set = operator asked; arm currently refuses (enable NOT
+/// pinned). Exists so the refusal is an explicit, logged decision — and so
+/// the moment the HAL row pins a ctrl register the same arm turns the poll
+/// on with no new host code.
+const AM3_BM1370_CHIP_TEMP_READBACK_ENV: &str = "DCENT_AM3_BM1370_CHIP_TEMP_READBACK";
+/// Publisher label stamped into the HAL die-temp store.
+const AM3_MODERN_CHIP_TEMP_SOURCE: &str = "am3_modern_native_die_temp_gated_poll";
+/// Extra conversation budget for the first tick (jig enable = three writes
+/// spaced 10 ms apart — `read_temperature_from_asic@35B28`).
+const MODERN_DIE_TEMP_ENABLE_BUDGET_MS: u64 = 150;
+
+fn modern_die_temp_env_flag(name: &str) -> bool {
+    dcentrald_common::lab_env::var(name)
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
+        .unwrap_or(false)
+}
+
+fn modern_die_temp_env_u64(name: &str, default: u64) -> u64 {
+    dcentrald_common::lab_env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn modern_die_temp_interval_s() -> u64 {
+    modern_die_temp_env_u64(AM3_BM1368_CHIP_TEMP_INTERVAL_S_ENV, 15).clamp(5, 300)
+}
+
+fn modern_die_temp_window_chips(chip_count: usize) -> usize {
+    (modern_die_temp_env_u64(AM3_BM1368_CHIP_TEMP_WINDOW_ENV, 32) as usize)
+        .clamp(1, chip_count.max(1))
+}
+
+/// Result of the one-time arm decision (evaluated once, before the actor
+/// spawn; the actor thread never re-reads the env).
+enum ModernNativeDieTempPollArm {
+    /// Gate unset (the default): nothing is constructed, the actor loop's
+    /// poll branch never fires, the runtime is byte-identical to before.
+    Off,
+    /// Gate set and the family evidence is complete: the poll runs.
+    Armed(ModernNativeDieTempPoller),
+    /// Gate set but held evidence refuses (BM1370 today: data reg pinned,
+    /// enable NOT pinned). Nothing is constructed; no poll, no write.
+    Refused,
+}
+
+/// One chain's rotating die-temp view (wire targets + freshness slots).
+struct ModernDieTempChainSlot {
+    chain_id: u8,
+    /// (wire chip address, dense slot index) pairs, enumeration order.
+    targets: Vec<(u8, usize)>,
+    /// Next rotation start into `targets`.
+    rotation: usize,
+    /// Last usable reading per chip + when it was taken.
+    slots: Vec<Option<(f32, Instant)>>,
+}
+
+/// Family-keyed rotating per-chip die-temp poller for the modern-native
+/// multi-UART runtime. Pure state plus one bounded conversation per chain
+/// per tick; no I/O outside `tick_chain`/`teardown_chain`.
+struct ModernNativeDieTempPoller {
+    identity: dcentrald_common::AsicProtocolIdentity,
+    spec: &'static dcentrald_hal::bm13xx_die_temp::Bm13xxDieTempSpec,
+    chains: Vec<ModernDieTempChainSlot>,
+    /// Chips read per tick per chain (rotating).
+    window: usize,
+    /// Poll cadence.
+    interval: Duration,
+    /// Per-chip correlated-read deadline (ms).
+    per_chip_ms: u64,
+    /// Whole-conversation budget (ms).
+    budget_ms: u64,
+    /// Per-slot freshness horizon (sweep time + one interval of slack).
+    slot_ttl: Duration,
+    /// Whether the (evidence-pinned) sensor enable has been broadcast yet.
+    enable_applied: bool,
+    /// Last tick instant; `None` until the first (post-settle) tick.
+    last_tick: Option<Instant>,
+}
+
+impl ModernNativeDieTempPoller {
+    fn new(
+        identity: dcentrald_common::AsicProtocolIdentity,
+        chain_ids: &[u8],
+        chip_count: usize,
+        address_interval: u8,
+        interval_s: u64,
+        window: usize,
+    ) -> Option<Self> {
+        let spec = dcentrald_hal::bm13xx_die_temp::die_temp_spec(identity)?;
+        let targets: Vec<(u8, usize)> = (0..chip_count)
+            .filter_map(|index| {
+                let addr = index.checked_mul(address_interval as usize)?;
+                u8::try_from(addr).ok().map(|addr| (addr, index))
+            })
+            .collect();
+        let sweep_ticks = chip_count.div_ceil(window.max(1));
+        let slot_ttl = Duration::from_secs(sweep_ticks as u64 * interval_s + interval_s);
+        let chains = chain_ids
+            .iter()
+            .map(|&chain_id| ModernDieTempChainSlot {
+                chain_id,
+                targets: targets.clone(),
+                rotation: 0,
+                slots: vec![None; chip_count],
+            })
+            .collect();
+        Some(Self {
+            identity,
+            spec,
+            chains,
+            window,
+            interval: Duration::from_secs(interval_s),
+            per_chip_ms: 40,
+            budget_ms: 400,
+            slot_ttl,
+            enable_applied: false,
+            // First tick fires one full interval after arm — let the chain
+            // settle first (same discipline as the AT-3 / BM1362 lanes).
+            last_tick: Some(Instant::now()),
+        })
+    }
+
+    /// `true` once one full cadence has elapsed since the last (or arming)
+    /// tick. Pure clock check; the actor calls it once per loop turn.
+    fn tick_due(&self, shutdown: &CancellationToken) -> bool {
+        !shutdown.is_cancelled()
+            && self
+                .last_tick
+                .is_some_and(|tick| tick.elapsed() >= self.interval)
+    }
+
+    /// The rotating window for `chain` this tick (and the rotation advance).
+    fn take_window(&mut self, chain: usize) -> Vec<(u8, usize)> {
+        let window = self.window.min(self.chains[chain].targets.len());
+        let rotation = self.chains[chain].rotation % self.chains[chain].targets.len();
+        self.chains[chain].rotation = self.chains[chain].rotation.wrapping_add(self.window);
+        (0..window)
+            .map(|i| self.chains[chain].targets[(rotation + i) % self.chains[chain].targets.len()])
+            .collect()
+    }
+
+    /// Record one tick's decoded readings (pure state; `tick_chain` calls it
+    /// after the conversation so tests can drive rotation/freshness alone).
+    fn record_readings(&mut self, chain: usize, readings: &[(usize, f32)], now: Instant) {
+        for &(slot_index, temp_c) in readings {
+            if let Some(slot) = self.chains[chain].slots.get_mut(slot_index) {
+                *slot = Some((temp_c, now));
+            }
+        }
+    }
+
+    fn publish_chain(&self, chain: usize) {
+        let chain = &self.chains[chain];
+        dcentrald_hal::bm13xx_die_temp::publish_chain_die_temp_readings(
+            chain.chain_id,
+            self.spec,
+            &chain.slots,
+            self.slot_ttl,
+            AM3_MODERN_CHIP_TEMP_SOURCE,
+        );
+    }
+
+    /// One READ-ONLY-per-tick chain conversation: (first tick only) the
+    /// evidence-pinned sensor enable broadcast, then the rotating window of
+    /// correlated data-register reads. Nonces seen inside the conversation
+    /// are retained (they re-enter the normal actor RX path on drop). Read
+    /// failures and cleared data-ready flags are skipped, never fabricated.
+    /// Returns the number of chips that produced a usable reading.
+    fn tick_chain(
+        &mut self,
+        chain: usize,
+        backend: &mut SerialChainBackend,
+        shutdown: &CancellationToken,
+    ) -> dcentrald_hal::Result<usize> {
+        if self.chains[chain].targets.is_empty() || shutdown.is_cancelled() {
+            return Ok(0);
+        }
+        self.last_tick = Some(Instant::now());
+        let enabling = !self.enable_applied;
+        let budget = self.budget_ms + u64::from(enabling) * MODERN_DIE_TEMP_ENABLE_BUDGET_MS;
+        let acquisition_started = Instant::now();
+        let deadline = acquisition_started + Duration::from_millis(budget);
+        let per_chip_ms = self.per_chip_ms;
+        let data_reg = self.spec.data_reg;
+        let window = self.take_window(chain);
+        let mut readings: Vec<(usize, f32)> = Vec::with_capacity(window.len());
+        let conversation = backend.with_bounded_response_io(
+            deadline,
+            &|| shutdown.is_cancelled(),
+            |io| {
+                if enabling {
+                    // BM1368 jig enable (soft_rstn → cload → run_en, 10 ms
+                    // apart); refuses inside for any family whose ctrl reg
+                    // is not pinned — the arm gate below makes that a
+                    // never-taken branch, kept so the HAL stays the single
+                    // evidence authority.
+                    let armed =
+                        dcentrald_hal::bm13xx_die_temp::enable_die_temp_sensor(io, self.spec, None)?;
+                    if !armed {
+                        return Err(dcentrald_hal::HalError::Platform(
+                            "die-temp enable refused: family ctrl register not evidence-pinned"
+                                .into(),
+                        ));
+                    }
+                }
+                use dcentrald_asic::register_transaction::{
+                    read_register, RegisterResponseLayout, RegisterTransactionError,
+                };
+                for &(chip_addr, slot_index) in &window {
+                    let sub_deadline = std::cmp::min(
+                        deadline,
+                        Instant::now() + Duration::from_millis(per_chip_ms),
+                    );
+                    match read_register(
+                        io,
+                        RegisterResponseLayout::Body9,
+                        chip_addr,
+                        data_reg,
+                        sub_deadline,
+                    ) {
+                        Ok(reply) => {
+                            // Factory-jig decode: valid = bit 31 of the BE32
+                            // value, temp = (u16)value * 0.171342 - 299.5144,
+                            // plus the luxminer 200 C sanity bound (HAL).
+                            if let Some(temp_c) =
+                                dcentrald_api_types::bm1368_temperature::bm1368_decode_synopsys_temp_c(
+                                    reply.value,
+                                )
+                                .filter(|t| {
+                                    *t < dcentrald_hal::bm13xx_die_temp::DIE_TEMP_PLAUSIBLE_MAX_C
+                                })
+                            {
+                                readings.push((slot_index, temp_c));
+                            }
+                        }
+                        Err(RegisterTransactionError::Deadline) => break,
+                        Err(_) => continue,
+                    }
+                }
+                Ok::<(), dcentrald_hal::HalError>(())
+            },
+        );
+        if let Err(error) = &conversation {
+            // Cancellation mid-conversation is a normal shutdown path; only
+            // budget/transport losses are worth a log line (bounded by the
+            // poll cadence — one line per tick worst case).
+            if !shutdown.is_cancelled() {
+                warn!(
+                    %error,
+                    chain_id = self.chains[chain].chain_id,
+                    window_chips = window.len(),
+                    "modern-native die-temp poll conversation ended early (read-only; mining unaffected; nonces retained)"
+                );
+            }
+        }
+        if enabling && conversation.is_ok() {
+            self.enable_applied = true;
+        }
+        self.record_readings(chain, &readings, acquisition_started);
+        self.publish_chain(chain);
+        Ok(readings.len())
+    }
+
+    /// Jig teardown for one chain (`ts_pd` broadcast) — called from the
+    /// actor's exit path, only when the enable was actually applied.
+    fn teardown_chain(&mut self, chain: usize, backend: &mut SerialChainBackend) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(MODERN_DIE_TEMP_ENABLE_BUDGET_MS);
+        let powered_down = backend
+            .with_bounded_response_io(deadline, &|| false, |io| {
+                dcentrald_hal::bm13xx_die_temp::power_down_die_temp_sensor(io, self.spec, None)
+            })
+            .unwrap_or_else(|error| {
+                warn!(
+                    %error,
+                    chain_id = self.chains[chain].chain_id,
+                    "die-temp ts_pd teardown conversation failed (sensor stays powered; no safety impact)"
+                );
+                false
+            });
+        if !powered_down {
+            warn!(
+                chain_id = self.chains[chain].chain_id,
+                "die-temp ts_pd teardown did not complete (sensor stays powered; no safety impact)"
+            );
+        }
+        powered_down
+    }
+
+    fn chain_ids(&self) -> Vec<u8> {
+        self.chains.iter().map(|chain| chain.chain_id).collect()
+    }
+}
+
+/// Teardown guard: clears every chain's published die-temp snapshot when the
+/// serial actor thread exits (any break path). Staleness would expire the
+/// entries anyway; this makes the removal immediate, explicit, and impossible
+/// to forget — the modern-native mirror of the hybrid lane's
+/// `DieTempStoreClearOnDrop`.
+struct ModernDieTempStoreClearOnDrop(Vec<u8>);
+
+impl Drop for ModernDieTempStoreClearOnDrop {
+    fn drop(&mut self) {
+        for chain_id in self.0.clone() {
+            dcentrald_hal::bm13xx_die_temp::clear_chain_die_temps(chain_id);
+        }
+    }
+}
+
+/// One-time arm decision for the modern-native die-temp poll. Reads the
+/// family gate ONCE (before the actor spawn — through the shared
+/// `dcentrald_common::lab_env` boundary, so a non-lab build is always OFF
+/// regardless of the environment), then applies the HAL evidence table via
+/// [`modern_native_die_temp_arm_decision`]. `chip_count`/`address_interval`
+/// describe the per-chain geometry; `chain_ids` the selected physical routes.
+fn arm_modern_native_die_temp_poll(
+    identity: dcentrald_common::AsicProtocolIdentity,
+    chain_ids: &[u8],
+    chip_count: u8,
+    address_interval: u8,
+) -> ModernNativeDieTempPollArm {
+    use dcentrald_common::AsicProtocolIdentity;
+    let gated = match identity {
+        id @ (AsicProtocolIdentity::Bm1368 | AsicProtocolIdentity::Bm1370) => {
+            let env = match id {
+                AsicProtocolIdentity::Bm1368 => AM3_BM1368_CHIP_TEMP_READBACK_ENV,
+                _ => AM3_BM1370_CHIP_TEMP_READBACK_ENV,
+            };
+            if !modern_die_temp_env_flag(env) {
+                return ModernNativeDieTempPollArm::Off;
+            }
+            id
+        }
+        _ => return ModernNativeDieTempPollArm::Off,
+    };
+    modern_native_die_temp_arm_decision(
+        gated,
+        true,
+        chain_ids,
+        chip_count,
+        address_interval,
+        modern_die_temp_interval_s(),
+        modern_die_temp_window_chips(usize::from(chip_count)),
+    )
+}
+
+/// The pure arm decision (gate input already resolved, so tests can drive
+/// the evidence law without the lab-env boundary). Order of law:
+/// gate closed → nothing; data register unpinned → refuse; ctrl/enable
+/// register unpinned → refuse (no enable write is ever guessed — BM1370
+/// today); otherwise arm with the HAL family evidence string.
+fn modern_native_die_temp_arm_decision(
+    gated: dcentrald_common::AsicProtocolIdentity,
+    gate_requested: bool,
+    chain_ids: &[u8],
+    chip_count: u8,
+    address_interval: u8,
+    interval_s: u64,
+    window: usize,
+) -> ModernNativeDieTempPollArm {
+    if !gate_requested {
+        return ModernNativeDieTempPollArm::Off;
+    }
+    let Some(spec) = dcentrald_hal::bm13xx_die_temp::die_temp_spec(gated) else {
+        warn!(
+            ?gated,
+            "modern-native die-temp poll REFUSED: no pinned data register for this family"
+        );
+        return ModernNativeDieTempPollArm::Refused;
+    };
+    if spec.ctrl_reg.is_none() {
+        // BM1370 today: data register pinned, enable NOT pinned. Honest
+        // refusal — no enable write is guessed and no read-only poll runs
+        // (on this native runtime nothing has ever enabled the sensor).
+        warn!(
+            ?gated,
+            evidence = spec.evidence,
+            "modern-native die-temp poll REFUSED: data register pinned but the enable/control \
+             sequence is NOT evidence-pinned for this family — refusing to guess an enable; \
+             no poll runs (the poll arms automatically once the HAL family row pins a ctrl \
+             register)"
+        );
+        return ModernNativeDieTempPollArm::Refused;
+    }
+    match ModernNativeDieTempPoller::new(
+        gated,
+        chain_ids,
+        usize::from(chip_count),
+        address_interval,
+        interval_s,
+        window,
+    ) {
+        Some(poller) => {
+            info!(
+                ?gated,
+                interval_s,
+                window,
+                chains = ?chain_ids,
+                chip_count,
+                evidence = spec.evidence,
+                "modern-native per-chip die-temp poll ENABLED (opted in) — ONE bounded owner \
+                 conversation per chain per tick (evidence-pinned enable on the first tick, \
+                 correlated data-register reads, nonces retained); feeds the HAL die-temp \
+                 store (implemented, desk-tested — live validation still required)"
+            );
+            ModernNativeDieTempPollArm::Armed(poller)
+        }
+        None => ModernNativeDieTempPollArm::Refused,
+    }
 }
 
 trait SerialActorBackend {
     fn actor_send_work(&self, frame: &[u8]) -> SerialWorkTxAttempt;
     fn actor_read_nonce_response(&self) -> Result<Option<Vec<u8>>>;
+    /// FIX-H / H-01: take ONE nonce frame that is already buffered in the
+    /// transport's RX staging (multi `pending_rx` + per-backend frame
+    /// assembler). Buffered-only by contract: no wire read, no TX, no
+    /// termios change — µs-bounded so the actor loop cadence (TX pacing)
+    /// is provably unaffected. Default `None` keeps every non-mining fake
+    /// and test backend byte-identical in behavior.
+    fn actor_take_buffered_nonce(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     fn actor_rx_observations(&self) -> Vec<(String, SerialRxObservation)> {
         Vec::new()
     }
@@ -16083,6 +17698,22 @@ trait SerialActorBackend {
     fn actor_send_chain_inactive_bm1366(&self) -> Result<()> {
         Ok(())
     }
+    /// T1/W4 follow-up 1 (S21 class): run ONE gated die-temp poll tick over
+    /// every chain backend this transport owns (modern-native poller).
+    /// Default no-op: every non-modern actor (BM1362 am3-bb, S19k Track-1,
+    /// legacy, fakes) stays byte-identical. Hardware access on fenced
+    /// transports commits through the execution fence like every other
+    /// actor register operation.
+    fn actor_die_temp_poll_tick(
+        &mut self,
+        _poller: &mut ModernNativeDieTempPoller,
+        _shutdown: &CancellationToken,
+    ) -> usize {
+        0
+    }
+    /// Jig `ts_pd` teardown for the gated die-temp sensors at actor exit.
+    /// Default no-op for every non-modern actor.
+    fn actor_die_temp_teardown(&mut self, _poller: &mut ModernNativeDieTempPoller) {}
 }
 
 impl SerialActorBackend for SerialWorkTransport {
@@ -16092,6 +17723,10 @@ impl SerialActorBackend for SerialWorkTransport {
 
     fn actor_read_nonce_response(&self) -> Result<Option<Vec<u8>>> {
         self.read_nonce_response()
+    }
+
+    fn actor_take_buffered_nonce(&self) -> Result<Option<Vec<u8>>> {
+        self.take_buffered_nonce()
     }
 
     fn actor_rx_observations(&self) -> Vec<(String, SerialRxObservation)> {
@@ -16152,36 +17787,170 @@ impl SerialActorBackend for SerialWorkTransport {
             Self::Validated(backend) => backend.send_chain_inactive_bm1397plus(),
         }
     }
+
+    fn actor_die_temp_poll_tick(
+        &mut self,
+        poller: &mut ModernNativeDieTempPoller,
+        shutdown: &CancellationToken,
+    ) -> usize {
+        match self {
+            Self::Multi(multi) => {
+                let mut total = 0usize;
+                for chain in 0..poller.chains.len() {
+                    let Some(backend) = multi.backends.get_mut(chain) else {
+                        continue;
+                    };
+                    // Same execution fence as every other actor hardware
+                    // operation on the retained multi-UART set.
+                    match multi.execution.commit("modern native gated die-temp poll", || {
+                        poller
+                            .tick_chain(chain, backend, shutdown)
+                            .map_err(anyhow::Error::from)
+                    }) {
+                        Ok(read) => total = total.saturating_add(read),
+                        Err(error) => warn!(
+                            %error,
+                            chain_id = poller.chains[chain].chain_id,
+                            "modern-native die-temp poll tick refused by the execution fence (read-only; mining unaffected)"
+                        ),
+                    }
+                }
+                total
+            }
+            Self::Validated(validated) => {
+                // Split borrow (the whole-struct `commit(&self)` helper cannot
+                // lend the backend mutably for an owner conversation).
+                let ValidatedSerialBackend {
+                    backend,
+                    execution,
+                    am2_energized_cancellation,
+                    classic_aml_cancellation,
+                } = validated;
+                let operation = "modern native gated die-temp poll";
+                execution
+                    .commit(operation, || {
+                        if let Some(cancellation) = am2_energized_cancellation.as_ref() {
+                            cancellation.require_active(operation)?;
+                        }
+                        anyhow::ensure!(
+                            !classic_aml_cancellation
+                                .as_ref()
+                                .is_some_and(CancellationToken::is_cancelled),
+                            "classic AML shutdown requested before {operation} commit"
+                        );
+                        poller
+                            .tick_chain(0, backend, shutdown)
+                            .map_err(anyhow::Error::from)
+                    })
+                    .map_err(anyhow::Error::from)
+                    .unwrap_or_else(|error| {
+                        warn!(
+                            %error,
+                            "modern-native die-temp poll tick refused (read-only; mining unaffected)"
+                        );
+                        0
+                    })
+            }
+            Self::Legacy(backend) => poller
+                .tick_chain(0, backend, shutdown)
+                .unwrap_or_else(|error| {
+                    warn!(
+                        %error,
+                        "modern-native die-temp poll tick failed (read-only; mining unaffected)"
+                    );
+                    0
+                }),
+        }
+    }
+
+    fn actor_die_temp_teardown(&mut self, poller: &mut ModernNativeDieTempPoller) {
+        if !poller.enable_applied {
+            return;
+        }
+        match self {
+            Self::Multi(multi) => {
+                for chain in 0..poller.chains.len() {
+                    let Some(backend) = multi.backends.get_mut(chain) else {
+                        continue;
+                    };
+                    let _ = multi.execution.commit(
+                        "modern native die-temp ts_pd teardown",
+                        || {
+                            poller.teardown_chain(chain, backend);
+                            Ok::<(), anyhow::Error>(())
+                        },
+                    );
+                }
+            }
+            Self::Validated(validated) => {
+                // Split borrow, mirroring the poll-tick arm above.
+                let ValidatedSerialBackend {
+                    backend,
+                    execution,
+                    am2_energized_cancellation,
+                    classic_aml_cancellation,
+                } = validated;
+                let operation = "modern native die-temp ts_pd teardown";
+                let _ = execution.commit(operation, || {
+                    if let Some(cancellation) = am2_energized_cancellation.as_ref() {
+                        cancellation.require_active(operation)?;
+                    }
+                    anyhow::ensure!(
+                        !classic_aml_cancellation
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled),
+                        "classic AML shutdown requested before {operation} commit"
+                    );
+                    poller.teardown_chain(0, backend);
+                    Ok::<(), anyhow::Error>(())
+                });
+            }
+            Self::Legacy(backend) => {
+                for chain in 0..poller.chains.len() {
+                    poller.teardown_chain(chain, &mut *backend);
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_serial_io_actor<B: SerialActorBackend>(
-    serial: B,
+    mut serial: B,
     work_queue: Arc<Mutex<VecDeque<SerialQueuedTx>>>,
     event_tx: mpsc::Sender<SerialActorEvent>,
     shutdown: CancellationToken,
     progress: Arc<AtomicU64>,
     committed_work_epoch: Arc<AtomicU64>,
-    exact_am2_bm1362: bool,
+    track_pool_disconnect_commits: bool,
     s19k_track1_no_work: bool,
     tx_burst_per_loop: usize,
     tx_before_rx: bool,
     rx_followup_drain: usize,
+    rx_buffered_drain: usize,
     rearm_every: Option<Duration>,
     min_tx_interval: Option<Duration>,
     pause_rearm_until_tx: Arc<AtomicU64>,
     last_rx_parser: Arc<AtomicU8>,
     applied_capacity_frequency: Option<Arc<std::sync::atomic::AtomicU16>>,
+    mut die_temp: Option<ModernNativeDieTempPoller>,
 ) -> SerialActorExit {
     info!(
         tx_burst_per_loop,
         tx_before_rx,
         s19k_track1_no_work,
         rx_followup_drain,
+        rx_buffered_drain,
         rearm_every_s = rearm_every.map(|d| d.as_secs()),
         min_tx_interval_ms = min_tx_interval.map(|d| d.as_millis()),
         "Serial I/O thread started (VTIME=1, bounded queue, family-specific TX scheduler)"
     );
+    // T1/W4 follow-up 1 (S21 class): when the operator armed the family
+    // gate, whatever exit path this actor takes (including a panic unwind)
+    // drops every chain's published die-temp snapshot with the thread.
+    let _die_temp_store_guard = die_temp
+        .as_ref()
+        .map(|poller| ModernDieTempStoreClearOnDrop(poller.chain_ids()));
     let mut total_frames: u64 = 0;
     let mut total_tx: u64 = 0;
     let mut last_diag = Instant::now();
@@ -16193,8 +17962,53 @@ fn run_serial_io_actor<B: SerialActorBackend>(
     let mut consecutive_read_errors = 0u8;
     let mut previous_rx_observations = serial.actor_rx_observations();
 
-    let mut drain_tx = |limit: usize, total_tx: &mut u64| -> Result<()> {
+    let mut drain_tx =
+        |serial: &B, limit: usize, total_tx: &mut u64, total_frames: &mut u64| -> Result<()> {
         for _ in 0..limit {
+            // P0-3: Decouple UART RX nonce burst draining from the 120 ms TX
+            // pacing interval. Never block the serial actor thread with
+            // `std::thread::sleep` while TX is pacing — leave queued work in
+            // `work_queue` and return immediately so RX polling and FIFO drain
+            // run continuously without being bottlenecked to <= 8.3 nonces/s.
+            if let Some(min_iv) = min_tx_interval {
+                if let Some(prev) = last_tx {
+                    if prev.elapsed() < min_iv {
+                        break;
+                    }
+                }
+            }
+            // Before transmitting a paced frame, drain already-buffered RX FIFO
+            // frames (strictly passive memory drain, wall-clock boxed) so queued
+            // RX nonces are surfaced ahead of TX pacing.
+            if min_tx_interval.is_some() && last_tx.is_some() && rx_buffered_drain != 0 {
+                let pre_tx_deadline = Instant::now() + SERIAL_RX_BUFFERED_DRAIN_BUDGET;
+                for _ in 0..rx_buffered_drain {
+                    if Instant::now() >= pre_tx_deadline {
+                        break;
+                    }
+                    match serial.actor_take_buffered_nonce() {
+                        Ok(Some(data)) => {
+                            progress.fetch_add(1, Ordering::Release);
+                            *total_frames = total_frames.saturating_add(1);
+                            if event_tx
+                                .blocking_send(SerialActorEvent::Rx(
+                                    Instant::now(),
+                                    S19kSerialRxHit {
+                                        path: serial.actor_last_rx_path(),
+                                        body: data,
+                                    },
+                                ))
+                                .is_err()
+                            {
+                                anyhow::bail!(
+                                    "serial nonce receiver closed during pre-TX buffered drain"
+                                );
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
             let queued = work_queue
                 .lock()
                 .unwrap_or_else(|error| {
@@ -16207,13 +18021,6 @@ fn run_serial_io_actor<B: SerialActorBackend>(
                 anyhow::bail!("S19k handoff-no-work invariant refused a queued UART transmit");
             }
             let frame = queued.frame;
-            if let Some(min_iv) = min_tx_interval {
-                if let Some(prev) = last_tx {
-                    if let Some(remain) = min_iv.checked_sub(prev.elapsed()) {
-                        std::thread::sleep(remain);
-                    }
-                }
-            }
             if let Some(pll) = serial_decode_night_pll_queue_frame(&frame) {
                 serial
                     .actor_write_reg_broadcast(SERIAL_NIGHT_PLL0_REG, pll)
@@ -16222,6 +18029,15 @@ fn run_serial_io_actor<B: SerialActorBackend>(
                     // Unlabelled successful writes invalidate the old estimate.
                     actual.store(queued.applied_frequency_mhz.unwrap_or(0), Ordering::Release);
                 }
+                last_tx = Some(Instant::now());
+                *total_tx = total_tx.saturating_add(1);
+                progress.fetch_add(1, Ordering::Release);
+                continue;
+            }
+            if let Some(reg_value) = serial_decode_version_mask_queue_frame(&frame) {
+                serial
+                    .actor_write_reg_broadcast(SERIAL_VERSION_MASK_REG, reg_value)
+                    .context("serial version-mask 0xA4 broadcast write failed")?;
                 last_tx = Some(Instant::now());
                 *total_tx = total_tx.saturating_add(1);
                 progress.fetch_add(1, Ordering::Release);
@@ -16259,6 +18075,9 @@ fn run_serial_io_actor<B: SerialActorBackend>(
                     );
                 }
             }
+            if track_pool_disconnect_commits && attempt.receipt.any_committed() {
+                committed_work_epoch.fetch_add(1, Ordering::Release);
+            }
             if let Some(error) = attempt.error {
                 return Err(error).context(format!(
                     "serial work send failed after per-path receipt {:?}",
@@ -16268,9 +18087,6 @@ fn run_serial_io_actor<B: SerialActorBackend>(
             last_tx = Some(Instant::now());
             *total_tx = total_tx.saturating_add(1);
             progress.fetch_add(1, Ordering::Release);
-            if exact_am2_bm1362 {
-                committed_work_epoch.fetch_add(1, Ordering::Release);
-            }
         }
         Ok(())
     };
@@ -16342,8 +18158,25 @@ fn run_serial_io_actor<B: SerialActorBackend>(
             }
         }
 
+        // T1/W4 follow-up 1 (S21 class): gated, default-OFF die-temp poll —
+        // ONE bounded owner conversation per chain per cadence, inside THIS
+        // actor (the transport's exclusive owner). `die_temp` is `None`
+        // unless the operator armed the family gate, so this branch is never
+        // entered on the default path and every other family is unaffected.
+        // Nonces that arrive mid-conversation are retained by the
+        // conversation and re-enter the normal RX path below.
+        if let Some(poller) = die_temp.as_mut() {
+            if poller.tick_due(&shutdown) {
+                let read_this_tick = serial.actor_die_temp_poll_tick(poller, &shutdown);
+                debug!(
+                    read_this_tick,
+                    "modern-native die-temp poll tick complete (read-only telemetry)"
+                );
+            }
+        }
+
         if tx_before_rx && !skip_tx_this_loop {
-            if let Err(error) = drain_tx(tx_burst_per_loop, &mut total_tx) {
+            if let Err(error) = drain_tx(&serial, tx_burst_per_loop, &mut total_tx, &mut total_frames) {
                 terminal_error = Some(format!("{error:#}"));
                 break;
             }
@@ -16355,7 +18188,7 @@ fn run_serial_io_actor<B: SerialActorBackend>(
                 progress.fetch_add(1, Ordering::Release);
                 total_frames = total_frames.saturating_add(1);
                 if event_tx
-                    .blocking_send(SerialActorEvent::Rx(S19kSerialRxHit {
+                    .blocking_send(SerialActorEvent::Rx(Instant::now(), S19kSerialRxHit {
                         path: serial.actor_last_rx_path(),
                         body: data,
                     }))
@@ -16375,7 +18208,7 @@ fn run_serial_io_actor<B: SerialActorBackend>(
                             progress.fetch_add(1, Ordering::Release);
                             total_frames = total_frames.saturating_add(1);
                             if event_tx
-                                .blocking_send(SerialActorEvent::Rx(S19kSerialRxHit {
+                                .blocking_send(SerialActorEvent::Rx(Instant::now(), S19kSerialRxHit {
                                     path: serial.actor_last_rx_path(),
                                     body: data,
                                 }))
@@ -16387,6 +18220,45 @@ fn run_serial_io_actor<B: SerialActorBackend>(
                             }
                         }
                         _ => break,
+                    }
+                }
+                // FIX-H / H-01 (2026-11-03): BM1366-only buffered follow-up
+                // drain. The wire-polling drain above stays at its
+                // live-evidence constant (`BM1366_SERIAL_RX_FOLLOWUP_DRAIN`
+                // = 0); this second, strictly passive drain takes nonce
+                // frames the primary read already staged into the
+                // transport's buffers (`pending_rx` + per-backend frame
+                // assembler). It can never issue a TX, never touch the
+                // wire, and is boxed by `SERIAL_RX_BUFFERED_DRAIN_BUDGET`
+                // so it cannot extend the loop past the TX-pacing cadence
+                // even in the pathological case. See the rate math on
+                // `BM1366_SERIAL_RX_BUFFERED_DRAIN`.
+                if rx_buffered_drain > 0 {
+                    let drain_deadline = Instant::now() + SERIAL_RX_BUFFERED_DRAIN_BUDGET;
+                    for _ in 0..rx_buffered_drain {
+                        if Instant::now() >= drain_deadline {
+                            break;
+                        }
+                        match serial.actor_take_buffered_nonce() {
+                            Ok(Some(data)) => {
+                                progress.fetch_add(1, Ordering::Release);
+                                total_frames = total_frames.saturating_add(1);
+                                if event_tx
+                                    .blocking_send(SerialActorEvent::Rx(Instant::now(), S19kSerialRxHit {
+                                        path: serial.actor_last_rx_path(),
+                                        body: data,
+                                    }))
+                                    .is_err()
+                                {
+                                    terminal_error = Some(
+                                        "serial nonce receiver closed during buffered drain"
+                                            .to_string(),
+                                    );
+                                    break 'serial_io;
+                                }
+                            }
+                            _ => break,
+                        }
                     }
                 }
             }
@@ -16410,7 +18282,7 @@ fn run_serial_io_actor<B: SerialActorBackend>(
         }
 
         if !tx_before_rx && !skip_tx_this_loop {
-            if let Err(error) = drain_tx(tx_burst_per_loop, &mut total_tx) {
+            if let Err(error) = drain_tx(&serial, tx_burst_per_loop, &mut total_tx, &mut total_frames) {
                 terminal_error = Some(format!("{error:#}"));
                 break;
             }
@@ -16472,6 +18344,15 @@ fn run_serial_io_actor<B: SerialActorBackend>(
             );
             last_diag = Instant::now();
         }
+    }
+
+    // Gated die-temp teardown (S21 class): write the jig `ts_pd`
+    // power-down on chains where the poll armed the sensors (single
+    // bounded broadcast per chain; nothing was armed → nothing written).
+    // The `_die_temp_store_guard` above clears the published snapshots
+    // when this frame returns.
+    if let Some(poller) = die_temp.as_mut() {
+        serial.actor_die_temp_teardown(poller);
     }
 
     if shutdown.is_cancelled() {
@@ -16637,7 +18518,8 @@ impl SerialMiner {
     ) -> bool {
         diagnostic_request
             || dispatch.is_some_and(|admission| {
-                admission.board_target() == "am3-s19k"
+                (admission.board_target() == "am3-s19k"
+                    || admission.board_target() == "am3-s19kpro")
                     && admission.identity() == dcentrald_common::AsicProtocolIdentity::Bm1366
             })
     }
@@ -16659,9 +18541,10 @@ impl SerialMiner {
             crate::am2_bm1362_serial_admission::Am2Bm1362SerialRouteAdmission,
         >,
     ) -> Result<Self> {
-        let (resolved_chip_id, _) = resolve_native_serial_identity_and_geometry(
-            config.mining.model.as_deref(),
-            config.mining.serial_chip_count,
+        // This preliminary catalog lookup grants no voltage or hardware
+        // authority. The complete model/geometry join follows typed dispatch.
+        let resolved_chip_id = config.mining.model_chip_id().context(
+            "native serial mining requires an explicit recognized mining.model with ASIC identity",
         )?;
         let identity = dcentrald_common::AsicProtocolIdentity::from_chip_id(resolved_chip_id)
             .context("native serial identity has no protocol-admission representation")?;
@@ -16721,6 +18604,11 @@ impl SerialMiner {
         let runtime_dispatch_admission = runtime_dispatch_admission
             .require_serial_asic_protocol_for_scope(identity, s19k_install_custody_safeoff)
             .map_err(anyhow::Error::msg)?;
+        let _ = resolve_native_serial_identity_and_geometry_for_route(
+            config.mining.model.as_deref(),
+            config.mining.serial_chip_count,
+            Some(&runtime_dispatch_admission),
+        )?;
         bm1366_native_no_work::admit(
             bm1366_native_no_work,
             runtime_dispatch_admission.board_target(),
@@ -16948,9 +18836,10 @@ impl SerialMiner {
                                 }
                                 total_nonces = total_nonces.saturating_add(1);
                                 if event_tx
-                                    .blocking_send(SerialActorEvent::Rx(S19kSerialRxHit::untagged(
-                                        nonce.to_bm1362_body().to_vec(),
-                                    )))
+                                    .blocking_send(SerialActorEvent::Rx(
+                                        Instant::now(),
+                                        S19kSerialRxHit::untagged(nonce.to_bm1362_body().to_vec()),
+                                    ))
                                     .is_err()
                                 {
                                     return;
@@ -16995,7 +18884,9 @@ impl SerialMiner {
     }
 
     fn bm1362_uart_relay_lab_enabled() -> bool {
-        dcentrald_common::lab_env::var_os("DCENT_BM1362_ENABLE_UART_RELAY_LAB").is_some()
+        dcentrald_common::lab_env::var("DCENT_BM1362_ENABLE_UART_RELAY_LAB").is_ok_and(|value| {
+            matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+        })
             || dcentrald_common::runtime_hardware_recipe::am2_default(
                 dcentrald_common::runtime_hardware_recipe::Am2HardwareFlag::Bm1362UartRelay,
             )
@@ -17414,7 +19305,9 @@ impl SerialMiner {
         serial.send_write_reg_broadcast_bm1397plus(0x18, BM1368_MISC_CTRL_BCAST)?;
         serial.send_write_reg_broadcast_bm1397plus(0x3C, BM1368_CORE_REG_1)?;
         serial.send_write_reg_broadcast_bm1397plus(0x3C, BM1368_CORE_REG_2)?;
-        serial.send_write_reg_broadcast_bm1397plus(0x14, BM1368_TICKET_MASK)?;
+        // FIX-M01: adaptive-policy-resolvable difficulty (default OFF = the
+        // BM1368 fixture constant, byte-identical).
+        serial.send_write_reg_broadcast_bm1397plus(0x14, serial_initial_ticket_mask(0x1368))?;
         serial.send_write_reg_broadcast_bm1397plus(0x58, BM1368_IO_DRIVER)?;
         serial.send_write_reg_bm1397plus(
             0x00,
@@ -17595,7 +19488,9 @@ impl SerialMiner {
         }
         serial.send_write_reg_broadcast_bm1397plus(0x58, IO_DRIVER_NORMAL)?;
         std::thread::sleep(Duration::from_millis(10));
-        serial.send_write_reg_broadcast_bm1397plus(0x14, TICKET_MASK_256)?;
+        // FIX-M01: adaptive-policy-resolvable difficulty (default OFF = 256 /
+        // 0xFF, byte-identical to TICKET_MASK_256).
+        serial.send_write_reg_broadcast_bm1397plus(0x14, serial_initial_ticket_mask(0x1362))?;
         std::thread::sleep(Duration::from_millis(10));
         serial.send_write_reg_broadcast_bm1397plus(0x10, NONCE_RANGE_126)?;
         std::thread::sleep(Duration::from_millis(10));
@@ -17903,9 +19798,10 @@ impl SerialMiner {
         serial.send_write_reg_broadcast_bm1397plus(0x3C, BM1368_CORE_REG_2)?;
         info!("Step 4d: CoreReg[2] = 0x{:08X}", BM1368_CORE_REG_2);
 
-        // Step 4e: Ticket mask init (BM1368 extra)
-        serial.send_write_reg_broadcast_bm1397plus(0x14, BM1368_TICKET_MASK)?;
-        info!("Step 4e: TicketMask init = 0x{:08X}", BM1368_TICKET_MASK);
+        // Step 4e: Ticket mask init (BM1368 extra; FIX-M01 adaptive-resolvable)
+        let bm1368_ticket_mask = serial_initial_ticket_mask(0x1368);
+        serial.send_write_reg_broadcast_bm1397plus(0x14, bm1368_ticket_mask)?;
+        info!("Step 4e: TicketMask init = 0x{:08X}", bm1368_ticket_mask);
 
         // Step 4f: Analog mux (temp diode)
         serial.send_write_reg_broadcast_bm1397plus(0x54, ANALOG_MUX_VALUE)?;
@@ -17940,9 +19836,10 @@ impl SerialMiner {
         std::thread::sleep(Duration::from_millis(50));
         info!("Step 5: Per-chip init complete");
 
-        // Step 6: Difficulty mask
-        serial.send_write_reg_broadcast_bm1397plus(0x14, BM1368_TICKET_MASK)?;
-        info!("Step 6: TicketMask = 0x{:08X}", BM1368_TICKET_MASK);
+        // Step 6: Difficulty mask (FIX-M01 adaptive-resolvable; default OFF =
+        // the BM1368 fixture constant, byte-identical)
+        serial.send_write_reg_broadcast_bm1397plus(0x14, bm1368_ticket_mask)?;
+        info!("Step 6: TicketMask = 0x{:08X}", bm1368_ticket_mask);
 
         // === DIAGNOSTIC: Probe after per-chip config ===
         let _ = serial.send_get_address_bm1397plus();
@@ -17979,12 +19876,18 @@ impl SerialMiner {
             final_freq, final_pll
         );
 
-        // Step 8: Hash counting / nonce range.
-        serial.send_write_reg_broadcast_bm1397plus(0x10, NONCE_RANGE_108)?;
+        // Step 8: Dynamic HashCountingNumber (0x10) — preserves 0x15A4 at nominal
+        // 108 chips / 490 MHz and scales cleanly for custom frequencies/degraded chains.
+        let hash_counting =
+            dcentrald_asic::drivers::bm1368::Bm1368Driver::dynamic_hash_counting_number(
+                chip_count,
+                final_freq,
+            );
+        serial.send_write_reg_broadcast_bm1397plus(0x10, hash_counting)?;
         std::thread::sleep(Duration::from_millis(10));
         info!(
-            "Step 8: HashCounting = 0x{:08X} (108 chips)",
-            NONCE_RANGE_108
+            "Step 8: HashCounting = 0x{:08X} ({} chips @ {} MHz; stock 108-chip ref=0x{:08X})",
+            hash_counting, chip_count, final_freq, NONCE_RANGE_108
         );
 
         // Step 9: Final version mask.
@@ -17992,16 +19895,30 @@ impl SerialMiner {
         std::thread::sleep(Duration::from_millis(10));
         info!("Step 9: Final version mask = 0x{:08X}", VERSION_MASK_VALUE);
 
-        // === Phase C: retain the same route/rate that supplied admission ===
-        // Reopening the UART or changing the ASIC rate would invalidate the
-        // route generation. Rate readback is unavailable, so logs describe
-        // the configured value and never promote it to observed evidence.
-        info!(
-            "Step 10: Retaining admitted configured UART rate {}",
+        // Step 10: FastUART 0x28 (BM1368_FAST_UART = 0x0000_3001 -> 3.125M) + host
+        // B3000000 transition, verified immediately by the post-init GetAddress probe.
+        let active_baud: u32 = if configured_baud >= 1_000_000 {
             configured_baud
-        );
+        } else {
+            3_000_000
+        };
+        if active_baud != configured_baud {
+            serial.send_write_reg_broadcast_bm1397plus(0x28, BM1368_FAST_UART)?;
+            std::thread::sleep(Duration::from_millis(10));
+            serial.set_baud(active_baud)?;
+            std::thread::sleep(Duration::from_millis(50));
+            info!(
+                "Step 10: FastUART 0x28=0x{:08X} -> host {} baud (from {} baud)",
+                BM1368_FAST_UART, active_baud, configured_baud
+            );
+        } else {
+            info!(
+                "Step 10: Retaining admitted configured fast UART rate {}",
+                configured_baud
+            );
+        }
 
-        // === POST-INIT: Verify chips still respond at the retained rate ===
+        // === POST-INIT: Verify chips still respond at the active (FastUART) rate ===
         let post_window = serial.query_chip_address_window(
             dcentrald_common::AsicProtocolIdentity::Bm1368,
             "BM1368 post-init population probe",
@@ -18015,12 +19932,12 @@ impl SerialMiner {
         )?;
         info!(
             "Post-init probe: {} chip responses at {} baud",
-            post_observed_frames, configured_baud
+            post_observed_frames, active_baud
         );
 
         info!(
-            "=== BM1368 INIT COMPLETE â€” configured {} chips at {} MHz, {} baud ===",
-            chip_count, final_freq, configured_baud
+            "=== BM1368 INIT COMPLETE — configured {} chips at {} MHz, {} baud ===",
+            chip_count, final_freq, active_baud
         );
 
         let _ = serial.flush_io();
@@ -18165,10 +20082,28 @@ impl SerialMiner {
             native_program.post_baud_tail_settle_ms,
         ));
 
-        // The common typed program supplies the target PLL0 and S19k HCN. It
-        // does not claim AMTC FUN_000751ac's cache-derived PLL1, FPGA reset, or
-        // host-divider phases; the retained native owner authorizes only the
-        // exact typed program and terminal rollback implemented here.
+        // Staged 25 MHz PLL0 ramp (75 MHz -> < enveloped actual_frequency_mhz,
+        // 100 ms dwell per step) so native S19k cold-start never jumps straight
+        // from 50 MHz to 400-670 MHz in one write. Runs immediately before the
+        // enveloped target PLL0 + HCN + 0xA4 VERSION_ROLL final_commands.
+        let mut ramp_freq_mhz: u16 = 75;
+        while ramp_freq_mhz < native_program.actual_frequency_mhz {
+            let (step_reg, _) = dcentrald_common::bm1366_pll_reg_and_actual(ramp_freq_mhz);
+            serial
+                .send_write_reg_broadcast_bm1397plus(0x08, step_reg)
+                .with_context(|| {
+                    format!(
+                        "native BM1366 PLL0 ramp step {ramp_freq_mhz} MHz failed; terminal rollback required"
+                    )
+                })?;
+            std::thread::sleep(Duration::from_millis(100));
+            ramp_freq_mhz = ramp_freq_mhz.saturating_add(25);
+        }
+
+        // The common typed program supplies the target PLL0, S19k HCN, and 0xA4
+        // version rolling. It does not claim AMTC FUN_000751ac's cache-derived PLL1,
+        // FPGA reset, or host-divider phases; the retained native owner
+        // authorizes only the exact typed program and terminal rollback here.
         for command in &native_program.final_commands {
             Self::execute_bm1366_native_command(serial, command).with_context(|| {
                 format!(
@@ -18369,7 +20304,9 @@ impl SerialMiner {
         std::thread::sleep(Duration::from_millis(10));
         serial.send_write_reg_broadcast_bm1397plus(0x3C, BM1370_CORE_REG_2)?;
         std::thread::sleep(Duration::from_millis(10));
-        serial.send_write_reg_broadcast_bm1397plus(0x14, BM1370_TICKET_MASK)?;
+        // FIX-M01: adaptive-policy-resolvable difficulty (default OFF = the
+        // BM1370 constant 0xFF, byte-identical).
+        serial.send_write_reg_broadcast_bm1397plus(0x14, serial_initial_ticket_mask(0x1370))?;
         std::thread::sleep(Duration::from_millis(10));
         serial.send_write_reg_broadcast_bm1397plus(0x58, BM1370_IO_DRIVER)?;
         std::thread::sleep(Duration::from_millis(10));
@@ -18392,8 +20329,29 @@ impl SerialMiner {
         serial.send_write_reg_broadcast_bm1397plus(0x3C, BM1370_CORE_REG_EXTRA)?;
         std::thread::sleep(Duration::from_millis(10));
 
-        // P1-4 pure PLL solution → TransportOp PLL0 broadcast (execute via existing write).
+        // P1-4 pure PLL solution -> staged PLL0 ramp (75 MHz -> target in 25 MHz steps,
+        // 100 ms dwell) so BM1370 chains never jump instantaneously from 50 to 480-585 MHz.
         let (pll_reg, actual_freq) = bm1370_industrial_pll_search(target_freq_mhz, pll_policy)?;
+        let mut ramp_freq_mhz: u16 = 75;
+        while ramp_freq_mhz < target_freq_mhz {
+            let (step_solution, step_dividers) = dcentrald_common::resolve_bm1370_pll_mhz(
+                f64::from(ramp_freq_mhz),
+                dcentrald_common::Bm1370VcoPolicy::BitmainJigClamp,
+            );
+            let step_vco_mhz = dcentrald_common::BM1370_CLKI_MHZ
+                * f64::from(step_dividers.fb_div)
+                / f64::from(step_dividers.ref_div.max(1));
+            anyhow::ensure!(
+                dcentrald_common::bm1370_vco_in_jig_range(step_vco_mhz, step_dividers.ref_div),
+                "BM1370 PLL0 ramp step produced out-of-envelope VCO {step_vco_mhz} MHz for {ramp_freq_mhz} MHz"
+            );
+            serial.execute_bm1397plus_op(
+                "serial PLL0 ramp",
+                dcentrald_common::plan_pll0_broadcast_write(step_solution),
+            )?;
+            std::thread::sleep(Duration::from_millis(100));
+            ramp_freq_mhz = ramp_freq_mhz.saturating_add(25);
+        }
         serial.execute_bm1397plus_op(
             "serial PLL0",
             dcentrald_common::plan_pll0_broadcast_write(dcentrald_common::PllSolution {
@@ -18403,18 +20361,54 @@ impl SerialMiner {
             }),
         )?;
         std::thread::sleep(Duration::from_millis(100));
-        serial.send_write_reg_broadcast_bm1397plus(0x10, BM1370_HASH_COUNTING)?;
+        // Dynamic HashCountingNumber (0x10): preserves 0x1EB5 for 65-chip S21 Pro @ 525 MHz
+        // and computes exact 91-chip HCN for S21 XP (plus custom/degraded operating points).
+        let hash_counting =
+            dcentrald_asic::drivers::bm1370::Bm1370Driver::dynamic_hash_counting_number(
+                chip_count,
+                actual_freq,
+            );
+        serial.send_write_reg_broadcast_bm1397plus(0x10, hash_counting)?;
         if let Ok(assessment) = dcentrald_common::bm1370_work_geometry::assess_bm1370_window(
             pll_reg,
             u16::from(chip_count),
-            BM1370_HASH_COUNTING,
+            hash_counting,
         ) {
-            info!(?assessment,
-                "BM1370 work-window research: existing HCN retained; offset/domain plan requires board evidence");
+            info!(
+                ?assessment,
+                hash_counting = format_args!("0x{:08X}", hash_counting),
+                stock_hcn = format_args!("0x{:08X}", BM1370_HASH_COUNTING),
+                chip_count,
+                actual_freq,
+                "BM1370 work-window dynamic HCN applied"
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
         serial.send_write_reg_broadcast_bm1397plus(0xA4, BM1370_VERSION_MASK_VALUE)?;
         std::thread::sleep(Duration::from_millis(10));
+
+        // Canonical BM1370 >3Mbaud FastUART transition (bm1370.rs:166-176):
+        // reclock PLL1 (0x60) TWICE with 10 ms dwell before FAST_UART (0x28),
+        // then switch host UART to 3 Mbaud and verify via GetAddress below.
+        let active_baud: u32 = if configured_baud >= 1_000_000 {
+            configured_baud
+        } else {
+            3_000_000
+        };
+        if active_baud != configured_baud {
+            for _ in 0..2 {
+                serial.send_write_reg_broadcast_bm1397plus(0x60, BM1370_PLL1_400MHZ_RECLOCK)?;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            serial.send_write_reg_broadcast_bm1397plus(0x28, BM1370_FAST_UART_3M125)?;
+            std::thread::sleep(Duration::from_millis(10));
+            serial.set_baud(active_baud)?;
+            std::thread::sleep(Duration::from_millis(50));
+            info!(
+                "BM1370 FastUART: PLL1 0x60=0x{:08X} (x2) + 0x28=0x{:08X} -> host {} baud",
+                BM1370_PLL1_400MHZ_RECLOCK, BM1370_FAST_UART_3M125, active_baud
+            );
+        }
 
         let post_window = serial.query_chip_address_window(
             dcentrald_common::AsicProtocolIdentity::Bm1370,
@@ -18428,8 +20422,8 @@ impl SerialMiner {
         )?;
 
         info!(
-            "=== BM1370 INIT COMPLETE â€” configured {} chips at {} MHz, {} baud ===",
-            chip_count, actual_freq, configured_baud
+            "=== BM1370 INIT COMPLETE — configured {} chips at {} MHz, {} baud ===",
+            chip_count, actual_freq, active_baud
         );
         let _ = serial.flush_io();
         std::thread::sleep(Duration::from_millis(50));
@@ -18532,9 +20526,11 @@ impl SerialMiner {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Step 6: TicketMask (difficulty 256)
-        serial.send_write_reg_broadcast(0x14, BM1398_TICKET_MASK)?;
-        info!("TicketMask = 0x{:08X} (difficulty 256)", BM1398_TICKET_MASK);
+        // Step 6: TicketMask (FIX-M01 adaptive-resolvable; default OFF =
+        // difficulty 256 / 0xFF, byte-identical)
+        let bm1398_ticket_mask = serial_initial_ticket_mask(0x1398);
+        serial.send_write_reg_broadcast(0x14, bm1398_ticket_mask)?;
+        info!("TicketMask = 0x{:08X} (adaptive-policy resolved)", bm1398_ticket_mask);
         std::thread::sleep(Duration::from_millis(5));
 
         // Step 7: MiscCtrl at 115200 (BT8D=26)
@@ -18689,9 +20685,10 @@ impl SerialMiner {
             .clone()
             .unwrap_or_else(|| "/dev/ttyS2".to_string());
         let model_hint = self.config.mining.model.as_deref();
-        let (resolved_chip_id, chip_count) = resolve_native_serial_identity_and_geometry(
+        let (resolved_chip_id, chip_count) = resolve_native_serial_identity_and_geometry_for_route(
             model_hint,
             self.config.mining.serial_chip_count,
+            self.runtime_dispatch_admission.as_ref(),
         )?;
         let target_freq = {
             let thermal = &self.config.thermal.night_mode;
@@ -18941,6 +20938,7 @@ impl SerialMiner {
             Arc<dcentrald_hal::platform::amlogic::S19kNativePopulationAdmission>,
         > = None;
         let mut s19k_native_identity: Option<S19kNativeIdentityReceipt> = None;
+        let mut s21_temperature_connector_verified = false;
         let mut s19k_native_pre_cooling: Option<S19kNativeCoolingAdmission> = None;
         let mut s19k_native_pre_thermal: Option<S19kNativeThermalAdmission> = None;
         let mut _s19k_native_cold_start_owner: Option<
@@ -19216,13 +21214,23 @@ impl SerialMiner {
                         .context("Failed to establish retained Amlogic /dev/i2c-1 ownership")?,
                 );
                 if exact_modern_s21 {
-                    s21_native_identity::capture(
+                    let names = s21_native_identity::capture(
                         admission,
                         amlogic_power_thermal
                             .as_ref()
                             .context("S21 management owner disappeared")?,
                     )
                     .context("S21 fresh factory identity before power")?;
+                    s21_temperature_connector_verified = s21_board_temps::verified_connector(
+                        admission.profile(),
+                        admission.populated_slots(),
+                        names.each_ref().map(|name| name.as_deref()),
+                    );
+                } else {
+                    // Native S19k also exposes per-slot LM75 board sensors through
+                    // AmlogicPowerThermalService whenever physical slots are populated.
+                    s21_temperature_connector_verified =
+                        admission.populated_slots().iter().any(|present| *present);
                 }
             }
         }
@@ -19292,10 +21300,11 @@ impl SerialMiner {
                     "am3-aml fan cap exceeds degraded-tach safety policy; applying retained startup ceiling"
                 );
             }
+            let fan_io = runtime_threads.bind_fan_io(fan.clone())?;
             if is_bm1366 {
                 s19k_native_pre_cooling = Some(
                     admit_s19k_native_cooling(
-                        fan.clone(),
+                        &fan_io, &self.shutdown,
                         &mut nopic_fan_safety,
                         effective_fan_min_pwm,
                         effective_fan_max_pwm,
@@ -19308,6 +21317,7 @@ impl SerialMiner {
                     .as_ref()
                     .context("native S19k pre-watchdog thermal owner disappeared")?
                     .thermal_port();
+                let acquired_from = Instant::now();
                 let snapshot = tokio::task::spawn_blocking(move || {
                     thermal.read_board_temperatures(Instant::now() + Duration::from_millis(750))
                 })
@@ -19315,12 +21325,13 @@ impl SerialMiner {
                 .context("native S19k pre-watchdog thermal worker failed")?;
                 s19k_native_pre_thermal = Some(admit_s19k_native_temperatures(
                     snapshot,
+                    acquired_from,
                     self.config.thermal.dangerous_temp_c,
                     S19kNativeCoolingStage::PreWatchdog,
                 )?);
             } else {
-                let receipt = admit_fan_airflow_envelope(
-                    fan.clone(),
+                let receipt = admit_fan_airflow_envelope_owned(
+                    &fan_io, &self.shutdown,
                     &mut nopic_fan_safety,
                     effective_fan_min_pwm,
                     effective_fan_max_pwm,
@@ -19356,8 +21367,9 @@ impl SerialMiner {
                 .fan_max_pwm
                 .min(dcentrald_hal::fan::PWM_MAX)
                 .min(dcentrald_hal::fan::PWM_SAFETY_MAX);
-            let fan_receipt = admit_fan_motion_at_pwm(
-                fan.clone(),
+            let fan_io = runtime_threads.bind_fan_io(fan.clone())?;
+            let fan_receipt = admit_fan_motion_at_pwm_owned(
+                &fan_io, &self.shutdown,
                 &mut am2_fan_safety,
                 startup_pwm,
                 "AM2 BM1362 startup",
@@ -20855,7 +22867,13 @@ impl SerialMiner {
                     next: AtomicUsize::new(0),
                     last_rx: AtomicUsize::new(0),
                     pending_rx: Mutex::new(VecDeque::new()),
+                    quiet_probe_not_before: Mutex::new(Vec::new()),
                     s21_full_unit: None,
+                    // §9.6 (wave-11): Track-1's tty→board mapping is
+                    // UNPROVEN (backends carry enumeration ordinals, not
+                    // chain slots) — the chain law stays unbound and the
+                    // work broadcast stays verbatim on every UART.
+                    chain_tag_law: None,
                 }))
             }
             .await;
@@ -20974,10 +22992,20 @@ impl SerialMiner {
                     "shutdown raced native S19k reset assertion; refusing GPIO437/APW enable"
                 );
                 let voltage = f64::from(self.config.mining.voltage_mv) / 1000.0;
-                let enable_receipt =
-                    tokio::task::spawn_blocking(move || psu_enable_operation.enable_psu_at_voltage(voltage))
-                        .await
-                        .context("native S19k APW enable worker failed")??;
+                let pre_cooling = s19k_native_pre_cooling
+                    .take().context("native S19k pre-watchdog cooling receipt disappeared")?;
+                let pre_thermal = s19k_native_pre_thermal
+                    .take().context("native S19k pre-watchdog thermal receipt disappeared")?;
+                let pre_observed = (pre_cooling.observed_at, pre_thermal.observed_at);
+                let enable_receipt = tokio::task::spawn_blocking(move || -> Result<_> {
+                    anyhow::ensure!(
+                        s19k_native_observations_fresh(pre_observed.0, pre_observed.1, Instant::now()),
+                        "native S19k cooling or thermal evidence expired before APW enable"
+                    );
+                    Ok(psu_enable_operation.enable_psu_at_voltage(voltage)?)
+                })
+                .await
+                .context("native S19k APW enable worker failed")??;
                 nopic_psu_guard.mark_enabled();
                 nopic_energized_at = Some(Instant::now());
                 debug!(
@@ -20992,7 +23020,7 @@ impl SerialMiner {
                     .as_ref()
                     .context("native S19k retained fan owner disappeared after APW enable")?;
                 let powered_cooling = admit_s19k_native_cooling(
-                    Arc::clone(fan),
+                    &runtime_threads.fan_io_client().context("native S19k lost fan-I/O custody")?, &self.shutdown,
                     &mut nopic_fan_safety,
                     effective_fan_min_pwm,
                     effective_fan_max_pwm,
@@ -21000,6 +23028,7 @@ impl SerialMiner {
                 )
                 .await?;
                 let powered_thermal_port = power_thermal.thermal_port();
+                let acquired_from = Instant::now();
                 let powered_snapshot = tokio::task::spawn_blocking(move || {
                     powered_thermal_port
                         .read_board_temperatures(Instant::now() + Duration::from_millis(750))
@@ -21008,6 +23037,7 @@ impl SerialMiner {
                 .context("native S19k post-power thermal worker failed")?;
                 let powered_thermal = admit_s19k_native_temperatures(
                     powered_snapshot,
+                    acquired_from,
                     self.config.thermal.dangerous_temp_c,
                     S19kNativeCoolingStage::PostPower,
                 )?;
@@ -21017,8 +23047,13 @@ impl SerialMiner {
                     "shutdown raced native S19k powered cooling; refusing mapped reset release"
                 );
                 let mapped_for_release = Arc::clone(&mapped);
-                let power_and_reset = tokio::task::spawn_blocking(move || {
-                    mapped_for_release.release_mapped_resets_checked(asserted, enable_receipt)
+                let powered_observed = (powered_cooling.observed_at, powered_thermal.observed_at);
+                let power_and_reset = tokio::task::spawn_blocking(move || -> Result<_> {
+                    anyhow::ensure!(
+                        s19k_native_observations_fresh(powered_observed.0, powered_observed.1, Instant::now()),
+                        "native S19k powered cooling or thermal evidence expired before reset release"
+                    );
+                    Ok(mapped_for_release.release_mapped_resets_checked(asserted, enable_receipt)?)
                 })
                 .await
                 .context("native S19k mapped reset-release worker failed")??;
@@ -21026,7 +23061,7 @@ impl SerialMiner {
                 // Recapture both predicates after GPIO455/456 release. These
                 // are the receipts retained by the owner through runtime.
                 let post_cooling = admit_s19k_native_cooling(
-                    Arc::clone(fan),
+                    &runtime_threads.fan_io_client().context("native S19k lost fan-I/O custody")?, &self.shutdown,
                     &mut nopic_fan_safety,
                     effective_fan_min_pwm,
                     effective_fan_max_pwm,
@@ -21034,6 +23069,7 @@ impl SerialMiner {
                 )
                 .await?;
                 let post_thermal_port = power_thermal.thermal_port();
+                let acquired_from = Instant::now();
                 let post_snapshot = tokio::task::spawn_blocking(move || {
                     post_thermal_port
                         .read_board_temperatures(Instant::now() + Duration::from_millis(750))
@@ -21042,6 +23078,7 @@ impl SerialMiner {
                 .context("native S19k post-reset-release thermal worker failed")?;
                 let post_thermal = admit_s19k_native_temperatures(
                     post_snapshot,
+                    acquired_from,
                     self.config.thermal.dangerous_temp_c,
                     S19kNativeCoolingStage::PostResetRelease,
                 )?;
@@ -21061,14 +23098,10 @@ impl SerialMiner {
                     s19k_native_identity
                         .take()
                         .context("native S19k fresh identity receipt disappeared")?,
-                    s19k_native_pre_cooling
-                        .take()
-                        .context("native S19k pre-watchdog cooling receipt disappeared")?,
+                    pre_cooling,
                     powered_cooling,
                     post_cooling,
-                    s19k_native_pre_thermal
-                        .take()
-                        .context("native S19k pre-watchdog thermal receipt disappeared")?,
+                    pre_thermal,
                     powered_thermal,
                     post_thermal,
                     power_and_reset,
@@ -21260,112 +23293,59 @@ impl SerialMiner {
                 "NoPic APW enable receipt retained"
             );
             nopic_psu_guard.mark_enabled();
-            let energized_at = Instant::now();
+            let energized_at = enable_receipt.writes_completed_at();
             nopic_energized_at = Some(energized_at);
-
-            let startup_thermal_owner = power_thermal.thermal_port();
-            let startup_thermal_result = tokio::task::spawn_blocking(move || {
-                startup_thermal_owner
-                    .read_board_temperatures(Instant::now() + Duration::from_millis(750))
-            })
-            .await;
-            let mut startup_board_temps = match startup_thermal_result {
-                Ok(temperatures) => temperatures,
-                Err(join_error) => {
-                    let error = anyhow::anyhow!(
-                        "NoPic startup thermal worker did not complete: {join_error}"
-                    );
-                    let closeout = closeout_native_nopic_failure(
-                        &mut nopic_watchdog,
-                        &mut serial_route_domains,
-                        &mut nopic_psu_guard,
-                        &mut runtime_threads,
-                        None,
-                    )
-                    .await;
-                    return Err(failure_with_closeout(error, closeout));
-                }
-            };
             let startup_deadline = energized_at + Duration::from_secs(AMLOGIC_TEMP_STARTUP_GRACE_S);
-            loop {
-                if let Some(hottest_temp) = startup_board_temps.hottest_celsius() {
-                    if hottest_temp >= self.config.thermal.dangerous_temp_c as f32 {
-                        let error = anyhow::anyhow!(
-                            "Amlogic startup observed dangerous temperature {hottest_temp:.1} C before ASIC initialization"
-                        );
-                        let first_safe_off = run_terminal_owner_operation_blocking(
-                            &mut nopic_psu_guard,
-                            NoPicPsuGuard::new(),
-                            "NoPic dangerous-startup-temperature safe-off",
-                            |guard| guard.first_stage_safe_off(),
-                        )
-                        .await;
-                        let closeout = closeout_native_nopic_failure(
-                            &mut nopic_watchdog,
-                            &mut serial_route_domains,
-                            &mut nopic_psu_guard,
-                            &mut runtime_threads,
-                            first_safe_off.ok(),
-                        )
-                        .await;
-                        return Err(failure_with_closeout(error, closeout));
+            let startup_thermal_owner = power_thermal.thermal_port();
+            let startup_thermal_result: Result<_> = async {
+                let mut startup_board_temps = sample_nopic_startup_temperatures(
+                    startup_thermal_owner, &self.shutdown, startup_deadline,
+                ).await?;
+                loop {
+                    if let Some(hottest_temp) = startup_board_temps.hottest_celsius() {
+                        if hottest_temp >= self.config.thermal.dangerous_temp_c as f32 {
+                            anyhow::bail!(
+                                "Amlogic startup observed dangerous temperature {hottest_temp:.1} C before ASIC initialization"
+                            );
+                        }
                     }
-                }
-                let startup_coverage = startup_board_temps.required_coverage();
-                if startup_coverage.is_complete() {
-                    break;
-                }
-                warn!(
-                    required_slots = ?startup_coverage.required_slots(),
-                    missing_slots = ?startup_coverage.missing_slots(),
-                    deadline_ms = startup_deadline.saturating_duration_since(Instant::now()).as_millis(),
-                    "Required board-temperature coverage is incomplete after PSU enable; ASIC initialization remains blocked"
-                );
-                if self.shutdown.is_cancelled() || Instant::now() >= startup_deadline {
-                    let error = anyhow::anyhow!(
-                        "required Amlogic board-temperature coverage did not become complete before the powered-startup deadline"
+                    let startup_coverage = startup_board_temps.required_coverage();
+                    if nopic_startup_thermal_ready(
+                        &self.shutdown, startup_deadline, startup_coverage.is_complete(),
+                    )? {
+                        break Ok(startup_board_temps);
+                    }
+                    warn!(
+                        required_slots = ?startup_coverage.required_slots(),
+                        missing_slots = ?startup_coverage.missing_slots(),
+                        deadline_ms = startup_deadline.saturating_duration_since(Instant::now()).as_millis(),
+                        "Required board-temperature coverage is incomplete after PSU enable; ASIC initialization remains blocked"
                     );
+                    wait_nopic_startup_temperature_retry(&self.shutdown, startup_deadline).await?;
+                    startup_board_temps = sample_nopic_startup_temperatures(
+                        power_thermal.thermal_port(), &self.shutdown, startup_deadline,
+                    ).await?;
+                }
+            }.await;
+            let startup_board_temps = match startup_thermal_result {
+                Ok(temperatures) => temperatures,
+                Err(error) => {
                     let first_safe_off = run_terminal_owner_operation_blocking(
                         &mut nopic_psu_guard,
                         NoPicPsuGuard::new(),
-                        "NoPic incomplete-startup-thermal-coverage safe-off",
+                        "NoPic powered-startup first-stage safe-off",
                         |guard| guard.first_stage_safe_off(),
-                    )
-                    .await;
+                    ).await;
                     let closeout = closeout_native_nopic_failure(
                         &mut nopic_watchdog,
                         &mut serial_route_domains,
                         &mut nopic_psu_guard,
                         &mut runtime_threads,
                         first_safe_off.ok(),
-                    )
-                    .await;
+                    ).await;
                     return Err(failure_with_closeout(error, closeout));
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let retry_owner = power_thermal.thermal_port();
-                let retry_result = tokio::task::spawn_blocking(move || {
-                    retry_owner.read_board_temperatures(Instant::now() + Duration::from_millis(750))
-                })
-                .await;
-                startup_board_temps = match retry_result {
-                    Ok(temperatures) => temperatures,
-                    Err(join_error) => {
-                        let error = anyhow::anyhow!(
-                            "NoPic startup thermal retry worker did not complete: {join_error}"
-                        );
-                        let closeout = closeout_native_nopic_failure(
-                            &mut nopic_watchdog,
-                            &mut serial_route_domains,
-                            &mut nopic_psu_guard,
-                            &mut runtime_threads,
-                            None,
-                        )
-                        .await;
-                        return Err(failure_with_closeout(error, closeout));
-                    }
-                };
-            }
+            };
             if let Some(hottest_temp) = startup_board_temps.hottest_celsius() {
                 info!(
                     sensors = startup_board_temps.readings().len(),
@@ -21650,7 +23630,7 @@ impl SerialMiner {
             let bm1362_bringup_result: Result<SerialWorkTransport> = async {
             let mut am2_serial_observation: Option<Am2SerialObservation> = None;
             if serial_actor_topology.is_nopic() {
-                info!("Phase 1: SKIPPED â€” NoPic model, voltage via TAS5782M DAC");
+                info!("Phase 1: SKIPPED — NoPic model, rail voltage owned by APW12/APW17 PSU controller");
             } else {
                 // W24-CRASH-1 (panic-hook coverage for the BM1362 direct serial
                 // path): this branch is about to assert PWR_CONTROL + bring up the
@@ -22507,9 +24487,18 @@ impl SerialMiner {
         let (jd_status_tx, jd_status_rx) = tokio::sync::watch::channel(
             crate::daemon::initial_job_declaration_status(&self.config.job_declaration),
         );
+        // jd-blockfound lane (2026-10-13): PushSolution ingress channel —
+        // receiver to the JD persistent session, sender to the stratum
+        // router (same wiring as the Daemon mining path). A custom-job share
+        // that provably meets the network target is forwarded to the Job
+        // Declarator as PushSolution (JDP 0x60).
+        let (jd_solution_tx, jd_solution_rx) = tokio::sync::mpsc::channel::<
+            dcentrald_stratum::v2::jd::PushSolution,
+        >(16);
         crate::daemon::spawn_job_declaration_supervisor(
             self.config.job_declaration.clone(),
             jd_status_tx,
+            Some(jd_solution_rx),
             self.shutdown.clone(),
         );
 
@@ -22531,7 +24520,8 @@ impl SerialMiner {
             self.config.pool.v1_policy.dynamic_difficulty,
         );
         let mut stratum_router = dcentrald_stratum::StratumRouter::new(stratum_config)
-            .with_job_declaration_status_rx(jd_status_rx.clone());
+            .with_job_declaration_status_rx(jd_status_rx.clone())
+            .with_jd_solution_tx(jd_solution_tx.clone());
         if let Some(rx) = capacity_rx {
             stratum_router = stratum_router.with_capacity_rx(rx);
         }
@@ -22540,12 +24530,52 @@ impl SerialMiner {
             stratum_router.run(job_tx, share_rx, status_tx).await;
         });
 
-        let (state_tx, state_rx) = tokio::sync::watch::channel(dcentrald_api::MinerState {
-            hashrate_ghs: 0.0,
-            hashrate_5s_ghs: 0.0,
-            accepted: 0,
-            rejected: 0,
-            chains: vec![dcentrald_api::ChainState {
+        let firmware_version = std::fs::read_to_string("/etc/dcentos-version")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let native_chain_routes: Vec<(u8, &'static str)> = match &serial {
+            SerialWorkTransport::Multi(multi) if multi.native_exact_mapping => multi
+                .backends
+                .iter()
+                .zip(multi.paths.iter().copied())
+                .map(|(backend, path)| (backend.chain_id(), path))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !braiins_bm1366_passthrough_handoff
+            && !native_chain_routes.is_empty()
+            && s19k_serial_endpoints.is_empty()
+        {
+            for &(_, path) in &native_chain_routes {
+                let mut endpoint = S19kSerialEndpointRuntime::opened(
+                    path,
+                    u16::from(published_chip_count),
+                    published_chip_count == 77,
+                    true,
+                );
+                endpoint.tx_role = "native_multi_uart_work_tx".to_string();
+                s19k_serial_endpoints.push(endpoint);
+            }
+        }
+        let initial_chains = if !native_chain_routes.is_empty() {
+            native_chain_routes
+                .iter()
+                .map(|&(slot, _)| dcentrald_api::ChainState {
+                    id: slot,
+                    chips: published_chain_chip_count,
+                    frequency_mhz: target_freq,
+                    voltage_mv: published_voltage_mv,
+                    temp_c: 0.0,
+                    temp_source: None,
+                    hashrate_ghs: 0.0,
+                    errors: 0,
+                    status: "active".to_string(),
+                })
+                .collect()
+        } else {
+            vec![dcentrald_api::ChainState {
                 id: 0,
                 chips: published_chain_chip_count,
                 frequency_mhz: target_freq,
@@ -22554,19 +24584,24 @@ impl SerialMiner {
                 temp_source: None,
                 hashrate_ghs: 0.0,
                 errors: 0,
-                // FWT-4: this is the pre-mining initial snapshot (hashrate 0) â€”
+                // FWT-4: this is the pre-mining initial snapshot (hashrate 0) —
                 // report the honest "active" (chain present, not yet producing),
                 // not a fabricated "mining".
                 status: "active".to_string(),
-            }],
-            serial_endpoints: if braiins_bm1366_passthrough_handoff {
-                s19k_serial_endpoints
-                    .iter()
-                    .map(|endpoint| endpoint.to_api(Duration::ZERO))
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            }]
+        };
+        let mut initial_serial_endpoints = s19k_serial_endpoints
+            .iter()
+            .map(|endpoint| endpoint.to_api(Duration::ZERO))
+            .collect::<Vec<_>>();
+        initial_serial_endpoints.sort_by(|left, right| left.logical_path.cmp(&right.logical_path));
+        let (state_tx, state_rx) = tokio::sync::watch::channel(dcentrald_api::MinerState {
+            hashrate_ghs: 0.0,
+            hashrate_5s_ghs: 0.0,
+            accepted: 0,
+            rejected: 0,
+            chains: initial_chains,
+            serial_endpoints: initial_serial_endpoints,
             chains_scope: braiins_bm1366_passthrough_handoff
                 .then(|| dcentrald_api::CHAINS_SCOPE_AGGREGATE_SERIAL_RUNTIME.to_string()),
             fans: dcentrald_api::FanState {
@@ -22594,11 +24629,14 @@ impl SerialMiner {
                 donation_active_url: String::new(),
                 donation_active_worker: String::new(),
                 donation_pool_index: 0,
+                donation_metrics: None,
+                donation_metrics_source: None,
                 share_efficiency: None,
                 auto_fallback_active: false,
                 auto_fallback_source: dcentrald_api::pool_quality_honest_default_source(),
                 auto_retry_sv2_after_s: None,
                 sv2_custom_job: None,
+                sv2_jd_block_found: None,
                 auto_fallback_reason: None,
                 failover: dcentrald_stratum::types::PoolFailoverStatus::default(),
                 failover_source: dcentrald_api::pool_quality_honest_default_source(),
@@ -22614,8 +24652,11 @@ impl SerialMiner {
                 worst_chip_hw_err_rate: None,
             },
             uptime_s: 0,
-            firmware_version: "0.4.0".to_string(),
+            firmware_version: firmware_version.clone(),
             mode: dcentrald_api::OperatingMode::Standard,
+            chain_tag_ledger: None,
+            chain_tag_ledger_source: None,
+            pool_work_warning: None,
         });
 
         // Rank-19: MiningAlertMonitor on the serial path (Daemon::run already
@@ -22664,7 +24705,7 @@ impl SerialMiner {
         let (s19k_pool_evidence_tx, mut s19k_pool_evidence_rx) =
             mpsc::unbounded_channel::<S19kPoolEvidence>();
         let (pool_hashing_allowed_tx, mut pool_hashing_allowed_rx) =
-            tokio::sync::watch::channel(false);
+            tokio::sync::watch::channel(None::<Instant>);
         // A watch receiver may coalesce Mining -> Connecting before the main
         // loop observes the intermediate value. Preserve the monotonic fact
         // that pool hashing authority was once announced; terminal action
@@ -22708,12 +24749,11 @@ impl SerialMiner {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_millis() as u64;
-                            let target_difficulty = if pool_target_difficulty > 0.0 {
-                                pool_target_difficulty
-                            } else {
-                                current_pool_difficulty
-                            }
-                            .max(1.0);
+                            let target_difficulty =
+                                crate::runtime::efficiency::resolve_accepted_pool_target_difficulty(
+                                    pool_target_difficulty,
+                                    current_pool_difficulty,
+                                );
                             let achieved_difficulty = achieved_difficulty
                                 .filter(|value| value.is_finite() && *value > 0.0);
                             let lucky_share = achieved_difficulty
@@ -22737,6 +24777,7 @@ impl SerialMiner {
                                         intensity: Some(0.75),
                                         error_code: None,
                                         error_msg: None,
+                                        block_hash: None,
                                     },
                                 ),
                             );
@@ -22817,6 +24858,7 @@ impl SerialMiner {
                                         intensity: Some(0.75),
                                         error_code: Some(error_code),
                                         error_msg: Some(error_msg.clone()),
+                                        block_hash: None,
                                     },
                                 ),
                             );
@@ -22877,7 +24919,15 @@ impl SerialMiner {
                             if pool_hashing_allowed {
                                 pool_hashing_ever_allowed_status.store(true, Ordering::Release);
                             }
-                            let _ = pool_hashing_allowed_tx.send(pool_hashing_allowed);
+                            // Remember the start of continuous authority even if
+                            // the serial receiver coalesces a loss and reconnect.
+                            pool_hashing_allowed_tx.send_modify(|allowed_since| {
+                                serial_set_pool_hashing_authority(
+                                    allowed_since,
+                                    pool_hashing_allowed,
+                                    Instant::now(),
+                                );
+                            });
                             let status_str = match state {
                                 dcentrald_stratum::types::StratumState::Disconnected => "Disconnected",
                                 dcentrald_stratum::types::StratumState::Connecting => "Connecting",
@@ -22917,6 +24967,7 @@ impl SerialMiner {
                                         intensity: None,
                                         error_code: None,
                                         error_msg: None,
+                                        block_hash: None,
                                     },
                                     vec![
                                         ("pool_authorized", serde_json::json!(pool_authorized)),
@@ -22977,6 +25028,44 @@ impl SerialMiner {
                                 });
                             });
                         }
+                        // jd-blockfound lane: latch the block-found event the
+                        // same way the Daemon path does (the producer already
+                        // logged the parseable line and queued PushSolution
+                        // for the Job Declarator on the router's ingress).
+                        dcentrald_stratum::types::StratumStatus::Sv2JdBlockFound {
+                            job_id,
+                            template_id,
+                            channel_id,
+                            block_hash_hex,
+                            coinbase_txid_hex,
+                            nonce,
+                            ntime,
+                            version,
+                            nbits,
+                            extranonce_hex,
+                            network_difficulty,
+                            achieved_difficulty,
+                            found_at_unix_ms,
+                        } => {
+                            status_state_tx.send_modify(|state| {
+                                state.pool.sv2_jd_block_found =
+                                    Some(dcentrald_api::Sv2JdBlockFoundInfo {
+                                        job_id,
+                                        template_id,
+                                        channel_id,
+                                        block_hash_hex: block_hash_hex.clone(),
+                                        coinbase_txid_hex,
+                                        nonce,
+                                        ntime,
+                                        version,
+                                        nbits,
+                                        extranonce_hex,
+                                        network_difficulty,
+                                        achieved_difficulty,
+                                        found_at_unix_ms,
+                                    });
+                            });
+                        }
                         _ => {}
                         }
                     }
@@ -23000,7 +25089,9 @@ impl SerialMiner {
         // physical UART work commit. Queue admission is not sufficient proof:
         // disconnect handling must distinguish stale software work from a job
         // that an ASIC may continue hashing autonomously.
-        let am2_committed_work_epoch = Arc::new(AtomicU64::new(0));
+        let pool_disconnect_owner =
+            serial_pool_disconnect_owner(serial_actor_topology, is_bm1366_xp);
+        let serial_committed_work_epoch = Arc::new(AtomicU64::new(0));
         let work_queue_depth = if is_bm1362 {
             BM1362_SERIAL_WORK_QUEUE_DEPTH
         } else if is_bm1366 {
@@ -23015,17 +25106,23 @@ impl SerialMiner {
         } else {
             DEFAULT_SERIAL_TX_BURST
         };
-        let rx_followup_drain = if is_bm1366 {
+        let rx_followup_drain = if is_bm1366 && braiins_bm1366_passthrough_handoff {
             BM1366_SERIAL_RX_FOLLOWUP_DRAIN
         } else {
             DEFAULT_SERIAL_RX_FOLLOWUP_DRAIN
         };
-        let rearm_every = if is_bm1366 && !s19k_track1_no_work {
+        // FIX-H / H-01: the buffered-only drain runs for Track-1 BM1366 passthrough only.
+        let rx_buffered_drain = if is_bm1366 && braiins_bm1366_passthrough_handoff {
+            BM1366_SERIAL_RX_BUFFERED_DRAIN
+        } else {
+            0
+        };
+        let rearm_every = if braiins_bm1366_passthrough_handoff && !s19k_track1_no_work {
             Some(Duration::from_secs(BM1366_PASSTHROUGH_REARM_EVERY_S))
         } else {
             None
         };
-        let min_tx_interval = if is_bm1366 {
+        let min_tx_interval = if is_bm1366 && braiins_bm1366_passthrough_handoff {
             Some(Duration::from_millis(BM1366_SERIAL_TX_MIN_INTERVAL_MS))
         } else {
             None
@@ -23097,6 +25194,33 @@ impl SerialMiner {
             "s19j-serial-io"
         };
         let monitor_serial_actor = am3_bb_uart_trans_chains.is_none();
+        // §9.6 (wave-11): keep a ledger handle for the periodic loop summary
+        // before the transport moves into the serial actor (native-exact
+        // multi-UART sets only; Track-1/legacy carry None).
+        //
+        // ---- T1/W4 follow-up 1 (S21 class): arm the gated, default-OFF
+        // per-chip die-temp poll for the modern-native families — BM1368
+        // today (complete jig evidence: enable + data register); the BM1370
+        // gate is currently REFUSED (enable sequence not evidence-pinned;
+        // see `arm_modern_native_die_temp_poll`). Evaluated ONCE here; the
+        // actor thread receives the armed poller (or `None`) and never
+        // re-reads the env.
+        let mut modern_die_temp_poller = if is_bm1368 || is_bm1370 {
+            let identity = dcentrald_common::AsicProtocolIdentity::from_chip_id(resolved_chip_id)
+                .context("modern-native die-temp poll arm lost the resolved ASIC identity")?;
+            match arm_modern_native_die_temp_poll(
+                identity,
+                &serial.chain_ids(),
+                chip_count,
+                bm1397plus_addr_interval(chip_count),
+            ) {
+                ModernNativeDieTempPollArm::Armed(poller) => Some(poller),
+                ModernNativeDieTempPollArm::Off | ModernNativeDieTempPollArm::Refused => None,
+            }
+        } else {
+            None
+        };
+        let chain_tag_ledger = serial.chain_tag_ledger();
         let serial_io_result = runtime_threads.spawn_serial_io(thread_name, || {
             if let Some(selected_chains) = am3_bb_uart_trans_chains {
                 info!(
@@ -23117,12 +25241,13 @@ impl SerialMiner {
             } else {
                 let actor_exit_tx = serial_actor_exit_tx.clone();
                 let actor_progress = serial_actor_progress.clone();
-                let committed_work_epoch = Arc::clone(&am2_committed_work_epoch);
+                let committed_work_epoch = Arc::clone(&serial_committed_work_epoch);
                 let pause_rearm_until_tx_io = Arc::clone(&pause_rearm_until_tx);
                 let last_rx_parser_io = Arc::clone(&last_rx_parser);
                 let capacity_frequency_io = capacity_publisher
                     .enabled()
                     .then(|| Arc::clone(&applied_capacity_frequency));
+                let die_temp_poller_io = modern_die_temp_poller.take();
                 std::thread::Builder::new()
                     .name("s19j-serial-io".to_string())
                     .spawn(move || {
@@ -23133,16 +25258,18 @@ impl SerialMiner {
                             reader_shutdown,
                             actor_progress,
                             committed_work_epoch,
-                            is_bm1362,
+                            pool_disconnect_owner.is_some(),
                             s19k_track1_no_work,
                             tx_burst_per_loop,
                             tx_before_rx,
                             rx_followup_drain,
+                            rx_buffered_drain,
                             rearm_every,
                             min_tx_interval,
                             pause_rearm_until_tx_io,
                             last_rx_parser_io,
                             capacity_frequency_io,
+                            die_temp_poller_io,
                         );
                         let _ = actor_exit_tx.send(exit);
                         info!("Serial I/O thread exited");
@@ -23308,8 +25435,11 @@ impl SerialMiner {
             dcentrald_common::night_power::SerialLiveFrequency::default(),
         );
 
+        let (s21_board_temperature, s21_board_temperature_rx) =
+            s21_board_temps::Publisher::new(s21_temperature_connector_verified);
         let app_state = std::sync::Arc::new(dcentrald_api::AppState {
             state_rx: state_rx.clone(),
+            control_board_temperature_rx: None,
             mode_rx: mode_rx.clone(),
             stats_tx: stats_tx.clone(),
             mining_sync_tx: mining_sync_tx.clone(),
@@ -23362,7 +25492,7 @@ impl SerialMiner {
             audit_ring: std::sync::Arc::new(std::sync::Mutex::new(
                 dcentrald_api_types::audit_log::AuditRing::with_default_capacity(),
             )),
-            room_temp_c10: std::sync::atomic::AtomicU32::new(0),
+            room_temperature: dcentrald_api::RoomTemperature::default(),
             hardware_info: std::sync::Arc::new(std::sync::Mutex::new(
                 dcentrald_api::HardwareInfo::default(),
             )),
@@ -23374,7 +25504,10 @@ impl SerialMiner {
             ),
             offgrid_rx: None,
             pid_state_rx: None,
+            thermal_control_rx: None,
+            s21_board_temperature_rx,
             pid_command_tx: None,
+            hydro_reset_tx: None,
             solar_rx: None,
             solar_history,
             // P3-2: read-only status handlers read this in-memory mirror of
@@ -23382,7 +25515,20 @@ impl SerialMiner {
             config_cache: std::sync::Arc::new(dcentrald_api::ConfigTableCache::new()),
         });
 
-        match dcentrald_api::start_api_servers(app_state).await {
+        match crate::runtime::api::start_runtime_api_stack(
+            crate::runtime::api::RuntimeApiStartup {
+                config: self.config.clone(),
+                app_state,
+                shutdown: self.shutdown.clone(),
+                reload_path: None,
+                has_live_state: true,
+                has_external_stats_producer: false,
+                command_sink: None,
+                board_target_hint: None,
+            },
+        )
+        .await
+        {
             Ok(_) => info!(
                 http_port = self.config.api.http_port,
                 cgminer_port = self.config.api.cgminer_port,
@@ -23447,6 +25593,7 @@ impl SerialMiner {
 
         let mut work_builder = dcentrald_stratum::share_pipeline::WorkBuilder::new();
         let mut current_job: Option<dcentrald_stratum::types::JobTemplate> = None;
+        let mut applied_serial_version_mask_reg: Option<u32> = None;
         // P1-1 pure history + SerialMiningEngineBookkeeping façade (job-id +
         // generation-keyed dedup retain-prune SSOT).
         let history_per_id = if is_bm1398 {
@@ -23491,6 +25638,8 @@ impl SerialMiner {
         let mut dual_work_rx = S19kDualWorkRxJoin::new();
         let mut bookkeeping = if is_bm1366 {
             SerialMiningEngineBookkeeping::s19k_braiins_fill()
+        } else if is_bm1366_xp {
+            bm1366_xp_bookkeeping(job_id_increment)
         } else {
             SerialMiningEngineBookkeeping::serial_mining(job_id_increment)
         };
@@ -23502,9 +25651,33 @@ impl SerialMiner {
         let mut no_work_jobs_discarded: u64 = 0;
         let mut s19k_attribution_counts = [0u64; 3];
         let mut s19k_path_observation_counts = [0u64; 3];
+        let mut native_route_nonces = [0u64; 3];
         let start_time = Instant::now();
+        let mut recent_hashrate = SerialHashrateWindow::default();
         let mut last_hr_time = Instant::now();
         let mut hr_nonces: u64 = 0;
+        // FIX-M01 (adversarial campaign wave 3): telemetry-only adaptive
+        // ticket policy for this serial engine. It measures the candidate
+        // rate and reports the policy decision, but NEVER writes the ticket
+        // mask mid-mining: live415/416 proved a ticket+HCN register write at
+        // the wrap barrier killed MULTI by T+74 on this half-duplex wire —
+        // the only safe apply points are the cold init (resolver-wired
+        // above) and a full re-init. The FPGA work_dispatcher engine carries
+        // the live runtime adjustment.
+        let adaptive_ticket_switches =
+            dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env();
+        let mut adaptive_ticket_telemetry = adaptive_ticket_switches.enabled.then(|| {
+            let policy = dcentrald_common::adaptive_ticket::AdaptiveTicketPolicy::from_switches(
+                &adaptive_ticket_switches,
+                u32::try_from(hw_difficulty).unwrap_or(u32::MAX),
+            );
+            info!(
+                initial_difficulty = policy.current_difficulty(),
+                "Adaptive ticket policy armed (telemetry-only on this engine; M-01)"
+            );
+            policy
+        });
+        let adaptive_ticket_clock = Instant::now();
         let mut last_nonce_count: u64 = 0;
         let mut last_nonce_change = Instant::now();
         let mut last_s1_rx = Instant::now();
@@ -23539,7 +25712,7 @@ impl SerialMiner {
             50
         };
         let mut dispatch_timer = tokio::time::interval(Duration::from_millis(dispatch_ms));
-        let mut hashrate_timer = tokio::time::interval(Duration::from_secs(5));
+        let mut hashrate_timer = tokio::time::interval(SERIAL_HASHRATE_WINDOW);
         let mut mining_sync_timer = tokio::time::interval(Duration::from_millis(250));
         let mut pending_dispatches = 0u32;
         let mut pending_nonces = 0u32;
@@ -23552,9 +25725,9 @@ impl SerialMiner {
             am2_nonce_timeout_s,
             crate::s19j_hybrid_mining::am2_mid_run_nonce_stall_timeout(am2_nonce_timeout_s),
         );
-        let mut am2_nonce_safety_timer = tokio::time::interval(Duration::from_secs(1));
+        let mut serial_safety_timer = tokio::time::interval(Duration::from_secs(1));
         let hash_on_disconnect_enabled = self.config.hash_on_disconnect.enabled;
-        let mut am2_pool_disconnect_safety = Am2PoolDisconnectSafety::default();
+        let mut serial_pool_disconnect_safety = SerialPoolDisconnectSafety::default();
 
         // Thermal management for NoPic/Amlogic platforms
         let mut thermal_timer =
@@ -23565,6 +25738,7 @@ impl SerialMiner {
         // every steady-state command below uses the same value.
         let mut latest_temp_c: f32 = am2_startup_temp_c.unwrap_or(0.0);
         let mut latest_temp_source = am2_startup_temp_source;
+        let mut latest_slot_temps: [Option<f32>; 3] = [None; 3];
         let mut latest_fan_pwm: u8 = if amlogic_fan.is_some() {
             // THERMAL-2: seed with the degraded-tach-clamped ceiling, matching the
             // startup `fan.set_speed(effective_fan_max_pwm)` above.
@@ -24211,17 +26385,382 @@ impl SerialMiner {
                 "S19K_BOUNDED_WORK_PROOF_STARTED"
             );
         }
+        let serial_fan_io = runtime_threads.fan_io_client();
+        let mut cooling_continuation: Option<CoolingContinuation> = None;
+        let mut fan_io_poll = tokio::time::interval(FAN_IO_POLL);
+        fan_io_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let native_s21 = native_nopic_power_owner && (is_bm1368 || is_bm1370);
+        let mut pending_native_share = None;
         loop {
             if terminal_safety_error.is_some() {
                 break;
             }
-            tokio::select! {
-                biased;
+            serial_fan_io::serial_shutdown_first_select! {
+                shutdown = &self.shutdown;
+                on_shutdown = {
+                    info!("Shutdown");
+                    s21_board_temperature.clear();
+                    if dispatch_life.is_admitted() {
+                        let _ = serial_revoke_and_stop_watchdog_feed(
+                            &mut dispatch_life,
+                            DispatchRevocationCause::OperatorSafeOff,
+                            home_profile_pwm,
+                            exact_watchdog_feed_stop.as_ref(),
+                            &mut legacy_watchdog_feed_owner,
+                        );
+                    }
+                    break;
+                };
+
+                fan_completion = serial_fan_io::poll_cooling_tick(
+                    &mut fan_io_poll, &cooling_continuation, serial_fan_io.as_ref()
+                ), if cooling_continuation.is_some() => {
+                    let Some(io) = serial_fan_io.as_ref() else {
+                        terminal_safety_error = Some(anyhow::anyhow!("pending cooling frame lost its fan-I/O owner")); break;
+                    };
+                    let completion = match fan_completion {
+                        Ok(Some(completion)) => completion,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            // Revoke work/feed immediately; shutdown below performs checked
+                            // hash-power cutoff before optional fan cleanup and actor joins.
+                            if dispatch_life.is_admitted() {
+                                let _ = serial_revoke_and_stop_watchdog_feed(
+                                    &mut dispatch_life, DispatchRevocationCause::ThermalCutoff,
+                                    home_profile_pwm, exact_watchdog_feed_stop.as_ref(),
+                                    &mut legacy_watchdog_feed_owner,
+                                );
+                            }
+                            terminal_safety_error = Some(error.context("serial cooling fan-I/O completion revoked"));
+                            break;
+                        }
+                    };
+                    if let Err(error) = io.require_fresh_completion(&completion) {
+                        terminal_safety_error = Some(error); break;
+                    }
+                    let completed_ticket = completion.ticket;
+                    match cooling_continuation.take().expect("matched cooling frame") {
+                        CoolingContinuation::NoPicSample { temperatures: temperature_snapshot, acquired_at, .. } => {
+                            let Some(fan_snapshot) = completion.sample else {
+                                terminal_safety_error = Some(anyhow::anyhow!("NoPic fan result omitted its tach snapshot")); break;
+                            };
+                            let FanTachSnapshot {
+                                available: fan_tach_available,
+                                expected_channels: expected_fan_channels,
+                                readings,
+                            } = fan_snapshot;
+                            latest_per_fan = readings;
+                            latest_fan_rpm = latest_per_fan
+                                .iter()
+                                .map(|(_, rpm)| *rpm)
+                                .min()
+                                .unwrap_or(0);
+                            let fan_rpms = latest_per_fan
+                                .iter()
+                                .map(|(_, rpm)| *rpm)
+                                .collect::<Vec<_>>();
+                            let fan_safety_state = nopic_fan_safety.observe_required_airflow(
+                                fan_tach_available,
+                                latest_fan_pwm,
+                                expected_fan_channels,
+                                &fan_rpms,
+                            );
+                            if let FanTachSafetyState::Debouncing {
+                                consecutive_below_minimum,
+                                failure_ticks,
+                                minimum_credible_rpm,
+                            } = fan_safety_state
+                            {
+                                warn!(
+                                    consecutive_below_minimum,
+                                    failure_ticks,
+                                    minimum_credible_rpm,
+                                    readings = ?latest_per_fan,
+                                    "Amlogic below-threshold RPM observation is inside the bounded fan-failure debounce"
+                                );
+                            }
+                            if nopic_fan_loop_disposition(&fan_safety_state)
+                                == NoPicFanLoopDisposition::SafeOffAndStop
+                            {
+                                s21_board_temperature.clear();
+                                error!(
+                                    ?fan_safety_state,
+                                    readings = ?latest_per_fan,
+                                    "Amlogic fan safety admission revoked; cutting hash power"
+                                );
+                                match checked_nopic_emergency_safe_off_blocking(
+                                    &mut nopic_psu_guard,
+                                    "Amlogic fan-safety emergency safe-off",
+                                )
+                                .await
+                                {
+                                    Ok(receipt) => early_safe_off_receipt = Some(receipt),
+                                    Err(safe_off_error) => error!(%safe_off_error, "Amlogic fan-safety checked safe-off did not complete"),
+                                }
+                                let _ = crate::restart::schedule_daemon_restart(
+                                    "amlogic_fan_safety_restart",
+                                    Duration::from_secs(AMLOGIC_THERMAL_RESTART_DELAY_S),
+                                );
+                                terminal_safety_error = Some(anyhow::anyhow!(
+                                    "Amlogic fan safety admission revoked: {fan_safety_state:?}"
+                                ));
+                                break;
+                            }
+                            let required_coverage = temperature_snapshot.required_coverage();
+                            if dispatch_life.is_admitted()
+                                && nopic_psu_guard.state == NoPicPowerState::EnabledByDaemon
+                            {
+                                s21_board_temperature.publish(&temperature_snapshot, acquired_at);
+                            } else {
+                                s21_board_temperature.clear();
+                            }
+                            if amlogic_fan.is_some() {
+                                if !required_coverage.is_complete() {
+                                    latest_temp_c = 0.0;
+                                    latest_temp_source = None;
+                                    latest_slot_temps = [None; 3];
+                                    serial_adopt_live_night_frequency(
+                                        &mut operating_freq,
+                                        nameplate_freq,
+                                        nameplate_watts,
+                                        &thermal_night_mode,
+                                        &home_night_fan_rx,
+                                        resolved_chip_id,
+                                        preflight_industrial_pll_policy,
+                                        &*work_queue,
+                                        latest_temp_c,
+                                        &serial_live_mhz_tx,
+                                    );
+                                    // stale-temp / no thermal proof: cap fans at the PWM-30 home cap.
+                                    // NoPic (am3-aml) has no die-temp fallback, and disable_psu fires
+                                    // after the startup grace â€” so blasting fans here is never justified.
+                                    // ("stale-temp ... ALL must cap at
+                                    // PWM 30"). swarm wf_e0647147 GAP #2 (emergency/stale arm).
+                                    // THERMAL-2: use the degraded-tach-clamped ceiling (then the
+                                    // PWM-30 stale-temp safety cap). Both only lower the value.
+                                    let stale_pwm = serial_live_night_fan_pwm(
+                                        effective_fan_max_pwm
+                                            .min(dcentrald_hal::fan::PWM_SAFETY_MAX),
+                                        &thermal_night_mode,
+                                        &home_night_fan_rx,
+                                    );
+                                    let ticket = match io.submit_until(FanIoOperation::Command(stale_pwm), completion.ticket.deadline) {
+                                        Ok(ticket) => ticket,
+                                        Err(error) => { terminal_safety_error = Some(error); break; }
+                                    };
+                                    cooling_continuation = Some(CoolingContinuation::NoPicCommand { ticket, finish: NoPicCommandFinish::StaleTemperature { coverage: required_coverage } });
+                                    continue;
+                                } else {
+                                    consecutive_missing_temp_ticks = 0;
+                                    let max_temp = temperature_snapshot
+                                        .hottest_celsius()
+                                        .unwrap_or(0.0);
+                                    latest_temp_c = max_temp;
+                                    latest_slot_temps = s21_board_temps::per_slot_hottest_temps(
+                                        &temperature_snapshot,
+                                    );
+                                    latest_temp_source = (max_temp > 0.0).then(|| {
+                                        dcentrald_api::ChainTempSource::BOARD_SENSOR.to_string()
+                                    });
+                                    serial_adopt_live_night_frequency(
+                                        &mut operating_freq,
+                                        nameplate_freq,
+                                        nameplate_watts,
+                                        &thermal_night_mode,
+                                        &home_night_fan_rx,
+                                        resolved_chip_id,
+                                        preflight_industrial_pll_policy,
+                                        &*work_queue,
+                                        latest_temp_c,
+                                        &serial_live_mhz_tx,
+                                    );
+                                    let mode_fan_ceiling = dcentrald_hal::fan::mode_fan_pwm_ceiling(
+                                        &self.config.mode.active,
+                                        effective_fan_max_pwm,
+                                    );
+                                    if max_temp >= self.config.thermal.hot_temp_c as f32 {
+                                        warn!(
+                                            temp = max_temp,
+                                            mode = %self.config.mode.active,
+                                            hot_ceiling_pwm = mode_fan_ceiling,
+                                            "HOT — fans to mode-bounded profile max"
+                                        );
+                                        // Home/Quiet mode stays strictly capped at PWM_HOME_MAX (30);
+                                        // Standard/Advanced/Industrial modes honor effective_fan_max_pwm
+                                        // up to PWM_MAX so high-wattage Amlogic units can cool under HOT.
+                                        let hot_pwm = serial_live_night_fan_pwm(
+                                            mode_fan_ceiling,
+                                            &thermal_night_mode,
+                                            &home_night_fan_rx,
+                                        );
+                                    let ticket = match io.submit_until(FanIoOperation::Command(hot_pwm), completion.ticket.deadline) {
+                                        Ok(ticket) => ticket,
+                                        Err(error) => { terminal_safety_error = Some(error); break; }
+                                    };
+                                    cooling_continuation = Some(CoolingContinuation::NoPicCommand { ticket, finish: NoPicCommandFinish::Healthy { airflow_healthy: matches!(fan_safety_state, FanTachSafetyState::Healthy) } });
+                                    continue;
+
+                                    } else {
+                                        // Proportional fan control: scale between min and the
+                                        // mode-bounded degraded-tach-clamped max PWM.
+                                        let target = self.config.thermal.target_temp_c as f32;
+                                        // Guard the denominator: a target_temp_c of 30 makes it 0,
+                                        // and 0/0 (max_temp==30) yields NaN -> `NaN as u8 == 0`, which
+                                        // would command fan PWM 0 in the cool branch instead of
+                                        // min_pwm. `.max(1.0)` keeps the ratio finite and fail-safe.
+                                        let ratio =
+                                            ((max_temp - 30.0) / (target - 30.0).max(1.0)).clamp(0.0, 1.0);
+                                        let min_pwm = effective_fan_min_pwm.min(mode_fan_ceiling) as f32;
+                                        let max_pwm = mode_fan_ceiling as f32;
+                                        let pwm = serial_live_night_fan_pwm(
+                                            (min_pwm + ratio * (max_pwm - min_pwm)) as u8,
+                                            &thermal_night_mode,
+                                            &home_night_fan_rx,
+                                        );
+                                    let ticket = match io.submit_until(FanIoOperation::Command(pwm), completion.ticket.deadline) {
+                                        Ok(ticket) => ticket,
+                                        Err(error) => { terminal_safety_error = Some(error); break; }
+                                    };
+                                    cooling_continuation = Some(CoolingContinuation::NoPicCommand { ticket, finish: NoPicCommandFinish::Healthy { airflow_healthy: matches!(fan_safety_state, FanTachSafetyState::Healthy) } });
+                                    continue;
+
+                                    }
+                                }
+                            }
+
+                        }
+                        CoolingContinuation::NoPicCommand { finish, .. } => {
+                            let Some(receipt) = completion.command else {
+                                terminal_safety_error = Some(anyhow::anyhow!("NoPic fan result omitted its checked command")); break;
+                            };
+                            latest_fan_pwm = receipt.observed_pwm();
+                            let advance_liveness = match finish {
+                                NoPicCommandFinish::StaleTemperature { coverage: required_coverage } => {
+
+                                    consecutive_missing_temp_ticks = consecutive_missing_temp_ticks.saturating_add(1);
+
+                                    if thermal_started_at.elapsed() >= Duration::from_secs(AMLOGIC_TEMP_STARTUP_GRACE_S)
+                                        && consecutive_missing_temp_ticks >= AMLOGIC_TEMP_MISS_LIMIT
+                                    {
+                                        s21_board_temperature.clear();
+                                        error!(
+                                            required_slots = ?required_coverage.required_slots(),
+                                            missing_slots = ?required_coverage.missing_slots(),
+                                            missing_ticks = consecutive_missing_temp_ticks,
+                                            grace_s = AMLOGIC_TEMP_STARTUP_GRACE_S,
+                                            "Required Amlogic board-temperature coverage remained incomplete after startup grace â€” shutting down NoPic mining for safety"
+                                        );
+                                        match checked_nopic_emergency_safe_off_blocking(
+                                            &mut nopic_psu_guard,
+                                            "Amlogic missing-temperature emergency safe-off",
+                                        )
+                                        .await
+                                        {
+                                            Ok(receipt) => early_safe_off_receipt = Some(receipt),
+                                            Err(safe_off_error) => error!(%safe_off_error, "Amlogic missing-temperature checked safe-off did not complete"),
+                                        }
+                                        let _ = crate::restart::schedule_daemon_restart(
+                                            "amlogic_missing_temps_restart",
+                                            Duration::from_secs(AMLOGIC_THERMAL_RESTART_DELAY_S),
+                                        );
+                                        terminal_safety_error = Some(anyhow::anyhow!(
+                                            "Required Amlogic board-temperature coverage remained incomplete after the startup grace"
+                                        ));
+                                        break;
+                                    }
+
+                                    false // incomplete temperature coverage is not fresh healthy evidence
+                                }
+                                NoPicCommandFinish::Healthy { airflow_healthy } => airflow_healthy,
+                            };
+                            if advance_liveness {
+                                if let Err(error) = io.require_fresh_ticket(completed_ticket) {
+                                    terminal_safety_error = Some(error); break;
+                                }
+                                nopic_watchdog_liveness.mark_progress();
+                            }
+                        }
+                        CoolingContinuation::Am2Combined { observation: _thermal_observation, .. } => {
+                            let (Some(receipt), Some(fan_snapshot)) = (completion.command, completion.sample) else {
+                                terminal_safety_error = Some(anyhow::anyhow!("AM2 combined fan result omitted command or tach evidence")); break;
+                            };
+                            latest_fan_pwm = receipt.observed_pwm();
+                            latest_per_fan = fan_snapshot.readings;
+                            latest_fan_rpm = latest_per_fan
+                                .iter()
+                                .map(|(_, rpm)| *rpm)
+                                .min()
+                                .unwrap_or(0);
+                            let rpms = latest_per_fan
+                                .iter()
+                                .map(|(_, rpm)| *rpm)
+                                .collect::<Vec<_>>();
+                            let fan_state = am2_fan_safety.observe_required_airflow(
+                                fan_snapshot.available,
+                                latest_fan_pwm,
+                                fan_snapshot.expected_channels,
+                                &rpms,
+                            );
+                            if nopic_fan_loop_disposition(&fan_state)
+                                == NoPicFanLoopDisposition::SafeOffAndStop
+                            {
+                                terminal_safety_error = Some(anyhow::anyhow!(
+                                    "AM2 BM1362 required-airflow evidence was revoked: {fan_state:?}"
+                                ));
+                                break;
+                            }
+                            if matches!(fan_state, FanTachSafetyState::Debouncing { .. }) {
+                                warn!(
+                                    ?fan_state,
+                                    readings = ?latest_per_fan,
+                                    "AM2 BM1362 fan evidence is debouncing; withholding watchdog liveness"
+                                );
+                                continue;
+                            }
+                            let actor_progress = serial_actor_progress.load(Ordering::Acquire);
+                            if actor_progress == last_serial_actor_progress {
+                                warn!(
+                                    actor_progress,
+                                    "AM2 BM1362 serial actor made no bounded I/O progress; withholding watchdog liveness"
+                                );
+                                continue;
+                            }
+                            let heartbeat_progress =
+                                am2_pic_heartbeat_progress.load(Ordering::Acquire);
+                            if heartbeat_progress == last_am2_pic_heartbeat_progress {
+                                warn!(
+                                    heartbeat_progress,
+                                    "AM2 BM1362 dsPIC heartbeat made no fresh progress; withholding combined watchdog liveness"
+                                );
+                                continue;
+                            }
+                            if am2_apw_heartbeat_required {
+                                let apw_progress = am2_apw_heartbeat_progress.load(Ordering::Acquire);
+                                if apw_progress == last_am2_apw_heartbeat_progress {
+                                    warn!(
+                                        apw_progress,
+                                        "AM2 BM1362 APW heartbeat made no fresh progress; withholding combined watchdog liveness"
+                                    );
+                                    continue;
+                                }
+                                last_am2_apw_heartbeat_progress = apw_progress;
+                            }
+                            last_serial_actor_progress = actor_progress;
+                            last_am2_pic_heartbeat_progress = heartbeat_progress;
+                            if let Err(error) = io.require_fresh_ticket(completed_ticket) {
+                                terminal_safety_error = Some(error); break;
+                            }
+                            am2_watchdog_liveness.mark_progress();
+
+                        }
+                    }
+                }
+
 
                 _ = capacity_timer.tick(), if capacity_publisher.enabled() => {
                     capacity_publisher.publish(
                         dispatch_life.is_admitted() && !self.shutdown.is_cancelled()
-                            && validated_serial_route && capacity_initial_frequency > 0,
+                            && cooling_continuation.is_none() && validated_serial_route && capacity_initial_frequency > 0,
                         resolved_chip_id,
                         &[(capacity_chip_count, applied_capacity_frequency.load(Ordering::Acquire))],
                     );
@@ -24537,19 +27076,7 @@ impl SerialMiner {
                     }
                 }
 
-                _ = self.shutdown.cancelled() => {
-                    info!("Shutdown");
-                    if dispatch_life.is_admitted() {
-                        let _ = serial_revoke_and_stop_watchdog_feed(
-                            &mut dispatch_life,
-                            DispatchRevocationCause::OperatorSafeOff,
-                            home_profile_pwm,
-                            exact_watchdog_feed_stop.as_ref(),
-                            &mut legacy_watchdog_feed_owner,
-                        );
-                    }
-                    break;
-                }
+
 
                 pool_state = pool_hashing_allowed_rx.changed() => {
                     if pool_state.is_err() {
@@ -24562,15 +27089,20 @@ impl SerialMiner {
                         ));
                         break;
                     }
-                    let pool_hashing_allowed = *pool_hashing_allowed_rx.borrow();
+                    let pool_hashing_allowed = pool_hashing_allowed_rx.borrow().is_some();
+                    if !pool_hashing_allowed {
+                        pending_native_share = None;
+                    }
                     let committed_work_epoch =
-                        am2_committed_work_epoch.load(Ordering::Acquire);
-                    let terminal_revocation = am2_pool_disconnect_safety.observe(
-                        pool_hashing_allowed,
-                        pool_hashing_ever_allowed.load(Ordering::Acquire),
-                        committed_work_epoch,
-                        hash_on_disconnect_enabled,
-                    );
+                        serial_committed_work_epoch.load(Ordering::Acquire);
+                    let terminal_revocation = pool_disconnect_owner.filter(|_| {
+                        serial_pool_disconnect_safety.observe(
+                            pool_hashing_allowed,
+                            pool_hashing_ever_allowed.load(Ordering::Acquire),
+                            committed_work_epoch,
+                            hash_on_disconnect_enabled,
+                        )
+                    });
                     let s19k_terminal_revocation = is_bm1366
                         && s19k_track1_pool_revocation_requires_cut(
                             pool_hashing_allowed,
@@ -24594,9 +27126,9 @@ impl SerialMiner {
                         info!(
                             "Pool hashing authority revoked; current job, serial queue, and work history cleared because hash_on_disconnect=false"
                         );
-                        if is_bm1362 && terminal_revocation {
+                        if let Some(owner) = terminal_revocation {
                             terminal_safety_error = Some(anyhow::anyhow!(
-                                "AM2 BM1362 pool hashing authority was revoked after UART work commit epoch {committed_work_epoch} while hash_on_disconnect=false; terminal power cutoff required because a committed ASIC job cannot be synchronously withdrawn"
+                                "{owner} pool hashing authority was revoked after UART work commit epoch {committed_work_epoch} while hash_on_disconnect=false; terminal power cutoff required because a committed ASIC job cannot be synchronously withdrawn"
                             ));
                             break;
                         }
@@ -24609,16 +27141,21 @@ impl SerialMiner {
                     }
                 }
 
-                _ = am2_nonce_safety_timer.tick(), if is_bm1362 => {
-                    let pool_hashing_allowed = *pool_hashing_allowed_rx.borrow();
+                _ = serial_safety_timer.tick(), if pool_disconnect_owner.is_some() => {
+                    let pool_hashing_allowed = pool_hashing_allowed_rx.borrow().is_some();
                     let committed_work_epoch =
-                        am2_committed_work_epoch.load(Ordering::Acquire);
-                    if am2_pool_disconnect_safety.observe(
-                        pool_hashing_allowed,
-                        pool_hashing_ever_allowed.load(Ordering::Acquire),
-                        committed_work_epoch,
-                        hash_on_disconnect_enabled,
-                    ) {
+                        serial_committed_work_epoch.load(Ordering::Acquire);
+                    // The actor can finish a TX after the watch branch saw
+                    // pool loss and an empty commit epoch. Recheck until the
+                    // exact owner has trustworthy terminal evidence.
+                    if let Some(owner) = pool_disconnect_owner.filter(|_| {
+                        serial_pool_disconnect_safety.observe(
+                            pool_hashing_allowed,
+                            pool_hashing_ever_allowed.load(Ordering::Acquire),
+                            committed_work_epoch,
+                            hash_on_disconnect_enabled,
+                        )
+                    }) {
                         current_job = None;
                         s19k_dispatch_epoch = s19k_dispatch_epoch.wrapping_add(1);
                         work_history.clear_all();
@@ -24629,16 +27166,18 @@ impl SerialMiner {
                             .clear();
                         am2_nonce_safety.pause_for_missing_pool_authority();
                         terminal_safety_error = Some(anyhow::anyhow!(
-                            "AM2 BM1362 observed UART work commit epoch {committed_work_epoch} after pool hashing authority was revoked; terminal power cutoff required because committed ASIC work cannot be synchronously withdrawn"
+                            "{owner} observed UART work commit epoch {committed_work_epoch} after pool hashing authority was revoked; terminal power cutoff required because committed ASIC work cannot be synchronously withdrawn"
                         ));
                         break;
                     }
-                    if let Some(trip) = am2_nonce_safety.evaluate(start_time.elapsed()) {
-                        terminal_safety_error = Some(anyhow::anyhow!(
-                            "AM2 BM1362 nonce-safety deadline expired: {trip:?}; configured startup timeout={}s",
-                            self.config.mining.am2_no_nonce_timeout_s
-                        ));
-                        break;
+                    if is_bm1362 {
+                        if let Some(trip) = am2_nonce_safety.evaluate(start_time.elapsed()) {
+                            terminal_safety_error = Some(anyhow::anyhow!(
+                                "AM2 BM1362 nonce-safety deadline expired: {trip:?}; configured startup timeout={}s",
+                                self.config.mining.am2_no_nonce_timeout_s
+                            ));
+                            break;
+                        }
                     }
                 }
 
@@ -24783,37 +27322,36 @@ impl SerialMiner {
                     }
                 }
 
-                // Thermal control loop (every 2 seconds)
-                _ = thermal_timer.tick(), if amlogic_fan.is_some() => {
-                    let Some(thermal_owner) = amlogic_power_thermal
-                        .as_ref()
-                        .map(|service| service.thermal_port())
-                    else {
-                        terminal_safety_error = Some(anyhow::anyhow!(
-                            "Amlogic cooling owner exists without retained power/thermal ownership"
-                        ));
-                        break;
+                // No second thermal request while queued, in-flight, or result-unconsumed.
+                _ = thermal_timer.tick(), if amlogic_fan.is_some() && cooling_continuation.is_none() => {
+                    let Some(thermal_owner) = amlogic_power_thermal.as_ref().map(|service| service.thermal_port()) else {
+                        terminal_safety_error = Some(anyhow::anyhow!("Amlogic cooling lost retained thermal ownership")); break;
                     };
-                    let Some(fan_sampler) = amlogic_fan.clone() else {
-                        terminal_safety_error = Some(anyhow::anyhow!(
-                            "Amlogic thermal tick lost its retained cooling owner"
-                        ));
-                        break;
+                    let Some(io) = serial_fan_io.as_ref() else {
+                        terminal_safety_error = Some(anyhow::anyhow!("Amlogic cooling lost native fan-I/O ownership")); break;
                     };
-                    // Both operations are synchronous kernel/sysfs work. Run them
-                    // concurrently on the blocking pool so the Tokio worker can
-                    // continue processing shutdown and network tasks.
+                    let ticket = match io.submit(FanIoOperation::Sample, FAN_IO_DEADLINE) {
+                        Ok(ticket) => ticket,
+                        Err(error) => { terminal_safety_error = Some(error); break; }
+                    };
+                    let thermal_shutdown = self.shutdown.clone();
+                    let dangerous_celsius = self.config.thermal.dangerous_temp_c as f32;
                     let temperature_worker = tokio::task::spawn_blocking(move || {
-                        thermal_owner.service_psu_heartbeat()?;
-                        Ok::<_, dcentrald_hal::HalError>(thermal_owner.read_board_temperatures(
-                            Instant::now() + Duration::from_millis(750),
-                        ))
+                        if !thermal_shutdown.is_cancelled() {
+                            thermal_owner.service_psu_heartbeat()?;
+                        }
+                        let acquired_at = Instant::now();
+                        let snapshot = thermal_owner.read_board_temperatures_until_limit(
+                            acquired_at + Duration::from_millis(750),
+                            || !thermal_shutdown.is_cancelled(),
+                            dangerous_celsius,
+                        );
+                        Ok::<_, dcentrald_hal::HalError>((snapshot, acquired_at))
                     });
-                    let fan_worker = sample_fan_tach(fan_sampler);
-                    let (temperature_result, fan_result) = tokio::join!(temperature_worker, fan_worker);
-                    let temperature_snapshot = match temperature_result.map_err(anyhow::Error::from).and_then(|result| result.map_err(anyhow::Error::from)) {
-                        Ok(snapshot) => snapshot,
+                    let (temperature_snapshot, acquired_at) = match temperature_worker.await.map_err(anyhow::Error::from).and_then(|result| result.map_err(anyhow::Error::from)) {
+                        Ok(sample) => sample,
                         Err(join_error) => {
+                            s21_board_temperature.clear();
                             error!(%join_error, "Amlogic thermal polling worker failed; cutting hash power");
                             match checked_nopic_emergency_safe_off_blocking(
                                 &mut nopic_psu_guard,
@@ -24830,376 +27368,52 @@ impl SerialMiner {
                             break;
                         }
                     };
-                    let fan_snapshot = match fan_result {
-                        Ok(snapshot) => snapshot,
-                        Err(sample_error) => {
-                            error!(%sample_error, "Amlogic fan polling worker failed; cutting hash power");
-                            match checked_nopic_emergency_safe_off_blocking(
-                                &mut nopic_psu_guard,
-                                "Amlogic fan-worker emergency safe-off",
-                            )
-                            .await
-                            {
-                                Ok(receipt) => early_safe_off_receipt = Some(receipt),
-                                Err(safe_off_error) => error!(%safe_off_error, "Amlogic fan-worker safe-off did not complete"),
-                            }
-                            terminal_safety_error = Some(anyhow::anyhow!(
-                                "Amlogic fan polling worker failed: {sample_error}"
-                            ));
-                            break;
+                    if let Some(max_temp) = temperature_snapshot
+                        .hottest_celsius()
+                        .filter(|temp| *temp >= dangerous_celsius)
+                    {
+                        s21_board_temperature.clear();
+                        error!(temp = max_temp, "Amlogic dangerous board temperature; cutting hash power");
+                        if dispatch_life.is_admitted() {
+                            let _ = serial_revoke_and_stop_watchdog_feed(
+                                &mut dispatch_life,
+                                DispatchRevocationCause::ThermalCutoff,
+                                home_profile_pwm,
+                                exact_watchdog_feed_stop.as_ref(),
+                                &mut legacy_watchdog_feed_owner,
+                            );
                         }
-                    };
-                    let FanTachSnapshot {
-                        available: fan_tach_available,
-                        expected_channels: expected_fan_channels,
-                        readings,
-                    } = fan_snapshot;
-                    latest_per_fan = readings;
-                    latest_fan_rpm = latest_per_fan
-                        .iter()
-                        .map(|(_, rpm)| *rpm)
-                        .min()
-                        .unwrap_or(0);
-                    let fan_rpms = latest_per_fan
-                        .iter()
-                        .map(|(_, rpm)| *rpm)
-                        .collect::<Vec<_>>();
-                    let fan_safety_state = nopic_fan_safety.observe_required_airflow(
-                        fan_tach_available,
-                        latest_fan_pwm,
-                        expected_fan_channels,
-                        &fan_rpms,
-                    );
-                    if let FanTachSafetyState::Debouncing {
-                        consecutive_below_minimum,
-                        failure_ticks,
-                        minimum_credible_rpm,
-                    } = fan_safety_state
-                    {
-                        warn!(
-                            consecutive_below_minimum,
-                            failure_ticks,
-                            minimum_credible_rpm,
-                            readings = ?latest_per_fan,
-                            "Amlogic below-threshold RPM observation is inside the bounded fan-failure debounce"
-                        );
-                    }
-                    if nopic_fan_loop_disposition(&fan_safety_state)
-                        == NoPicFanLoopDisposition::SafeOffAndStop
-                    {
-                        error!(
-                            ?fan_safety_state,
-                            readings = ?latest_per_fan,
-                            "Amlogic fan safety admission revoked; cutting hash power"
-                        );
+                        // The tach request can still be pending. Use the retained PSU owner first
+                        // and leave any optional post-cut fan command to terminal closeout.
                         match checked_nopic_emergency_safe_off_blocking(
                             &mut nopic_psu_guard,
-                            "Amlogic fan-safety emergency safe-off",
+                            "Amlogic dangerous-temperature emergency safe-off",
                         )
                         .await
                         {
                             Ok(receipt) => early_safe_off_receipt = Some(receipt),
-                            Err(safe_off_error) => error!(%safe_off_error, "Amlogic fan-safety checked safe-off did not complete"),
+                            Err(safe_off_error) => error!(%safe_off_error, "Amlogic dangerous-temperature checked safe-off did not complete"),
                         }
                         let _ = crate::restart::schedule_daemon_restart(
-                            "amlogic_fan_safety_restart",
+                            "amlogic_thermal_restart",
                             Duration::from_secs(AMLOGIC_THERMAL_RESTART_DELAY_S),
                         );
                         terminal_safety_error = Some(anyhow::anyhow!(
-                            "Amlogic fan safety admission revoked: {fan_safety_state:?}"
+                            "Amlogic dangerous temperature {max_temp:.1} C triggered emergency shutdown"
                         ));
                         break;
                     }
-                    let required_coverage = temperature_snapshot.required_coverage();
-                    let dangerous_observation = temperature_snapshot
-                        .hottest_celsius()
-                        .is_some_and(|temp| temp >= self.config.thermal.dangerous_temp_c as f32);
-                    if let Some(ref fan) = amlogic_fan {
-                        if !required_coverage.is_complete() && !dangerous_observation {
-                            latest_temp_c = 0.0;
-                            latest_temp_source = None;
-                            serial_adopt_live_night_frequency(
-                                &mut operating_freq,
-                                nameplate_freq,
-                                nameplate_watts,
-                                &thermal_night_mode,
-                                &home_night_fan_rx,
-                                resolved_chip_id,
-                                preflight_industrial_pll_policy,
-                                &*work_queue,
-                                latest_temp_c,
-                                &serial_live_mhz_tx,
-                            );
-                            // stale-temp / no thermal proof: cap fans at the PWM-30 home cap.
-                            // NoPic (am3-aml) has no die-temp fallback, and disable_psu fires
-                            // after the startup grace â€” so blasting fans here is never justified.
-                            // ("stale-temp ... ALL must cap at
-                            // PWM 30"). swarm wf_e0647147 GAP #2 (emergency/stale arm).
-                            // THERMAL-2: use the degraded-tach-clamped ceiling (then the
-                            // PWM-30 stale-temp safety cap). Both only lower the value.
-                            let stale_pwm = serial_live_night_fan_pwm(
-                                effective_fan_max_pwm
-                                    .min(dcentrald_hal::fan::PWM_SAFETY_MAX),
-                                &thermal_night_mode,
-                                &home_night_fan_rx,
-                            );
-                            match set_fan_speed_checked_blocking(
-                                Arc::clone(fan),
-                                stale_pwm,
-                                "Amlogic stale-temperature fan command/readback",
-                            )
-                            .await
-                            {
-                                Ok(receipt) => latest_fan_pwm = receipt.observed_pwm(),
-                                Err(fan_error) => {
-                                    error!(%fan_error, "Amlogic stale-temperature fan command/readback failed; cutting hash power");
-                                    match checked_nopic_emergency_safe_off_blocking(
-                                        &mut nopic_psu_guard,
-                                        "Amlogic stale-temperature fan-failure safe-off",
-                                    )
-                                    .await
-                                    {
-                                        Ok(receipt) => early_safe_off_receipt = Some(receipt),
-                                        Err(safe_off_error) => error!(%safe_off_error, "Amlogic fan failure emergency safe-off did not complete"),
-                                    }
-                                    terminal_safety_error = Some(anyhow::anyhow!(
-                                        "Amlogic stale-temperature fan command/readback failed: {fan_error}"
-                                    ));
-                                    break;
-                                }
-                            }
-                            consecutive_missing_temp_ticks = consecutive_missing_temp_ticks.saturating_add(1);
-
-                            if thermal_started_at.elapsed() >= Duration::from_secs(AMLOGIC_TEMP_STARTUP_GRACE_S)
-                                && consecutive_missing_temp_ticks >= AMLOGIC_TEMP_MISS_LIMIT
-                            {
-                                error!(
-                                    required_slots = ?required_coverage.required_slots(),
-                                    missing_slots = ?required_coverage.missing_slots(),
-                                    missing_ticks = consecutive_missing_temp_ticks,
-                                    grace_s = AMLOGIC_TEMP_STARTUP_GRACE_S,
-                                    "Required Amlogic board-temperature coverage remained incomplete after startup grace â€” shutting down NoPic mining for safety"
-                                );
-                                match checked_nopic_emergency_safe_off_blocking(
-                                    &mut nopic_psu_guard,
-                                    "Amlogic missing-temperature emergency safe-off",
-                                )
-                                .await
-                                {
-                                    Ok(receipt) => early_safe_off_receipt = Some(receipt),
-                                    Err(safe_off_error) => error!(%safe_off_error, "Amlogic missing-temperature checked safe-off did not complete"),
-                                }
-                                let _ = crate::restart::schedule_daemon_restart(
-                                    "amlogic_missing_temps_restart",
-                                    Duration::from_secs(AMLOGIC_THERMAL_RESTART_DELAY_S),
-                                );
-                                terminal_safety_error = Some(anyhow::anyhow!(
-                                    "Required Amlogic board-temperature coverage remained incomplete after the startup grace"
-                                ));
-                                break;
-                            }
-                        } else {
-                            consecutive_missing_temp_ticks = 0;
-                            let max_temp = temperature_snapshot
-                                .hottest_celsius()
-                                .unwrap_or(0.0);
-                            latest_temp_c = max_temp;
-                            latest_temp_source = (max_temp > 0.0).then(|| {
-                                dcentrald_api::ChainTempSource::BOARD_SENSOR.to_string()
-                            });
-                            serial_adopt_live_night_frequency(
-                                &mut operating_freq,
-                                nameplate_freq,
-                                nameplate_watts,
-                                &thermal_night_mode,
-                                &home_night_fan_rx,
-                                resolved_chip_id,
-                                preflight_industrial_pll_policy,
-                                &*work_queue,
-                                latest_temp_c,
-                                &serial_live_mhz_tx,
-                            );
-                            if max_temp >= self.config.thermal.dangerous_temp_c as f32 {
-                                error!(temp = max_temp, "DANGEROUS TEMP — emergency PSU disable!");
-                                // P1-6: cut-hash-before-noise via pure SafetyAction, then adapters.
-                                // Fan cap first is inverted vs policy — policy cuts power then fans.
-                                // Order: revoke dispatch → PSU safe-off (cut) → home-capped fan.
-                                let thermal_action =
-                                    PowerCut::home_thermal_hard_stop_action(home_profile_pwm);
-                                let emergency_pwm = serial_live_night_fan_pwm(
-                                    effective_fan_max_pwm
-                                        .min(dcentrald_hal::fan::PWM_SAFETY_MAX),
-                                    &thermal_night_mode,
-                                    &home_night_fan_rx,
-                                );
-                                if dispatch_life.is_admitted() {
-                                    let _ = serial_revoke_and_stop_watchdog_feed(
-                                        &mut dispatch_life,
-                                        DispatchRevocationCause::ThermalCutoff,
-                                        home_profile_pwm,
-                                        exact_watchdog_feed_stop.as_ref(),
-                                        &mut legacy_watchdog_feed_owner,
-                                    );
-                                }
-                                // Execute SafetyAction: CutPower → CommandFans (P1-6).
-                                // Cut = NoPic PSU safe-off; Fan = home-capped emergency PWM.
-                                let mut cut_ok = false;
-                                let mut fan_err: Option<String> = None;
-                                let apply_report = apply_safety_action(
-                                    thermal_action,
-                                    |_cut| {
-                                        // Blocking safe-off is async; mark intent — real I/O below.
-                                        cut_ok = true;
-                                        Ok::<(), ()>(())
-                                    },
-                                    |_pwm| Ok(()),
-                                );
-                                let _ = apply_report;
-                                if cut_ok {
-                                    match checked_nopic_emergency_safe_off_blocking(
-                                        &mut nopic_psu_guard,
-                                        "Amlogic dangerous-temperature emergency safe-off",
-                                    )
-                                    .await
-                                    {
-                                        Ok(receipt) => early_safe_off_receipt = Some(receipt),
-                                        Err(safe_off_error) => error!(%safe_off_error, "Amlogic dangerous-temperature checked safe-off did not complete"),
-                                    }
-                                }
-                                match set_fan_speed_checked_blocking(
-                                    Arc::clone(fan),
-                                    emergency_pwm,
-                                    "Amlogic emergency fan command/readback",
-                                )
-                                .await
-                                {
-                                    Ok(receipt) => latest_fan_pwm = receipt.observed_pwm(),
-                                    Err(fan_error) => {
-                                        fan_err = Some(fan_error.to_string());
-                                        error!(%fan_error, "Amlogic emergency fan command/readback failed after power cut");
-                                        if early_safe_off_receipt.is_none() {
-                                            match checked_nopic_emergency_safe_off_blocking(
-                                                &mut nopic_psu_guard,
-                                                "Amlogic emergency-fan-failure safe-off",
-                                            )
-                                            .await
-                                            {
-                                                Ok(receipt) => {
-                                                    early_safe_off_receipt = Some(receipt)
-                                                }
-                                                Err(safe_off_error) => error!(%safe_off_error, "Amlogic emergency fan failure safe-off did not complete"),
-                                            }
-                                        }
-                                        terminal_safety_error = Some(anyhow::anyhow!(
-                                            "Amlogic emergency fan command/readback failed: {fan_error}"
-                                        ));
-                                        break;
-                                    }
-                                }
-                                let _ = fan_err;
-                                let _ = crate::restart::schedule_daemon_restart(
-                                    "amlogic_thermal_restart",
-                                    Duration::from_secs(AMLOGIC_THERMAL_RESTART_DELAY_S),
-                                );
-                                terminal_safety_error = Some(anyhow::anyhow!(
-                                    "Amlogic dangerous temperature {max_temp:.1} C triggered emergency shutdown"
-                                ));
-                                break; // exit mining loop â€” NoPicPsuGuard::Drop handles cleanup
-                            } else if max_temp >= self.config.thermal.hot_temp_c as f32 {
-                                warn!(temp = max_temp, "HOT â€” fans to profile max");
-                                // THERMAL-2: degraded-tach-clamped ceiling.
-                                // F-02: also clamp to PWM_SAFETY_MAX for symmetry with
-                                // the DANGEROUS/emergency arm above. effective_fan_max_pwm
-                                // is already â‰¤ the home cap on a correctly-configured unit
-                                // (home cap â‰¤ 30), so this is strictly-safer defense
-                                // against a misconfig where the profile ceiling exceeds the
-                                // hard fan cap â€” a HOT event must never blast past it.
-                                let hot_pwm = serial_live_night_fan_pwm(
-                                    effective_fan_max_pwm.min(dcentrald_hal::fan::PWM_SAFETY_MAX),
-                                    &thermal_night_mode,
-                                    &home_night_fan_rx,
-                                );
-                                match set_fan_speed_checked_blocking(
-                                    Arc::clone(fan),
-                                    hot_pwm,
-                                    "Amlogic hot-state fan command/readback",
-                                )
-                                .await
-                                {
-                                    Ok(receipt) => latest_fan_pwm = receipt.observed_pwm(),
-                                    Err(fan_error) => {
-                                        error!(%fan_error, "Amlogic hot-state fan command/readback failed; cutting hash power");
-                                        match checked_nopic_emergency_safe_off_blocking(
-                                            &mut nopic_psu_guard,
-                                            "Amlogic hot-state fan-failure safe-off",
-                                        )
-                                        .await
-                                        {
-                                            Ok(receipt) => early_safe_off_receipt = Some(receipt),
-                                            Err(safe_off_error) => error!(%safe_off_error, "Amlogic hot-state fan failure safe-off did not complete"),
-                                        }
-                                        terminal_safety_error = Some(anyhow::anyhow!(
-                                            "Amlogic hot-state fan command/readback failed: {fan_error}"
-                                        ));
-                                        break;
-                                    }
-                                }
-                            } else {
-                                // Proportional fan control: scale between min and the
-                                // THERMAL-2 degraded-tach-clamped max PWM.
-                                let target = self.config.thermal.target_temp_c as f32;
-                                // Guard the denominator: a target_temp_c of 30 makes it 0,
-                                // and 0/0 (max_temp==30) yields NaN â†’ `NaN as u8 == 0`, which
-                                // would command fan PWM 0 in the cool branch instead of
-                                // min_pwm. `.max(1.0)` keeps the ratio finite and fail-safe.
-                                let ratio =
-                                    ((max_temp - 30.0) / (target - 30.0).max(1.0)).clamp(0.0, 1.0);
-                                let min_pwm = effective_fan_min_pwm as f32;
-                                let max_pwm = effective_fan_max_pwm as f32;
-                                let pwm = serial_live_night_fan_pwm(
-                                    (min_pwm + ratio * (max_pwm - min_pwm)) as u8,
-                                    &thermal_night_mode,
-                                    &home_night_fan_rx,
-                                );
-                                match set_fan_speed_checked_blocking(
-                                    Arc::clone(fan),
-                                    pwm,
-                                    "Amlogic proportional fan command/readback",
-                                )
-                                .await
-                                {
-                                    Ok(receipt) => latest_fan_pwm = receipt.observed_pwm(),
-                                    Err(fan_error) => {
-                                        error!(%fan_error, "Amlogic thermal fan command/readback failed; cutting hash power");
-                                        match checked_nopic_emergency_safe_off_blocking(
-                                            &mut nopic_psu_guard,
-                                            "Amlogic thermal-fan-failure safe-off",
-                                        )
-                                        .await
-                                        {
-                                            Ok(receipt) => early_safe_off_receipt = Some(receipt),
-                                            Err(safe_off_error) => error!(%safe_off_error, "Amlogic thermal fan failure safe-off did not complete"),
-                                        }
-                                        terminal_safety_error = Some(anyhow::anyhow!(
-                                            "Amlogic thermal fan command/readback failed: {fan_error}"
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    nopic_watchdog_liveness.mark_progress();
+                    cooling_continuation = Some(CoolingContinuation::NoPicSample { ticket, temperatures: temperature_snapshot, acquired_at });
                 }
 
-                _ = am2_thermal_timer.tick(), if am2_fan.is_some() => {
+                _ = am2_thermal_timer.tick(), if am2_fan.is_some() && cooling_continuation.is_none() => {
                     let Some(supervisor) = am2_thermal_supervisor.take() else {
                         terminal_safety_error = Some(anyhow::anyhow!(
                             "AM2 BM1362 fan owner exists without retained thermal supervision"
                         ));
                         break;
                     };
-                    let Some(fan) = am2_fan.clone() else {
+                    let Some(_fan) = am2_fan.clone() else {
                         terminal_safety_error = Some(anyhow::anyhow!(
                             "AM2 BM1362 safety tick lost retained fan custody"
                         ));
@@ -25247,101 +27461,18 @@ impl SerialMiner {
                         latest_temp_c,
                         &serial_live_mhz_tx,
                     );
-                    let fan_receipt = match set_fan_speed_checked_blocking(
-                        Arc::clone(&fan),
-                        serial_live_night_fan_pwm(
-                            latest_fan_pwm,
-                            &thermal_night_mode,
-                            &home_night_fan_rx,
-                        ),
-                        "AM2 BM1362 runtime fan command/readback",
-                    )
-                    .await
-                    {
-                        Ok(receipt) => receipt,
-                        Err(error) => {
-                            terminal_safety_error = Some(anyhow::anyhow!(
-                                "AM2 BM1362 checked fan command failed: {error}"
-                            ));
-                            break;
-                        }
+                    let Some(io) = serial_fan_io.as_ref() else {
+                        terminal_safety_error = Some(anyhow::anyhow!("AM2 cooling lost native fan-I/O ownership")); break;
                     };
-                    latest_fan_pwm = fan_receipt.observed_pwm();
-                    let fan_snapshot = match sample_fan_tach(fan).await {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => {
-                            terminal_safety_error = Some(error.context(
-                                "AM2 BM1362 all-channel tach sampling failed"
-                            ));
-                            break;
-                        }
+                    let pwm = serial_live_night_fan_pwm(latest_fan_pwm, &thermal_night_mode, &home_night_fan_rx);
+                    let ticket = match io.submit(FanIoOperation::CommandAndSample(pwm), FAN_IO_DEADLINE) {
+                        Ok(ticket) => ticket,
+                        Err(error) => { terminal_safety_error = Some(error); break; }
                     };
-                    latest_per_fan = fan_snapshot.readings;
-                    latest_fan_rpm = latest_per_fan
-                        .iter()
-                        .map(|(_, rpm)| *rpm)
-                        .min()
-                        .unwrap_or(0);
-                    let rpms = latest_per_fan
-                        .iter()
-                        .map(|(_, rpm)| *rpm)
-                        .collect::<Vec<_>>();
-                    let fan_state = am2_fan_safety.observe_required_airflow(
-                        fan_snapshot.available,
-                        latest_fan_pwm,
-                        fan_snapshot.expected_channels,
-                        &rpms,
-                    );
-                    if nopic_fan_loop_disposition(&fan_state)
-                        == NoPicFanLoopDisposition::SafeOffAndStop
-                    {
-                        terminal_safety_error = Some(anyhow::anyhow!(
-                            "AM2 BM1362 required-airflow evidence was revoked: {fan_state:?}"
-                        ));
-                        break;
-                    }
-                    if matches!(fan_state, FanTachSafetyState::Debouncing { .. }) {
-                        warn!(
-                            ?fan_state,
-                            readings = ?latest_per_fan,
-                            "AM2 BM1362 fan evidence is debouncing; withholding watchdog liveness"
-                        );
-                        continue;
-                    }
-                    let actor_progress = serial_actor_progress.load(Ordering::Acquire);
-                    if actor_progress == last_serial_actor_progress {
-                        warn!(
-                            actor_progress,
-                            "AM2 BM1362 serial actor made no bounded I/O progress; withholding watchdog liveness"
-                        );
-                        continue;
-                    }
-                    let heartbeat_progress =
-                        am2_pic_heartbeat_progress.load(Ordering::Acquire);
-                    if heartbeat_progress == last_am2_pic_heartbeat_progress {
-                        warn!(
-                            heartbeat_progress,
-                            "AM2 BM1362 dsPIC heartbeat made no fresh progress; withholding combined watchdog liveness"
-                        );
-                        continue;
-                    }
-                    if am2_apw_heartbeat_required {
-                        let apw_progress = am2_apw_heartbeat_progress.load(Ordering::Acquire);
-                        if apw_progress == last_am2_apw_heartbeat_progress {
-                            warn!(
-                                apw_progress,
-                                "AM2 BM1362 APW heartbeat made no fresh progress; withholding combined watchdog liveness"
-                            );
-                            continue;
-                        }
-                        last_am2_apw_heartbeat_progress = apw_progress;
-                    }
-                    last_serial_actor_progress = actor_progress;
-                    last_am2_pic_heartbeat_progress = heartbeat_progress;
-                    am2_watchdog_liveness.mark_progress();
+                    cooling_continuation = Some(CoolingContinuation::Am2Combined { ticket, observation: thermal_observation });
                 }
 
-                Some(job) = job_rx.recv() => {
+                Some(job) = job_rx.recv(), if cooling_continuation.is_none() => {
                     if s19k_track1_no_work {
                         no_work_jobs_discarded = no_work_jobs_discarded.saturating_add(1);
                         if no_work_jobs_discarded == 1 || no_work_jobs_discarded % 100 == 0 {
@@ -25356,6 +27487,7 @@ impl SerialMiner {
                     }
                     let sync_job_id = job.job_id.clone();
                     if job.clean_jobs {
+                        pending_native_share = None;
                         if let Some(evidence) = s19k_endurance_evidence.as_mut() {
                             if let Err(error) = evidence.record_event("pool-clean-jobs") {
                                 terminal_safety_error = Some(error);
@@ -25468,6 +27600,25 @@ impl SerialMiner {
                         }
                     }
                     work_builder.set_version_mask(job.version_mask);
+                    if !job.is_flush_only() {
+                        if let Some(reg_value) = serial_enqueue_version_mask_transition(
+                            &work_queue,
+                            &mut applied_serial_version_mask_reg,
+                            resolved_chip_id,
+                            braiins_bm1366_passthrough_handoff,
+                            is_bm1398,
+                            job.version_mask,
+                        ) {
+                            info!(
+                                job_id = %job.job_id,
+                                version_mask = format_args!("0x{:08X}", job.version_mask),
+                                reg_0xa4 = format_args!("0x{:08X}", reg_value),
+                                "Serial runtime queued ordered 0xA4 negotiated version-mask transition before work"
+                            );
+                        }
+                    } else {
+                        applied_serial_version_mask_reg = None;
+                    }
                     let _ = mining_sync_tx.send(
                         dcentrald_api::websocket::build_mining_sync_message(
                             &dcentrald_api::websocket::WsMiningSyncMessage {
@@ -25489,10 +27640,12 @@ impl SerialMiner {
                                 intensity: Some(if job.clean_jobs { 1.0 } else { 0.45 }),
                                 error_code: None,
                                 error_msg: None,
+                                block_hash: None,
                             },
                         ),
                     );
                     if job.is_flush_only() {
+                        pending_native_share = None;
                         info!(
                             job_id = %job.job_id,
                             "Pool switch flush complete; serial dispatch paused until the next pool notify"
@@ -25503,7 +27656,22 @@ impl SerialMiner {
                     current_job = Some(job);
                 }
 
-                _ = dispatch_timer.tick() => {
+                permit = share_tx.reserve(), if pending_native_share.is_some() && cooling_continuation.is_none() => {
+                    match permit {
+                        Ok(permit) => {
+                            let (share, nonce) = pending_native_share.take().expect("pending native share");
+                            permit.send(share);
+                            shares_submitted += 1;
+                            info!(nonce = format_args!("0x{:08X}", nonce), "SHARE #{}", shares_submitted);
+                        }
+                        Err(error) => {
+                            terminal_safety_error = Some(anyhow::anyhow!("native serial share channel closed: {error}"));
+                            break;
+                        }
+                    }
+                }
+
+                _ = dispatch_timer.tick(), if cooling_continuation.is_none() && pending_native_share.is_none() => {
                     // Fail-closed: never push UART work without live admission.
                     if !dispatch_life.is_admitted() {
                         continue;
@@ -25554,7 +27722,7 @@ impl SerialMiner {
                         let dispatch_generation = ticket.generation;
 
                         // BM1362/BM1366 Full Header serial work format (ESP-Miner struct):
-                        //   [0]     = job_id (full byte, 0-127)
+                        //   [0]     = job_id (full byte on BM1366 XP)
                         //   [1]     = num_midstates (0x01)
                         //   [2..5]  = starting_nonce (0x00000000)
                         //   [6..9]  = nbits (LE)
@@ -25563,7 +27731,8 @@ impl SerialMiner {
                         //   [46..77] = prev_block_hash (32 bytes, word-reversed)
                         //   [78..81] = version (LE)
                         // Total payload: 82 bytes
-                        // Length byte: 0x56 = 86 = cmd(1) + len(1) + payload(82) + CRC16(2)
+                        // Body is 86 bytes including CRC16. The native board
+                        // profile selects the distinct envelope field.
                         let work_frame = if is_bm1398 {
                             // BM1398 midstate work format (4 midstates)
                             // Payload: job_id(1) + num_ms(1) + nonce(4) + nbits(4) + ntime(4) + merkle4(4) + 4*midstate(128) = 146
@@ -25612,12 +27781,21 @@ impl SerialMiner {
                             )
                             .to_vec()
                         } else {
-                            serial_full_header_work(asic_job_id, work.version, work.nbits, work.ntime, &work.merkle_root, &work.prev_block_hash)
+                            serial_native_full_header_work(
+                                modern_profile,
+                                asic_job_id,
+                                work.version,
+                                work.nbits,
+                                work.ntime,
+                                &work.merkle_root,
+                                &work.prev_block_hash,
+                            )
                         };
 
                         let work_entry = WorkEntry {
                             generation: dispatch_generation,
                             work_generation: work.work_generation,
+                            pool_target_difficulty: work.pool_target_difficulty,
                             job_id: work.job_id.clone(),
                             extranonce2: work.extranonce2.clone(),
                             ntime: work.ntime,
@@ -25787,7 +27965,7 @@ impl SerialMiner {
                     }
                 }
 
-                _ = mining_sync_timer.tick() => {
+                _ = mining_sync_timer.tick(), if cooling_continuation.is_none() => {
                     watchdog_liveness.fetch_add(1, Ordering::Relaxed);
                     if pending_dispatches > 0 {
                         let _ = mining_sync_tx.send(
@@ -25807,6 +27985,7 @@ impl SerialMiner {
                                     intensity: Some((pending_dispatches.min(24) as f32) / 24.0),
                                     error_code: None,
                                     error_msg: None,
+                                    block_hash: None,
                                 },
                             ),
                         );
@@ -25831,6 +28010,7 @@ impl SerialMiner {
                                     intensity: Some((pending_nonces.min(64) as f32) / 64.0),
                                     error_code: None,
                                     error_msg: None,
+                                    block_hash: None,
                                 },
                             ),
                         );
@@ -25838,9 +28018,9 @@ impl SerialMiner {
                     }
                 }
 
-                Some(event) = serial_event_rx.recv() => {
-                    let hit = match event {
-                        SerialActorEvent::Rx(hit) => hit,
+                Some(event) = serial_event_rx.recv(), if pending_native_share.is_none() => {
+                    let (received_at, hit) = match event {
+                        SerialActorEvent::Rx(received_at, hit) => (received_at, hit),
                         SerialActorEvent::RxSnapshot(snapshots) => {
                             for snapshot in snapshots {
                                 if let Some(endpoint) = s19k_serial_endpoints
@@ -25885,7 +28065,7 @@ impl SerialMiner {
                             // exactly the cutoff case the revocation arm polices.
                             let stale_commit_epoch =
                                 commit.pending.ownership_epoch != s19k_dispatch_epoch;
-                            if stale_commit_epoch && !*pool_hashing_allowed_rx.borrow() {
+                            if stale_commit_epoch && pool_hashing_allowed_rx.borrow().is_none() {
                                 terminal_safety_error = Some(anyhow::anyhow!(
                                     "S19k physical TX committed in stale ownership epoch {} (current {}) while pool hashing authority is absent; refusing to revive stale job state; receipt={:?}",
                                     commit.pending.ownership_epoch,
@@ -26074,7 +28254,10 @@ impl SerialMiner {
                     // BM1362 serial response (9 body bytes after 0xAA 0x55 preamble strip):
                     //   [0..3] = nonce (4 raw bytes from ASIC)
                     //   [4]    = midstate_num (always 0 for BM1362)
-                    //   [5]    = RESULT: job_id = (byte & 0xF0) >> 1, small_core = byte & 0x0F
+                    //   [5]    = RESULT: job_id = (byte & 0xF0) >> 1;
+                    //            small_core = byte & 0x07 (3-bit lane, stock
+                    //            core_small_core_num: 8 — E15 §5.2) + bit 3
+                    //            separate (unresolved; see uart_transport)
                     //   [6..7] = version bits (VH VL, big-endian, shifted << 13)
                     //   [8]    = FLAGS (bit7=1 = job response, bits 4:0 = CRC5)
                     //
@@ -26093,7 +28276,8 @@ impl SerialMiner {
                     let mut nonce = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
                     let id_byte = resp[5];
                     // BM1362 serial response ID byte: job_id encoded as (job_id << 1),
-                    // small_core in lower 4 bits (BM1362 has 16 small cores like BM1370).
+                    // small_core in bits 2:0 (3-bit lane — stock 8 small per
+                    // core, E15 §5.2; bit 3 separate/unresolved).
                     //
                     // BM1362 uses +24 job_id increment (BM1368/BM1370 family), so the
                     // extraction must match ESP-Miner BM1368/BM1370:
@@ -26103,7 +28287,11 @@ impl SerialMiner {
                     //   response byte 0x36 = 0x30 | small_core=6
                     //   (0x36 & 0xF0) >> 1 = 0x30 >> 1 = 0x18 = 24  CORRECT
                     //
-                    // BM1368/BM1370/BM1362: job_id = (id_byte & 0xF0) >> 1, small_core = id_byte & 0x0F
+                    // BM1368/BM1370: job_id = (id_byte & 0xF0) >> 1, small_core = id_byte & 0x0F
+                    //   (16 small/core — stock core_small_core_num: 16)
+                    // BM1362: same job_id law; small_core = id_byte & 0x07
+                    //   (8 small/core — stock core_small_core_num: 8, E15 §5.2)
+                    // BM1366 XP: job_id = id_byte & 0xF8, small_core = id_byte & 0x07.
                     let (resp_job_id, midstate_idx, version_bits_raw, flags) = if is_bm1398 {
                         // BM1398: 7-byte body [nonce(4), midstate(1), job_id(1), crc5(1)]
                         // No resp[7] or resp[8] â€” only 7 bytes after preamble strip
@@ -26226,7 +28414,7 @@ impl SerialMiner {
                         }
                     } else {
                         (
-                            serial_small_core_job_id(id_byte),
+                            serial_full_header_job_id(id_byte, is_bm1366_xp),
                             resp[4],
                             u16::from_be_bytes([resp[6], resp[7]]),
                             resp[8],
@@ -26258,8 +28446,41 @@ impl SerialMiner {
                         }
                     }
 
+                    // A late CRC-valid ticket can still name a job slot cleared
+                    // by a clean notify. It does not represent current work.
+                    if !serial_ticket_counts_for_runtime(native_s21, &work_history, resp_job_id) {
+                        debug!(resp_job_id, "Native S21 ticket has no retained work; omitting it from runtime hashrate");
+                        continue;
+                    }
+
                     total_nonces += 1;
                     hr_nonces += 1;
+                    if let Some(path) = hit.path {
+                        if let Some(&(slot, _)) = native_chain_routes
+                            .iter()
+                            .find(|&&(_, route_path)| route_path == path)
+                        {
+                            if let Some(slot_count) =
+                                native_route_nonces.get_mut(usize::from(slot))
+                            {
+                                *slot_count = slot_count.saturating_add(1);
+                            }
+                        }
+                        if !braiins_bm1366_passthrough_handoff && !native_chain_routes.is_empty() {
+                            if let Some(endpoint) = s19k_serial_endpoints
+                                .iter_mut()
+                                .find(|endpoint| endpoint.logical_path == path)
+                            {
+                                endpoint.valid_job_nonce_observations = endpoint
+                                    .valid_job_nonce_observations
+                                    .saturating_add(1);
+                                endpoint.last_valid_job_nonce_at = Some(start_time.elapsed());
+                            }
+                        }
+                    }
+                    if dispatch_life.is_admitted() {
+                        recent_hashrate.record(received_at);
+                    }
                     pending_nonces = pending_nonces.saturating_add(1);
                     if is_bm1366 {
                         if let Some(index) = match s19k_rx_path {
@@ -26314,9 +28535,9 @@ impl SerialMiner {
                         attribution_candidates.map(|(job_id, _)| job_id),
                         retry_slots
                     );
-                    // Resolve a target-valid attribution before clean-funnel
-                    // policy. A merely occupied raw slot must not make the
-                    // gate reject a valid F8/Shift3 candidate found later.
+                    // Resolve a pool-submittable attribution before clean-funnel
+                    // policy. An occupied raw slot or a header the pool cannot
+                    // reproduce must not hide another retained candidate.
                     let resolved_share = {
                         let mut seen_a = None;
                         let mut seen_b = None;
@@ -26333,29 +28554,15 @@ impl SerialMiner {
                             if work_history.is_empty_slot(jid) {
                                 continue;
                             }
-                            hit = work_history.iter_newest_first(jid).find_map(|candidate| {
-                                let rolled_version = serial_rolled_version(
-                                    candidate,
-                                    version_bits_raw,
-                                    is_bm1398,
-                                    midstate_idx,
-                                    is_bm1366,
-                                )?;
-                                let header = serial_build_header(candidate, rolled_version, nonce);
-                                if dcentrald_stratum::share_pipeline::validate_full_header(
-                                    &header,
-                                    &candidate.share_target,
-                                ) {
-                                    Some((
-                                        candidate.clone(),
-                                        rolled_version,
-                                        header,
-                                        jid,
-                                        attribution,
-                                    ))
-                                } else {
-                                    None
-                                }
+                            hit = serial_find_pool_share(
+                                work_history.iter_newest_first(jid),
+                                nonce,
+                                version_bits_raw,
+                                is_bm1398,
+                                midstate_idx,
+                                is_bm1366,
+                            ).map(|(candidate, version, header)| {
+                                (candidate.clone(), version, header, jid, attribution)
                             });
                             if hit.is_some() {
                                 break;
@@ -26726,15 +28933,6 @@ impl SerialMiner {
                             );
                             continue;
                         }
-                        if !serial_pool_version_admitted(&entry, rolled_version, is_bm1398, is_bm1366) {
-                            debug!(
-                                base_version = format_args!("0x{:08X}", entry.version),
-                                rolled_version = format_args!("0x{:08X}", rolled_version),
-                                version_mask = format_args!("0x{:08X}", entry.version_mask),
-                                "CPU-valid serial header cannot be expressed under this pool job's version mask"
-                            );
-                            continue;
-                        }
                         let distinct_midstates = if is_bm1398 {
                             entry.version_mask != 0
                         } else {
@@ -26743,10 +28941,14 @@ impl SerialMiner {
                         let dedup_midstate_idx = if distinct_midstates { midstate_idx } else { 0 };
                         // P1-1 pure SerialMiningEngineBookkeeping: generation-keyed
                         // admit + retain-prune over soft-cap.
-                        if !bookkeeping.admit_share(
-                            entry.generation,
+                        if !serial_admit_validated_share(
+                            &mut bookkeeping,
+                            &entry,
                             nonce,
                             dedup_midstate_idx,
+                            rolled_version,
+                            resolved_chip_id,
+                            is_bm1366_xp,
                         ) {
                             // Attempt-8d duplicate-path credit: this extraction
                             // was fully CRC/job/version/header-validated on its
@@ -26827,18 +29029,9 @@ impl SerialMiner {
                             continue;
                         }
 
-                        let achieved_difficulty = serial_achieved_difficulty_from_header(&header);
-                        let share = dcentrald_stratum::types::ValidShare {
-                            work_generation: entry.work_generation,
-                            worker_name: self.config.pool.worker.clone(),
-                            job_id: entry.job_id.clone(),
-                            extranonce2: entry.extranonce2.clone(),
-                            ntime: format!("{:08x}", entry.ntime),
-                            nonce: format!("{:08x}", nonce),
-                            version_bits: dcentrald_stratum::work::bip310_version_bits(rolled_version, entry.version_mask),
-                            version: rolled_version,
-                            achieved_difficulty,
-                        };
+                        let share = serial_validated_submission(
+                            &entry, &self.config.pool.worker, nonce, rolled_version, &header,
+                        );
                         let mut s19k_submitted_origin_path: Option<String> = None;
                         if is_bm1366 {
                             let key = S19kSubmittedShareKey::from_share(&share);
@@ -26854,9 +29047,22 @@ impl SerialMiner {
                                 origin,
                             );
                         }
-                        // BUG FIX (2026-04-11): try_send â†’ send().await to prevent
-                        // silently dropping valid shares under backpressure.
-                        match share_tx.send(share).await {
+                        // Native S21-family cooling and terminal dispatch share this
+                        // select loop. Retain one validated share while a separate
+                        // capacity arm waits, and pause further work and RX intake.
+                        let result = if native_s21 {
+                            match try_queue_native_serial_share(&share_tx, share) {
+                                Ok(None) => Ok(()),
+                                Ok(Some(deferred)) => {
+                                    pending_native_share = Some((deferred, nonce));
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            share_tx.send(share).await
+                        };
+                        match result {
                             Ok(()) => {
                                 shares_submitted += 1;
                                 if let Some(path) = s19k_submitted_origin_path.as_deref() {
@@ -26880,6 +29086,9 @@ impl SerialMiner {
                                     );
                                 }
                                 error!(error = %e, "Share channel closed");
+                                if native_s21 {
+                                    terminal_safety_error = Some(anyhow::anyhow!("native serial share channel closed: {e}"));
+                                }
                                 break;
                             }
                         }
@@ -27205,7 +29414,7 @@ impl SerialMiner {
                         );
                         rx_death_logged = true;
                     }
-                    if is_bm1366
+                    if braiins_bm1366_passthrough_handoff
                         && !s19k_track1_no_work
                         && !soak_stop_logged
                         && s19k_track1_production_endurance_requires_stop(
@@ -27242,6 +29451,44 @@ impl SerialMiner {
                         let ths = hr_nonces as f64 * hw_difficulty as f64 * 4_294_967_296.0 / elapsed / 1e12;
                         info!(gpio437, nonce_silent_s, wrap_idx, wrap_rx, s1_silent_s, s2_silent_s, "{:.2} TH/s â€” {} nonces, {} shares, {}s uptime",
                             ths, total_nonces, shares_submitted, start_time.elapsed().as_secs());
+                        // FIX-M01 telemetry: evaluate the adaptive policy on
+                        // this interval's candidate events and surface the
+                        // decision in the existing periodic log stream.
+                        if let Some(policy) = adaptive_ticket_telemetry.as_mut() {
+                            let interval_start = last_hr_time
+                                .saturating_duration_since(adaptive_ticket_clock)
+                                .as_secs_f64();
+                            let interval_events = hr_nonces;
+                            policy.record_events(interval_start, interval_events);
+                            let now_secs = adaptive_ticket_clock.elapsed().as_secs_f64();
+                            match policy.evaluate(now_secs, None) {
+                                dcentrald_common::adaptive_ticket::TicketAdjustment::Adjust {
+                                    from_difficulty,
+                                    to_difficulty,
+                                    measured_shares_per_sec,
+                                } => {
+                                    info!(
+                                        from_difficulty,
+                                        to_difficulty,
+                                        measured_shares_per_sec,
+                                        "Adaptive ticket policy would adjust (M-01) — wire write SUPPRESSED on this engine (live415/416 ticket-write deaths)"
+                                    );
+                                }
+                                dcentrald_common::adaptive_ticket::TicketAdjustment::Hold {
+                                    difficulty,
+                                    measured_shares_per_sec,
+                                    ..
+                                } => {
+                                    debug!(
+                                        difficulty,
+                                        measured_shares_per_sec =
+                                            format_args!("{measured_shares_per_sec:?}"),
+                                        "Adaptive ticket policy holding (M-01 telemetry)"
+                                    );
+                                }
+                            }
+                        }
+
                         hr_nonces = 0;
                         last_hr_time = Instant::now();
                     } else {
@@ -27255,6 +29502,32 @@ impl SerialMiner {
                             s2_silent_s,
                             "Mining loop alive â€” {} work, {} nonces, {}s",
                             total_work, total_nonces, start_time.elapsed().as_secs());
+                    }
+                    // §9.6 stop-window counters (wave-11): the chain-tag
+                    // ledger of a native-exact multi-UART set rides the
+                    // periodic summary (decoded nonce nibble vs dispatching
+                    // route slot; never a share gate).
+                    if let Some(ledger_handle) = chain_tag_ledger.as_ref() {
+                        let ledger = ledger_handle
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if ledger.checks() > 0 || ledger.retag_total() > 0 {
+                            let native = ledger.retag(
+                                dcentrald_common::chain_nonce_space::ChainTagProducerPath::NativeMultiUart,
+                            );
+                            info!(
+                                checks = ledger.checks(),
+                                matched = ledger.matched(),
+                                mismatched = ledger.mismatched(),
+                                out_of_range = ledger.out_of_range(),
+                                retag_tagged = native.tagged(),
+                                retag_by_slot = ?native.tagged_by_slot(),
+                                retag_slot0_degenerate = native.slot0_degenerate(),
+                                not_taggable = native.not_taggable(),
+                                refused = native.refused(),
+                                "§9.6 chain-tag ledger (Amlogic multi-UART nibble vs route cross-check; wave-12 retag decision counters included; never a share gate)"
+                            );
+                        }
                     }
                     if is_bm1366 {
                         for path in &s19k_active_tx_paths {
@@ -27320,6 +29593,16 @@ impl SerialMiner {
                     // clobbering failover, donation, SV2, latency, and reject
                     // evidence between status events.
                     let current_ths = if elapsed > 0.0 { total_nonces as f64 * hw_difficulty as f64 * 4_294_967_296.0 / start_time.elapsed().as_secs_f64() / 1e12 } else { 0.0 };
+                    let allowed_since = if !dispatch_life.is_admitted() {
+                        None
+                    } else if hash_on_disconnect_enabled {
+                        Some(start_time)
+                    } else {
+                        *pool_hashing_allowed_rx.borrow()
+                    };
+                    let recent_ghs = recent_hashrate.sample_ghs(
+                        Instant::now(), start_time, allowed_since, hw_difficulty,
+                    );
                     let per_fan = latest_per_fan
                         .iter()
                         .copied()
@@ -27332,7 +29615,7 @@ impl SerialMiner {
                             pwm_percent: latest_fan_pwm.min(100),
                         })
                         .collect::<Vec<_>>();
-                    let serial_endpoint_states = if braiins_bm1366_passthrough_handoff {
+                    let serial_endpoint_states = if !s19k_serial_endpoints.is_empty() {
                         let now = start_time.elapsed();
                         let mut endpoints = s19k_serial_endpoints
                             .iter()
@@ -27346,10 +29629,56 @@ impl SerialMiner {
                     let chains_scope = braiins_bm1366_passthrough_handoff.then(|| {
                         dcentrald_api::CHAINS_SCOPE_AGGREGATE_SERIAL_RUNTIME.to_string()
                     });
-                    state_tx.send_modify(|s| {
-                        s.hashrate_ghs = current_ths * 1000.0; // TH/s â†’ GH/s
-                        s.hashrate_5s_ghs = current_ths * 1000.0;
-                        s.chains = vec![dcentrald_api::ChainState {
+                    let total_ghs = current_ths * 1000.0;
+                    let published_chains = if !native_chain_routes.is_empty() {
+                        let route_nonce_sum: u64 = native_chain_routes
+                            .iter()
+                            .map(|&(slot, _)| {
+                                native_route_nonces
+                                    .get(usize::from(slot))
+                                    .copied()
+                                    .unwrap_or(0)
+                            })
+                            .sum();
+                        native_chain_routes
+                            .iter()
+                            .map(|&(slot, _)| {
+                                let slot_nonces = native_route_nonces
+                                    .get(usize::from(slot))
+                                    .copied()
+                                    .unwrap_or(0);
+                                let chain_ghs = if route_nonce_sum > 0 {
+                                    total_ghs * (slot_nonces as f64 / route_nonce_sum as f64)
+                                } else {
+                                    0.0
+                                };
+                                let chain_temp_c = latest_slot_temps
+                                    .get(usize::from(slot))
+                                    .copied()
+                                    .flatten()
+                                    .unwrap_or(latest_temp_c);
+                                dcentrald_api::ChainState {
+                                    id: slot,
+                                    chips: published_chain_chip_count,
+                                    frequency_mhz: operating_freq,
+                                    voltage_mv: published_voltage_mv,
+                                    temp_c: chain_temp_c,
+                                    temp_source: latest_temp_source.clone(),
+                                    hashrate_ghs: chain_ghs,
+                                    errors: 0,
+                                    status: if recent_ghs > 0.0
+                                        && (route_nonce_sum == 0 || slot_nonces > 0)
+                                    {
+                                        "mining"
+                                    } else {
+                                        "active"
+                                    }
+                                    .to_string(),
+                                }
+                            })
+                            .collect()
+                    } else {
+                        vec![dcentrald_api::ChainState {
                             id: 0,
                             chips: published_chain_chip_count,
                             frequency_mhz: operating_freq,
@@ -27359,17 +29688,18 @@ impl SerialMiner {
                             // Amlogic NoPic reports board sensors, while exact AM2
                             // may honestly report the XADC SoC-die fallback.
                             temp_source: latest_temp_source.clone(),
-                            hashrate_ghs: current_ths * 1000.0,
+                            hashrate_ghs: total_ghs,
                             errors: 0,
-                            // FWT-4: derive the per-chain status from the REAL
-                            // measured hashrate instead of a hardcoded "mining".
-                            // A chain whose rolling hashrate has collapsed to 0
-                            // (stalled/dead) must read "active" (enumerated, not
-                            // producing), never a falsely-alive "mining". Mirrors
-                            // the hybrid path (unique_nonces>0 ? mining : active).
-                            status: if current_ths > 0.0 { "mining" } else { "active" }
+                            // Historical tickets remain in the average as the
+                            // status follows recent nonce activity.
+                            status: if recent_ghs > 0.0 { "mining" } else { "active" }
                                 .to_string(),
-                        }];
+                        }]
+                    };
+                    state_tx.send_modify(|s| {
+                        s.hashrate_ghs = total_ghs; // TH/s -> GH/s
+                        s.hashrate_5s_ghs = recent_ghs;
+                        s.chains = published_chains;
                         s.serial_endpoints = serial_endpoint_states;
                         s.chains_scope = chains_scope;
                         s.fans = dcentrald_api::FanState {
@@ -27378,12 +29708,29 @@ impl SerialMiner {
                             per_fan,
                         };
                         s.uptime_s = start_time.elapsed().as_secs();
-                        s.firmware_version = "0.4.0".to_string();
+                        s.firmware_version = firmware_version.clone();
                         s.mode = dcentrald_api::OperatingMode::Standard;
+                        // Chain-observability lane (wave 12): mirror the §9.6
+                        // ledger snapshot (producer decision counters + RX
+                        // cross-check verdicts) into the watched MinerState so
+                        // /api/chains/info, /metrics and the dashboard read the
+                        // same cumulative view this loop summarizes. `None`
+                        // stays honest on unbound transports (Track-1, legacy).
+                        if let Some(ledger_handle) = chain_tag_ledger.as_ref() {
+                            let ledger = ledger_handle
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            s.chain_tag_ledger =
+                                Some(dcentrald_api::ChainTagLedgerSnapshot::from(&*ledger));
+                            s.chain_tag_ledger_source =
+                                Some("serial_mining.amlogic_multi_uart".to_string());
+                        }
                     });
                 }
             }
         }
+
+        s21_board_temperature.clear();
 
         if s19k_track1_bounded_work_proof && !s19k_bounded_work_proof_complete {
             warn!(
@@ -27438,6 +29785,11 @@ impl SerialMiner {
         // A service-backed heartbeat call is caller-bounded; the later join
         // observes completion or forces the existing hard-stop fallback.
         runtime_threads.request_stop();
+        if native_s21 {
+            // The actor may be blocked publishing a nonce while the queue is
+            // paused at a deferred share. Receiver close wakes it before join.
+            serial_event_rx.close();
+        }
         let legacy_revoked_api_commit_fence = exact_revoked_api
             .is_none()
             .then(|| hardware_mutation_gate.revoke_commit_fence());
@@ -27490,6 +29842,22 @@ impl SerialMiner {
                     %error,
                     "NoPic operator-stop first-stage GPIO cutoff failed; bounded closeout and terminal checked safe-off continue with the watchdog armed"
                 );
+            }
+            if let (Some(io), Ok(timed)) = (runtime_threads.fan_io_client(), first_stage_result.as_ref()) {
+                let quiet_pwm = serial_live_night_fan_pwm(
+                    effective_fan_max_pwm.min(dcentrald_hal::fan::PWM_SAFETY_MAX),
+                    &thermal_night_mode,
+                    &home_night_fan_rx,
+                );
+                let cut_deadline = timed.completed_at + FAN_IO_DEADLINE;
+                let deadline = exact_teardown_view.as_ref().map_or(cut_deadline, |budget| {
+                    cut_deadline.min(budget.deadline(TeardownStage::CleanupComplete))
+                });
+                match io.try_quiet_after_checked_cut(&timed.value, quiet_pwm, deadline) {
+                    Ok(Some(ticket)) => debug!(sequence = ticket.sequence, quiet_pwm, "post-cut quiet request admitted"),
+                    Ok(None) => debug!("optional quiet request skipped because fan-I/O is busy, expired, or stopped"),
+                    Err(error) => warn!(%error, "optional quiet request was not admitted after checked cutoff"),
+                }
             }
             exact_cutoff_timing_result = Some(first_stage_result.and_then(|timed| {
                 ExactSerialTeardownProgress::after_nopic_checked_cut(
@@ -27995,28 +30363,7 @@ impl SerialMiner {
                 .await?;
                 let completed_native_reset_and_cut =
                     power_receipt._s19k_native_resets.is_some();
-                if let Some(fan) = amlogic_fan.as_ref() {
-                    let fan = Arc::clone(fan);
-                    match tokio::task::spawn_blocking(move || {
-                        fan.set_speed_checked(dcentrald_hal::fan::PWM_SAFETY_MAX)
-                    })
-                    .await
-                    {
-                        Ok(Ok(receipt)) => info!(
-                            requested_pwm = receipt.requested_pwm(),
-                            observed_pwm = receipt.observed_pwm(),
-                            "NoPic quiet fan coast-down completed on both PWM channels"
-                        ),
-                        Ok(Err(error)) => warn!(
-                            %error,
-                            "NoPic power is at checked SafeOff, but quiet fan coast-down readback failed"
-                        ),
-                        Err(error) => warn!(
-                            %error,
-                            "NoPic quiet fan coast-down worker failed after checked power-off"
-                        ),
-                    }
-                }
+                // FanIo was already stopped/joined. Never spawn unowned quiet I/O here.
                 watchdog_teardown_result?;
                 let serial_execution_closeout = serial_execution_closeout_result?;
                 let api_mutation_closeout = exact_api_closeout_result
@@ -28220,6 +30567,9 @@ fn reverse_32bit_words(data: &[u8; 32]) -> [u8; 32] {
 struct WorkEntry {
     generation: u64,
     work_generation: dcentrald_stratum::WorkGeneration,
+    /// Raw pool target for this exact job, independent of achieved difficulty
+    /// and effective hash-target clamping.
+    pool_target_difficulty: f64,
     job_id: String,
     extranonce2: String,
     ntime: u32,
@@ -28287,6 +30637,33 @@ fn serial_pool_version_admitted(
     is_bm1398 || is_bm1366 || ((rolled_version ^ entry.version) & !entry.version_mask) == 0
 }
 
+/// WP-22: Final pool-wire expressibility invariant applied downstream of
+/// physical reconstruction and hardware ticket qualification. Every share
+/// submitted to a pool — including packed BM1366 (S19k) — must preserve all
+/// header version bits outside its own delivered job's `version_mask`.
+fn serial_version_wire_expressible(entry: &WorkEntry, rolled_version: u32) -> bool {
+    ((rolled_version ^ entry.version) & !entry.version_mask) == 0
+}
+
+fn serial_find_pool_share<'a>(
+    mut candidates: impl Iterator<Item = &'a WorkEntry>,
+    nonce: u32,
+    version_bits_raw: u16,
+    is_bm1398: bool,
+    midstate_idx: u8,
+    is_bm1366: bool,
+) -> Option<(&'a WorkEntry, u32, [u8; 80])> {
+    candidates.find_map(|candidate| {
+        let version =
+            serial_rolled_version(candidate, version_bits_raw, is_bm1398, midstate_idx, is_bm1366)?;
+        let header = serial_build_header(candidate, version, nonce);
+        (dcentrald_stratum::share_pipeline::validate_full_header(&header, &candidate.share_target)
+            && serial_pool_version_admitted(candidate, version, is_bm1398, is_bm1366)
+            && serial_version_wire_expressible(candidate, version))
+        .then_some((candidate, version, header))
+    })
+}
+
 /// Full-header UART job used by BM1362/BM1368/BM1370. ASIC word order
 /// differs from the Bitcoin header; keep the codec shared with native tests.
 fn serial_full_header_work(
@@ -28307,6 +30684,31 @@ fn serial_full_header_work(
     frame
 }
 
+fn serial_native_full_header_work(
+    profile: Option<dcentrald_hal::platform::amlogic::AmlogicNoPicProfile>,
+    job_id: u8,
+    version: u32,
+    nbits: u32,
+    ntime: u32,
+    merkle: &[u8; 32],
+    previous: &[u8; 32],
+) -> Vec<u8> {
+    let mut frame = serial_full_header_work(job_id, version, nbits, ntime, merkle, previous);
+    if matches!(
+        profile,
+        Some(
+            dcentrald_hal::platform::amlogic::AmlogicNoPicProfile::S19Xp
+                | dcentrald_hal::platform::amlogic::AmlogicNoPicProfile::S19jXp
+        )
+    ) {
+        // 110-chip BM1366 XP / jXP silicon expects 21 36 on the complete 88-byte
+        // full-header frame (matching uart_trans.ko & S19XP/S19k BM1366 traces).
+        // Its body and CRC still cover all 82 data bytes.
+        frame[1] = 0x36;
+    }
+    frame
+}
+
 /// G22: thin-wrap stratum pure SSOT (engines keep distinct WorkEntry types).
 fn serial_build_header(entry: &WorkEntry, rolled_version: u32, nonce: u32) -> [u8; 80] {
     dcentrald_stratum::v1::job::build_block_header(
@@ -28317,6 +30719,25 @@ fn serial_build_header(entry: &WorkEntry, rolled_version: u32, nonce: u32) -> [u
         entry.nbits,
         nonce,
     )
+}
+
+/// Full-header work on the native BM1366 XP, BM1368 and BM1370 routes fixes
+/// every header field except nonce and effective version per dispatch.
+/// The S19k BM1366 packed-work route retains its midstate identity.
+fn serial_admit_validated_share(
+    bookkeeping: &mut SerialMiningEngineBookkeeping,
+    entry: &WorkEntry,
+    nonce: u32,
+    dedup_midstate_idx: u8,
+    effective_version: u32,
+    chip_id: u16,
+    is_bm1366_xp: bool,
+) -> bool {
+    if is_bm1366_xp || matches!(chip_id, 0x1368 | 0x1370) {
+        bookkeeping.admit_share_header_version(entry.generation, nonce, effective_version)
+    } else {
+        bookkeeping.admit_share(entry.generation, nonce, dedup_midstate_idx)
+    }
 }
 
 fn serial_full_header_hash_be(header: &[u8; 80]) -> [u8; 32] {
@@ -28346,9 +30767,451 @@ fn serial_next_asic_job_id(asic_job_id: u8, job_id_increment: u8) -> u8 {
 mod tests {
     use super::*;
 
-    mod modern_native_population_tests {
+    #[test]
+    fn serial_recent_hashrate_ages_received_tickets_without_refreshing_on_poll() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut rate = SerialHashrateWindow::default();
+        let authority = Some(start);
+        let difficulty = 256;
+        let one_ticket_ghs = difficulty as f64 * 4.294967296 / 5.0;
+
+        assert_eq!(rate.sample_ghs(start, start, authority, difficulty), 0.0);
+        rate.record(at(1000));
+        rate.record(at(2000));
+        assert_eq!(
+            rate.sample_ghs(at(2000), start, authority, difficulty),
+            5.0 * one_ticket_ghs
+        );
+        assert_eq!(
+            rate.sample_ghs(at(5000), start, authority, difficulty),
+            2.0 * one_ticket_ghs
+        );
+        assert_eq!(
+            rate.sample_ghs(at(6000), start, authority, difficulty),
+            2.0 * one_ticket_ghs
+        );
+        assert_eq!(
+            rate.sample_ghs(at(6001), start, authority, difficulty),
+            one_ticket_ghs
+        );
+        assert_eq!(rate.sample_ghs(at(7001), start, authority, difficulty), 0.0);
+
+        // The actor acquired this queued return long before the daemon saw it.
+        rate.record(at(7500));
+        assert_eq!(
+            rate.sample_ghs(at(14000), start, authority, difficulty),
+            0.0
+        );
+        rate.record(at(14900));
+        assert_eq!(
+            rate.sample_ghs(at(15000), start, authority, difficulty),
+            one_ticket_ghs
+        );
+        assert_eq!(
+            rate.sample_ghs(at(15000), start, authority, difficulty),
+            one_ticket_ghs
+        );
+    }
+
+    #[test]
+    fn serial_recent_hashrate_respects_continuous_authority_across_coalesced_pool_updates() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut rate = SerialHashrateWindow::default();
+        let mut offline_rate = SerialHashrateWindow::default();
+        let (pool_tx, mut pool_rx) = tokio::sync::watch::channel(None);
+        let publish_authority = |allowed, now| {
+            pool_tx.send_modify(|since| serial_set_pool_hashing_authority(since, allowed, now));
+        };
+        let difficulty = 256;
+        let one_ticket_ghs = difficulty as f64 * 4.294967296 / 5.0;
+        publish_authority(true, at(1000));
+        for meter in [&mut rate, &mut offline_rate] {
+            meter.record(at(4500));
+        }
+        publish_authority(true, at(4900));
+        let authority = *pool_rx.borrow_and_update();
+        assert_eq!(authority, Some(at(1000)));
+        assert_eq!(
+            rate.sample_ghs(at(5000), start, authority, difficulty),
+            one_ticket_ghs
+        );
+
+        publish_authority(false, at(5100));
+        for meter in [&mut rate, &mut offline_rate] {
+            meter.record(at(5200));
+        }
+        // The receiver did not observe the false value before reacquiring.
+        publish_authority(true, at(5300));
+        let authority = *pool_rx.borrow_and_update();
+        assert_eq!(authority, Some(at(5300)));
+        assert_eq!(rate.sample_ghs(at(5400), start, authority, difficulty), 0.0);
+        assert_eq!(
+            offline_rate.sample_ghs(at(5400), start, Some(start), difficulty),
+            2.0 * one_ticket_ghs
+        );
+        rate.record(at(5500));
+        assert_eq!(
+            rate.sample_ghs(at(6000), start, authority, difficulty),
+            one_ticket_ghs
+        );
+
+        publish_authority(false, at(6100));
+        assert_eq!(
+            rate.sample_ghs(at(6200), start, *pool_rx.borrow_and_update(), difficulty),
+            0.0
+        );
+        assert!(rate.received_at.is_empty());
+    }
+
+    pub(crate) mod modern_native_population_tests {
         use super::*;
         include!("serial_mining/modern_native_population_tests.rs");
+    }
+
+    // ====================================================================
+    // T1/W4 follow-up 1, S21 class (CHIP_TEMP_READBACK_NOTES §5 residual 1):
+    // the gated modern-native per-chip die-temp poll — gate + honest
+    // BM1370 refusal (source contract), rotation/freshness pure state, and
+    // a REAL PTY conversation that enables the sensors jig-exactly, decodes
+    // the golden value, RETAINS an interleaved nonce, and feeds the HAL
+    // store (the daemon consumption seam).
+    // ====================================================================
+
+    #[test]
+    fn modern_die_temp_poll_is_gated_default_off_and_refuses_bm1370_enable() {
+        // (a) Both family gates ship default-OFF (proven path byte-identical).
+        std::env::remove_var(AM3_BM1368_CHIP_TEMP_READBACK_ENV);
+        std::env::remove_var(AM3_BM1370_CHIP_TEMP_READBACK_ENV);
+        assert!(
+            !modern_die_temp_env_flag(AM3_BM1368_CHIP_TEMP_READBACK_ENV),
+            "the BM1368 die-temp poll must ship default-OFF"
+        );
+        assert!(
+            !modern_die_temp_env_flag(AM3_BM1370_CHIP_TEMP_READBACK_ENV),
+            "the BM1370 die-temp gate must ship default-OFF"
+        );
+        // (b) Cadence/window defaults are clamped lab knobs, not policy.
+        std::env::remove_var(AM3_BM1368_CHIP_TEMP_INTERVAL_S_ENV);
+        std::env::remove_var(AM3_BM1368_CHIP_TEMP_WINDOW_ENV);
+        assert_eq!(modern_die_temp_interval_s(), 15);
+        assert_eq!(modern_die_temp_window_chips(108), 32);
+        // (c) The env gates read through the shared `lab_env` boundary, so
+        // in this (non-lab) test build they are OFF regardless of the
+        // process environment — the proven-path guarantee, pinned directly.
+        assert!(matches!(
+            arm_modern_native_die_temp_poll(
+                dcentrald_common::AsicProtocolIdentity::Bm1368,
+                &[0],
+                108,
+                2
+            ),
+            ModernNativeDieTempPollArm::Off
+        ));
+        assert!(matches!(
+            arm_modern_native_die_temp_poll(
+                dcentrald_common::AsicProtocolIdentity::Bm1370,
+                &[0],
+                120,
+                2
+            ),
+            ModernNativeDieTempPollArm::Off
+        ));
+        // (d) The pure arm decision (the law the armed actor runs):
+        // gate closed → nothing for either family.
+        assert!(matches!(
+            modern_native_die_temp_arm_decision(
+                dcentrald_common::AsicProtocolIdentity::Bm1368,
+                false,
+                &[0],
+                108,
+                2,
+                15,
+                32
+            ),
+            ModernNativeDieTempPollArm::Off
+        ));
+        // BM1370 with the gate ON is REFUSED: the data register 0xFF is
+        // pinned by two jigs but the enable sequence is NOT — no enable
+        // write is guessed, so no poll runs on this native runtime.
+        assert!(
+            matches!(
+                modern_native_die_temp_arm_decision(
+                    dcentrald_common::AsicProtocolIdentity::Bm1370,
+                    true,
+                    &[0],
+                    120,
+                    2,
+                    15,
+                    32
+                ),
+                ModernNativeDieTempPollArm::Refused
+            ),
+            "BM1370 enable is NOT evidence-pinned — the arm must refuse to poll"
+        );
+        // BM1368 with the gate ON arms: its evidence is complete (jig ctrl
+        // 0xB0 + data 0xB4 + enable sequence).
+        assert!(
+            matches!(
+                modern_native_die_temp_arm_decision(
+                    dcentrald_common::AsicProtocolIdentity::Bm1368,
+                    true,
+                    &[0],
+                    108,
+                    2,
+                    15,
+                    32
+                ),
+                ModernNativeDieTempPollArm::Armed(_)
+            ),
+            "BM1368 evidence is complete — the gate ON must arm the poll"
+        );
+
+        // (e) Source contract: the poll is cadence-gated inside the actor
+        // loop, goes through the bounded owner conversation + the correlated
+        // nonce-RETAINING read, issues the enable/teardown ONLY through the
+        // HAL evidence executors, and the arm refuses any family without a
+        // pinned ctrl register.
+        let src = include_str!("serial_mining.rs");
+        let actor_start = src.find("fn run_serial_io_actor(").expect("actor");
+        let actor_src = &src[actor_start..];
+        let tick_branch = actor_src
+            .find("if let Some(poller) = die_temp.as_mut() {")
+            .expect("gated die-temp tick branch in the actor loop");
+        assert!(
+            actor_src[tick_branch..tick_branch + 400].contains("poller.tick_due(&shutdown)"),
+            "the tick is cadence-gated inside the actor"
+        );
+        assert!(
+            actor_src[tick_branch..tick_branch + 500].contains("actor_die_temp_poll_tick"),
+            "the tick drives the transport's poll"
+        );
+        assert!(
+            actor_src.contains("actor_die_temp_teardown(poller);"),
+            "the actor exit path writes the jig ts_pd teardown"
+        );
+        let poller_start = src.find("struct ModernNativeDieTempPoller").expect("poller");
+        let section_end = src.find("trait SerialActorBackend {").expect("section end");
+        let poller_src = &src[poller_start..section_end];
+        assert!(
+            poller_src.contains("with_bounded_response_io("),
+            "the poll must run inside ONE bounded owner register conversation per chain"
+        );
+        assert!(
+            poller_src.contains("read_register("),
+            "per-chip reads must use the correlated register transaction (nonce retention)"
+        );
+        assert!(
+            poller_src.contains("enable_die_temp_sensor("),
+            "the enable goes through the HAL jig-exact executor"
+        );
+        assert!(
+            poller_src.contains("power_down_die_temp_sensor("),
+            "the teardown goes through the HAL jig-exact executor"
+        );
+        assert!(
+            !poller_src.contains("read_all_responses("),
+            "the poll must never use a raw RX drain (it would consume nonce frames)"
+        );
+        assert!(
+            poller_src.contains("spec.ctrl_reg.is_none()"),
+            "the arm must refuse families without a pinned enable register"
+        );
+        assert!(src.contains("struct ModernDieTempStoreClearOnDrop"));
+        // The runtime arms the poll inside run() BEFORE the transport moves
+        // into the actor thread (one-time env evaluation).
+        let run_start = src
+            .find("pub async fn run(&mut self) -> Result<()>")
+            .expect("serial run");
+        let arm_idx = run_start
+            + src[run_start..]
+                .find("arm_modern_native_die_temp_poll(")
+                .expect("arm call inside run");
+        let spawn_idx = run_start
+            + src[run_start..]
+                .find("runtime_threads.spawn_serial_io(")
+                .expect("actor spawn inside run");
+        assert!(
+            arm_idx < spawn_idx,
+            "arm is evaluated before the transport moves into the actor"
+        );
+    }
+
+    #[test]
+    fn modern_die_temp_poller_rotation_and_freshness_are_pure_state() {
+        use std::time::{Duration as StdDuration, Instant as StdInstant};
+        // Exact base-S21 geometry: 108 BM1368 chips at wire interval 2,
+        // two selected physical routes, using isolated test store keys.
+        let chain_a = 0xA2;
+        let chain_b = 0xA3;
+        let mut poller = ModernNativeDieTempPoller::new(
+            dcentrald_common::AsicProtocolIdentity::Bm1368,
+            &[chain_a, chain_b],
+            108,
+            2,
+            15,
+            32,
+        )
+        .expect("BM1368 poller");
+        assert_eq!(poller.chains.len(), 2);
+        assert_eq!(poller.chains[0].targets.len(), 108);
+        assert_eq!(poller.chains[0].targets.first(), Some(&(0, 0)));
+        assert_eq!(poller.chains[0].targets.get(1), Some(&(2, 1)));
+        assert_eq!(poller.chains[0].targets.last(), Some(&(214, 107)));
+        // Sweep of 108/32 = 4 ticks + 1 interval slack = 75 s freshness.
+        assert_eq!(poller.slot_ttl, StdDuration::from_secs(75));
+        // Rotation: first window covers targets 0..32 and advances by the
+        // window per tick; chains rotate independently.
+        let first = poller.take_window(0);
+        assert_eq!(first.len(), 32);
+        assert_eq!(first.first(), Some(&(0, 0)));
+        assert_eq!(first.last(), Some(&(62, 31)));
+        assert_eq!(poller.take_window(0).first(), Some(&(64, 32)));
+        assert_eq!(poller.take_window(1).first(), Some(&(0, 0)));
+        // tick_due: false during the settle interval after arm, true once
+        // the cadence elapsed, and NEVER true on a cancelled actor.
+        let shutdown = CancellationToken::new();
+        assert!(!poller.tick_due(&shutdown), "settle interval after arm");
+        poller.last_tick =
+            Some(StdInstant::now() - poller.interval - StdDuration::from_secs(1));
+        assert!(poller.tick_due(&shutdown), "cadence elapsed");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            !poller.tick_due(&cancelled),
+            "a cancelled actor never polls"
+        );
+        // Freshness: only slots inside the TTL are served; an expired slot
+        // reads as absent, never as its stale value; chains stay independent.
+        let now = StdInstant::now();
+        poller.record_readings(0, &[(0, 50.0), (1, 51.0), (2, 52.0)], now);
+        poller.chains[0].slots[1] = Some((51.0, now - StdDuration::from_secs(61)));
+        poller.publish_chain(0);
+        poller.publish_chain(1);
+        let snapshot = dcentrald_hal::bm13xx_die_temp::chain_die_temps(chain_a, StdDuration::from_secs(60))
+            .expect("two current chip readings");
+        dcentrald_hal::bm13xx_die_temp::clear_chain_die_temps(chain_a);
+        let temps = snapshot.chip_temps_c;
+        assert_eq!(snapshot.usable_readings, 2);
+        assert_eq!(temps.len(), 108);
+        assert_eq!(temps[0], Some(50.0));
+        assert_eq!(temps[1], None, "an expired slot must read as absent");
+        assert_eq!(temps[2], Some(52.0));
+        assert!(dcentrald_hal::bm13xx_die_temp::chain_die_temps(chain_b, StdDuration::from_secs(60)).is_none());
+    }
+
+    #[test]
+    fn modern_die_temp_poll_conversation_feeds_the_store_and_retains_nonces() {
+        use self::modern_native_population_tests::{DieTempPeerReply, NativePeer};
+        use std::sync::atomic::AtomicU32;
+        // A real PTY peer standing in for one BM1368 chain: it answers the
+        // correlated 0xB4 reads with the factory-jig golden code 1894
+        // (-> 25.007347 C), interleaves ONE captured nonce response ahead of
+        // the first reply, and records every register write/read.
+        let shutdown = CancellationToken::new();
+        let ready = Arc::new(AtomicU32::new(0));
+        let peer = NativePeer::for_chip_with_die_temp_reply(
+            0,
+            3,
+            0x1368,
+            ready,
+            shutdown.clone(),
+            DieTempPeerReply {
+                data_reg: 0xB4,
+                raw: 1894,
+            },
+        );
+        let mut backend =
+            SerialChainBackend::open(7, peer.path(), 115_200).expect("PTY backend");
+        backend.set_response_len(BM13XX_CMD_RESP_BODY_LEN);
+        let mut poller = ModernNativeDieTempPoller::new(
+            dcentrald_common::AsicProtocolIdentity::Bm1368,
+            &[7],
+            3,
+            2,
+            15,
+            3, // whole 3-chip chain in one tick
+        )
+        .expect("BM1368 poller");
+
+        let read = poller.tick_chain(0, &mut backend, &shutdown).expect("tick");
+        assert_eq!(read, 3, "all three chips produced a usable reading");
+
+        // The wire saw the jig-exact enable FIRST (three broadcast 0xB0
+        // writes: soft_rstn -> soft_rstn|cload -> soft_rstn|run_en), then
+        // the correlated unicast reads of 0xB4 for wire addresses 0/2/4.
+        let writes = peer.register_writes();
+        assert_eq!(
+            &writes[..3],
+            &[
+                (0x51, 0, 0xB0, 0x0002_0000),
+                (0x51, 0, 0xB0, 0x0102_0000),
+                (0x51, 0, 0xB0, 0x1002_0000),
+            ],
+            "enable must be the jig 3-step sequence, before any read"
+        );
+        assert_eq!(
+            peer.register_reads(),
+            vec![(0, 0xB4), (2, 0xB4), (4, 0xB4)],
+            "correlated reads target the pinned data register per chip"
+        );
+
+        // NONCE SAFETY (end to end): the nonce the peer interleaved inside
+        // the conversation was RETAINED and re-enters the normal RX path —
+        // the poll cannot eat a share.
+        let retained = backend
+            .read_nonce_response()
+            .expect("nonce read")
+            .expect("the interleaved nonce re-entered the normal RX path");
+        assert_eq!(
+            retained,
+            vec![0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90],
+            "the retained body is the peer's captured nonce response, byte-exact"
+        );
+
+        // The HAL die-temp store now carries the measured golden values
+        // under the modern-native publisher label — the seam the daemon
+        // consumes at supervisor_board_sensors().
+        let snapshot = dcentrald_hal::bm13xx_die_temp::chain_die_temps(
+            7,
+            dcentrald_hal::bm13xx_die_temp::DIE_TEMP_STALE_TIMEOUT,
+        )
+        .expect("fresh published feed");
+        assert_eq!(snapshot.source, AM3_MODERN_CHIP_TEMP_SOURCE);
+        assert_eq!(snapshot.usable_readings, 3);
+        for measured in snapshot.measured() {
+            assert!((measured - 25.007_347).abs() < 1e-3);
+        }
+
+        // Actor-exit teardown writes the jig ts_pd power-down broadcast
+        // (bounded wait: the peer thread records the frame asynchronously).
+        assert!(poller.teardown_chain(0, &mut backend));
+        let mut saw_power_down = false;
+        for _ in 0..200 {
+            if peer.register_writes().last() == Some(&(0x51, 0, 0xB0, 0x8000_0000)) {
+                saw_power_down = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_power_down,
+            "teardown must be the jig ts_pd word (last write: {:?})",
+            peer.register_writes().last()
+        );
+
+        // Store teardown honesty: a cleared chain reads as absent.
+        dcentrald_hal::bm13xx_die_temp::clear_chain_die_temps(7);
+        assert!(
+            dcentrald_hal::bm13xx_die_temp::chain_die_temps(
+                7,
+                dcentrald_hal::bm13xx_die_temp::DIE_TEMP_STALE_TIMEOUT
+            )
+            .is_none()
+        );
+        drop(backend);
+        peer.finish().unwrap();
     }
 
     static S19K_GUARDED_UNLINK_TEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -28528,6 +31391,12 @@ mod tests {
     #[test]
     fn s19k_native_owner_timeline_rejects_stale_pre_and_post_evidence() {
         let base = Instant::now();
+        let limit = base + Duration::from_secs(5);
+        let expired = limit + Duration::from_nanos(1);
+        assert!(s19k_native_observations_fresh(base, limit, limit));
+        assert!(!s19k_native_observations_fresh(base, expired, expired));
+        assert!(!s19k_native_observations_fresh(expired, base, expired));
+        assert!(!s19k_native_observations_fresh(base, expired, limit));
         let power = base + Duration::from_secs(1);
         let powered = base + Duration::from_secs(2);
         let release = base + Duration::from_secs(3);
@@ -28539,13 +31408,13 @@ mod tests {
         assert!(!s19k_native_receipt_timeline_admitted(
             base,
             base,
-            base + Duration::from_secs(6),
-            base + Duration::from_secs(7),
-            base + Duration::from_secs(7),
-            base + Duration::from_secs(8),
-            base + Duration::from_secs(9),
-            base + Duration::from_secs(9),
-            base + Duration::from_secs(10),
+            base + Duration::from_secs(16),
+            base + Duration::from_secs(17),
+            base + Duration::from_secs(17),
+            base + Duration::from_secs(18),
+            base + Duration::from_secs(19),
+            base + Duration::from_secs(19),
+            base + Duration::from_secs(20),
         ));
         assert!(!s19k_native_receipt_timeline_admitted(
             base,
@@ -28556,7 +31425,25 @@ mod tests {
             release,
             post,
             post,
-            post + Duration::from_secs(6),
+            post + Duration::from_secs(16),
+        ));
+    }
+
+    #[test]
+    fn s19k_native_owner_timeline_admits_the_gpio_psu_cold_start_floor() {
+        // The GPIO-PSU wire law costs ~5.8 s of unconditional sleeps between
+        // the pre-watchdog capture and power completion (see the
+        // S19K_NATIVE_PRE_TO_POWER_COMPLETE_MAX derivation): a power-completion
+        // stamp at that floor, with the rest of the walk brisk, must stay
+        // admissible or no S19k native cold start can ever join.
+        let base = Instant::now();
+        let power = base + Duration::from_millis(5_800);
+        let powered = base + Duration::from_millis(6_400);
+        let release = base + Duration::from_millis(6_900);
+        let post = base + Duration::from_millis(7_400);
+        let now = base + Duration::from_millis(7_900);
+        assert!(s19k_native_receipt_timeline_admitted(
+            base, base, power, powered, powered, release, post, post, now,
         ));
     }
 
@@ -28590,11 +31477,13 @@ mod tests {
     #[test]
     fn s19k_native_configured_dispatch_needs_no_extra_environment_flag() {
         use dcentrald_common::AsicProtocolIdentity;
-        let native = serial_route_admission("am3-s19k", AsicProtocolIdentity::Bm1366);
-        assert!(SerialMiner::s19k_native_request_from_dispatch(
-            Some(&native),
-            false
-        ));
+        for target in ["am3-s19k", "am3-s19kpro"] {
+            let native = serial_route_admission(target, AsicProtocolIdentity::Bm1366);
+            assert!(
+                SerialMiner::s19k_native_request_from_dispatch(Some(&native), false),
+                "{target} must admit native BM1366 dispatch without an extra env flag"
+            );
+        }
         let other = serial_route_admission("am3-s21", AsicProtocolIdentity::Bm1368);
         assert!(!SerialMiner::s19k_native_request_from_dispatch(
             Some(&other),
@@ -30437,6 +33326,13 @@ mod tests {
     struct FakeSerialActorBackend {
         reads: Mutex<VecDeque<Result<Option<Vec<u8>>>>>,
         read_count: AtomicU64,
+        /// FIX-H test surface: buffered nonce frames served by
+        /// `actor_take_buffered_nonce` (buffered-only drain), plus an
+        /// optional per-take artificial delay used to prove the drain's
+        /// wall-clock box.
+        buffered_reads: Mutex<VecDeque<Vec<u8>>>,
+        buffered_take_delay_ms: u64,
+        buffered_take_count: AtomicU64,
         fail_send: bool,
         partial_send: bool,
         fail_reg_write: bool,
@@ -30450,6 +33346,9 @@ mod tests {
             Self {
                 reads: Mutex::new(reads.into()),
                 read_count: AtomicU64::new(0),
+                buffered_reads: Mutex::new(VecDeque::new()),
+                buffered_take_delay_ms: 0,
+                buffered_take_count: AtomicU64::new(0),
                 fail_send: false,
                 partial_send: false,
                 fail_reg_write: false,
@@ -30520,6 +33419,14 @@ mod tests {
             result
         }
 
+        fn actor_take_buffered_nonce(&self) -> Result<Option<Vec<u8>>> {
+            if self.buffered_take_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.buffered_take_delay_ms));
+            }
+            self.buffered_take_count.fetch_add(1, Ordering::AcqRel);
+            Ok(self.buffered_reads.lock().unwrap().pop_front())
+        }
+
         fn actor_write_reg_broadcast(&self, _register: u8, _value: u32) -> Result<()> {
             if self.fail_reg_write {
                 anyhow::bail!("injected register broadcast failure");
@@ -30556,11 +33463,13 @@ mod tests {
                 1,
                 true,
                 1,
+                0,
                 None,
                 None,
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU8::new(0xFF)),
                 Some(actual.clone()),
+                None,
             );
             if fail {
                 assert!(matches!(exit, SerialActorExit::Failed(_)));
@@ -30628,6 +33537,13 @@ mod tests {
             &entry.merkle_root,
             &entry.prev_block_hash,
         );
+        // Independent winning-genesis response with job 0, version 0 and CRC5 remainder 0.
+        let mut nonce_body = [0u8; 9];
+        nonce_body[..4].copy_from_slice(&2083236893u32.to_le_bytes());
+        nonce_body[8] = 0x90;
+        assert_eq!(dcentrald_asic::protocol::crc5(&nonce_body), 0);
+        let mut nonce_wire = vec![0xaa, 0x55];
+        nonce_wire.extend_from_slice(&nonce_body);
         // Each exact profile combines recorded factory bytes with the actual
         // local UART transport and an independently known winning Bitcoin nonce.
         for (target, identity, chip_id, count, page) in [
@@ -30743,13 +33659,55 @@ mod tests {
                     next: AtomicUsize::new(0),
                     last_rx: AtomicUsize::new(0),
                     pending_rx: Mutex::new(VecDeque::new()),
+                    quiet_probe_not_before: Mutex::new(Vec::new()),
                     s21_full_unit: None,
+                    // §9.6 (wave-11): the native-exact population binds the
+                    // chain law — this e2e proves the split reaches the wire
+                    // (per-path tagged body + per-path CRC) and the ledger
+                    // cross-checks the returned nibbles without gating the
+                    // share.
+                    chain_tag_law: Some(
+                        MultiChainTagLaw::bind(
+                            &routes
+                                .iter()
+                                .map(|&(slot, _)| slot as u8)
+                                .collect::<Vec<_>>(),
+                            match identity {
+                                dcentrald_common::AsicProtocolIdentity::Bm1366 => {
+                                    dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1366
+                                }
+                                dcentrald_common::AsicProtocolIdentity::Bm1368 => {
+                                    dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1368
+                                }
+                                dcentrald_common::AsicProtocolIdentity::Bm1370 => {
+                                    dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1370
+                                }
+                                _ => dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1362,
+                            },
+                        )
+                        .expect("native route slots bind the §9.6 chain law"),
+                    ),
                 });
                 let sent = transport.send_work_with_receipt(&work);
                 assert!(sent.error.is_none());
                 assert!(sent.receipt.all_required_committed());
                 assert_eq!(sent.receipt.paths.len(), routes.len());
-                for (master, _) in &mut peers {
+                let native_s21 = matches!(chip_id, 0x1368 | 0x1370);
+                let mut history = WorkHistoryRing::new(2);
+                history.push(0, entry.clone());
+                for (idx, (master, _)) in peers.iter_mut().enumerate() {
+                    let slot = routes[idx].0 as u8;
+                    // The §9.6 split: this UART's body carries ITS chain's
+                    // tag in the starting nonce (slot 0 byte-identical to
+                    // the broadcast form).
+                    let mut expected_body = work.clone();
+                    assert!(matches!(
+                        dcentrald_common::chain_nonce_space::retag_serial_work_body(
+                            &mut expected_body,
+                            slot
+                        ),
+                        Ok(dcentrald_common::chain_nonce_space::ChainTagRetag::Tagged { .. })
+                    ));
                     let mut poll = libc::pollfd {
                         fd: master.as_raw_fd(),
                         events: libc::POLLIN,
@@ -30760,24 +33718,24 @@ mod tests {
                     let mut observed = vec![0; work.len() + 4];
                     master.read_exact(&mut observed).unwrap();
                     assert_eq!(&observed[..2], &[0x55, 0xaa]);
-                    assert_eq!(&observed[2..86], &work);
+                    assert_eq!(&observed[2..86], &expected_body);
+                    if slot == 0 {
+                        // Slot-0 byte-identity pin: the tagged body IS the
+                        // historical broadcast body.
+                        assert_eq!(&expected_body[..], &work[..]);
+                    }
                     assert_eq!(
                         &observed[86..],
-                        &dcentrald_hal::serial_chain::crc16_public(&work).to_be_bytes()
+                        &dcentrald_hal::serial_chain::crc16_public(&expected_body).to_be_bytes()
                     );
-                    let mut body = [0u8; 9];
-                    body[..4].copy_from_slice(&2083236893u32.to_le_bytes());
-                    // Independent winning-genesis nonce response, job0, version0, CRC5 remainder0.
-                    body[8] = 0x90;
-                    assert_eq!(dcentrald_asic::protocol::crc5(&body), 0);
-                    let mut wire = vec![0xaa, 0x55];
-                    wire.extend_from_slice(&body);
-                    master.write_all(&wire).unwrap();
+                    master.write_all(&nonce_wire).unwrap();
                 }
                 let mut observed_paths = std::collections::BTreeSet::new();
                 let deadline = Instant::now() + Duration::from_secs(1);
                 while observed_paths.len() < routes.len() && Instant::now() < deadline {
                     if let Some(body) = transport.read_nonce_response().unwrap() {
+                        let job_id = serial_full_header_job_id(body[5], !native_s21);
+                        assert!(serial_ticket_counts_for_runtime(native_s21, &history, job_id));
                         let nonce = u32::from_le_bytes(body[..4].try_into().unwrap());
                         let header = serial_build_header(&entry, 1, nonce);
                         assert!(dcentrald_stratum::share_pipeline::validate_full_header(
@@ -30792,6 +33750,25 @@ mod tests {
                                 0x72, 0xb3, 0xf1, 0xb6, 0x0a, 0x8c, 0xe2, 0x6f,
                             ]
                         );
+                        if observed_paths.is_empty() && native_s21 {
+                            let (tx, mut rx) = mpsc::channel(1);
+                            let share = serial_validated_submission(
+                                &entry, "fixture.s21", nonce, 1, &header,
+                            );
+                            let filler = dcentrald_stratum::types::ValidShare {
+                                worker_name: "already-queued".into(), ..share.clone()
+                            };
+                            assert!(try_queue_native_serial_share(&tx, filler).unwrap().is_none());
+                            let deferred = try_queue_native_serial_share(&tx, share).unwrap()
+                                .expect("validated UART share must survive a full queue");
+                            assert_eq!(rx.try_recv().unwrap().worker_name, "already-queued");
+                            tx.try_reserve().unwrap().send(deferred);
+                            let delivered = rx.try_recv().unwrap();
+                            assert_eq!(delivered.worker_name, "fixture.s21");
+                            assert_eq!(delivered.work_generation, entry.work_generation);
+                            assert_eq!(delivered.nonce, "7c2bac1d");
+                            assert!(rx.try_recv().is_err());
+                        }
                         observed_paths.insert(transport.last_rx_path().unwrap());
                     } else {
                         std::thread::sleep(Duration::from_millis(1));
@@ -30801,10 +33778,622 @@ mod tests {
                     observed_paths,
                     routes.iter().map(|(_, path)| *path).collect()
                 );
+                // §9.6 ledger: every returned nonce was cross-checked
+                // against its route's slot. The fixed genesis nonce's
+                // division-law word (0xFD9A2F7C) carries nibble 0xC — the
+                // stock error bin — so all bookings land out-of-range while
+                // the share above STILL validated (the ledger never gates).
+                let ledger_handle = transport
+                    .chain_tag_ledger()
+                    .expect("bound law exposes the ledger");
+                let ledger = ledger_handle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert_eq!(ledger.checks(), routes.len() as u64);
+                assert_eq!(ledger.out_of_range(), routes.len() as u64);
+                assert_eq!(ledger.matched(), 0);
+                assert_eq!(ledger.mismatched(), 0);
+                drop(ledger);
+                if native_s21 {
+                    // A clean notify clears work history. A return already on
+                    // the wire can still be framed and CRC-admitted afterward.
+                    history.clear_all();
+                    peers[0].0.write_all(&nonce_wire).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    loop {
+                        if let Some(body) = transport.read_nonce_response().unwrap() {
+                            assert_eq!(body.as_slice(), nonce_body.as_slice());
+                            let job_id = serial_full_header_job_id(body[5], false);
+                            assert!(!serial_ticket_counts_for_runtime(true, &history, job_id));
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "retired PTY return missing");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 let _fenced = terminal.revoke();
                 assert!(transport.send_work_with_receipt(&work).error.is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn s21_native_full_share_queue_keeps_thermal_cut_and_actor_close_runnable() {
+        let source = include_str!("serial_mining.rs")
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap();
+        let thermal = source
+            .find("Amlogic dangerous board temperature; cutting hash power")
+            .unwrap();
+        let permit = source
+            .find("permit = share_tx.reserve(), if pending_native_share.is_some()")
+            .unwrap();
+        assert!(
+            thermal < permit,
+            "ready safety work must take priority over share capacity"
+        );
+        assert!(
+            source.contains("Some(event) = serial_event_rx.recv(), if pending_native_share.is_none()")
+        );
+        assert!(source.contains("_ = dispatch_timer.tick(), if cooling_continuation.is_none() && pending_native_share.is_none()"));
+
+        let entry = sample_entry(1, 0);
+        let header = serial_build_header(&entry, entry.version, 1);
+        let fixture = serial_validated_submission(&entry, "fixture.s21", 1, entry.version, &header);
+        let (share_tx, mut share_rx) = mpsc::channel(1);
+        share_tx.try_send(fixture.clone()).unwrap();
+        let pending = try_queue_native_serial_share(&share_tx, fixture)
+            .unwrap()
+            .expect("share queue is full");
+        let (serial_tx, mut serial_rx) = mpsc::channel(1);
+        serial_tx.try_send(()).unwrap();
+        let actor = std::thread::spawn(move || serial_tx.blocking_send(()));
+
+        let (hot_tx, mut hot_rx) = mpsc::channel(1);
+        let shutdown = CancellationToken::new();
+        let (entered, sampling) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let fan = Arc::new(MotionFanMock::default());
+        *fan.block_next_sample.lock().unwrap() = Some((entered, hold));
+        let mut fan_owner = serial_fan_io::PreWatchdogFanIo::start(fan, shutdown.clone()).unwrap();
+        let io = fan_owner.client();
+        let ticket = io.submit(FanIoOperation::Sample, Duration::from_secs(30)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sampling).await.unwrap().unwrap();
+        let cut = async {
+            serial_fan_io::serial_shutdown_first_select! {
+                shutdown = &shutdown;
+                on_shutdown = { panic!("test needs the thermal path"); };
+                Some(temp) = hot_rx.recv() => {
+                    assert_eq!(temp, 91.0_f32);
+                    assert!(!io.idle());
+                    assert!(io.poll(ticket, Instant::now()).unwrap().is_none());
+                    serial_rx.close();
+                }
+                _ = share_tx.reserve() => panic!("share capacity unexpectedly returned"),
+            }
+        };
+        let inject = async {
+            tokio::task::yield_now().await;
+            hot_tx.send(91.0_f32).await.unwrap();
+        };
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(cut, inject);
+        })
+        .await;
+        // Also release the blocked fixture actor if the thermal request times out.
+        serial_rx.close();
+        assert!(actor.join().unwrap().is_err());
+        drop(release);
+        fan_owner.final_stop();
+        fan_owner.transfer().unwrap().join().unwrap();
+        result.expect("hot thermal request runs before pool capacity returns");
+        assert_eq!(pending.nonce, "00000001");
+        assert_eq!(share_rx.try_recv().unwrap().nonce, "00000001");
+        assert!(share_rx.try_recv().is_err());
+        drop(share_rx);
+        assert!(try_queue_native_serial_share(&share_tx, pending).is_err());
+    }
+
+    // ------------------------------------------------------------------
+    //  §9.6 Amlogic multi-UART chain law: split + RX cross-check.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn multi_chain_tag_law_binds_native_route_slots_and_fails_closed() {
+        use dcentrald_common::chain_nonce_space::{SerialChainGeneration, RUNTIME_CHAIN_SLOTS};
+        // The two native-exact route tables (S19k logical chains, S21
+        // physical slots) both bind.
+        assert!(MultiChainTagLaw::bind(&[0, 1, 2], SerialChainGeneration::Bm1366).is_ok());
+        assert!(MultiChainTagLaw::bind(&[1], SerialChainGeneration::Bm1366).is_ok());
+        assert!(MultiChainTagLaw::bind(&[0, 2], SerialChainGeneration::Bm1366).is_ok());
+        // Empty roster / beyond the 3-UART admit / impossible chain slots
+        // (>= runtime_chain[4]) refuse — fail-closed at construction.
+        assert!(MultiChainTagLaw::bind(&[], SerialChainGeneration::Bm1366).is_err());
+        assert!(MultiChainTagLaw::bind(&[0, 1, 2, 3], SerialChainGeneration::Bm1366).is_err());
+        for impossible in RUNTIME_CHAIN_SLOTS as u8..=15 {
+            assert!(MultiChainTagLaw::bind(&[0, impossible], SerialChainGeneration::Bm1366).is_err());
+        }
+    }
+
+    #[test]
+    fn multi_chain_tag_split_dispatch_wire_route_nibble_loop_per_generation() {
+        use dcentrald_common::chain_nonce_space::{
+            chain_tag_from_nonce_word, ChainTagLedger, ChainTagCheck, SerialChainGeneration,
+        };
+        use std::borrow::Cow;
+        // One sparse native population (slots 0 and 2, both TX-required) —
+        // the exact shape a partially populated S19k/S21 unit presents.
+        let law = MultiChainTagLaw::bind(&[0, 2], SerialChainGeneration::Bm1366).unwrap();
+        let tx_required = vec![true, true];
+        let paths = ["/dev/ttyS3", "/dev/ttyS1"];
+        // Both admitted body forms: the S19k closed `21 36` packer output
+        // and the `21 56` full-header builder output.
+        let closed =
+            dcentrald_common::s19k_braiins_job::build_s19k_braiins_mining_on_work_body(
+                3,
+                0x2000_0000,
+                [0xAA; 32],
+                [0xBB; 32],
+                0x673A_1B2C,
+                0x1812_30FA,
+            );
+        let mut full_header = serial_full_header_work(
+            7,
+            0x2000_0000,
+            0x1812_30FA,
+            0x673A_1B2C,
+            &[0xCC; 32],
+            &[0xDD; 32],
+        );
+        // serial_full_header_work pins the 0x56 length byte; retag admits it.
+        assert_eq!(full_header[1], 0x56);
+        for base in [closed.as_slice(), full_header.as_slice()] {
+            let bodies = law
+                .split_bodies(&tx_required, &paths, base)
+                .expect("admitted work bodies split")
+                .expect("taggable");
+            assert_eq!(bodies.len(), 2);
+            // dispatch → wire: each route's body carries ITS chain's tag in
+            // the starting nonce and NOTHING else differs.
+            for (idx, slot) in [(0usize, 0u8), (1, 2u8)] {
+                let body = match &bodies[idx] {
+                    Cow::Borrowed(b) => *b,
+                    Cow::Owned(b) => b.as_slice(),
+                };
+                assert_eq!(&body[4..8], &[0, 0, 0, slot]);
+                assert_eq!(body.len(), base.len());
+                for i in 0..base.len() {
+                    if !(4..8).contains(&i) {
+                        assert_eq!(body[i], base[i]);
+                    }
+                }
+                // wire → route → nibble: a RESULT nonce drawn from this
+                // chain's space (valid under EVERY §9.6 generation's chip /
+                // core law) decodes back to the dispatching slot and the
+                // ledger books a Match.
+                for gen in SerialChainGeneration::ALL {
+                    let interval = gen.addr_interval_for_chips(gen.default_chips_per_chain());
+                    let chip_addr = (gen.default_chips_per_chain() - 1).saturating_mul(interval);
+                    let word = dcentrald_common::chain_nonce_space::ChainNonceSpace::new(slot)
+                        .unwrap()
+                        .sample_nonce_word(chip_addr, 63, 0x1FFF);
+                    assert_eq!(
+                        SerialChainGeneration::chip_addr_field(word) / interval,
+                        gen.default_chips_per_chain() - 1,
+                        "{gen:?}: division law survives the tag"
+                    );
+                    assert_eq!(chain_tag_from_nonce_word(word), slot);
+                    let mut ledger = ChainTagLedger::default();
+                    assert_eq!(
+                        ledger.check(word, slot),
+                        ChainTagCheck::Match { chain: slot }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_chain_tag_split_slot_zero_borrows_the_broadcast_bytes() {
+        use dcentrald_common::chain_nonce_space::SerialChainGeneration;
+        use std::borrow::Cow;
+        let law = MultiChainTagLaw::bind(&[0], SerialChainGeneration::Bm1366).unwrap();
+        let base =
+            dcentrald_common::s19k_braiins_job::build_s19k_braiins_mining_on_work_body(
+                1,
+                0x2000_0000,
+                [0; 32],
+                [0; 32],
+                1,
+                0x1812_30FA,
+            );
+        let bodies = law
+            .split_bodies(&[true], &["/dev/ttyS3"], &base)
+            .unwrap()
+            .expect("taggable");
+        // Slot 0's tag IS the historical all-zero fill: the split hands the
+        // base bytes straight through (no copy, byte-identical wire).
+        assert!(matches!(&bodies[0], Cow::Borrowed(b) if *b == base.as_slice()));
+    }
+
+    #[test]
+    fn multi_chain_tag_split_preserves_broadcast_for_control_and_foreign_bodies() {
+        use dcentrald_common::chain_nonce_space::SerialChainGeneration;
+        let law = MultiChainTagLaw::bind(&[0, 1, 2], SerialChainGeneration::Bm1366).unwrap();
+        let tx_required = vec![true, true, true];
+        let paths = ["/dev/ttyS3", "/dev/ttyS2", "/dev/ttyS1"];
+        // Register-write broadcast, chain-inactive, BM1398 4-midstate form,
+        // and a foreign producer's non-zero starting-nonce work body: none
+        // are §9.6-taggable — the historical verbatim broadcast stands.
+        let reg = [0x51u8, 0x09, 0x00, 0x08, 0x50, 0xB4, 0x01, 0x41, 0x00, 0x00];
+        assert!(law.split_bodies(&tx_required, &paths, &reg).unwrap().is_none());
+        let inactive = [0x53u8, 0x05, 0x00, 0x00];
+        assert!(
+            law.split_bodies(&tx_required, &paths, &inactive)
+                .unwrap()
+                .is_none()
+        );
+        let mut bm1398 = vec![0u8; 148];
+        bm1398[0] = 0x21;
+        bm1398[1] = 0x96;
+        bm1398[3] = 0x04;
+        assert!(
+            law.split_bodies(&tx_required, &paths, &bm1398)
+                .unwrap()
+                .is_none()
+        );
+        let mut foreign =
+            dcentrald_common::s19k_braiins_job::build_s19k_braiins_mining_on_work_body(
+                1,
+                0x2000_0000,
+                [0; 32],
+                [0; 32],
+                1,
+                0x1812_30FA,
+            );
+        foreign[4..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x00]);
+        assert!(
+            law.split_bodies(&tx_required, &paths, &foreign)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn multi_chain_tag_crosscheck_books_match_mismatch_and_error_bins_with_latch() {
+        use dcentrald_common::chain_nonce_space::SerialChainGeneration;
+        let law = MultiChainTagLaw::bind(&[0, 1], SerialChainGeneration::Bm1366).unwrap();
+        let job_response = |tag: u8| {
+            // 9-byte RESULT body: nonce bytes compose the division-law word
+            // big-endian, so the nibble is the low nibble of body[3]; flags
+            // bit 7 marks a job response.
+            let mut body = [0u8; 9];
+            body[3] = tag;
+            body[8] = 0x80;
+            body
+        };
+        // Before any tagged TX committed, the cross-check is inert.
+        law.crosscheck_rx(0, "/dev/ttyS3", &job_response(1));
+        assert_eq!(law.ledger_snapshot().checks(), 0);
+        // (test-only engagement: the transport sets this after a complete
+        // tagged TX — reach in for the pure booking test)
+        law.note_tx_committed();
+        // Match on route 0 / route 1.
+        law.crosscheck_rx(0, "/dev/ttyS3", &job_response(0));
+        law.crosscheck_rx(1, "/dev/ttyS2", &job_response(1));
+        // Cross-chain mismatch both directions + impossible chain bin.
+        law.crosscheck_rx(0, "/dev/ttyS3", &job_response(1));
+        law.crosscheck_rx(1, "/dev/ttyS2", &job_response(0));
+        law.crosscheck_rx(1, "/dev/ttyS2", &job_response(12));
+        // Non-job-response flags and short bodies never book.
+        let mut echo = job_response(1);
+        echo[8] = 0x00;
+        law.crosscheck_rx(0, "/dev/ttyS3", &echo);
+        law.crosscheck_rx(0, "/dev/ttyS3", &job_response(0)[..7]);
+        let snapshot = law.ledger_snapshot();
+        assert_eq!(snapshot.checks(), 5);
+        assert_eq!(snapshot.matched(), 2);
+        assert_eq!(snapshot.mismatched(), 2);
+        assert_eq!(snapshot.out_of_range(), 1);
+        assert!(law.mismatch_warned.load(Ordering::Acquire), "one-shot latch armed");
+        // The shared handle the run() summary reads sees the same counters.
+        let handle = law.ledger_handle_for_test();
+        let shared = handle.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!((shared.checks(), shared.matched()), (5, 2));
+    }
+
+    #[test]
+    fn multi_chain_tag_split_books_wave12_retag_decision_counters() {
+        //  observability: every §9.6 decision on the native-multi
+        // path lands in the shared ledger — tagged per slot, slot-0
+        // degenerate double-booked, verbatim control bodies counted as
+        // not-taggable, per-family totals keyed by the bound generation.
+        use dcentrald_common::chain_nonce_space::{ChainTagProducerPath, SerialChainGeneration};
+        let law = MultiChainTagLaw::bind(&[0, 2], SerialChainGeneration::Bm1368).unwrap();
+        let tx_required = vec![true, true];
+        let paths = ["/dev/ttyS3", "/dev/ttyS1"];
+        let base =
+            dcentrald_common::s19k_braiins_job::build_s19k_braiins_mining_on_work_body(
+                5,
+                0x2000_0000,
+                [0xEE; 32],
+                [0xFF; 32],
+                0x673A_1B2C,
+                0x1812_30FA,
+            );
+        // Two taggable splits (slots 0 and 2 each)…
+        for _ in 0..2 {
+            let bodies = law
+                .split_bodies(&tx_required, &paths, base.as_slice())
+                .unwrap()
+                .expect("taggable");
+            assert_eq!(bodies.len(), 2);
+        }
+        // …one control body degraded to the verbatim broadcast…
+        let reg = [0x51u8, 0x09, 0x00, 0x08, 0x50, 0xB4, 0x01, 0x41, 0x00, 0x00];
+        assert!(law.split_bodies(&tx_required, &paths, &reg).unwrap().is_none());
+        // …and a TX-skip UART that must not book anything.
+        assert!(
+            law.split_bodies(&[false, true], &paths, base.as_slice())
+                .unwrap()
+                .expect("taggable")
+                .len()
+                == 2
+        );
+
+        let ledger = law.ledger_snapshot();
+        let native = ledger.retag(ChainTagProducerPath::NativeMultiUart);
+        assert_eq!(native.tagged(), 5, "2 splits x 2 slots + 1 split x 1 TX-required slot");
+        assert_eq!(native.tagged_by_slot(), [2, 0, 3, 0], "the TX-skip split only books its TX-required slot (2)");
+        assert_eq!(native.slot0_degenerate(), 2, "slot 0 counted in BOTH tagged and degenerate");
+        assert_eq!(native.not_taggable(), 1);
+        assert_eq!(native.refused(), 0);
+        // Per-family: the bound generation is BM1368 (index 2).
+        assert_eq!(ledger.retag_by_generation(), [0, 0, 5, 0]);
+        assert_eq!(ledger.retag_total(), 5);
+        // The AM2 path stays untouched by native-multi decisions.
+        assert_eq!(
+            ledger
+                .retag(ChainTagProducerPath::Am2DualChain)
+                .tagged(),
+            0
+        );
+        // Check-side counters are independent of producer decisions.
+        assert_eq!(ledger.checks(), 0);
+    }
+
+    #[test]
+    fn s19k_multi_send_work_fails_closed_on_an_impossible_bound_slot() {
+        use dcentrald_common::chain_nonce_space::SerialChainGeneration;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let admission = ValidatedSerialChainAdmission::bind_route(
+            serial_route_admission("am3-s21", dcentrald_common::AsicProtocolIdentity::Bm1368),
+            0,
+            "/dev/ttyS3",
+            115_200,
+            108,
+            serial_window(0x1368, &vec![0; 108]),
+        )
+        .unwrap();
+        let (execution, _terminal) =
+            execution_fence_domain(SerialSessionToken::from_validated_for_test(&admission));
+        let mut peers = Vec::new();
+        let mut backends = Vec::new();
+        for (slot, path) in [(0u8, "/dev/ttyS3"), (1u8, "/dev/ttyS2")] {
+            let (mut master, mut slave) = (-1, -1);
+            // SAFETY: openpty writes two new descriptors; optional args null.
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                },
+                0
+            );
+            // SAFETY: each newly returned descriptor is consumed once.
+            let master = unsafe { std::fs::File::from_raw_fd(master) };
+            // SAFETY: the separate slave descriptor, consumed once.
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            let backend =
+                SerialChainBackend::open(slot, &format!("/proc/self/fd/{}", slave.as_raw_fd()), 115_200)
+                    .unwrap();
+            backend.set_response_len(BM1362_RESP_BODY_LEN);
+            backend.set_nonblocking().unwrap();
+            peers.push((master, slave));
+            backends.push(backend);
+        }
+        // A rogue law (impossible slot on a taggable body — unreachable
+        // through MultiChainTagLaw::bind) must fail the WHOLE attempt
+        // closed: no bytes reach either UART.
+        let rogue_ledger: Arc<Mutex<dcentrald_common::chain_nonce_space::ChainTagLedger>> =
+            Arc::new(Mutex::new(Default::default()));
+        let rogue = MultiChainTagLaw {
+            slots: vec![0, 5],
+            generation: SerialChainGeneration::Bm1368,
+            ledger: Arc::clone(&rogue_ledger),
+            tagged_tx_committed: AtomicBool::new(false),
+            split_logged: AtomicBool::new(true),
+            mismatch_warned: AtomicBool::new(false),
+        };
+        let multi = MultiTtyTransport {
+            paths: vec!["/dev/ttyS3", "/dev/ttyS2"],
+            tx_required: vec![true, true],
+            backends,
+            execution,
+            native_exact_mapping: true,
+            next: AtomicUsize::new(0),
+            last_rx: AtomicUsize::new(0),
+            pending_rx: Mutex::new(VecDeque::new()),
+            quiet_probe_not_before: Mutex::new(Vec::new()),
+            s21_full_unit: None,
+            chain_tag_law: Some(rogue),
+        };
+        let body =
+            dcentrald_common::s19k_braiins_job::build_s19k_braiins_mining_on_work_body(
+                1,
+                0x2000_0000,
+                [0; 32],
+                [0; 32],
+                1,
+                0x1812_30FA,
+            );
+        let attempt = SerialWorkTransport::s19k_multi_send_work_unfenced(&multi, &body);
+        assert!(attempt.error.is_some());
+        assert!(!attempt.receipt.any_committed());
+        assert!(attempt.receipt.paths.iter().all(|p| !p.committed));
+        for (master, _) in &peers {
+            let mut poll = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized poll descriptor; zero wait.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 0) }, 0);
+        }
+        // : the fail-closed refusal was BOOKED as a ledger decision
+        // (slot 0's tagged body was dispatched through the split loop before
+        // the impossible slot 5 refused — both decisions visible).
+        let booked = rogue_ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let native = booked.retag(
+            dcentrald_common::chain_nonce_space::ChainTagProducerPath::NativeMultiUart,
+        );
+        assert_eq!(native.tagged(), 1, "slot 0's body was retagged before the refusal");
+        assert_eq!(native.refused(), 1, "impossible slot 5 refused (fail-closed, counted)");
+        assert_eq!(booked.retag_by_generation()[SerialChainGeneration::Bm1368.index()], 1);
+    }
+
+    #[test]
+    fn s19k_bm1366_closed_body_split_reaches_the_wire_per_chain() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // S19k-native shape: the canonical route table is chain 0→ttyS3,
+        // 1→ttyS2, 2→ttyS1. Use the sparse 1+2 pair so both paths carry
+        // NON-zero tags (the slot-0 identity is pinned separately).
+        let admission = ValidatedSerialChainAdmission::bind_route(
+            serial_route_admission("am3-s19xp", dcentrald_common::AsicProtocolIdentity::Bm1366),
+            1,
+            "/dev/ttyS2",
+            115_200,
+            110,
+            serial_window(0x1366, &vec![0; 110]),
+        )
+        .unwrap();
+        let (execution, terminal) =
+            execution_fence_domain(SerialSessionToken::from_validated_for_test(&admission));
+        let routes = [
+            (1u8, "/dev/ttyS2"),
+            (2u8, "/dev/ttyS1"),
+        ];
+        let mut peers = Vec::new();
+        let mut backends = Vec::new();
+        for &(slot, path) in &routes {
+            let (mut master, mut slave) = (-1, -1);
+            // SAFETY: openpty writes two new descriptors; optional args null.
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                },
+                0
+            );
+            // SAFETY: each newly returned descriptor is consumed once.
+            let master = unsafe { std::fs::File::from_raw_fd(master) };
+            // SAFETY: the separate slave descriptor, consumed once.
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            let backend =
+                SerialChainBackend::open(slot, &format!("/proc/self/fd/{}", slave.as_raw_fd()), 115_200)
+                    .unwrap();
+            backend.set_response_len(BM1366_UART_RESP_BODY_LEN);
+            backend.set_nonblocking().unwrap();
+            peers.push((master, slave));
+            backends.push(backend);
+        }
+        let transport = SerialWorkTransport::Multi(MultiTtyTransport {
+            paths: routes.iter().map(|(_, path)| *path).collect(),
+            tx_required: vec![true; backends.len()],
+            backends,
+            execution,
+            native_exact_mapping: true,
+            next: AtomicUsize::new(0),
+            last_rx: AtomicUsize::new(0),
+            pending_rx: Mutex::new(VecDeque::new()),
+            quiet_probe_not_before: Mutex::new(Vec::new()),
+            s21_full_unit: None,
+            chain_tag_law: Some(
+                MultiChainTagLaw::bind(
+                    &routes.iter().map(|&(slot, _)| slot).collect::<Vec<_>>(),
+                    dcentrald_common::chain_nonce_space::SerialChainGeneration::Bm1366,
+                )
+                .unwrap(),
+            ),
+        });
+        // The REAL S19k `21 36` packer output — the body the track-1/native
+        // dispatch loop queues.
+        let base = dcentrald_common::s19k_braiins_job::build_s19k_braiins_mining_on_work_body(
+            2,
+            0x2000_0000,
+            [0x11; 32],
+            [0x22; 32],
+            0x673A_1B2C,
+            0x1812_30FA,
+        );
+        let sent = transport.send_work_with_receipt(&base);
+        assert!(sent.error.is_none());
+        assert!(sent.receipt.all_required_committed());
+        for (idx, (master, _)) in peers.iter_mut().enumerate() {
+            let slot = routes[idx].0;
+            let mut expected = base;
+            dcentrald_common::chain_nonce_space::retag_serial_work_body(&mut expected, slot)
+                .unwrap();
+            let mut poll = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized poll descriptor; bounded local wait.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 1_000) }, 1);
+            let mut observed = vec![0u8; base.len() + 4];
+            master.read_exact(&mut observed).unwrap();
+            assert_eq!(&observed[..2], &[0x55, 0xaa]);
+            assert_eq!(&observed[2..2 + base.len()], &expected[..]);
+            // Per-path CRC follows the TAGGED body (send_work wraps).
+            assert_eq!(
+                &observed[2 + base.len()..],
+                &dcentrald_hal::serial_chain::crc16_public(&expected).to_be_bytes()
+            );
+            assert_eq!(&expected[4..8], &[0, 0, 0, slot]);
+        }
+        let _ = terminal.revoke();
+    }
+
+    #[test]
+    fn native_route_tables_carry_one_chain_per_uart() {
+        use dcentrald_hal::platform::amlogic::{S21_UARTS, S19K_NATIVE_LOGICAL_CHAIN_ROUTES};
+        // S19k native: three logical chains, three distinct UARTs.
+        let routes = S19K_NATIVE_LOGICAL_CHAIN_ROUTES;
+        assert_eq!(routes.len(), 3);
+        assert_eq!(
+            routes.map(|route| (route.logical_chain, route.uart)),
+            [(0, "/dev/ttyS3"), (1, "/dev/ttyS2"), (2, "/dev/ttyS1")]
+        );
+        // S21 / modern AML: physical slot i rides S21_UARTS[i].
+        assert_eq!(S21_UARTS, ["/dev/ttyS3", "/dev/ttyS2", "/dev/ttyS1"]);
+        // Both tables stay inside the §9.6 runtime_chain[4] bound.
+        assert!(routes
+            .iter()
+            .all(|route| route.logical_chain < dcentrald_common::chain_nonce_space::RUNTIME_CHAIN_SLOTS as u8));
     }
 
     #[test]
@@ -30997,9 +34586,70 @@ mod tests {
                     (0x51, 0, 0xb9, 0x4480),
                     (0x51, 0, 0x3c, 0x80008dee)
                 ]));
+            // Staged 25 MHz PLL0 ramp (75..480 MHz), dynamic HCN (distinct for
+            // 65-chip S21 Pro vs 91-chip S21 XP), PLL1 0x60 reclock x2, and
+            // FastUART 0x28 3.125M upgrade.
+            assert!(
+                registers
+                    .iter()
+                    .filter(|(op, _, reg, _)| *op == 0x51 && *reg == 0x08)
+                    .count()
+                    >= 17
+            );
+            let expected_hcn =
+                dcentrald_asic::drivers::bm1370::Bm1370Driver::dynamic_hash_counting_number(
+                    count,
+                    geometry.applied_frequency_mhz,
+                );
+            assert!(registers.contains(&(0x51, 0, 0x10, expected_hcn)));
+            assert_eq!(
+                registers
+                    .iter()
+                    .filter(|entry| **entry == (0x51, 0, 0x60, BM1370_PLL1_400MHZ_RECLOCK))
+                    .count(),
+                2
+            );
+            assert!(registers.contains(&(0x51, 0, 0x28, BM1370_FAST_UART_3M125)));
             let _fenced = terminal.revoke();
             assert!(serial.send_work(&work).is_err());
         }
+    }
+
+    #[test]
+    fn bm1366_xp_full_header_frame_reproduces_captured_tx_and_crc() {
+        // Published S19 XP UART trace, TX line 1305 (ID 0xa0).
+        let captured = hex::decode(concat!(
+            "55aa2136a00100000000f8952419ff16af64",
+            "5c6969292c0f53ba3aef039b9c638fe79c7848f99aaf94db0c9da0dc89264a61",
+            "000000000c000000659049105857dda2478a5e7cccfe036fe8be8ef8c25721d4",
+            "00000020472f",
+        ))
+        .unwrap();
+        let profile = modern_s21_profile("am3-s19xp", dcentrald_common::AsicProtocolIdentity::Bm1366);
+        assert!(profile.is_some());
+        let body = serial_native_full_header_work(
+            profile,
+            captured[4],
+            u32::from_le_bytes(captured[82..86].try_into().unwrap()),
+            u32::from_le_bytes(captured[10..14].try_into().unwrap()),
+            u32::from_le_bytes(captured[14..18].try_into().unwrap()),
+            &reverse_32bit_words(captured[18..50].try_into().unwrap()),
+            &reverse_32bit_words(captured[50..82].try_into().unwrap()),
+        );
+        let mut wire = vec![0x55, 0xaa];
+        wire.extend_from_slice(&body);
+        wire.extend_from_slice(&dcentrald_hal::serial_chain::crc16_public(&body).to_be_bytes());
+        assert_eq!(wire, captured);
+
+        // The exact modern multi-UART path can still tag another chain.
+        let mut tagged = body.clone();
+        assert_eq!(
+            dcentrald_common::chain_nonce_space::retag_serial_work_body(&mut tagged, 2),
+            Ok(dcentrald_common::chain_nonce_space::ChainTagRetag::Tagged { chain_slot: 2 })
+        );
+        assert_eq!(&tagged[..4], &[0x21, 0x36, 0xa0, 1]);
+        assert_eq!(&tagged[4..8], &[0, 0, 0, 2]);
+        assert_eq!(&tagged[8..], &body[8..]);
     }
 
     #[test]
@@ -31068,14 +34718,23 @@ mod tests {
             entry.ntime = 1231006505;
             entry.nbits = 0x1d00ffff;
             entry.share_target = dcentrald_stratum::work::difficulty_to_target(1.0);
-            let work = serial_full_header_work(
-                0,
+            let mut bookkeeping =
+                bm1366_xp_bookkeeping(serial_job_id_increment(0x1366, true).unwrap());
+            for _ in 0..6 {
+                bookkeeping.take_dispatch();
+            }
+            let job_id = bookkeeping.take_dispatch().job_id;
+            assert_eq!(job_id, 0x90);
+            let work = serial_native_full_header_work(
+                Some(profile),
+                job_id,
                 1,
                 entry.nbits,
                 entry.ntime,
                 &entry.merkle_root,
                 &entry.prev_block_hash,
             );
+            let expected_envelope = 0x36;
             let expected_work = work.clone();
             let peer = std::thread::spawn(move || {
                 let mut master = master;
@@ -31098,6 +34757,7 @@ mod tests {
                     master.read_exact(&mut prefix).unwrap();
                     assert_eq!(&prefix[..2], &[0x55, 0xaa]);
                     if prefix[2] == 0x21 {
+                        assert_eq!(prefix[3], expected_envelope);
                         let mut frame = vec![0; expected_work.len() + 2];
                         frame[..2].copy_from_slice(&prefix[2..]);
                         master.read_exact(&mut frame[2..]).unwrap();
@@ -31109,7 +34769,8 @@ mod tests {
                         );
                         assert_eq!(queries, 2);
                         let mut reply = vec![0xaa, 0x55];
-                        reply.extend_from_slice(&[0x1d, 0xac, 0x2b, 0x7c, 0, 0, 0, 0, 0x90]);
+                        // Literal full-header job 0x90 / small-core 7, with CRC5.
+                        reply.extend_from_slice(&[0x1d, 0xac, 0x2b, 0x7c, 0, 0x97, 0, 0, 0x97]);
                         master.write_all(&reply).unwrap();
                         return (master, assigned, registers);
                     }
@@ -31167,10 +34828,24 @@ mod tests {
             };
             let nonce = u32::from_le_bytes(body[..4].try_into().unwrap());
             assert_eq!(nonce, 2083236893);
-            assert!(dcentrald_stratum::share_pipeline::validate_full_header(
-                &serial_build_header(&entry, 1, nonce),
-                &entry.share_target
-            ));
+            let mut history = WorkHistoryRing::with_default_depth();
+            let mut decoy = entry.clone();
+            decoy.ntime += 1;
+            history.push(0x10, decoy);
+            history.push(job_id, entry);
+            let rx_job = serial_full_header_job_id(body[5], true);
+            let version_bits = u16::from_be_bytes([body[6], body[7]]);
+            let (matched, version, _) = serial_find_pool_share(
+                history.iter_newest_first(rx_job),
+                nonce,
+                version_bits,
+                false,
+                body[4],
+                false,
+            )
+            .expect("upper-half BM1366 XP job must resolve the target-valid header");
+            assert_eq!(matched.ntime, 1231006505);
+            assert_eq!(version, 1);
             let (_master, assigned, registers) = peer.join().unwrap();
             assert_eq!(
                 assigned,
@@ -31178,12 +34853,18 @@ mod tests {
                     .map(|i| i * (256u16 / u16::from(count)) as u8)
                     .collect::<Vec<_>>()
             );
-            // Independent literal bytes from held ESP-Miner BM1366 S19XP dump.
+            // Independent literal bytes from held ESP-Miner BM1366 S19XP dump,
+            // plus dynamic HCN for (110 chips, 400 MHz) and FastUART 0x28 1Mbaud.
             assert!(registers.contains(&(0x51, 0, 0x18, 0xff0fc100)));
             assert!(registers.contains(&(0x51, 0, 0x58, 0x02111111)));
             assert!(registers.contains(&(0x41, 0, 0x2c, 0x007c0003)));
-            assert!(registers.contains(&(0x51, 0, 0x10, 0x151c)));
-            assert!(!registers.iter().any(|(_, _, reg, _)| *reg == 0x28));
+            let expected_hcn =
+                dcentrald_asic::drivers::bm1366::Bm1366Driver::dynamic_hash_counting_number(
+                    count,
+                    geometry.applied_frequency_mhz,
+                );
+            assert!(registers.contains(&(0x51, 0, 0x10, expected_hcn)));
+            assert!(registers.contains(&(0x51, 0, 0x28, BM1366_FAST_UART_1MBPS)));
             assert!(!registers
                 .iter()
                 .any(|(_, _, reg, value)| *reg == 0x10 && *value == 0x115a));
@@ -31490,7 +35171,9 @@ mod tests {
                 next: AtomicUsize::new(0),
                 last_rx: AtomicUsize::new(0),
                 pending_rx: Mutex::new(VecDeque::new()),
+                quiet_probe_not_before: Mutex::new(Vec::new()),
                 s21_full_unit: None,
+                chain_tag_law: None, // register-fence pin; no work TX on this path
             });
             assert!(transport.write_reg_broadcast(0x08, 0x50d2_0141).is_err()); //525MHz outside this profile.
             transport.write_reg_broadcast(0x08, 0x50b4_0141).unwrap(); //450MHz.
@@ -31524,6 +35207,206 @@ mod tests {
                 assert_eq!(unsafe { libc::poll(&mut poll, 1, 0) }, 0);
             }
         }
+    }
+
+    #[test]
+    fn hp02_silent_sibling_does_not_head_of_line_block_multi_uart_pickup() {
+        // HP-02 (2026-11-03, hash-parity round 2): in the S21/BM1368
+        // multi-UART nonce round, one RX-silent chain used to serialize all
+        // chains' pickup behind its ~100 ms VTIME=1 read overshoot — the
+        // degraded-mode pickup ceiling fell to ~210 frames/s against the
+        // ~364 frames/s diff-128 demand at stock S21 200 TH/s (report math:
+        // 200e12 / (2^32 x 128) ~= 364/s unit-wide, ~121/s per chain, one
+        // frame every ~8.2 ms per chain). With the poll-gated read
+        // (`read_response_timeout`) plus the quiet-sibling probe budget in
+        // THIS transport's round, a silent route costs one bounded slot per
+        // probe interval and healthy routes' pickup stays far above demand.
+        // This drives the REAL MultiTtyTransport round over three PTYs with
+        // the middle route silent.
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        const FRAMES_PER_HEALTHY_CHAIN: usize = 16;
+        let admission = ValidatedSerialChainAdmission::bind_route(
+            serial_route_admission("am3-s21", dcentrald_common::AsicProtocolIdentity::Bm1368),
+            0,
+            "/dev/ttyS1",
+            3_000_000,
+            108,
+            serial_window(0x1368, &vec![0; 108]),
+        )
+        .unwrap();
+        let (execution, terminal) =
+            execution_fence_domain(SerialSessionToken::from_validated_for_test(&admission));
+        let routes: Vec<_> = dcentrald_hal::platform::amlogic::S21_UARTS
+            .into_iter()
+            .enumerate()
+            .collect();
+        let mut peers = Vec::new();
+        let mut backends = Vec::new();
+        for &(slot, _) in &routes {
+            // Body 7 isolates transport fairness from the body-9 CRC parser.
+            let (backend, master, slave) = s21_transport_test_pty(
+                slot as u8,
+                dcentrald_hal::serial_chain::BM139X_RESP_BODY_LEN,
+            );
+            peers.push((master, slave));
+            backends.push(backend);
+        }
+        // Route 1 (middle) stays RX-silent for the whole drain; routes 0 and
+        // 2 each carry a 16-frame burst — the report's curtailment /
+        // partial-death shape at full two-chain demand.
+        let frame = [0xaa, 0x55, 1, 2, 3, 4, 5, 6, 7];
+        for (index, (master, slave)) in peers.iter_mut().enumerate() {
+            if index != 1 {
+                for _ in 0..FRAMES_PER_HEALTHY_CHAIN {
+                    master.write_all(&frame).unwrap();
+                }
+            }
+            let mut poll = libc::pollfd {
+                fd: slave.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let expected: i32 = if index != 1 { 1 } else { 0 };
+            // SAFETY: one local initialized pollfd per owned PTY end; a
+            // bounded wait proves the burst is queued before the clock
+            // starts (and that the silent route really is silent).
+            assert_eq!(
+                unsafe { libc::poll(&mut poll, 1, 500) },
+                expected,
+                "route {index} readiness mismatch before the timed drain"
+            );
+        }
+        let transport = SerialWorkTransport::Multi(MultiTtyTransport {
+            paths: routes.iter().map(|(_, path)| *path).collect(),
+            tx_required: vec![true; backends.len()],
+            backends,
+            execution,
+            native_exact_mapping: true,
+            next: AtomicUsize::new(0),
+            last_rx: AtomicUsize::new(0),
+            pending_rx: Mutex::new(VecDeque::new()),
+            quiet_probe_not_before: Mutex::new(Vec::new()),
+            s21_full_unit: None,
+            chain_tag_law: None,
+        });
+        let expected_frames = 2 * FRAMES_PER_HEALTHY_CHAIN;
+        let started = Instant::now();
+        let mut frames = 0usize;
+        while frames < expected_frames {
+            match transport.read_nonce_response() {
+                Ok(Some(_)) => frames += 1,
+                Ok(None) => {}
+                Err(error) => panic!("multi round failed: {error:#}"),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "healthy chains starved behind the silent sibling ({frames}/{expected_frames})"
+            );
+        }
+        let elapsed = started.elapsed();
+        let frames_per_s = frames as f64 / elapsed.as_secs_f64();
+        // Pre-HP-02 the silent route alone blocked every round >= ~100 ms,
+        // putting the ceiling at ~210 frames/s — below the 364/s demand.
+        // The 364/s threshold is the report's full-unit diff-128 demand.
+        assert!(
+            frames_per_s >= 364.0,
+            "pickup {frames_per_s:.0} frames/s is below the 364/s diff-128 full-unit demand ({elapsed:?} for {frames} frames)"
+        );
+        let _fenced = terminal.revoke();
+    }
+
+    #[test]
+    fn native_s21_uart_disconnect_surfaces_while_two_siblings_have_nonces() {
+        use std::io::Write;
+
+        let admission = ValidatedSerialChainAdmission::bind_route(
+            serial_route_admission("am3-s21", dcentrald_common::AsicProtocolIdentity::Bm1368),
+            0,
+            "/dev/ttyS1",
+            3_000_000,
+            108,
+            serial_window(0x1368, &[0; 108]),
+        )
+        .unwrap();
+        let (execution, terminal) =
+            execution_fence_domain(SerialSessionToken::from_validated_for_test(&admission));
+        let frame = [
+            0xaa, 0x55, 0x40, 0x1b, 0x16, 0x52, 0x00, 0x4f, 0x66, 0x5f, 0x8d,
+        ];
+        let mut masters = Vec::new();
+        let mut backends = Vec::new();
+        for slot in 0..3 {
+            let (backend, mut master, _slave) = s21_transport_test_pty(
+                slot,
+                dcentrald_hal::serial_chain::BM1366_UART_RESP_BODY_LEN,
+            );
+            if slot != 1 {
+                master.write_all(&frame.repeat(2)).unwrap();
+                masters.push(master);
+            }
+            backends.push(backend);
+        }
+        let transport = SerialWorkTransport::Multi(MultiTtyTransport {
+            backends,
+            paths: dcentrald_hal::platform::amlogic::S21_UARTS.to_vec(),
+            tx_required: vec![true; 3],
+            execution,
+            native_exact_mapping: true,
+            next: AtomicUsize::new(0),
+            last_rx: AtomicUsize::new(0),
+            pending_rx: Mutex::new(VecDeque::new()),
+            quiet_probe_not_before: Mutex::new(Vec::new()),
+            s21_full_unit: None,
+            chain_tag_law: None,
+        });
+        assert_eq!(masters.len(), 2);
+        assert_eq!(
+            transport.read_nonce_response().unwrap().unwrap(),
+            frame[2..]
+        );
+        assert_eq!(transport.last_rx_path(), Some("/dev/ttyS3"));
+        for read in 1..=3 {
+            let observed = transport.read_nonce_response();
+            eprintln!("required middle UART closed, read {read}: {observed:?}");
+            let error = observed.expect_err("busy sibling concealed required UART disconnect");
+            assert!(format!("{error:#}").contains("required native UART /dev/ttyS2"));
+        }
+        let _fenced = terminal.revoke();
+    }
+
+    fn s21_transport_test_pty(
+        slot: u8,
+        response_body_len: usize,
+    ) -> (SerialChainBackend, std::fs::File, std::fs::File) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty writes two owned descriptors with no optional arguments.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        // SAFETY: these are the two distinct descriptors returned above, consumed once.
+        let master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let backend = SerialChainBackend::open(
+            slot,
+            &format!("/proc/self/fd/{}", slave.as_raw_fd()),
+            115_200,
+        )
+        .unwrap();
+        backend.set_response_len(response_body_len);
+        (backend, master, slave)
     }
 
     #[test]
@@ -31618,9 +35501,22 @@ mod tests {
             dcentrald_common::AsicProtocolIdentity::Bm1368
         )
         .is_err());
+        assert_eq!(
+            IndustrialSerialPllPolicy::for_route(
+                "am3-t21",
+                dcentrald_common::AsicProtocolIdentity::Bm1368
+            )
+            .unwrap(),
+            IndustrialSerialPllPolicy::T21Bm1368ShippedConfig
+        );
         assert!(IndustrialSerialPllPolicy::for_route(
             "am3-t21",
-            dcentrald_common::AsicProtocolIdentity::Bm1368
+            dcentrald_common::AsicProtocolIdentity::Bm1370
+        )
+        .is_err());
+        assert!(IndustrialSerialPllPolicy::for_route(
+            "amlogic-s21plus",
+            dcentrald_common::AsicProtocolIdentity::Bm1370
         )
         .is_err());
     }
@@ -32227,7 +36123,7 @@ mod tests {
             );
         }
         assert!(production.contains("set_fan_speed_checked_blocking("));
-        assert!(production.contains("NoPic quiet fan coast-down worker failed"));
+        assert!(production.contains("optional quiet request was not admitted after checked cutoff"));
     }
 
     #[test]
@@ -32262,11 +36158,11 @@ mod tests {
         assert!(production.contains("serial_live_night_fan_pwm("));
         assert!(production.contains("dcentrald_common::night_power::serial_live_fan_pwm("));
         assert!(
-            production.contains("\"Amlogic proportional fan command/readback\""),
+            production.contains("io.submit_until(FanIoOperation::Command(pwm), completion.ticket.deadline)"),
             "Amlogic proportional tick must remain a live fan command site"
         );
         assert!(
-            production.contains("\"AM2 BM1362 runtime fan command/readback\""),
+            production.contains("io.submit(FanIoOperation::CommandAndSample(pwm), FAN_IO_DEADLINE)"),
             "AM2 tick must remain a live fan command site"
         );
         assert!(production.contains("S19K_TRACK1_LEFTOVER_FAN_PWM"));
@@ -32433,10 +36329,10 @@ mod tests {
         );
 
         let amlogic_tick = production
-            .split("_ = thermal_timer.tick()")
+            .split("CoolingContinuation::NoPicSample { temperatures: temperature_snapshot, acquired_at, .. } =>")
             .nth(1)
-            .expect("Amlogic thermal tick")
-            .split("_ = am2_thermal_timer.tick()")
+            .expect("Amlogic owned thermal continuation")
+            .split("CoolingContinuation::NoPicCommand { finish, .. } =>")
             .next()
             .expect("bounded Amlogic tick");
         let amlogic_stale = amlogic_tick
@@ -33396,18 +37292,20 @@ mod tests {
 
         let platform = SimPlatform::new(SimModel::S19Pro);
         let service = platform.open_i2c_service(0).unwrap();
+        // An acknowledged queue operation proves startup I/O has retired.
+        service.set_timeout(10).expect("simulated management worker ready");
         let stale_clone = service.clone();
         let mut guard = Am2PsuRuntimeGuard::new();
 
         guard.set_management_fabric(service).unwrap();
         assert!(guard.set_management_fabric(stale_clone.clone()).is_err());
+        let _service_startup_trace = platform.drain_i2c_trace().unwrap();
         guard.latch_management_fabric_terminally().unwrap();
         let transition = guard
             .management_fabric_transition
             .as_ref()
             .expect("positive terminal transition retained by the AM2 guard");
         assert!(transition.no_controller_mutation_stage_in_flight());
-        let _service_startup_trace = platform.drain_i2c_trace().unwrap();
 
         let error = stale_clone
             .write_bytes(0x10, &[0x55, 0xAA, 0x04, 0x81, 0x01, 0x86])
@@ -33807,6 +37705,7 @@ mod tests {
         pwm: std::sync::atomic::AtomicU8,
         minimum_motion_pwm: std::sync::atomic::AtomicU8,
         fail_on_command: std::sync::atomic::AtomicUsize,
+        block_next_sample: Mutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         commands: Mutex<Vec<u8>>,
     }
 
@@ -33840,6 +37739,10 @@ mod tests {
         }
 
         fn get_per_fan_rpm(&self) -> Vec<(u8, u32)> {
+            if let Some((entered, hold)) = self.block_next_sample.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = hold.recv();
+            }
             let pwm = self.get_speed_pwm();
             let minimum_motion_pwm = self.minimum_motion_pwm.load(Ordering::Acquire).max(1);
             let rpm = if pwm == 0 {
@@ -34241,34 +38144,128 @@ mod tests {
 
     #[test]
     fn bm1362_pool_disconnect_requires_announced_authority_and_uart_commit() {
-        let mut startup = Am2PoolDisconnectSafety::default();
+        let mut startup = SerialPoolDisconnectSafety::default();
         assert!(!startup.observe(false, false, 0, false)); // initial
         assert!(!startup.observe(false, false, 0, false)); // Connecting
         assert!(!startup.observe(false, false, 0, false)); // Authorized
         assert!(!startup.observe(true, true, 0, false)); // Mining, no work yet
         assert!(!startup.observe(false, true, 0, false)); // loss before commit
 
-        let mut committed = Am2PoolDisconnectSafety::default();
+        let mut committed = SerialPoolDisconnectSafety::default();
         assert!(!committed.observe(true, true, 0, false));
         assert!(!committed.observe(true, true, 1, false));
         assert!(committed.observe(false, true, 1, false));
         assert!(!committed.observe(false, true, 2, false)); // one terminal receipt
 
-        let mut donating_without_job = Am2PoolDisconnectSafety::default();
+        let mut donating_without_job = SerialPoolDisconnectSafety::default();
         assert!(!donating_without_job.observe(true, true, 0, false));
         assert!(!donating_without_job.observe(false, true, 0, false));
 
         // Status and UART events are produced on different threads. If the
         // loss arrives first, observing the later physical commit while the
         // current state remains false must still trip.
-        let mut reordered = Am2PoolDisconnectSafety::default();
+        let mut reordered = SerialPoolDisconnectSafety::default();
         assert!(!reordered.observe(true, true, 0, false));
         assert!(!reordered.observe(false, true, 0, false));
         assert!(reordered.observe(false, true, 1, false));
 
-        let mut explicitly_allowed = Am2PoolDisconnectSafety::default();
+        let mut explicitly_allowed = SerialPoolDisconnectSafety::default();
         assert!(!explicitly_allowed.observe(true, true, 1, true));
         assert!(!explicitly_allowed.observe(false, true, 1, true));
+    }
+
+    #[test]
+    fn bm1366_xp_pool_loss_during_work_send_requires_exact_nopic_cut() {
+        struct WithheldWorkReceipt {
+            started: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+            shutdown: CancellationToken,
+            envelope: u8,
+        }
+
+        impl SerialActorBackend for WithheldWorkReceipt {
+            fn actor_send_work(&self, body: &[u8]) -> SerialWorkTxAttempt {
+                assert_eq!(body.len(), 84);
+                assert_eq!(&body[..4], &[0x21, self.envelope, 0x90, 1]);
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                self.shutdown.cancel();
+                SerialWorkTxAttempt {
+                    receipt: SerialWorkTxReceipt {
+                        paths: vec![SerialPathTxReceipt {
+                            path: "/dev/ttyS3".to_string(),
+                            committed: true,
+                            error: None,
+                        }],
+                    },
+                    error: None,
+                }
+            }
+
+            fn actor_read_nonce_response(&self) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+        }
+
+        assert!(serial_pool_disconnect_owner(SerialActorTopology::LegacyNoPic, true).is_none());
+        assert!(serial_pool_disconnect_owner(SerialActorTopology::ExactS19kTrack1, true).is_none());
+        assert!(serial_pool_disconnect_owner(SerialActorTopology::ExactNoPic, false).is_none());
+        for (target, envelope) in [("am3-s19xp", 0x36), ("am3-s19jxp", 0x36)] {
+            let profile =
+                modern_s21_profile(target, dcentrald_common::AsicProtocolIdentity::Bm1366);
+            let topology = SerialActorTopology::admit(true, false, false, true).unwrap();
+            let owner = serial_pool_disconnect_owner(topology, profile.is_some());
+            assert_eq!(owner, Some("native Amlogic BM1366 XP"));
+            let frame = serial_native_full_header_work(
+                profile, 0x90, 0x2000_0000, 0x1d00_ffff, 1231006505, &[0; 32], &[0; 32],
+            );
+
+            let shutdown = CancellationToken::new();
+            let (started, tx_in_flight) = std::sync::mpsc::channel();
+            let (complete, release) = std::sync::mpsc::channel();
+            let (event_tx, _event_rx) = mpsc::channel(4);
+            let committed_epoch = Arc::new(AtomicU64::new(0));
+            let actor_epoch = Arc::clone(&committed_epoch);
+            let actor = std::thread::spawn(move || {
+                run_serial_io_actor(
+                    WithheldWorkReceipt { started, release, shutdown: shutdown.clone(), envelope },
+                    Arc::new(Mutex::new(VecDeque::from([SerialQueuedTx::control(frame)]))),
+                    event_tx,
+                    shutdown,
+                    Arc::new(AtomicU64::new(0)),
+                    actor_epoch,
+                    owner.is_some(),
+                    false,
+                    1,
+                    true,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(AtomicU8::new(0xff)),
+                    None,
+                    None,
+                )
+            });
+            tx_in_flight.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut loss = SerialPoolDisconnectSafety::default();
+            assert!(!loss.observe(true, true, 0, false));
+            assert!(!loss.observe(false, true, committed_epoch.load(Ordering::Acquire), false));
+            complete.send(()).unwrap();
+            assert!(matches!(actor.join().unwrap(), SerialActorExit::Cancelled));
+            let observed = committed_epoch.load(Ordering::Acquire);
+            assert_eq!(observed, 1);
+            assert!(loss.observe(false, true, observed, false));
+            assert!(!loss.observe(false, true, observed, false));
+
+            let mut after_commit = SerialPoolDisconnectSafety::default();
+            assert!(!after_commit.observe(true, true, observed, false));
+            assert!(after_commit.observe(false, true, observed, false));
+            let mut intentional = SerialPoolDisconnectSafety::default();
+            assert!(!intentional.observe(true, true, observed, true));
+            assert!(!intentional.observe(false, true, observed, true));
+        }
     }
 
     #[test]
@@ -34337,6 +38334,8 @@ mod tests {
             SerialRouteDomains::claim(&mut watchdog, ExactSerialRoute::Am2Bm1362).unwrap();
         let actor_owner = domains.take_am2_actor_owner().unwrap();
         let mut threads = SerialRuntimeThreads::new();
+        let fan: Arc<dyn FanAccess> = Arc::new(MotionFanMock::default());
+        threads.bind_fan_io(Arc::clone(&fan)).unwrap();
         threads.activate_am2(actor_owner).unwrap();
 
         let (serial, api) = domains.begin_closeout().unwrap().split_for_closeout();
@@ -34351,13 +38350,15 @@ mod tests {
         let actor_admission = serial.take_actor_closeout_admission().unwrap();
         let reset = serial.take_am2_reset_closeout().unwrap();
         let actors = threads
-            .stop_and_join(Duration::ZERO, Some(actor_admission))
+            .stop_and_join(Duration::from_secs(1), Some(actor_admission))
             .await
             .into_am2_receipt()
             .unwrap();
 
         assert!(serial.is_complete());
         assert!(serial.authorizes_am2_actors(&actors));
+        assert!(actors.joined(Am2SerialThreadSlot::FanIo));
+        assert!(threads.fan_io.as_ref().unwrap().matches(&fan));
         assert!(reset.run_scope().same_run(serial.run_scope()));
         assert!(reset.was_never_attempted());
         assert!(reset.safe_without_reset_mutation());
@@ -34810,6 +38811,7 @@ mod tests {
         let sidecar = Arc::new(S19kSubmittedShareOriginSidecar::default());
         let share = dcentrald_stratum::types::ValidShare {
             work_generation: dcentrald_stratum::WorkGeneration { session: 4, job: 9 },
+            pool_target_difficulty: 1.0,
             worker_name: "worker".to_string(),
             job_id: "pool-job".to_string(),
             extranonce2: "00000001".to_string(),
@@ -34860,6 +38862,7 @@ mod tests {
         let sidecar = S19kSubmittedShareOriginSidecar::default();
         let template = dcentrald_stratum::types::ValidShare {
             work_generation: dcentrald_stratum::WorkGeneration { session: 8, job: 1 },
+            pool_target_difficulty: 1.0,
             worker_name: "worker".to_string(),
             job_id: "bounded-job".to_string(),
             extranonce2: "00000001".to_string(),
@@ -34932,10 +38935,12 @@ mod tests {
             1,
             true,
             DEFAULT_SERIAL_RX_FOLLOWUP_DRAIN,
+            0,
             None,
             None,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU8::new(0xFF)),
+            None,
             None,
         );
         (
@@ -34954,6 +38959,7 @@ mod tests {
             entry: WorkEntry {
                 generation: 11,
                 work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+                pool_target_difficulty: 1.0,
                 job_id: "fake-pool-job".to_string(),
                 extranonce2: "00000000".to_string(),
                 ntime: 0,
@@ -34978,6 +38984,271 @@ mod tests {
         assert!(matches!(exit, SerialActorExit::Cancelled));
         assert_eq!(progress, 3);
         assert_eq!(committed, 0);
+    }
+
+    /// FIX-H / H-01 test runner: one primary read returning the first frame
+    /// of a burst, then `buffered` frames already staged in the transport,
+    /// with the actor cancelled right after the primary read so exactly one
+    /// loop iteration runs. Wire follow-up drain is 0 (the BM1366 live
+    /// constant) so the buffered drain is the only follow-up in play.
+    fn run_buffered_drain_actor(
+        buffered: Vec<Vec<u8>>,
+        rx_buffered_drain: usize,
+        buffered_take_delay_ms: u64,
+    ) -> (
+        SerialActorExit,
+        u64,
+        u64,
+        mpsc::Receiver<SerialActorEvent>,
+    ) {
+        let shutdown = CancellationToken::new();
+        let mut backend = FakeSerialActorBackend::new(
+            vec![Ok(Some(vec![0x13, 0x66, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x10]))],
+            shutdown.clone(),
+        );
+        backend.cancel_after_reads = Some(1);
+        *backend.buffered_reads.lock().unwrap() = buffered.into();
+        backend.buffered_take_delay_ms = buffered_take_delay_ms;
+        let (event_tx, event_rx) = mpsc::channel::<SerialActorEvent>(64);
+        let progress = Arc::new(AtomicU64::new(0));
+        let committed = Arc::new(AtomicU64::new(0));
+        let exit = run_serial_io_actor(
+            backend,
+            Arc::new(Mutex::new(VecDeque::new())),
+            event_tx,
+            shutdown,
+            Arc::clone(&progress),
+            Arc::clone(&committed),
+            false,
+            false,
+            1,
+            true,
+            BM1366_SERIAL_RX_FOLLOWUP_DRAIN,
+            rx_buffered_drain,
+            None,
+            None,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU8::new(0xFF)),
+            None,
+            None,
+        );
+        (
+            exit,
+            progress.load(Ordering::Acquire),
+            committed.load(Ordering::Acquire),
+            event_rx,
+        )
+    }
+
+    fn count_rx_events(event_rx: &mut mpsc::Receiver<SerialActorEvent>) -> usize {
+        let mut frames = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(event, SerialActorEvent::Rx(..)) {
+                frames += 1;
+            }
+        }
+        frames
+    }
+
+    /// Burst of exactly the drain depth: primary(1) + buffered(8) = 9 frames
+    /// in one loop iteration — the per-loop pickup the 21 TH/s @ diff-256
+    /// rate math on `BM1366_SERIAL_RX_BUFFERED_DRAIN` requires (≥ 2.3).
+    #[test]
+    fn serial_actor_buffered_drain_harvests_full_burst_in_one_loop() {
+        let burst: Vec<Vec<u8>> = (0..8)
+            .map(|i| vec![0x13, 0x66, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, i])
+            .collect();
+        let start = std::time::Instant::now();
+        let (exit, progress, _committed, mut event_rx) =
+            run_buffered_drain_actor(burst, BM1366_SERIAL_RX_BUFFERED_DRAIN, 0);
+        assert!(matches!(exit, SerialActorExit::Cancelled));
+        assert_eq!(
+            count_rx_events(&mut event_rx),
+            1 + BM1366_SERIAL_RX_BUFFERED_DRAIN,
+            "primary + full buffered drain must surface every staged frame"
+        );
+        assert_eq!(progress, (1 + BM1366_SERIAL_RX_BUFFERED_DRAIN) as u64);
+        // The buffered drain is pure memory work: the whole loop iteration,
+        // including 8 buffered takes, stays far below the 120 ms TX-pacing
+        // cadence it must never extend.
+        assert!(
+            start.elapsed() < Duration::from_millis(120),
+            "buffered drain must fit inside the TX-pacing loop cadence"
+        );
+    }
+
+    /// Burst larger than the drain depth: exactly 1 + depth frames surface,
+    /// the remainder stays buffered (deferred to the next loop, not lost).
+    #[test]
+    fn serial_actor_buffered_drain_caps_at_configured_depth() {
+        let burst: Vec<Vec<u8>> = (0..20)
+            .map(|i| vec![0x13, 0x66, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, i])
+            .collect();
+        let (exit, _progress, _committed, mut event_rx) =
+            run_buffered_drain_actor(burst, BM1366_SERIAL_RX_BUFFERED_DRAIN, 0);
+        assert!(matches!(exit, SerialActorExit::Cancelled));
+        assert_eq!(
+            count_rx_events(&mut event_rx),
+            1 + BM1366_SERIAL_RX_BUFFERED_DRAIN,
+            "drain depth is a hard per-loop cap; surplus stays buffered"
+        );
+    }
+
+    /// Loop-time budget: with a hostile per-take cost (2 ms each) and an
+    /// oversized drain depth, the wall-clock box stops the drain after the
+    /// budget elapses. Unboxed, 1000 takes at 2 ms would hold the actor for
+    /// ≥ 2 s — past every loop cadence contract.
+    #[test]
+    fn serial_actor_buffered_drain_cannot_exceed_its_time_box() {
+        let burst: Vec<Vec<u8>> = (0..1000)
+            .map(|i| vec![0x13, 0x66, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, (i % 256) as u8])
+            .collect();
+        let start = std::time::Instant::now();
+        let (exit, _progress, _committed, mut event_rx) = run_buffered_drain_actor(
+            burst,
+            1000,
+            u64::try_from(SERIAL_RX_BUFFERED_DRAIN_BUDGET.as_millis() / 2).unwrap(),
+        );
+        let elapsed = start.elapsed();
+        assert!(matches!(exit, SerialActorExit::Cancelled));
+        let surfaced = count_rx_events(&mut event_rx);
+        assert!(
+            (1..1000).contains(&surfaced),
+            "the box must stop the drain long before the full depth ({surfaced})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "boxed drain ({elapsed:?}) must stay in the sub-loop-cadence class"
+        );
+        // The box constant itself is pinned: a few ms, an order below the
+        // 120 ms BM1366 TX interval.
+        assert!(SERIAL_RX_BUFFERED_DRAIN_BUDGET <= Duration::from_millis(4));
+        assert_eq!(BM1366_SERIAL_RX_FOLLOWUP_DRAIN, 0);
+        assert_eq!(BM1366_SERIAL_RX_BUFFERED_DRAIN, 8);
+    }
+
+    /// Source contract (FIX-H / H-01): the buffered drain is RX-only and the
+    /// live-evidence TX throttles are untouched. (a) BM1366 keeps the
+    /// wire-polling follow-up drain OFF; (b) the buffered drain block issues
+    /// only `actor_take_buffered_nonce` — no `drain_tx`, no `actor_send_work`
+    /// inside the block; (c) the buffered drain is armed only for BM1366;
+    /// (d) the TX constants keep their live-evidence values.
+    #[test]
+    fn bm1366_buffered_drain_contract_is_rx_only_and_evidence_pinned() {
+        let src = include_str!("serial_mining.rs");
+        // (a) wire drain stays 0 for BM1366.
+        assert!(src.contains("const BM1366_SERIAL_RX_FOLLOWUP_DRAIN: usize = 0;"));
+        // (d) TX discipline is unchanged by the fix.
+        assert!(src.contains("const BM1366_SERIAL_TX_BURST: usize = 1;"));
+        assert!(src.contains("const BM1366_SERIAL_TX_MIN_INTERVAL_MS: u64 = 120;"));
+        // (b) isolate the buffered-drain block inside the actor loop.
+        // NOTE: anchor on the generic definition `fn run_serial_io_actor<`
+        // — the paren form only ever matches test string-literals elsewhere
+        // in this file (the definition's name is followed by `<B: ...>`).
+        let actor_start = src.find("fn run_serial_io_actor<").expect("actor");
+        let actor_src = &src[actor_start..];
+        let block_start = actor_src
+            .find("if rx_buffered_drain > 0 {")
+            .expect("buffered drain block");
+        // The block ends at the drain budget loop's closing brace followed by
+        // the Ok(None) arm — anchor on the next arm marker.
+        let block_end = block_start
+            + actor_src[block_start..]
+                .find("Ok(None) => {")
+                .expect("Ok(None) arm after the drain block");
+        let block = &actor_src[block_start..block_end];
+        assert!(
+            block.contains("actor_take_buffered_nonce"),
+            "the buffered drain must take frames through the buffered-only surface"
+        );
+        assert!(
+            !block.contains("drain_tx("),
+            "the buffered drain must never transmit"
+        );
+        assert!(
+            !block.contains("actor_send_work"),
+            "the buffered drain must never transmit"
+        );
+        assert!(
+            !block.contains("actor_read_nonce_response"),
+            "the buffered drain must never issue a wire read"
+        );
+        assert!(
+            block.contains("SERIAL_RX_BUFFERED_DRAIN_BUDGET"),
+            "the buffered drain must be wall-clock boxed"
+        );
+        // (c) only BM1366 arms the buffered drain.
+        let wiring = src
+            .find("let rx_buffered_drain = if is_bm1366 {")
+            .expect("buffered drain wiring");
+        assert!(src[wiring..wiring + 220].contains("BM1366_SERIAL_RX_BUFFERED_DRAIN"));
+        // The transport-side surface is buffered-only: the multi take calls
+        // read_buffered_nonce_response, never the wire-polling read.
+        let take_start = src.find("fn take_buffered_nonce(&self)").expect("take");
+        let take_end = take_start
+            + src[take_start..]
+                .find("\n    fn ")
+                .expect("next fn after the buffered take");
+        let take_src = &src[take_start..take_end];
+        assert!(take_src.contains("read_buffered_nonce_response"));
+        assert!(
+            !take_src.contains(".read_nonce_response()"),
+            "the buffered take must never fall back to a wire read"
+        );
+    }
+
+    #[test]
+    fn bm1366_rx_drain_is_decoupled_from_tx_pacing_interval() {
+        let shutdown = CancellationToken::new();
+        let reads: Vec<Result<Option<Vec<u8>>>> = (0..16)
+            .map(|i| Ok(Some(vec![0x13, 0x66, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, i])))
+            .collect();
+        let mut backend = FakeSerialActorBackend::new(reads, shutdown.clone());
+        backend.cancel_after_reads = Some(16);
+        let work_queue = Arc::new(Mutex::new(VecDeque::from([
+            SerialQueuedTx::control(vec![0x21, 0x36]),
+            SerialQueuedTx::control(vec![0x21, 0x37]),
+        ])));
+        let (event_tx, mut event_rx) = mpsc::channel::<SerialActorEvent>(64);
+        let progress = Arc::new(AtomicU64::new(0));
+        let committed = Arc::new(AtomicU64::new(0));
+        let start = Instant::now();
+        let exit = run_serial_io_actor(
+            backend,
+            Arc::clone(&work_queue),
+            event_tx,
+            shutdown,
+            Arc::clone(&progress),
+            Arc::clone(&committed),
+            false,
+            false,
+            BM1366_SERIAL_TX_BURST,
+            true,
+            BM1366_SERIAL_RX_FOLLOWUP_DRAIN,
+            BM1366_SERIAL_RX_BUFFERED_DRAIN,
+            None,
+            Some(Duration::from_millis(BM1366_SERIAL_TX_MIN_INTERVAL_MS)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU8::new(0xFF)),
+            None,
+            None,
+        );
+        let elapsed = start.elapsed();
+        assert!(matches!(exit, SerialActorExit::Cancelled));
+        assert_eq!(
+            count_rx_events(&mut event_rx),
+            16,
+            "all 16 RX nonces must drain without being blocked by the 120ms TX pacing interval"
+        );
+        assert!(
+            elapsed < Duration::from_millis(BM1366_SERIAL_TX_MIN_INTERVAL_MS),
+            "RX burst drain ({elapsed:?}) must stay decoupled from the 120ms TX pacing sleep"
+        );
+        assert_eq!(
+            work_queue.lock().unwrap().len(),
+            1,
+            "first TX transmits immediately while the second stays paced until 120ms elapses"
+        );
     }
 
     #[test]
@@ -35026,10 +39297,12 @@ mod tests {
             1,
             true,
             DEFAULT_SERIAL_RX_FOLLOWUP_DRAIN,
+            0,
             None,
             None,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU8::new(0xFF)),
+            None,
             None,
         );
         assert!(matches!(
@@ -35194,11 +39467,15 @@ mod tests {
     #[test]
     fn s19k_endurance_segments_use_interval_not_lifetime_hashrate() {
         let source = include_str!("serial_mining.rs");
+        // Boundary re-anchored on the next select arm: the 2026-10 REA campaign
+        // refactored the loop and removed the `_ = self.shutdown.cancelled()`
+        // arm this slice used to end on, so the slice ran past the minute
+        // branch into the unrelated lifetime-THS display path.
         let minute_branch = source
             .split_once("s19k_endurance_minute_timer.tick()")
             .expect("endurance minute timer")
             .1
-            .split_once("_ = self.shutdown.cancelled()")
+            .split_once("pool_state = pool_hashing_allowed_rx.changed() =>")
             .expect("endurance minute branch boundary")
             .0;
         assert!(minute_branch.contains("interval_nonces as f64"));
@@ -35253,10 +39530,12 @@ mod tests {
             1,
             true,
             DEFAULT_SERIAL_RX_FOLLOWUP_DRAIN,
+            0,
             Some(Duration::ZERO),
             None,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU8::new(0xFF)),
+            None,
             None,
         );
         assert!(matches!(
@@ -35311,7 +39590,7 @@ mod tests {
             event_rx.try_recv(),
             Ok(SerialActorEvent::S19kWorkCommitted(_))
         ));
-        assert!(matches!(event_rx.try_recv(), Ok(SerialActorEvent::Rx(_))));
+        assert!(matches!(event_rx.try_recv(), Ok(SerialActorEvent::Rx(..))));
     }
 
     #[test]
@@ -35514,7 +39793,7 @@ mod tests {
         let authority_refusal = consumer
             .find("while pool hashing authority is absent")
             .expect("authority-absent stale-commit refusal");
-        assert!(consumer.contains("!*pool_hashing_allowed_rx.borrow()"));
+        assert!(consumer.contains("pool_hashing_allowed_rx.borrow().is_none()"));
         assert!(consumer.contains("tx-stale-epoch-retired"));
         let retire = consumer
             .find(".push_retired_generation(stale_wire)")
@@ -36172,7 +40451,7 @@ mod tests {
             .rfind("s19k_track1_duplicate_rx_share_credit")
             .expect("dedup site must decide duplicate-path credit");
         let admit = dedup_block
-            .rfind("if !bookkeeping.admit_share")
+            .rfind("if !serial_admit_validated_share")
             .expect("bookkeeping dedup refusal");
         assert!(
             admit < credit_call,
@@ -36288,7 +40567,12 @@ mod tests {
             .split_once("info!(\"=== SHUTDOWN ===\");")
             .expect("serial runtime shutdown marker")
             .0;
-        let biased = runtime.find("biased;").expect("biased runtime select");
+        // The 2026-10 REA campaign replaced the raw `tokio::select! { biased; }`
+        // with serial_shutdown_first_select!, which is definitionally biased
+        // (shutdown-token arm first, caller arms in written order).
+        let biased = runtime
+            .find("serial_shutdown_first_select! {")
+            .expect("biased runtime select");
         let event = runtime
             .find("Some(event) = serial_event_rx.recv()")
             .expect("ordered serial actor event consumer");
@@ -36446,6 +40730,7 @@ mod tests {
         WorkEntry {
             generation: 1,
             work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             job_id: "job".to_string(),
             extranonce2: "00000000".to_string(),
             ntime: 0x65a0_b1c2,
@@ -36646,6 +40931,7 @@ mod tests {
         let entry = WorkEntry {
             generation: 1,
             work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 1.0,
             job_id: "6a72bdc000008958".to_string(),
             extranonce2: String::new(),
             ntime: u32::from_le_bytes(wire[14..18].try_into().unwrap()),
@@ -36692,6 +40978,108 @@ mod tests {
     }
 
     #[test]
+    fn bm1366_version_outside_mask_not_admitted() {
+        // WP-22 (§4 exact selector): Replay live407 packed return 0x00a0 at
+        // base version 0x2000_0000 -> actual hashed version 0x2014_0000.
+        let body = [0x87, 0xD9, 0x6C, 0x10, 0x00, 0x00, 0x00, 0xA0, 0x94];
+        let share = parse_bm1366_braiins_fill_share_from_body(&body, 0x2000_0000).unwrap();
+        let wire: [u8; 88] = [
+            0x55, 0xAA, 0x21, 0x36, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3D, 0x35, 0x02, 0x17,
+            0x01, 0x12, 0x82, 0x6A, 0xBC, 0x3E, 0x86, 0x1D, 0x0D, 0x83, 0xEE, 0xD4, 0x32, 0xBB,
+            0xE1, 0xDD, 0x7E, 0x09, 0x0C, 0xB1, 0xA3, 0x64, 0x5B, 0x00, 0x67, 0xDE, 0x69, 0x0D,
+            0xB0, 0xB4, 0xE5, 0x2C, 0xE6, 0xFD, 0xD4, 0xD1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xF4, 0x23, 0x01, 0x00, 0x01, 0x0A, 0x87, 0xED, 0x09, 0xC3, 0x3B, 0x48,
+            0x99, 0x2E, 0x9A, 0x7B, 0xA7, 0x70, 0xD1, 0x53, 0xE2, 0xA2, 0xC8, 0xDD, 0x00, 0x00,
+            0x00, 0x20, 0x3F, 0xB0,
+        ];
+        let mut merkle = [0u8; 32];
+        merkle.copy_from_slice(&wire[18..50]);
+        let mut prev = [0u8; 32];
+        prev.copy_from_slice(&wire[50..82]);
+        let original_hard_target = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x8D, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let synthetic_ticket256_target = dcentrald_stratum::work::difficulty_to_target(256.0);
+        let base_entry = WorkEntry {
+            generation: 2,
+            work_generation: dcentrald_stratum::WorkGeneration::UNTRACKED,
+            pool_target_difficulty: 256.0,
+            job_id: "live407-synthetic".to_string(),
+            extranonce2: String::new(),
+            ntime: u32::from_le_bytes(wire[14..18].try_into().unwrap()),
+            nbits: u32::from_le_bytes(wire[10..14].try_into().unwrap()),
+            version: 0x2000_0000,
+            version_mask: 0,
+            share_target: synthetic_ticket256_target,
+            prev_block_hash: reverse_32bit_words(&prev),
+            merkle_root: reverse_32bit_words(&merkle),
+        };
+        let rolled = serial_rolled_version(&base_entry, share.version_bits as u16, false, 0, true)
+            .expect("packed S19k reconstruction remains intact");
+        assert_eq!(rolled, 0x2014_0000);
+        let header = serial_build_header(&base_entry, rolled, share.nonce_le);
+        // Hardware ticket-256 validates; original captured harder target still misses.
+        assert!(dcentrald_stratum::share_pipeline::validate_full_header(
+            &header,
+            &synthetic_ticket256_target,
+        ));
+        assert!(!dcentrald_stratum::share_pipeline::validate_full_header(
+            &header,
+            &original_hard_target,
+        ));
+
+        // Mask zero or insufficient mask (missing bit 0x0010_0000) MUST NOT admit pool share.
+        assert!(
+            serial_find_pool_share(
+                std::iter::once(&base_entry),
+                share.nonce_le,
+                share.version_bits as u16,
+                false,
+                0,
+                true,
+            )
+            .is_none(),
+            "BM1366 version 0x2014_0000 must not be admitted under mask 0"
+        );
+        let mut partial_mask = base_entry.clone();
+        partial_mask.version_mask = 0x0004_0000;
+        assert!(
+            serial_find_pool_share(
+                std::iter::once(&partial_mask),
+                share.nonce_le,
+                share.version_bits as u16,
+                false,
+                0,
+                true,
+            )
+            .is_none(),
+            "BM1366 version 0x2014_0000 must not be admitted under insufficient mask 0x0004_0000"
+        );
+
+        // Exact mask 0x0014_0000 admits the share, AND searching past a newer
+        // unrepresentable entry finds the older representable entry.
+        let mut exact_mask = base_entry.clone();
+        exact_mask.generation = 1;
+        exact_mask.job_id = "live407-older-admissible".to_string();
+        exact_mask.version_mask = 0x0014_0000;
+        let candidates = [&base_entry, &exact_mask];
+        let (matched, matched_version, matched_header) = serial_find_pool_share(
+            candidates.into_iter(),
+            share.nonce_le,
+            share.version_bits as u16,
+            false,
+            0,
+            true,
+        )
+        .expect("candidate search must continue past newer unrepresentable entry to older admissible entry");
+        assert_eq!(matched.job_id, "live407-older-admissible");
+        assert_eq!(matched_version, 0x2014_0000);
+        assert_eq!(matched_header, header);
+    }
+
+    #[test]
     fn bm1398_rejects_out_of_range_midstate_even_without_rolling() {
         let entry = sample_entry(0x2000_0000, 0);
 
@@ -36730,6 +41118,7 @@ mod tests {
         let pool_target_difficulty = 8_192.0;
         let share = dcentrald_stratum::types::ValidShare {
             work_generation: entry.work_generation,
+            pool_target_difficulty: entry.pool_target_difficulty,
             worker_name: "worker.1".to_string(),
             job_id: entry.job_id.clone(),
             extranonce2: entry.extranonce2.clone(),
@@ -36774,6 +41163,10 @@ mod tests {
         let cycle_8: &[u8] = &[
             0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120,
         ];
+        let cycle_xp: &[u8] = &[
+            0, 24, 48, 72, 96, 120, 144, 168, 192, 216, 240, 8, 32, 56, 80, 104, 128, 152, 176,
+            200, 224, 248, 16, 40, 64, 88, 112, 136, 160, 184, 208, 232,
+        ];
         let cycle_4: &[u8] = &[
             0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84,
             88, 92, 96, 100, 104, 108, 112, 116, 120, 124,
@@ -36781,15 +41174,22 @@ mod tests {
         for (chip_id, is_bm1366_xp, expected_step, expected_cycle) in [
             (0x1362, false, 24, cycle_24),
             (0x1366, false, 8, cycle_8),
-            (0x1366, true, 24, cycle_24),
+            (0x1366, true, 24, cycle_xp),
             (0x1368, false, 24, cycle_24),
             (0x1370, false, 24, cycle_24),
             (0x1398, false, 4, cycle_4),
         ] {
             let step = serial_job_id_increment(chip_id, is_bm1366_xp).unwrap();
             assert_eq!(step, expected_step, "chip {chip_id:#06x}, XP={is_bm1366_xp}");
-            let mut bookkeeping = SerialMiningEngineBookkeeping::serial_mining(step);
-            assert_eq!(bookkeeping.job_ids.mask(), 0x7F);
+            let mut bookkeeping = if is_bm1366_xp {
+                bm1366_xp_bookkeeping(step)
+            } else {
+                SerialMiningEngineBookkeeping::serial_mining(step)
+            };
+            assert_eq!(
+                bookkeeping.job_ids.mask(),
+                if is_bm1366_xp { 0xFF } else { 0x7F }
+            );
             for &expected_job_id in expected_cycle {
                 assert_eq!(
                     bookkeeping.take_dispatch().job_id,
@@ -36821,6 +41221,78 @@ mod tests {
     }
 
     #[test]
+    fn bm1366_xp_job_id_dispatch_cycle_round_trips_all_small_cores() {
+        let mut bookkeeping =
+            bm1366_xp_bookkeeping(serial_job_id_increment(0x1366, true).unwrap());
+        let mut reachable_ids = BTreeSet::new();
+        for _ in 0..32 {
+            let job_id = bookkeeping.take_dispatch().job_id;
+            assert!(reachable_ids.insert(job_id));
+            for small_core in 0..8 {
+                assert_eq!(serial_full_header_job_id(job_id | small_core, true), job_id);
+            }
+        }
+        assert_eq!(bookkeeping.take_dispatch().job_id, 0);
+    }
+
+    #[test]
+    fn bm1366_xp_retains_delayed_valid_share_through_half_width_eviction() {
+        const NONCE: u32 = 0x1234_56b9;
+        const RAW_VERSION: u16 = 0x0853;
+        let mut bookkeeping = bm1366_xp_bookkeeping(BM1366_XP_JOB_ID_INC);
+        let mut history = WorkHistoryRing::new(WORK_HISTORY_PER_ID);
+        let initial = bookkeeping.take_dispatch();
+        let mut work = sample_entry(0x2000_0000, SERIAL_VERSION_ROLLING_FIELD_MASK);
+        work.share_target[..2].fill(0);
+        work.generation = initial.generation;
+        work.work_generation = dcentrald_stratum::WorkGeneration { session: 1, job: 1 };
+        history.push(initial.job_id, work.clone());
+
+        let replacing_work = |ticket: dcentrald_common::serial_work_engine::SerialDispatchTicket| {
+            let mut replacement = work.clone();
+            replacement.generation = ticket.generation;
+            let extranonce = (ticket.generation as u32).to_le_bytes();
+            replacement.merkle_root[..4].copy_from_slice(&extranonce);
+            replacement.extranonce2 = hex::encode(extranonce);
+            replacement
+        };
+        let half_width_limit = 16 * WORK_HISTORY_PER_ID;
+        for _ in 0..half_width_limit {
+            let ticket = bookkeeping.take_dispatch();
+            history.push(ticket.job_id, replacing_work(ticket));
+        }
+
+        let result_id = serial_full_header_job_id(initial.job_id | 3, true);
+        let (matched, rolled, header) = serial_find_pool_share(
+            history.iter_newest_first(result_id),
+            NONCE,
+            RAW_VERSION,
+            false,
+            2,
+            false,
+        )
+        .expect("the still-payable original header should survive 512 later dispatches");
+        assert_eq!(matched.generation, initial.generation);
+        assert_eq!(matched.work_generation, work.work_generation);
+        assert_eq!(rolled, 0x210a_6000);
+        assert_eq!(
+            hex::encode(serial_full_header_hash_be(&header)),
+            "000073061c66cd46c04c93482175b011d71f572ff708abad5bdf0260427a5d9b"
+        );
+        assert!(serial_admit_validated_share(
+            &mut bookkeeping, matched, NONCE, 2, rolled, 0x1366, true,
+        ));
+
+        for _ in half_width_limit..32 * WORK_HISTORY_PER_ID {
+            let ticket = bookkeeping.take_dispatch();
+            history.push(ticket.job_id, replacing_work(ticket));
+        }
+        assert!(history
+            .iter_newest_first(result_id)
+            .all(|entry| entry.generation != initial.generation));
+    }
+
+    #[test]
     fn bm1370_job_id_dispatch_cycle_round_trips_all_small_cores() {
         let expected_cycle = [
             0, 24, 48, 72, 96, 120, 16, 40, 64, 88, 112, 8, 32, 56, 80, 104,
@@ -36835,7 +41307,7 @@ mod tests {
             reachable_ids.insert(job_id);
             for small_core in 0u8..16 {
                 let id_byte = (job_id << 1) | small_core;
-                assert_eq!(serial_small_core_job_id(id_byte), job_id);
+                assert_eq!(serial_full_header_job_id(id_byte, false), job_id);
                 id_core_pairs.insert((job_id, small_core));
             }
         }
@@ -37051,6 +41523,94 @@ mod tests {
         );
     }
 
+    // ---- FIX-M01 (adversarial campaign wave 3) serial-engine wiring ----
+
+    #[test]
+    fn fix_m01_serial_initial_ticket_mask_matches_profile_defaults() {
+        // Runtime-built init families encode through the pure ticket-mask
+        // SSOT at the profile default (the adaptive policy is default OFF in
+        // every non-lab test process, so the resolver returns the default).
+        for (chip_id, default, mask) in [
+            (0x1362u16, 256u32, 0x0000_00FFu32),
+            (0x1368, 128, 0x0000_007F),
+            (0x1370, 256, 0x0000_00FF),
+            (0x1398, 256, 0x0000_00FF),
+        ] {
+            assert_eq!(hardware_difficulty_for_serial_family(chip_id).unwrap(), u64::from(default));
+            assert_eq!(serial_initial_ticket_mask(chip_id), mask, "chip 0x{chip_id:04X}");
+        }
+        // BM1366 is deliberately NOT resolved: the typed evidence ladder and
+        // the bosminer-inherited Track-1 mask stay at the profile default.
+        assert_eq!(hardware_difficulty_for_serial_family(0x1366).unwrap(), 256);
+        assert_eq!(serial_initial_ticket_mask(0x1366), 0x0000_00FF);
+    }
+
+    #[test]
+    fn fix_m01_serial_ticket_writes_route_through_the_policy_resolver() {
+        let src = include_str!("serial_mining.rs");
+        // Every serial init ticket write routes through the resolver.
+        for needle in [
+            "serial_initial_ticket_mask(0x1362)",
+            "serial_initial_ticket_mask(0x1368)",
+            "serial_initial_ticket_mask(0x1370)",
+            "serial_initial_ticket_mask(0x1398)",
+        ] {
+            assert!(
+                src.contains(needle),
+                "serial init must resolve its ticket mask through {needle} (FIX-M01)"
+            );
+        }
+        // The bare per-family hardcode writes are gone from production.
+        let production = src.split("mod tests").next().unwrap_or(&src);
+        for banned in [
+            "send_write_reg_broadcast_bm1397plus(0x14, BM1368_TICKET_MASK)",
+            "send_write_reg_broadcast_bm1397plus(0x14, BM1370_TICKET_MASK)",
+            "send_write_reg_broadcast_bm1397plus(0x14, TICKET_MASK_256)",
+            "send_write_reg_broadcast(0x14, BM1398_TICKET_MASK)",
+        ] {
+            assert!(
+                !production.contains(banned),
+                "hardcoded serial ticket write is removed (FIX-M01): {banned}"
+            );
+        }
+        // The BM1366 S19k evidence constants stay pinned in dcentrald-common.
+        let common_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dcentrald-common/src");
+        let wire_b = std::fs::read_to_string(common_root.join("s19k_bm1366_wire_b.rs"))
+            .expect("s19k wire_b");
+        assert!(wire_b.contains("TICKET_MASK_PLAIN_DIFF_MINUS_ONE_256: u32 = 0x0000_00FF"));
+        let init_seq = std::fs::read_to_string(common_root.join("s19k_bm1366_init_seq.rs"))
+            .expect("s19k init seq");
+        assert!(init_seq.contains("\"ticket_mask_diff256\""));
+    }
+
+    #[test]
+    fn fix_m01_serial_telemetry_policy_never_writes_the_wire() {
+        // live415/416 proved a mid-mining ticket register write kills the
+        // BM1366 half-duplex chain — the serial engine's policy is
+        // telemetry-only. Pin that the telemetry block issues NO register
+        // write.
+        let src = include_str!("serial_mining.rs");
+        let telemetry_start = src
+            .find("Adaptive ticket policy would adjust")
+            .expect("serial adaptive telemetry block");
+        let end_rel = src[telemetry_start..]
+            .find("hr_nonces = 0;")
+            .map(|i| telemetry_start + i)
+            .unwrap_or(src.len());
+        let telemetry_block = &src[telemetry_start..end_rel];
+        for banned in ["send_write_reg", "write_reg_broadcast"] {
+            assert!(
+                !telemetry_block.contains(banned),
+                "serial adaptive telemetry must never write the wire ({banned})"
+            );
+        }
+        assert!(
+            telemetry_block.contains("SUPPRESSED"),
+            "the suppressed-apply rationale must stay attached to the decision"
+        );
+    }
+
     #[test]
     fn retired_bhb56_dspic_route_has_no_runtime_capability_surface() {
         let production = include_str!("serial_mining.rs")
@@ -37155,6 +41715,7 @@ mod tests {
             .unwrap();
         let (_scope, actor_owner, _expectation) = admission.into_nopic_parts().unwrap();
         let mut threads = SerialRuntimeThreads::new();
+        threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         threads.activate_nopic(actor_owner).unwrap();
 
         let spawn_called = Arc::new(AtomicBool::new(false));
@@ -37179,6 +41740,7 @@ mod tests {
             SerialRouteDomains::claim(&mut nopic_watchdog, ExactSerialRoute::NoPic).unwrap();
         let actor_owner = nopic_domains.take_nopic_actor_owner().unwrap();
         let mut nopic_threads = SerialRuntimeThreads::new();
+        nopic_threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         nopic_threads.activate_nopic(actor_owner).unwrap();
 
         let (serial, api) = nopic_domains.begin_closeout().unwrap().split_for_closeout();
@@ -37212,6 +41774,8 @@ mod tests {
             SerialRouteDomains::claim(&mut am2_watchdog, ExactSerialRoute::Am2Bm1362).unwrap();
         let actor_owner = am2_domains.take_am2_actor_owner().unwrap();
         let mut am2_threads = SerialRuntimeThreads::new();
+        let am2_fan: Arc<dyn FanAccess> = Arc::new(MotionFanMock::default());
+        am2_threads.bind_fan_io(Arc::clone(&am2_fan)).unwrap();
         am2_threads.activate_am2(actor_owner).unwrap();
         am2_threads
             .reserve_am2(Am2SerialThreadSlot::ApwHeartbeat)
@@ -37239,6 +41803,8 @@ mod tests {
             .into_am2_receipt()
             .unwrap();
         assert!(serial.authorizes_am2_actors(&actors));
+        assert!(actors.joined(Am2SerialThreadSlot::FanIo));
+        assert!(am2_threads.fan_io.as_ref().unwrap().matches(&am2_fan));
         assert!(actors.joined(Am2SerialThreadSlot::ApwHeartbeat));
         assert!(actors.joined(Am2SerialThreadSlot::DspicHeartbeat));
         assert!(actors.not_started_before_runtime_admission(Am2SerialThreadSlot::SerialIo));
@@ -37251,6 +41817,7 @@ mod tests {
             SerialRouteDomains::claim(&mut watchdog, ExactSerialRoute::NoPic).unwrap();
         let actor_owner = domains.take_nopic_actor_owner().unwrap();
         let mut threads = SerialRuntimeThreads::new();
+        threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         threads.activate_nopic(actor_owner).unwrap();
         assert!(threads
             .stop_and_join(Duration::ZERO, None)
@@ -37264,6 +41831,7 @@ mod tests {
             SerialRouteDomains::claim(&mut nopic_watchdog, ExactSerialRoute::NoPic).unwrap();
         let actor_owner = nopic_domains.take_nopic_actor_owner().unwrap();
         let mut nopic_threads = SerialRuntimeThreads::new();
+        nopic_threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         nopic_threads.activate_nopic(actor_owner).unwrap();
 
         let mut am2_watchdog = SafetyWatchdogOwner::inert_for_pre_hardware_test();
@@ -37293,6 +41861,7 @@ mod tests {
             SerialRouteDomains::claim(&mut early_watchdog, ExactSerialRoute::NoPic).unwrap();
         let actor_owner = early_domains.take_nopic_actor_owner().unwrap();
         let mut early_threads = SerialRuntimeThreads::new();
+        early_threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         early_threads.activate_nopic(actor_owner).unwrap();
         early_threads
             .spawn_serial_io(NoPicSerialThreadSlot::SerialIo.name(), || {
@@ -37314,6 +41883,7 @@ mod tests {
             SerialRouteDomains::claim(&mut route_watchdog, ExactSerialRoute::NoPic).unwrap();
         let route_actor_owner = route_domains.take_nopic_actor_owner().unwrap();
         let mut route_threads = SerialRuntimeThreads::new();
+        route_threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         route_threads.activate_nopic(route_actor_owner).unwrap();
         let execution = route_domains
             .open_serial_execution(exact_route_test_admission())
@@ -37325,6 +41895,7 @@ mod tests {
             SerialRouteDomains::claim(&mut foreign_watchdog, ExactSerialRoute::NoPic).unwrap();
         let foreign_actor_owner = foreign_domains.take_nopic_actor_owner().unwrap();
         let mut foreign_threads = SerialRuntimeThreads::new();
+        foreign_threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         foreign_threads.activate_nopic(foreign_actor_owner).unwrap();
         foreign_threads
             .spawn_serial_io(NoPicSerialThreadSlot::SerialIo.name(), || {
@@ -37348,6 +41919,7 @@ mod tests {
             SerialRouteDomains::claim(&mut watchdog, ExactSerialRoute::NoPic).unwrap();
         let actor_owner = domains.take_nopic_actor_owner().unwrap();
         let mut threads = SerialRuntimeThreads::new();
+        threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         threads.activate_nopic(actor_owner).unwrap();
         let execution = domains
             .open_serial_execution(exact_route_test_admission())
@@ -37404,6 +41976,7 @@ mod tests {
             SerialRouteDomains::claim(&mut watchdog, ExactSerialRoute::Am2Bm1362).unwrap();
         let actor_owner = domains.take_am2_actor_owner().unwrap();
         let mut threads = SerialRuntimeThreads::new();
+        threads.bind_fan_io(Arc::new(MotionFanMock::default())).unwrap();
         threads.activate_am2(actor_owner).unwrap();
         drop(
             threads
@@ -37887,6 +42460,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn nopic_startup_retry_ends_at_deadline_or_cancellation() {
+        let shutdown = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let retry = wait_nopic_startup_temperature_retry(&shutdown, deadline);
+        assert!(tokio::time::timeout(Duration::from_secs(1), retry)
+            .await
+            .expect("retry must end at the powered deadline")
+            .is_err());
+        let now = Instant::now();
+        assert!(require_nopic_startup_thermal_window(&shutdown, now, now).is_err());
+        assert!(nopic_startup_thermal_ready(&shutdown, now, true).is_err());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let retry = wait_nopic_startup_temperature_retry(&shutdown, deadline);
+        tokio::pin!(retry);
+        tokio::select! {
+            biased;
+            result = &mut retry => panic!("retry ran before cancellation: {result:?}"),
+            () = std::future::ready(()) => {},
+        }
+        shutdown.cancel();
+        assert!(tokio::time::timeout(Duration::from_secs(1), retry)
+            .await
+            .expect("cancelled retry must wake")
+            .is_err());
+        assert!(nopic_startup_thermal_ready(&shutdown, deadline, true).is_err());
+    }
+
     #[test]
     fn nopic_watchdog_and_safeoff_order_is_fail_closed() {
         let source = include_str!("serial_mining.rs").replace("\r\n", "\n");
@@ -37917,7 +42519,7 @@ mod tests {
             .find(".open_fan_controller()")
             .expect("pre-energize cooling admission");
         let fan_motion = source
-            .find("let receipt = admit_fan_airflow_envelope(")
+            .find("let receipt = admit_fan_airflow_envelope_owned(")
             .expect("pre-energize fan-motion evidence gate");
         let power_start = source
             .find("if !native_nopic_power_owner")
@@ -37951,8 +42553,11 @@ mod tests {
         let enabled_receipt = power
             .find("nopic_psu_guard.mark_enabled()")
             .expect("NoPic enable ownership receipt");
+        let energized_at = power
+            .find("let energized_at = enable_receipt.writes_completed_at();")
+            .expect("startup deadline must include enable-worker settle time");
         let startup_coverage_gate = source[power_end..]
-            .find("if startup_coverage.is_complete()")
+            .find("if nopic_startup_thermal_ready(")
             .map(|offset| power_end + offset)
             .expect("complete startup thermal-coverage gate");
         let first_asic_probe = source[power_end..]
@@ -37967,8 +42572,29 @@ mod tests {
         assert!(psu_enable < default_enable);
         assert!(voltage_enable < enabled_receipt);
         assert!(default_enable < enabled_receipt);
+        let dangerous_startup_gate = source[power_end..]
+            .find("if hottest_temp >= self.config.thermal.dangerous_temp_c as f32")
+            .map(|offset| power_end + offset)
+            .expect("dangerous startup temperature retains first priority");
+        let startup_safe_off = source[startup_coverage_gate..]
+            .find("NoPic powered-startup first-stage safe-off")
+            .map(|offset| startup_coverage_gate + offset)
+            .expect("startup refusals must enter typed power cutoff");
+        let startup_closeout = source[startup_safe_off..]
+            .find("closeout_native_nopic_failure(")
+            .map(|offset| startup_safe_off + offset)
+            .expect("startup first-stage cut must precede full closeout");
+        let startup_reset_release = source[startup_closeout..]
+            .find(".release_s21_resets(power_thermal, &enable_receipt)")
+            .map(|offset| startup_closeout + offset)
+            .expect("S21 reset mutation requires successful startup coverage");
+        assert!(enabled_receipt < energized_at);
+        assert!(dangerous_startup_gate < startup_coverage_gate);
         assert!(enabled_receipt + power_start < startup_coverage_gate);
-        assert!(startup_coverage_gate < first_asic_probe);
+        assert!(startup_coverage_gate < startup_safe_off);
+        assert!(startup_safe_off < startup_closeout);
+        assert!(startup_closeout < startup_reset_release);
+        assert!(startup_reset_release < first_asic_probe);
         assert!(management_owner < cooling_owner);
         assert!(cooling_owner < watchdog_owner);
         assert!(watchdog_owner < psu_guard);
@@ -37996,6 +42622,29 @@ mod tests {
         assert!(source.contains("owner.latch_terminal_safe_off();"));
         assert!(source.contains(".close_and_join_until(management_fabric_deadline)"));
         assert!(source.contains("management_fabric: dcentrald_hal::i2c::I2cServiceCloseReceipt"));
+
+        let runtime_thermal = source
+            .split_once("_ = thermal_timer.tick(), if amlogic_fan.is_some()")
+            .and_then(|(_, runtime)| runtime.split_once("_ = am2_thermal_timer.tick()"))
+            .expect("retained Amlogic runtime sample arm")
+            .0;
+        assert!(runtime_thermal.contains("let thermal_shutdown = self.shutdown.clone();"));
+        assert!(runtime_thermal.contains("if !thermal_shutdown.is_cancelled() {"));
+        assert!(runtime_thermal.contains(".read_board_temperatures_until_limit("));
+        assert!(runtime_thermal.contains("|| !thermal_shutdown.is_cancelled(),"));
+        assert!(runtime_thermal.contains("match temperature_worker.await"));
+        let hot_sample = runtime_thermal
+            .find(".filter(|temp| *temp >= dangerous_celsius)")
+            .expect("dangerous temperature check before consuming tach evidence");
+        let hot_path = &runtime_thermal[hot_sample..];
+        let revoke = hot_path.find("serial_revoke_and_stop_watchdog_feed(").unwrap();
+        let cut = hot_path
+            .find("checked_nopic_emergency_safe_off_blocking(")
+            .unwrap();
+        let terminal = hot_path.find("break;").unwrap();
+        let handoff = hot_path.find("cooling_continuation = Some(").unwrap();
+        assert!(revoke < cut && cut < terminal && terminal < handoff);
+        assert!(!hot_path[..terminal].contains("required_coverage"));
 
         let runtime_fan_safety = source
             .find("let fan_safety_state = nopic_fan_safety.observe_required_airflow")
@@ -38037,12 +42686,12 @@ mod tests {
             .find("\"NoPic checked operator-stop safe-off\"")
             .expect("checked NoPic safe-off");
         let quiet_fan = shutdown
-            .find("fan.set_speed_checked")
-            .expect("checked quiet fan command");
-        let teardown_receipt = shutdown[quiet_fan..]
+            .find("io.try_quiet_after_checked_cut(&timed.value,")
+            .expect("same-owner optional quiet request after checked first-stage cut");
+        let teardown_receipt = shutdown[power_off..]
             .find("let teardown_receipt = exact_cutoff_timing_result")
-            .map(|offset| quiet_fan + offset)
-            .expect("same-budget exact teardown receipt");
+            .map(|offset| power_off + offset)
+            .expect("NoPic same-budget exact teardown receipt after checked safe-off");
         let teardown_disarm = shutdown[teardown_receipt..]
             .find(".begin_disarm_at(Instant::now())?")
             .map(|offset| teardown_receipt + offset)
@@ -38068,8 +42717,9 @@ mod tests {
         assert!(serial_barrier < mutation_barrier);
         assert!(mutation_barrier < actor_join);
         assert!(actor_join < power_off);
-        assert!(power_off < quiet_fan);
-        assert!(quiet_fan < teardown_receipt);
+        assert!(first_stage_cut < quiet_fan);
+        assert!(quiet_fan < actor_join);
+        assert!(power_off < teardown_receipt);
         assert!(teardown_receipt < teardown_disarm);
         assert!(teardown_disarm < manifest);
         assert!(manifest < permit);
@@ -38876,6 +43526,13 @@ mod tests {
     }
 }
 
+// Test-support surface for the sim pool suites included outside this module
+// tree (classic_aml_runtime's and am3_bb_mining's `mod tests`): the shared sim
+// peer must stay nameable crate-wide WITHOUT widening `mod tests` itself, whose
+// exact declaration marker is pinned by this file's source self-parsing tests.
+#[cfg(all(test, feature = "sim-hal"))]
+pub(crate) use self::tests::modern_native_population_tests::{NativePeer, PeerFault};
+
 #[cfg(test)]
 mod work_dispatch_admission_tests {
     //! Drive the shipped serial admission adapters through the real
@@ -39034,3 +43691,23 @@ mod work_dispatch_admission_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "s21_marketing_model_dispatch_tests.rs"]
+mod s21_marketing_model_dispatch_tests;
+
+#[cfg(test)]
+#[path = "bm1362_aml_model_route_tests.rs"]
+mod bm1362_aml_model_route_tests;
+
+#[cfg(test)]
+#[path = "serial_header_share_dedup_tests.rs"]
+mod serial_header_share_dedup_tests;
+
+#[cfg(test)]
+#[path = "nopic_startup_stop_before_ready_tests.rs"]
+mod nopic_startup_stop_before_ready_tests;
+
+#[cfg(test)]
+#[path = "am2_serial_relay_register_log_tests.rs"]
+mod am2_relay_register_log_tests;

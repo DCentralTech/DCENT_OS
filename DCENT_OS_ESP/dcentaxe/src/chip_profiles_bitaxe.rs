@@ -8,7 +8,7 @@
 //! a single-chip BitAxe would put 1.22 V on a chip whose individual rail
 //! envelope is 1.10-1.25 V — borderline-overvolt or clear OV.
 //!
-//! §6 the per-chip envelope
+//! Per  §6 the per-chip envelope
 //! is ALWAYS the source-of-truth for single-chip BitAxe. The chain-pack
 //! catalog rows are reference data for multi-chip Antminer hashboards
 //! and MUST be down-divided before any single-chip use:

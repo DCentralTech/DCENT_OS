@@ -7,14 +7,66 @@
 // Amlogic units, and the BB platform doesn't yet support fleet pool
 // rollups.
 //
-// Source-of-truth is the running firmware's `/api/system/info` response.
-// This module is the offline fallback for setup wizard preview and the
-// initial render before `systemInfo` arrives.
+// Hardware-tool gates use the descriptor and platform fallback below.
+// Heating uses only the running image's declaration in GET /api/status.
 
 import type {
   ControllerKind,
   DeviceCapabilityDescriptor,
 } from '../api/generated/capability';
+import type { OperatingMode, StatusResponse } from '../api/types';
+
+export const HEATING_UNAVAILABLE = 'this model does not hash in 0.11.0';
+
+type ImageStatus = { status: StatusResponse | null; telemetryOnly: boolean };
+
+// Even a busy pool can belong to a proxy. Only REST identifies the image
+// and supplies the activation owner's independent safety and consent verdicts.
+export function heatingBlockReason({ status, telemetryOnly }: ImageStatus): string | null {
+  if (!status || telemetryOnly) return null;
+  if (status.mining_capable !== true) return HEATING_UNAVAILABLE;
+  const op = status.mining_operation;
+  const reasons: string[] = [];
+  if (op?.interlock === 'tripped') reasons.push('A mining safety interlock has tripped.');
+  if (op?.consent === 'crash_cut_gap_required') {
+    reasons.push('A crash may leave hashboard power on. Review the risk and confirm --accept-crash-cut-gap for this device and image.');
+  } else if (op?.consent === 'ds4432u_risk_required') {
+    reasons.push('The DS4432U rail may stay energized after a crash. Review the risk and confirm --accept-ds4432u-risk for this device and image.');
+  }
+  if (reasons.length) return reasons.join(' ');
+  const consentConfirmed = op?.consent === 'covered' || op?.consent === 'crash_cut_gap_acknowledged'
+    || op?.consent === 'ds4432u_risk_acknowledged';
+  if (op?.interlock !== 'clear' || !consentConfirmed) {
+    return 'Waiting for the miner to confirm its safety and consent status.';
+  }
+  return null;
+}
+
+export function heatingAvailability(state: ImageStatus) {
+  if (!state.status || state.telemetryOnly) return 'pending';
+  return heatingBlockReason(state) ? 'unavailable' : 'available';
+}
+
+export function miningActivity({ status, telemetryOnly }: ImageStatus): string | null {
+  if (!status || telemetryOnly || status.mining_capable !== true) return null;
+  const op = status.mining_operation;
+  if (!op) return null;
+  const labels = [];
+  if (op.pool_configured === false) labels.push('No owner pool configured.');
+  if (op.hashing === true) labels.push('Hashing observed.');
+  else if (op.hashing === false && op.pool_configured === true) labels.push('Pool configured. Waiting for hashing.');
+  return labels.join(' ') || null;
+}
+
+export function effectiveMode(state: ImageStatus & { mode: OperatingMode }): OperatingMode {
+  return state.mode === 'heater' && heatingAvailability(state) !== 'available' ? 'standard' : state.mode;
+}
+
+export function nextDashboardMode(state: ImageStatus & { mode: OperatingMode }): OperatingMode {
+  const mode = effectiveMode(state);
+  if (mode === 'standard') return 'hacker';
+  return mode === 'hacker' && heatingAvailability(state) === 'available' ? 'heater' : 'standard';
+}
 
 /** Canonical platform tier ID. */
 export type PlatformTier = "am1-zynq" | "am2-zynq" | "am3-aml" | "am3-bb" | "unknown";

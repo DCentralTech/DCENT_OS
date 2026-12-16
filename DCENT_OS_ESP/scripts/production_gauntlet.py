@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from promotion_candidate import (
     require_valid_descriptor,
     workspace_version,
 )
-from target_matrix import find_target, load_manifest, require_valid, targets_for_scope
+from target_matrix import find_target, load_manifest, package_eligible, require_valid, targets_for_scope
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("static", "host", "check", "package")
@@ -267,7 +268,10 @@ def package_gate(
         return {"stage": "package", "passed": False, "commands": commands}
 
     release_dir = build_dir / "xtensa-esp32s3-espidf" / "release"
-    out_dir = dist_dir / target["board_target"]
+    out_dir = (dist_dir / target["board_target"]).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Each conversion gets a fresh directory, including retry rounds.
+    out_dir = Path(tempfile.mkdtemp(prefix="attempt-", dir=out_dir))
     if os.name == "nt":
         shell = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
         package = [
@@ -341,7 +345,20 @@ def package_gate(
         verify.extend(["--require-signatures", "--strict-public", "--public-key-hex", public_key])
     verified = run_command(verify, env)
     commands.append(verified)
+    files = []
+    if verified["passed"]:
+        manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+        # The verifier checks exactly these two roles. Ignore any other entries.
+        roles = {row["name"]: row.get("path") for row in manifest["payloads"]
+                 if isinstance(row, dict) and row.get("name") in ("factory", "update")}
+        names = [manifests[0].name, roles.get("factory"), roles.get("update")]
+        if not all(isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", n)
+                   and (out_dir / n).is_file() and not (out_dir / n).is_symlink() for n in names):
+            return {"stage": "package", "passed": False, "commands": commands,
+                    "error": "verified package contains an unsafe artifact name"}
+        files = [str((out_dir / name).resolve()) for name in names]
     return {
+        "verified_files": files,
         "stage": "package",
         "passed": verified["passed"],
         "commands": commands,
@@ -440,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-root", type=Path)
     parser.add_argument("--dist-root", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "dist" / "gauntlet-ledger.json")
+    parser.add_argument("--github-output", type=Path, help="Write the verified upload paths for this job")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--candidate",
@@ -545,7 +563,11 @@ def main(argv: list[str] | None = None) -> int:
                     {"metadata": target, "attempts": []},
                 )
                 gates = []
-                for stage in per_target_stages:
+                target_stages = per_target_stages
+                if not package_eligible(target) and "package" in target_stages:
+                    target_record["package_ineligible"] = "DS4432U electrical risk"
+                    target_stages = ["check"]
+                for stage in target_stages:
                     target_build = target_build_dir(build_root, board_target)
                     if stage == "check":
                         gate = check_gate(
@@ -596,6 +618,13 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
         print(f"Gauntlet {'passed' if ledger['passed'] else 'failed'}: {args.output.resolve()}")
+        if ledger["passed"] and args.github_output is not None and not candidate_descriptor:
+            files = [path for record in ledger["targets"].values() for gate in record["attempts"][-1]["gates"]
+                     for path in gate.get("verified_files", [])]
+            if files:
+                with args.github_output.open("a", encoding="utf-8") as output:
+                    output.write("files<<VERIFIED_PACKAGE_FILES\n" + "\n".join(files)
+                                 + "\nVERIFIED_PACKAGE_FILES\n")
         return 0 if ledger["passed"] else 1
     finally:
         if owned_build_root:

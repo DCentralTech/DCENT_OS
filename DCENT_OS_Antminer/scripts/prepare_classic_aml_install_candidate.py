@@ -23,7 +23,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[3]
 CODEC = "tools/vnish_aml_boot_package/vnish_aml_boot_package.py"
 CODEC_SHA = "794875f6a8a703d3c2009b11af4ecb3bf3dd41d43f01fcebfb2446164e312324"
-DONOR = ""
+DONOR = "vendor-inputs/firmware-archive/SD-awesome-s19jpro-aml-sd-v1.2.6-install.zip"
 DONOR_SHA = "7888c97c08fa34aa83bbc0c36b01b84940ef4897462f1ac7c5e30e77dd1bb252"
 PACKAGE_SHA = "da95e907334bc620bf8559d939cceb431f4dd23a86b661aee2ed923799e34d9b"
 PREFIX = "classic-aml-private-beta/"

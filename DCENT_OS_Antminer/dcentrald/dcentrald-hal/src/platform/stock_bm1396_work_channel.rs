@@ -55,8 +55,14 @@ pub struct FixedWorkInbox {
 #[derive(Clone)]
 pub struct FixedWorkHealth {
     pub(super) latest: Arc<Mutex<Option<ThermalSnapshot>>>,
+    pub(super) terminal_cause: Arc<std::sync::OnceLock<String>>,
 }
 impl FixedWorkHealth {
+    /// The first error from this session's counted continuous worker.
+    pub fn terminal_cause(&self) -> Option<&str> {
+        self.terminal_cause.get().map(String::as_str)
+    }
+
     /// An unchanged actual thermal receipt, never a startup-admission flag.
     pub fn latest_thermal(&self) -> Result<Option<ThermalSnapshot>, String> {
         Ok(self
@@ -150,6 +156,7 @@ impl<H: Hardware> PicApplication<H> {
         let (events, event_receiver) = work_channel::channel(EVENTS);
         let health = FixedWorkHealth {
             latest: Arc::new(Mutex::new(None)),
+            terminal_cause: Arc::new(std::sync::OnceLock::new()),
         };
         (
             FixedWorkControl { requests },

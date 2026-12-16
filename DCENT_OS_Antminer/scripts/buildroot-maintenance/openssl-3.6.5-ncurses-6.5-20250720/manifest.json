@@ -1,0 +1,55 @@
+{
+  "actions": [
+    {
+      "action": "replace",
+      "after_bytes": 6482,
+      "after_sha256": "c3ec517450696e690bd05b21cc6030d3933e6c3fb10b1a5e2949287cfd66aa23",
+      "before_bytes": 6482,
+      "before_sha256": "8edec4346f6911724e45523e51391f470b7dd6529b487e7867be92b12bc629f2",
+      "path": "package/libopenssl/libopenssl.mk"
+    },
+    {
+      "action": "replace",
+      "after_bytes": 300,
+      "after_sha256": "349154cd2a9efdacdd899bea5ed2a4870d13e44d046c9c40b22b1246fbc04ca0",
+      "before_bytes": 300,
+      "before_sha256": "2a7e75e397f232476aff0887be36fa15f2fcec752483011e5b0864ba6f9b9a12",
+      "path": "package/libopenssl/libopenssl.hash"
+    },
+    {
+      "action": "delete",
+      "before_bytes": 1437,
+      "before_sha256": "de58fea30c43d9730ce2a90f6dea68499a28751ef6edf4b80c6ae94f65784de1",
+      "path": "package/libopenssl/0004-Scope-aes_cfb128_vaes_encdec_wrapper-to-x64.patch"
+    },
+    {
+      "path": "package/ncurses/ncurses.mk",
+      "action": "replace",
+      "before_sha256": "df13e950f69be4ee2987aab77d3290ad5723e34d92b9301580046669fcb54915",
+      "after_sha256": "056704515d1a812fe4d91b9fecf401adbc90e830a64615bd63310c75e89d64d0",
+      "after_bytes": 5366
+    }
+  ],
+  "base_commit": "7c8edc1b402efcd7bba2dabfe0b3be877adaed7a",
+  "license_sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
+  "patch_sha256": "4dfb3b653665def165d2a516bb5ef8d8ca0b3bba6cc9e82ec69220a3c83dd739",
+  "retained_sha256": {
+    "package/libopenssl/0001-Reproducible-build-do-not-leak-compiler-path.patch": "e707bbcaaa0d25318e3d2985a71e726064c3d14ab2b2c145ba06a45477146aac",
+    "package/libopenssl/0002-Configure-use-ELFv2-ABI-on-some-ppc64-big-endian-sys.patch": "5f08549121c9d399666e71cb96439a2b3facfb493ab8ad60c4108e0a5696ff0c",
+    "package/libopenssl/0003-Revert-Fix-static-builds.patch": "77f7e22ea337fc3e738c708b99a656b3095f5d74749f9be47a91569f0a9e5a7d"
+  },
+  "schema": "dcentos.buildroot-openssl365-ncurses-maintenance/v2",
+  "source_archive": {
+    "bytes": 55078161,
+    "name": "openssl-3.6.5.tar.gz",
+    "sha256": "a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98"
+  },
+  "profile": "openssl-3.6.5-ncurses-6.5-20250720",
+  "ncurses_provenance": {
+    "historical_git_diff_sha256": "75dcb00abfe832a2f459394e59b90f74bc8cd83604affd0930cf7d0ea3fd6a8a",
+    "qualified_body_sha256": "056704515d1a812fe4d91b9fecf401adbc90e830a64615bd63310c75e89d64d0",
+    "historical_executable_mode_not_applied": true,
+    "admitted_recipe_mode": "0644",
+    "ncurses_version": "6.5-20250720"
+  }
+}

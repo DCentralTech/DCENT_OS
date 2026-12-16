@@ -1,0 +1,43 @@
+# Grafana alerting resources provisioning — DCENT_OS fleet notifications
+# (E4 §3.2). Copy to /etc/grafana/provisioning/alerting/fleet-notifications.yml
+#
+# Contact point + notification policy wiring for the rules in fleet.yml.
+#
+# The webhook follows the controller's own sink convention
+# (dcent-fleet-controller src/alerts.rs WebhookSink): an operator-LAN
+# `http://host:port/path` URL with an EXPLICIT port, plain HTTP — the same
+# shape the controller POSTs its AlertEvent JSON to. The controller itself
+# serves NO inbound webhook (its HTTP surface is read-only by law: /metrics +
+# /api/fleet/* only), so this receiver is the operator's LAN alert sink
+# (e.g. a ntfy/home-assistance bridge) — point it at whatever accepts POST.
+#
+# The root policy keeps Grafana's default receiver; only alerts from the
+# DCENT_OS folder route to the fleet webhook, so unrelated org alerting is
+# untouched by this provisioning.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: dcent-fleet-webhook
+    receivers:
+      - uid: dcent-fleet-webhook-1
+        type: webhook
+        settings:
+          # CHANGE ME to your operator sink. Must stay http://host:port/path
+          # with an explicit port (WebhookSink convention; https is Phase B).
+          url: http://127.0.0.1:9095/dcentos-alerts
+          httpMethod: POST
+
+policies:
+  - orgId: 1
+    receiver: grafana-default-email
+    group_by: [grafana_folder, alertname]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h
+    routes:
+      - receiver: dcent-fleet-webhook
+        object_matchers:
+          - ['grafana_folder', '=', 'DCENT_OS']
+        group_wait: 15s
+        repeat_interval: 1h

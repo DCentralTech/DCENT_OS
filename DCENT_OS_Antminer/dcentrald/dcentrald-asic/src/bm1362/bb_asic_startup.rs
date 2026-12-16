@@ -292,7 +292,9 @@ impl BbController {
         });
         let result = self.run_startup(recipe, deadline).await;
         if let Err(error) = &result {
-            self.startup.as_mut().expect("retained startup").failure = Some(error.clone());
+            if let Some(startup) = self.startup.as_mut() {
+                startup.failure = Some(error.clone());
+            }
         }
         self.finish(pending, result)
     }
@@ -309,7 +311,10 @@ impl BbController {
             .factory()
             .ok_or("BB startup lacks original factory pages")?;
         let plan = plan(recipe, factory, self.uart.source_chain_ids())?;
-        self.startup.as_mut().expect("retained startup").plan = Some(plan.clone());
+        self.startup
+            .as_mut()
+            .ok_or("BB startup missing retained attempt")?
+            .plan = Some(plan.clone());
         self.ensure_held(deadline).await?;
         let uart = self.uart.snapshot();
         // Voltage drain and paired receive observations legitimately advance
@@ -345,7 +350,7 @@ impl BbController {
             };
             self.startup
                 .as_mut()
-                .expect("retained startup")
+                .ok_or("BB startup missing retained attempt")?
                 .steps
                 .push(StartupStepAttempt {
                     index,
@@ -368,10 +373,10 @@ impl BbController {
             let last = self
                 .startup
                 .as_mut()
-                .expect("retained startup")
+                .ok_or("BB startup missing retained attempt")?
                 .steps
                 .last_mut()
-                .expect("retained step");
+                .ok_or("BB startup missing retained step")?;
             match active {
                 Ok(()) => last.completed_at = Some(Instant::now()),
                 Err(error) => {
@@ -383,7 +388,7 @@ impl BbController {
         self.startup_active(deadline)?;
         self.startup
             .as_mut()
-            .expect("retained startup")
+            .ok_or("BB startup missing retained attempt")?
             .commands_completed_at = Some(Instant::now());
         Ok(())
     }
@@ -411,10 +416,10 @@ impl BbController {
         let step = self
             .startup
             .as_mut()
-            .expect("retained startup")
+            .ok_or("BB startup missing retained attempt")?
             .steps
             .last_mut()
-            .expect("retained step");
+            .ok_or("BB startup missing retained step")?;
         if let Some(record) = state.latest.as_ref().filter(|record| {
             Some(record.sequence) == step.expected_uart_sequence
                 && record.deadline == deadline

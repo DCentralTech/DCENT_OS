@@ -1,3 +1,29 @@
+# Engineering evidence update — 2026-10-21
+
+The version1.0 text below is retained as the original 2026-05-10 record. The
+following corrections supersede its listed technical generalizations for
+engineering use. They do not change corporate policy, distribution permission,
+document ownership or contact information.
+
+| Earlier assertion | Current bounded evidence and status |
+| --- | --- |
+| §2: all AMLCtrl boards are S905-class with the same encrypted stages | Maintained [S21 build configuration](https://github.com/DCentralTech/DCENT_OS/blob/main/DCENT_OS_Antminer/br2_external_dcentos/configs/dcentos_am3_s21_defconfig) and [exact-board route selector](https://github.com/DCentralTech/DCENT_Toolbox/blob/main/src/dcent_toolbox/core/amlogic_install_probe.py) target **A113D/AXG**. This is an explicit software profile, not proof of every model's installed SoC. Require exact controller/SoC observations; neither a model name nor an `.enc` suffix establishes a universal boot or encryption layout. |
+| §§3–5: every boot artifact is opaque and recovery necessarily requires a vendor RSA private key | That is not established for all artifacts. The hash-pinned S19k VNish package has an offline, reversible transform using image-resident constants and a decoded FIT. This does **not** decode the distinct `aml_sdc_burn.UBOOT.ENC`, recover a private key, or prove that modified bytes pass an earlier boot stage. For genuine RSA-wrapped encrypted containers, metadata parsing supplies neither a decryption capability nor authentication. |
+| §3: no tooling assists boot-artifact inspection | The [read-only Toolbox inspector](https://github.com/DCentralTech/DCENT_Toolbox/blob/main/src/dcent_toolbox/bmu/amlogic_boot_inspect.py) checks explicit bounded BL2/FIP/BL3 spans and SHA256 consistency. The held AXG witness includes a SHA256/null-RSA-key BL2 dialect and three plain FIP envelopes. Its normal HOST qualification establishes parser behavior, **not** RSA verification, ROM acceptance, S23 selection or installation authority. The separate `bmu/decrypt_s21.py` is an AMLSECU metadata parser; its filename is not evidence of decryption. |
+| §§1,2.1,3,5: board replacement is the only alternative and no original-board route exists or can be added | Current [offline route planning](https://github.com/DCentralTech/DCENT_Toolbox/blob/main/src/dcent_toolbox/core/amlogic_install_probe.py) includes evidence-gated SSH rootfs-window and model-matched recovery→re-probe→SSH plans. The [native payload extractor](https://github.com/DCentralTech/DCENT_OS/blob/main/DCENT_OS_Antminer/scripts/build_amlogic_native_install.sh) serves named package targets, including S21/S21 Pro, with authority/model/size/header/no-replace checks. These are implemented planning/preparation components; they do not establish a completed, safe physical installation on every AML board. Exact identity, geometry, authority, backup/readback, recovery and observed boot requirements still apply. |
+
+**External SD remains a separate engineering task.** The exact S21 loader
+object is already held and byte-joined to its Git-LFS OID.
+Its availability, a reference card layout, and a
+bounded original FAT-load route do not prove the encrypted loader's equivalence
+to the separate plain companion, effective S21 environment, ROM/DDR/card
+selection, safe RAM placement or custom kernel/DTB/initrd handoff. A validated
+rootfs package or extracted payload is not by itself a bootable SD image.
+Those missing joins are finite qualification work, not evidence of permanent
+impossibility. No physical write or vendor execution follows from this update.
+
+---
+
 # AMLCtrl Hardware Boundary — What DCENT_OS Does Not Do
 
 | Field        | Value                                                              |

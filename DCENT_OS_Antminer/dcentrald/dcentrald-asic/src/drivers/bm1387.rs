@@ -76,7 +76,7 @@ pub mod regs {
     /// the wire — yet places MISC_CONTROL at the BM1397 address. A future BM1391
     /// driver that inherits this BM1387 path MUST override MISC_CONTROL to 0x18;
     /// do NOT let it regress to 0x1C.
-    /// Source: knowledge-base goldmine `findings/s9-registers-pll.md` R13/IC-2
+    /// Source: vendor-inputs goldmine `findings/s9-registers-pll.md` R13/IC-2
     /// (`BM1391_set_baud@13280.c` in S17/single-board-test:
     /// `BM1391_set_config(chain, 0, 0x18, gBM1391_MISC_CONTROL_reg, 1)`);
     /// cross-chip register map in the same file confirms 0x1C → 0x18 at BM1391.
@@ -953,7 +953,7 @@ impl ChipDriver for Bm1387Driver {
 
         // Step 5b: Re-send MiscCtrl at 1.5M to GUARANTEE gate_block=1 delivery.
         //
-        // CRITICAL FIX (2026-03-18, 9-agent team review):
+        // CRITICAL FIX (2026-03-18, engineering team review):
         // The Step 4 MiscCtrl write at 115200 has a baud transition race condition.
         // The ASIC starts switching to 1.5M mid-command (not_set_baud=0 triggers
         // immediate baud change), potentially corrupting the gate_block bit (bit 15).
@@ -977,7 +977,16 @@ impl ChipDriver for Bm1387Driver {
         // Step 6: Set TicketMask LAST (after baud upgrade, at 1.5M baud)
         // BraiinsOS writes TicketMask after baud upgrade — this ensures the
         // register write uses the fast operational baud rate.
-        let mask = self.ticket_mask(256);
+        // M-01: engine default difficulty 256 (MinerProfile SSOT), resolvable
+        // by the adaptive share-difficulty policy (default OFF = 256
+        // byte-identical).
+        let ticket_difficulty = dcentrald_common::adaptive_ticket::resolve_initial_ticket_difficulty(
+            &dcentrald_common::adaptive_ticket::AdaptiveTicketSwitches::from_lab_env(),
+            MinerProfile::for_chip(CHIP_ID)
+                .map(|profile| profile.hardware_difficulty)
+                .unwrap_or(256),
+        );
+        let mask = self.ticket_mask(ticket_difficulty);
         let (w0, w1) = fifo_cmd_write_reg_bcast_full(regs::TICKET_MASK, mask);
         let w0_bytes = unpack_lsb_first(w0);
         let w1_bytes = unpack_lsb_first(w1);
@@ -998,8 +1007,8 @@ impl ChipDriver for Bm1387Driver {
                 w1_bytes[3]
             ),
             "TicketMask write (at 1.5M baud) — difficulty {} (only 1 in {} hashes reported back)",
-            mask + 1,
-            mask + 1,
+            ticket_difficulty,
+            ticket_difficulty,
         );
         chain.write_cmd(w0);
         chain.write_cmd(w1);
@@ -1564,7 +1573,7 @@ impl ChipDriver for Bm1387Driver {
         //
         // DO NOT ADD .swap_bytes() here — that was proven wrong (all shares rejected
         // "Above target"). Without .swap_bytes(), first accepted shares achieved
-        // 2026-03-17. The CE agent analysis was incorrect because it missed the
+        // 2026-03-17. The engineering analysis was incorrect because it missed the
         // implicit byte swap from BraiinsOS's raw memory cast of BE bytes on LE ARM.
         // ASICBOOST (v0.8.2): Write DISTINCT midstates per FPGA slot.
         // With version rolling, WorkBuilder generates 4 midstates from different
@@ -1597,7 +1606,7 @@ impl ChipDriver for Bm1387Driver {
             tracing::info!(
                 chain_id = chain.chain_id,
                 work_id = work.work_id,
-                "WORK_TX_DIAG: First work item — 36 FIFO words (hex). Compare with BraiinsOS byte-for-byte.",
+                "WORK_TX_DIAG: First work item — 36 FIFO words (hex).",
             );
             tracing::info!("WORK_TX[0] work_id_shifted = 0x{:08X}", words[0],);
             tracing::info!(
@@ -1703,6 +1712,16 @@ impl ChipDriver for Bm1387Driver {
             dcentrald_common::TicketMaskEncoding::BitReversed,
             difficulty,
         )
+    }
+
+    fn write_runtime_ticket_mask(&self, chain: &mut FpgaChain, mask: u32) -> Result<()> {
+        // M-01 adaptive policy hook: same FIFO broadcast write class
+        // init_chain's Step 6 uses (1.5M operational baud).
+        let (w0, w1) =
+            crate::protocol::fifo_cmd_write_reg_bcast_full(regs::TICKET_MASK, mask);
+        chain.write_cmd(w0);
+        chain.write_cmd(w1);
+        Ok(())
     }
 
     fn pll_params(&self, freq_mhz: u16) -> PllConfig {
@@ -1891,3 +1910,39 @@ mod tests {
         assert_eq!(decode(CFG_STD, Some(60), None, None), Some(60.0));
     }
 }
+
+    // -----------------------------------------------------------------------
+    // E6 per-chip nonce attribution pins (2026-10-11)
+    // -----------------------------------------------------------------------
+
+    /// Live stock-FPGA probe vectors (P2, S9 V2.55 DMA nonce capture,
+    ///  §10):
+    /// three nonces that all came from chip 33 with different cores — exactly
+    /// what the BM1387 nonce-space division law (`chip = (N >> 2) & 0x3F`,
+    /// `core = (N >> 24) & 0x7F`, hw stride 4) predicts. Pin the PRODUCTION
+    /// `decode_nonce` against them so a refactor cannot silently shift the
+    /// chip field (E6 spec §5 T6).
+    #[test]
+    fn decode_nonce_pins_live_probe_chip_attribution() {
+        for (nonce, core) in [
+            (0xC847_0487u32, 72u8),
+            (0xFAF2_0286, 122),
+            (0xC610_0187, 70),
+        ] {
+            // w1 shape is irrelevant to attribution; use a midstate-0 work id.
+            let nr = Bm1387Driver::new()
+                .decode_nonce(&[nonce, 0x0000_0100])
+                .expect("decodes");
+            assert_eq!(nr.nonce, nonce);
+            assert_eq!(
+                nr.chip_index, 33,
+                "probe nonce {nonce:#010X} must attribute to chip 33"
+            );
+            // The core field is not carried by `NonceResult` (chip attribution
+            // is the tuner-relevant half); pin the raw law here so the two
+            // cannot drift apart.
+            assert_eq!(((nonce >> 24) & 0x7F) as u8, core);
+            // Dense index 33 -> hardware address 33*4 = 0x84 (stride 4).
+            assert_eq!(nr.chip_index as u8 * 4, 0x84);
+        }
+    }

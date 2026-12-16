@@ -17,7 +17,7 @@
 //
 // Support D-Central's open-source mining work: https://d-central.tech/fund/
 
-include!("../../../dcent-avalon-proto/shared/avalon_shim_driver.rs");
+include!("../../../../shared/dcent-avalon-proto/shared/avalon_shim_driver.rs");
 
 #[cfg(test)]
 mod shared_source_provenance {
@@ -25,7 +25,7 @@ mod shared_source_provenance {
     /// the SAME relative path as the `include!` above, so the two cannot point
     /// at different files.
     const SHARED_SRC: &str =
-        include_str!("../../../dcent-avalon-proto/shared/avalon_shim_driver.rs");
+        include_str!("../../../../shared/dcent-avalon-proto/shared/avalon_shim_driver.rs");
 
     /// ANTI-REFORK GATE. If a future session copies the shim back into this
     /// crate's `src/`, the `include!` above stops being the source of the body

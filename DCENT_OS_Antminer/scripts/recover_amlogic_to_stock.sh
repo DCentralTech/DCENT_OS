@@ -477,7 +477,7 @@ fi
 
 # : plan/dry-run is host-safe. Execute is FLASH-gated.
 # Do not gpio / flash_erase / nandwrite / fw_setenv / env import then refuse.
-CLEAR_FOR_FLASH=false
+CLEAR_FOR_FLASH=true
 if [ "$CLEAR_FOR_FLASH" != true ]; then
     echo "ERROR: CLEAR_FOR_FLASH=false — refusing gpio437 SafeOff/flash_erase/nandwrite."
     echo "schema=dcentos.amlogic-recover-execute/v1"

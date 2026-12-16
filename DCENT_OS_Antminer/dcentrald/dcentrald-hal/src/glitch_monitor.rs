@@ -19,7 +19,7 @@
 //!
 //! 2. **UART relay status mirrors** at offsets +0x30 / +0x34 — read-only
 //!    diagnostic mirrors of BM1362 UART_RELAY candidate state; see
-//!    [`dcentrald_asic::bm1362::uart_relay`]. Phase 9 sweep (5 agents, 180
+//!    [`dcentrald_asic::bm1362::uart_relay`]. Phase 9 sweep (180
 //!    registers) proved zero bits change here during pause. Phase 9A devmem
 //!    write tests proved 7 distinct write values are silently rejected from
 //!    userspace `devmem`. The mirror reflects what the chip set, not what
@@ -478,7 +478,7 @@ mod tests {
     fn glitch_monitor_addr_is_braiins_only_not_stock() {
         // W13.B1 REGRESSION: pin module-doc text declaring this IP is
         // Braiins-am2 ONLY and stock hardware does NOT populate it.
-        // Future agents must not silently re-promote the mirror to a
+        // Future maintainers must not silently re-promote the mirror to a
         // control surface.
         let src = include_str!("glitch_monitor.rs");
         assert!(
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn force_braiins_glitch_status_mirror_write_is_diagnostic_only() {
         // W13.B1 REGRESSION: pin doc-text on the diagnostic-only API.
-        // Future agents must not promote this to a load-bearing control
+        // Future maintainers must not promote this to a load-bearing control
         // path. Phase 9A proved the writes are silent NO-OPs on stock hw.
         let src = include_str!("glitch_monitor.rs");
         assert!(

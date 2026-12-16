@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual signed ELF, exact held boot and distinct S17e/T17e image readback.
 
-Run in WSL under the outer heavy lock. Keys are throwaway fixtures, and the
+Run on native Linux under the outer heavy lock. Keys are throwaway fixtures, and the
 builder only creates regular files in a temporary directory.
 """
 import gzip
@@ -10,11 +10,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from test_removable_media_tools import install_writer_fixture, peer_custody
 
 import prepare_bm1396_sd_image as image
 import runtime_image_manifest as runtime
@@ -26,7 +29,7 @@ sys.path.insert(0, str(WORKSPACE / "projects/dcent-toolbox/src"))
 from dcent_toolbox.core import bm1396_sd_media as reader
 
 
-@unittest.skipUnless(os.name == "posix", "real ARM ELF and filesystem tools require WSL")
+@unittest.skipUnless(os.name == "posix", "real ARM ELF and filesystem tools require Linux/POSIX")
 class NativeT17eTests(unittest.TestCase):
     target = "am2-t17e"
 
@@ -107,7 +110,10 @@ class NativeT17eTests(unittest.TestCase):
             "bcab06bb-4bda-5925-b107-1803a28f1a31", image.DATA_UUIDS[target])
 
     def test_fresh_root_binds_exact_model_and_both_daemon_consumers(self):
+        read_peer = install_writer_fixture(self.root, self.daemon.read_bytes())
         self.prepare()
+        self.assertFalse((self.root / "usr/bin/fw_setenv").is_symlink())
+        self.assertEqual(peer_custody(self.root / "usr/bin/fw_printenv"), read_peer)
         self.assertTrue((self.root / runtime.DAEMON).samefile(self.root / "usr/bin/dcentrald"))
         self.assertEqual((self.root / runtime.DAEMON).stat().st_nlink, 2)
         document = runtime.verify(self.root, self.target, "beta", "1.2.3", self.pubkey)
@@ -128,6 +134,83 @@ class NativeT17eTests(unittest.TestCase):
         self.assertIn('DAEMON="/usr/local/bin/dcentrald"', (self.root / "etc/init.d/S82dcentrald").read_text())
         supervisor = (self.root / "etc/init.d/S82dcentrald").read_text()
         self.assertIn('case "$BOARD_TARGET" in am2-t17e|am2-s17e)', supervisor)
+
+    def test_signed_userspace_discards_legacy_fan_override_and_keeps_baked_cap(self):
+        legacy = self.root / "etc/dcentos/fan_max_pwm"
+        legacy.write_text("80\n")
+        self.prepare()
+        self.assertFalse(legacy.exists())
+        actual = reader.tomllib.loads((self.root / "etc/dcentrald.toml").read_text())
+        expected = reader.tomllib.loads((image.PROJECT / "dcentrald/configs/beta" /
+            (self.target + "-baked-default.toml")).read_text())
+        self.assertEqual(actual["thermal"]["fan_max_pwm"], expected["thermal"]["fan_max_pwm"])
+        self.assertLessEqual(actual["thermal"]["fan_max_pwm"], 30)
+        runtime.verify(self.root, self.target, "beta", "1.2.3", self.pubkey)
+
+    foreign_am2_components = ("usr/libexec/dcentos/am2-nand-window",
+        "usr/libexec/dcentos/am2_ota_boot.py", "usr/libexec/dcentos/prepare_am2_fabric_boot.py",
+        "usr/sbin/dcent-am2-ota-rollback")
+
+    def test_signed_am2_transition_removes_foreign_components_preserving_bm1396_and_userspace(self):
+        writer = self.directory / "am2-nand-window"
+        source = image.PROJECT / "scripts/first_install/am2_nand_window.c"
+        subprocess.run([shutil.which("arm-linux-gnueabihf-gcc"), "-Os", "-s", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        str(source), "-o", str(writer)], check=True, capture_output=True, timeout=60)
+        payloads = (writer.read_bytes(), (image.PROJECT / "scripts/lib/am2_ota_boot.py").read_bytes(),
+            (image.PROJECT / "scripts/prepare_am2_fabric_boot.py").read_bytes(),
+            (image.ZYNQ_OVERLAY / "usr/sbin/dcent-am2-ota-rollback").read_bytes())
+        for name, data in zip(self.foreign_am2_components, payloads):
+            destination = self.root / name
+            destination.write_bytes(data)
+            destination.chmod(0o644 if name.endswith("prepare_am2_fabric_boot.py") else 0o755)
+        (self.root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\nwww-data:x:33:33:www:/var/www:/bin/false\n")
+        (self.root / "etc/group").write_text("root:x:0:\nwww-data:x:33:\n")
+        (self.root / "tmp").mkdir(mode=0o1777)
+        (self.root / "tmp").chmod(0o1777)
+        (self.root / "var/www").mkdir(parents=True, mode=0o755)
+        os.chown(self.root / "var/www", 33, 33)
+
+        def custody():
+            paths = ["etc/passwd", "etc/group", "etc/shadow", "tmp", "var/www"]
+            paths += [str(p.relative_to(self.root)) for p in (self.root / "lib").iterdir()]
+            result = {}
+            for name in paths:
+                path = self.root / name
+                info = path.lstat()
+                value = os.readlink(path).encode() if stat.S_ISLNK(info.st_mode) else path.read_bytes() if stat.S_ISREG(info.st_mode) else b""
+                result[name] = (info.st_mode, info.st_uid, info.st_gid, info.st_nlink, value)
+            return result
+
+        original = custody()
+        self.prepare()
+        self.assertEqual([name for name in self.foreign_am2_components if (self.root / name).exists()], [])
+        self.assertEqual(custody(), original)
+        self.assertEqual((self.root / "var/www").stat().st_uid, 33)
+        self.assertEqual((self.root / "var/www").stat().st_gid, 33)
+        self.assertEqual(stat.S_IMODE((self.root / "tmp").stat().st_mode), 0o1777)
+        self.assertEqual((self.root / "etc/dcentrald.toml").read_bytes(),
+                         (image.PROJECT / "dcentrald/configs/beta" / (self.target + "-baked-default.toml")).read_bytes())
+        for name in ("etc/init.d/S12fpga_identity", "etc/dcentos-early-init.sh",
+                     "usr/libexec/dcentos/bm1396-fabric-identity.sh", "usr/libexec/dcentos/bm1396-sd-ready.sh"):
+            self.assertEqual((self.root / name).read_bytes(), (image.OVERLAY / name).read_bytes())
+        runtime.verify(self.root, self.target, "beta", "1.2.3", self.pubkey)
+
+    def test_foreign_am2_cleanup_refuses_directories_and_symlinks_without_touching_outside(self):
+        canary = self.directory / "outside-canary"
+        canary.write_bytes(b"outside private source root")
+        for index, name in enumerate(self.foreign_am2_components):
+            for kind in ("directory", "symlink"):
+                with self.subTest(path=name, kind=kind):
+                    root = self.directory / ("malformed-" + str(index) + "-" + kind)
+                    shutil.copytree(self.root, root, symlinks=True)
+                    path = root / name
+                    if kind == "directory":
+                        path.mkdir()
+                    else:
+                        path.symlink_to(canary)
+                    with patch.object(self, "root", root), self.assertRaisesRegex(ValueError, "regular file|staging path is symlink"):
+                        self.prepare()
+                    self.assertEqual(canary.read_bytes(), b"outside private source root")
 
     def test_sibling_data_identity_and_legacy_s17_alias_are_refused(self):
         sibling = "am2-s17e" if self.target == "am2-t17e" else "am2-t17e"
@@ -161,11 +244,14 @@ class NativeT17eTests(unittest.TestCase):
                 path.chmod(0o755)
 
     def test_unsigned_changed_or_personal_carrier_is_refused(self):
+        read_peer = install_writer_fixture(self.root, self.daemon.read_bytes())
         marker = (self.root / "etc/dcentos/board_target").read_bytes()
         (self.root / runtime.DAEMON).write_bytes(self.daemon.read_bytes() + b"changed")
         with self.assertRaisesRegex(ValueError, "digest/size"):
             self.prepare()
         self.assertEqual((self.root / "etc/dcentos/board_target").read_bytes(), marker)
+        self.assertTrue((self.root / "usr/bin/fw_setenv").is_symlink())
+        self.assertEqual(peer_custody(self.root / "usr/bin/fw_printenv"), read_peer)
         shutil.copyfile(self.daemon, self.root / runtime.DAEMON)
         (self.root / "data/dcentrald.toml").write_text("[mining]\nenabled=true\n")
         with self.assertRaisesRegex(ValueError, "persistent/image override"):
@@ -198,22 +284,28 @@ class NativeT17eTests(unittest.TestCase):
         observed = validate()
         # L04 ordinary SD install uses the same authenticated current reader,
         # including the distinct T17e producer. No historical schema fallback.
+        # Per-target exact media admission (3653ee606) means each class must
+        # plan against ITS OWN target: the S17e class refusing a t17e plan call
+        # is the intended fail-closed cross-target refusal, so this shared test
+        # parameterizes the target (c4a32ef30 had hardcoded "am2-t17e").
         from dcent_toolbox.core.sd_first_install import plan_sd_first_install
         with patch.dict(os.environ, {"DCENT_RELEASE_PUBKEY_FILE": str(self.pubkey),
                                      "DCENT_RELEASE_PUBKEY_HEX": ""}):
-            plan = plan_sd_first_install("am2-t17e", artifact, dry_run=True,
+            plan = plan_sd_first_install(self.target, artifact, dry_run=True,
                                          release_version="1.2.3")
             self.assertEqual(plan["sd_first_state"], "dry_run_ready", plan)
             self.assertEqual(plan["proof_scope"], "signed_image_and_exact_boot_root_identity")
             self.assertTrue(plan["build_plan"]["release_authentication_verified"])
-            refused = plan_sd_first_install("am2-t17e", artifact, dry_run=True,
+            refused = plan_sd_first_install(self.target, artifact, dry_run=True,
                                             release_version="1.2.4")
             self.assertEqual(refused["sd_first_state"], "payload_invalid", refused)
         # Exercise the real source-bound signed producer-result boundary, not
-        # just the family reader. This uses the separate T17e reader dispatch.
+        # just the family reader. Per-target admission (3653ee606) means the
+        # producer handoff runs against the class's own target, like the
+        # planner calls above (c4a32ef30 had hardcoded "am2-t17e").
         from test_release_native_sd import NativeReleaseTests
         def handoff():
-            return NativeReleaseTests.verify_producer_handoff(self, artifact, "am2-t17e")
+            return NativeReleaseTests.verify_producer_handoff(self, artifact, self.target)
         handoff()
         self.assertTrue(observed["qualified_full_candidate"])
         self.assertTrue(observed["release_authentication_verified"])
@@ -313,6 +405,54 @@ class NativeT17eTests(unittest.TestCase):
 
 class NativeS17eTests(NativeT17eTests):
     target = "am2-s17e"
+
+
+@unittest.skipUnless(os.name == "posix", "real ext2 tools require Linux/POSIX")
+class NativeExt2ReadTests(unittest.TestCase):
+    def test_sparse_regular_file_preserves_bytes_and_block_accounting(self):
+        with tempfile.TemporaryDirectory(prefix="bm1396-ext2-sparse-") as temporary:
+            directory = Path(temporary)
+            staging = directory / "root"
+            staging.mkdir(mode=0o755)
+            dependency = staging / "dependency.so"
+            with dependency.open("wb") as stream:
+                stream.write(b"beginning")
+                stream.seek((12 + 1024 + 2) * 4096)
+                stream.write(b"ending")
+            dependency.chmod(0o644)
+            original = dependency.read_bytes()
+            disk = directory / "root.ext2"
+            with disk.open("wb") as stream:
+                stream.truncate(134217728)
+            subprocess.run([
+                "mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-L", "DCENT_BM1396_RT",
+                "-O", "none,ext_attr,resize_inode,dir_index,filetype,sparse_super,large_file",
+                "-E", "root_owner=0:0", "-d", staging, disk,
+            ], check=True, capture_output=True)
+            subprocess.run(["debugfs", "-w", "-f", "-", disk], input=(
+                b"set_inode_field /dependency.so uid 0\nset_inode_field /dependency.so gid 0\n"
+            ), check=True, capture_output=True)
+            subprocess.run(["e2fsck", "-f", "-n", disk], check=True, capture_output=True)
+            fs = reader.ExtFiles(disk.read_bytes())
+            number = fs.find("dependency.so")
+            inode = fs.inode(number)
+            direct, single, double = struct.unpack_from("<III", inode, 84)
+            self.assertEqual((direct, single), (0, 0))
+            self.assertNotEqual(double, 0)
+            self.assertEqual(reader.current.Root(fs).read("dependency.so", len(original)), original)
+            with self.assertRaisesRegex(ValueError, "unallocated or invalid block"):
+                fs.contents(number, maximum=len(original))
+
+            for offset, value, error in (
+                (28, struct.unpack_from("<I", inode, 28)[0] + 8, "sparse inode allocation"),
+                (44, fs.blocks, "unallocated or invalid block"),
+            ):
+                with self.subTest(inode_field=offset):
+                    changed = bytearray(inode)
+                    struct.pack_into("<I", changed, offset, value)
+                    with patch.object(fs, "inode", return_value=bytes(changed)):
+                        with self.assertRaisesRegex(ValueError, error):
+                            fs.contents(number, maximum=len(original), allow_sparse=True)
 
 
 if __name__ == "__main__":

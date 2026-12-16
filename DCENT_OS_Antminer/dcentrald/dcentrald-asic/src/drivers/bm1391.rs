@@ -24,7 +24,7 @@
 //! v30; 112 selected HAL tests) and the production runtime
 //! `dcentrald::bm1391_mining` (linked BM1391 suite v3). **No held artifact maps
 //! BM1391 onto the Braiins-FIFO `FpgaChain` ABI** (C43/Braiins bitstreams are a
-//! different fabric — `FPGA_GENERAL_I2C`/TW layout vs Braiins FIFO), so
+//! different fabric — `FPGA_GENERAL_I2C`/TW layout and Braiins FIFO), so
 //! `init_chain`, `set_frequency` and `send_work` REFUSE on that carrier while
 //! naming the owning artifacts (`CARRIER_REFUSAL` / `FREQ_REFUSAL` /
 //! `WORK_TX_REFUSAL`). The pure stock sequences are exposed here as single-
@@ -83,7 +83,7 @@
 //!     stock_return,share_qualification,apw8_evidence,safety_contract}`
 //!   - `dcentrald-hal/src/platform/stock_bm1391*.rs` (retained carrier)
 //!   - `dcentrald/src/bm1391_mining*.rs` (production runtime)
-//!   - S17 jig `single-board-test`
+//!   - S17 jig `single-board-test` ()
 //!   - `BM13XX_BAUD_FAMILY_MAP.md`
 
 use crate::drivers::{ChipDriver, MiningWork, NonceResult, PllConfig};

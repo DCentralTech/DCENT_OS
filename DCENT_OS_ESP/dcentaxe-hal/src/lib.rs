@@ -50,6 +50,9 @@
 // therefore gated to the ESP-IDF target. Host unit tests of the pure config /
 // OTA logic (via the dcentaxe-core crate) need only `board`.
 pub mod board;
+pub mod ds4432u_guard;
+pub mod ds4432u_rail;
+pub mod vcore_adc;
 // Pure CML fault-escalation window logic (no ESP-IDF dep) — host-testable and
 // consumed by the espidf-only `power` module.
 pub mod cml_escalation;

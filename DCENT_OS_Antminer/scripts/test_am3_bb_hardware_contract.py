@@ -71,6 +71,38 @@ class HardwareContractGateTests(unittest.TestCase):
     def test_checked_in_repository_is_consistent(self) -> None:
         self.assertEqual([], self.errors())
 
+    @unittest.skipUnless(shutil.which("sh"), "POSIX sh is unavailable on this host")
+    def test_resident_boot_stops_after_any_failed_payload_load(self) -> None:
+        """Model documented U-Boot run semantics, without loading any payload."""
+        script = self.root / "scripts/build_am3_bb_sd_resident_uboot_image.sh"
+        entries = [line.partition("=")[2] for line in script.read_text().splitlines()
+                   if line.startswith("uenvcmd=")]
+        self.assertEqual(1, len(entries))
+        stages = ["loaduimage", "loadfdt", "loadinitramfs", "bootinitramfs"]
+        # U-Boot stops a multi-variable `run` on the first error. Separate
+        # semicolon-delimited commands continue. This fixture models only that
+        # control flow; it is not a resident-U-Boot or physical boot test.
+        fixture = '''
+run() {
+    for stage in "$@"; do
+        printf 'STAGE:%s\\n' "$stage"
+        [ "$stage" != "$FAILED" ] || return 1
+    done
+}
+'''
+        for failed in [*stages[:3], "none"]:
+            with self.subTest(failed=failed):
+                result = subprocess.run(
+                    ["sh", "-c", 'FAILED=$1\n' + fixture + entries[0],
+                     "resident-load-fixture", failed],
+                    capture_output=True, text=True, check=False,
+                )
+                observed = [line.removeprefix("STAGE:") for line in result.stdout.splitlines()
+                            if line.startswith("STAGE:")]
+                expected = stages if failed == "none" else stages[:stages.index(failed) + 1]
+                self.assertEqual(expected, observed)
+                self.assertEqual(0 if failed == "none" else 1, result.returncode)
+
     def test_wrong_reset_gpio_is_rejected(self) -> None:
         self.mutate(contract.TARGET_TOML, "asic_rst = [49, 60, 27, 22]", "asic_rst = [5, 4, 27, 22]")
         self.assertTrue(any("ASIC reset" in error for error in self.errors()))

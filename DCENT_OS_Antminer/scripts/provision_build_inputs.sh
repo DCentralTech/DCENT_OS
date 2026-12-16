@@ -36,7 +36,7 @@
 #
 # SOURCE LAYOUTS (both supported, probed in this order per entry):
 #   a) MIRROR TREE — same relative paths as the repo
-#      ($SRC/ ...). A full sibling
+#      ($SRC/vendor-inputs/extractions/s9/kernel.bin ...). A full sibling
 #      checkout is automatically a valid mirror-tree source.
 #   b) FLAT BUNDLE — all files at the top level of $SRC by basename
 #      ($SRC/kernel.bin would be AMBIGUOUS for the two kernel.bin entries,
@@ -84,7 +84,7 @@ if [ ! -f "$MANIFEST" ]; then
     echo "ERROR: manifest not found: $MANIFEST" >&2
     exit 2
 fi
-if [ ! -d "$REPO_ROOT/knowledge-base" ] || [ ! -d "$REPO_ROOT/DCENT_OS_Antminer" ]; then
+if [ ! -d "$REPO_ROOT/vendor-inputs" ] || [ ! -d "$REPO_ROOT/DCENT_OS_Antminer" ]; then
     echo "ERROR: computed repo root does not look like the DCENT monorepo: $REPO_ROOT" >&2
     exit 2
 fi

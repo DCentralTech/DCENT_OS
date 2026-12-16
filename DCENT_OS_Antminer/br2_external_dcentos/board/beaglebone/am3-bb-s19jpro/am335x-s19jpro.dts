@@ -15,7 +15,7 @@
  *     DCENT_OS_DEVELOPMENT_KIT_FROMRE1/PORTING_PLAN.md (1.5, lines 139-735)
  *     DCENT_OS_DEVELOPMENT_KIT_FROMRE1/DCENT_OS_DEVELOPMENT_KIT/DTS/am335x-s19jpro.dts (sketch only, NOT used)
  *
- * Wave reference: AGENT B3 wave W10.x (am3-bb-s19jpro variant split-out
+ * Board reference: am3-bb-s19jpro (am3-bb-s19jpro variant split-out
  *   from am3-bb base, 2026-05-09).
  *
  * DCENT_REFERENCE_ONLY: bbctrl-s70

@@ -329,7 +329,7 @@ class S19kGauntletRunbookConvergenceTests(unittest.TestCase):
             "**", workflow
         )
         self.assertIn("**", workflow)
-        self.assertIn("**", workflow)
+        self.assertIn("vendor-inputs/research/s19k/**", workflow)
         self.assertIn("tools/ghidra/amlogic_lz4c.py", workflow)
         self.assertIn("tools/ghidra/wrap_raw_elf.py", workflow)
         self.assertIn(

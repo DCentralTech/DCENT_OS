@@ -5,7 +5,7 @@
 //!
 //! Every parameter in this module is imported from ePIC's `pic_driver.ko`
 //! (shipped **GPL and unstripped** in the held UMC OS corpus,
-//! `knowledge-base/{firmware-archive,extractions}/epic-umcos/`). This is a
+//! ). This is a
 //! *protocol-and-timing* import from a GPL driver — legitimate under its
 //! license — and deliberately contains **NO ePIC PL/AXI register addresses**
 //! (their addresses live in their own Zynq bitstream and do not transfer).

@@ -27,8 +27,8 @@ taskkill /PID <pid> /F              # kill exactly that process
 ```
 
 **Never** run `taskkill /IM chrome.exe`, `/IM node.exe`, `/IM python.exe`, `/IM cargo.exe` or
-`/IM rustc.exe`. On 2026-09-02 an agent's `taskkill /IM chrome.exe` **closed the operator's own
-browser**, and other lanes, other agents and the operator's editor all run node/python on this
+`/IM rustc.exe`. An indiscriminate `taskkill /IM chrome.exe` can **close active browser
+sessions**, and other build tasks and editors also run node/python on the
 machine. `cdp_shot.mjs` already kills the Chrome it spawned via its child handle; anything else
 you start, you kill by its pid.
 

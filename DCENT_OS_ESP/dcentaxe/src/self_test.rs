@@ -230,17 +230,15 @@ impl SelfTestRunner {
                 let telem = state.telemetry.lock();
                 let cfg = state.config.lock();
                 let target = cfg.as_ref().map(|c| c.target_voltage_mv).unwrap_or(0);
-                let measured = telem.as_ref().map(|t| t.voltage_mv as u32).unwrap_or(0);
+                let measured = telem.ok().and_then(|t| t.voltage_mv).map(|mv| mv as u32);
                 (measured, target as u32)
             };
-            if measured == 0 {
-                self.push(SelfTestResult::skip("core_voltage", "no VOUT reading"));
-            } else if target == 0 {
+            if target == 0 {
                 self.push(SelfTestResult::skip(
                     "core_voltage",
                     "target_voltage_mv not configured",
                 ));
-            } else {
+            } else if let Some(measured) = measured {
                 let diff = (measured as i32 - target as i32).abs();
                 if diff <= 60 {
                     self.push(SelfTestResult::pass(
@@ -259,6 +257,8 @@ impl SelfTestRunner {
                         ),
                     ));
                 }
+            } else {
+                self.push(SelfTestResult::skip("core_voltage", "no VOUT reading"));
             }
         }
 

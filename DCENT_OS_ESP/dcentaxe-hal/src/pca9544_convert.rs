@@ -29,7 +29,7 @@
 //! Two INDEPENDENT sources for the same board, which is the strongest evidence
 //! position we have had for any third-party ESP board:
 //!
-//! * /PAC9544.{c,h}`
+//! *
 //!   — the vendor firmware (filename is typo'd; the contents and the datasheet
 //!   link are PCA9544A). Gives address 0x70 and the `0x4 | channel` control
 //!   byte encoding.

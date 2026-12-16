@@ -156,8 +156,9 @@ export function JobDeclarationPanel() {
           </div>
 
           <div className="adv-mt-12">
-            <label className="jd-label">Mode</label>
+            <label htmlFor="jd-mode" className="jd-label">Mode</label>
             <select
+              id="jd-mode"
               value={config.mode ?? 'coinbase_only'}
               onChange={e => update('mode', e.target.value)}
               className="jd-input jd-input-auto"
@@ -168,8 +169,9 @@ export function JobDeclarationPanel() {
           </div>
 
           <div className="adv-mt-12">
-            <label className="jd-label">Template Provider URL</label>
+            <label htmlFor="jd-template-provider-url" className="jd-label">Template Provider URL</label>
             <input
+              id="jd-template-provider-url"
               type="text"
               value={config.template_provider_url ?? ''}
               onChange={e => update('template_provider_url', e.target.value)}
@@ -179,8 +181,9 @@ export function JobDeclarationPanel() {
           </div>
 
           <div className="adv-mt-12">
-            <label className="jd-label">Job Declarator URL</label>
+            <label htmlFor="jd-job-declarator-url" className="jd-label">Job Declarator URL</label>
             <input
+              id="jd-job-declarator-url"
               type="text"
               value={config.job_declarator_url ?? ''}
               onChange={e => update('job_declarator_url', e.target.value)}
@@ -191,8 +194,9 @@ export function JobDeclarationPanel() {
 
           {/* RPC URL */}
           <div className="adv-mt-12">
-            <label className="jd-label">Bitcoin Core RPC URL</label>
+            <label htmlFor="jd-rpc-url" className="jd-label">Bitcoin Core RPC URL</label>
             <input
+              id="jd-rpc-url"
               type="text"
               value={config.bitcoind_rpc_url ?? ''}
               onChange={e => update('bitcoind_rpc_url', e.target.value)}
@@ -202,8 +206,9 @@ export function JobDeclarationPanel() {
           </div>
 
           <div className="adv-mt-12">
-            <label className="jd-label">RPC Cookie File</label>
+            <label htmlFor="jd-rpc-cookie" className="jd-label">RPC Cookie File</label>
             <input
+              id="jd-rpc-cookie"
               type="text"
               value={config.bitcoind_rpc_cookie ?? ''}
               onChange={e => update('bitcoind_rpc_cookie', e.target.value)}
@@ -214,8 +219,9 @@ export function JobDeclarationPanel() {
 
           {/* RPC Username */}
           <div className="adv-mt-12">
-            <label className="jd-label">RPC Username</label>
+            <label htmlFor="jd-rpc-user" className="jd-label">RPC Username</label>
             <input
+              id="jd-rpc-user"
               type="text"
               value={config.bitcoind_rpc_user ?? ''}
               onChange={e => update('bitcoind_rpc_user', e.target.value)}
@@ -226,8 +232,9 @@ export function JobDeclarationPanel() {
 
           {/* RPC Password */}
           <div className="adv-mt-12">
-            <label className="jd-label">RPC Password</label>
+            <label htmlFor="jd-rpc-password" className="jd-label">RPC Password</label>
             <input
+              id="jd-rpc-password"
               type="password"
               value={config.bitcoind_rpc_password ?? ''}
               onChange={e => update('bitcoind_rpc_password', e.target.value)}
@@ -238,8 +245,9 @@ export function JobDeclarationPanel() {
 
           {/* Coinbase Output Address */}
           <div className="adv-mt-12">
-            <label className="jd-label">Coinbase Output Address</label>
+            <label htmlFor="jd-coinbase-address" className="jd-label">Coinbase Output Address</label>
             <input
+              id="jd-coinbase-address"
               type="text"
               value={config.coinbase_output_address ?? ''}
               onChange={e => update('coinbase_output_address', e.target.value)}
@@ -250,8 +258,9 @@ export function JobDeclarationPanel() {
 
           {/* Template Refresh Interval */}
           <div className="adv-mt-12">
-            <label className="jd-label">Template Refresh Interval (seconds)</label>
+            <label htmlFor="jd-refresh-interval" className="jd-label">Template Refresh Interval (seconds)</label>
             <input
+              id="jd-refresh-interval"
               type="number"
               min={5}
               max={300}
@@ -263,8 +272,9 @@ export function JobDeclarationPanel() {
 
           <div className="jd-grid-2">
             <div>
-              <label className="jd-label">Coinbase Reserve Bytes</label>
+              <label htmlFor="jd-coinbase-reserve-bytes" className="jd-label">Coinbase Reserve Bytes</label>
               <input
+                id="jd-coinbase-reserve-bytes"
                 type="number"
                 min={0}
                 max={1000000}
@@ -274,8 +284,9 @@ export function JobDeclarationPanel() {
               />
             </div>
             <div>
-              <label className="jd-label">Coinbase Reserve Sigops</label>
+              <label htmlFor="jd-coinbase-reserve-sigops" className="jd-label">Coinbase Reserve Sigops</label>
               <input
+                id="jd-coinbase-reserve-sigops"
                 type="number"
                 min={0}
                 max={65535}

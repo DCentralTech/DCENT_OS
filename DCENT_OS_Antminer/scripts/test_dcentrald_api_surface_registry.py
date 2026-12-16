@@ -382,12 +382,24 @@ class DcentraldApiSurfaceRegistryTests(unittest.TestCase):
         }
         self.assertEqual(actual, self.registry["unsafe_surface"]["files"])
         self.assertEqual(actual, {
+            # cfg(test)-only read-only getifaddrs enumeration for the LAN
+            # cgminer-api tests (list interface addresses; frees the list
+            # exactly once; no mutation, no sockets opened).
+            "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/cgminer_lan_tests.rs": 1,
             "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/channel_download.rs": 4,
             "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/diagnostics.rs": 1,
             "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/rest/late.rs": 2,
             "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/routes/restore_to_stock.rs": 2,
             "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/routes/ssh_keys.rs": 9,
-            "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/routes/ssh_keys_tests.rs": 1,
+            # routes::ssh_keys_tests grew to 2 unsafe blocks in c75e1bfbc (wave-11
+            # test-debt): the skip-if-not-root guard reads libc::geteuid() with
+            # the crate's standard SAFETY-commented pattern; test-only, same
+            # read-only UID observation as cgminer_lan_tests.
+            "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/routes/ssh_keys_tests.rs": 2,
+            # wave-12 part-2 union: release-hygiene moved the telemetry-receipts
+            # ENGINE key to lazy acquisition — one unsafe block (GRND_NONBLOCK
+            # getrandom(2) probe; refuses-and-defers while unseeded).
+            "DCENT_OS_Antminer/dcentrald/dcentrald-api/src/routes/telemetry_receipts.rs": 1,
         })
         self.assertNotRegex(
             "\n".join(self.sources.values()), r"\b(?:pub\s+)?unsafe\s+fn\b"
@@ -479,7 +491,7 @@ class DcentraldApiSurfaceRegistryTests(unittest.TestCase):
 
 
 def update_source_snapshot() -> None:
-    """Refresh only the mechanically derived source census in the registry."""
+    """Refresh the mechanically derived census in the registry."""
 
     registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
     manifest = MANIFEST_PATH.read_text(encoding="utf-8")
@@ -537,6 +549,19 @@ def update_source_snapshot() -> None:
         "private cfg(test) mkfifo refusal fixture. Lexical inventory is not execution."
     )
     registry["test_totals"]["unit_test_attributes"] = registry["source_totals"]["unit_test_attributes"]
+    integration = [
+        integration_metrics(path) for path in sorted(TEST_ROOT.glob("*.rs"))
+    ]
+    fixtures = [
+        fixture_metrics(path)
+        for path in sorted(path for path in TEST_ROOT.rglob("*") if path.is_file() and path.suffix != ".rs")
+    ]
+    registry["integration_tests"] = integration
+    registry["fixtures"] = fixtures
+    registry["test_totals"]["integration_files"] = len(integration)
+    registry["test_totals"]["integration_test_attributes"] = sum(
+        row["test_attributes"] for row in integration
+    )
     registry["test_totals"]["total_test_attributes"] = (
         registry["test_totals"]["unit_test_attributes"]
         + registry["test_totals"]["integration_test_attributes"]

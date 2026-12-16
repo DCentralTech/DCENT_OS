@@ -184,6 +184,25 @@ mod tests {
     #[test]
     fn actual_record_roundtrip_is_bounded_and_redacted() {
         let root = std::env::temp_dir().join(format!("dcent-diagnostics-{}", uuid::Uuid::new_v4()));
+        // Fixture determinism (wave-11 test-debt): persist_panic refuses
+        // group/other-writable panic directories (correct fail-closed
+        // posture — keep it). But create_dir_all inherits the process
+        // umask, and a developer host with umask 0002 (the production
+        // host's login default) builds 0775 ancestors and the test then
+        // fails with "unprotected panic directory" for environment reasons
+        // alone. The 2026-10-10 root baseline only passed because sudo
+        // resets the umask to 0022. Pre-create the chain with explicit
+        // non-group-writable modes so the roundtrip is exercised
+        // deterministically under any login umask.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut chain = root.clone();
+            for part in ["var", "log", "dcentos"] {
+                chain = chain.join(part);
+                fs::create_dir_all(&chain).unwrap();
+                fs::set_permissions(&chain, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         let path = root.join("var/log/dcentos/last-panic.json");
         let record = PanicRecord { version: "1.2.3".into(), unix_seconds: 42,
             location: Some("owner.rs:4".into()), message: "Authorization: Bearer never-export-this".into() };

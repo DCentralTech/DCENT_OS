@@ -13,6 +13,21 @@ export interface DeviceCapabilityState extends PlatformGate {
   refresh: () => Promise<void>;
 }
 
+function isValidDeviceCapabilityDescriptor(value: unknown): value is DeviceCapabilityDescriptor {
+  if (!value || typeof value !== 'object') return false;
+  const d = value as Partial<DeviceCapabilityDescriptor>;
+  return (
+    typeof d.family === 'string' &&
+    typeof d.support === 'string' &&
+    Boolean(d.identity && typeof d.identity === 'object' && typeof d.identity.confidence === 'string') &&
+    Boolean(d.board && typeof d.board === 'object') &&
+    Boolean(d.controlBoard && typeof d.controlBoard === 'object') &&
+    Array.isArray(d.controllers) &&
+    Boolean(d.power && typeof d.power === 'object') &&
+    Boolean(d.failSafe && typeof d.failSafe === 'object')
+  );
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.trim()) {
     return error.message;
@@ -37,6 +52,11 @@ export function useDeviceCapability(fallbackPlatformKey?: string): DeviceCapabil
     try {
       const next = await api.getDeviceCapability();
       if (!mounted.current) return;
+      if (!isValidDeviceCapabilityDescriptor(next)) {
+        setDescriptor(null);
+        setError('invalid device capability descriptor');
+        return;
+      }
       setDescriptor(next);
       setError(null);
     } catch (err) {

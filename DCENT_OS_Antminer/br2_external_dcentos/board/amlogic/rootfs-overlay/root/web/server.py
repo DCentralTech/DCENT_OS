@@ -584,38 +584,70 @@ def read_sysfs(path):
 
 
 
-def get_dcentrald_pid():
-    """Return dcentrald PID if running, else None.
+def _dcentrald_start_ticks(pid):
+    """Observe a live process start time; this grants no hardware authority."""
+    with open(f"/proc/{pid}/stat", "r") as stream:
+        raw = stream.read(4097)
+    prefix, separator, tail = raw.rpartition(") ")
+    fields = tail.split()
+    if (len(raw) > 4096 or not separator or prefix.split(" ", 1)[0] != str(pid)
+            or len(fields) < 20 or fields[0] == "Z"
+            or not fields[19].isascii() or not fields[19].isdecimal()):
+        return None
+    return int(fields[19])
 
-    Tries the child pidfile first (the actual binary, not the wrapper shell),
-    then the wrapper pidfile, then falls back to `pidof`.
+
+def _dcentrald_process_matches(pid, start_ticks=None):
+    """Distinguish the binary from shells mentioning it in their arguments."""
+    try:
+        before = _dcentrald_start_ticks(pid)
+        if before is None or start_ticks is not None and before != start_ticks:
+            return False
+        executable = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        if executable.removesuffix(" (deleted)") != "dcentrald":
+            return False
+        return _dcentrald_start_ticks(pid) == before
+    except (OSError, ValueError):
+        return False
+
+
+def get_dcentrald_pid():
+    """Observe the actual binary using current or legacy supervisor records.
+
+    Current child records contain PID, start ticks, session token and boot ID.
+    Historical two-field/one-field records remain usable for monitoring. Every
+    candidate, including pidof results, must identify a live dcentrald executable.
+    This is read-only process observation, not mining or mutation admission.
     """
     for pidfile in (DCENTRALD_CHILD_PIDFILE, DCENTRALD_PIDFILE):
         try:
-            with open(pidfile, "r") as f:
-                pid = int(f.read().strip())
-            if pid > 0:
-                # /proc check — confirms the pid is actually alive
-                if os.path.isdir(f"/proc/{pid}"):
-                    # Sanity: only count it if cmdline contains "dcentrald".
-                    try:
-                        with open(f"/proc/{pid}/cmdline", "rb") as cf:
-                            cmdline = cf.read().decode("utf-8", "replace")
-                        if "dcentrald" in cmdline:
-                            return pid
-                    except Exception:
-                        return pid  # cmdline unreadable — trust the pidfile
-        except Exception:
+            with open(pidfile, "r") as stream:
+                raw = stream.read(1025)
+            lines = [line.split() for line in raw.splitlines() if line.strip()]
+            if len(raw) > 1024 or len(lines) != 1 or len(lines[0]) not in (1, 2, 4):
+                continue
+            fields = lines[0]
+            numbers = fields[:2] if len(fields) > 1 else fields
+            if any(not item.isascii() or not item.isdecimal() for item in numbers):
+                continue
+            pid = int(fields[0])
+            start_ticks = int(fields[1]) if len(fields) > 1 else None
+            if len(fields) == 4:
+                if not re.fullmatch(r"[A-Za-z0-9._:-]+", fields[2]):
+                    continue
+                with open("/proc/sys/kernel/random/boot_id", "r") as stream:
+                    if fields[3] != stream.read(128).strip():
+                        continue
+            if pid > 0 and _dcentrald_process_matches(pid, start_ticks):
+                return pid
+        except (OSError, ValueError):
             pass
 
-    # Fallback: pidof
-    raw = run_cmd("pidof dcentrald", timeout=2)
-    if raw:
-        try:
-            # pidof can return multiple — take first
-            return int(raw.split()[0])
-        except (ValueError, IndexError):
-            return None
+    for candidate in run_cmd("pidof dcentrald", timeout=2).split():
+        if candidate.isascii() and candidate.isdecimal():
+            pid = int(candidate)
+            if pid > 0 and _dcentrald_process_matches(pid):
+                return pid
     return None
 
 
@@ -1097,6 +1129,11 @@ class DCENTosHandler(http.server.SimpleHTTPRequestHandler):
             return
         if self.path.startswith("/api/"):
             # ALWAYS-LOCAL endpoints — must work even when dcentrald is dead.
+            if self.path == "/api/health":
+                # Dashboard liveness belongs to this process, independently of
+                # the daemon's available routes and readiness.
+                self.send_json({"status": "alive", "version": VERSION})
+                return
             # That's the whole point of the diagnostic dashboard.
             if self.path == "/api/dashboard/health":
                 self.send_json(get_dashboard_health())
@@ -1145,12 +1182,7 @@ class DCENTosHandler(http.server.SimpleHTTPRequestHandler):
             # renders the DEAD banner; receiving a 200 with the wrong shape
             # causes a TypeError ("chains.find is not a function") that crashes
             # the React tree before the banner can mount.
-            if self.path == "/api/health":
-                # Cheap liveness check the operator can hit from curl —
-                # server.py is up even when dcentrald isn't.
-                self.send_json({"status": "alive", "version": VERSION})
-            else:
-                self._send_disconnect_json("dcentrald not reachable on 127.0.0.1:8080")
+            self._send_disconnect_json("dcentrald not reachable on 127.0.0.1:8080")
         elif self.path == "/" or self.path == "/index.html":
             # W5.1: prefer the canonical /usr/share/dcentos-dashboard/index.html
             # produced by Buildroot post-build (copy of dashboard/dist/index.html).
@@ -1346,8 +1378,30 @@ class DCENTosHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+def serve_dashboards(servers):
+    """Serve every dashboard listener from the one supervised main thread.
+
+    The runtime hardware ownership boundary bans raw threading worker
+    construction in web adapters (the last raw thread here was an
+    unsupervised I2C temperature poller racing the mining runtime for
+    the bus). Both
+    listeners multiplex through one selectors loop -- the same accept
+    primitive socketserver.serve_forever itself uses -- so the HTTP
+    redirect listener shares the main thread's supervised lifecycle
+    instead of an untracked background worker; per-connection work still
+    runs in the sanctioned ThreadingMixIn request workers.
+    """
+    import selectors
+
+    with selectors.DefaultSelector() as selector:
+        for server in servers:
+            selector.register(server, selectors.EVENT_READ)
+        while True:
+            for key, _events in selector.select(0.5):
+                key.fileobj._handle_request_noblock()
+
+
 def main():
-    import threading
     parser = argparse.ArgumentParser(description="DCENTos HTTPS Dashboard")
     parser.add_argument("--port", type=int, default=80, help="HTTP redirect port (default: 80)")
     parser.add_argument("--tls-port", type=int, default=443, help="HTTPS port (default: 443)")
@@ -1358,24 +1412,18 @@ def main():
     context, info = load_device_tls()
     server = create_tls_server((args.bind, args.tls_port), context, info)
     redirect = None
-    worker = None
     try:
         redirect = ThreadedHTTPServer((args.bind, args.port), DCENTosHandler)
         redirect.tls_port = args.tls_port
-        worker = threading.Thread(target=redirect.serve_forever, daemon=True)
-        worker.start()
         print("DCENTos Dashboard v{} â€” HTTPS :{}, HTTP redirect :{}".format(
             VERSION, args.tls_port, args.port), flush=True)
         print("  Certificate SHA-256: " + info["certificate_sha256"], flush=True)
-        server.serve_forever()
+        serve_dashboards((server, redirect))
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
         if redirect is not None:
-            if worker is not None:
-                redirect.shutdown()
-                worker.join(timeout=5)
             redirect.server_close()
 
 

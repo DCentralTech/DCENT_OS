@@ -9,7 +9,7 @@
 //! - `chip_health`  - Per-chip health scoring and ChipMap
 //! - `board_health` - Per-board snapshot schema and canonical health grading
 //! - `troubleshoot` - Instant troubleshooting tools
-//! - `report`       - HTML/PDF report generation (askama templates)
+//! - `report`       - HTML/PDF report generation (self-contained HTML)
 //! - `progress`     - Progress tracking and WebSocket push
 //! - `subprocess`   - Phase 1 Python subprocess wrapper
 //!

@@ -48,6 +48,7 @@ fn firmware_byte(fw: DspicFirmware) -> Option<u8> {
     match fw {
         DspicFirmware::Fw82 => Some(0x82),
         DspicFirmware::Fw86 => Some(0x86),
+        DspicFirmware::Fw88 => Some(0x88),
         DspicFirmware::Fw89 => Some(0x89),
         DspicFirmware::Fw8A => Some(0x8A),
         DspicFirmware::FwB9 => Some(0xB9),
@@ -466,7 +467,14 @@ mod tests {
             None,
             "PSU version is not PIC firmware identity"
         );
-        assert!(rail.discovery().polarity_card.contains("undriven"));
+        // ghidra-quad 2026-10-12: am3-t21 is two-vendor software-qualified
+        // (Braiins r13 + VNish T21 1.2.7 cgminer dispatch trace, raw0=ON/
+        // raw1=OFF) — the card carries the qualified levels, still with the
+        // electrical-check-pending caveat and no discover-only writes.
+        let card = &rail.discovery().polarity_card;
+        assert!(card.contains("GPIO437 raw ON=0 OFF=1 (software-qualified"));
+        assert!(card.contains("electrical check pending"));
+        assert!(!card.contains("undriven"));
     }
 
     #[test]

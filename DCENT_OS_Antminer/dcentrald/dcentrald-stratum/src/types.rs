@@ -55,11 +55,11 @@ pub struct JobTemplate {
     /// Monotonic internal subscription/job identity.
     pub work_generation: WorkGeneration,
 
-    /// Shared finite allocator for Stratum V1 jobs.
+    /// Shared finite allocator for host-assembled coinbase jobs.
     ///
-    /// Every clone and every parallel chain draws from this one domain. SV2
-    /// templates use `None` because their upstream job/channel identity owns
-    /// nonce-space allocation.
+    /// Every clone and parallel chain draws from the same domain. V1 and
+    /// ordinary SV2 Extended jobs allocate locally. SV2 Standard and already
+    /// declared custom jobs carry a precomputed root instead.
     pub v1_work_domain: Option<Arc<V1WorkDomain>>,
 
     /// Pool-assigned unique job identifier (e.g., "bf", "1a3f")
@@ -192,6 +192,10 @@ pub struct ValidShare {
     /// Exact internal generation that produced this share.
     pub work_generation: WorkGeneration,
 
+    /// Raw pool target for this exact job, independent of achieved difficulty
+    /// and effective hash-target clamping.
+    pub pool_target_difficulty: f64,
+
     /// Worker name used for authorization.
     pub worker_name: String,
 
@@ -233,6 +237,28 @@ pub struct ShareEventMeta {
     pub share: ValidShare,
 }
 
+/// Mining-job encoding selected explicitly for one SV2 pool endpoint.
+///
+/// The historical Braiins future-job flag and SRI's optional minimum time
+/// have overlapping valid bytes with opposite activation semantics. A
+/// connection cannot safely infer this choice from a frame or a hostname.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sv2MiningDialect {
+    #[default]
+    LegacyBraiins,
+    SriMinNtime,
+}
+
+impl Sv2MiningDialect {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacyBraiins => "legacy_braiins",
+            Self::SriMinNtime => "sri_min_ntime",
+        }
+    }
+}
+
 /// Pool configuration for a single pool endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolConfig {
@@ -246,21 +272,32 @@ pub struct PoolConfig {
     pub password: String,
 
     /// SV2 endpoint URL (e.g., "stratum2+tcp://v2.braiins.com:3336").
-    /// When set with protocol="auto", the router will prefer SV2.
-    /// When set with protocol="sv2", this URL is used instead of `url`.
+    /// An acknowledged, explicit SV2 selection uses this address in preference to `url`.
     #[serde(default)]
     pub sv2_url: Option<String>,
 
     /// Optional per-pool protocol hint: "sv1"/"v1", "sv2"/"v2", or "auto".
-    /// Runtime currently uses this in Auto mode when deciding how to connect to
-    /// the active pool endpoint.
+    /// A recognized per-pool choice overrides the global protocol. Auto uses V1.
     #[serde(default)]
     pub protocol: Option<String>,
+
+    /// Explicit SV2 job layout for this endpoint. Omission preserves the
+    /// historical legacy decoder; modern SRI peers require `sri_min_ntime`.
+    #[serde(default)]
+    pub sv2_mining_dialect: Sv2MiningDialect,
 
     /// User-hashrate split weight in basis points when weighted split routing is
     /// enabled. 8000 means 80.00% of user-pool mining time.
     #[serde(default)]
     pub split_bps: Option<u16>,
+
+    /// Relative weight for DCENT's accepted-user-share-count routing
+    /// (`routing_mode = "quota"`, H-04). Credit counts accepted shares,
+    /// without weighting by the share target or estimating hashwork.
+    /// This is DCENT policy, not established Braiins/cgminer equivalence.
+    /// Unset → 1; ignored in failover mode. Must be ≥ 1 when set.
+    #[serde(default)]
+    pub quota: Option<u32>,
 }
 
 fn default_pool_routing_mode() -> String {
@@ -269,6 +306,41 @@ fn default_pool_routing_mode() -> String {
 
 fn default_split_cycle_duration_s() -> u64 {
     1800
+}
+
+/// Minimum wall-clock seconds between two proactive quota rotations of the
+/// primary connection (H-04 pool groups). Reconnect-based rotation must be
+/// rate-bounded: at high share rates (a diff-256 S9 finds ~12 shares/s) a
+/// per-share reconnect would destroy hashrate. `0` = pure share-quantum law
+/// (rotate as soon as the current pool is over-served by one normalized
+/// unit — appropriate for low share rates / high difficulty). See
+/// [`crate::quota_scheduler`] for the full law and its honest bounds.
+fn default_quota_rotation_min_interval_secs() -> u64 {
+    crate::quota_scheduler::QUOTA_ROTATION_MIN_INTERVAL_DEFAULT_SECS
+}
+
+/// Seconds between retry probes of a dead pool in quota mode. A dead pool
+/// is probed only while it is the most under-served pool overall; each
+/// probe costs one bounded connect attempt. Must be ≥ 1.
+fn default_quota_dead_retry_secs() -> u64 {
+    crate::quota_scheduler::QUOTA_DEAD_RETRY_DEFAULT_SECS
+}
+
+/// Quota service accounting mode (`quota_accounting`, round-4 2026-11-05).
+/// Default "accepted": the H-04 accepted-user-share-count law. Opt-in
+/// "submitted_work": service credit is charged once per FULLY-SUCCESSFUL
+/// submit write using the share's original pool target difficulty — the
+/// rejecting-pool liveness fix (a live pool that rejects every submission
+/// never accrues accepted credit and would otherwise hold the route
+/// forever; see `crate::quota_scheduler` module docs). Both accountings are
+/// always recorded; the mode selects which one drives rotation, is fixed
+/// at scheduler construction (client build time — NO hot-switch; a mode
+/// change resets in-memory service history; persistent state is untouched,
+/// neither accounting persists today), and requires per-pool
+/// accepted/rejected/submitted-work telemetry side by side (see
+/// [`QuotaGroupStatus`]).
+fn default_quota_accounting() -> String {
+    "accepted".to_string()
 }
 
 /// Stable-primary-return anti-flap cool-down (seconds). Conservative
@@ -281,13 +353,23 @@ fn default_primary_return_stability_secs() -> u64 {
 
 /// No-`mining.notify` failover timeout (seconds). After the handshake,
 /// if the pool sends no new job for this long the session is failed
-/// (feeding the existing consecutive-failure/failover machinery — not a
-/// parallel path). Conservative default (300s) — well beyond the 120s
-/// canonical stall value and normal notify/vardiff cadence, so a
-/// legitimately-quiet pool never triggers a false failover. `0`
-/// disables. Pool-failover robustness increment 2.
+/// (feeding the existing consecutive-failure/failover machinery — not
+/// a parallel path). `0` disables. Pool-failover robustness increment 2.
+///
+/// FIX-H / H-03 (2026-11-03) — DELIBERATE DEFAULT CHANGE 300 → 90.
+/// Rationale: stratum V1 pools push `mining.notify` at least every ~30 s
+/// (new block / ntime refresh), so 90 s is a 3× margin over the normal
+/// cadence — a legitimately-quiet pool does not trip it; meanwhile a
+/// silently-dead pool (half-open TCP) previously burned the full 300 s
+/// of 100 % stale hashrate while cgminer-class miners had already failed
+/// over (they arm `tcp_keepidle = 45` on every pool socket and switch on
+/// the first IO error). Combined with kernel TCP keepalive (45 s idle /
+/// 15 s interval / 3 probes ≈ 90 s dead-peer detection, now armed on
+/// every pool socket) and the 120 s read backstop, the whole detection
+/// stack fires in the 90-120 s class. Operators who want the old
+/// conservative behavior set `no_notify_failover_secs = 300` explicitly.
 fn default_no_notify_failover_secs() -> u64 {
-    300
+    90
 }
 
 /// Reject-rate failover threshold (percent, 0-100). HIGHEST flap risk
@@ -368,12 +450,17 @@ pub struct PoolFailoverStatus {
     pub stale_jobs_flushed_on_switch: bool,
     /// Number of pending submit correlation records cleared at the last session end.
     pub pending_submit_correlations_cleared: u64,
-    /// Submitted shares without a definitive verdict, including retired sessions
-    /// and evicted correlation metadata. Reconnect does not turn them into rejects.
+    /// Share write attempts without a definitive verdict, including failed
+    /// writes and requests retired by session end or correlation eviction.
+    /// A failed write's uncertainty is recorded once at its error/timeout;
+    /// retaining or discarding its candidate does not charge that attempt again.
+    /// This can exceed confirmed submissions and is not a pool verdict.
     pub shares_unresolved: u64,
     /// Cumulative pending submit correlation records dropped by the cap.
     pub pending_submit_dropped: u64,
-    /// Whether a not-yet-written share is being preserved for the next connection.
+    /// Whether a candidate is held for a later connection: either never offered
+    /// to I/O, or retained after a failed write whose uncertainty is already
+    /// recorded. Retention is not another write attempt or a pool verdict.
     pub pending_share_preserved: bool,
     /// Current reconnect backoff delay, in milliseconds.
     pub backoff_ms: u64,
@@ -416,6 +503,226 @@ pub struct HashrateSplitStatus {
     pub telemetry_source: String,
 }
 
+/// Donation phase vocabulary for [`DonationMetrics::phase`] (one shared
+/// vocabulary across the V1 and V2 clients so consumers can never see two
+/// spellings of the same state).
+pub const DONATION_PHASE_USER: &str = "user";
+/// Mining on the donation route (D-Central primary or visible Braiins
+/// fallback) inside a time-sliced donation window.
+pub const DONATION_PHASE_DONATION: &str = "donation";
+/// Donation disabled (config off, or revoked mid-session after the donation
+/// pool rejected credentials) — never switches.
+pub const DONATION_PHASE_DISABLED: &str = "disabled";
+
+/// Donation transition-reason vocabulary for
+/// [`DonationMetrics::last_transition_reason`]. Every value is the ACTUAL
+/// code path that produced the transition — never inferred from config.
+/// Planned User→Donation boundary (V1 phase timer / V2 `DonationDue`).
+pub const DONATION_TRANSITION_CYCLE_BOUNDARY: &str = "cycle_boundary";
+/// Planned Donation→User return after a full window.
+pub const DONATION_TRANSITION_CYCLE_COMPLETE: &str = "cycle_complete";
+/// Donation→User return after a donation-endpoint failure with no usable
+/// fallback (V1 `resume_user_pool_after_donation_failure`).
+pub const DONATION_TRANSITION_RESUME_AFTER_FAILURE: &str = "resume_after_donation_failure";
+/// Donation→User early abort because every configured donation endpoint
+/// failed (V2 interlude `DonationWindowOutcome::early_abort`).
+pub const DONATION_TRANSITION_ALL_ENDPOINTS_FAILED: &str = "all_donation_endpoints_failed";
+/// Donation→Disabled: the donation pool rejected credentials and donation is
+/// revoked for the rest of the session (v1/client.rs auth-fail arm).
+pub const DONATION_TRANSITION_AUTH_REVOKED: &str = "donation_authorization_failed";
+
+/// Read-only donation observability snapshot (donation-observability lane,
+/// wave 11).
+///
+/// Mirrors the embedded-snapshot pattern of [`PoolFailoverStatus`] /
+/// [`HashrateSplitStatus`]: the client that owns the donation time-slicing
+/// mutates one instance under the shared [`StratumStats`] lock at ACTUAL
+/// transitions (never inferred from config), and the same snapshot rides the
+/// status bus as [`StratumStatus::DonationMetricsUpdated`] so the daemon,
+/// REST, WebSocket and Prometheus all render ONE consistent donation story.
+///
+/// Counters are client-lifetime cumulative (since daemon start); the phase
+/// gauge and `on_fallback` are point-in-time. All fields are additive —
+/// adding this struct changes no mining/timing behavior anywhere.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DonationMetrics {
+    /// Whether donation is enabled in the config this client was built from
+    /// (descriptor only — the phase gauge below is what actually happened).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Configured donation percentage (0.0..=5.0 product policy; deserializer
+    /// hard-gates NaN/inf/out-of-range at the config boundary).
+    #[serde(default)]
+    pub percent: f32,
+
+    /// Configured total cycle duration in seconds.
+    #[serde(default)]
+    pub cycle_duration_s: u64,
+
+    /// Current donation phase gauge: `user` | `donation` | `disabled`.
+    /// Derived from the ACTUAL phase state machine, not from config.
+    #[serde(default)]
+    pub phase: String,
+
+    /// Donation windows entered (one per User→Donation transition / V2
+    /// donation boundary). Slice count for the readout.
+    #[serde(default)]
+    pub windows: u64,
+
+    /// Cumulative seconds credited to donation (V1 credits the nominal
+    /// window on planned exits; V2 credits only seconds actually spent
+    /// `Mining` on a donation pool — each mirrors its existing accumulator).
+    #[serde(default)]
+    pub donated_time_s: u64,
+
+    /// Shares submitted to a donation route.
+    #[serde(default)]
+    pub shares_submitted: u64,
+
+    /// Donation shares the pool ACCEPTED (submit-correlated in V1; acked
+    /// inside the donation window in V2).
+    #[serde(default)]
+    pub shares_accepted: u64,
+
+    /// Donation shares the pool REJECTED.
+    #[serde(default)]
+    pub shares_rejected: u64,
+
+    /// User→Donation transitions.
+    #[serde(default)]
+    pub user_to_donation_switches: u64,
+
+    /// Donation→User transitions (planned + resume + early abort).
+    #[serde(default)]
+    pub donation_to_user_switches: u64,
+
+    /// Total phase transitions observed (includes Donation→Disabled).
+    #[serde(default)]
+    pub transitions_total: u64,
+
+    /// Primary→fallback donation route switches (D-Central primary → visible
+    /// Braiins Pool fallback).
+    #[serde(default)]
+    pub fallback_switches: u64,
+
+    /// Whether the donation route is CURRENTLY carried by the fallback
+    /// endpoint (only meaningful while `phase == donation`).
+    #[serde(default)]
+    pub on_fallback: bool,
+
+    /// Reason string of the most recent fallback switch, if any (exact
+    /// `try_switch_to_donation_fallback` call-site strings).
+    #[serde(default)]
+    pub last_fallback_reason: Option<String>,
+
+    /// Phase the most recent transition started from.
+    #[serde(default)]
+    pub last_transition_from: Option<String>,
+
+    /// Phase the most recent transition landed on.
+    #[serde(default)]
+    pub last_transition_to: Option<String>,
+
+    /// Reason vocabulary constant of the most recent transition.
+    #[serde(default)]
+    pub last_transition_reason: Option<String>,
+
+    /// Provenance label for dashboards/support tools
+    /// (`stratum_v1_client` / `stratum_v2_client`).
+    #[serde(default)]
+    pub telemetry_source: String,
+}
+
+impl DonationMetrics {
+    /// Record one actual phase transition. Increments the directional
+    /// counters, bumps the window count when entering a donation window,
+    /// clears `on_fallback` when leaving the donation phase, and remembers
+    /// the from/to/reason triple.
+    pub fn note_phase_transition(&mut self, to: &str, reason: &str) {
+        let from = self.phase.clone();
+        match to {
+            DONATION_PHASE_DONATION => {
+                self.windows = self.windows.saturating_add(1);
+                self.user_to_donation_switches = self.user_to_donation_switches.saturating_add(1);
+            }
+            DONATION_PHASE_USER => {
+                self.donation_to_user_switches =
+                    self.donation_to_user_switches.saturating_add(1);
+            }
+            _ => {}
+        }
+        if to != DONATION_PHASE_DONATION {
+            // Leaving (or never entering) the donation route also leaves the
+            // fallback endpoint — the next window always starts on the
+            // primary D-Central route (donation_pool_index resets to 0).
+            self.on_fallback = false;
+        }
+        self.transitions_total = self.transitions_total.saturating_add(1);
+        self.last_transition_from = (!from.is_empty()).then(|| from);
+        self.last_transition_to = Some(to.to_string());
+        self.last_transition_reason = Some(reason.to_string());
+        self.phase = to.to_string();
+    }
+
+    /// Record one primary→fallback donation route switch with its reason.
+    pub fn note_fallback(&mut self, reason: &str) {
+        self.fallback_switches = self.fallback_switches.saturating_add(1);
+        self.on_fallback = true;
+        self.last_fallback_reason = Some(reason.to_string());
+    }
+
+    /// Record one share submitted to a donation route.
+    pub fn note_share_submitted(&mut self) {
+        self.shares_submitted = self.shares_submitted.saturating_add(1);
+    }
+
+    /// Record one donation share the pool accepted.
+    pub fn note_share_accepted(&mut self) {
+        self.shares_accepted = self.shares_accepted.saturating_add(1);
+    }
+
+    /// Record one donation share the pool rejected.
+    pub fn note_share_rejected(&mut self) {
+        self.shares_rejected = self.shares_rejected.saturating_add(1);
+    }
+
+    /// Credit cumulative donated seconds (mirrors each client's existing
+    /// accumulator semantics — never fabricated).
+    pub fn add_donated_seconds(&mut self, secs: u64) {
+        self.donated_time_s = self.donated_time_s.saturating_add(secs);
+    }
+
+    /// One-line operator readout. Shape is PINNED by test
+    /// (`donation_metrics_status_line_shape_is_pinned`); every field is
+    /// machine-parseable (`key=value`, single spaces).
+    pub fn status_line(&self) -> String {
+        let last = match (
+            &self.last_transition_from,
+            &self.last_transition_to,
+            &self.last_transition_reason,
+        ) {
+            (Some(from), Some(to), Some(reason)) => format!("{}->{}({})", from, to, reason),
+            _ => "none".to_string(),
+        };
+        format!(
+            "donation enabled={} percent={:.1} phase={} donated={}s windows={} \
+             shares={}/{}({}a/{}r) fallback={} last={}",
+            self.enabled,
+            self.percent,
+            if self.phase.is_empty() { "unknown" } else { self.phase.as_str() },
+            self.donated_time_s,
+            self.windows,
+            self.shares_submitted,
+            self.shares_accepted + self.shares_rejected,
+            self.shares_accepted,
+            self.shares_rejected,
+            self.fallback_switches,
+            last,
+        )
+    }
+}
+
 /// Donation configuration — voluntary, transparent, disableable.
 ///
 /// DCENT_OS ships with ZERO mandatory fee: donation is DISABLED and 0% by
@@ -423,7 +730,16 @@ pub struct HashrateSplitStatus {
 /// development opt in with a transparent, time-sliced donation (1-5%,
 /// always visible, one tap off). Unlike the industry-standard 2-3%
 /// mandatory dev fee, nothing is ever taken without an explicit opt-in.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Deserialize` is implemented by hand (not derived): `percent` is
+/// validated AT THE DESERIALIZATION BOUNDARY so NaN / +inf / -inf /
+/// negative / >100.0 values are rejected where they enter (wave-9
+/// config-robust2 quirk 1). TOML happily carries `nan` / `inf` float
+/// literals, and plain `< 0.0 || > 5.0` comparisons are both false for
+/// NaN, so a derived struct would let a garbage percent through to the
+/// donation scheduler math. This is the hard sanity gate; the daemon's
+/// `validate()` keeps the tighter 0.0..=5.0 product policy on top.
+#[derive(Debug, Clone, Serialize)]
 pub struct DonationConfig {
     /// Whether donation is enabled. Default: false (0% fee posture).
     #[serde(default)]
@@ -509,6 +825,71 @@ impl Default for DonationConfig {
     }
 }
 
+/// Hand-written `Deserialize` for [`DonationConfig`] (see the struct doc):
+/// deserializes through a raw mirror that preserves the exact derived
+/// behavior (per-field `#[serde(default = "...")]`, unknown fields still
+/// ignored — `DonationConfig` itself stays permissive), then rejects a
+/// `percent` that is NaN, ±inf, negative, or greater than 100.0 with a
+/// plain-language error naming the field and the allowed range.
+impl<'de> Deserialize<'de> for DonationConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// Raw mirror of the previously-derived shape. Field defaults and
+        /// permissiveness are identical to the old derive; only `percent`
+        /// gains the post-parse gate below.
+        #[derive(Deserialize)]
+        struct DonationConfigRaw {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default = "default_donation_percent")]
+            percent: f32,
+            #[serde(default = "default_donation_pool_url")]
+            pool_url: String,
+            #[serde(default = "default_donation_worker")]
+            worker: String,
+            #[serde(default = "default_donation_password")]
+            password: String,
+            #[serde(default = "default_true")]
+            fallback_enabled: bool,
+            #[serde(default = "default_donation_fallback_pool_url")]
+            fallback_pool_url: String,
+            #[serde(default = "default_donation_fallback_worker")]
+            fallback_worker: String,
+            #[serde(default = "default_donation_password")]
+            fallback_password: String,
+            #[serde(default = "default_donation_cycle")]
+            cycle_duration_s: u64,
+        }
+
+        let raw = DonationConfigRaw::deserialize(deserializer)?;
+        // NaN fails every comparison, so gate on is_finite() FIRST — that
+        // alone rejects NaN and both infinities; the range checks then only
+        // need to handle finite garbage (negative / > 100.0).
+        if !raw.percent.is_finite() || raw.percent < 0.0 || raw.percent > 100.0 {
+            return Err(serde::de::Error::custom(format!(
+                "donation `percent` is invalid: got {}. Write the donation percentage as a \
+                 plain number between 0.0 and 100.0 (for example 2.0 for a 2% donation); \
+                 NaN and infinity are not percentages.",
+                raw.percent
+            )));
+        }
+        Ok(DonationConfig {
+            enabled: raw.enabled,
+            percent: raw.percent,
+            pool_url: raw.pool_url,
+            worker: raw.worker,
+            password: raw.password,
+            fallback_enabled: raw.fallback_enabled,
+            fallback_pool_url: raw.fallback_pool_url,
+            fallback_worker: raw.fallback_worker,
+            fallback_password: raw.fallback_password,
+            cycle_duration_s: raw.cycle_duration_s,
+        })
+    }
+}
+
 /// V1 session policy. Wire targets always remain pool-controlled.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -551,12 +932,43 @@ pub struct StratumConfig {
 
     /// User-pool routing mode. "failover" preserves legacy behavior.
     /// "weighted_split" time-slices V1 mining between pool1 and pool2.
+    /// "quota" (H-04, 2026-11-04) activates the quota-weighted pool-group
+    /// scheduler (`quota_scheduler`): pools are served by accepted-share
+    /// quota share, without difficulty normalization. This is DCENT's
+    /// accounting policy, not competitor semantic equivalence. Quota mode
+    /// requires ≥ 2 configured pools (daemon validation) and is a no-op
+    /// scheduler-wise below that.
     #[serde(default = "default_pool_routing_mode")]
     pub routing_mode: String,
 
     /// Weighted split cycle duration in seconds.
     #[serde(default = "default_split_cycle_duration_s")]
     pub split_cycle_duration_s: u64,
+
+    /// Minimum seconds between proactive quota rotations (quota routing
+    /// mode only; see [`crate::quota_scheduler`]). `0` = pure share-quantum
+    /// law. Unset = 60.
+    #[serde(default = "default_quota_rotation_min_interval_secs")]
+    pub quota_rotation_min_interval_secs: u64,
+
+    /// Seconds between dead-pool retry probes (quota routing mode only).
+    /// Unset = 120.
+    #[serde(default = "default_quota_dead_retry_secs")]
+    pub quota_dead_retry_secs: u64,
+
+    /// Quota service accounting mode (quota routing mode only; see
+    /// [`crate::quota_scheduler::QuotaAccounting`]). "accepted" (default)
+    /// drives rotation by accepted user-route share counts;
+    /// "submitted_work" charges `pool_target_difficulty` once per
+    /// fully-successful submit write and drives rotation by expected
+    /// submitted work — closing the rejecting-pool starvation. Invalid
+    /// values are refused by daemon validation and by the client's
+    /// scheduler builder (quota routing falls back to legacy failover
+    /// with an error log). No hot-switch: the mode constructs a fresh
+    /// scheduler at client build time; changing it resets in-memory
+    /// service history.
+    #[serde(default = "default_quota_accounting")]
+    pub quota_accounting: String,
 
     /// Stable-primary-return anti-flap cool-down (seconds). After
     /// failover off the primary, the primary is only re-preferred once
@@ -568,8 +980,11 @@ pub struct StratumConfig {
 
     /// No-`mining.notify` failover timeout (seconds). Post-handshake, no
     /// new job for this long → fail the session into the existing
-    /// failover machinery. Conservative default (300s) ≫ 120s stall ≫
-    /// normal cadence (no false failover on a quiet-but-healthy pool).
+    /// failover machinery. Default 90 s (FIX-H / H-03, 2026-11-03; was
+    /// 300 s) — 3× the normal ~30 s notify cadence (no false failover on
+    /// a quiet-but-healthy pool) while a dead pool fails over in the
+    /// cgminer 45-90 s class instead of 5 minutes; see
+    /// `default_no_notify_failover_secs` for the full rationale.
     /// `0` = disabled.
     #[serde(default = "default_no_notify_failover_secs")]
     pub no_notify_failover_secs: u64,
@@ -617,6 +1032,32 @@ pub struct StratumConfig {
     /// already-configured pool the client connects to.
     #[serde(default)]
     pub smart_failover_drive: bool,
+
+    /// **Default false.** Opt-in toggle for honoring **fractional (sub-1.0)
+    /// Stratum V1 pool difficulties**. With this flag false (the shipped
+    /// default) every `mining.set_difficulty` value in (0, 1] is clamped to
+    /// the pdiff-1 target (2^224 - 1) — difficulty 1.0 is the widest share
+    /// target the daemon will ever gate a submitted share against, and wire
+    /// behavior is byte-identical to the pre-flag daemon (the wave-10
+    /// share-plumbing audit's load-bearing finding, property-pinned since
+    /// `855fc2a33`). With this flag true, a sub-1.0 difficulty produces the
+    /// TRUE fractional target `floor(pdiff_1 / difficulty)` — spec-correct
+    /// Stratum V1 (`target = pool-difficulty-1 / difficulty` holds for any
+    /// positive difficulty; solo/lottery pools such as public-pool.io send
+    /// 0.1-class difficulties to low-hashrate miners).
+    ///
+    /// Threads from `[pool].honor_fractional_difficulty` in `dcentrald.toml`
+    /// through the daemon `Config` → `StratumConfig` → the V1 client's
+    /// notify-time target stamping (`client.rs`, `handle_notify`). Scope: the
+    /// V1 share-validation gate only — it changes which locally-recomputed
+    /// nonces pass the pool-share gate, never any hardware/voltage/frequency/
+    /// fan path, and never the wire parser (non-finite/non-positive
+    /// difficulties are still refused at parse time). Saturation: a
+    /// difficulty below ~2^-32 saturates to the all-FF accept-everything
+    /// sentinel (the true target then exceeds 256 bits). Decision record:
+    /// .
+    #[serde(default)]
+    pub honor_fractional_difficulty: bool,
 
     /// Operational cap (bytes) on an inbound **SV2 mining-client** frame
     /// payload, enforced at header-parse time before any large
@@ -712,6 +1153,10 @@ pub struct StratumConfig {
     #[serde(default = "default_nominal_hashrate")]
     pub nominal_hashrate_ghs: f32,
 
+    /// Owner acknowledgement for experimental SV2 mining. Independent of endpoint capability.
+    #[serde(default)]
+    pub experimental_sv2_ack: bool,
+
     /// Open an SV2 Extended Mining Channel instead of a Standard channel.
     ///
     /// Standard channels are only safe for low-hashrate devices because the
@@ -738,13 +1183,48 @@ fn default_true() -> bool {
 /// [`HashOnDisconnectPolicy::StopOnDisconnect`].
 pub const HASH_ON_DISCONNECT_CUTS_ASIC_HASH: bool = false;
 
-/// OCEAN DATUM / DATUM Gateway is **not** implemented in DCENT_OS.
+/// OCEAN DATUM miner-side support EXISTS in DCENT_OS — **sim tier**
+/// (atomic flip, Z4 lane D4, 2026-11-07).
 ///
-/// There is no DATUM client, gateway, or job-declaration-as-DATUM in this
-/// crate. SV2 Job Declaration `probe_once` is opt-in, not DATUM. Product
-/// copy must not claim "DATUM Yes" (`CLAIM_UNSAFE`). Selecting
-/// `protocol = "datum"` is refused fail-closed by [`refuse_datum_protocol`].
-pub const DATUM_PROTOCOL_SUPPORTED: bool = false;
+/// # Two-tier flag law (Z4-DATUM-DESIGN.md §2.5)
+///
+/// **Tier 1 (this `true`, desk-provable):** the DATUM client
+/// (`src/datum/`, behind the opt-in `datum` cargo feature) is
+/// implemented and sim-proven — the D1 wire grammar pinned to
+/// `datum_gateway v0.5.1beta`, the D2 handshake/session laws against
+/// the in-process double (real crypto_box/Ed25519), the D3 TCP
+/// transport + datum→V1 fallback ladder, and the D4 regtest mining
+/// loop end-to-end: GBT template → 0x10/0x11 coinbaser → coinbase
+/// (pool outputs verbatim, BIP34 minimal push, segwit commitment) →
+/// `JobTemplate` on the dispatcher channel → share → local validation
+/// → `0x27` → `0x8F` verdict → local-vs-pool accounting; block-found
+/// → full block submitted to the local node; pool `0xF9` + the poll
+/// cadence refresh templates; a mid-loop kill lands on the V1 backup
+/// with zero dispatcher stall and DATUM retries per the stint. With an
+/// operator-selected regtest `bitcoind` the same loop mines a block
+/// the REAL node accepts (`DCENT_DATUM_REGTEST_BITCOIND`). Product
+/// copy may say: **"DATUM client, sim-proven, opt-in."**
+///
+/// **Tier 2 (still operator-gated, D5 — the live ocean.xyz
+/// round-trip):** the public "DATUM Yes" parity claim, any
+/// COMPETITIVE-PARITY-MATRIX ALREADY-DONE promotion, and every claim
+/// about the live pool (their real static keys, real coinbaser splits,
+/// real `0x8F` semantics, `0xF9` cadence, TIDES payout credit) stay
+/// gated on the operator ceremony's evidence artifact — the DATUM spec
+/// is unpublished and beta-drifting; desk vectors pin `v0.5.1beta`
+/// only (Z4 §4).
+///
+/// # Reachability law
+///
+/// The client is reached ONLY through an explicitly configured
+/// `[datum]` section handed to
+/// [`StratumRouter::with_datum_config`](crate::router::StratumRouter::with_datum_config)
+/// — a `protocol = "datum"` string never routes (the router refuses it
+/// fail-closed; see [`refuse_datum_protocol`] for the naming policy),
+/// and the daemon's `[datum]` TOML surface is a later wiring lane.
+/// Builds without the `datum` cargo feature do not contain the client
+/// at all (naming it there is refused by [`refuse_datum_protocol`]).
+pub const DATUM_PROTOCOL_SUPPORTED: bool = true;
 
 /// Stable semantics label for the legacy `hash_on_disconnect` **bool**
 /// (config field name kept). The bool is log-note-only; the operator-facing
@@ -864,23 +1344,49 @@ pub fn hash_on_disconnect_semantics() -> HashOnDisconnectSemantics {
     HashOnDisconnectSemantics::LogNoteOnly
 }
 
-/// Refuse OCEAN DATUM as a pool protocol. DATUM is absent from DCENT_OS;
-/// advertising it is `CLAIM_UNSAFE`.
+/// DATUM protocol-string naming policy — post-flip (sim tier).
+///
+/// Naming `datum` is **no longer refused**: the DATUM client exists and
+/// is sim-proven ([`DATUM_PROTOCOL_SUPPORTED`]), so the name is not
+/// `CLAIM_UNSAFE`. Two fail-closed laws still hold, elsewhere:
+///
+/// - The string **never routes**: [`crate::router::StratumRouter::run`]
+///   refuses any `datum`/`datum+*`/`datum:*` protocol string as a
+///   configuration error (the client is reachable only through the
+///   `[datum]` section — a datum endpoint is a primary-upstream
+///   selection, not a pool-list entry, Z4 §2.3).
+/// - Builds **without the `datum` cargo feature** still refuse the
+///   string here — the client is not compiled into them.
+///
+/// Pre-flip history (2026-11-06 → 2026-11-07): this function refused
+/// every `datum*` string while `DATUM_PROTOCOL_SUPPORTED` was `false`.
 pub fn refuse_datum_protocol(protocol: Option<&str>) -> Result<(), String> {
-    const _: () = assert!(!DATUM_PROTOCOL_SUPPORTED);
+    // Two-way honesty tripwire: a future revert of the flag to `false`
+    // without restoring the refusal breaks compilation here (and the
+    // flipped test battery in this file breaks louder).
+    const _: () = assert!(DATUM_PROTOCOL_SUPPORTED);
     let p = protocol.unwrap_or("").trim().to_ascii_lowercase();
     if p.is_empty() {
         return Ok(());
     }
-    if p == "datum" || p.starts_with("datum+") || p.starts_with("datum:") {
-        return Err(
-            "DATUM is not implemented in DCENT_OS (CLAIM_UNSAFE if advertised). \
-             There is no DATUM client, gateway, or job-declaration-as-DATUM. \
-             Use protocol sv1/v1, sv2/v2, or auto."
-                .to_string(),
-        );
+    #[cfg(feature = "datum")]
+    {
+        // Client compiled in: naming is honest; routing is the router's
+        // law (see the module docs above).
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "datum"))]
+    {
+        if p == "datum" || p.starts_with("datum+") || p.starts_with("datum:") {
+            return Err(
+                "protocol 'datum' is not compiled into this build: enable the `datum` \
+                 cargo feature of dcentrald-stratum (the DATUM client is sim-proven, \
+                 opt-in). Use protocol sv1/v1, sv2/v2, or auto."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 pub fn default_version_rolling_mask() -> u32 {
@@ -1025,7 +1531,10 @@ pub enum StratumStatus {
     /// Share accepted by pool.
     ShareAccepted {
         job_id: String,
-        /// Pool-assigned target difficulty active when the share was submitted.
+        /// Pool target difficulty used for acceptance accounting.
+        ///
+        /// V1 carries the raw target from the exact originating work/share.
+        /// V2 uses the pool-reported batch average, or its existing legacy fallback.
         ///
         /// This is the pool credit/minimum difficulty, not lucky-share proof.
         pool_target_difficulty: f64,
@@ -1077,7 +1586,7 @@ pub enum StratumStatus {
         /// W5.5: URL of the active donation pool when `active == true`.
         /// Empty when `active == false`. Lets the dashboard render the route
         /// the donation slice is currently flowing through (primary D-Central
-        /// vs visible Braiins fallback) without needing to read shared stats.
+        /// or the visible Braiins fallback) without needing to read shared stats.
         active_url: String,
         /// W5.5: Worker name authenticated with the active donation pool.
         /// Empty when `active == false`.
@@ -1087,6 +1596,15 @@ pub enum StratumStatus {
         /// (`DungeonMaster`).
         pool_index: usize,
     },
+
+    /// Donation observability snapshot updated (donation-observability lane,
+    /// wave 11): phase gauge, cumulative donated time, window + transition
+    /// counters with reasons, donation share counts, fallback state. Emitted
+    /// by the client that owns the donation time-slicing at ACTUAL
+    /// transitions and on donation share acknowledgements — derived from the
+    /// real state machine, never from config. Pure observability: no consumer
+    /// of this event may change pool selection, timing or share flow.
+    DonationMetricsUpdated(DonationMetrics),
 
     /// Auto-mode temporary fallback state changed.
     AutoFallbackStateChanged {
@@ -1140,6 +1658,45 @@ pub enum StratumStatus {
         template_id: Option<u64>,
         reason: String,
     },
+
+    /// SV2 Job Declaration BLOCK FOUND (jd-blockfound lane, 2026-10-13): a
+    /// share on a JD-declared custom job provably met the network target.
+    ///
+    /// Emitted exactly once per unique winning solution by the daemon-side
+    /// block-found producer (`v2::jd_block_found`), on the same status bus
+    /// every other stratum event uses — this IS the existing event bus; no
+    /// second one exists. Alongside this event the client pushes the
+    /// SV2-standard `PushSolution` (JDP 0x60) into the JD session's
+    /// solution ingress so the Job Declarator can submit the block. See the
+    /// `v2::jd_block_found` module docs for the full event contract.
+    Sv2JdBlockFound {
+        /// Pool `SetCustomMiningJob` job id the winning share was against.
+        job_id: u32,
+        /// TDP template id the declared job was built from.
+        template_id: u64,
+        /// SV2 extended channel id.
+        channel_id: u32,
+        /// Block hash hex, Bitcoin DISPLAY (big-endian) order.
+        block_hash_hex: String,
+        /// Coinbase (generation) txid hex, display order.
+        coinbase_txid_hex: String,
+        /// Winning header nonce.
+        nonce: u32,
+        /// Winning header timestamp.
+        ntime: u32,
+        /// Full rolled header version.
+        version: u32,
+        /// Compact network difficulty the hash meets.
+        nbits: u32,
+        /// Full coinbase extranonce (`prefix || fixed`), hex.
+        extranonce_hex: String,
+        /// Network difficulty implied by `nbits` (pdiff convention).
+        network_difficulty: f64,
+        /// Achieved difficulty of the winning hash (pdiff convention).
+        achieved_difficulty: f64,
+        /// Daemon-local detection time (unix epoch, milliseconds).
+        found_at_unix_ms: u64,
+    },
 }
 
 /// Statistics tracked by the stratum client.
@@ -1152,8 +1709,11 @@ pub struct StratumStats {
     /// Total shares submitted.
     pub shares_submitted: u64,
 
-    /// Submitted shares without a definitive verdict, including requests retired
-    /// by reconnect or correlation eviction. Never fabricated as accepted/rejected.
+    /// Share write attempts without a definitive verdict, including failed
+    /// writes and requests retired by reconnect or correlation eviction.
+    /// Failed writes are recorded once at error/timeout; candidate retention
+    /// and disposal do not recharge them. This may exceed confirmed submissions
+    /// and never fabricates submitted, accepted or rejected shares.
     pub shares_unresolved: u64,
 
     /// Submit correlation records dropped because the pending queue hit its cap.
@@ -1242,6 +1802,13 @@ pub struct StratumStats {
     /// Read-only weighted user-hashrate split snapshot.
     pub hashrate_split: HashrateSplitStatus,
 
+    /// Read-only donation observability snapshot (donation-observability
+    /// lane): phase gauge, transition counters + reasons, cumulative donated
+    /// time, donation share counts, fallback state. Mutated only at actual
+    /// donation transitions/acks by the client that owns the time-slicing.
+    #[serde(default)]
+    pub donation_metrics: DonationMetrics,
+
     /// W6.3: rolling 30-minute share acceptance percentage (0..=100).
     ///
     /// Computed by `AcceptanceTracker` from every `mining.submit` response
@@ -1274,6 +1841,14 @@ pub struct StratumStats {
     /// bound memory under a hostile/buggy pool that streams long messages.
     #[serde(default)]
     pub pool_message_log: Vec<PoolMessageEntry>,
+
+    /// Quota pool-group paired accounting telemetry (round-4, 2026-11-05).
+    /// Empty (`accounting == ""`, no pools) unless quota routing is active;
+    /// refreshed by the V1 client at every counter change (accept, reject,
+    /// submitted-work charge). See [`QuotaGroupStatus`] for why the three
+    /// columns are inseparable.
+    #[serde(default)]
+    pub quota: QuotaGroupStatus,
 }
 
 /// One entry in the bounded `pool_message_log` ring buffer (W11.13).
@@ -1295,6 +1870,44 @@ pub struct PoolMessageEntry {
     /// ingest. Not parsed — pools occasionally embed HTML/ANSI that the
     /// dashboard renders as plain text.
     pub message: String,
+}
+
+/// Quota pool-group observability (round-4, 2026-11-05): the MANDATORY
+/// paired accounting telemetry. Under `submitted_work` accounting a
+/// read-and-discard pool earns full service credit at 0 % conversion — an
+/// operator dashboarding only quota percentages must still see each pool's
+/// conversion ratio, so accepted counts, reject counts, and submitted
+/// target work are exported side by side, always. Raw counters stay
+/// truthful: accepted counts are never synthesized from work.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct QuotaGroupStatus {
+    /// Active accounting mode ("accepted" | "submitted_work"). Empty when
+    /// no quota scheduler is active (failover/weighted_split routing, or
+    /// quota mode with fewer than two pools).
+    pub accounting: String,
+    /// One telemetry row per configured pool, in pool order.
+    pub pools: Vec<QuotaPoolStatus>,
+}
+
+/// One pool's paired quota accounting columns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct QuotaPoolStatus {
+    /// Configured quota weight (raw; ≥ 1).
+    pub weight: u32,
+    /// Accepted user-route shares (raw truth; drives rotation in
+    /// "accepted" mode).
+    pub accepted_shares: u64,
+    /// Rejected user-route shares (conversion denominator; never drives
+    /// selection in either mode).
+    pub rejected_shares: u64,
+    /// Accumulated submitted target work in nanounits —
+    /// `round(pool_target_difficulty × 10⁹)` per fully-successful submit
+    /// write (integer fixed-point; never f64 accumulation). Drives
+    /// rotation in "submitted_work" mode. Render as
+    /// `nanounits / 1e9` for difficulty units.
+    pub submitted_target_work_nanounits: u128,
+    /// Whether the scheduler currently considers the pool live.
+    pub live: bool,
 }
 
 #[allow(dead_code)]
@@ -1325,6 +1938,7 @@ impl Default for StratumStats {
             connected: false,
             failover: PoolFailoverStatus::default(),
             hashrate_split: HashrateSplitStatus::default(),
+            donation_metrics: DonationMetrics::default(),
             // W6.3: empty rolling window reports 100.0% — the "no
             // rolling evidence of rejection" baseline. The gate
             // composes this with chip HW err + clean-window count, so
@@ -1332,6 +1946,7 @@ impl Default for StratumStats {
             rolling_acceptance_pct: 100.0,
             rolling_acceptance_count: (0, 0),
             pool_message_log: Vec::new(),
+            quota: QuotaGroupStatus::default(),
         }
     }
 }
@@ -1351,9 +1966,54 @@ pub const POOL_MESSAGE_MAX_LEN: usize = 1024;
 mod tests {
     use super::*;
 
+    #[test]
+    fn sv2_mining_dialect_defaults_legacy_and_round_trips_per_pool() {
+        let old = r#"{"url":"stratum+tcp://pool.invalid:3333","worker":"w","password":"x"}"#;
+        let mut pool: PoolConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(pool.sv2_mining_dialect, Sv2MiningDialect::LegacyBraiins);
+        pool.sv2_mining_dialect = Sv2MiningDialect::SriMinNtime;
+        let encoded = serde_json::to_value(&pool).unwrap();
+        assert_eq!(encoded["sv2_mining_dialect"], "sri_min_ntime");
+        let decoded: PoolConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.sv2_mining_dialect, Sv2MiningDialect::SriMinNtime);
+    }
+
+    #[test]
+    fn sv2_mining_dialect_rejects_unknown_and_wrong_types() {
+        for value in [
+            serde_json::json!("auto"),
+            serde_json::json!(true),
+            serde_json::json!(2),
+            serde_json::Value::Null,
+        ] {
+            let result = serde_json::from_value::<PoolConfig>(serde_json::json!({
+                "url": "stratum+tcp://pool.invalid:3333", "worker": "w", "password": "x",
+                "sv2_mining_dialect": value,
+            }));
+            assert!(
+                result.is_err(),
+                "invalid explicit dialect must not silently default"
+            );
+        }
+    }
+
+
     // -----------------------------------------------------------------------
     // Constant + range-helper pins.
     // -----------------------------------------------------------------------
+
+    /// FIX-H / H-03 (2026-11-03): the serde default for the no-notify
+    /// failover window is 90 s (was 300 s). Dead-pool failover in the
+    /// cgminer 45-90 s class; see `default_no_notify_failover_secs`.
+    #[test]
+    fn no_notify_failover_serde_default_is_the_90s_dead_pool_window() {
+        assert_eq!(default_no_notify_failover_secs(), 90);
+        let config: StratumConfig = serde_json::from_str(
+            r#"{"pool1":{"url":"stratum+tcp://pool.example.com:3333","worker":"u.w","password":"x"}}"#,
+        )
+        .unwrap_or_else(|error| panic!("minimal StratumConfig must deserialize: {error}"));
+        assert_eq!(config.no_notify_failover_secs, 90);
+    }
 
     #[test]
     fn extranonce2_size_constants_are_pinned() {
@@ -1480,19 +2140,39 @@ mod tests {
         assert!(serde_json::from_str::<HashOnDisconnectPolicy>("true").is_err());
     }
 
+    /// The flipped flag law (Z4 §2.5, atomic D4 flip 2026-11-07): the
+    /// DATUM client EXISTS and is sim-proven, so the flag is `true` in
+    /// EVERY build and the name is not `CLAIM_UNSAFE`. Naming follows the
+    /// feature cut; routing is the router's law (the string never routes
+    /// — `protocol = "datum"` is a configuration error there).
     #[test]
-    fn datum_protocol_is_absent_and_refused() {
-        assert!(!DATUM_PROTOCOL_SUPPORTED);
-        refuse_datum_protocol(None).expect("absent protocol is not DATUM");
+    fn datum_protocol_flag_is_true_and_naming_follows_the_feature() {
+        assert!(DATUM_PROTOCOL_SUPPORTED);
+        refuse_datum_protocol(None).expect("absent protocol is not a naming question");
         refuse_datum_protocol(Some("sv1")).unwrap();
         refuse_datum_protocol(Some("sv2")).unwrap();
         refuse_datum_protocol(Some("auto")).unwrap();
-        let err = refuse_datum_protocol(Some("datum")).expect_err("datum refused");
-        assert!(err.contains("not implemented"));
-        assert!(err.contains("CLAIM_UNSAFE"));
-        assert!(refuse_datum_protocol(Some("DATUM")).is_err());
-        assert!(refuse_datum_protocol(Some("datum+tcp")).is_err());
-        assert!(refuse_datum_protocol(Some("datum:ocean")).is_err());
+        #[cfg(feature = "datum")]
+        {
+            // Client compiled in: naming `datum` is honest (sim tier).
+            refuse_datum_protocol(Some("datum"))
+                .expect("naming is honest with the client compiled in");
+            refuse_datum_protocol(Some("DATUM")).unwrap();
+            refuse_datum_protocol(Some("datum+tcp")).unwrap();
+            refuse_datum_protocol(Some("datum:ocean")).unwrap();
+        }
+        #[cfg(not(feature = "datum"))]
+        {
+            // The client is not in this build: fail-closed with the
+            // opt-in feature named (a tier statement, not CLAIM_UNSAFE —
+            // the client exists upstream of the feature cut).
+            let err = refuse_datum_protocol(Some("datum"))
+                .expect_err("datum without the feature is refused");
+            assert!(err.contains("not compiled into this build"), "{err}");
+            assert!(refuse_datum_protocol(Some("DATUM")).is_err());
+            assert!(refuse_datum_protocol(Some("datum+tcp")).is_err());
+            assert!(refuse_datum_protocol(Some("datum:ocean")).is_err());
+        }
     }
 
     #[test]
@@ -1925,5 +2605,351 @@ mod tests {
         assert_eq!(donation.pool_url, "stratum+tcp://pool.d-central.tech:3333");
         assert_eq!(donation.worker, "DungeonMaster");
         assert_eq!(donation.cycle_duration_s, 3600);
+    }
+
+    // -----------------------------------------------------------------------
+    // DonationConfig percent gate (wave-9 config-robust2 quirk 1).
+    //
+    // NaN / +inf / -inf / negative / >100.0 must be REJECTED at
+    // deserialization time with an error that names the field and states
+    // the allowed range; 0.0 / 2.0 / 100.0 must parse. serde_json accepts
+    // NaN / Infinity / -Infinity float tokens, so the non-finite path is
+    // exercisable through JSON exactly as TOML would deliver it (the
+    // TOML `nan`/`inf` literals are proven on the daemon side).
+    //
+    // Why this gate exists: TOML carries `nan`/`inf` float literals, and
+    // the classic `p < 0.0 || p > 5.0` validator returns false for NaN on
+    // both arms — a NaN percent used to sail through to the donation
+    // scheduler math (wave-8 PIN 3).
+    // -----------------------------------------------------------------------
+
+    /// Helper: assert `percent` rejection and return the error text.
+    fn assert_percent_rejected(json: &str) -> String {
+        match serde_json::from_str::<DonationConfig>(json) {
+            Ok(donation) => panic!(
+                "{json} must be rejected at deserialize time, parsed percent={}",
+                donation.percent
+            ),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    /// Same as [`assert_percent_rejected`] but for TOML text — the format
+    /// that actually carries `nan` / `inf` float literals into the config
+    /// layer (JSON cannot represent non-finite numbers; serde_json rejects
+    /// them at the grammar level, which is itself fail-closed and pinned
+    /// below).
+    fn assert_percent_rejected_toml(text: &str) -> String {
+        match toml::from_str::<DonationConfig>(text) {
+            Ok(donation) => panic!(
+                "{text} must be rejected at deserialize time, parsed percent={}",
+                donation.percent
+            ),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn donation_percent_nan_is_rejected_at_deserialize_time() {
+        // TOML `nan` literal — the real-world vector (wave-8 PIN 3).
+        let msg = assert_percent_rejected_toml("percent = nan");
+        // Homer-grade: name the field, echo the bad value, state the
+        // allowed range, show a valid example.
+        assert!(msg.contains("percent"), "message must name the field: {msg}");
+        assert!(msg.contains("NaN"), "message must echo the bad value: {msg}");
+        assert!(msg.contains("0.0") && msg.contains("100.0"), "message must state the range: {msg}");
+        assert!(msg.contains("2.0"), "message must show a valid example: {msg}");
+        // JSON cannot even spell NaN: the grammar itself rejects it
+        // (fail-closed one layer earlier — still never reaches the field).
+        let json_err = serde_json::from_str::<DonationConfig>(r#"{"percent": NaN}"#)
+            .expect_err("JSON grammar must reject NaN");
+        assert!(!json_err.to_string().is_empty());
+    }
+
+    #[test]
+    fn donation_percent_positive_infinity_is_rejected_at_deserialize_time() {
+        let msg = assert_percent_rejected_toml("percent = inf");
+        assert!(msg.contains("percent"), "{msg}");
+        assert!(msg.contains("inf"), "message must echo the bad value: {msg}");
+        // A finite JSON magnitude that overflows f32 (+inf after
+        // conversion) is caught by the same gate.
+        let msg = assert_percent_rejected(r#"{"percent": 1e40}"#);
+        assert!(msg.contains("percent"), "{msg}");
+        assert!(msg.contains("inf"), "f32-overflow must land in the gate: {msg}");
+    }
+
+    #[test]
+    fn donation_percent_negative_infinity_is_rejected_at_deserialize_time() {
+        let msg = assert_percent_rejected_toml("percent = -inf");
+        assert!(msg.contains("percent"), "{msg}");
+        assert!(msg.contains("-inf"), "message must echo the bad value: {msg}");
+        // JSON equivalent: a negative magnitude beyond f32 range.
+        let msg = assert_percent_rejected(r#"{"percent": -1e40}"#);
+        assert!(msg.contains("percent"), "{msg}");
+        assert!(msg.contains("-inf"), "{msg}");
+    }
+
+    #[test]
+    fn donation_percent_negative_finite_is_rejected_at_deserialize_time() {
+        for bad in [r#"{"percent": -0.0001}"#, r#"{"percent": -1.0}"#, r#"{"percent": -100.0}"#] {
+            let msg = assert_percent_rejected(bad);
+            assert!(msg.contains("percent"), "{msg}");
+            assert!(msg.contains("0.0"), "message must state the range: {msg}");
+        }
+        // The same rejection through TOML text.
+        let msg = assert_percent_rejected_toml("percent = -1.0");
+        assert!(msg.contains("percent") && msg.contains("0.0"), "{msg}");
+    }
+
+    #[test]
+    fn donation_percent_above_one_hundred_is_rejected_at_deserialize_time() {
+        for bad in [
+            r#"{"percent": 100.0001}"#,
+            r#"{"percent": 1000.0}"#,
+            r#"{"percent": 1e39}"#,
+        ] {
+            let msg = assert_percent_rejected(bad);
+            assert!(msg.contains("percent"), "{msg}");
+            assert!(msg.contains("100.0"), "message must state the range: {msg}");
+        }
+        let msg = assert_percent_rejected_toml("percent = 100.5");
+        assert!(msg.contains("percent") && msg.contains("100.0"), "{msg}");
+    }
+
+    #[test]
+    fn donation_percent_accepts_zero_two_and_one_hundred_boundaries() {
+        for (json, expected) in [
+            (r#"{"percent": 0.0}"#, 0.0_f32),
+            (r#"{"percent": 2.0}"#, 2.0_f32),
+            (r#"{"percent": 100.0}"#, 100.0_f32),
+        ] {
+            let donation: DonationConfig = serde_json::from_str(json)
+                .unwrap_or_else(|err| panic!("{json} must parse (hard sanity range): {err}"));
+            assert!((donation.percent - expected).abs() < f32::EPSILON);
+            // The pinned opt-in recipient survives every accepted value.
+            assert_eq!(donation.pool_url, "stratum+tcp://pool.d-central.tech:3333");
+            assert_eq!(donation.worker, "DungeonMaster");
+        }
+    }
+
+    #[test]
+    fn donation_percent_gate_fires_inside_full_config_documents_too() {
+        // The gate is on the type, so it also protects every embedding.
+        // A garbage percent anywhere in a document must fail the WHOLE
+        // parse — no partial config. (JSON cannot spell non-finite floats;
+        // a magnitude beyond f32 range converts to +inf and is caught.)
+        let doc = r#"{
+            "enabled": true,
+            "percent": 1e40,
+            "pool_url": "stratum+tcp://pool.d-central.tech:3333",
+            "worker": "DungeonMaster",
+            "password": "x"
+        }"#;
+        let err = serde_json::from_str::<DonationConfig>(doc).unwrap_err();
+        assert!(err.to_string().contains("percent"));
+        // Same through TOML with a literal nan and sibling fields present.
+        let toml_doc = "enabled = true\npercent = nan\nworker = \"DungeonMaster\"\n";
+        let err = toml::from_str::<DonationConfig>(toml_doc).unwrap_err();
+        assert!(err.to_string().contains("percent"));
+    }
+
+    #[test]
+    fn donation_deserialize_still_ignores_unknown_fields() {
+        // Posture pin: the hand-written Deserialize keeps the OLD
+        // permissive behavior for unknown keys (only `percent` gained a
+        // gate). Stricter unknown-key handling is a separate decision
+        // (wave-9 quirk 3) and must not ride in on this validator.
+        let donation: DonationConfig =
+            serde_json::from_str(r#"{"percent": 2.0, "future_field": true}"#).unwrap();
+        assert!((donation.percent - 2.0).abs() < f32::EPSILON);
+    }
+
+    // -----------------------------------------------------------------------
+    // DonationMetrics (donation-observability lane, wave 11).
+    //
+    // Pure observability state: counters + gauge updated at actual
+    // transitions. These tests pin the helper math and the readout shape —
+    // they must never describe a behavior change to the donation
+    // time-slicing itself.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn donation_metrics_default_is_empty_and_disabled_looking() {
+        let metrics = DonationMetrics::default();
+        assert!(!metrics.enabled);
+        assert_eq!(metrics.phase, "");
+        assert_eq!(metrics.windows, 0);
+        assert_eq!(metrics.donated_time_s, 0);
+        assert_eq!(metrics.shares_submitted, 0);
+        assert_eq!(metrics.shares_accepted, 0);
+        assert_eq!(metrics.shares_rejected, 0);
+        assert_eq!(metrics.transitions_total, 0);
+        assert_eq!(metrics.fallback_switches, 0);
+        assert!(!metrics.on_fallback);
+        assert_eq!(metrics.last_fallback_reason, None);
+        assert_eq!(metrics.last_transition_from, None);
+        assert_eq!(metrics.last_transition_to, None);
+        assert_eq!(metrics.last_transition_reason, None);
+    }
+
+    #[test]
+    fn donation_metrics_phase_transitions_count_directionally() {
+        // A full user->donation->user cycle is one window, one switch in
+        // each direction, two total transitions, and the last-transition
+        // triple reflects the most recent move.
+        let mut metrics = DonationMetrics::default();
+        metrics.phase = DONATION_PHASE_USER.to_string();
+
+        metrics.note_phase_transition(DONATION_PHASE_DONATION, DONATION_TRANSITION_CYCLE_BOUNDARY);
+        assert_eq!(metrics.windows, 1);
+        assert_eq!(metrics.user_to_donation_switches, 1);
+        assert_eq!(metrics.donation_to_user_switches, 0);
+        assert_eq!(metrics.transitions_total, 1);
+        assert_eq!(metrics.phase, DONATION_PHASE_DONATION);
+        assert_eq!(metrics.last_transition_from.as_deref(), Some("user"));
+        assert_eq!(metrics.last_transition_to.as_deref(), Some("donation"));
+        assert_eq!(
+            metrics.last_transition_reason.as_deref(),
+            Some(DONATION_TRANSITION_CYCLE_BOUNDARY)
+        );
+
+        metrics.note_phase_transition(DONATION_PHASE_USER, DONATION_TRANSITION_CYCLE_COMPLETE);
+        assert_eq!(metrics.windows, 1);
+        assert_eq!(metrics.user_to_donation_switches, 1);
+        assert_eq!(metrics.donation_to_user_switches, 1);
+        assert_eq!(metrics.transitions_total, 2);
+        assert_eq!(metrics.phase, DONATION_PHASE_USER);
+        assert_eq!(metrics.last_transition_from.as_deref(), Some("donation"));
+        assert_eq!(
+            metrics.last_transition_reason.as_deref(),
+            Some(DONATION_TRANSITION_CYCLE_COMPLETE)
+        );
+    }
+
+    #[test]
+    fn donation_metrics_leaving_donation_clears_fallback_flag() {
+        // on_fallback is only meaningful inside a donation window; every
+        // window starts on the primary route, so leaving (or disabling)
+        // must clear it.
+        let mut metrics = DonationMetrics::default();
+        metrics.phase = DONATION_PHASE_DONATION.to_string();
+        metrics.note_fallback("donation_connect_error");
+        assert!(metrics.on_fallback);
+        assert_eq!(metrics.fallback_switches, 1);
+        assert_eq!(
+            metrics.last_fallback_reason.as_deref(),
+            Some("donation_connect_error")
+        );
+
+        metrics.note_phase_transition(
+            DONATION_PHASE_USER,
+            DONATION_TRANSITION_RESUME_AFTER_FAILURE,
+        );
+        assert!(!metrics.on_fallback);
+        // The fallback counter + reason survive as history.
+        assert_eq!(metrics.fallback_switches, 1);
+        assert_eq!(
+            metrics.last_fallback_reason.as_deref(),
+            Some("donation_connect_error")
+        );
+    }
+
+    #[test]
+    fn donation_metrics_disabled_transition_counts_but_no_window() {
+        // Donation->Disabled (auth revoked) is a real observable transition
+        // but not a window return: neither directional counter moves.
+        let mut metrics = DonationMetrics::default();
+        metrics.phase = DONATION_PHASE_DONATION.to_string();
+        metrics.note_phase_transition(DONATION_PHASE_DISABLED, DONATION_TRANSITION_AUTH_REVOKED);
+        assert_eq!(metrics.windows, 0);
+        assert_eq!(metrics.user_to_donation_switches, 0);
+        assert_eq!(metrics.donation_to_user_switches, 0);
+        assert_eq!(metrics.transitions_total, 1);
+        assert_eq!(metrics.phase, DONATION_PHASE_DISABLED);
+    }
+
+    #[test]
+    fn donation_metrics_share_and_time_helpers_accumulate_saturating() {
+        let mut metrics = DonationMetrics::default();
+        metrics.note_share_submitted();
+        metrics.note_share_submitted();
+        metrics.note_share_accepted();
+        metrics.note_share_rejected();
+        assert_eq!(metrics.shares_submitted, 2);
+        assert_eq!(metrics.shares_accepted, 1);
+        assert_eq!(metrics.shares_rejected, 1);
+        metrics.add_donated_seconds(72);
+        metrics.add_donated_seconds(72);
+        assert_eq!(metrics.donated_time_s, 144);
+        // Saturating: u64::MAX + 1 must not panic or wrap.
+        metrics.add_donated_seconds(u64::MAX);
+        metrics.add_donated_seconds(1);
+        assert_eq!(metrics.donated_time_s, u64::MAX);
+    }
+
+    #[test]
+    fn donation_metrics_status_line_shape_is_pinned() {
+        // SHAPE PIN — the operator one-line readout. Any change to this
+        // format is a contract change for log scrapers and the operator
+        // doc; update the pinned literal here in the same commit.
+        let mut metrics = DonationMetrics {
+            enabled: true,
+            percent: 2.0,
+            cycle_duration_s: 3600,
+            phase: DONATION_PHASE_USER.to_string(),
+            windows: 17,
+            donated_time_s: 1224,
+            shares_submitted: 5,
+            shares_accepted: 4,
+            shares_rejected: 1,
+            fallback_switches: 2,
+            on_fallback: false,
+            last_fallback_reason: Some("donation_connect_error".to_string()),
+            last_transition_from: Some(DONATION_PHASE_DONATION.to_string()),
+            last_transition_to: Some(DONATION_PHASE_USER.to_string()),
+            last_transition_reason: Some(DONATION_TRANSITION_CYCLE_COMPLETE.to_string()),
+            telemetry_source: "stratum_v1_client".to_string(),
+            ..DonationMetrics::default()
+        };
+        assert_eq!(
+            metrics.status_line(),
+            "donation enabled=true percent=2.0 phase=user donated=1224s windows=17 \
+             shares=5/5(4a/1r) fallback=2 last=donation->user(cycle_complete)"
+        );
+
+        // No transition yet: `last=none`. Empty phase renders `unknown`.
+        metrics.phase = String::new();
+        metrics.last_transition_from = None;
+        metrics.last_transition_to = None;
+        metrics.last_transition_reason = None;
+        assert_eq!(
+            metrics.status_line(),
+            "donation enabled=true percent=2.0 phase=unknown donated=1224s windows=17 \
+             shares=5/5(4a/1r) fallback=2 last=none"
+        );
+    }
+
+    #[test]
+    fn donation_metrics_serde_round_trips_and_defaults_fill() {
+        // StratumStats embeds DonationMetrics with #[serde(default)]; old
+        // serialized stats (pre-lane) must deserialize with the empty
+        // metrics snapshot, and a populated snapshot must round-trip.
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct Wrapper {
+            #[serde(default)]
+            donation_metrics: DonationMetrics,
+        }
+        let old: Wrapper = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.donation_metrics, DonationMetrics::default());
+
+        let mut metrics = DonationMetrics::default();
+        metrics.enabled = true;
+        metrics.percent = 1.5;
+        metrics.phase = DONATION_PHASE_DONATION.to_string();
+        metrics.note_fallback("donation_session_error");
+        let json = serde_json::to_string(&metrics).unwrap();
+        let recovered: DonationMetrics = serde_json::from_str(&json).unwrap();
+        assert_eq!(metrics, recovered);
+        assert_eq!(recovered.last_fallback_reason.as_deref(), Some("donation_session_error"));
     }
 }

@@ -369,8 +369,8 @@ pub const STRACE_START_APP_SETTLE_MS: u64 = 500;
 //   Part 2 — READ-CONFIG-LATCH opcode 0x00 (2026-05-25)
 // ===========================================================================
 //
-// **RE-018 Agent 3 finding** (
-// RE-018-AGENT-3-CHIP-RAIL.md`): bosminer's framed cold-boot warmup contains
+// **RE-engineering review 3 finding** (
+// RE-engineering review-3-CHIP-RAIL.md`): bosminer's framed cold-boot warmup contains
 // FOUR opcodes between the 7-byte 0x00 sync prelude and the first LM75A
 // passthrough, not THREE as  ports.
 //
@@ -397,7 +397,7 @@ pub const STRACE_START_APP_SETTLE_MS: u64 = 500;
 // also work in principle but diverges from the captured bytes; we stay
 // byte-faithful.)
 //
-// Functional hypothesis (Agent 3): opcode 0x00 in the dsPIC's framed-mode
+// Functional hypothesis: opcode 0x00 in the dsPIC's framed-mode
 // command table is a NULL / READ-CONFIG-LATCH that LATCHES the just-RESET
 // state into "configuration-loaded" mode, enabling the SetVoltage DAC
 // programming path. Without it, dsPIC ACKs framed `0x10` SetVoltage at the
@@ -557,7 +557,7 @@ fn build_strace_derived_prelude_transactions_with_read_config_latch(
 
     // Step 8.5 ( Part 2, 2026-05-25, OPT-IN):
     // framed READ-CONFIG-LATCH opcode 0x00 inserted between RESET and
-    // START_APP. Per RE-018 Agent 3 + bosminer-i2c0-slave20.txt lines
+    // START_APP. Per RE-engineering review 3 + bosminer-i2c0-slave20.txt lines
     // 19-22, this LATCHES the post-RESET state into "configuration-
     // loaded" mode so subsequent SetVoltage opcodes actually program
     // the DAC. Without it, dsPIC ACKs at the parser layer but chip
@@ -691,7 +691,7 @@ pub fn am2_pic_reset_and_start_app_strace_derived(i2c: &I2cServiceHandle, addr: 
         });
     }
 
-    //  HIGH-2 (2026-05-24, DCENT_EE swarm finding): the framed
+    //  HIGH-2 (2026-05-24, hardware review finding): the framed
     // RESET opcode 0x07 by design re-enters the dsPIC bootloader, which
     // transitions a chip already in fw=0x89 app mode BACK to fw=0x82
     // (BARE) mode. If `a lab unit`-class fw=0x89 mining is in progress (e.g.,
@@ -700,7 +700,7 @@ pub fn am2_pic_reset_and_start_app_strace_derived(i2c: &I2cServiceHandle, addr: 
     // reports a valid fw byte, log and skip — do NOT re-issue RESET.
     //
     // Override: `DCENT_AM2_PIC_RESET_FORCE_REDO=1` (lab-only). Lets a
-    // future agent or operator force the framed RESET even if the chip
+    // future maintainer or operator force the framed RESET even if the chip
     // is already in app mode. Default-OFF.
     let force_redo = dcentrald_common::lab_env::var("DCENT_AM2_PIC_RESET_FORCE_REDO")
         .map(|v| v.trim() == "1")
@@ -1016,7 +1016,7 @@ pub fn parser_flush_bytes() -> Vec<u8> {
 /// 3. JUMP          — `WriteByteByByte([55 AA 06])` + `SleepMs(100)`.
 ///
 /// This shape is what the structural unit tests in [`tests`] pin so a future
-/// agent cannot strip the flush by accident.
+/// refactor cannot strip the flush by accident.
 pub fn build_prelude_transactions() -> Vec<Vec<I2cTransactionStep>> {
     let flush = parser_flush_bytes();
 
@@ -2427,7 +2427,7 @@ mod tests {
     use super::*;
 
     /// Structural pin: the prelude MUST emit exactly three transactions in
-    /// the canonical bosminer order. A future agent that strips the flush
+    /// the canonical bosminer order. A future maintainer that strips the flush
     /// or reorders RESET/JUMP breaks this test.
     #[test]
     fn build_prelude_transactions_emits_canonical_three_step_chain() {
@@ -2931,7 +2931,7 @@ mod tests {
         );
     }
 
-    /// ** LOW-6 (2026-05-24, DCENT_EE swarm finding).** Pin the
+    /// ** LOW-6 (2026-05-24, hardware review finding).** Pin the
     /// `STRACE_WRITE_TO_ACK_READ_DELAY_MS` constant to its minimum-safe
     /// floor (66 ms — the chip's actual ACK-byte prepare time per the
     /// `a lab unit` strace `wave38-bosminer-truth/bosminer-i2c0-slave20.txt`
@@ -2953,7 +2953,7 @@ mod tests {
         );
     }
 
-    /// ** LOW-7 (2026-05-24, DCENT_EE swarm finding).** Pin the
+    /// ** LOW-7 (2026-05-24, hardware review finding).** Pin the
     /// no-jump warmup variant's structural invariant: the
     /// `am2_pic_reset_only_bosminer_faithful` flow truncates
     /// `build_prelude_transactions()` to 2 steps (flush + RESET) —
@@ -3685,7 +3685,7 @@ mod tests {
     }
 
     ///  wire bytes must NEVER use bare 3-byte opcodes (those are the
-    /// S9-era variant). Catches a future agent accidentally collapsing the
+    /// S9-era variant). Catches a future maintainer accidentally collapsing the
     /// new variant onto the old one.
     #[test]
     fn wave28_framed_frames_are_never_3_bytes() {

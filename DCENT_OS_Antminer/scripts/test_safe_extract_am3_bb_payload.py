@@ -370,15 +370,18 @@ def test_all_am3_tar_consumers_use_exact_s19jpro_admission():
         assert "find \"$PAYLOAD_TMP\" -type f" not in text
 
     docker = DOCKER_BUILDER.read_text(encoding="utf-8")
+    # bd73b7e0a added the am3-bb-s19jpro-payload variant arm, moved the
+    # admission target to the per-model $BOARD_PKG_NAME, and placed an fi
+    # between the arm's esac and the heredoc close.
     anchor = (
-        '            am3-bb|am3-bb-s19jpro)\n'
+        '            am3-bb|am3-bb-s19jpro|am3-bb-s19jpro-payload)\n'
         '            echo ""\n'
         '            echo "SD-card payload validation:"'
     )
     phase8 = docker[docker.index(anchor) :]
-    phase8 = phase8[: phase8.index("esac\n    '")]
+    phase8 = phase8[: phase8.index("\n            ;;")]
     assert "python3 ./scripts/safe_extract_am3_bb_payload.py" in phase8
-    assert '--expected-target "\'"$TARGET"\'"' in phase8
+    assert '--expected-target "\'"$BOARD_PKG_NAME"\'"' in phase8
     assert 'tar xf /out/\'"$TARBALL_NAME"\' -C /tmp' not in phase8
 
 

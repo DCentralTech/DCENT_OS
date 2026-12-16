@@ -165,7 +165,10 @@ impl BbController {
         result: Result<(), String>,
     ) -> Result<ControllerSnapshot, String> {
         let now = Instant::now();
-        let latest = self.latest.as_mut().expect("reserved controller operation");
+        let Some(latest) = self.latest.as_mut() else {
+            self.stop.stop();
+            return Err("BB controller missing reserved operation".into());
+        };
         let result = result.and_then(|()| {
             if now >= latest.deadline
                 || self.management.snapshot().stopped()
@@ -357,10 +360,11 @@ impl BbController {
             self.uart.close_until(deadline)
         );
         let now = Instant::now();
-        let record = self.cleanup.as_mut().expect("reserved combined cleanup");
-        record.returned_at = Some(now);
-        record.management_closed = management;
-        record.uart_closed = uart;
+        if let Some(record) = self.cleanup.as_mut() {
+            record.returned_at = Some(now);
+            record.management_closed = management;
+            record.uart_closed = uart;
+        }
         management && uart && now < deadline
     }
 }

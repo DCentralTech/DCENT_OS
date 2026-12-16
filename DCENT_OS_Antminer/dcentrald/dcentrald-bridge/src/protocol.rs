@@ -147,7 +147,7 @@ impl HealthResponse {
 ///
 /// NOTE: the field is `external_temperature_c`. There is NO `value_c` on the
 /// wire (`bridge_api.c:1369-1381`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BridgeTemperature {
     pub sensor: String,
@@ -156,6 +156,18 @@ pub struct BridgeTemperature {
     pub status: String,
     pub external_temperature_c: f32,
     pub last_sample_age_ms: u64,
+}
+
+impl Default for BridgeTemperature {
+    fn default() -> Self {
+        Self {
+            sensor: String::new(),
+            present: false,
+            status: String::new(),
+            external_temperature_c: f32::NAN,
+            last_sample_age_ms: u64::MAX,
+        }
+    }
 }
 
 /// `accessories.temperature_feedback` sub-object.
@@ -177,6 +189,7 @@ pub struct BridgeAccessories {
 #[serde(default)]
 pub struct TelemetryPairing {
     pub paired: bool,
+    pub device_id: Option<String>,
 }
 
 /// `GET <telemetry_url>` response (subset DCENT_OS consumes).
@@ -256,13 +269,11 @@ mod tests {
 
     #[test]
     fn telemetry_has_no_value_c_field() {
-        // Confirm the on-the-wire schema uses external_temperature_c only:
-        // a body that ONLY has value_c must leave external_temperature_c at
-        // its serde default (0.0), proving we are NOT reading value_c.
-        let body = r#"{"temperature":{"status":"ok","value_c":99.9,"last_sample_age_ms":10}}"#;
+        let body = r#"{"temperature":{"present":true,"status":"ok","value_c":99.9,"last_sample_age_ms":10}}"#;
         let t: BridgeTelemetry = serde_json::from_str(body).expect("parse");
-        assert_eq!(t.temperature.external_temperature_c, 0.0);
         assert_eq!(t.temperature.status, "ok");
+        assert!(t.temperature.external_temperature_c.is_nan());
+        assert_eq!(crate::usable_temperature(&t), None);
     }
 
     #[test]

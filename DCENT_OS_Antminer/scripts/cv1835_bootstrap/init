@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# First-party PID 1 for the separate CV1835 bootstrap candidate.
+PATH=/bin:/sbin
+export PATH
+mount -t devtmpfs devtmpfs /dev || :
+exec 0</dev/console
+exec 1>/dev/console
+exec 2>/dev/console
+mount -t proc proc /proc || :
+mount -t sysfs sysfs /sys || :
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || :
+mkdir -p /run/dcentos
+chmod 0700 /run/dcentos
+. /etc/dcentos/bootstrap.conf
+. /lib/dcentos/bootstrap.sh
+dcent_bootstrap_main
+echo "DCENT_OS candidate stopped or unavailable; entering serial recovery"
+exec /lib/dcentos/recovery.sh

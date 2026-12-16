@@ -295,10 +295,13 @@ impl BbUartRuntime {
             || Instant::now() >= deadline
         {
             self.stop.stop();
-            state.stopped_reason.get_or_insert_with(|| {
-                "UART request requires an idle retained owner and live deadline".into()
-            });
-            return Err(state.stopped_reason.clone().expect("recorded refusal"));
+            let reason = state
+                .stopped_reason
+                .get_or_insert_with(|| {
+                    "UART request requires an idle retained owner and live deadline".into()
+                })
+                .clone();
+            return Err(reason);
         }
         let Some(sequence) = state.sequence.checked_add(1) else {
             self.stop.stop();
@@ -333,11 +336,14 @@ impl BbUartRuntime {
                 }
                 return;
             }
-            state
-                .latest
-                .as_mut()
-                .expect("reserved current record")
-                .started_at = Some(Instant::now());
+            let Some(record) = state.latest.as_mut() else {
+                stop.stop();
+                state
+                    .stopped_reason
+                    .get_or_insert_with(|| "UART reserved call record missing before start".into());
+                return;
+            };
+            record.started_at = Some(Instant::now());
             let mut owner = state.owner.take();
             drop(state);
             // Keep the actual owner outside the unwind boundary. Raw I/O only
@@ -370,19 +376,22 @@ impl BbUartRuntime {
                     "UART caller failed, stopped, lost custody or returned late".into()
                 });
             }
-            let record = state
-                .latest
-                .as_mut()
-                .expect("pending record cannot be replaced");
-            if record.sequence != sequence || record.deadline != deadline {
+            if let Some(record) = state.latest.as_mut() {
+                if record.sequence != sequence || record.deadline != deadline {
+                    stop.stop();
+                    state
+                        .stopped_reason
+                        .get_or_insert_with(|| "UART return identity mismatch".into());
+                } else {
+                    record.returned_at = Some(returned_at);
+                    record.output = output;
+                    record.failure = failure;
+                }
+            } else {
                 stop.stop();
                 state
                     .stopped_reason
-                    .get_or_insert_with(|| "UART return identity mismatch".into());
-            } else {
-                record.returned_at = Some(returned_at);
-                record.output = output;
-                record.failure = failure;
+                    .get_or_insert_with(|| "UART pending call record missing on return".into());
             }
             drop(state);
             after_record();
@@ -431,10 +440,14 @@ impl BbUartRuntime {
         self.caller = None;
         let now = Instant::now();
         let mut state = lock(&self.state, &self.stop);
-        let record = state
-            .latest
-            .as_mut()
-            .expect("actual caller retained its record");
+        let Some(record) = state.latest.as_mut() else {
+            self.stop.stop();
+            state
+                .stopped_reason
+                .get_or_insert_with(|| "UART caller record missing at join".into());
+            guard.armed = false;
+            return true;
+        };
         record.joined_at = Some(now);
         if let Err(error) = joined {
             record
@@ -459,9 +472,16 @@ impl BbUartRuntime {
             && state.stopped_reason.is_none()
             && !self.stop.snapshot().permanently_stopped
         {
-            let record = state.latest.as_mut().expect("actual current record");
-            record.promoted_at = Some(now);
-            state.last_complete = Some(record.clone());
+            if let Some(record) = state.latest.as_mut() {
+                record.promoted_at = Some(now);
+                let promoted = record.clone();
+                state.last_complete = Some(promoted);
+            } else {
+                self.stop.stop();
+                state
+                    .stopped_reason
+                    .get_or_insert_with(|| "UART current record missing before promotion".into());
+            }
         }
         guard.armed = false;
         true
@@ -517,11 +537,15 @@ impl BbUartRuntime {
             let stop = self.stop.clone();
             self.close_caller = Some(tokio::task::spawn_blocking(move || {
                 drop(owner);
-                lock(&shared, &stop)
-                    .close
-                    .as_mut()
-                    .expect("reserved close record")
-                    .owner_drop_returned_at = Some(Instant::now());
+                let mut state = lock(&shared, &stop);
+                if let Some(record) = state.close.as_mut() {
+                    record.owner_drop_returned_at = Some(Instant::now());
+                } else {
+                    stop.stop();
+                    state.stopped_reason =
+                        Some("UART close record missing after owner drop".into());
+                }
+                drop(state);
                 after_record();
             }));
         }
@@ -533,8 +557,17 @@ impl BbUartRuntime {
             stop: self.stop.clone(),
             armed: true,
         };
+        let Some(close_caller) = self.close_caller.as_mut() else {
+            self.stop.stop();
+            let mut state = lock(&self.state, &self.stop);
+            state
+                .stopped_reason
+                .get_or_insert_with(|| "UART close task handle missing before join".into());
+            guard.armed = false;
+            return false;
+        };
         let joined = tokio::select! {
-            result = self.close_caller.as_mut().expect("retained close task") => Some(result),
+            result = close_caller => Some(result),
             _ = tokio::time::sleep_until(deadline.into()) => None,
         };
         let Some(joined) = joined else {
@@ -542,7 +575,12 @@ impl BbUartRuntime {
         };
         self.close_caller = None;
         let mut state = lock(&self.state, &self.stop);
-        let record = state.close.as_mut().expect("actual close record");
+        let Some(record) = state.close.as_mut() else {
+            self.stop.stop();
+            state.stopped_reason = Some("UART close record missing at join".into());
+            guard.armed = false;
+            return false;
+        };
         record.caller_joined_at = Some(Instant::now());
         if let Err(error) = joined {
             record.failure = Some(format!("UART close task failed: {error}"));

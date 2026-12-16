@@ -28,9 +28,13 @@ Standard-library only (Python 3.9+). Run directly for a standalone pool::
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import json
+from pathlib import Path
 import random
+import re
 import socket
 import socketserver
 import struct
@@ -145,14 +149,28 @@ def difficulty_to_target_int(difficulty: float) -> int:
     return PDIFF1_TARGET_INT // int(difficulty)
 
 
+def validating_target(difficulty, diff1):
+    """Exact target for the decimal difficulty advertised on the JSON wire."""
+    d = Fraction(str(difficulty))
+    if d <= 0:
+        raise ValueError("expected positive difficulty")
+    value = {"bdiff": 0xffff << 208, "pdiff": PDIFF1_TARGET_INT}[diff1] // d
+    if not 0 < value < (1 << 256) - 1:
+        raise ValueError("unusable validating target")
+    return value
+
+
 def target_int_to_bytes(target: int) -> bytes:
     """32-byte big-endian representation of a target integer."""
     return target.to_bytes(32, "big")
 
 
 def meets_target(hash32: bytes, target: bytes) -> bool:
-    """hash <= target compared as big-endian 256-bit integers."""
-    return hash32 <= target
+    """Bitcoin share gate: the double-SHA256 output is the hash in
+    inner/little-endian order, so the uint256 compared against the
+    big-endian target is the byte-REVERSED digest (daemon
+    ``validate_full_header`` semantics; r10a-proven 2026-10-08)."""
+    return hash32[::-1] <= target
 
 
 # ---------------------------------------------------------------------------
@@ -343,9 +361,22 @@ class StratumStub:
         job_ttl_secs: Optional[float] = None,
         require_authorize: bool = True,
         seed: Optional[int] = None,
+        validate=False, diff1="bdiff", ledger=None, run_id=None,
     ) -> None:
-        if not (difficulty > 0) or difficulty == float("inf"):
+        if validate:
+            difficulty = str(Decimal(str(difficulty)))
+            validating_target(difficulty, diff1)
+        elif not (difficulty > 0) or difficulty == float("inf"):
             raise ValueError("difficulty must be finite and positive")
+        self.validate = validate
+        self.diff1 = diff1
+        self.run_id = run_id
+        self.ledger = Path(ledger) if ledger is not None else None
+        self._connection_count = 0
+        if validate:
+            if self.ledger is None:
+                raise ValueError("validating pool requires a fresh ledger")
+            self.ledger.touch(exist_ok=False)
         self.host = host
         self._requested_port = port
         self.difficulty = difficulty
@@ -425,7 +456,27 @@ class StratumStub:
     # -- session registry (called from handler threads) ----------------------
     def _register_session(self, session: "_Session") -> None:
         with self._lock:
+            self._connection_count += 1
+            session.connection = self._connection_count
             self._sessions[id(session)] = session
+
+    def journal(self, session, kind, **fields):
+        if self.validate:
+            event = dict(run=self.run_id, session=session.connection, kind=kind, **fields)
+            with self._lock, self.ledger.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event, separators=(",", ":")) + "\n")
+
+    def set_difficulty(self, difficulty):
+        if self.validate:
+            difficulty = str(Decimal(str(difficulty)))
+            validating_target(difficulty, self.diff1)
+        with self._lock:
+            self.difficulty = difficulty
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            with session.state_lock:
+                if session.authorized:
+                    session.send_difficulty()
 
     def _unregister_session(self, session: "_Session") -> None:
         with self._lock:
@@ -450,7 +501,7 @@ class StratumStub:
         Returns (accepted, reject_reason, evidence_record).
         """
         job = self.get_job(job_id)
-        if job is None:
+        if job is None or (self.validate and job_id not in session.jobs):
             return False, "unknown-job", None
         if self.job_ttl_secs is not None and time.time() - job.issued_at > self.job_ttl_secs:
             return False, "job-expired", None
@@ -458,14 +509,16 @@ class StratumStub:
             return False, "not-authorized", None
 
         def _u32(hexstr: str, field: str) -> int:
-            if len(hexstr) != 8:
+            if not isinstance(hexstr, str) or not re.fullmatch(r"[0-9a-fA-F]{8}", hexstr):
                 raise ValueError(f"{field} must be 8 hex chars")
             return int(hexstr, 16)
 
         try:
             ntime = _u32(ntime_hex, "ntime")
             nonce = _u32(nonce_hex, "nonce")
-            vbits = _u32(version_bits_hex, "version_bits") if version_bits_hex else 0
+            vbits = _u32(version_bits_hex, "version_bits") if version_bits_hex is not None else 0
+            if not re.fullmatch(r"[0-9a-fA-F]*", extranonce2_hex):
+                raise ValueError("invalid extranonce2")
             extranonce2 = bytes.fromhex(extranonce2_hex)
             if len(extranonce2) != self.extranonce2_size:
                 raise ValueError(
@@ -475,14 +528,21 @@ class StratumStub:
             return False, f"bad-params: {exc}", None
 
         version = job.version
-        if vbits:
-            version = (version & ~self.version_mask) | (vbits & self.version_mask)
+        difficulty = self.difficulty
+        mask = self.version_mask
+        if self.validate:
+            difficulty, mask = session.jobs[job_id]
+            if version_bits_hex is not None and (not mask or vbits & ~mask):
+                return False, "unnegotiated-version-bits", None
+        if version_bits_hex is not None:
+            version = (version & ~mask) | (vbits & mask)
 
         coinbase = build_coinbase(job.coinbase1, session.extranonce1, extranonce2, job.coinbase2)
         merkle = merkle_root(sha256d(coinbase), job.merkle_branches)
         header = build_header(version, job.prev_hash, merkle, ntime, job.nbits, nonce)
         share_hash = sha256d(header)
-        target = target_int_to_bytes(difficulty_to_target_int(self.difficulty))
+        target = target_int_to_bytes(validating_target(difficulty, self.diff1) if self.validate
+                                     else difficulty_to_target_int(difficulty))
         ok = meets_target(share_hash, target)
 
         record = {
@@ -495,10 +555,16 @@ class StratumStub:
             "header_hex": header.hex(),
             "share_hash": share_hash.hex(),
             "target": target.hex(),
-            "difficulty": self.difficulty,
+            "difficulty": difficulty,
+            "coinbase": coinbase.hex(),
+            "merkle": merkle.hex(),
             "meets_target": ok,
             "ts": time.time(),
         }
+        if self.validate and ok:
+            if header in session.seen_headers:
+                return False, "duplicate", record
+            session.seen_headers.add(header)
         return ok, (None if ok else "share-hash-above-target"), record
 
     # -- stats ---------------------------------------------------------------
@@ -530,6 +596,11 @@ class _Session:
 
     def __init__(self, stub: StratumStub, wfile) -> None:
         self.stub = stub
+        self.state_lock = threading.RLock()
+        self.jobs = {}
+        self.mask = 0
+        self.pending_difficulty = stub.difficulty
+        self.seen_headers = set()
         self._wfile = wfile
         self._wlock = threading.Lock()
         self.subscribed = False
@@ -539,7 +610,13 @@ class _Session:
         self.subscription_id = "0"
 
     def send(self, payload: Dict[str, object]) -> None:
-        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        if self.stub.validate and payload.get("method") == "mining.set_difficulty":
+            # json.dumps would quote Decimal or round it through binary64.
+            # This numeric token was canonicalized by Decimal and range-checked.
+            value = self.pending_difficulty
+            line = '{"id":null,"method":"mining.set_difficulty","params":[' + value + ']}\n'
+        else:
+            line = json.dumps(payload, separators=(",", ":")) + "\n"
         with self._wlock:
             self._wfile.write(line.encode("utf-8"))
             self._wfile.flush()
@@ -548,24 +625,27 @@ class _Session:
         self.send({"id": id_value, "result": result, "error": error})
 
     def send_difficulty(self) -> None:
+        self.pending_difficulty = self.stub.difficulty
         self.send(
             {
                 "id": None,
                 "method": "mining.set_difficulty",
-                "params": [self.stub.difficulty],
+                "params": [self.pending_difficulty],
             }
         )
 
+        self.stub.journal(self, "difficulty", difficulty=self.pending_difficulty, diff1=self.stub.diff1)
+
     def push_notify(self, job: Job) -> None:
-        if not (self.subscribed or self.authorized):
-            return
-        self.send(
-            {
-                "id": None,
-                "method": "mining.notify",
-                "params": job.notify_params(),
-            }
-        )
+        with self.state_lock:
+            if not (self.subscribed or self.authorized):
+                return
+            if self.stub.validate:
+                if job.clean_jobs:
+                    self.jobs.clear()
+                self.jobs[job.job_id] = (self.pending_difficulty, self.mask)
+            self.send({"id": None, "method": "mining.notify", "params": job.notify_params()})
+            self.stub.journal(self, "notify", params=job.notify_params())
 
 
 class _StubServer(socketserver.ThreadingTCPServer):
@@ -594,10 +674,12 @@ class _StubHandler(socketserver.StreamRequestHandler):
                 text = line.decode("utf-8", errors="replace").strip()
                 if not text:
                     continue
-                self._dispatch(stub, session, text)
+                with session.state_lock:
+                    self._dispatch(stub, session, text)
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
             pass
         finally:
+            stub.journal(session, "disconnect")
             stub._unregister_session(session)
 
     # -- request dispatch ----------------------------------------------------
@@ -609,7 +691,7 @@ class _StubHandler(socketserver.StreamRequestHandler):
         if not isinstance(message, dict):
             return
         with stub._lock:
-            stub.request_log.append(text)
+            stub.request_log.append(str(message.get("method")) if stub.validate else text)
             if len(stub.request_log) > 1000:
                 del stub.request_log[:500]
         id_value = message.get("id")
@@ -620,6 +702,8 @@ class _StubHandler(socketserver.StreamRequestHandler):
             session.extranonce1 = stub._next_extranonce1()
             session.subscription_id = f"sub{len(stub.request_log):04x}"
             session.subscribed = True
+            session.jobs.clear()
+            stub.journal(session, "subscribe", en1=session.extranonce1.hex(), width=stub.extranonce2_size)
             session.send_response(
                 id_value,
                 [
@@ -635,26 +719,41 @@ class _StubHandler(socketserver.StreamRequestHandler):
             worker = params[0] if isinstance(params, list) and params else ""
             session.worker = worker
             session.authorized = True
+            stub.journal(session, "authorize")
             session.send_response(id_value, True)
             # mock_pool handshake order: difficulty then first job.
             session.send_difficulty()
             with stub._lock:
-                has_job = bool(stub._jobs)
-            if not has_job:
-                stub.issue_job()
-            else:
-                with stub._lock:
-                    last_job = next(reversed(stub._jobs.values()))
-                session.push_notify(last_job)
+                if not stub._jobs:
+                    initial = make_job(stub._job_counter)
+                    stub._job_counter += 1
+                    stub._jobs[initial.job_id] = initial
+                    stub.jobs_issued += 1
+                last_job = next(reversed(stub._jobs.values()))
+            session.push_notify(last_job)
         elif method == "mining.configure":
-            session.send_response(
-                id_value,
-                {
-                    "version-rolling": True,
-                    "version-rolling.mask": f"{stub.version_mask:08x}",
-                    "subscribe-extranonce": True,
-                },
-            )
+            mask = stub.version_mask
+            requested = minimum = 0
+            if stub.validate:
+                if (isinstance(params, list) and len(params) == 2 and isinstance(params[0], list)
+                        and "version-rolling" in params[0] and isinstance(params[1], dict)):
+                    value = params[1].get("version-rolling.mask", "ffffffff")
+                    count = params[1].get("version-rolling.min-bit-count", 0)
+                    if (isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}", value)
+                            and type(count) is int and 0 <= count <= 32):
+                        requested, minimum = int(value, 16), count
+                mask &= requested & DEFAULT_VERSION_MASK
+                if bin(mask).count("1") < minimum:
+                    mask = 0
+                session.mask = mask
+            result = {
+                "version-rolling": bool(mask) if stub.validate else True,
+                "version-rolling.mask": f"{mask:08x}",
+                "subscribe-extranonce": True,
+            }
+            session.send_response(id_value, result)
+            stub.journal(session, "configure", requested=requested, minimum=minimum,
+                         supported=stub.version_mask, result=result)
         elif method == "mining.extranonce.subscribe":
             session.send_response(id_value, True)
         elif method == "mining.suggest_difficulty":
@@ -672,38 +771,42 @@ class _StubHandler(socketserver.StreamRequestHandler):
 
     def _handle_submit(self, stub: StratumStub, session: _Session, id_value, params) -> None:
         started = time.perf_counter()
-        stub.submits_seen += 1
-        if not isinstance(params, list) or len(params) < 5:
-            stub.rejected += 1
-            session.send_response(id_value, False, [24, "bad-params: need >= 5", None])
-            return
-        worker, job_id, extranonce2_hex, ntime_hex, nonce_hex = (
-            str(params[0]),
-            str(params[1]),
-            str(params[2]),
-            str(params[3]),
-            str(params[4]),
-        )
-        version_bits_hex = str(params[5]) if len(params) > 5 and params[5] is not None else None
-        accepted, reason, record = stub.validate_share(
-            session, worker, job_id, extranonce2_hex, ntime_hex, nonce_hex, version_bits_hex
-        )
+        fields = []
+        malformed = (not isinstance(params, list) or not 5 <= len(params) <= 6
+                     or not all(isinstance(value, str) for value in params))
+        if malformed:
+            accepted, reason, record = False, "bad-params: invalid submit fields", None
+        else:
+            fields = params[1:]
+            accepted, reason, record = stub.validate_share(
+                session, *params[:5], params[5] if len(params) == 6 else None
+            )
         latency_ms = (time.perf_counter() - started) * 1000.0
+        if record is None:
+            record = {"job_id": fields[0] if fields else None}
+        record.update(accepted=accepted, reason=reason, latency_ms=latency_ms)
+        if stub.validate:
+            record.pop("worker", None)
         with stub._lock:
+            stub.submits_seen += 1
             stub.latencies_ms.append(latency_ms)
             if accepted:
                 stub.accepted += 1
             else:
                 stub.rejected += 1
-            if record is not None:
-                record["latency_ms"] = latency_ms
-                stub.share_log.append(record)
-                if len(stub.share_log) > 256:
-                    del stub.share_log[:128]
-        if accepted:
-            session.send_response(id_value, True)
-        else:
-            session.send_response(id_value, False, [23, reason or "rejected", None])
+            stub.share_log.append(record)
+            if len(stub.share_log) > 256:
+                del stub.share_log[:128]
+        reply = {"id": id_value, "result": accepted,
+                 "error": None if accepted else [24 if malformed else 23, reason, None]}
+        delivered = False
+        try:
+            session.send(reply)
+            delivered = True
+        finally:
+            stub.journal(session, "submit", fields=fields, reply=reply, delivered=delivered,
+                         proof={k: record[k] for k in ("header_hex", "share_hash", "target",
+                                                        "coinbase", "merkle") if k in record})
 
 
 # ---------------------------------------------------------------------------
@@ -717,13 +820,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--host", default="127.0.0.1", help="bind host (localhost only)")
     parser.add_argument("--port", type=int, default=17001, help="bind port (0 = ephemeral)")
-    parser.add_argument("--difficulty", type=float, default=1.0,
+    parser.add_argument("--difficulty", default="1.0",
                         help="share difficulty (values < 1.0 are stub-easier; see module docs)")
     parser.add_argument("--job-every", type=float, default=0.0, metavar="SECS",
                         help="issue a fresh deterministic job every SECS (0 = on authorize only)")
+    parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--diff1", choices=("bdiff", "pdiff"), default="bdiff")
+    parser.add_argument("--ledger", type=Path)
     args = parser.parse_args(argv)
 
-    stub = StratumStub(host=args.host, port=args.port, difficulty=args.difficulty).start()
+    stub = StratumStub(host=args.host, port=args.port,
+                       difficulty=args.difficulty if args.validate else float(args.difficulty),
+                       validate=args.validate, diff1=args.diff1, ledger=args.ledger).start()
     print(f"stratum stub listening on {stub.url} difficulty={args.difficulty}")
     try:
         if args.job_every > 0:

@@ -661,32 +661,32 @@ def expected_segment_keys(path_count: int, event_count: int, lineage_count: int)
     return tuple(keys)
 
 
-def load_meter(path: Path) -> tuple[list[tuple[int, int]], bytes]:
+def load_meter(path: Path, *, allow_zero: bool = False) -> tuple[list[tuple[int, int]], bytes]:
     data = stable_regular_bytes(path, "wall-power CSV", 32 * 1024 * 1024)
     if not data.endswith(b"\n") or b"\r" in data or b"\0" in data:
         fail("wall-power CSV is not canonical LF-terminated text")
     try:
-        lines = data.decode("ascii").splitlines()
+        lines = data[:-1].decode("ascii").split("\n")
     except UnicodeDecodeError:
         fail("wall-power CSV is not ASCII")
     reader = csv.reader(lines, strict=True)
-    try:
-        header = next(reader)
-    except StopIteration:
-        fail("wall-power CSV is empty")
-    if header != ["wall_unix_ms", "power_mw"]:
-        fail("wall-power CSV header is not canonical")
     rows: list[tuple[int, int]] = []
     previous = -1
-    for row_number, row in enumerate(reader, 2):
-        if len(row) != 2:
-            fail(f"wall-power CSV row {row_number} has an inexact field count")
-        wall = canonical_uint(row[0], f"wall-power row {row_number} time", positive=True)
-        power = canonical_uint(row[1], f"wall-power row {row_number} power", positive=True)
-        if wall <= previous:
-            fail("wall-power timestamps are not strictly increasing")
-        previous = wall
-        rows.append((wall, power))
+    try:
+        header = next(reader, None)
+        if header != ["wall_unix_ms", "power_mw"]:
+            fail("wall-power CSV header is not canonical")
+        for row_number, row in enumerate(reader, 2):
+            if len(row) != 2:
+                fail(f"wall-power CSV row {row_number} has an inexact field count")
+            wall = canonical_uint(row[0], f"wall-power row {row_number} time", positive=True)
+            power = canonical_uint(row[1], f"wall-power row {row_number} power", positive=not allow_zero)
+            if wall <= previous:
+                fail("wall-power timestamps are not strictly increasing")
+            previous = wall
+            rows.append((wall, power))
+    except csv.Error as error:
+        fail(f"wall-power CSV syntax is invalid: {error}")
     if not rows:
         fail("wall-power CSV has no observations")
     return rows, data

@@ -1,11 +1,14 @@
 //! Hardware watchdog driver.
 //!
-//! Wraps the /dev/watchdog interface for the Cadence WDT at 0xF8005000.
+//! Wraps the Linux /dev/watchdog interface without writing SoC registers.
 //! The watchdog reboots the system if not "kicked" within the configured
 //! timeout period. This ensures the miner recovers from daemon crashes.
 //!
 //! CONFIG_WATCHDOG_NOWAYOUT is NOT set on the S9 kernel, meaning the
-//! watchdog CAN be stopped (by closing the fd after writing "V").
+//! watchdog CAN be stopped (by closing the fd after writing "V"). This is
+//! driver-specific: the held CV1835 driver instead leaves a kernel feeding
+//! timer after magic close with nowayout=false. A completed write is not
+//! portable evidence that the hardware watchdog was disabled.
 
 use std::fs;
 
@@ -14,7 +17,7 @@ use crate::{HalError, Result};
 /// Default watchdog device path.
 pub const WATCHDOG_DEV: &str = "/dev/watchdog";
 
-/// The magic close character. Writing "V" before closing disables the watchdog.
+/// Linux magic-close marker; release behavior depends on driver and nowayout.
 pub const WATCHDOG_MAGIC_CLOSE: u8 = b'V';
 
 #[cfg(target_env = "musl")]
@@ -25,6 +28,34 @@ type WatchdogIoctlRequest = libc::c_ulong;
 
 fn watchdog_ioctl_request(req: libc::c_ulong) -> WatchdogIoctlRequest {
     req as WatchdogIoctlRequest
+}
+
+fn timeout_argument(seconds: u32) -> Result<libc::c_int> {
+    match libc::c_int::try_from(seconds) {
+        Ok(seconds) if seconds > 0 => Ok(seconds),
+        _ => Err(HalError::Watchdog(format!(
+            "watchdog timeout must be in 1..={}, got {seconds}",
+            libc::c_int::MAX
+        ))),
+    }
+}
+
+fn effective_timeout(seconds: libc::c_int) -> Result<u32> {
+    if seconds <= 0 {
+        return Err(HalError::Watchdog(format!(
+            "kernel returned invalid watchdog timeout {seconds}"
+        )));
+    }
+    Ok(seconds as u32)
+}
+
+fn require_complete_byte(written: usize, operation: &str) -> Result<()> {
+    if written != 1 {
+        return Err(HalError::Watchdog(format!(
+            "{operation} short write: expected 1 byte, wrote {written}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -87,9 +118,62 @@ mod tests {
     }
 
     #[test]
-    fn set_timeout_returns_kernel_effective_value_to_policy() {
-        assert!(SOURCE.contains("pub fn set_timeout(&self, seconds: u32) -> Result<u32>"));
-        assert!(SOURCE.contains("Ok(secs as u32)"));
+    fn timeout_uses_positive_signed_linux_ioctl_range() {
+        assert!(super::timeout_argument(0).is_err());
+        assert_eq!(super::timeout_argument(1).unwrap(), 1);
+        assert_eq!(super::timeout_argument(i32::MAX as u32).unwrap(), i32::MAX);
+        assert!(super::timeout_argument(i32::MAX as u32 + 1).is_err());
+        assert!(super::timeout_argument(u32::MAX).is_err());
+        assert!(super::effective_timeout(-1).is_err());
+        assert!(super::effective_timeout(0).is_err());
+        assert_eq!(super::effective_timeout(32).unwrap(), 32);
+    }
+
+    #[test]
+    fn keepalive_requires_one_complete_byte() {
+        assert!(super::require_complete_byte(0, "kick").is_err());
+        assert!(super::require_complete_byte(1, "kick").is_ok());
+        assert!(super::require_complete_byte(2, "kick").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_pipe_observes_feed_then_one_way_magic_close() {
+        use std::io::Read;
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut read = std::fs::File::from(read);
+        let mut watchdog = super::Watchdog {
+            file: std::fs::File::from(write),
+            magic_close_completed: false,
+        };
+        watchdog.kick().unwrap();
+        let mut byte = [0xff];
+        read.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        watchdog.try_close_magic().unwrap();
+        read.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [WATCHDOG_MAGIC_CLOSE]);
+        // A further ordinary byte would cancel the held CV driver's magic
+        // close flag. Prevent success-after-close from hiding that transition.
+        assert!(watchdog.kick().is_err());
+        assert!(watchdog.set_timeout(30).is_err());
+        drop(watchdog);
+        assert_eq!(read.read(&mut byte).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_timeout_is_rejected_before_ioctl_on_owned_pipe() {
+        let (_read, write) = nix::unistd::pipe().unwrap();
+        let mut watchdog = super::Watchdog {
+            file: std::fs::File::from(write),
+            magic_close_completed: false,
+        };
+        for timeout in [0, i32::MAX as u32 + 1, u32::MAX] {
+            let error = watchdog.set_timeout(timeout).unwrap_err().to_string();
+            assert!(error.contains("timeout must be"), "{error}");
+        }
+        watchdog.try_close_magic().unwrap();
     }
 }
 
@@ -103,7 +187,8 @@ pub struct Watchdog {
 impl Watchdog {
     /// Open the watchdog device.
     ///
-    /// The watchdog starts counting immediately upon open.
+    /// Opening can immediately arm the watchdog or take over an already
+    /// running timer. Never call this method merely to inspect its status.
     pub fn open() -> Result<Self> {
         let file = fs::OpenOptions::new()
             .write(true)
@@ -113,7 +198,7 @@ impl Watchdog {
                 source: e,
             })?;
 
-        tracing::info!("Watchdog opened — countdown started");
+        tracing::info!("Watchdog opened — hardware timer may be active");
 
         Ok(Self {
             file,
@@ -126,9 +211,10 @@ impl Watchdog {
     /// Must be called at regular intervals (typically every 5 seconds)
     /// to prevent a system reboot.
     pub fn kick(&self) -> Result<()> {
-        nix::unistd::write(&self.file, &[0])
+        self.require_open_lifecycle()?;
+        let written = nix::unistd::write(&self.file, &[0])
             .map_err(|e| HalError::Watchdog(format!("kick failed: {}", e)))?;
-        Ok(())
+        require_complete_byte(written, "kick")
     }
 
     /// Set the watchdog timeout in seconds.
@@ -141,7 +227,10 @@ impl Watchdog {
         use std::os::fd::AsRawFd;
         // WDIOC_SETTIMEOUT = _IOWR('W', 6, int) = 0xC0045706
         const WDIOC_SETTIMEOUT: libc::c_ulong = 0xC004_5706u32 as libc::c_ulong;
-        let mut secs = seconds as libc::c_int;
+        self.require_open_lifecycle()?;
+        let mut secs = timeout_argument(seconds)?;
+        // SAFETY: the owned descriptor remains live and secs is a writable
+        // Linux int for the full synchronous ioctl call. No pointer escapes.
         let ret = unsafe {
             libc::ioctl(
                 self.file.as_raw_fd(),
@@ -156,13 +245,23 @@ impl Watchdog {
                 std::io::Error::last_os_error(),
             )));
         }
+        let effective = effective_timeout(secs)?;
         tracing::info!(
             requested = seconds,
             actual = secs,
             "Watchdog timeout set to {}s",
             secs
         );
-        Ok(secs as u32)
+        Ok(effective)
+    }
+
+    fn require_open_lifecycle(&self) -> Result<()> {
+        if self.magic_close_completed {
+            return Err(HalError::Watchdog(
+                "watchdog magic-close write already completed; no further feeds or timeout changes are allowed".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Attempt the watchdog magic-close write without surrendering ownership.
@@ -190,9 +289,11 @@ impl Drop for Watchdog {
         if self.magic_close_completed {
             return;
         }
-        // WARNING: Dropping without writing "V" leaves the watchdog running.
-        // The system will reboot if nothing else opens /dev/watchdog.
-        // This is intentional -- if dcentrald crashes, we WANT the reboot.
-        tracing::warn!("Watchdog dropped WITHOUT magic close — system will reboot if not reopened");
+        // WARNING: Dropping without writing "V" requests the driver's
+        // unexpected-close behavior. Exact reset behavior is driver-specific;
+        // the safety owner must not infer a stable state from descriptor drop.
+        tracing::warn!(
+            "Watchdog dropped WITHOUT magic close — driver reset disposition remains unresolved"
+        );
     }
 }

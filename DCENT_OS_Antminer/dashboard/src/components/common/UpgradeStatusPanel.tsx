@@ -191,7 +191,7 @@ export function UpgradeStatusPanel({ compact = false }: { compact?: boolean }) {
               Connection lost. {tracking ? 'Reconnecting automatically; the last known result is shown above.' : 'The last confirmed result is shown above. Refresh to reconnect.'}
             </div>
           )}
-          {job?.exit_code != null && jobCopy.failed && <div>Installer exit code: {job.exit_code}</div>}
+          {job?.exit_code != null && job.exit_code !== 0 && jobCopy.failed && <div>Installer exit code: {job.exit_code}</div>}
           <details style={{ marginTop: 8, color: 'var(--text-dim)', fontSize: '0.72rem' }}>
             <summary>Update reference</summary>
             <div style={{ wordBreak: 'break-all' }}>{tracked.job_id}</div>

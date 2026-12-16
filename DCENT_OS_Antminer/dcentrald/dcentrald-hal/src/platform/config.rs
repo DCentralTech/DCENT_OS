@@ -133,7 +133,7 @@ pub enum ChainTransport {
     ///   - FPGA IIC_COMMAND register for PIC I2C (no /dev/i2c-*)
     ///
     /// The stock_chain_id is the Bitmain chain numbering (5, 6, 7) which maps
-    /// to physical connectors (J6, J7, J8) -- different from BraiinsOS's 6, 7, 8.
+    /// to physical connectors (J6, J7, J8) ; the BraiinsOS mapping uses 6, 7, 8.
     StockFpga {
         /// Stock Bitmain chain ID (5, 6, or 7).
         /// Maps to HASH_ON_PLUG bit position for board detection.
@@ -211,7 +211,7 @@ pub struct PlatformConfig {
     /// S9/S17/S19: true. S21/S21 Pro: false (NoPic).
     pub has_pic: bool,
 
-    /// PIC firmware expected type (stock bmminer vs BraiinsOS).
+    /// PIC firmware expected type (stock bmminer or BraiinsOS).
     /// Relevant only when has_pic = true.
     pub pic_type: PicType,
 
@@ -942,6 +942,13 @@ impl PlatformConfig {
     pub fn s21xp_amlogic() -> Self {
         let mut config = Self::s21_amlogic();
         config.name = "Antminer S21 XP (Amlogic)".to_string();
+        config
+    }
+
+    /// Antminer T21 on Amlogic A113D (BM1368 3x108, BHB68701/03, APW11A@0x10, GPIO437 0=ON/1=OFF).
+    pub fn t21_amlogic() -> Self {
+        let mut config = Self::s21_amlogic();
+        config.name = "Antminer T21 (Amlogic)".to_string();
         config
     }
 

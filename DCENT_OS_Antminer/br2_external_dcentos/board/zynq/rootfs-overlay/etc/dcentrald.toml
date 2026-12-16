@@ -2,7 +2,7 @@
 # D-Central Technologies — v0.5.0 Default
 #
 # This is the DEFAULT config baked into the firmware.
-# It is tuned as the clean-image AM1/S9 onboarding baseline: mining disabled,
+# It is tuned as the clean-image AM1/S9 onboarding baseline: mining awaits an owner pool,
 # quiet thermal defaults, and native-first runtime behavior.
 # To customize, copy to /data/dcentrald.toml (persistent storage)
 # and modify there. /data/ survives firmware updates.
@@ -14,12 +14,13 @@ hostname = "dcentos"
 log_level = "info"
 
 [pool]
+protocol = "sv1"
 url = ""
 worker = ""
 password = "d=1"
 
 [mining]
-enabled = false
+enabled = true
 frequency_mhz = 500
 voltage_mv = 9100
 suggest_difficulty = 8192
@@ -90,7 +91,7 @@ celebration_on_lucky_share = true
 chain_status_blink_codes = true
 
 [autotuner]
-# Autotune is ON by default (operator decision 2026-09-01). Safety contract:
+# Autotune ships off by default (D19). Safety contract:
 # the tuner REFUSES to tune blind — every frequency/voltage step validates
 # against the variant's BoardDesc cut-ladder + published envelope BEFORE
 # execution, and variants with unknown/missing envelope datums surface
@@ -98,5 +99,5 @@ chain_status_blink_codes = true
 # profile until health + fans + temp-in-envelope (+ ExperimentalOptIn
 # operator ack) pass. Voltage autotune on am2 stays behind the
 # DCENT_AM2_VOLTAGE_AUTOTUNE live-safety fence.
-enabled = true
+enabled = false
 preset = "balanced_home"

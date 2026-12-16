@@ -58,6 +58,73 @@ pub fn overlap(left: &[i32], right: &[i32]) -> Vec<i32> {
         .collect()
 }
 
+// ── Lilygo T-Display S3 ST7789V i80 LCD (Nerd-family boards) ────────────────
+// Verified against upstream `ESP-Miner-NerdQAxePlus/main/displays/displayDriver.{h,cpp}`
+// and the Lilygo T-Display S3 schematic. Unlike Hammer (where GPIO15 is a shared
+// board-power net), on T-Display S3 GPIO15 is the dedicated LCD power rail
+// (`TDISPLAYS3_PIN_PWR`, active HIGH) and GPIO38 is the LCD backlight (`BK_LIGHT`).
+
+/// ST7789V 8-bit Intel 8080 parallel LCD pin map for Lilygo T-Display S3 Nerd boards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NerdSt7789PinMap {
+    pub dc: i32,
+    pub wr: i32,
+    pub cs: i32,
+    pub rd: i32,
+    pub rst: i32,
+    pub pwr: i32,
+    pub backlight: i32,
+    pub data: [i32; 8],
+}
+
+pub const NERD_ST7789_DC_GPIO: i32 = 7;
+pub const NERD_ST7789_WR_GPIO: i32 = 8;
+pub const NERD_ST7789_CS_GPIO: i32 = 6;
+pub const NERD_ST7789_RD_GPIO: i32 = 9;
+pub const NERD_ST7789_RST_GPIO: i32 = 5;
+pub const NERD_ST7789_PWR_GPIO: i32 = 15;
+pub const NERD_ST7789_BL_GPIO: i32 = 38;
+pub const NERD_ST7789_DATA_GPIOS: [i32; 8] = [39, 40, 41, 42, 45, 46, 47, 48];
+
+/// Landscape panel geometry after `swap_xy(true)` (320×170 with (0, 35) GRAM gap).
+pub const NERD_ST7789_WIDTH: usize = 320;
+pub const NERD_ST7789_HEIGHT: usize = 170;
+pub const NERD_ST7789_GAP_X: i32 = 0;
+pub const NERD_ST7789_GAP_Y: i32 = 35;
+pub const NERD_ST7789_PCLK_HZ: u32 = 6_528_000;
+
+pub const fn nerd_st7789_pin_map() -> NerdSt7789PinMap {
+    NerdSt7789PinMap {
+        dc: NERD_ST7789_DC_GPIO,
+        wr: NERD_ST7789_WR_GPIO,
+        cs: NERD_ST7789_CS_GPIO,
+        rd: NERD_ST7789_RD_GPIO,
+        rst: NERD_ST7789_RST_GPIO,
+        pwr: NERD_ST7789_PWR_GPIO,
+        backlight: NERD_ST7789_BL_GPIO,
+        data: NERD_ST7789_DATA_GPIOS,
+    }
+}
+
+/// All 15 GPIOs driven by the Lilygo T-Display S3 ST7789V i80 LCD driver.
+pub const NERD_ST7789_ALL_GPIOS: [i32; 15] = [
+    NERD_ST7789_DC_GPIO,
+    NERD_ST7789_WR_GPIO,
+    NERD_ST7789_CS_GPIO,
+    NERD_ST7789_RD_GPIO,
+    NERD_ST7789_RST_GPIO,
+    NERD_ST7789_PWR_GPIO,
+    NERD_ST7789_BL_GPIO,
+    NERD_ST7789_DATA_GPIOS[0],
+    NERD_ST7789_DATA_GPIOS[1],
+    NERD_ST7789_DATA_GPIOS[2],
+    NERD_ST7789_DATA_GPIOS[3],
+    NERD_ST7789_DATA_GPIOS[4],
+    NERD_ST7789_DATA_GPIOS[5],
+    NERD_ST7789_DATA_GPIOS[6],
+    NERD_ST7789_DATA_GPIOS[7],
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +208,31 @@ mod tests {
             W5500_CS_GPIO,
         ];
         assert_eq!(overlap(&ST7789_ALL_GPIOS, &w5500), [39, 40, 41, 42]);
+    }
+
+    #[test]
+    fn nerd_tdisplay_s3_st7789_pin_map_is_unique_and_avoids_nerd_peripherals() {
+        let pins = nerd_st7789_pin_map();
+        assert_eq!(
+            (pins.dc, pins.wr, pins.cs, pins.rd, pins.rst, pins.pwr, pins.backlight),
+            (7, 8, 6, 9, 5, 15, 38)
+        );
+        assert_eq!(pins.data, [39, 40, 41, 42, 45, 46, 47, 48]);
+        assert_eq!(
+            NERD_ST7789_ALL_GPIOS
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            NERD_ST7789_ALL_GPIOS.len(),
+            "T-Display S3 ST7789V pin map must not duplicate any GPIO"
+        );
+        // Must not overlap Nerd I2C (18,17), ASIC UART (43,44), ASIC reset (1),
+        // buck EN (10), LDO EN (13), status LED (4), or TMP451 mux (2,3,12).
+        let nerd_bus_and_ctrl = [18, 17, 43, 44, 1, 10, 13, 4, 2, 3, 12];
+        assert!(
+            overlap(&NERD_ST7789_ALL_GPIOS, &nerd_bus_and_ctrl).is_empty(),
+            "Nerd T-Display S3 LCD pins must never collide with Nerd board buses/control lines"
+        );
     }
 }

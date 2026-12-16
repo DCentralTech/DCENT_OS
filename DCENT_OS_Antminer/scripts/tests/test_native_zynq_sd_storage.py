@@ -30,7 +30,7 @@ def fixture(target):
     struct.pack_into("<I", superblock, 4, 16384)
     struct.pack_into("<I", superblock, 24, 2)
     struct.pack_into("<H", superblock, 56, 0xEF53)
-    struct.pack_into("<III", superblock, 92, 0x3C, 0x242, 0x7B)
+    struct.pack_into("<III", superblock, 92, 0x3C, 0x246, 0x7B)
     superblock[104:120] = uuid.UUID(profile["data_uuid"]).bytes
     superblock[120:136] = b"DCENT_SD_DATA\0\0\0"
     return profile, {
@@ -42,7 +42,6 @@ def fixture(target):
         + " rootfstype=squashfs ro rootwait",
         "mounts": "20 0 " + root_dev + " / / ro,relatime - squashfs /dev/root ro\n",
         "sd_type": "SD\n",
-        "removable": "1\n",
         "root_dev": root_dev + "\n",
         "data_dev": data_dev + "\n",
         "data_node_dev": data_dev,
@@ -60,6 +59,25 @@ def test_exact_boot_and_target_data_identity(target):
 
 
 @pytest.mark.parametrize("target", TARGETS)
+def test_kernel_mount_mmp_bit_is_admitted(target):
+    """Wave 18 first-boot fix pin: the donor kernel's own rw ext4 mount sets
+    EXT4_FEATURE_INCOMPAT_MMP (0x004) on disk, so the post-mount --verify
+    re-read sees incompat 0x246 where the pristine image carries 0x242.
+    The kernel-own bit must be admitted; the fixture baseline carries the
+    post-mount value 0x246."""
+    profile, args = fixture(target)
+    superblock = bytearray(args["superblock"])
+    assert struct.unpack_from("<I", superblock, 96)[0] & 0x004
+    assert storage.validate_boot(profile, **args) == args["data_dev"].strip()
+    # any bit outside the extended allowlist (e.g. 64BIT 0x80) still refuses
+    superblock2 = bytearray(superblock)
+    struct.pack_into("<I", superblock2, 96, 0x2C7)
+    args2 = dict(args, superblock=bytes(superblock2))
+    with pytest.raises(ValueError):
+        storage.validate_boot(profile, **args2)
+
+
+@pytest.mark.parametrize("target", TARGETS)
 def test_every_other_target_is_refused(target):
     profile, args = fixture(target)
     for other in TARGETS:
@@ -74,12 +92,11 @@ def test_every_other_target_is_refused(target):
         assert other_profile["data_uuid"] != profile["data_uuid"]
 
 
-@pytest.mark.parametrize("target", ["am1-s9i", "am2-s19pro"])
+@pytest.mark.parametrize("target", ["am1-s9", "am1-s9i", "am2-s19pro"])
 @pytest.mark.parametrize(
     "fault",
     [
         "sd_type",
-        "removable",
         "root_argument",
         "duplicate_root",
         "duplicate_fstype",
@@ -114,8 +131,6 @@ def test_pre_mount_refusal_matrix(target, fault):
     profile, args = fixture(target)
     if fault == "sd_type":
         args["sd_type"] = "MMC\n"
-    elif fault == "removable":
-        args["removable"] = "0\n"
     elif fault == "root_argument":
         args["cmdline"] = args["cmdline"].replace(
             profile["root_source"], "/dev/mtdblock7"
@@ -209,6 +224,37 @@ def test_immutable_profile_is_exact(fault):
         storage.profile_from_bytes(raw)
 
 
+@pytest.mark.parametrize("extent", ["p1/start", "p1/size", "p2/start", "p2/size"])
+def test_compact_geometry_checked_before_reading_data(monkeypatch, extent):
+    profile = storage.expected_profile("am2-s17p", compact_128mb=True)
+    readings = {
+        "/device/type": "SD",
+        "p3/dev": "179:3",
+        "p1/start": "2048",
+        "p1/size": "67584",
+        "p2/start": "69632",
+        "p2/size": "49152",
+    }
+    readings[extent] = "1"
+    block_node = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=179 * 256 + 3)
+
+    def identity(path, _limit):
+        return json.dumps(profile).encode() if path == storage.PROFILE else profile[path.name].encode()
+
+    def kernel_read(path, *, encoding):
+        return readings[str(path).removeprefix("/sys/class/block/mmcblk0")]
+
+    with monkeypatch.context() as model:
+        model.setattr(storage, "read_regular", identity)
+        model.setattr(Path, "read_text", kernel_read)
+        model.setattr(Path, "lstat", lambda _path: block_node)
+        model.setattr(storage.os, "major", lambda _device: 179, raising=False)
+        model.setattr(storage.os, "minor", lambda _device: 3, raising=False)
+        model.setattr(storage.os, "open", lambda *_args: pytest.fail("Unexpected read of DATA"))
+        with pytest.raises(ValueError, match="exact compact BM1397 boot and root partition extents"):
+            storage.prepare()
+
+
 @pytest.mark.parametrize("target", TARGETS)
 def test_complete_mounted_readback(target):
     profile, args = fixture(target)
@@ -237,13 +283,12 @@ def test_complete_mounted_readback(target):
             )
 
 
-@pytest.mark.parametrize("target", ["am1-s9j", "am2-t17plus"])
+@pytest.mark.parametrize("target", ["am1-s9", "am1-s9j", "am2-t17plus"])
 @pytest.mark.parametrize(
     "fault",
     [
         "none",
         "foreign_sd",
-        "fixed_media",
         "foreign_node",
         "regular_node",
         "wrong_superblock",
@@ -282,9 +327,6 @@ def test_actual_prepare_order_and_mount_readback(tmp_path, monkeypatch, target, 
         "/sys/class/block/mmcblk0/device/type": "MMC"
         if fault == "foreign_sd"
         else args["sd_type"],
-        "/sys/class/block/mmcblk0/removable": "0"
-        if fault == "fixed_media"
-        else args["removable"],
         "/sys/class/block/" + Path(profile["data_device"]).name + "/dev": args[
             "data_dev"
         ],
@@ -395,7 +437,7 @@ def test_actual_prepare_order_and_mount_readback(tmp_path, monkeypatch, target, 
         2
         if fault == "none"
         else 0
-        if fault in {"foreign_sd", "fixed_media", "foreign_node", "regular_node"}
+        if fault in {"foreign_sd", "foreign_node", "regular_node"}
         else 1
     )
     assert len(mounted) == (

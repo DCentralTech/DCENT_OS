@@ -4,9 +4,9 @@ Date: 2026-08-15
 Subject: [PATCH] dcent: add k230-nano3 board (Canaan Avalon Nano 3)
 
 Adds a device tree for the Canaan Avalon Nano 3 K230 home miner:
-SPI-NAND on spi0 with the stock fixed-partition map taken from the
-held recovery master image (heater_nano3_master_image.img boundary
-scan + env re-scan, 2026-08-15):
+- SPI-NAND on spi0 with the stock fixed-partition map taken from the
+  held recovery master image (heater_nano3_master_image.img boundary
+  scan + env re-scan, 2026-08-15):
 
     spl        0x0000000 512 KiB  (A/B pair, second slot 0x80000)
     uboot      0x0100000   1 MiB  (A/B pair, second slot 0x200000)
@@ -16,14 +16,19 @@ scan + env re-scan, 2026-08-15):
     app        0x4400000 16 MiB   (UBI; A/B pair, second slot 0x5400000)
     data       0x6400000 28 MiB
 
+- Console on uart0 (serial0 -> ttyS0) and Nano 3 chain UART on uart1
+  (serial1 -> ttyS1), plus fan PWM (&pwm), IIO SAR-ADC (&adc),
+  fan tachometer timer (&timer5), hardware watchdog (&wdt0), and USB0
+  peripheral gadget (&usb0).
+
 No rtt partition on this model. The memory tuple and uart0 console are
 copied from the factory Nano 3 DTB extracted from linux@0x400000.
 
 Signed-off-by: DCENT <dev@d-central.tech>
 ---
- arch/riscv/boot/dts/canaan/Makefile        |  1 +
- arch/riscv/boot/dts/canaan/k230-nano3.dts  | 115 +++++++++++++++++++++++++++
- 2 files changed, 116 insertions(+)
+ arch/riscv/boot/dts/canaan/Makefile       |   1 +
+ arch/riscv/boot/dts/canaan/k230-nano3.dts | 140 +++++++++++++++++++++++++++
+ 2 files changed, 141 insertions(+)
  create mode 100644 arch/riscv/boot/dts/canaan/k230-nano3.dts
 
 --- a/arch/riscv/boot/dts/canaan/Makefile
@@ -39,13 +44,13 @@ Signed-off-by: DCENT <dev@d-central.tech>
 
 --- /dev/null
 +++ b/arch/riscv/boot/dts/canaan/k230-nano3.dts
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,140 @@
 +// SPDX-License-Identifier: GPL-2.0 OR MIT
 +/*
 + * DCENT board file for the Canaan Avalon Nano 3 (K230).
 + *
 + * Hardware: K230 dual-core (RV64 1.6GHz + RT-Smart small core),
-+ * 128 MiB SPI-NAND (recovery master image bound).
++ * 128 MiB SPI-NAND (recovery master image bound), 10-chip chain on UART1.
 + *
 + * Partition map: recovery master boundary scan + env re-scan
 + * (2026-08-15) - see DCENT_OS_AvalonMiner in the DCENT monorepo.
@@ -59,6 +64,11 @@ Signed-off-by: DCENT <dev@d-central.tech>
 +	model = "Canaan Avalon Nano 3 (DCENT)";
 +	compatible = "canaan,k230-nano3", "canaan,kendryte-k230";
 +
++	aliases {
++		serial0 = &uart0;
++		serial1 = &uart1;
++	};
++
 +	memory@0 {
 +		device_type = "memory";
 +		reg = <0x00 0x00200000 0x00 0x07dfe000>;
@@ -70,6 +80,26 @@ Signed-off-by: DCENT <dev@d-central.tech>
 +};
 +
 +&uart0 {
++	status = "okay";
++};
++
++&uart1 {
++	status = "okay";
++};
++
++&pwm {
++	status = "okay";
++};
++
++&adc {
++	status = "okay";
++};
++
++&timer5 {
++	status = "okay";
++};
++
++&wdt0 {
 +	status = "okay";
 +};
 +

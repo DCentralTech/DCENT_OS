@@ -8,7 +8,7 @@
 #   1. Reads /etc/dcentos/platform + /etc/dcentos/board_target to detect am2
 #      (zynq-bm3-am2 / am2-s19j) vs am1-s9.
 #   2. Injects --s19j-hybrid into dcentrald launch on am2 (belt-and-suspenders
-#      with Agent α's /etc/bos_platform auto-detection in main.rs).
+#      with the daemon's /etc/bos_platform auto-detection in main.rs).
 #   3. **MILESTONE-PATH ENV VARS (Phase 4A, 2026-05-15 lab-unit FIRST ACCEPTED
 #      SHARES)** — exports the three DCENT_AM2_* env vars that unlocked the
 #      first AM2 accepted-share proof on Public Pool (20/20 accepted in 5
@@ -27,7 +27,7 @@
 # mining is NOT regressed.
 #
 # SAFETY: command fans to PWM 30 while hashboard power is unknown/present; if
-# PWR_CONTROL is already proven low, leave the parked unit at idle PWM 10.
+# PWR_CONTROL is proven OFF, leave the parked unit at idle PWM 10.
 # NEVER PWM 127. Home mining.
 #
 # D-Central Technologies - DCENTos
@@ -49,12 +49,21 @@ SCRIPT="$0"
 SESSION_LATCH_HELPER="/usr/libexec/dcentos/dcentrald-session-latch.sh"
 PROCESS_IDENTITY_HELPER="/usr/libexec/dcentos/dcentrald-process-identity.sh"
 FAN_CUSTODY_HELPER="/usr/libexec/dcentos/dcentrald-fan-custody.sh"
+AM2_POWER_CUT_HELPER="/usr/libexec/dcentos/dcentrald-am2-power-cut.sh"
 CRASH_LATCH_FILE="/data/dcent/dcentrald-hardware-session.crash-latched"
 DCENT_PROCESS_IDENTITY_TEST_AUTHORITY=0
 readonly DCENT_PROCESS_IDENTITY_TEST_AUTHORITY
 PROCESS_IDENTITY_AVAILABLE=0
 if [ -r "$PROCESS_IDENTITY_HELPER" ] && . "$PROCESS_IDENTITY_HELPER"; then
     PROCESS_IDENTITY_AVAILABLE=1
+fi
+
+DCENT_FAN_STOP_BUDGET=0
+if [ "${1:-}" = stop ] && [ "$PROCESS_IDENTITY_AVAILABLE" -eq 1 ]; then
+    dcent_stop_budget_begin || exit 1
+elif [ "${1:-}" = safety ] && [ -n "${DCENTOS_SAFETY_DEADLINE_CS:-}" ]; then
+    dcent_stop_budget_begin "$DCENTOS_SAFETY_DEADLINE_CS" || exit 1
+    DCENT_FAN_STOP_BUDGET=1
 fi
 FAN_CUSTODY_AVAILABLE=0
 if [ "$PROCESS_IDENTITY_AVAILABLE" -eq 1 ] \
@@ -82,14 +91,15 @@ dcent_acquire_fan_transition_lock() {
 #
 # Config search order (highest priority first):
 #   1. /data/dcentrald.toml             — operator override (persists across upgrades)
-#   2. /etc/dcentrald/xil_override.toml — baked am2 milestone-path override
-#                                          (zynq-bm3-am2 only; see post-build.sh,
-#                                          source: dcentrald/configs/dcentrald_s19jpro_xil.toml)
-#   3. /etc/dcentrald.toml              — shared default (post-build.sh stamps
-#                                          dcentrald_s19jpro_am2.toml here today)
+#   2. /etc/dcentrald/xil_override.toml — opt-in Loki lab override (selected ONLY when
+#                                          /etc/dcentos/psu_config == "override" and
+#                                          the file is installed by a Loki lab bake)
+#   3. /etc/dcentrald.toml              — clean retail APW12 default
+PSU_CONFIG_MODE=""
+[ -r /etc/dcentos/psu_config ] && PSU_CONFIG_MODE=$(tr -d ' \t\r\n' < /etc/dcentos/psu_config 2>/dev/null || true)
 if [ -f /data/dcentrald.toml ]; then
     CONFIG="/data/dcentrald.toml"
-elif [ -f /etc/dcentrald/xil_override.toml ]; then
+elif [ "$PSU_CONFIG_MODE" = "override" ] && [ -f /etc/dcentrald/xil_override.toml ]; then
     CONFIG="/etc/dcentrald/xil_override.toml"
 else
     CONFIG="/etc/dcentrald.toml"
@@ -145,12 +155,72 @@ case "$PLATFORM" in
     zynq-bm3-am2) IS_AM2=1 ;;
 esac
 case "$BOARD_TARGET" in
-    am2-s17|am2-s17p|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-s19|am2-s19j|am2-s19jpro|am2-s19jpro-zynq|am2-s19pro|am2-t19) IS_AM2=1 ;;
+    am2-s17|am2-s17p|am2-s17pro|am2-s17plus|am2-t17|am2-t17plus|am2-s19|am2-s19a|am2-s19plus|am2-s19j|am2-s19jpro|am2-s19jpro-zynq|am2-s19pro|am2-t19) IS_AM2=1 ;;
 esac
+
+dcent_write_mining_installed_handoff() {
+    [ -r /proc/sys/kernel/random/boot_id ] || return 0
+    [ -r /etc/dcentos/board_target ] || return 0
+    _boot_id=$(tr -cd 'A-Za-z0-9._:-' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    _board=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/board_target 2>/dev/null || true)
+    [ -n "$_boot_id" ] && [ -n "$_board" ] || return 0
+    if [ -d /data ] && [ ! -L /data ]; then
+        mkdir -p /data/dcentos 2>/dev/null && chmod 0755 /data/dcentos 2>/dev/null || true
+    fi
+    if [ -f /run/dcentos/mining-installed.json ] && [ ! -L /run/dcentos/mining-installed.json ] \
+        && grep -Fq "\"boot_id\":\"${_boot_id}\"" /run/dcentos/mining-installed.json 2>/dev/null; then
+        return 0
+    fi
+    _sha=""
+    if [ -r /etc/dcentos/image_sha256 ]; then
+        _sha=$(tr -cd '0-9a-f' < /etc/dcentos/image_sha256 2>/dev/null || true)
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r /etc/dcentos/runtime-image.json ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum /etc/dcentos/runtime-image.json 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    if [ "${#_sha}" -ne 64 ] && [ -r "$DAEMON" ] && command -v sha256sum >/dev/null 2>&1; then
+        _sum=$(sha256sum "$DAEMON" 2>/dev/null || true)
+        _sha=$(printf '%s' "${_sum%% *}" | tr -cd '0-9a-f')
+    fi
+    [ "${#_sha}" -eq 64 ] || return 0
+    _device=""
+    if [ -r /etc/dcentos/device_id ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/device_id 2>/dev/null || true)
+    elif [ -r /sys/class/net/eth0/address ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /sys/class/net/eth0/address 2>/dev/null || true)
+    fi
+    if [ -z "$_device" ] && [ -r /etc/hostname ]; then
+        _device=$(tr -cd 'A-Za-z0-9._:-' < /etc/hostname 2>/dev/null || true)
+    fi
+    [ -n "$_device" ] || _device="$_board"
+    _rev=""
+    if [ -r /etc/dcentos/revision ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos/revision 2>/dev/null || true)
+    elif [ -r /etc/dcentos-version ]; then
+        _rev=$(tr -cd 'A-Za-z0-9._+-' < /etc/dcentos-version 2>/dev/null || true)
+    fi
+    [ -n "$_rev" ] || _rev="0.11.0"
+    _route=""
+    if [ -r /etc/dcentos/install_route ]; then
+        _route=$(tr -cd 'A-Za-z0-9._:-' < /etc/dcentos/install_route 2>/dev/null || true)
+    elif [ -f /etc/dcentos/native-sd-profile.json ]; then
+        _route="sd_trial_boot_only"
+    else
+        _route="self_update_only"
+    fi
+    mkdir -p /run/dcentos 2>/dev/null || return 0
+    chmod 0755 /run/dcentos 2>/dev/null || true
+    _tmp="/run/dcentos/.mining-installed.json.tmp.$$"
+    printf '{"boot_id":"%s","device":"%s","board_target":"%s","revision":"%s","image_sha256":"%s","install_route":"%s"}\n' \
+        "$_boot_id" "$_device" "$_board" "$_rev" "$_sha" "$_route" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" /run/dcentos/mining-installed.json 2>/dev/null || rm -f "$_tmp"
+}
 
 if [ "$IS_AM2" = "1" ]; then
     # am2 S19j Pro Zynq — hybrid profile (s19-am2 FPGA + BM1362 chain).
-    # Belt-and-suspenders alongside Agent α's main.rs auto-detection: if
+    # Belt-and-suspenders alongside the daemon's main.rs auto-detection: if
     # Rust-side detection breaks, the CLI flag still forces the right
     # profile. dcentrald treats the flag as idempotent.
     EXTRA_ARGS="$EXTRA_ARGS --s19j-hybrid"
@@ -220,31 +290,6 @@ fi
 if [ -r /data/dcentrald-env ]; then
     . /data/dcentrald-env
 fi
-
-# DO NOT normalize DCENT_AM2_PWR_CONTROL_ACTIVE_{LOW,HIGH} here.
-#
-# A previous revision force-set ACTIVE_HIGH for am2-s19j|am2-s19jpro|
-# am2-s19jpro-zynq (after unsetting ACTIVE_LOW), claiming gpio907 is active
-# HIGH. That is INVERTED, and it is a safe-off correctness bug, not a
-# preference:
-#
-#   * strace-verified sequence — gpio907 reads `1` during the reset hold and
-#     `0` coincident with "PSU: Enable", i.e. 0 = rail ON
-#     (internal engineering notes line 52).
-#   * `W1_2_JIG_VS_DCENT_OP_DIFF.md` states "gpio907 rail polarity active-LOW".
-#   * `/etc/default/dcentrald-am2-xil-env` documents the same, citing
-#     `psu_gpio_gate.rs:111-120`: "0" = rail ON, "1" = rail OFF.
-#
-# `am2_power_cut_proven()` below INVERTS its gpio907 comparison based on this
-# flag, so asserting ACTIVE_HIGH on an active-LOW board makes the script report
-# "power cut proven" at exactly the value that means the rail is ENERGIZED —
-# a false safe-off proof on the operator's home lab unit.
-#
-# Polarity is per-unit evidence, not a board-target constant: the env file
-# deliberately scopes ACTIVE_LOW to the proven xil branch and leaves every
-# other AM2 Xilinx unit UNSET so `am2_pwr_control_polarity_known()` returns
-# false and the caller conservatively skips with a WARN. Force-setting a
-# polarity for all three board targets destroys that fail-closed default.
 
 bosminer_pic_bootstrap_enabled() {
     BOSMINER_PIC_BOOTSTRAP=0
@@ -329,22 +374,6 @@ ensure_i2c0_kernel_bound() {
 #   am1-s9: devmem to the fan IP works correctly — keep it (no regression).
 # If the daemon binary is absent on am2 we log a WARN and do NOT pretend the
 # fans were capped (the PIC watchdog still cuts voltage within 10-60 s).
-am2_pwr_control_polarity_known() {
-    [ "${DCENT_AM2_PWR_CONTROL_ACTIVE_LOW:-0}" = "1" ] || [ "${DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH:-0}" = "1" ]
-}
-
-am2_power_cut_proven() {
-    [ -r /sys/class/gpio/gpio907/value ] || return 1
-    _v=$(cat /sys/class/gpio/gpio907/value 2>/dev/null)
-    if [ "${DCENT_AM2_PWR_CONTROL_ACTIVE_LOW:-0}" = "1" ]; then
-        [ "$_v" = "1" ]
-    elif [ "${DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH:-0}" = "1" ]; then
-        [ "$_v" = "0" ]
-    else
-        return 1
-    fi
-}
-
 # AUDIT FIX (2026-05-29, am2 never leave unit without fan manager rule):
 # On AM2 (XIL Zynq) the fan PWM is held only while a process owns the uio16 mmap
 # AND keeps re-commanding it. The old `$DAEMON --set-fan N` here wrote the PWM
@@ -392,13 +421,15 @@ fan_safety_override() {
     if [ "$IS_AM2" = "1" ]; then
         if [ -x "$DAEMON" ]; then
             FAN_PWM=30
-            if am2_power_cut_proven; then
+            if [ -n "${1:-}" ] &&
+                [ "$(dcent_am2_raw_output /sys/class/gpio/gpio907)" = "$1" ]; then
                 FAN_PWM=10
             fi
             # Persistent custodian, NOT the exit-immediately --set-fan one-shot
             # (which left the AM2 board to revert fans to full speed). See
             # am2_start_fan_custodian + am2 never leave unit without fan manager rule.
-            am2_start_fan_custodian "$FAN_PWM"
+            am2_start_fan_custodian "$FAN_PWM" || return 1
+            [ "$FAN_PWM" -eq 10 ]
             return $?
         else
             echo "$(date): WARN: am2 dcentrald binary absent at $DAEMON — could NOT cap fans (devmem is a no-op on am2; PIC watchdog will cut voltage)" >> $LOGFILE
@@ -450,11 +481,14 @@ case "$1" in
             fan_safety_override
             exit 1
         fi
+        . /usr/libexec/dcentos/dcentrald-start-interruption.sh || exit 1
+        dcent_start_phase preparing
         SESSION_TOKEN=$(/bin/sh "$SESSION_LATCH_HELPER" prepare 2>> "$LOGFILE") || {
             echo "  [FAIL] Hardware-session admission is blocked; see $LOGFILE"
             fan_safety_override
             exit 1
         }
+        dcent_start_phase prepared
 
         # W1.5 (2026-05-07): re-assert tight perms on /data/dcent/ + auth.json
         # before launching the daemon. dcentrald will also auto-correct via
@@ -466,6 +500,7 @@ case "$1" in
         if [ -f /data/dcent/auth.json ]; then
             chmod 0600 /data/dcent/auth.json 2>/dev/null
         fi
+        dcent_write_mining_installed_handoff
 
         # Do not force xiic-i2c from init. The Rust AM2 path binds kernel I2C
         # only when its configured transport requires it.
@@ -490,7 +525,16 @@ case "$1" in
         fi
 
         echo "Starting dcentrald mining daemon..."
-        migrate_legacy_api_port
+        if [ "${DCENT_DEPLOY_CONFIG_BINDING_ACTIVE:-0}" = 0 ]; then
+            if [ "$CONFIG" = /data/dcentrald.toml ]; then
+                # Preserve the original before the port writer changes it.
+                if [ "$DAEMON" = /usr/local/bin/dcentrald ] && "$DAEMON" --prepare-drop1-primary; then
+                    migrate_legacy_api_port
+                fi
+            else
+                migrate_legacy_api_port
+            fi
+        fi
         echo "  Config:   $CONFIG"
         echo "  Platform: ${PLATFORM:-unknown}"
         echo "  API: REST/WebSocket :$API_PORT"
@@ -522,15 +566,20 @@ case "$1" in
 
         set -- $EXTRA_ARGS
         set -- "$DAEMON" --config "$CONFIG" "$@"
+        dcent_start_phase launching
         if ! start-stop-daemon -S -b -m -p "$PIDFILE" \
             -x /bin/sh -- "$SESSION_LATCH_HELPER" supervise "$SESSION_TOKEN" \
             "$SCRIPT" "$LOGFILE" "$CHILD_PIDFILE" "$EXPECTFILE" "$@"; then
+            # A signal during a detached launch makes its result ambiguous.
+            # Preserve the exact session and request termination through it.
+            [ "$DCENT_START_INTERRUPTED" -eq 0 ] || dcent_start_phase transferred
             /bin/sh "$SESSION_LATCH_HELPER" abandon "$SESSION_TOKEN" supervisor-launch-failed \
                 >> "$LOGFILE" 2>&1 || true
             fan_safety_override
             echo "  [FAIL] dcentrald supervisor did not start"
             exit 1
         fi
+        dcent_start_phase transferred
         echo "  [OK] dcentrald started (REST/WebSocket :$API_PORT, CGMiner :4028)"
         echo "  Log: $LOGFILE"
         ;;
@@ -549,7 +598,7 @@ case "$1" in
         fi
         dcent_stop_managed_session "$CHILD_PIDFILE" "$EXPECTFILE" "$DAEMON" \
             "$PIDFILE" "$CRASH_LATCH_FILE" "$SCRIPT" "$LOGFILE" \
-            30 5 30 || exit $?
+            35 5 5 "$DCENT_STOP_DEADLINE" || exit $?
         echo "  [OK] dcentrald stopped after exact owner-death and terminal-custody evidence"
         ;;
 
@@ -576,36 +625,37 @@ case "$1" in
         # GPIO/devmem here. This is cut-hash-before-noise order. Falls back to the
         # fan-only override if the binary is absent, polarity is unknown, or the cut
         # fails, so an emergency NEVER ends up doing nothing.
-        if [ "$IS_AM2" = "1" ] && ! am2_pwr_control_polarity_known; then
-            echo "$(date): SAFETY-FAIL: AM2 PWR_CONTROL polarity unknown; fan-only fallback is not a power-cut receipt" >> "$LOGFILE"
-            fan_safety_override || true
-            exit 1
-        fi
         if [ ! -x "$DAEMON" ]; then
             echo "$(date): SAFETY-FAIL: $DAEMON absent; PSU cut unavailable" >> "$LOGFILE"
             exit 1
         fi
-        if ! "$DAEMON" --safe-off >> "$LOGFILE" 2>&1; then
+        AM2_OFF_LEVEL=
+        if [ "$IS_AM2" = 1 ]; then
+            unset DCENT_AM2_PWR_CONTROL_ACTIVE_LOW DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH
+            if [ -r "$AM2_POWER_CUT_HELPER" ] && . "$AM2_POWER_CUT_HELPER"; then
+                dcent_am2_prepare_cut "$DAEMON" 2>> "$LOGFILE" || AM2_OFF_LEVEL=
+            fi
+        fi
+        cut_rc=0
+        "$DAEMON" --safe-off >> "$LOGFILE" 2>&1 || cut_rc=$?
+        if [ "$IS_AM2" = 1 ]; then
+            unset DCENT_AM2_PWR_CONTROL_ACTIVE_LOW DCENT_AM2_PWR_CONTROL_ACTIVE_HIGH
+        fi
+        if [ "$cut_rc" -ne 0 ]; then
             echo "$(date): SAFETY-FAIL: $DAEMON --safe-off failed; fan-only fallback is not a power-cut receipt" >> "$LOGFILE"
             fan_safety_override || true
             exit 1
         fi
-        if ! fan_safety_override; then
-            echo "$(date): SAFETY-FAIL: power cut returned evidence but persistent fan custody failed" >> "$LOGFILE"
+        if ! fan_safety_override "$AM2_OFF_LEVEL"; then
+            echo "$(date): SAFETY-FAIL: power cut readback or persistent fan custody unproven" >> "$LOGFILE"
             exit 1
         fi
         echo "$(date): SAFETY: power-cut command/readback and persistent fan custody returned evidence; physical rail state remains separately classified" >> "$LOGFILE"
         ;;
 
     safety-hold)
-        # Crash-give-up path: the prior `safety` (--safe-off) one-shot already cut
-        # hash power but EXITED, so on AM2 it dropped the uio16 fan mmap and the
-        # board reverts fans to FULL speed. Leave a PERSISTENT fan custodian
-        # resident (fan_safety_override -> am2_start_fan_custodian -> dcentrald
-        # --hold-fan, PWM 10 since power is cut) so a 5-crash give-up does not
-        # leave a home unit blasting. Reaped on the next start/stop/safety.
-        # (am2 never leave unit without fan manager rule)
-        fan_safety_override
+        # A standalone hold has no checked cut result from this invocation.
+        fan_safety_override || exit 1
         ;;
 
     status)
@@ -614,6 +664,7 @@ case "$1" in
             echo "dcentrald is running (PID $PID)"
         else
             echo "dcentrald is not running"
+            exit 3
         fi
         ;;
 

@@ -193,6 +193,53 @@ pub const S19J_CLASSIC_CHIP_TYPE: u16 = 0x1362;
 /// family on identity-only evidence. Test-pinned as NOT the stock value.
 pub const S19J_CLASSIC_REFUTED_CHIP_TYPE: u16 = 0x1398;
 
+// --- The S19j Pro population ladder (bm1370-ladder lane, 2026-10-12) -------
+
+/// **S19j Pro population ladder — the merge DB's per-chain bins**. The
+/// S19j Pro merge image's 15-machine `config[]` DB (zynq topol sha256
+/// [`S19J_MERGE_TOPOL_SHA256`] — byte-identical to the S19j merge DB: one
+/// firmware DB covers both products, which is exactly why the products get
+/// NO separate per-population registry rows) declares five BM1362
+/// (65/514/8, interval 2) population bins:
+///
+/// | bin | machines | grid | domains |
+/// |---|---|---|---|
+/// | 126 | BHB42601/03/21/31/32/41/51 + BHB42841 | 12×11 | 42 × 3 |
+/// | 120 | BHB42611 | 12×10 | 40 × 3 |
+/// | 108 | BHB42701 (S19j classic — own row) | 12×9 | 36 × 3 |
+/// | 88  | BHB42801/11/21/31 | 8×11 | 44 × 2 |
+/// | 84  | BHB42803 (sole `chain_num: 3` record) | 7×12 | 42 × 2 |
+///
+/// The runtime already normalizes per-population (work_dispatcher:
+/// 126/88 interval-2; the hydro interval-1 180 class); these constants are
+/// the transcription SSOT the BoardDesc ladder datums cite.
+///
+/// Cross-ref (s19-refresh-rows lane, 2026-10-13): the BHB428xx members of
+/// the 88-bin (BHB42801/21/31) and the 126-bin (BHB42841) also carry their
+/// OWN beyond-catalog retail identities - `Antminer S19 (88)` and
+/// `Antminer S19 (126)` - bound exclusively under those names by BOTH held
+/// vendor hwscan DBs (VNish 1.3.5 + awesome 1.2.6; the S19j Pro name binds
+/// only BHB426xx), with the release stamp joining Bitmain's held
+/// `Antminer-S19-merge-release-20221227070716.bmu` (which ships explicit
+/// AMLCtrl/BBCtrl/zynq7007_BHB42801 partitions). Registered as the
+/// `am3-s19-88` / `am3-s19-126` identity rows (board_desc.rs); sharing this
+/// merge DB does not demote them to population bins, for the same reason
+/// BHB42701 below is the S19j-classic product row.
+pub const S19J_PRO_LADDER_CHIPS_PER_CHAIN: &[u32] = &[126, 120, 108, 88, 84];
+/// The S19j Pro ladder's full-machine roster, index-aligned with
+/// [`S19J_PRO_LADDER_CHIPS_PER_CHAIN`] bins (grouped; 108 is the S19j
+/// classic BHB42701, transcribed here because it shares the one DB).
+pub const S19J_PRO_LADDER_MACHINES: &[&str] = &[
+    "BHB42601/03/21/31/32/41/51+BHB42841",
+    "BHB42611",
+    "BHB42701",
+    "BHB42801/11/21/31",
+    "BHB42803",
+];
+/// The sole 3-chain record in the DB (BHB42803, 84/chain) — every other
+/// record declares `chain_num: 4` (the connector-slot caveat above).
+pub const S19J_PRO_LADDER_THREE_CHAIN_MACHINE: &str = "BHB42803";
+
 /// BM1398P stock core census shared by NBS1902 / NBP1901 / NBT1903
 /// (`asic_core_num` + `asic_small_core_num`).
 pub const BM1398P_BIG_CORES: u32 = 156;
@@ -370,6 +417,39 @@ mod tests {
         assert_eq!(S19J_CLASSIC_BHB42701_STOCK.asic_big_core_num, Some(65));
         assert_eq!(S19J_CLASSIC_BHB42701_STOCK.asic_small_core_num, Some(514));
         assert_eq!(S19J_CLASSIC_BHB42701_STOCK.core_small_core_num, Some(8));
+    }
+
+    /// The S19j Pro population ladder (bm1370-ladder lane, 2026-10-12):
+    /// the merge DB's five per-chain bins, every machine accounted for,
+    /// every bin BM1362 65/514/8 interval 2. The ladder is transcription
+    /// data — the products get NO separate per-population registry rows
+    /// (one firmware DB, no per-population product identity).
+    #[test]
+    fn s19j_pro_population_ladder_is_the_stock_db_verbatim() {
+        assert_eq!(S19J_PRO_LADDER_CHIPS_PER_CHAIN, &[126, 120, 108, 88, 84]);
+        // Every bin carries its machine roster, index-aligned.
+        assert_eq!(
+            S19J_PRO_LADDER_MACHINES.len(),
+            S19J_PRO_LADDER_CHIPS_PER_CHAIN.len()
+        );
+        // The classic board (own registry row) is the 108 bin.
+        assert_eq!(S19J_PRO_LADDER_MACHINES[2], "BHB42701");
+        assert_eq!(
+            S19J_CLASSIC_BHB42701_CHIPS_PER_CHAIN,
+            S19J_PRO_LADDER_CHIPS_PER_CHAIN[2]
+        );
+        // The sole 3-chain record is BHB42803 (the connector-slot caveat:
+        // every other record in the DB declares chain_num 4).
+        assert_eq!(S19J_PRO_LADDER_THREE_CHAIN_MACHINE, "BHB42803");
+        // The live-proven unit class (.25/.109 = BHB42601) is the 126 bin.
+        assert!(S19J_PRO_LADDER_MACHINES[0].contains("BHB42601"));
+        assert_eq!(S19J_PRO_LADDER_CHIPS_PER_CHAIN[0], 126);
+        // The ladder cites the same byte-identical DB as the classic row
+        // (one firmware DB covers both products).
+        assert_eq!(
+            S19J_MERGE_TOPOL_SHA256,
+            "61a6404ba73cbd81a178656f3677ecd111283984c8ce88d46e83614396d0ffe8"
+        );
     }
 
     /// T19 geometry settled desk-side: NBT1903 shares the S19 NBS1902

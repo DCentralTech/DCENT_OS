@@ -100,7 +100,7 @@ pub fn refuse_s19k_dtb_chip_num_as_linux_mtd_count(chip_num: u32) -> Result<(), 
 }
 
 /// VNish S19k AML nand tarball `devicetree.dtb` — AXG SoC tree, **no**
-/// hashboard `PWR_CONTROL` / gpio437 labels. 20945 B vs LuxOS `a lab unit`
+/// hashboard `PWR_CONTROL` / gpio437 labels. 20945 B; the LuxOS `a lab unit`
 /// `axg_s400_antminer.dtb` 45596 B.
 pub const VNISH_S19K_AML_DTB_BYTES: usize = 20_945;
 pub const VNISH_S19K_AML_DTB_HAS_PWR_CONTROL: bool = false;
@@ -2276,12 +2276,16 @@ mod tests {
 
     #[test]
     fn held_s19k_uboot_gpioao3_offsets_match_raw_artifacts() {
-        let held = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../../../\
-             s19kpro-aml-sd/upgrade_extracted",
-        );
-        let usb = std::fs::read(held.join("usb2_UBOOT")).expect("held S19k USB U-Boot");
-        let sdc = std::fs::read(held.join("uboot_aml_sdc_burn")).expect("held S19k SDC U-Boot");
+        let Some(usb) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/vnish-firmware/s19kpro-aml-sd/upgrade_extracted/usb2_UBOOT",
+        ) else {
+            return;
+        };
+        let Some(sdc) = crate::held_corpus::held_corpus_bytes(
+            "vendor-inputs/extractions/vnish-firmware/s19kpro-aml-sd/upgrade_extracted/uboot_aml_sdc_burn",
+        ) else {
+            return;
+        };
 
         assert_eq!(usb.len(), S19K_USB_UBOOT_BYTES);
         assert_eq!(sdc.len(), 818_688);

@@ -9,16 +9,27 @@
 #     bitstream that is not shipped, so it is excluded from `default-members`
 #     and built only on demand (`-p pic-recovery`) by an operator who supplies
 #     the bitstream. `--workspace` would force it and fail.
+#   - The daemon supply-chain gate is BLOCKING: exact pinned cargo-deny and
+#     cargo-audit, locked licenses/bans/sources, and a fresh RustSec report in
+#     which only the explicitly reviewed, named and expiring dormant findings in
+#     DCENT_OS_Antminer/scripts/*_advisories.json are admitted. It also runs
+#     daily, because new advisories appear without any code change.
 #   - ADVISORY jobs (continue-on-error, clearly labeled): rustfmt (the daemon
-#     source is not yet maintained to `fmt --check` cleanliness), clippy, and
-#     the full test suite. Promoted to blocking once proven green on runners.
+#     source is not yet maintained to `fmt --check` cleanliness), clippy, the
+#     full test suite, and the dashboard production-dependency audit
+#     (`npm audit --omit=dev`). Promoted to blocking once proven green on runners.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -96,6 +107,53 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked -- -D warnings
 
+  daemon-supply-chain:
+    name: Rust daemon · supply chain (blocking)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: DCENT_OS_Antminer
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install declared Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # reviewed 2026-09-07
+        with:
+          toolchain: "1.90.0"
+      - name: Cache exact tools and registry downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: daemon-supply-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('DCENT_OS_Antminer/scripts/daemon_supply_chain_tools.json', 'DCENT_OS_Antminer/dcentrald/rust-toolchain.toml', 'DCENT_OS_Antminer/dcentrald/**/Cargo.toml', 'DCENT_OS_Antminer/dcentrald/Cargo.lock') }}
+      - name: Test the advisory policy boundaries
+        run: python3 -m unittest discover -s scripts -p test_daemon_supply_chain.py
+      - name: Enforce reviewed tools, locked graph, source policy and fresh advisories
+        run: python3 scripts/daemon_supply_chain.py --install-tools --report daemon-audit.json
+
+  dashboard-audit:
+    name: Dashboard · production dependency audit (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: DCENT_OS_Antminer/dashboard
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: npm audit (runtime dependencies only)
+        run: npm audit --omit=dev
+
   dashboard:
     name: Dashboard · build + tests + lint (blocking)
     runs-on: ubuntu-latest
@@ -130,7 +188,7 @@ jobs:
           grep -q "Version 3, 29 June 2007" LICENSE
       - name: No secrets or private keys committed
         run: |
-          ! grep -rInE 'BEGIN [A-Z ]*PRIVATE KEY' --include='*' . || { echo "private key material found"; exit 1; }
+          python3 -IB .github/scripts/dcent_os_hygiene.py .
       - name: Cargo.lock is committed (reproducible builds)
         run: test -f DCENT_OS_Antminer/dcentrald/Cargo.lock
       - name: Security policy is present

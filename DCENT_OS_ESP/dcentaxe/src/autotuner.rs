@@ -1083,18 +1083,7 @@ impl Autotuner {
         target_watts: f32,
         asic_model: &str,
     ) -> Option<(f32, u16)> {
-        if !self.power_window.is_full() {
-            // Wait for full ≥30 s window before deciding.
-            return None;
-        }
-
-        let measured = self.power_window.mean_power_w();
-        let error = (measured - target_watts).abs() / target_watts.max(0.001);
-
-        if error < 0.01 {
-            // Converged this window; try_exit handles confirmation latching.
-            return None;
-        }
+        let measured = self.power_window.watts_requiring_adjustment(target_watts)?;
 
         if self.descent_iter >= 12 {
             // Hit iteration cap — stop searching, hold current setpoint.
@@ -1262,7 +1251,7 @@ impl Autotuner {
     /// dead-code-warned there without this attribute (CE/EE review,
     /// `EVIDENCE_LEDGER.md` `P1-O4-r1`, LOW). It stays a real, non-`#[cfg]`
     /// method — only the warning is silenced on headless builds.
-    #[cfg_attr(not(feature = "display-ssd1306"), allow(dead_code))]
+    #[cfg_attr(not(feature = "display-panel"), allow(dead_code))]
     pub fn power_limit_display(&self) -> String {
         format!("{:.0}W max", self.power_limit_w)
     }

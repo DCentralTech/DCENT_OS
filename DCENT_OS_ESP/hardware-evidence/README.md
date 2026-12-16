@@ -1,5 +1,7 @@
 # DCENTaxe retained hardware evidence
 
+[Support DCENT_OS](https://d-central.tech/fund/)
+
 This directory is the fail-closed authority for exact-SKU production promotion.
 Offline build ledgers do not belong here and cannot authorize a device.
 
@@ -101,3 +103,22 @@ The universal set is `exact-sku-identity`, `safe-boot`,
 Never copy credentials or private identifiers into retained artifacts. Never
 reuse a receipt after any firmware rebuild, and never treat an offline package
 ledger as live-device evidence.
+
+## OTA Rollback Bench Replay (`ota-rollback` gate)
+
+When executing the authorized bench `ota-rollback` gate, populate
+`measurements.slot_observation_guide` in `gates/ota-rollback.json` alongside the
+seven required boolean observations (all of which start `false` in offline
+session templates and may only become `true` after physical observation):
+
+1. Record the running slot (`ota_0` or `ota_1`), running image SHA-256,
+   bootloader SHA-256, and factory image SHA-256 before OTA.
+2. Flash a signed trial image to the inactive slot (`trial_slot`) and confirm
+   the bootloader enters `ESP_OTA_IMG_PENDING_VERIFY`.
+3. Trigger rollback before the 120 s confirmation proof (reset/power-cycle or
+   fault injection) and record `restored_slot`, `restored_image_sha256`,
+   `rollback_trigger_observed`, and `serial_trace_reference` confirming automatic
+   restoration of `previous_slot`.
+4. Flash the signed candidate again, wait past 120 s of healthy local Wi-Fi +
+   ASIC proof to observe `esp_ota_mark_app_valid_cancel_rollback`, and verify
+   an accepted share after recovery.

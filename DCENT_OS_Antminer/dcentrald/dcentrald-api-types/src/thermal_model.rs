@@ -402,10 +402,9 @@ pub fn assemble_chain_published_temp(
     }
 }
 
-/// Amlogic spurious-RPM-zero guard. The Amlogic A113D fan tach driver
-/// occasionally returns 0 RPM while the fan is physically spinning. The
-/// runtime must keep the last-good RPM in this case to avoid spurious
-/// FanFailure trips (15-s window).
+/// Legacy display smoothing for Amlogic RPM. Cooling admission and stall
+/// detection use the HAL measurement, including a measured zero. A failed
+/// sample is unavailable and a positive PWM command cannot establish motion.
 pub fn amlogic_observed_rpm(raw_rpm: u16, last_good_rpm: u16, current_pwm: u8) -> u16 {
     if raw_rpm == 0 && current_pwm > 0 {
         last_good_rpm

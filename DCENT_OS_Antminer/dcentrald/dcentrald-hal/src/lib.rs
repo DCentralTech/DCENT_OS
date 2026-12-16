@@ -55,6 +55,10 @@ pub mod bb_management_runtime;
 pub(crate) mod bb_voltage_planner;
 pub(crate) mod bb_voltage_profile;
 pub mod bb_pic_rail;
+// BM13xx per-chip die-temperature readback (Synopsys DWC PVT macro) —
+// evidence-pinned family table, frame decoder, read-only poll executor and
+// the shared snapshot store consumed by the daemon thermal loop.
+pub mod bm13xx_die_temp;
 pub mod board_control;
 pub mod chain_backend;
 pub mod epic_umc_psu_v1;
@@ -65,6 +69,7 @@ pub mod fpga_uart_relay;
 pub mod glitch_monitor;
 pub mod gpio;
 pub mod gpio_name_resolver; // UB-23: by-name (DT gpio-line-names) resolution; name-first, integer-fallback
+pub mod hydro_sensors; // UB-23: by-name (DT gpio-line-names) resolution; name-first, integer-fallback
 pub mod i2c;
 pub mod ina226;
 pub mod led;
@@ -74,6 +79,7 @@ pub mod pl_surface;
 pub mod platform;
 pub mod pmbus;
 pub mod psu;
+pub mod psu_apw11_hydro;
 pub mod psu_apw12_plus;
 pub mod psu_apw12_smbus;
 pub mod psu_apw9;
@@ -82,8 +88,18 @@ pub mod psu_bypass_gate;
 pub mod psu_gpio_gate;
 pub mod psu_gpio_i2c;
 pub mod psu_routing;
+/// S19 (88) BHB42801 offline stock work and history formats.
+pub mod s19_88_bhb42801_work;
+/// S19 XP Hydro HHB56XXX passive stock DMA and FIFO capture reconciliation.
+pub mod s19_xp_hydro_capture;
+/// S19 XP Hydro HHB56XXX offline stock job, DMA payload and captured return formats.
+pub mod s19_xp_hydro_work;
 pub mod serial;
 pub mod serial_chain;
+/// Exact S23e U2H captured-word diagnostics; no hardware opener or writes.
+pub mod s23e_u2h_fpga;
+/// S23e U2H offline work payload and captured FIFO reply format.
+pub mod s23e_u2h_work;
 /// G32: pure stock BC SetConfig plan → register I/O execute (T9+ VIL order).
 pub mod stock_bc_execute;
 pub mod stock_fpga;

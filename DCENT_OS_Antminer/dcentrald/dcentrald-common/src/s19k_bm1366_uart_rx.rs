@@ -165,21 +165,41 @@ pub fn job_response_crc5_experimental(payload: &[u8]) -> u8 {
     bm1366_response_crc5(payload, RESP_CRC5_INIT_JOB_EXPERIMENTAL)
 }
 
+const fn crc5_byte_remainders() -> [u8; 256] {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut remainder = 0;
+        let mut remaining_bits = 8;
+        while remaining_bits > 0 {
+            remaining_bits -= 1;
+            let feedback = ((remainder >> 4) ^ ((index as u8) >> remaining_bits)) & 1;
+            remainder = ((remainder << 1) ^ (feedback * 0x05)) & 0x1F;
+        }
+        table[index] = remainder;
+        index += 1;
+    }
+    table
+}
+
+static CRC5_BYTE_REMAINDERS: [u8; 256] = crc5_byte_remainders();
+
+#[inline]
+fn esp_crc5_update_byte(remainder: u8, byte: u8) -> u8 {
+    // Align the five-bit state with the input byte's high bits before folding.
+    let index = (remainder << 3) ^ byte;
+    CRC5_BYTE_REMAINDERS[usize::from(index)]
+}
+
 /// ESP-Miner `crc.c` `crc5()` — poly x⁵+x²+1, init `0x1F`, MSB-first.
 /// Used for **TX append** and **RX remainder** (`crc5(buf+2, n) == 0`).
+#[inline]
 pub fn esp_asic_crc5(data: &[u8]) -> u8 {
-    let mut crc = ESP_ASIC_CRC5_INIT;
-    for &mut_byte in data {
-        let mut byte = mut_byte;
-        for _ in 0..8 {
-            let bit = (byte >> 7) & 1;
-            byte = byte.wrapping_shl(1);
-            let new_bit = ((crc >> 4) ^ bit) & 1;
-            crc = ((crc << 1) | new_bit) ^ (new_bit << 2);
-            crc &= 0x1F;
-        }
+    let mut remainder = ESP_ASIC_CRC5_INIT;
+    for &byte in data {
+        remainder = esp_crc5_update_byte(remainder, byte);
     }
-    crc
+    remainder
 }
 
 /// ESP `receive_work` / `count_asic_chips`: CRC covers every byte after
@@ -2414,7 +2434,7 @@ mod tests {
     #[test]
     fn expected_rx_fixtures_and_diag_are_not_parser_proof() {
         use crate::s19k_bm1366_init_seq::{
-            classify_s19k_uart_baud_dialect, , BRAIINS_PASSTHROUGH_BAUD,
+            classify_s19k_uart_baud_dialect, BIBLE_BM1366_FASTUART_3M125, BRAIINS_PASSTHROUGH_BAUD,
         };
         use crate::s19k_bm1366_wire_b::PUBLIC_FASTUART_VALUE;
         use crate::s19k_braiins_job::{
@@ -2426,7 +2446,7 @@ mod tests {
         assert!(baud_3m.is_ok());
         let baud_3001 = classify_s19k_uart_baud_dialect(
             BRAIINS_PASSTHROUGH_BAUD,
-            Some,
+            Some(BIBLE_BM1366_FASTUART_3M125),
         )
         .map(|_| ());
         assert!(baud_3001.is_err());
@@ -2918,9 +2938,9 @@ mod tests {
     #[test]
     fn s19k_s21_held_uart_is_1368_not_1366_jobnonce() {
         const ASIC: &[u8] =
-            include_bytes!("../../../../../");
+            include_bytes!("../../../../../vendor-inputs/extractions/s21/asic_response_raw.bin");
         const CMD: &[u8] = include_bytes!(
-            "../../../../../"
+            "../../../../../vendor-inputs/extractions/s21/our_command_response.bin"
         );
         assert_eq!(ASIC.len(), 4096);
         assert_eq!(CMD.len(), 4096);

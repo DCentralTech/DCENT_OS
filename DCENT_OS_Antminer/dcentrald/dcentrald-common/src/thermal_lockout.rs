@@ -555,8 +555,13 @@ mod tests {
     #[test]
     fn daemon_closes_feed_and_requests_closeout_before_bounded_persistence() {
         let daemon = include_str!("../../dcentrald/src/daemon.rs");
+        // Region spans the persistence helpers: the spawn_blocking start
+        // helper + the timeout-bounded async wrapper (the start/await split
+        // landed with the terminal-thermal persistence refactor — the fsync
+        // still rides spawn_blocking, now behind
+        // start_terminal_thermal_persistence).
         let bounded_helper = daemon
-            .split_once("async fn persist_terminal_thermal_generation_bounded(")
+            .split_once("fn start_terminal_thermal_persistence(")
             .expect("bounded persistence helper")
             .1
             .split_once("fn mark_thermal_emergency_active(")
@@ -572,55 +577,96 @@ mod tests {
             ),
             "lockout persistence wait must have a strict terminal bound"
         );
-        let emergency_start = daemon
-            .find("ThermalAction::EmergencyShutdown => {")
-            .expect("emergency arm");
-        let fan_start = daemon[emergency_start..]
-            .find("ThermalAction::FanFailure => {")
-            .map(|offset| emergency_start + offset)
-            .expect("fan-failure arm");
-        let restart_start = daemon[fan_start..]
-            .find("ThermalAction::RestartInit => {")
-            .map(|offset| fan_start + offset)
-            .expect("restart arm");
+        let action_match = daemon.split("match action {")
+            .find(|body| body.trim_start().starts_with("ThermalAction::SetFanPwm(pwm) =>"))
+            .expect("hardware action match");
+        let terminal = action_match.split_once("ThermalAction::EmergencyShutdown => {")
+            .expect("emergency arm").1;
+        let (emergency, rest) = terminal.split_once("ThermalAction::FanFailure => {")
+            .expect("fan-failure after emergency arm");
+        let fan = rest.split_once("ThermalAction::RestartInit => {")
+            .expect("restart after fan-failure arm").0;
 
+        // Both terminal arms delegate to the shared orchestration helper
+        // (the terminal-thermal generation refactor centralized the
+        // cut → typed closeout → bounded persistence sequence; each arm
+        // supplies its platform cut closure and a prepare_persistence
+        // closure that starts the spawn_blocking worker).
         for (name, arm) in [
-            ("emergency", &daemon[emergency_start..fan_start]),
-            ("fan-failure", &daemon[fan_start..restart_start]),
+            ("emergency", emergency),
+            ("fan-failure", fan),
         ] {
-            let direct_cut = arm
-                .find("VoltageCommand::DisableVoltage")
-                .expect("direct voltage cut");
-            let persist = arm
-                .rfind("persist_terminal_thermal_generation_bounded")
-                .expect("bounded durable thermal lockout");
-            let handoff = arm
-                .rfind("request_typed_closeout_for_terminal_thermal_generation")
-                .expect("typed closeout");
             assert!(
-                direct_cut < handoff && handoff < persist,
-                "{name} must attempt the rail cut, close feed/request typed closeout, then begin bounded persistence"
+                arm.contains("orchestrate_terminal_thermal_generation("),
+                "{name} must run the terminal thermal generation orchestration"
+            );
+            assert!(
+                arm.contains("start_terminal_thermal_persistence"),
+                "{name} must prepare durable persistence off the async worker"
             );
             assert_eq!(
-                arm.matches("persist_terminal_thermal_generation_bounded")
-                    .count(),
+                arm.matches("orchestrate_terminal_thermal_generation(").count(),
                 1,
-                "{name} must have exactly one bounded terminal persistence attempt"
+                "{name} must have exactly one terminal persistence orchestration"
             );
         }
+        // The shared law: rail cut attempt first, typed closeout next, then
+        // bounded persistence prepared and awaited.
+        let orchestration = daemon
+            .split_once("async fn orchestrate_terminal_thermal_generation<")
+            .expect("terminal thermal orchestration helper")
+            .1
+            .split_once("fn mark_thermal_emergency_active(")
+            .expect("orchestration helper boundary")
+            .0;
+        let cut = orchestration
+            .find("cut.await")
+            .expect("rail cut attempt");
+        let handoff = orchestration
+            .find("request_typed_closeout_for_terminal_thermal_generation")
+            .expect("typed closeout");
+        let persist = orchestration
+            .find("prepare_persistence()")
+            .expect("persistence preparation");
+        let awaited = orchestration
+            .find("await_terminal_thermal_persistence")
+            .expect("bounded persistence wait");
+        assert!(
+            cut < handoff && handoff < persist && persist < awaited,
+            "terminal thermal generation must attempt the rail cut, close feed/request typed closeout, then begin bounded persistence"
+        );
 
-        let emergency = &daemon[emergency_start..fan_start];
-        for source in [
-            "ThermalLockoutSource::BoardSensor",
-            "ThermalLockoutSource::SocDie",
-            "ThermalLockoutSource::SensorBlind",
+        let constants = daemon.split_once("impl ThermalShutdownEvidence {").unwrap().1
+            .split_once("fn merge(").unwrap().0;
+        for (constant, source) in [
+            ("BLIND", "ThermalLockoutSource::SensorBlind"),
+            ("FAN", "ThermalLockoutSource::FanFailure"),
+            ("UNKNOWN", "ThermalLockoutSource::Unknown"),
         ] {
-            assert!(
-                emergency.contains(source),
-                "emergency marker must preserve {source} provenance"
-            );
+            let definition = constants.split_once(&format!("const {constant}: Self = Self {{"))
+                .unwrap().1.split_once("};").unwrap().0;
+            assert!(definition.contains(source), "{constant} must carry {source}");
         }
-        assert!(daemon[fan_start..restart_start].contains("ThermalLockoutSource::FanFailure"));
+        let producer = daemon.split_once("fn controller_shutdown_evidence(").unwrap().1
+            .split_once("fn record_supervisor_shutdown_evidence(").unwrap().0;
+        for source in [
+            "source: topology.lockout_source_for_raw_slot(raw_slot)",
+            "source: ThermalLockoutSource::SocDie",
+            "Some(SensorVisibility) => ThermalShutdownEvidence::BLIND",
+            "ThermalAction::FanFailure => Some(ThermalShutdownEvidence::FAN)",
+            "(Some(board), Some(die)) => board.merge(die)",
+            "(None, None) => ThermalShutdownEvidence::UNKNOWN",
+        ] {
+            assert!(producer.contains(source), "controller must preserve {source} provenance");
+        }
+        assert!(daemon.contains("let mut shutdown_evidence = controller_shutdown_evidence("));
+        for (arm, fallback) in [(emergency, "UNKNOWN"), (fan, "FAN")] {
+            let fallback = format!("shutdown_evidence.unwrap_or(ThermalShutdownEvidence::{fallback})");
+            assert!(arm.contains(&fallback));
+            assert!(arm.contains("let (lockout_source, lockout_cutoff_c) = evidence.lockout_policy("));
+            assert!(arm.contains("source: lockout_source,"));
+            assert!(arm.contains("dangerous_temp_c: lockout_cutoff_c,"));
+        }
     }
 
     #[test]
